@@ -1,0 +1,1 @@
+- A JVM strong pass is faster: the pass's own JVMs run each mutant with C1 alone and without verifying again the classes the project's compiler wrote, and the generous round, where a verdict can turn on the JVM's speed, runs as the build's own JVM does. On commons-cli the strong pass took 87 s where it took 194 s, every verdict the same (kotlinpoet: 2,013 s against 2,023 s).
