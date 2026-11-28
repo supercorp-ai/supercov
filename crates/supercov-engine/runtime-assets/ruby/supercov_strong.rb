@@ -60,7 +60,10 @@ module Supercov
         @plan["files"].each do |relative, switched|
           @files[File.join(@root, relative)] = switched
         end
-        @limit = Integer(ENV["SUPERCOV_MUTANT_HIT_LIMIT"] || @plan["hitLimit"] || 1_000_000)
+        # No limit unless one is asked for: a hot method a test calls a
+        # million times is no endless loop, and a fork's time limit ends one.
+        limit = ENV["SUPERCOV_MUTANT_HIT_LIMIT"] || @plan["hitLimit"]
+        @limit = limit.nil? || limit.to_s.empty? ? nil : Integer(limit)
         @keys = {}
         @plan["mutants"].each { |mutant| @keys["#{mutant['file']}##{mutant['index']}"] = mutant["key"] }
         active = ENV[ACTIVE_ENV].to_s
@@ -84,7 +87,7 @@ module Supercov
         return unless MAIN.equal?(Ractor.current)
 
         @hits += 1
-        return if @hits <= @limit
+        return if @limit.nil? || @hits <= @limit
 
         unless @timed_out
           @timed_out = true
@@ -351,10 +354,26 @@ module Supercov
         @waiting = {}
         @confirmations = 0
         @overturned = 0
+        # Mutants whose tests ran past their time beside others, run again
+        # alone once the rest are done.
+        @alone = []
         workers = []
         @jobs.times { workers << Worker.new(self, workers.dup) }
         idle = workers.dup
         busy = {}
+        loop do
+          run_queue(workers, idle, busy, tests)
+          break if @alone.empty? || stopped?
+
+          run_alone(@alone.shift)
+        end
+        end_stopped(workers) if stopped?
+        workers.each(&:stop)
+        @results.write("#{Json.value('summary' => true, 'driver' => 'ruby', 'confirmations' => @confirmations, 'overturned' => @overturned)}\n")
+        @results.close
+      end
+
+      def run_queue(workers, idle, busy, tests)
         until (@queue.empty? && busy.empty?) || stopped?
           while !stopped? && (worker = idle.first) && (job = @queue.shift)
             next unless (sent = dispatch(job, tests))
@@ -370,10 +389,35 @@ module Supercov
             finish(job, worker.receive)
           end
         end
-        end_stopped(workers) if stopped?
-        workers.each(&:stop)
-        @results.write("#{Json.value('summary' => true, 'driver' => 'ruby', 'confirmations' => @confirmations, 'overturned' => @overturned)}\n")
-        @results.close
+      end
+
+      # A mutant whose tests ran past their time while other mutants ran:
+      # its tests again without it, alone, set its limit, and then it runs
+      # alone with it. Only past that is it a timeout: the first limit came
+      # from a baseline that ran one fork at a time.
+      def run_alone(job)
+        mutant = job[:mutant]
+        ids = job[:ids]
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        without = run_isolated(-1, ids, nil, all: true)
+        return if stopped?
+
+        seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        unless without && without[:failed].empty?
+          write(mutant, "error", nil, ids.size, 0, "its tests ran past their time with the mutant, and did not pass without it when run again")
+          return
+        end
+        limit = (seconds * 3) + 10 + Float(@plan["extraSeconds"] || 0)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        outcome = run_isolated(mutant["key"], ids, limit, all: false)
+        return if stopped?
+
+        duration = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
+        if outcome.nil?
+          write(mutant, "timeout", nil, ids.size, duration, "its tests ran past #{limit.round(1)} s, alone, after they ran again without the mutant")
+          return
+        end
+        finish(job.merge(alone: true), { data: Marshal.dump(outcome), killed: false, status: "alone", duration: duration })
       end
 
       private
@@ -466,6 +510,10 @@ module Supercov
         return confirmed(job, outcome) if job[:kind] == :confirm
 
         mutant = job[:mutant]
+        if outcome.nil? && ended[:killed] && !job[:alone]
+          @alone << job
+          return
+        end
         if outcome.nil?
           status_word = ended[:killed] ? "timeout" : "killed"
           reason = ended[:killed] ? "its tests ran past their time" : "the test process ended (#{ended[:status]}) before its tests did"
