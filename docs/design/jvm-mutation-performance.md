@@ -235,26 +235,24 @@ have to drop the baseline from it, which changes which mutants reach the
 generous round and, there, which of them are timeouts: not a change that
 can keep every verdict. Left as is.
 
-### One build for the measured run and the strong pass
+### One build for the measured run and the strong pass (not done)
 
 Each shard starts the build twice (three times where the compiler refuses
-a switch). One build would compile the copy with its switches (all off) and
-its value probes, run the suite measured, and keep its test JVM: the JVM
-writes the run's evidence and waits; the engine plans the pass from it and
-writes the plan; the JVM runs the pass. What it takes:
+a switch), and a pass build cost about 31 to 36 s of each kotlinpoet shard
+beyond the pass's own work (shard 9: 35 s for 4 s of mutants), about a
+fifth of the whole. One build would compile the copy with its switches and
+its value probes, run the suite measured, and keep its test JVM for the
+pass. Not done: `strong-mutation.md` (**Not yet**) settles it for every
+language. A copy holding both is measured as other code than the
+project's, and which files get switches is known only once the measured run
+has left its mutants undecided.
 
-- The switches inserted after the coverage instrumentation, not before:
-  `instrument_workspace(…, Some(&strong))` instruments the switched source
-  today, which would put the switches' own branches in the measured run's
-  coverage. `jvm_schemata::switch_source` works on the source's offsets, so
-  it needs the instrumenter's edit map to place them in instrumented text.
-- `run_direct_jvm` reading the evidence while the build runs (the runtime
-  flushes it at a signal file instead of at the JVM's exit) and writing the
-  plan where the waiting JVM reads it; then waiting for the build as now.
-- A refused switch still needs a second build: the measured run's results
-  stand, and only the strong pass starts again without it.
-- The plan's mutants listed before the build, from the sources, as
-  `mutants` lists them now on demand.
+The refused switch's build (15 to 25 s on 7 of kotlinpoet's 12 shards) is
+not predicted either. The refusals are `+=` on a `val` whose `+=` is
+`plusAssign`, and `+` made `-` with a String operand: telling them apart
+takes types the switcher does not have. A wrong guess would make a viable
+mutant `unviable`, and a switch form that compiles would turn `unviable`
+into a verdict.
 
 ### Reach for Kotlin expression bodies
 
