@@ -1062,10 +1062,11 @@ fn file_times(copy: &Path) -> HashMap<PathBuf, (u64, std::time::SystemTime)> {
             // fault-site: rust-strong.file-times.metadata
             let metadata = crate::fault_fs::symlink_metadata(&path);
             match metadata {
-                Ok(metadata) if metadata.is_dir() => {
-                    if path.file_name().is_some_and(|name| name != "target") {
-                        walk(&path, found);
-                    }
+                Ok(metadata)
+                    if metadata.is_dir()
+                        && path.file_name().is_some_and(|name| name != "target") =>
+                {
+                    walk(&path, found);
                 }
                 Ok(metadata) if metadata.is_file() => {
                     // fault-site: rust-strong.file-times.read
@@ -5186,11 +5187,12 @@ mod tests {
         assert_eq!(time("a/src/lib.rs"), old);
         assert!(time("b/src/lib.rs") > old);
         assert_eq!(time("c/src/lib.rs"), old);
-        // What cannot be listed, described or read is left out.
+        // What cannot be listed, described or read is left out: each call
+        // there fails (a named place alone fails its first call).
         for fault in [
             "fs.read_dir#rust-strong.file-times.read-dir",
-            "fs.symlink_metadata#rust-strong.file-times.metadata",
-            "fs.read#rust-strong.file-times.read",
+            "fs.symlink_metadata#rust-strong.file-times.metadata=1000",
+            "fs.read#rust-strong.file-times.read=1000",
         ] {
             assert!(
                 crate::fault::during(fault, || file_times(&root)).is_empty(),
