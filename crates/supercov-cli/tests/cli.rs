@@ -33008,3 +33008,177 @@ fn a_go_mutant_vet_rejects_is_unviable() {
         "{verdict}"
     );
 }
+
+/// A Minitest project of two test files, each the only one to reach its
+/// own library file, and a suite file that runs both.
+#[cfg(unix)]
+fn ruby_two_part_project(name: &str) -> Project {
+    let project = Project::empty(name);
+    project.write(
+        "lib/calc.rb",
+        "class Calc\n  def big?(n)\n    n > 10\n  end\nend\n",
+    );
+    project.write(
+        "lib/half.rb",
+        "class Half\n  def of(n)\n    n / 2\n  end\nend\n",
+    );
+    project.write(
+        "test/calc_test.rb",
+        "require 'minitest/autorun'\nrequire 'calc'\n\nclass CalcTest < Minitest::Test\n  def test_big\n    assert Calc.new.big?(20)\n    refute Calc.new.big?(3)\n  end\nend\n",
+    );
+    project.write(
+        "test/half_test.rb",
+        "require 'minitest/autorun'\nrequire 'half'\n\nclass HalfTest < Minitest::Test\n  def test_half\n    assert_equal 4, Half.new.of(8)\n  end\nend\n",
+    );
+    project.write(
+        "test/all_test.rb",
+        "require 'minitest/autorun'\nrequire_relative 'calc_test'\nrequire_relative 'half_test'\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+}
+
+/// Ruby shards run one after the other against the same run decide every
+/// mutant between them, and a pass after them has nothing left to run.
+#[cfg(unix)]
+#[test]
+fn ruby_shards_run_in_turn_decide_every_mutant() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = ruby_two_part_project("ruby-shards");
+    project
+        .supercov(&["--", ruby.as_str(), "-Ilib", "test/all_test.rb"])
+        .succeeds();
+    let planned = project
+        .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
+        .json();
+    let mut shares = 0;
+    for shard in ["1/2", "2/2"] {
+        let ran = project.supercov(&[
+            "runs", "latest", "mutants", "test", "--shard", shard, "--json",
+        ]);
+        let said = ran.stderr();
+        let reply = ran.json();
+        assert_eq!(ran.code(), 0, "{shard}: {reply}\n{said}");
+        assert_eq!(reply["summary"]["error"], 0, "{shard}: {reply}\n{said}");
+        shares += reply["summary"]["mutants"].as_u64().unwrap();
+    }
+    assert_eq!(
+        Some(shares),
+        planned["summary"]["mutants"].as_u64(),
+        "{planned}"
+    );
+    let statuses = strong_statuses(&project);
+    assert!(
+        statuses.keys().any(|id| id.starts_with("lib/calc.rb"))
+            && statuses.keys().any(|id| id.starts_with("lib/half.rb")),
+        "{statuses:?}"
+    );
+    assert!(
+        statuses.values().all(|status| status != "-"),
+        "{statuses:?}"
+    );
+    let again = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(again["summary"]["ran"], 0, "{again}");
+}
+
+/// A merge of two Ruby runs, each of one test file, runs its mutants under a
+/// command that runs both files, and every mutant has a verdict; without
+/// that command, the pass says the run is merged and asks for one.
+#[cfg(unix)]
+#[test]
+fn a_merged_ruby_run_s_mutants_run_under_a_command_that_runs_its_parts() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = ruby_two_part_project("ruby-merged");
+    let mut parts = Vec::new();
+    for file in ["test/calc_test.rb", "test/half_test.rb"] {
+        project
+            .supercov(&["--", ruby.as_str(), "-Ilib", file])
+            .succeeds();
+        parts.push(project.latest());
+    }
+    project
+        .supercov(&["merge", &parts[0], &parts[1]])
+        .succeeds();
+    let refused = project.supercov(&["runs", "latest", "mutants", "test"]);
+    assert_ne!(refused.code(), 0, "{}", refused.stderr());
+    contains_all(
+        &refused.stderr(),
+        &["is a merged run", "mutants test -- <test command>"],
+    );
+    let ran = project.supercov(&[
+        "runs",
+        "latest",
+        "mutants",
+        "test",
+        "--json",
+        "--",
+        ruby.as_str(),
+        "-Ilib",
+        "test/all_test.rb",
+    ]);
+    let said = ran.stderr();
+    let reply = ran.json();
+    assert_eq!(ran.code(), 0, "{reply}\n{said}");
+    assert_eq!(reply["summary"]["error"], 0, "{reply}\n{said}");
+    let statuses = strong_statuses(&project);
+    for file in ["lib/calc.rb", "lib/half.rb"] {
+        assert!(
+            statuses
+                .iter()
+                .any(|(id, status)| id.starts_with(file) && status == "killed"),
+            "{file}: {statuses:?}"
+        );
+    }
+    assert!(
+        statuses.values().all(|status| status != "-"),
+        "{statuses:?}"
+    );
+}
+
+/// A test that runs library code and then skips judges none of its mutants:
+/// a mutant only it reached is not reported as surviving, and one a passing
+/// test also reached is still killed.
+#[cfg(unix)]
+#[test]
+fn a_ruby_mutant_only_a_skipped_test_reached_does_not_survive() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = ruby_two_part_project("ruby-skipped");
+    project.write(
+        "test/half_test.rb",
+        "require 'minitest/autorun'\nrequire 'half'\n\nclass HalfTest < Minitest::Test\n  def test_half\n    assert_equal 4, Half.new.of(8)\n    skip 'not yet'\n  end\nend\n",
+    );
+    project.commit("skip");
+    project
+        .supercov(&["--", ruby.as_str(), "-Ilib", "test/all_test.rb"])
+        .succeeds();
+    let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+    let said = ran.stderr();
+    assert_eq!(ran.code(), 0, "{}\n{said}", ran.stdout());
+    let statuses = strong_statuses(&project);
+    let half = statuses
+        .iter()
+        .filter(|(id, _)| id.starts_with("lib/half.rb"))
+        .collect::<Vec<_>>();
+    assert!(!half.is_empty(), "{statuses:?}");
+    for (id, status) in half {
+        assert!(
+            !["survived", "killed", "timeout"].contains(&status.as_str()),
+            "{id}: {status}\n{said}"
+        );
+    }
+    assert!(
+        statuses
+            .iter()
+            .any(|(id, status)| id.starts_with("lib/calc.rb") && status == "killed"),
+        "{statuses:?}"
+    );
+}
