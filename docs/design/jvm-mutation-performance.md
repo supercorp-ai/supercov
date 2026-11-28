@@ -203,6 +203,12 @@ pass itself. As with C1 (experiment 4), the generous round's JVMs run
 without the options, as the build's own does: a mutant's verdict there can
 turn on the JVM's speed.
 
+Again on C1 with the generous round on the build's JIT (run 46175719861
+against 46171865165): commons-cli 882 and kotlinpoet 1,238 of 1,238 the
+same. Each mutant's first run took 79 s of JVM time on commons-cli against
+94 s and 178 s against 185 s on kotlinpoet; the strong pass took 87 s
+against 109 s on commons-cli and 2,013 s against 2,115 s on kotlinpoet.
+
 Result (run 46103054380 against 46091426206): every verdict the same
 (commons-cli 882, kotlinpoet 1,238). Each mutant's first run took 81 s of
 JVM time on commons-cli instead of 98 s, and 157 s instead of 163 s on
