@@ -2476,6 +2476,12 @@ fn create_coverage_view_with_model(
     // (`decision_indexes`): looked up by its id once for each vector, where
     // three maps by id were each looked up again.
     let slots = decision_metadata.len();
+    // Each slot's decision id, for a test's decisions in id order: taken
+    // here, in the manifest's order, before the metadata is sorted.
+    let slot_ids = decision_metadata
+        .iter()
+        .map(|meta| meta.id.clone())
+        .collect::<Vec<_>>();
     let mut vectors_by_decision = vec![Vec::<MutableObservation>::new(); slots];
     let mut vector_indexes = vec![FastMap::<McdcVector, usize>::default(); slots];
     let mut tests_by_decision = vec![Vec::<u32>::new(); slots];
@@ -2943,11 +2949,6 @@ fn create_coverage_view_with_model(
     let (declined, declared_branches, hit_ids) = (&declined, &declared_branches, &hit_ids);
     let hit_ranks = &hit_ranks;
     let decision_indexes = &decision_indexes;
-    // Each slot's decision id, for a test's decisions in id order.
-    let slot_ids = decision_metadata
-        .iter()
-        .map(|meta| meta.id.clone())
-        .collect::<Vec<_>>();
     let decide = move || -> Result<(Vec<DecisionResult>, Vec<BranchResult>), ReportError> {
         let (mut vectors_by_decision, mut tests_by_decision) =
             (vectors_by_decision, tests_by_decision);
