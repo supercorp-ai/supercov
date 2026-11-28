@@ -29,6 +29,7 @@
 - A strong pass over AVA tests runs its jobs in a resident AVA, one per worker, instead of starting AVA's command for every mutant and test file. AVA's options are worked out once, from the command's own arguments and configuration, and each job is the command's run again, as AVA's watch mode reruns it: every test file in a new worker, with the job's mutant on from the worker's start. A job that starts an AVA shared worker is its host's last, and a command that watches or debugs starts for each job, as before. On dot-prop (590 mutants, 4 CPUs) the pass takes 116 s where it took 185 s, with every verdict the same.
 - `docs/performance.md` says where a measured unit suite's time goes (the evidence each test writes, and reading and publishing it after the tests) and, for a browser suite with a new context per test, which processes the rest of the overhead is in, with each part switched off in turn. The speed benchmark (`scripts/speed-benchmark.mjs`) runs plain in turns with the binaries it compares, in an order that turns and reverses each round, and can run one suite, leave out plain or the answers, or stop a run that hangs with its log kept; `scripts/speed/evidence-composition.mjs` says what a run's evidence is made of.
 - Rust doctests before edition 2024 run a file's worth at a time. Each ran in a rustdoc of its own, so the crate was read once per doctest (168 times for tokio-rs/bytes). The doctests of one file now run in one rustdoc, one after another, each still in a process of its own and named by the line libtest prints as it starts it; a file with one doctest, or a harness the user gives a thread count or uncaptured output, runs each alone as before. tokio-rs/bytes' `cargo test` on an Actions runner: 15.3 s measured before, 10.4 s after (3.4 s plain), every answer the same.
+- A Maven or Gradle run compiles only what changed since the last run, as the project's own build does. Each run refreshed its copy of the project and rewrote every source with probes, so Maven compiled every module again. The copy now keeps each module's build output, and a source the instrumentation rewrites to the bytes the last run compiled keeps a time before that output; the run's evidence directory is the same for every run of a copy, so the test configuration that names it is too. apache/commons-cli on an Actions runner: plain `mvn test` 6.1 s, measured 9.0 s before and 6.9 s after.
 
 **Changed**
 
@@ -41,10 +42,6 @@
 **Changed**
 
 - `supercov merge` decompresses each run's evidence once, on a core of its own. It read every run's archive one after another, then read each again to keep what the run answers with. On Excalidraw's Vitest suite split into 16 shards, the merge took 7.8 s; it now takes 5.2 s, about 0.3 GB more at its peak, the merged run byte for byte the same.
-
-**Changed**
-
-- A Maven or Gradle run compiles only what changed since the last run, as the project's own build does. Each run refreshed its copy of the project and rewrote every source with probes, so Maven compiled every module again. The copy now keeps each module's build output, and a source the instrumentation rewrites to the bytes the last run compiled keeps a time before that output; the run's evidence directory is the same for every run of a copy, so the test configuration that names it is too. apache/commons-cli on an Actions runner: plain `mvn test` 6.1 s, measured 9.0 s before and 6.9 s after.
 
 ## 4.29.19
 

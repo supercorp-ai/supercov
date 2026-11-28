@@ -490,6 +490,20 @@ fn stable_evidence_directory(root: &Path, workspace: &Path) -> PathBuf {
         .join(format!(".{name}.jvm-evidence"))
 }
 
+/// `directory`, emptied: what an earlier run of this copy left is not this
+/// run's, and a module that writes nothing now must not be read as having
+/// written that.
+fn fresh_evidence_directory(root: &Path, directory: &Path) -> Result<(), String> {
+    crate::lifecycle::remove_scratch_tree_deferred(root, directory)
+        .map_err(said)
+        .and_then(|_| fs::create_dir_all(directory).map_err(said))
+}
+
+/// An error as its message.
+fn said(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
 fn elapsed_ms(started: Instant) -> f64 {
     (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
 }
@@ -2433,11 +2447,7 @@ pub fn run_direct_jvm(
             .map_err(|error| error.to_string())?;
         let evidence_directory = stable_evidence_directory(&root, &workspace);
         evidence_path.replace(Some(evidence_directory.clone()));
-        // What an earlier run of this copy left is not this run's: a module
-        // that writes nothing now must not be read as having written that.
-        crate::lifecycle::remove_scratch_tree_deferred(&root, &evidence_directory)
-            .map_err(|error| error.to_string())?;
-        fs::create_dir_all(&evidence_directory).map_err(|error| error.to_string())?;
+        fresh_evidence_directory(&root, &evidence_directory)?;
         let ambient = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
         let roots = crate::source_discovery::ExplicitSourceRoots::from_environment_in(
             &root, &workspace, &ambient,
@@ -3303,6 +3313,30 @@ mod tests {
                 number + 1
             );
         }
+    }
+
+    /// The copy's evidence directory is emptied before a run: an earlier
+    /// run's file is gone. One outside the project's store is refused.
+    #[test]
+    fn the_evidence_directory_starts_each_run_empty() {
+        let root = std::env::temp_dir().join(format!(
+            "supercov-jvm-evidence-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let directory = root.join(".supercov/workspaces/workspace/.p.jvm-evidence");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("old.bin"), b"earlier").unwrap();
+        fresh_evidence_directory(&root, &directory).unwrap();
+        assert!(directory.is_dir());
+        assert!(!directory.join("old.bin").exists());
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        assert!(fresh_evidence_directory(&root, &elsewhere).is_err());
+        fs::remove_dir_all(&root).ok();
     }
 
     /// A Maven module's output is carried to the next run with the digest of
