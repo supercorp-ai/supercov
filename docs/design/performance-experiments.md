@@ -154,7 +154,9 @@ Native Rust mutants are already cheap: 0.4–1.4 s each once testing starts.
 | Swap mutated classes in a long-lived JVM, as PIT does | Shares statics and caches between mutants, which is where PIT's wrong verdicts come from | Not done (inexact) |
 | Record JVM test durations in the measured run | Can only raise limits; tighter limits would need dropping the baseline | Not done |
 
-**Next:** one Maven or Gradle build for both the measured run and the strong pass. Supercov still trails PIT end to end: commons-cli 128 s vs 100 s, kotlinpoet 2,520 s vs 1,430 s.
+| One Maven or Gradle build for the measured run and the strong pass | About 31–36 s of each kotlinpoet shard, a fifth of the whole | Not done: a copy holding probes and switches is measured as other code than the project's (`strong-mutation.md`, **Not yet**) |
+
+**Next:** Kotlin reach probes, then the baselines (1,448 s on kotlinpoet, where each shard baselines the whole suite). Supercov still trails PIT end to end (run 46175719861): commons-cli 136 s vs 106 s, kotlinpoet 2,980 s vs 1,387 s.
 
 ## CI and the merge queue
 
@@ -178,5 +180,4 @@ GitHub-hosted runners, about 43 jobs at once for the account; no added runner sp
 - JS coverage: an exact per-item reduction of evidence.
 - After the tests: avoid hashing and copying evidence twice at publication; more view-building cuts.
 - Mutation: a shared, automatic plan for cost-based sharding.
-- JVM: one build for measuring and mutating.
 - Go: copying and re-instrumenting the workspace (about 0.3 s per run).
