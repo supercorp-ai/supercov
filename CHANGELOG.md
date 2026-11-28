@@ -42,6 +42,10 @@
 
 - `supercov merge` decompresses each run's evidence once, on a core of its own. It read every run's archive one after another, then read each again to keep what the run answers with. On Excalidraw's Vitest suite split into 16 shards, the merge took 7.8 s; it now takes 5.2 s, about 0.3 GB more at its peak, the merged run byte for byte the same.
 
+**Changed**
+
+- A measured Ruby suite spends less time in Supercov's probes: a decision evaluation a test has already recorded returns at once, observing a condition allocates nothing, a test's decision vectors are written as one record with its hits instead of a record apiece through the encoder, and a phase's end settles only its own operator-assignment arrivals instead of reading every earlier phase's. rack's suite (1092 tests) on an Actions runner: the test command took 6.54 s measured before and 5.75 s after (3.64 s plain), every answer the same.
+
 ## 4.29.19
 
 **Fixed**
