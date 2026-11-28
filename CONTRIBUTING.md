@@ -93,6 +93,16 @@ written in the files the change touches, and holds the lines the change adds or
 changes to 100%. `gh workflow run self-coverage.yml --ref <branch> -f
 tests="<names>"` measures named tests alone, to see what they cover.
 
+### The changelog
+
+A pull request's changelog entry is a new file under `changelog.d/<kind>/`
+(`added`, `changed`, `fixed` or `removed`), not an edit to `CHANGELOG.md`:
+pull requests that each added lines under "Unreleased" conflicted, and the
+merge queue dropped them one after another. `changelog.d/README.md` says how
+to write one; `node scripts/changelog.mjs preview` shows "Unreleased" with
+them in. CI's first job fails a pull request that is not a release and edits
+`CHANGELOG.md`.
+
 ### Waiting for CI
 
 `scripts/wait-ci.sh <pull request number or URL | run id or URL>` waits for a
