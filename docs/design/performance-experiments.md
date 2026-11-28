@@ -149,14 +149,14 @@ Native Rust mutants are already cheap: 0.4–1.4 s each once testing starts.
 | C1-only JIT in mutant JVMs, the generous round on the build's JIT (#404) | Strong pass 194 → 109 s (commons-cli); kotlinpoet even (JIT 2,485 → 151 s, tests slower by as much). C1 in the generous round turned two heap-filling mutants from killed to timeout; with the build's JIT there, no verdict changed beyond one that already flips between runs before C1 | Kept |
 | Skip re-verifying classes, outside the generous round | First test per mutant about 17% cheaper | Kept |
 | Predict the compiler's refused switches, to skip the rebuild (15–25 s on 7 of 12 kotlinpoet shards) | The refusals (`+=` on a `val` whose `+=` is `plusAssign`; `+` made `-` on a String) need types the switcher does not have; a wrong guess makes a viable mutant `unviable`, and a switch form that compiles turns `unviable` into a verdict | Not done (no exact prediction) |
-| Kotlin reach probes for expression bodies | 35% fewer tests per mutant; changed mutants are ones PIT reports NO_COVERAGE | In progress |
+| Kotlin reach probes for expression bodies | 35% fewer tests per mutant; changed mutants are ones PIT reports NO_COVERAGE | Deferred (#407, branch `perf/jvm-kotlin-reach`) |
 | Run later tests in batches | Changed a verdict (`DefaultParser.java:711` survived → killed) and ran more tests | Dropped |
 | Swap mutated classes in a long-lived JVM, as PIT does | Shares statics and caches between mutants, which is where PIT's wrong verdicts come from | Not done (inexact) |
 | Record JVM test durations in the measured run | Can only raise limits; tighter limits would need dropping the baseline | Not done |
 
 | One Maven or Gradle build for the measured run and the strong pass | About 31–36 s of each kotlinpoet shard, a fifth of the whole | Not done: a copy holding probes and switches is measured as other code than the project's (`strong-mutation.md`, **Not yet**) |
 
-**Next:** Kotlin reach probes, then the baselines (1,448 s on kotlinpoet, where each shard baselines the whole suite). Supercov still trails PIT end to end (run 46175719861): commons-cli 136 s vs 106 s, kotlinpoet 2,980 s vs 1,387 s.
+**Next:** Kotlin reach probes (#407), then the baselines (1,448 s on kotlinpoet, where each shard baselines the whole suite). Supercov still trails PIT end to end (run 46175719861): commons-cli 136 s vs 106 s, kotlinpoet 2,980 s vs 1,387 s.
 
 ## CI and the merge queue
 
