@@ -7324,6 +7324,49 @@ mod tests {
         assert!(view.points[0].covered);
     }
 
+    /// A test's decisions are named by their own ids, in id order, with the
+    /// vectors it saw of each, whatever the manifest's order and the order
+    /// the view sorts its decisions in.
+    #[test]
+    fn a_tests_decisions_keep_their_ids_and_vectors_in_id_order() {
+        let manifest = manifest_of(
+            vec![
+                decision_meta("middle", "src/z.js"),
+                decision_meta("late", "src/a.js"),
+                decision_meta("early", "src/m.js"),
+            ],
+            Vec::new(),
+        );
+        let vector = |value: bool| McdcVector {
+            values: vec![Some(value)],
+            outcome: value,
+        };
+        let mut test = raw("test", 0, "passed", &["work"]);
+        test.runtime[0].decisions = vec![
+            DecisionSnapshot {
+                id: "middle".into(),
+                vectors: vec![vector(true), vector(false), vector(true)],
+            },
+            DecisionSnapshot {
+                id: "early".into(),
+                vectors: vec![vector(false)],
+            },
+        ];
+        let view = create_coverage_view(&manifest, &[test], "time").unwrap();
+        let decisions = view.tests[0]
+            .decisions
+            .iter()
+            .map(|decision| (decision.id.as_str(), decision.vectors.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decisions,
+            [
+                ("early", vec![vector(false)]),
+                ("middle", vec![vector(true), vector(false)]),
+            ]
+        );
+    }
+
     #[test]
     fn a_server_record_of_an_unknown_type_is_refused() {
         let manifest = manifest_of(Vec::new(), Vec::new());
