@@ -42,6 +42,10 @@
 
 - `supercov merge` decompresses each run's evidence once, on a core of its own. It read every run's archive one after another, then read each again to keep what the run answers with. On Excalidraw's Vitest suite split into 16 shards, the merge took 7.8 s; it now takes 5.2 s, about 0.3 GB more at its peak, the merged run byte for byte the same.
 
+**Changed**
+
+- A Maven or Gradle run compiles only what changed since the last run, as the project's own build does. Each run refreshed its copy of the project and rewrote every source with probes, so Maven compiled every module again. The copy now keeps each module's build output, and a source the instrumentation rewrites to the bytes the last run compiled keeps a time before that output; the run's evidence directory is the same for every run of a copy, so the test configuration that names it is too. apache/commons-cli on an Actions runner: plain `mvn test` 6.1 s, measured 9.0 s before and 6.9 s after.
+
 ## 4.29.19
 
 **Fixed**
