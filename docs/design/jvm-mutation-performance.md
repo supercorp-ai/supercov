@@ -190,3 +190,83 @@ candidates'). Nor was it faster: a batch runs every test in it past the one
 that kills, and the runs with a mutant rose from 6,534 to 9,406 on
 commons-cli and from 32,839 to 43,832 on kotlinpoet (run 46096323495).
 Dropped.
+
+### 6. No second verification of each mutant's classes
+
+The pass's own JVMs run with `-XX:+UnlockDiagnosticVMOptions
+-XX:-BytecodeVerificationRemote`: each mutant's classes are loaded afresh,
+and verifying classes the project's compiler wrote, again for every mutant,
+was part of what each mutant's first test cost. Where none of the pass's
+JVMs starts (a JVM that refuses an option, as the first try of this did
+until the diagnostic options were unlocked), the build's test JVM runs the
+pass itself. As with C1 (experiment 4), the generous round's JVMs run
+without the options, as the build's own does: a mutant's verdict there can
+turn on the JVM's speed.
+
+Again on C1 with the generous round on the build's JIT (run 46175719861
+against 46171865165): commons-cli 882 and kotlinpoet 1,238 of 1,238 the
+same. Each mutant's first run took 79 s of JVM time on commons-cli against
+94 s and 178 s against 185 s on kotlinpoet; the strong pass took 87 s
+against 109 s on commons-cli and 2,013 s against 2,115 s on kotlinpoet.
+
+Result (run 46103054380 against 46091426206): every verdict the same
+(commons-cli 882, kotlinpoet 1,238). Each mutant's first run took 81 s of
+JVM time on commons-cli instead of 98 s, and 157 s instead of 163 s on
+kotlinpoet; the strong pass took 88 s against 124 s on commons-cli (where
+this run had no retry build) and 1,660 s against 1,745 s on kotlinpoet.
+
+Where commons-cli's strong pass goes now (shard 1, 42 s): the build and
+its compilation about 6 s, the JVMs' first round 4 to 14 s each, then two
+rounds of about 10.5 s for its seven mutants past the short limit, each a
+`timeout` only after the generous limit's 10 s. PIT, set the same way
+(`timeoutConstInMillis = 10000`), waits as long for each of its timeouts.
+
+## Next
+
+### Durations from the measured run
+
+A JVM test's measured duration is 0 in the plan (`OwnedTestEvidence` and
+the JVM runtime's evidence carry none), so each test's limits come from its
+baseline alone. Recording them would not make the limits tighter: a limit
+is 1.5 (or 3) times the longer of the measured time and the baseline, so a
+measured time only ever raises it, and the baseline (a fresh class loader,
+C1 in the pass's own JVMs) is the slower of the two. A tighter limit would
+have to drop the baseline from it, which changes which mutants reach the
+generous round and, there, which of them are timeouts: not a change that
+can keep every verdict. Left as is.
+
+### One build for the measured run and the strong pass (not done)
+
+Each shard starts the build twice (three times where the compiler refuses
+a switch), and a pass build cost about 31 to 36 s of each kotlinpoet shard
+beyond the pass's own work (shard 9: 35 s for 4 s of mutants), about a
+fifth of the whole. One build would compile the copy with its switches and
+its value probes, run the suite measured, and keep its test JVM for the
+pass. Not done: `strong-mutation.md` (**Not yet**) settles it for every
+language. A copy holding both is measured as other code than the
+project's, and which files get switches is known only once the measured run
+has left its mutants undecided.
+
+The refused switch's build (15 to 25 s on 7 of kotlinpoet's 12 shards) is
+not predicted either. The refusals are `+=` on a `val` whose `+=` is
+`plusAssign`, and `+` made `-` with a String operand: telling them apart
+takes types the switcher does not have. A wrong guess would make a viable
+mutant `unviable`, and a switch form that compiles would turn `unviable`
+into a verdict.
+
+### Reach for Kotlin expression bodies
+
+A Kotlin expression body has no statement point, so a mutant in it is
+linked to no point and every test is its candidate unless a value probe
+recorded where it ran; on kotlinpoet 22 survivors had 857 candidates each,
+more than half of the runs with a mutant. A reach probe, placed only in a
+run measured for mutants (as the value probes are) and not counted as
+coverage: `fun f() = e` written `fun f() = run { Supercov.reach(slot); e }`
+(`run` is inline: the type `e` infers is the body's, a `return` in it still
+returns from `f`, a suspending call still suspends). Each mutant of the body
+takes the body's probe as its `probe`; `js_weak_mutation::pit_mutator`
+reads a reach probe that recorded nothing as `not-reached` and one that
+recorded as reached with infection unknown, so `strong_plan` keeps as
+candidates only the tests that ran the body. The probe's outcomes are one
+(`ran`); `jvm_strong::value_outcomes` and the runtime's probe table gain
+the kind.

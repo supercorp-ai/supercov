@@ -151,13 +151,16 @@ Native Rust mutants are already cheap: 0.4–1.4 s each once testing starts.
 | Retry rounds started from the test JVM (#387) | kotlinpoet: five retry builds (242 s) gone | Kept |
 | Tests that killed the same file's mutants first | 12–14% fewer test runs | Dropped: the first timeout ends a mutant as the first kill does, so the order decides killed vs timeout |
 | C1-only JIT in mutant JVMs, the generous round on the build's JIT (#404) | Strong pass 194 → 109 s (commons-cli); kotlinpoet even (JIT 2,485 → 151 s, tests slower by as much). C1 in the generous round turned two heap-filling mutants from killed to timeout; with the build's JIT there, no verdict changed beyond one that already flips between runs before C1 | Kept |
-| Skip re-verifying classes | First test per mutant about 17% cheaper | Kept |
-| Kotlin reach probes for expression bodies | 35% fewer tests per mutant; changed mutants are ones PIT reports NO_COVERAGE | In progress |
+| Skip re-verifying classes, outside the generous round (#409) | First test per mutant about 17% cheaper | Kept |
+| Predict the compiler's refused switches, to skip the rebuild (15–25 s on 7 of 12 kotlinpoet shards) | The refusals (`+=` on a `val` whose `+=` is `plusAssign`; `+` made `-` on a String) need types the switcher does not have; a wrong guess makes a viable mutant `unviable`, and a switch form that compiles turns `unviable` into a verdict | Not done (no exact prediction) |
+| Kotlin reach probes for expression bodies | 35% fewer tests per mutant; changed mutants are ones PIT reports NO_COVERAGE | Deferred (#407, branch `perf/jvm-kotlin-reach`) |
 | Run later tests in batches | Changed a verdict (`DefaultParser.java:711` survived → killed) and ran more tests | Dropped |
 | Swap mutated classes in a long-lived JVM, as PIT does | Shares statics and caches between mutants, which is where PIT's wrong verdicts come from | Not done (inexact) |
 | Record JVM test durations in the measured run | Can only raise limits; tighter limits would need dropping the baseline | Not done |
 
-**Next:** one Maven or Gradle build for both the measured run and the strong pass. Supercov still trails PIT end to end: commons-cli 128 s vs 100 s, kotlinpoet 2,520 s vs 1,430 s.
+| One Maven or Gradle build for the measured run and the strong pass | About 31–36 s of each kotlinpoet shard, a fifth of the whole | Not done: a copy holding probes and switches is measured as other code than the project's (`strong-mutation.md`, **Not yet**) |
+
+**Next:** Kotlin reach probes (#407), then the baselines (1,448 s on kotlinpoet, where each shard baselines the whole suite). Supercov still trails PIT end to end (run 46175719861): commons-cli 136 s vs 106 s, kotlinpoet 2,980 s vs 1,387 s.
 
 ## CI and the merge queue
 
@@ -181,5 +184,4 @@ GitHub-hosted runners, about 43 jobs at once for the account; no added runner sp
 - JS coverage: an exact per-item reduction of evidence.
 - After the tests: avoid hashing and copying evidence twice at publication; more view-building cuts.
 - Mutation: a shared, automatic plan for cost-based sharding.
-- JVM: one build for measuring and mutating.
 - Go: copying and re-instrumenting the workspace (about 0.3 s per run).
