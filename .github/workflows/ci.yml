@@ -63,6 +63,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      # A pull request's changelog entry is a fragment (changelog.d/README.md):
+      # edits to CHANGELOG.md under "Unreleased" conflicted with each other
+      # and the merge queue dropped them. Pull requests only, so one queued
+      # before fragments still lands.
+      - if: github.event_name == 'pull_request'
+        run: node scripts/changelog.mjs check
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TITLE: ${{ github.event.pull_request.title }}
+          BRANCH: ${{ github.head_ref }}
       - id: affected
         uses: ./.github/actions/affected
         with:
