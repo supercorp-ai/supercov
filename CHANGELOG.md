@@ -43,9 +43,6 @@
 
 - `supercov merge` decompresses each run's evidence once, on a core of its own. It read every run's archive one after another, then read each again to keep what the run answers with. On Excalidraw's Vitest suite split into 16 shards, the merge took 7.8 s; it now takes 5.2 s, about 0.3 GB more at its peak, the merged run byte for byte the same.
 
-**Changed**
-
-
 ## 4.29.19
 
 **Fixed**
