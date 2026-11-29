@@ -19821,6 +19821,37 @@ fn standalone_doctests_named_alike_are_each_run_alone() {
     );
 }
 
+/// Run one at a time (`--test-threads` keeps a file's doctests from one
+/// rustdoc), a doctest every word of whose name another's holds -- its
+/// line, `3)`, is in `13)` -- is isolated by a filter and a skip of the
+/// other, and each runs alone.
+#[test]
+fn a_standalone_doctest_another_s_name_holds_is_run_with_a_skip() {
+    let project = Project::empty("standalone-skip");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"w\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    let doctest = "/// ```standalone_crate\n/// assert_eq!(w::a(), 1);\n/// ```\n";
+    project.write(
+        "src/lib.rs",
+        &format!(
+            "///\n///\n{doctest}{}{doctest}pub fn a() -> u32 {{\n    1\n}}\n",
+            "///\n".repeat(7)
+        ),
+    );
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov(&["--", "cargo", "test", "-q", "--", "--test-threads=1"]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 2 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+}
+
 /// Java mutants through Maven, end to end: the run lists PIT's mutants
 /// and records their values, the strong pass runs each in the build's own
 /// test JVM against its candidates, a switch javac refuses is `unviable`
@@ -20199,6 +20230,33 @@ fn a_junit_4_parameter_named_by_its_identity_hash_decides_its_mutants() {
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
     assert_eq!(errors, Vec::<String>::new(), "{verdicts}");
+}
+
+/// A Maven build whose workspace copy cannot be listed before its tests run
+/// ends with that error: what the tests then write could not be told from
+/// what Supercov put there.
+#[test]
+fn a_jvm_workspace_that_cannot_be_listed_before_the_tests_ends_the_run() {
+    if !std::process::Command::new("mvn")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let project = Project::empty("jvm-baseline-unlisted");
+    small_maven_project(&project);
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov_with(
+        &["--", "mvn", "-q", "test"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "fs.read_dir#workspace.walk-output-files.read-dir",
+        )],
+    );
+    assert_ne!(ran.code(), 0, "{}", ran.stderr());
+    assert!(ran.stderr().contains("injected"), "{}", ran.stderr());
 }
 
 /// Code a test class runs for all its tests -- a `@BeforeAll`, a

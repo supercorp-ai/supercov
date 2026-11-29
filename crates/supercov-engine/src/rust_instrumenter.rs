@@ -2281,15 +2281,16 @@ fn instrument_let_guards(
 ) -> Vec<(usize, String, String)> {
     let mut guards = Vec::new();
     let mut frames = String::new();
-    for (index, arm) in arms.iter().enumerate() {
+    // Not empty: a match with no arm is passed over before its arms are.
+    arms.iter().enumerate().for_each(|(index, arm)| {
         let Some(guard) = arm.guard() else {
-            continue;
+            return;
         };
         let condition = guard
             .condition()
             .expect("a parsed match guard has a condition");
         if !has_let(&condition) || !let_guard_measured(&guard) {
-            continue;
+            return;
         }
         let range = condition.syntax().text_range();
         let id = stable_id(file, "decision", range, "match-guard");
@@ -2392,7 +2393,7 @@ fn instrument_let_guards(
             });
         }
         guards.push((index, frame, table));
-    }
+    });
     if !frames.is_empty() {
         let host = range_after_attributes(expression);
         push_wrapper(
@@ -5871,6 +5872,7 @@ fn main() {
         Some(x) if let Some(y) = x.checked_sub(1) => y,
         Some(x) if ready && let Some(y) = x.checked_add(1) && y > 2 => y,
         Some(1) | Some(2) if let Some(y) = other.map(|o| o + 1) && y > 3 => y,
+        Some(3) | Some(4) if ready && let Some(y) = other => y,
         Some(x) if let Some(y) = other => x + y,
         Some(x) if x > 3 || ready => x,
         _ => 0,
@@ -5891,6 +5893,7 @@ fn main() {
                 ("let Some(y) = x.checked_sub(1)", false),
                 ("ready && let Some(y) = x.checked_add(1) && y > 2", false),
                 ("let Some(y) = other.map(|o| o + 1) && y > 3", true),
+                ("ready && let Some(y) = other", true),
                 ("let Some(y) = other", true),
                 ("x > 3 || ready", false),
             ])
