@@ -12,7 +12,7 @@
 import { appendFileSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { attemptPath, baselineOf, entries, invocation, EVERYWHERE, firstWords, giveVerdict, key, loadPass, outcomeOf, placeOf, queuedWork, ranByRequests, readJson, reasonOf, serialFile, settleAttempt, strongPass, unreached, verdictOf, withoutCopy, writeJson } from "./playwrightStrong.mjs";
+import { attemptPath, baselineOf, entries, invocation, EVERYWHERE, firstWords, stripAnsi, giveVerdict, key, loadPass, outcomeOf, placeOf, queuedWork, ranByRequests, readJson, reasonOf, serialFile, settleAttempt, strongPass, unreached, verdictOf, withoutCopy, writeJson } from "./playwrightStrong.mjs";
 
 // How often, at most, the status file is written.
 const STATUS_MS = 1_000;
@@ -128,8 +128,15 @@ export default class SupercovPlaywrightStrongReporter {
     }
     onError(error) {
         // Outside any test: a web server that exited, a global setup that
-        // threw. Each invocation's first one's time and words.
-        if (!this.pass || this.erred)
+        // threw. Said on the command's output, every one, whole: this
+        // reporter stands in for the project's, which would have printed
+        // it, and the judge's record below keeps only the first one's words.
+        if (!this.pass)
+            return;
+        const text = stripAnsi(String(error?.stack ?? error?.message ?? error));
+        console.error(`[supercov] the command reported an error outside any test: ${text}`);
+        // Each invocation's first one's time and words, for the judge.
+        if (this.erred)
             return;
         this.erred = true;
         writeJson(`${this.pass.round}/errors/${process.pid}.json`, { pid: process.pid, at: Date.now(), message: firstWords(error?.message ?? error) });

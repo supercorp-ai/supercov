@@ -189,3 +189,31 @@ test("a test that began without a mutant on everywhere marks the command as star
     }
   }
 });
+
+// An error outside any test (a web server that would not start) is said on
+// the command's output, each one, as the project's own reporter would have
+// said it: before, the strong reporter only wrote the first one's words
+// where the judge reads them, and a pass whose server never started showed
+// nothing of why.
+test("an error outside any test is said on the command's output, and the first is kept for the judge", async () => {
+  const { default: Reporter } = await import(reporter);
+  const directory = mkdtempSync(join(tmpdir(), "supercov-judge-error-"));
+  const said = [];
+  const error = console.error;
+  console.error = (...words) => said.push(words.join(" "));
+  try {
+    const one = Object.create(Reporter.prototype);
+    Object.assign(one, { pass: { shared: join(directory, "playwright"), round: join(directory, "playwright", "main") }, work: { kind: "main" }, running: new Map() });
+    one.onError({ message: "Error: Process from config.webServer was not able to start. Exit code: 1", stack: "Error: Process from config.webServer was not able to start. Exit code: 1\n    at WebServerPlugin" });
+    one.onError({ message: "a second one" });
+    assert.equal(said.length, 2, said.join("\n"));
+    assert.match(said[0], /^\[supercov\] the command reported an error outside any test: Error: Process from config\.webServer was not able to start\. Exit code: 1\n {4}at WebServerPlugin/);
+    assert.match(said[1], /a second one/);
+    const kept = JSON.parse(readFileSync(join(directory, "playwright", "main", "errors", `${process.pid}.json`), "utf8"));
+    assert.equal(kept.message, "Error: Process from config.webServer was not able to start. Exit code: 1");
+  }
+  finally {
+    console.error = error;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
