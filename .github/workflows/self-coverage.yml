@@ -116,10 +116,16 @@ jobs:
         with:
           workflow: self-coverage
 
+  # Every job from here states its condition in full. A job's `if` without
+  # one is `success() && ...`, and success() is false when any earlier job in
+  # the chain was skipped -- as `due` is on every event but a schedule. From
+  # #400 until this was found, every measurement a pull request, the merge
+  # queue or a run by hand asked for was skipped from here on, and the run
+  # passed having measured nothing (`measured`, below, now fails it).
   platforms:
     needs: plan
     # Skipped with the plan (main measured already): no output to read.
-    if: needs.plan.outputs.jobs != '' && fromJSON(needs.plan.outputs.jobs).measure.run
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.jobs != '' && fromJSON(needs.plan.outputs.jobs).measure.run }}
     runs-on: ubuntu-latest
     outputs:
       os: ${{ steps.os.outputs.os }}
@@ -134,6 +140,7 @@ jobs:
 
   build:
     needs: platforms
+    if: ${{ !cancelled() && needs.platforms.result == 'success' }}
     name: Build on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -201,6 +208,7 @@ jobs:
   # Started beside it, a slice held its runner idle for the build.
   measure:
     needs: [plan, platforms, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     name: Measure ${{ matrix.os }} slice ${{ matrix.slice }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -648,3 +656,21 @@ jobs:
           name: affected-map
           path: ${{ runner.temp }}/map
           retention-days: 30
+
+  # Whether what the plan decided to measure was measured: a measurement the
+  # plan asked for that ended skipped or failed fails the run, and with it a
+  # slow tier that called it, instead of passing as one that measured
+  # nothing.
+  measured:
+    needs: [plan, merge]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.jobs != '' && fromJSON(needs.plan.outputs.jobs).measure.run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          WHY: ${{ fromJSON(needs.plan.outputs.jobs).measure.why }}
+          MERGED: ${{ needs.merge.result }}
+        run: |
+          echo "the plan measured: $WHY"
+          echo "merge: $MERGED"
+          [ "$MERGED" = success ] || { echo "::error::Self Coverage was asked to measure, and its merge was $MERGED"; exit 1; }
