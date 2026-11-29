@@ -1,1 +1,0 @@
-- A Playwright strong pass now passes on what its command prints outside any test, such as a web server's output or its build's, as Playwright's own reporters would. The strong pass's reporter stands in for the project's and dropped it, so a web server whose build failed in the pass said why to no one.
