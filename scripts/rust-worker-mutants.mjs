@@ -246,14 +246,15 @@ try {
   const pass = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { ...env, SUPERCOV_PROGRESS_INTERVAL_MS: '20000' }, LIMIT);
   console.log(`[rust-worker-mutants] strong pass, ${took()}`);
   console.log(pass.stderr.split('\n').filter((line) => line.startsWith('[supercov]')).join('\n'));
-  if (pass.status !== 0) {
-    // What each mutant was found, and what the Workers said, before failing.
+  // What each mutant was found, and what the Workers said, before failing.
+  const said_by_workers = () => {
     console.log(run(root, binary, ['runs', 'latest', 'mutants', '--json', '--limit', '0']).stdout);
     const logs = readdirSync(resolve(root, '.supercov'), { recursive: true }).map(String).filter((name) => /wrangler-\d+\.log$/u.test(name));
     for (const log of logs.slice(-12)) {
       console.log(`== ${log}\n${readFileSync(resolve(root, '.supercov', log), 'utf8').split('\n').slice(-20).join('\n')}`);
     }
-  }
+  };
+  if (pass.status !== 0) said_by_workers();
   assert.equal(pass.status, 0, `${pass.stdout}\n${pass.stderr}`);
   const listed = JSON.parse(run(root, binary, ['runs', 'latest', 'mutants', '--json', '--limit', '0']).stdout).data.mutants;
   const of = (line) => listed.filter((mutant) => mutant.file === 'worker/src/lib.rs' && mutant.span.start[0] === line);
@@ -291,6 +292,7 @@ try {
   const unbuilt = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { ...env, GATE_FAIL_BUILD: once }, LIMIT);
   rmSync(once, { force: true });
   console.log(`[rust-worker-mutants] a pass whose Worker build fails, ${took()}`);
+  if (unbuilt.status !== 0) said_by_workers();
   assert.equal(unbuilt.status, 0, `${unbuilt.stdout}\n${unbuilt.stderr}`);
   assert.match(unbuilt.stderr, /the Workers are served as their tests build them, without the mutants/u, unbuilt.stderr);
 
