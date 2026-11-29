@@ -240,7 +240,7 @@ try {
   // why, and leaves every mutant for the next.
   const unprepared = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { ...env, SUPERCOV_TEST_FAULT: 'worker-exe' }, LIMIT);
   assert.notEqual(unprepared.status, 0, `${unprepared.stdout}${unprepared.stderr}`);
-  assert.match(unprepared.stderr, /injected fault at worker-exe/u, unprepared.stderr);
+  assert.match(unprepared.stderr, /test fault at worker-exe/u, unprepared.stderr);
 
   const pass = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { ...env, SUPERCOV_PROGRESS_INTERVAL_MS: '20000' }, LIMIT);
   console.log(`[rust-worker-mutants] strong pass, ${took()}`);
