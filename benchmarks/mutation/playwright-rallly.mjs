@@ -111,5 +111,8 @@ const collect = (directory, depth = 0) => {
     }
 };
 collect(join(project, ".supercov"));
+// Playwright writes a failed test's trace into the project's output
+// directory, where the pass maps the copy's back.
+collect(join(project, "test-results"));
 writeFileSync(join(out, "summary.json"), JSON.stringify({ project: "rallly", specs, budget: Number(budget), seconds: { ...seconds, supercovStrong: seconds["supercov-strong"] }, supercovSummary: pass.summary ?? null, driver: pass.passes ?? [] }, null, 2));
 console.log(JSON.stringify({ seconds, summary: pass.summary, passes: pass.passes }, null, 1));
