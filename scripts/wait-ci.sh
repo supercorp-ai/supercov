@@ -5,8 +5,8 @@
 #   scripts/wait-ci.sh <pull request number | URL>   # every check on its head commit
 #   scripts/wait-ci.sh <run id | run URL>            # one workflow run
 #
-# A number means the repository of the current directory; a URL names its
-# own. The first line says which repository it waits on.
+# A number means supercorp-ai/supercov, wherever it is started; a URL names
+# its own repository. The first line says which repository it waits on.
 #
 # Exits 0 when everything passed, 1 when anything failed or was cancelled, 2
 # on a usage error, 3 when nothing was decided in four hours. Prints `STALLED`
@@ -31,10 +31,13 @@ INTERVAL=180
 STALL_SECONDS=600
 TIMEOUT_SECONDS=14400
 
+# Not the current directory's repository: started from another checkout, a
+# number named that repository's pull request, and its checks were read as
+# this one's.
 if [[ $target =~ ^https://github\.com/([^/]+/[^/]+)/ ]]; then
   repository=${BASH_REMATCH[1]}
 else
-  repository=$(gh repo view --json nameWithOwner -q .nameWithOwner) || exit 2
+  repository=supercorp-ai/supercov
 fi
 owner=${repository%/*}; name=${repository#*/}
 
