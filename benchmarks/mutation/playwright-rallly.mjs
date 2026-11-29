@@ -101,9 +101,9 @@ const collect = (directory, depth = 0) => {
     }
     for (const entry of entries) {
         const path = join(directory, entry.name);
-        if (entry.isDirectory() && entry.name !== "node_modules" && entry.name !== ".next" && depth < 12)
+        if (entry.isDirectory() && entry.name !== "node_modules" && entry.name !== ".next" && depth < 14)
             collect(path, depth + 1);
-        else if (entry.isFile() && /\.log$/.test(entry.name)) {
+        else if (entry.isFile() && (/\.log$/.test(entry.name) || (entry.name === "trace.zip" && path.includes("test-results")))) {
             const target = join(logs, path.slice(project.length + 1).replaceAll("/", "__"));
             mkdirSync(logs, { recursive: true });
             cpSync(path, target);
