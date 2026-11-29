@@ -649,11 +649,12 @@ mod tests {
             }]
         };
         // The second test's journal names no runner; the third ran after the
-        // work was taken, and has none of it.
+        // work was taken and the fourth before it, and neither has any of it.
         let tests = [
             served(0, (0, 10), "playwright"),
             served(1, (5, 15), ""),
             served(2, (20, 30), "playwright"),
+            served(3, (0, 3), "playwright"),
         ];
         let run_id = "2026-01-01T00-00-00-000Z";
         let mut diagnostics = Vec::new();
@@ -669,7 +670,7 @@ mod tests {
         let diagnostics = String::from_utf8(diagnostics).unwrap();
         assert!(
             diagnostics
-                .contains("3 test(s), 0 credited, across 1 source file(s), credited by time"),
+                .contains("4 test(s), 0 credited, across 1 source file(s), credited by time"),
             "{diagnostics}"
         );
         assert!(
@@ -700,6 +701,7 @@ mod tests {
         assert_eq!(
             results,
             [
+                named("test", "passed"),
                 named("test", "passed"),
                 named("test", "passed"),
                 named("test", "passed"),
