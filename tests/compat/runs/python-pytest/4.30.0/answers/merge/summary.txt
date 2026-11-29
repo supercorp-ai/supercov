@@ -1,11 +1,11 @@
-run run_dcf776ac56a3fe22
-command: supercov merge run_eb89ec8d25cf64b5 run_fe7efe78f2bbb30c
+run run_4388fd3fa120c6ae
+command: supercov merge run_7d3f8be3098bd542 run_bf10c63beb1ed45f
 
 Coverage
   Lines      71.43% (10/14)
   Branches   58.33% (7/12)
   MC/DC      40.00% (2/5)
-Assertions   not assessed — npx supercov runs run_dcf776ac56a3fe22 assertions assess
+Assertions   not assessed — npx supercov runs run_4388fd3fa120c6ae assertions assess
 
 By test kind
   unit            3 test(s)  lines  64.29%  branches  58.33%  MC/DC  40.00%
@@ -26,9 +26,9 @@ Remaining
   Files with measurement limits     0
 
 Commands
-  npx supercov runs 'run_dcf776ac56a3fe22' files
-  npx supercov runs 'run_dcf776ac56a3fe22' gaps
-  npx supercov runs 'run_dcf776ac56a3fe22' kinds
-  npx supercov runs 'run_dcf776ac56a3fe22' runners
-  npx supercov runs 'run_dcf776ac56a3fe22' scope
-  npx supercov runs run_dcf776ac56a3fe22 --help
+  npx supercov runs 'run_4388fd3fa120c6ae' files
+  npx supercov runs 'run_4388fd3fa120c6ae' gaps
+  npx supercov runs 'run_4388fd3fa120c6ae' kinds
+  npx supercov runs 'run_4388fd3fa120c6ae' runners
+  npx supercov runs 'run_4388fd3fa120c6ae' scope
+  npx supercov runs run_4388fd3fa120c6ae --help
