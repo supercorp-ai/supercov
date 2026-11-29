@@ -54,8 +54,9 @@ const files = {
   // it some other way than the project's own build runs.
   'worker/wrangler.nobuild.toml': 'name = "grades-worker"\nmain = "build/worker/shim.mjs"\ncompatibility_date = "2026-10-01"\n',
   // GATE_FAIL_BUILD fails only the pass's own build of the Worker (in the
-  // switched target), never a build a test's wrangler starts.
-  'worker/build.sh': '#!/bin/sh\n# The Worker, as the project builds it: a dev build, which a gate builds in seconds.\nset -e\ncase "$CARGO_TARGET_DIR" in *switched-target*) [ -z "$GATE_FAIL_BUILD" ] || exit 1 ;; esac\nworker-build --dev\n',
+  // wasm check's target), never a build a test's wrangler starts (whose
+  // target is the switched build's).
+  'worker/build.sh': '#!/bin/sh\n# The Worker, as the project builds it: a dev build, which a gate builds in seconds.\nset -e\ncase "$CARGO_TARGET_DIR" in */switched-target/wasm) [ -z "$GATE_FAIL_BUILD" ] || exit 1 ;; esac\nworker-build --dev\n',
   'worker/src/lib.rs': `use worker::*;
 
 pub fn grade(score: u32) -> &'static str {
