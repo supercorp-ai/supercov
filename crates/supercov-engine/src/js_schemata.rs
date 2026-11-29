@@ -77,20 +77,21 @@ pub(crate) const NEXT_SEGMENT_CONFIG: &str = "next-segment-config";
 pub(crate) const NEXT_LITERAL_ARGUMENT: &str = "next-literal-argument";
 pub(crate) const NEXT_RUNTIME_CONDITION: &str = "next-runtime-condition";
 
-/// Whether `expression` is `process.env.NEXT_RUNTIME`, which Next.js
-/// replaces with the runtime's name as it builds each runtime's bundle.
+/// Whether `read` is `process.env.NEXT_RUNTIME`, which Next.js replaces
+/// with the runtime's name as it builds each runtime's bundle.
+fn reads_next_runtime(read: &oxc_ast::ast::StaticMemberExpression<'_>) -> bool {
+    read.property.name == "NEXT_RUNTIME"
+        && matches!(
+            read.object.get_inner_expression(),
+            Expression::StaticMemberExpression(env)
+                if env.property.name == "env"
+                    && matches!(env.object.get_inner_expression(), Expression::Identifier(process) if process.name == "process")
+        )
+}
+
+/// Whether `expression` is `process.env.NEXT_RUNTIME`.
 fn is_next_runtime(expression: &Expression<'_>) -> bool {
-    let Expression::StaticMemberExpression(read) = expression.get_inner_expression() else {
-        return false;
-    };
-    if read.property.name != "NEXT_RUNTIME" {
-        return false;
-    }
-    let Expression::StaticMemberExpression(env) = read.object.get_inner_expression() else {
-        return false;
-    };
-    env.property.name == "env"
-        && matches!(env.object.get_inner_expression(), Expression::Identifier(process) if process.name == "process")
+    matches!(expression.get_inner_expression(), Expression::StaticMemberExpression(read) if reads_next_runtime(read))
 }
 
 /// The spans of the tests of `process.env.NEXT_RUNTIME` in a program (a
@@ -157,11 +158,7 @@ impl<'a> Visit<'a> for NextRuntimeTests {
         &mut self,
         expression: &oxc_ast::ast::StaticMemberExpression<'a>,
     ) {
-        if expression.property.name == "NEXT_RUNTIME"
-            && matches!(&expression.object, Expression::StaticMemberExpression(env)
-                if env.property.name == "env"
-                    && matches!(env.object.get_inner_expression(), Expression::Identifier(process) if process.name == "process"))
-        {
+        if reads_next_runtime(expression) {
             self.spans.push(expression.span);
         }
         walk::walk_static_member_expression(self, expression);
@@ -183,19 +180,20 @@ fn next_literal_module(source: &str) -> bool {
 /// The names `program` imports from a module whose calls Next.js compiles
 /// from their arguments as written.
 fn next_literal_callees(program: &oxc_ast::ast::Program<'_>) -> HashSet<String> {
-    let mut names = HashSet::default();
-    for statement in &program.body {
-        let Statement::ImportDeclaration(declaration) = statement else {
-            continue;
-        };
-        if !next_literal_module(declaration.source.value.as_str()) {
-            continue;
-        }
-        for specifier in declaration.specifiers.iter().flatten() {
-            names.insert(specifier.local().name.to_string());
-        }
-    }
-    names
+    program
+        .body
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::ImportDeclaration(declaration)
+                if next_literal_module(declaration.source.value.as_str()) =>
+            {
+                declaration.specifiers.as_ref()
+            }
+            _ => None,
+        })
+        .flatten()
+        .map(|specifier| specifier.local().name.to_string())
+        .collect()
 }
 
 /// The exports Next.js reads from a route's source without running it (its
@@ -774,12 +772,13 @@ impl<'a> Planner<'_, 'a> {
     }
 
     /// Whether the node at `index` is in an argument of a call Next.js
-    /// compiles from its arguments as written (`next_literal_module`).
+    /// compiles from its arguments as written (`next_literal_module`). Such
+    /// a call's callee is a name or a member of one, which holds no mutant:
+    /// a node within the call is within its arguments.
     fn in_literal_call(&self, index: usize) -> bool {
         if self.literal_callees.is_empty() {
             return false;
         }
-        let span = self.stack[index].span();
         self.stack[..index].iter().any(|ancestor| {
             let AstKind::CallExpression(call) = ancestor else {
                 return false;
@@ -793,10 +792,6 @@ impl<'a> Planner<'_, 'a> {
                 _ => None,
             };
             callee.is_some_and(|name| self.literal_callees.contains(name))
-                && call
-                    .arguments
-                    .iter()
-                    .any(|argument| argument.span().contains_inclusive(span))
         })
     }
 
@@ -2426,6 +2421,57 @@ mod tests {
             None
         );
         assert_eq!(reason(&instrumentation, "\"x\""), None);
+    }
+
+    /// What is and is not such a call or such a test: a side-effect import
+    /// of a `next/font` module names nothing; a loader reached through a
+    /// member of a member, or a callee that is itself a call, is not one;
+    /// the runtime compared from the right is a test, one read alone (here
+    /// negated) is a test, and `NEXT_RUNTIME` read off anything but `process.env` is not;
+    /// and a function inside a switched expression that does not hold the
+    /// test does not keep it as written.
+    #[test]
+    fn next_rules_tell_their_cases_apart() {
+        let reason = |output: &CandidateOutput, original: &str| {
+            output
+                .mutants
+                .iter()
+                .find(|mutant| mutant.original == original)
+                .unwrap_or_else(|| panic!("{original}: {:#?}", output.mutants))
+                .unplaceable
+                .clone()
+        };
+        let calls = strong(
+            "import \"next/font/google\";\nimport { pick } from \"lodash\";\nimport { Inter } from \"next/font/google\";\nconst inter = Inter({ display: \"swap\" });\nconst deep = config.fonts.Inter({ display: \"fallback\" });\nconst made = build()({ display: \"auto\" });\nconst picked = pick({ display: \"block\" });\n",
+            "app/layout.tsx",
+        );
+        reparses(&calls, "app/layout.tsx");
+        assert_eq!(
+            reason(&calls, "\"swap\"").as_deref(),
+            Some(NEXT_LITERAL_ARGUMENT)
+        );
+        for original in ["\"fallback\"", "\"auto\"", "\"block\""] {
+            assert_eq!(reason(&calls, original), None, "{original}");
+        }
+        let tests = strong(
+            "export const a = \"web\" === process.env.NEXT_RUNTIME;\nexport const b = env.NEXT_RUNTIME === \"a1\";\nexport const c = process.config.NEXT_RUNTIME === \"a2\";\nexport const d = other.env.NEXT_RUNTIME === \"a3\";\nexport const e = !process.env.NEXT_RUNTIME ? \"a6\" : \"a7\";\nexport const f = [() => 1, process.env.NEXT_RUNTIME === \"a8\"];\n",
+            "src/instrumentation.ts",
+        );
+        reparses(&tests, "src/instrumentation.ts");
+        for original in [
+            "\"web\"",
+            "!process.env.NEXT_RUNTIME",
+            "[() => 1, process.env.NEXT_RUNTIME === \"a8\"]",
+        ] {
+            assert_eq!(
+                reason(&tests, original).as_deref(),
+                Some(NEXT_RUNTIME_CONDITION),
+                "{original}"
+            );
+        }
+        for original in ["\"a1\"", "\"a2\"", "\"a3\"", "\"a6\"", "\"a7\""] {
+            assert_eq!(reason(&tests, original), None, "{original}");
+        }
     }
 
     /// Strong mode instruments in place of the probes, and only when asked.
