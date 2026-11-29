@@ -33,7 +33,7 @@ function poll(nodes) {
 }
 
 /** Runs the script against answers given poll by poll (the last repeats). */
-function wait(required, polls) {
+function wait(required, polls, target = 'https://github.com/owner/repo/pull/7') {
   const directory = mkdtempSync(join(tmpdir(), 'wait-ci-'));
   try {
     const rules = { data: { repository: { pullRequest: { baseRef: {
@@ -53,7 +53,7 @@ cat "${directory}/poll-$n.json"
     writeFileSync(join(directory, 'sleep'), '#!/bin/sh\nexit 0\n');
     chmodSync(join(directory, 'gh'), 0o755);
     chmodSync(join(directory, 'sleep'), 0o755);
-    const run = spawnSync('bash', [script, 'https://github.com/owner/repo/pull/7'], {
+    const run = spawnSync('bash', [script, target], {
       encoding: 'utf8',
       env: { ...process.env, PATH: `${directory}:${process.env.PATH}` },
       timeout: 30_000,
@@ -81,4 +81,13 @@ test('with every required status there, and none required, it decides on the fir
   assert.deepEqual([both.code, both.polls], [0, 1], both.out);
   const none = wait([], [[check('lint', 'SUCCESS')]]);
   assert.deepEqual([none.code, none.polls], [0, 1], none.out);
+});
+
+test('a number is a supercorp-ai/supercov pull request, wherever the script is started', () => {
+  const both = [status('Slow tier', 'SUCCESS'), status('Fast tier', 'SUCCESS')];
+  const number = wait(['Fast tier', 'Slow tier'], [both], '7');
+  assert.equal(number.code, 0, number.out);
+  assert.match(number.out, /^waiting on supercorp-ai\/supercov#7$/mu);
+  // A URL names its own repository.
+  assert.match(wait(['Fast tier', 'Slow tier'], [both]).out, /^waiting on owner\/repo#7$/mu);
 });
