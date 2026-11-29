@@ -114,6 +114,19 @@ export default class SupercovPlaywrightStrongReporter {
         this.timer = setInterval(() => this.writeStatus(true), 5_000);
         this.timer.unref?.();
     }
+    // What a web server or a global setup prints, outside any test, goes to
+    // the reporters: this one stands in for the project's, which would
+    // have printed it (Playwright's own prefix it, `[WebServer] `), so it
+    // passes it on. A build the server's command runs says why it failed
+    // there and nowhere else. What a test prints stays its own.
+    onStdOut(chunk, test) {
+        if (!test)
+            process.stdout.write(chunk);
+    }
+    onStdErr(chunk, test) {
+        if (!test)
+            process.stderr.write(chunk);
+    }
     onTestBegin(test) {
         if (!this.pass)
             return;

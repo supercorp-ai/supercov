@@ -217,3 +217,29 @@ test("an error outside any test is said on the command's output, and the first i
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+// What a web server or a global setup prints, outside any test, is passed
+// on to the command's output, as the project's reporters would have shown
+// it; what a test prints is not. Before, a server whose build failed said
+// why to no one.
+test("output outside any test is passed on; a test's own is not", async () => {
+  const { default: Reporter } = await import(reporter);
+  const out = [];
+  const err = [];
+  const write = { out: process.stdout.write, err: process.stderr.write };
+  process.stdout.write = (chunk) => { out.push(String(chunk)); return true; };
+  process.stderr.write = (chunk) => { err.push(String(chunk)); return true; };
+  try {
+    const one = Object.create(Reporter.prototype);
+    one.onStdOut("Type error: a build that failed\n", undefined);
+    one.onStdErr("the server's own error\n", undefined);
+    one.onStdOut("a test's own line\n", { id: "t" });
+    one.onStdErr("a test's own error\n", { id: "t" });
+  }
+  finally {
+    process.stdout.write = write.out;
+    process.stderr.write = write.err;
+  }
+  assert.deepEqual(out, ["Type error: a build that failed\n"]);
+  assert.deepEqual(err, ["the server's own error\n"]);
+});
