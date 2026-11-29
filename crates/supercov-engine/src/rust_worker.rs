@@ -2248,6 +2248,17 @@ fn exec_wrangler(
 /// tests inherit Supercov's `--cap-lints=allow`, and with it Cargo cannot
 /// learn wasm32's crate types ("output of --print=file-names missing"), even
 /// with a `warn` after it.
+/// What a test process builds the switched copy's Workers with when a
+/// strong pass serves them as the tests build them: the lints capped as the
+/// pass's own build caps them, or Supercov's switches and runtime, which
+/// compile there, fail the tests' builds and no Worker starts.
+pub(crate) fn served_rustflags() -> (String, String) {
+    (
+        "RUSTFLAGS".to_owned(),
+        worker_rustflags(&std::env::var("RUSTFLAGS").unwrap_or_default()),
+    )
+}
+
 fn worker_rustflags(inherited: &str) -> String {
     let mut kept = Vec::new();
     let mut words = inherited.split_whitespace();
