@@ -1702,10 +1702,6 @@ pub(crate) fn strong_environment(
         .collect())
 }
 
-/// The names [`strong_environment`] sets.
-pub(crate) const STRONG_ENVIRONMENT: [&str; 4] =
-    ["PATH", REAL_WRANGLER, HOOK_ENV, STRONG_WORKER_ENV];
-
 /// The configurations of the Rust Workers under `root`.
 pub(crate) fn rust_worker_configs(root: &Path) -> Vec<PathBuf> {
     worker_configs(root)
@@ -3161,7 +3157,9 @@ mod tests {
             .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>();
         assert!(
-            STRONG_ENVIRONMENT.iter().all(|name| names.contains(name)),
+            ["PATH", REAL_WRANGLER, HOOK_ENV, STRONG_WORKER_ENV]
+                .iter()
+                .all(|name| names.contains(name)),
             "{served:?}"
         );
         assert!(served.contains(&(STRONG_WORKER_ENV.to_owned(), "b1".to_owned())));

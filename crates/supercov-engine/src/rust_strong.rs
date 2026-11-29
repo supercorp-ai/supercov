@@ -518,6 +518,8 @@ fn pass(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     let worker_build = format!("{}-{nonce}", std::process::id());
+    let mut served = runner_environment.clone();
+    served.push(crate::rust_worker::served_rustflags());
     let mut switched_environment = runner_environment.clone();
     switched_environment.extend(crate::rust_worker::strong_environment(
         &root,
@@ -538,6 +540,7 @@ fn pass(
         &Workers {
             packages: worker_packages,
             build: worker_build,
+            served,
         },
         diagnostics,
         stop,
@@ -1288,6 +1291,10 @@ fn switched_build(
 struct Workers {
     packages: BTreeSet<String>,
     build: String,
+    /// What the tests are given where the Workers are served as their tests
+    /// build them: the pass's environment without Supercov's `wrangler`,
+    /// and the lints capped as the pass's own Worker build caps them.
+    served: Vec<(String, String)>,
 }
 
 /// The Workers' wasm, built from the switched copy `prepared` holds: the
@@ -1295,7 +1302,8 @@ struct Workers {
 /// switched build and are built on their own, where the Worker's own build
 /// of each fails as it would. Where none is to blame, the wasm does not
 /// build here: each Worker is served as its tests' wrangler builds it, with
-/// no mutant (`runner_environment` loses Supercov's `wrangler`), and a
+/// no mutant (`runner_environment` becomes `workers.served`: no Supercov
+/// `wrangler`, and the lints capped as the pass's build caps them), and a
 /// mutant none of them runs switched on is said not reached. Otherwise each
 /// Worker is built once for the tests, in the same target as the check;
 /// one that does not build is served the same way.
@@ -1358,10 +1366,7 @@ fn check_workers(
             diagnostics,
             "[supercov] the Workers are served as their tests build them, without the mutants ({reason})"
         );
-        runner_environment.retain(|(name, _)| {
-            name != "RUSTFLAGS" && !crate::rust_worker::STRONG_ENVIRONMENT.contains(&name.as_str())
-        });
-        runner_environment.push(crate::rust_worker::served_rustflags());
+        runner_environment.clone_from(&workers.served);
     }
     Ok(out)
 }
