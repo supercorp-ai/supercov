@@ -31576,6 +31576,130 @@ fn a_ruby_mutant_whose_tests_the_command_does_not_run_is_an_error() {
     );
 }
 
+/// A Ruby mutant whose file the pass's command never loads is an error that
+/// says so, not one "loaded before Supercov's runtime": here the strong
+/// pass is given a command that loads only calc.rb, never half.rb.
+#[cfg(unix)]
+#[test]
+fn a_ruby_file_the_pass_s_command_never_loads_is_named_so() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-strong-never-loaded");
+    project.write(
+        "lib/calc.rb",
+        "class Calc\n  def big?(n)\n    n > 10\n  end\nend\n",
+    );
+    project.write(
+        "lib/half.rb",
+        "class Half\n  def of(n)\n    n / 2\n  end\nend\n",
+    );
+    project.write(
+        "test/calc_test.rb",
+        "require 'minitest/autorun'\nrequire 'calc'\n\nclass CalcTest < Minitest::Test\n  def test_big\n    assert Calc.new.big?(20)\n    refute Calc.new.big?(3)\n  end\nend\n",
+    );
+    project.write(
+        "test/half_test.rb",
+        "require 'minitest/autorun'\nrequire 'half'\n\nclass HalfTest < Minitest::Test\n  def test_half\n    assert_equal 4, Half.new.of(8)\n  end\nend\n",
+    );
+    project.write(
+        "test/all_test.rb",
+        "require 'minitest/autorun'\nrequire_relative 'calc_test'\nrequire_relative 'half_test'\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+        .supercov(&["--", ruby.as_str(), "-Ilib", "test/all_test.rb"])
+        .succeeds();
+    let ran = project.supercov(&[
+        "runs",
+        "latest",
+        "mutants",
+        "test",
+        "--json",
+        "--",
+        ruby.as_str(),
+        "-Ilib",
+        "test/calc_test.rb",
+    ]);
+    let said = ran.stderr();
+    let strong = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "500"])
+        .json();
+    let mutants = strong["data"]["mutants"].as_array().unwrap();
+    let half = mutants
+        .iter()
+        .filter(|mutant| mutant["id"].as_str().unwrap().starts_with("lib/half.rb"))
+        .filter(|mutant| mutant["strong"]["status"].is_string())
+        .collect::<Vec<_>>();
+    assert!(!half.is_empty(), "{strong}\n{said}");
+    for mutant in half {
+        assert_eq!(mutant["strong"]["status"], "error", "{mutant}\n{said}");
+        assert_eq!(
+            mutant["strong"]["reason"], "the command never loads its file",
+            "{mutant}"
+        );
+    }
+}
+
+/// A Ruby mutant whose tests ran past their time is run again alone, first
+/// without the mutant; that run is held to the same limit, so a suite that
+/// hangs without the mutant too ends the mutant as an error instead of
+/// holding the pass. Here the test hangs on every run of the pass after its
+/// baseline's.
+#[cfg(unix)]
+#[test]
+fn a_ruby_rerun_without_the_mutant_is_held_to_its_limit() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-strong-rerun-limit");
+    project.write(
+        "lib/slow.rb",
+        "class Slow\n  def ready?\n    true\n  end\nend\n",
+    );
+    // The pass's processes carry SUPERCOV_STRONG_SWITCHES_ONLY; the run
+    // measured before it does not.
+    project.write(
+        "test/slow_test.rb",
+        "require 'minitest/autorun'\nrequire 'slow'\n\nclass SlowTest < Minitest::Test\n  def test_ready\n    if ENV['SUPERCOV_STRONG_SWITCHES_ONLY']\n      marker = File.expand_path('../seen', __dir__)\n      sleep if File.exist?(marker)\n      File.write(marker, '')\n    end\n    assert Slow.new.ready?\n  end\nend\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+        .supercov(&["--", ruby.as_str(), "-Ilib", "test/slow_test.rb"])
+        .succeeds();
+    let started = std::time::Instant::now();
+    let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+    let took = started.elapsed();
+    let said = ran.stderr();
+    let strong = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "500"])
+        .json();
+    let mutants = strong["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|mutant| mutant["strong"]["status"].is_string())
+        .collect::<Vec<_>>();
+    assert!(!mutants.is_empty(), "{strong}\n{said}");
+    for mutant in &mutants {
+        assert_eq!(mutant["strong"]["status"], "error", "{mutant}\n{said}");
+        assert_eq!(
+            mutant["strong"]["reason"],
+            "its tests ran past their time with the mutant, and did not finish without it either",
+            "{mutant}"
+        );
+    }
+    // A limit of 10 s and a little per run: the first runs side by side,
+    // then one rerun per mutant.
+    assert!(
+        took < std::time::Duration::from_secs(30 + 15 * mutants.len() as u64),
+        "{took:?} for {} mutant(s)",
+        mutants.len()
+    );
+}
+
 /// Go's strong pass: every Gremlins mutant of a module, run in test
 /// binaries built once, each mutant against the tests that ran its code.
 /// A mutant that does not compile is `unviable`; a constant Go needs as a
