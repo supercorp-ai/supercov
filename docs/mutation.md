@@ -865,9 +865,12 @@ markupsafe 3.0.3 (a C extension beside the pure Python code, every test run
 against both) and semver 3.0.4 (heavily parametrized tests and doctests),
 1,101 mutants, against the same matrix on 4-CPU GitHub-hosted Linux runners,
 2026-11-27 and 2026-11-28: every mutant the matrix detects, Supercov detects,
-with no `error`. The four Supercov detects alone end the test process as it
-runs: in markupsafe's module `__getattr__`, and in semver's `deprecated`
-decorator, applied as the modules load.
+with no `error`. Applied by hand, each of the four Supercov detects alone
+fails the suite as written, in code that runs as the modules load, which
+mutmut does not switch on. Three stop pytest before any test runs: one in
+markupsafe's module `__getattr__`, which the suite's `conftest.py` reaches as
+it imports, and two in semver's `deprecated` decorator. The fourth, also in
+that decorator, fails 136 of semver's 350 tests.
 
 The same two projects under other interpreters and launchers, each pass's
 verdicts against those under CPython 3.12 and `python -m pytest`:
