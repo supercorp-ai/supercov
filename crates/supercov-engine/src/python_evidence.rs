@@ -3137,6 +3137,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_slot_hit_on_an_id_the_run_does_not_know_is_refused() {
+        // The layout names a branch alternative the manifest has, and an id
+        // it has not; a run of slot byte 17 hits the second, and the phase
+        // is refused for it, as a reported hit of it is.
+        let source = "def f(a):\n    if a:\n        return 1\n    return 2\n";
+        let obligations = build_python_obligations("m.py", source).unwrap();
+        let alternative = obligations.manifest.branches[0].alternatives[0].id.clone();
+        let directory = temporary("py-slot-unknown-id");
+        write_transport(
+            &directory.join("main.1.token.mmap"),
+            &[
+                json!({"t":"process","v":1,"run":"run-1","pid":1,"worker":"main","python":"3.9.21","executable":"python","argv":["pytest"]}),
+                json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"tests/test_m.py::test_a","retry":0,"phase":"call"}),
+                json!({"t":"runs","ctx":1,"r":[17, 1]}),
+                json!({"t":"outcome","worker":"main","test":"tests/test_m.py::test_a","retry":0,"phase":"call","outcome":"passed","xfail":false}),
+            ],
+            0,
+        );
+        let mut layout = slot_layout();
+        layout["ids"] = json!([alternative, "nowhere-in-the-run"]);
+        fs::write(
+            directory.join("layout.json"),
+            serde_json::to_vec(&layout).unwrap(),
+        )
+        .unwrap();
+        let refused = build_python_frontend_run(
+            &obligations.manifest,
+            &directory,
+            "run-1",
+            "now",
+            0,
+            Path::new(""),
+        );
+        assert!(
+            matches!(
+                &refused,
+                Err(PythonEvidenceError::UnknownObligation(id)) if id == "nowhere-in-the-run"
+            ),
+            "{:?}",
+            refused.err()
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn a_head_byte_is_read_with_the_bytes_it_stands_for() {
         // Byte 17 (s2) heads what bytes 16 (s1) and 18 + 2*7 + 1 (a vector
         // of d) stand for: the transform left those stores out because s2's

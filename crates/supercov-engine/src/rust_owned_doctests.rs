@@ -701,10 +701,16 @@ fn run_batched(command: &mut Command, batch: &Path) -> Result<Output, RustTestRu
                     .extend_from_slice(&chunk[..read]);
             }
         });
-        while !reading.is_finished() {
+        // Once at least, and once after the output ended: a reader done
+        // before the first look still has its last request answered.
+        loop {
+            let finished = reading.is_finished();
             let text =
                 String::from_utf8_lossy(&printed.lock().expect("doctest output lock")).into_owned();
             answer_runtools(batch, &text);
+            if finished {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         errors.join().unwrap_or_default()
@@ -1229,13 +1235,12 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
                     ),
                 );
             }
-            for (name, status) in lines {
-                cases.push(DoctestCase {
-                    evidence: standalone_evidence.remove(&name),
-                    name,
-                    status,
-                });
-            }
+            // Two doctests at least: one alone is run as a single, below.
+            cases.extend(lines.into_iter().map(|(name, status)| DoctestCase {
+                evidence: standalone_evidence.remove(&name),
+                name,
+                status,
+            }));
             continue;
         };
         // The pass must have run this doctest and nothing else; the filter

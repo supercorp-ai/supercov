@@ -4471,6 +4471,8 @@ mod tests {
             without_test_names(&words("go test ./a/...")),
             without_test_names(&words("go test ./b/..."))
         );
+        // Nothing after `go test`: the command as it is.
+        assert_eq!(without_test_names(&words("go test")), words("go test"));
         assert_eq!(
             without_test_names(&words("go vet ./...")),
             words("go vet ./...")

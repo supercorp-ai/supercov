@@ -1023,6 +1023,32 @@ fn tests_affected_by_a_run_whose_recorded_source_cannot_be_read_are_refused() {
     assert!(fired_at(&said, "evidence-archive.read.read-from"), "{said}");
 }
 
+/// A run whose view is not kept and whose evidence cannot be read is refused
+/// before quality reads anything with it.
+#[test]
+fn quality_with_a_run_whose_evidence_cannot_be_read_is_refused() {
+    let project = Project::cart("quality-run-unreadable");
+    let run = project.measure(&[]);
+    // Gone if it was kept: the view is then built from the evidence.
+    let _ = std::fs::remove_file(
+        project
+            .root
+            .join(".supercov/runs")
+            .join(&run)
+            .join("run-view.json.gz"),
+    );
+    let refused = project.supercov_with(
+        &["quality", "--run", "latest"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "fs.read_from#evidence-archive.read.read-from",
+        )],
+    );
+    let said = refused.stderr();
+    assert_ne!(refused.code(), 0, "{said}");
+    assert!(fired_at(&said, "evidence-archive.read.read-from"), "{said}");
+}
+
 /// Quality snapshots are read as far as they hold: a catalog entry or finding
 /// that names no check, a file with no path, health or size, a finding one
 /// snapshot has that the other does not answer, a file not in the snapshot,
@@ -8805,7 +8831,7 @@ fn cargo_reached_in_every_form_runs_what_it_was_asked() {
     );
     project.write(
         "src/lib.rs",
-        "/// Doubles.\n///\n/// ```\n/// assert_eq!(forms::double(2), 4);\n/// ```\npub fn double(x: u32) -> u32 {\n    if cfg!(feature = \"loud\") { x * 2 } else { x + x }\n}\n",
+        "/// Doubles.\n///\n/// ```\n/// assert_eq!(forms::double(2), 4);\n/// ```\npub fn double(x: u32) -> u32 {\n    if cfg!(feature = \"loud\") { x * 2 } else { x + x }\n}\n\n#[cfg(feature = \"extra\")]\npub fn extra(x: u32) -> u32 {\n    if x > 1 { x } else { 1 }\n}\n",
     );
     project.write(
         "tests/forms.rs",
@@ -8847,6 +8873,15 @@ fn cargo_reached_in_every_form_runs_what_it_was_asked() {
     let said = format!("{}{}", doc.stdout(), doc.stderr());
     assert_eq!(doc.code(), 0, "{said}");
     assert!(said.contains("Rust coverage: 1 test"), "{said}");
+
+    // Through nextest, with no feature: no build compiled `extra`, and the
+    // branch in it leaves each test's hits as the `#[cfg]` is settled.
+    if nextest_installed() {
+        let nextest = project.supercov(&["--", "cargo", "nextest", "run"]);
+        let said = format!("{}{}", nextest.stdout(), nextest.stderr());
+        assert_eq!(nextest.code(), 0, "{said}");
+        assert!(said.contains("Rust coverage: 2 test(s)"), "{said}");
+    }
 
     // Edition 2024 merges doctests into one harness, which `-q` leaves
     // printing a mark per case and no name.
@@ -19821,6 +19856,37 @@ fn standalone_doctests_named_alike_are_each_run_alone() {
     );
 }
 
+/// Run one at a time (`--test-threads` keeps a file's doctests from one
+/// rustdoc), a doctest every word of whose name another's holds -- its
+/// line, `3)`, is in `13)` -- is isolated by a filter and a skip of the
+/// other, and each runs alone.
+#[test]
+fn a_standalone_doctest_another_s_name_holds_is_run_with_a_skip() {
+    let project = Project::empty("standalone-skip");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"w\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    let doctest = "/// ```standalone_crate\n/// assert_eq!(w::a(), 1);\n/// ```\n";
+    project.write(
+        "src/lib.rs",
+        &format!(
+            "///\n///\n{doctest}{}{doctest}pub fn a() -> u32 {{\n    1\n}}\n",
+            "///\n".repeat(7)
+        ),
+    );
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov(&["--", "cargo", "test", "-q", "--", "--test-threads=1"]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 2 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+}
+
 /// Java mutants through Maven, end to end: the run lists PIT's mutants
 /// and records their values, the strong pass runs each in the build's own
 /// test JVM against its candidates, a switch javac refuses is `unviable`
@@ -20199,6 +20265,33 @@ fn a_junit_4_parameter_named_by_its_identity_hash_decides_its_mutants() {
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
     assert_eq!(errors, Vec::<String>::new(), "{verdicts}");
+}
+
+/// A Maven build whose workspace copy cannot be listed before its tests run
+/// ends with that error: what the tests then write could not be told from
+/// what Supercov put there.
+#[test]
+fn a_jvm_workspace_that_cannot_be_listed_before_the_tests_ends_the_run() {
+    if !std::process::Command::new("mvn")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let project = Project::empty("jvm-baseline-unlisted");
+    small_maven_project(&project);
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov_with(
+        &["--", "mvn", "-q", "test"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "fs.read_dir#workspace.walk-output-files.read-dir",
+        )],
+    );
+    assert_ne!(ran.code(), 0, "{}", ran.stderr());
+    assert!(ran.stderr().contains("injected"), "{}", ran.stderr());
 }
 
 /// Code a test class runs for all its tests -- a `@BeforeAll`, a
