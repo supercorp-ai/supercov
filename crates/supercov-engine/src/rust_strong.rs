@@ -5065,11 +5065,13 @@ mod tests {
                 concat!(
                     "case \" $* \" in *\" wasm32-unknown-unknown \"*) ;; *) exec cargo \"$@\" ;; esac\n",
                     "at() {{ o=$(grep -boF \"$2\" \"$1\" | head -1 | cut -d: -f1); echo $((o + $3)); }}\n",
+                    "if [ -f \"{silent}\" ]; then echo 'no wasm today' >&2; exit 101; fi\n",
                     "if [ -f \"{broken}\" ]; then printf '{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"code\":null,\"message\":\"unplaced\",\"rendered\":\"error: unplaced\",\"spans\":[],\"children\":[]}}}}\\n'; exit 101; fi\n",
                     "if grep -qF 'on(\"src/lib.rs\", 0)' src/lib.rs; then o=$(at src/lib.rs '{prefix}' {length}); printf '{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"code\":{{\"code\":\"E0308\"}},\"message\":\"mismatched\",\"rendered\":\"error: mismatched\",\"spans\":[{{\"file_name\":\"src/lib.rs\",\"byte_start\":%s,\"byte_end\":%s}}],\"children\":[]}}}}\\n' \"$o\" \"$((o + 1))\"; exit 101; fi\n",
                     "exit 0\n",
                 ),
                 broken = root.join("broken").display(),
+                silent = root.join("silent").display(),
                 prefix = prefix,
                 length = prefix.len(),
             ),
@@ -5116,6 +5118,16 @@ mod tests {
         assert!(
             said.contains("without the mutants (they do not build for wasm: unplaced"),
             "{said}"
+        );
+        // A wasm build that fails without a compiler message (Cargo itself
+        // failed) ends the pass, with what it said.
+        std::fs::remove_file(root.join("broken")).unwrap();
+        std::fs::write(root.join("silent"), "").unwrap();
+        let mut silent = request.clone();
+        silent.results = root.join("silent.jsonl");
+        assert_eq!(
+            run_strong_rust(&silent, &mut Vec::new()),
+            Err("cargo build for wasm: no wasm today".into())
         );
         let _ = std::fs::remove_dir_all(root);
     }

@@ -53,7 +53,9 @@ const files = {
   // The same Worker, served as it was last built: what a test that starts
   // it some other way than the project's own build runs.
   'worker/wrangler.nobuild.toml': 'name = "grades-worker"\nmain = "build/worker/shim.mjs"\ncompatibility_date = "2026-10-01"\n',
-  'worker/build.sh': '#!/bin/sh\n# The Worker, as the project builds it: a dev build, which a gate builds in seconds.\nset -e\nworker-build --dev\n',
+  // GATE_FAIL_BUILD fails only the pass's own build of the Worker (in the
+  // switched target), never a build a test's wrangler starts.
+  'worker/build.sh': '#!/bin/sh\n# The Worker, as the project builds it: a dev build, which a gate builds in seconds.\nset -e\ncase "$CARGO_TARGET_DIR" in *switched-target*) [ -z "$GATE_FAIL_BUILD" ] || exit 1 ;; esac\nworker-build --dev\n',
   'worker/src/lib.rs': `use worker::*;
 
 pub fn grade(score: u32) -> &'static str {
@@ -234,6 +236,12 @@ try {
   assert.equal(measured.status, 0, `${measured.stdout}${measured.stderr}`);
   assert.doesNotMatch(measured.stderr, /not measured: [^\n]*Rust Worker/u, measured.stderr);
 
+  // Where the Workers' stand-in cannot be prepared, the pass ends saying
+  // why, and leaves every mutant for the next.
+  const unprepared = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { ...env, SUPERCOV_TEST_FAULT: 'worker-exe' }, LIMIT);
+  assert.notEqual(unprepared.status, 0, `${unprepared.stdout}${unprepared.stderr}`);
+  assert.match(unprepared.stderr, /injected fault at worker-exe/u, unprepared.stderr);
+
   const pass = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { ...env, SUPERCOV_PROGRESS_INTERVAL_MS: '20000' }, LIMIT);
   console.log(`[rust-worker-mutants] strong pass, ${took()}`);
   console.log(pass.stderr.split('\n').filter((line) => line.startsWith('[supercov]')).join('\n'));
@@ -271,6 +279,17 @@ try {
     assert.equal(mutant.strong?.status, 'no-coverage', `${said([mutant])}\n${pass.stderr}`);
     assert.match(mutant.strong?.reason ?? '', /^not-reached-mutated: /u, said([mutant]));
   }
+
+  // A Worker the pass cannot build with the mutants switched in is served
+  // as its tests build it, and the pass says so: its mutants are run again,
+  // their verdicts forgotten.
+  for (const id of readdirSync(resolve(root, '.supercov/runs'))) {
+    rmSync(resolve(root, '.supercov/runs', id, 'strong-mutation.json'), { force: true });
+  }
+  const unbuilt = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { ...env, GATE_FAIL_BUILD: '1' }, LIMIT);
+  console.log(`[rust-worker-mutants] a pass whose Worker build fails, ${took()}`);
+  assert.equal(unbuilt.status, 0, `${unbuilt.stdout}\n${unbuilt.stderr}`);
+  assert.match(unbuilt.stderr, /the Workers are served as their tests build them, without the mutants/u, unbuilt.stderr);
 
   // The project is as it was.
   const status = run(root, 'git', ['status', '--porcelain', '--untracked-files=all']).stdout;
