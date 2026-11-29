@@ -394,9 +394,11 @@ fn carried_build(build: JvmBuild, previous: &Path) -> CarriedBuild {
             .filter(|name| previous.join(name).is_dir())
             .map(PathBuf::from),
     );
-    let mut pending = vec![PathBuf::new()];
+    let mut pending = Vec::new();
     let mut sources = Vec::new();
-    while let Some(relative) = pending.pop() {
+    // The project's own directory first, then each below it the walk finds.
+    let mut relative = PathBuf::new();
+    loop {
         let directory = previous.join(&relative);
         let has_build_file = build_files
             .iter()
@@ -420,6 +422,10 @@ fn carried_build(build: JvmBuild, previous: &Path) -> CarriedBuild {
                 sources.push(relative.join(&name));
             }
         }
+        let Some(next) = pending.pop() else {
+            break;
+        };
+        relative = next;
     }
     for source in sources {
         let carried_module = owning_module(&source, previous, build_files)

@@ -5183,6 +5183,11 @@ mod tests {
             keep_unchanged_times(&root, &before)
         });
         assert!(time("a/src/lib.rs") > old);
+        // So does every file of a copy that cannot be listed.
+        crate::fault::during("fs.read_dir#rust-strong.file-times.read-dir", || {
+            keep_unchanged_times(&root, &before)
+        });
+        assert!(time("a/src/lib.rs") > old);
         keep_unchanged_times(&root, &before);
         assert_eq!(time("a/src/lib.rs"), old);
         assert!(time("b/src/lib.rs") > old);
