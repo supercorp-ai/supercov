@@ -1432,6 +1432,8 @@ pub fn run_strong_ruby(
             .display()
             .to_string(),
         "timeouts": pass.strong.timeouts_path().display().to_string(),
+        // Where each process says it evaluated its mutant (`Strong.h`).
+        "reached": format!("{}.reached", pass.strong.results.display()),
         // None unless `SUPERCOV_MUTANT_HIT_LIMIT` asks for one, which the
         // runtime reads itself: as cargo-mutants, a fork's time limit ends a
         // mutant that loops.
