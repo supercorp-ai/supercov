@@ -818,8 +818,8 @@ names it keeps the name (`({ "f": <it> })["f"]`). A mutant with nowhere to
 go, or in code the instrumenter keeps as written (a function whose source
 the program reads, a `with` body), gets no switch: `mutants.json` says
 `"unplaceable": "<reason>"` (`no-placeable-ancestor`, `function-source`,
-`with-statement`, `next-segment-config`, `next-literal-argument`), and the
-driver reports it `error`.
+`with-statement`, `next-segment-config`, `next-literal-argument`,
+`next-runtime-condition`), and the driver reports it `error`.
 
 Next.js reads some exports from a file's source without running it: a
 route's segment config (`dynamic`, `dynamicParams`, `revalidate`,
@@ -840,6 +840,18 @@ copy never built, its web server never started, and no mutant ran. The
 arguments of a call of a name imported from `next/font/*` or `next/dynamic`
 (or of a member of a namespace import of one) stay as written:
 `next-literal-argument`.
+
+And Next.js decides `process.env.NEXT_RUNTIME` as it builds each runtime's
+bundle: `if (process.env.NEXT_RUNTIME === "nodejs") { await import(...) }`
+keeps a Node.js-only module out of the edge bundle, the branch dropped
+there. An expression's switch in such a test, or around it with no
+function between them, is code the build cannot decide; the edge bundle
+takes the module in, and Turbopack fails ("Expected to find a local export
+for `__TURBOPACK__url__external__node$3a$http__`", from an AWS SDK module
+an app's instrumentation imports only under Node.js). Such a switch is not
+placed: `next-runtime-condition`. The branch's own code keeps its switches,
+and so does a function around the test, switched whole: the function it
+keeps holds the test as written.
 
 **Only what the pass runs.** A strong pass switches only the files that
 hold a mutant it runs (the plan's undecided mutants): the engine sets them
