@@ -1,0 +1,77 @@
+name: Ruby mutation A/B
+
+# Every Ruby benchmark project's strong verdicts under two builds, the one
+# before a change and the one after, mutant by mutant.
+
+on:
+  push:
+    branches: [bench/ruby-rerun-limit-ab]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.side }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - side: old
+            ref: ac75581a97d4a3371d4d95c37ef7c89fe287e5ac
+          - side: new
+            ref: c13a4c0f5d19e5d3758585b068e8f7cf7d163757
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p supercov
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supercov-${{ matrix.side }}
+          path: target/release/supercov
+
+  verdicts:
+    needs: build
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [dry-inflector, dotenv, erubi, ostruct, json_test_data]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: supercov-*
+          path: bin
+      - run: chmod +x bin/*/supercov
+      - run: benchmarks/mutation-ruby/ab.sh ${{ matrix.project }} bin/supercov-old/supercov out/old.jsonl
+      - run: benchmarks/mutation-ruby/ab.sh ${{ matrix.project }} bin/supercov-new/supercov out/new.jsonl
+      - name: Compare
+        run: |
+          ruby -rjson -e '
+            load = ->(path) { File.readlines(path).to_h { |line| m = JSON.parse(line); [m["id"], m] } }
+            old, new = load.(ARGV[0]), load.(ARGV[1])
+            puts "### #{ARGV[2]}: #{old.size} mutants before, #{new.size} after"
+            counts = ->(set) { set.values.group_by { |m| m["status"] }.transform_values(&:size).sort.to_h }
+            puts "before: #{counts.(old)}", "after:  #{counts.(new)}"
+            changed = (old.keys | new.keys).filter_map do |id|
+              a, b = old[id] || {}, new[id] || {}
+              next if a["status"] == b["status"] && a["reason"] == b["reason"]
+              "#{id}: #{a["status"]} (#{a["reason"]}) -> #{b["status"]} (#{b["reason"]})"
+            end
+            puts "changed: #{changed.size}", *changed
+          ' out/old.jsonl out/new.jsonl ${{ matrix.project }} | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ab-${{ matrix.project }}
+          path: out
