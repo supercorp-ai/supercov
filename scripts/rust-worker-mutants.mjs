@@ -53,10 +53,10 @@ const files = {
   // The same Worker, served as it was last built: what a test that starts
   // it some other way than the project's own build runs.
   'worker/wrangler.nobuild.toml': 'name = "grades-worker"\nmain = "build/worker/shim.mjs"\ncompatibility_date = "2026-10-01"\n',
-  // GATE_FAIL_BUILD fails only the pass's own build of the Worker (in the
-  // wasm check's target), never a build a test's wrangler starts (whose
-  // target is the switched build's).
-  'worker/build.sh': '#!/bin/sh\n# The Worker, as the project builds it: a dev build, which a gate builds in seconds.\nset -e\ncase "$CARGO_TARGET_DIR" in */switched-target/wasm) [ -z "$GATE_FAIL_BUILD" ] || exit 1 ;; esac\nworker-build --dev\n',
+  // GATE_FAIL_BUILD names a file: the first build that finds it missing
+  // makes it and fails. That is the pass's own build of the Worker, before
+  // any test's; the builds the tests' wrangler starts then succeed.
+  'worker/build.sh': '#!/bin/sh\n# The Worker, as the project builds it: a dev build, which a gate builds in seconds.\nset -e\nif [ -n "$GATE_FAIL_BUILD" ] && [ ! -e "$GATE_FAIL_BUILD" ]; then : > "$GATE_FAIL_BUILD"; exit 1; fi\nworker-build --dev\n',
   'worker/src/lib.rs': `use worker::*;
 
 pub fn grade(score: u32) -> &'static str {
@@ -287,7 +287,9 @@ try {
   for (const id of readdirSync(resolve(root, '.supercov/runs'))) {
     rmSync(resolve(root, '.supercov/runs', id, 'strong-mutation.json'), { force: true });
   }
-  const unbuilt = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { ...env, GATE_FAIL_BUILD: '1' }, LIMIT);
+  const once = `${root}-failed-once`;
+  const unbuilt = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { ...env, GATE_FAIL_BUILD: once }, LIMIT);
+  rmSync(once, { force: true });
   console.log(`[rust-worker-mutants] a pass whose Worker build fails, ${took()}`);
   assert.equal(unbuilt.status, 0, `${unbuilt.stdout}\n${unbuilt.stderr}`);
   assert.match(unbuilt.stderr, /the Workers are served as their tests build them, without the mutants/u, unbuilt.stderr);
