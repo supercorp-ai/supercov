@@ -2974,8 +2974,8 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// A Worker whose Cargo.toml is missing, does not parse, has no
-    /// package, or names none as a string has no package to list.
+    /// A Worker whose Cargo.toml cannot be read as text, does not parse, has
+    /// no package, or names none as a string has no package to list.
     #[test]
     fn a_worker_without_a_named_package_lists_none() {
         let root = temporary("worker-packages");
@@ -2985,7 +2985,7 @@ mod tests {
             fs::write(path, text).unwrap();
         };
         for name in [
-            "missing",
+            "unreadable",
             "broken",
             "workspace",
             "nameless",
@@ -2997,6 +2997,8 @@ mod tests {
                 "main = \"build/worker/shim.mjs\"\n[build]\ncommand = \"worker-build --release\"\n",
             );
         }
+        // Not UTF-8: there, but not text to read.
+        fs::write(root.join("unreadable/Cargo.toml"), [0xff, 0xfe]).unwrap();
         write("broken/Cargo.toml", "[package\n");
         write("workspace/Cargo.toml", "[workspace]\n");
         write("nameless/Cargo.toml", "[package]\nversion = \"0.1.0\"\n");
@@ -3288,6 +3290,70 @@ mod tests {
         stopper.join().unwrap();
         assert!(!elsewhere.exists());
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// A reach session ends without the mutant when it is told to stop,
+    /// before it asks anything or while the Worker says nothing, and when its
+    /// connection is reset: only a read that timed out is waited past.
+    #[cfg(unix)]
+    #[test]
+    fn a_reach_session_ends_at_its_stop_or_a_reset() {
+        fn session(
+            stop: Arc<AtomicBool>,
+            script: fn(&mut tungstenite::WebSocket<TcpStream>),
+        ) -> bool {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut socket = tungstenite::accept(stream).unwrap();
+                script(&mut socket);
+            });
+            let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let (mut socket, _) =
+                tungstenite::client::client(format!("ws://127.0.0.1:{port}/ws"), stream).unwrap();
+            let seen = reach_session(&mut socket, "src/lib.rs#0", &stop);
+            drop(socket);
+            server.join().unwrap();
+            seen
+        }
+        let silent = |socket: &mut tungstenite::WebSocket<TcpStream>| {
+            while socket.read().is_ok() {}
+        };
+        // Stopped before it began: nothing asked.
+        assert!(!session(Arc::new(AtomicBool::new(true)), silent));
+        // Stopped while the Worker says nothing.
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::Release);
+        });
+        assert!(!session(stop, silent));
+        stopper.join().unwrap();
+        // Reset: closed with no lingering.
+        let reset = |socket: &mut tungstenite::WebSocket<TcpStream>| {
+            use std::os::fd::AsRawFd;
+            assert_eq!(receive(socket)["method"], "Runtime.enable");
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            let set = unsafe {
+                libc::setsockopt(
+                    socket.get_ref().as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&raw const linger).cast(),
+                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(set, 0);
+        };
+        assert!(!session(Arc::new(AtomicBool::new(false)), reset));
     }
 
     /// A strong pass's copy of a configuration loads the switch module
