@@ -153,8 +153,8 @@ static RECORDINGS: LazyLock<Vec<Recording>> = LazyLock::new(|| {
 /// oldest and newest. Reading a run is the same on every platform; Linux
 /// reads every recording, and Windows and macOS, where starting a process
 /// costs ten times as much, read these.
-const ACROSS_PLATFORMS: [&str; 8] = [
-    "1.0.1", "1.2.0", "2.0.1", "3.0.5", "4.13.0", "4.14.0", "4.23.0", "4.24.8",
+const ACROSS_PLATFORMS: [&str; 10] = [
+    "1.0.1", "1.2.0", "2.0.1", "3.0.5", "4.13.0", "4.14.0", "4.23.0", "4.24.8", "4.29.19", "4.30.0",
 ];
 
 fn checked_here(recording: &Recording) -> bool {
