@@ -2163,6 +2163,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn site_facts_are_none_where_the_type_checker_cannot_say() {
+        // The helper is kept by the toolchain `go env` names: without Go
+        // there is none to ask. Skipped then, unless the job promised Go.
+        if !Command::new("go")
+            .arg("version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            assert_ne!(
+                std::env::var("SUPERCOV_REQUIRE_GO").as_deref(),
+                Ok("1"),
+                "SUPERCOV_REQUIRE_GO is set and `go` cannot run"
+            );
+            eprintln!("[go] skipped: no Go toolchain found");
+            return;
+        }
         // A file that is gone or does not parse asks nothing.
         let root = with_helper("asked", "/bin/cat");
         std::fs::write(root.join("bad.go"), "package p\n\nfunc (").unwrap();

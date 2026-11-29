@@ -1780,6 +1780,7 @@ mod tests {
     }
 
     /// Where the first copy's test packages write their evidence.
+    #[cfg(unix)]
     fn copy_evidence(root: &Path) -> PathBuf {
         let workspace = crate::workspace::copy_path(root, 1).unwrap();
         stable_evidence_directory(root, &workspace)

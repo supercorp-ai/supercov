@@ -24733,11 +24733,10 @@ fn job_runner_project(label: &str, module: &str, tests: &[(&str, &str)]) -> Proj
     project
 }
 
-/// Each mutant's strong verdict in a `mutants --json` reply, by id.
-#[cfg(unix)]
 /// Shards run one after the other against the same run, on one machine,
 /// decide every mutant between them, each its own share of the whole run:
 /// the second is not dealt from what the first left.
+#[cfg(unix)]
 #[test]
 fn shards_run_in_turn_against_one_run_decide_every_mutant() {
     let project = Project::cart("shards-in-turn");
@@ -24776,6 +24775,8 @@ fn shards_run_in_turn_against_one_run_decide_every_mutant() {
     assert_eq!(again["summary"]["ran"], 0, "{again}");
 }
 
+/// Each mutant's strong verdict in a `mutants --json` reply, by id.
+#[cfg(unix)]
 fn strong_statuses(project: &Project) -> std::collections::BTreeMap<String, String> {
     let listed = project
         .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
