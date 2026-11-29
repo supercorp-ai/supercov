@@ -142,6 +142,19 @@ module Supercov
         (@compiled || {}).key?(File.join(@root, relative))
       end
 
+      # Whether a file the pass switches was required at all, switched or
+      # not: one never compiled with its switches either was loaded before
+      # this runtime or the command never loads it.
+      def loaded?(relative)
+        path = File.join(@root, relative)
+        real = begin
+          File.realpath(path)
+        rescue SystemCallError
+          path
+        end
+        $LOADED_FEATURES.any? { |feature| feature == path || feature == real }
+      end
+
       def note_timeout
         path = @plan && @plan["timeouts"]
         return unless path
@@ -377,7 +390,13 @@ module Supercov
         queue = @plan["mutants"].select do |mutant|
           next true if Strong.compiled?(mutant["file"])
 
-          write(mutant, "error", nil, 0, 0, "its file was loaded before Supercov's runtime, without its switches")
+          reason =
+            if Strong.loaded?(mutant["file"])
+              "its file was loaded before Supercov's runtime, without its switches"
+            else
+              "the command never loads its file"
+            end
+          write(mutant, "error", nil, 0, 0, reason)
           false
         end
         @queue = queue.map { |mutant| { kind: :mutant, mutant: mutant } }
@@ -430,11 +449,18 @@ module Supercov
         mutant = job[:mutant]
         ids = job[:ids]
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        without = run_isolated(-1, ids, nil, all: true)
+        # Held to the limit the mutant's own run had, from the baseline, as
+        # JavaScript's and Go's are: a suite that hangs without the mutant
+        # too would otherwise hold the pass.
+        without = run_isolated(-1, ids, job[:limit], all: true)
         return if stopped?
 
         seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-        unless without && without[:failed].empty?
+        unless without
+          write(mutant, "error", nil, ids.size, 0, "its tests ran past their time with the mutant, and did not finish without it either")
+          return
+        end
+        unless without[:failed].empty?
           write(mutant, "error", nil, ids.size, 0, "its tests ran past their time with the mutant, and did not pass without it when run again")
           return
         end
