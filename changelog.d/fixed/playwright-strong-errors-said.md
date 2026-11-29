@@ -1,1 +1,0 @@
-- A Playwright strong pass now prints each error its command reports outside any test, such as a web server that would not start or a global setup that threw, as Playwright's own reporter would. The strong reporter used to keep only the first one's opening words, where the pass's judge reads them, so a pass whose server never started showed nothing of why.
