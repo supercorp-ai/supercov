@@ -3287,6 +3287,9 @@ mod tests {
         watch_reach(unused, named, &elsewhere, &stop);
         stopper.join().unwrap();
         assert!(!elsewhere.exists());
+        // Stopped before it began: it connects to nothing.
+        watch_reach(unused, named, &elsewhere, &AtomicBool::new(true));
+        assert!(!elsewhere.exists());
         let _ = fs::remove_dir_all(root);
     }
 
