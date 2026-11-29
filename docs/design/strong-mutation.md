@@ -818,7 +818,8 @@ names it keeps the name (`({ "f": <it> })["f"]`). A mutant with nowhere to
 go, or in code the instrumenter keeps as written (a function whose source
 the program reads, a `with` body), gets no switch: `mutants.json` says
 `"unplaceable": "<reason>"` (`no-placeable-ancestor`, `function-source`,
-`with-statement`, `next-segment-config`), and the driver reports it `error`.
+`with-statement`, `next-segment-config`, `next-literal-argument`), and the
+driver reports it `error`.
 
 Next.js reads some exports from a file's source without running it: a
 route's segment config (`dynamic`, `dynamicParams`, `revalidate`,
@@ -828,6 +829,17 @@ under `pages/`. A switch there is code where Next.js wants a literal, and
 `next build` refuses it ("needs to be a static string"), so their values
 (outside a function) stay as written: `next-segment-config`. StrykerJS has
 no ignorer for them.
+
+Next.js also compiles two kinds of call from their arguments as written: a
+`next/font` loader's (`Inter({ subsets: ["latin"], display: "swap" })`) and
+`next/dynamic`'s (`dynamic(() => import("./a"), { ssr: false })`). A switch
+in such an argument fails the build ("Font loader values must be explicitly
+written literals", "next/dynamic options must be an object literal"), and
+with it every round of the pass: on a Next.js 16 (Turbopack) app the strong
+copy never built, its web server never started, and no mutant ran. The
+arguments of a call of a name imported from `next/font/*` or `next/dynamic`
+(or of a member of a namespace import of one) stay as written:
+`next-literal-argument`.
 
 **Only what the pass runs.** A strong pass switches only the files that
 hold a mutant it runs (the plan's undecided mutants): the engine sets them

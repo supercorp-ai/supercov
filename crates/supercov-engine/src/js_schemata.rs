@@ -74,6 +74,37 @@ pub(crate) const FUNCTION_SOURCE: &str = "function-source";
 pub(crate) const WITH_STATEMENT: &str = "with-statement";
 pub(crate) const NODE_NOT_FOUND: &str = "node-not-found";
 pub(crate) const NEXT_SEGMENT_CONFIG: &str = "next-segment-config";
+pub(crate) const NEXT_LITERAL_ARGUMENT: &str = "next-literal-argument";
+
+/// The modules whose calls Next.js compiles from their arguments as written:
+/// a `next/font` loader (`Inter({ subsets: ["latin"] })`) and `next/dynamic`
+/// (`dynamic(() => import("./a"), { ssr: false })`). A switch in such an
+/// argument is code where the build wants a literal, and it refuses the
+/// file ("Font loader values must be explicitly written literals", "next/dynamic
+/// options must be an object literal"), so a strong pass's whole build fails.
+/// Their arguments stay as written, and the mutants in them are listed as
+/// unplaceable, as the segment config's are.
+fn next_literal_module(source: &str) -> bool {
+    source == "next/dynamic" || source.starts_with("next/font/")
+}
+
+/// The names `program` imports from a module whose calls Next.js compiles
+/// from their arguments as written.
+fn next_literal_callees(program: &oxc_ast::ast::Program<'_>) -> HashSet<String> {
+    let mut names = HashSet::default();
+    for statement in &program.body {
+        let Statement::ImportDeclaration(declaration) = statement else {
+            continue;
+        };
+        if !next_literal_module(declaration.source.value.as_str()) {
+            continue;
+        }
+        for specifier in declaration.specifiers.iter().flatten() {
+            names.insert(specifier.local().name.to_string());
+        }
+    }
+    names
+}
 
 /// The exports Next.js reads from a route's source without running it (its
 /// route segment config, and a middleware's or a Pages API route's
@@ -381,6 +412,9 @@ struct Planner<'p, 'a> {
     kept: &'p HashSet<(u32, u32)>,
     /// Exported names whose values Next.js reads without running them.
     static_exports: &'p [&'static str],
+    /// The local names of `next/font` loaders and `next/dynamic`, and of a
+    /// namespace import of either.
+    literal_callees: &'p HashSet<String>,
     stack: Vec<AstKind<'a>>,
     plans: Vec<Option<MutantPlan>>,
 }
@@ -645,10 +679,43 @@ impl<'a> Planner<'_, 'a> {
         })
     }
 
+    /// Whether the node at `index` is in an argument of a call Next.js
+    /// compiles from its arguments as written (`next_literal_module`).
+    fn in_literal_call(&self, index: usize) -> bool {
+        if self.literal_callees.is_empty() {
+            return false;
+        }
+        let span = self.stack[index].span();
+        self.stack[..index].iter().any(|ancestor| {
+            let AstKind::CallExpression(call) = ancestor else {
+                return false;
+            };
+            let callee = match call.callee.get_inner_expression() {
+                Expression::Identifier(identifier) => Some(identifier.name.as_str()),
+                Expression::StaticMemberExpression(member) => match &member.object {
+                    Expression::Identifier(identifier) => Some(identifier.name.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            callee.is_some_and(|name| self.literal_callees.contains(name))
+                && call
+                    .arguments
+                    .iter()
+                    .any(|argument| argument.span().contains_inclusive(span))
+        })
+    }
+
     fn plan(&self, index: usize) -> MutantPlan {
         if self.in_static_export(index) {
             return MutantPlan {
                 placement: Err(NEXT_SEGMENT_CONFIG),
+                is_static: !self.in_function(index),
+            };
+        }
+        if self.in_literal_call(index) {
+            return MutantPlan {
+                placement: Err(NEXT_LITERAL_ARGUMENT),
                 is_static: !self.in_function(index),
             };
         }
@@ -737,6 +804,7 @@ fn plans<'a>(
     kept: &HashSet<(u32, u32)>,
 ) -> Vec<MutantPlan> {
     let static_exports = next_static_exports(file);
+    let literal_callees = next_literal_callees(program);
     let mut slots = Slots::default();
     slots.visit_program(program);
     let mut pending = HashMap::<(u32, u32), Vec<usize>>::default();
@@ -753,6 +821,7 @@ fn plans<'a>(
         slots,
         kept,
         static_exports: &static_exports,
+        literal_callees: &literal_callees,
         stack: Vec::new(),
         plans: vec![None; mutants.len()],
     };
@@ -2144,6 +2213,58 @@ mod tests {
             Some(NEXT_SEGMENT_CONFIG)
         );
         assert!(proxy.code.contains("matcher: [\"/a\"]"), "{}", proxy.code);
+    }
+
+    /// The arguments of a `next/font` loader's call and of `next/dynamic`'s
+    /// stay as written: Next.js compiles those calls from their literals and
+    /// refuses a switch there, failing the whole build. Their mutants are
+    /// unplaceable; the same values elsewhere keep their switches.
+    #[test]
+    fn next_literal_arguments_keep_their_values() {
+        let reason = |output: &CandidateOutput, original: &str| {
+            output
+                .mutants
+                .iter()
+                .find(|mutant| mutant.original == original)
+                .unwrap_or_else(|| panic!("{original}: {:#?}", output.mutants))
+                .unplaceable
+                .clone()
+        };
+        let layout = strong(
+            "import { Inter } from \"next/font/google\";\nimport localFont from \"next/font/local\";\nimport * as fonts from \"next/font/google\";\nimport dynamic from \"next/dynamic\";\nconst inter = Inter({ subsets: [\"latin\"], display: \"swap\" });\nconst brand = localFont({ src: \"./brand.woff2\" });\nconst mono = fonts.Roboto_Mono({ weight: \"400\" });\nconst Admin = dynamic(() => import(\"./admin\"), { ssr: false });\nconst other = make({ display: \"block\" });\n",
+            "app/layout.tsx",
+        );
+        reparses(&layout, "app/layout.tsx");
+        assert!(
+            layout.code.contains("display: \"swap\"")
+                && layout.code.contains("src: \"./brand.woff2\"")
+                && layout.code.contains("weight: \"400\"")
+                && layout.code.contains("ssr: false"),
+            "{}",
+            layout.code
+        );
+        for original in [
+            "\"swap\"",
+            "[\"latin\"]",
+            "\"./brand.woff2\"",
+            "\"400\"",
+            "false",
+        ] {
+            assert_eq!(
+                reason(&layout, original).as_deref(),
+                Some(NEXT_LITERAL_ARGUMENT),
+                "{original}"
+            );
+        }
+        // A call of something else keeps its switches.
+        assert_eq!(reason(&layout, "\"block\""), None);
+        // Without the imports, the same calls are the module's own.
+        let plain = strong(
+            "const inter = Inter({ display: \"swap\" });\nconst Admin = dynamic(() => load(), { ssr: false });\n",
+            "app/layout.tsx",
+        );
+        assert_eq!(reason(&plain, "\"swap\""), None);
+        assert_eq!(reason(&plain, "false"), None);
     }
 
     /// Strong mode instruments in place of the probes, and only when asked.
