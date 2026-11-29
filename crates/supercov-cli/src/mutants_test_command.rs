@@ -558,18 +558,17 @@ fn test_command_of(run: &StoredRun) -> Result<Vec<String>, String> {
     match (commands.len(), unfiltered.len()) {
         (1, _) => Ok(commands.remove(0)),
         (_, 1) => Ok(unfiltered.into_iter().next().unwrap_or_default()),
-        _ => python_selections(&unfiltered_commands).ok_or_else(|| {
-            format!(
-                "run {} is a merged run, and the runs it was merged from do not share one test command ({}): give the one its mutants run under after --, as supercov runs {} mutants test -- <test command>",
-                run.id,
-                commands
-                    .iter()
-                    .map(|command| command.join(" "))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                run.id
-            )
-        }),
+        _ if let Some(command) = python_selections(&unfiltered_commands) => Ok(command),
+        _ => Err(format!(
+            "run {} is a merged run, and the runs it was merged from do not share one test command ({}): give the one its mutants run under after --, as supercov runs {} mutants test -- <test command>",
+            run.id,
+            commands
+                .iter()
+                .map(|command| command.join(" "))
+                .collect::<Vec<_>>()
+                .join("; "),
+            run.id
+        )),
     }
 }
 
