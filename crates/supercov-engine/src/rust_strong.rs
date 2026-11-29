@@ -5039,9 +5039,10 @@ mod tests {
                 ("src/lib.rs", "pub fn one(v: u32) -> u32 {\n    v + 1\n}\n"),
                 (
                     "tests/t.rs",
-                    // What a test's own builds would get: written where the
-                    // pass's copy (`.supercov/strong/rust/switched`) is not.
-                    "#[test] fn one() { let _ = std::fs::write(\"../../../../rustflags.txt\", std::env::var(\"RUSTFLAGS\").unwrap_or_default()); assert_eq!(fixture::one(1), 2); }\n",
+                    // What a test's own builds would get, by the copy it ran
+                    // in (`.supercov/strong/rust/switched` or `plain`):
+                    // written where the copies are not.
+                    "#[test] fn one() { let copy = std::env::current_dir().unwrap(); let _ = std::fs::write(format!(\"../../../../rustflags-{}.txt\", copy.file_name().unwrap().to_string_lossy()), std::env::var(\"RUSTFLAGS\").unwrap_or_default()); assert_eq!(fixture::one(1), 2); }\n",
                 ),
                 (
                     "wrangler.toml",
@@ -5116,7 +5117,8 @@ mod tests {
             ),
             "{said}"
         );
-        let flags = std::fs::read_to_string(root.join("rustflags.txt")).unwrap_or_default();
+        let flags =
+            std::fs::read_to_string(root.join("rustflags-switched.txt")).unwrap_or_default();
         assert!(
             flags.ends_with("--cap-lints=warn -A unused_parens"),
             "{flags:?}"
