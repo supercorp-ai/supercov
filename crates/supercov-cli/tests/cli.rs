@@ -27575,7 +27575,7 @@ fn a_playwright_mutant_runs_its_first_tier_before_the_rest() {
     project.write(
         "playwright.config.js",
         &format!(
-            "export default {{\n  testDir: \"tests\",\n  workers: 2,\n  reporter: \"line\",\n  use: {{ baseURL: \"http://127.0.0.1:{port}\" }},\n  webServer: {{ command: \"node support/server.js\", url: \"http://127.0.0.1:{port}/health\", reuseExistingServer: false, timeout: 20000, env: {{ PORT: \"{port}\" }} }},\n}};\n"
+            "const port = process.env.TIER_PORT ?? \"{port}\";\nexport default {{\n  testDir: \"tests\",\n  workers: 2,\n  reporter: \"line\",\n  use: {{ baseURL: `http://127.0.0.1:${{port}}` }},\n  webServer: {{ command: \"node support/server.js\", url: `http://127.0.0.1:${{port}}/health`, reuseExistingServer: false, timeout: 20000, env: {{ PORT: port }} }},\n}};\n"
         ),
     );
     // 33 quick tests that load the page, and a slow one that reads the flag.
@@ -27738,15 +27738,32 @@ fn a_playwright_mutant_runs_its_first_tier_before_the_rest() {
         said.contains("  survived so far 1: lived through a first tier (32 candidates or 60 s of their tests' time, whichever comes first)"),
         "{said}"
     );
-    // The next pass runs the rest alone, and it survives with all 34, once
-    // the web server the stopped pass started has ended.
-    for _ in 0..100 {
-        if std::net::TcpListener::bind(("127.0.0.1", port.number())).is_ok() {
-            break;
+    // The web server the stopped pass started ends. Under self-coverage on a
+    // loaded runner it still held its port past the 20 s this test waited,
+    // the next pass's servers could not start, and the mutant whose rest
+    // never ran was rightly an `error`, not the `survived` asserted below.
+    // A server the stop leaves running for good fails here, as what it is.
+    let freed = (0..300).any(|_| {
+        let free = std::net::TcpListener::bind(("127.0.0.1", port.number())).is_ok();
+        if !free {
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    let out = project.supercov_with(&["runs", "latest", "mutants", "test", "--json"], &[roots]);
+        free
+    });
+    assert!(
+        freed,
+        "the stopped pass's web server still holds port {} after 60 s\n{said}",
+        port.number()
+    );
+    // The next pass runs the rest alone, and it survives with all 34. Its
+    // servers have a port of their own, so that what it decides does not
+    // hang on when the stopped pass's server let go of its own.
+    let next_port = common::free_port();
+    let next_port_number = next_port.number().to_string();
+    let out = project.supercov_with(
+        &["runs", "latest", "mutants", "test", "--json"],
+        &[roots, ("TIER_PORT", next_port_number.as_str())],
+    );
     let reply = out.json();
     assert_eq!(reply["resumed"]["mutants"], 1, "{reply}");
     let verdicts = listed();
