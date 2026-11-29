@@ -8831,7 +8831,7 @@ fn cargo_reached_in_every_form_runs_what_it_was_asked() {
     );
     project.write(
         "src/lib.rs",
-        "/// Doubles.\n///\n/// ```\n/// assert_eq!(forms::double(2), 4);\n/// ```\npub fn double(x: u32) -> u32 {\n    if cfg!(feature = \"loud\") { x * 2 } else { x + x }\n}\n",
+        "/// Doubles.\n///\n/// ```\n/// assert_eq!(forms::double(2), 4);\n/// ```\npub fn double(x: u32) -> u32 {\n    if cfg!(feature = \"loud\") { x * 2 } else { x + x }\n}\n\n#[cfg(feature = \"extra\")]\npub fn extra(x: u32) -> u32 {\n    if x > 1 { x } else { 1 }\n}\n",
     );
     project.write(
         "tests/forms.rs",
@@ -8874,8 +8874,8 @@ fn cargo_reached_in_every_form_runs_what_it_was_asked() {
     assert_eq!(doc.code(), 0, "{said}");
     assert!(said.contains("Rust coverage: 1 test"), "{said}");
 
-    // Through nextest: `cfg!(feature = "loud")`, false in every build, is
-    // settled, and the branch it can never take leaves each test's hits.
+    // Through nextest, with no feature: no build compiled `extra`, and the
+    // branch in it leaves each test's hits as the `#[cfg]` is settled.
     if nextest_installed() {
         let nextest = project.supercov(&["--", "cargo", "nextest", "run"]);
         let said = format!("{}{}", nextest.stdout(), nextest.stderr());
