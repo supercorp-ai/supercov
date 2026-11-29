@@ -58,6 +58,10 @@ export default {
     command: 'NODE_ENV=test npx next build && npx next start --port 3002',
     timeout: 900_000,
     gracefulShutdown: { signal: 'SIGTERM', timeout: 10_000 },
+    // What the build and the server print, in the command's output: a
+    // build that fails says why there.
+    stdout: 'pipe',
+    stderr: 'pipe',
   },
 };
 `);
