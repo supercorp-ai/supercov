@@ -1023,6 +1023,32 @@ fn tests_affected_by_a_run_whose_recorded_source_cannot_be_read_are_refused() {
     assert!(fired_at(&said, "evidence-archive.read.read-from"), "{said}");
 }
 
+/// A run whose view is not kept and whose evidence cannot be read is refused
+/// before quality reads anything with it.
+#[test]
+fn quality_with_a_run_whose_evidence_cannot_be_read_is_refused() {
+    let project = Project::cart("quality-run-unreadable");
+    let run = project.measure(&[]);
+    // Gone if it was kept: the view is then built from the evidence.
+    let _ = std::fs::remove_file(
+        project
+            .root
+            .join(".supercov/runs")
+            .join(&run)
+            .join("run-view.json.gz"),
+    );
+    let refused = project.supercov_with(
+        &["quality", "--run", "latest"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "fs.read_from#evidence-archive.read.read-from",
+        )],
+    );
+    let said = refused.stderr();
+    assert_ne!(refused.code(), 0, "{said}");
+    assert!(fired_at(&said, "evidence-archive.read.read-from"), "{said}");
+}
+
 /// Quality snapshots are read as far as they hold: a catalog entry or finding
 /// that names no check, a file with no path, health or size, a finding one
 /// snapshot has that the other does not answer, a file not in the snapshot,
@@ -8847,6 +8873,15 @@ fn cargo_reached_in_every_form_runs_what_it_was_asked() {
     let said = format!("{}{}", doc.stdout(), doc.stderr());
     assert_eq!(doc.code(), 0, "{said}");
     assert!(said.contains("Rust coverage: 1 test"), "{said}");
+
+    // Through nextest: `cfg!(feature = "loud")`, false in every build, is
+    // settled, and the branch it can never take leaves each test's hits.
+    if nextest_installed() {
+        let nextest = project.supercov(&["--", "cargo", "nextest", "run"]);
+        let said = format!("{}{}", nextest.stdout(), nextest.stderr());
+        assert_eq!(nextest.code(), 0, "{said}");
+        assert!(said.contains("Rust coverage: 2 test(s)"), "{said}");
+    }
 
     // Edition 2024 merges doctests into one harness, which `-q` leaves
     // printing a mark per case and no name.
