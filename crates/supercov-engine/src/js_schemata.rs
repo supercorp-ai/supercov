@@ -75,6 +75,98 @@ pub(crate) const WITH_STATEMENT: &str = "with-statement";
 pub(crate) const NODE_NOT_FOUND: &str = "node-not-found";
 pub(crate) const NEXT_SEGMENT_CONFIG: &str = "next-segment-config";
 pub(crate) const NEXT_LITERAL_ARGUMENT: &str = "next-literal-argument";
+pub(crate) const NEXT_RUNTIME_CONDITION: &str = "next-runtime-condition";
+
+/// Whether `expression` is `process.env.NEXT_RUNTIME`, which Next.js
+/// replaces with the runtime's name as it builds each runtime's bundle.
+fn is_next_runtime(expression: &Expression<'_>) -> bool {
+    let Expression::StaticMemberExpression(read) = expression.get_inner_expression() else {
+        return false;
+    };
+    if read.property.name != "NEXT_RUNTIME" {
+        return false;
+    }
+    let Expression::StaticMemberExpression(env) = read.object.get_inner_expression() else {
+        return false;
+    };
+    env.property.name == "env"
+        && matches!(env.object.get_inner_expression(), Expression::Identifier(process) if process.name == "process")
+}
+
+/// The spans of the tests of `process.env.NEXT_RUNTIME` in a program (a
+/// comparison with it, or the read alone), which Next.js decides as it
+/// builds: `if (process.env.NEXT_RUNTIME === "nodejs") { await import(...) }`
+/// keeps a Node.js-only module out of the edge bundle, the branch dropped
+/// there. A switch in or around such a test is code the build cannot decide:
+/// the edge bundle takes in the Node.js-only module, and the build fails (a
+/// Turbopack internal error on a `node:http` import, on a Next.js 16 app's
+/// instrumentation). Such a switch is not placed (`next-runtime-condition`).
+#[derive(Default)]
+struct NextRuntimeTests {
+    spans: Vec<Span>,
+    /// Every function's span: a switch on a function whose body holds such
+    /// a test keeps the test as written in the function it keeps.
+    functions: Vec<Span>,
+}
+
+impl NextRuntimeTests {
+    /// Whether a switch on the expression at `span` would make a test of the
+    /// runtime one the build cannot decide: the switch is in the test, or
+    /// around it with no function between them.
+    fn unsettled_by(&self, span: Span) -> bool {
+        self.spans.iter().any(|test| {
+            let overlaps = test.start < span.end && span.start < test.end;
+            let around = span.start <= test.start && test.end <= span.end;
+            let behind_function = self.functions.iter().any(|function| {
+                span.start <= function.start
+                    && function.end <= span.end
+                    && function.start <= test.start
+                    && test.end <= function.end
+            });
+            overlaps && !(around && behind_function)
+        })
+    }
+}
+
+impl<'a> Visit<'a> for NextRuntimeTests {
+    fn visit_function(
+        &mut self,
+        function: &oxc_ast::ast::Function<'a>,
+        flags: oxc_syntax::scope::ScopeFlags,
+    ) {
+        self.functions.push(function.span);
+        walk::walk_function(self, function, flags);
+    }
+
+    fn visit_arrow_function_expression(
+        &mut self,
+        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
+        self.functions.push(arrow.span);
+        walk::walk_arrow_function_expression(self, arrow);
+    }
+
+    fn visit_binary_expression(&mut self, expression: &oxc_ast::ast::BinaryExpression<'a>) {
+        if is_next_runtime(&expression.left) || is_next_runtime(&expression.right) {
+            self.spans.push(expression.span);
+        }
+        walk::walk_binary_expression(self, expression);
+    }
+
+    fn visit_static_member_expression(
+        &mut self,
+        expression: &oxc_ast::ast::StaticMemberExpression<'a>,
+    ) {
+        if expression.property.name == "NEXT_RUNTIME"
+            && matches!(&expression.object, Expression::StaticMemberExpression(env)
+                if env.property.name == "env"
+                    && matches!(env.object.get_inner_expression(), Expression::Identifier(process) if process.name == "process"))
+        {
+            self.spans.push(expression.span);
+        }
+        walk::walk_static_member_expression(self, expression);
+    }
+}
 
 /// The modules whose calls Next.js compiles from their arguments as written:
 /// a `next/font` loader (`Inter({ subsets: ["latin"] })`) and `next/dynamic`
@@ -415,6 +507,8 @@ struct Planner<'p, 'a> {
     /// The local names of `next/font` loaders and `next/dynamic`, and of a
     /// namespace import of either.
     literal_callees: &'p HashSet<String>,
+    /// The tests of `process.env.NEXT_RUNTIME` Next.js decides as it builds.
+    runtime_tests: &'p NextRuntimeTests,
     stack: Vec<AstKind<'a>>,
     plans: Vec<Option<MutantPlan>>,
 }
@@ -741,6 +835,17 @@ impl<'a> Planner<'_, 'a> {
         let found = (0..=index)
             .rev()
             .find_map(|candidate| self.placeable(candidate).map(|kind| (candidate, kind)));
+        // An expression's switch in or around a test of the Next.js
+        // runtime: the build could not decide it.
+        if let Some((at, PlaceKind::Expression)) = found {
+            let span = self.stack[at].span();
+            if self.runtime_tests.unsettled_by(span) {
+                return MutantPlan {
+                    placement: Err(NEXT_RUNTIME_CONDITION),
+                    is_static: !self.in_function(at),
+                };
+            }
+        }
         match found {
             Some((at, kind)) => {
                 let span = self.stack[at].span();
@@ -805,6 +910,8 @@ fn plans<'a>(
 ) -> Vec<MutantPlan> {
     let static_exports = next_static_exports(file);
     let literal_callees = next_literal_callees(program);
+    let mut runtime_tests = NextRuntimeTests::default();
+    runtime_tests.visit_program(program);
     let mut slots = Slots::default();
     slots.visit_program(program);
     let mut pending = HashMap::<(u32, u32), Vec<usize>>::default();
@@ -822,6 +929,7 @@ fn plans<'a>(
         kept,
         static_exports: &static_exports,
         literal_callees: &literal_callees,
+        runtime_tests: &runtime_tests,
         stack: Vec::new(),
         plans: vec![None; mutants.len()],
     };
@@ -2265,6 +2373,59 @@ mod tests {
         );
         assert_eq!(reason(&plain, "\"swap\""), None);
         assert_eq!(reason(&plain, "false"), None);
+    }
+
+    /// A test of `process.env.NEXT_RUNTIME` stays as Next.js decides it at
+    /// build time: no switch in it or around it in its function, so the
+    /// edge bundle still drops the branch that imports a Node.js-only
+    /// module. The branch's own code, and a function around it switched
+    /// whole, keep their switches.
+    #[test]
+    fn next_runtime_tests_stay_decidable() {
+        let reason = |output: &CandidateOutput, original: &str| {
+            output
+                .mutants
+                .iter()
+                .find(|mutant| mutant.original == original)
+                .unwrap_or_else(|| panic!("{original}: {:#?}", output.mutants))
+                .unplaceable
+                .clone()
+        };
+        let instrumentation = strong(
+            "export async function register() {\n  if (process.env.NEXT_RUNTIME === \"nodejs\") {\n    await import(\"./node-only\");\n    track(1 + 2);\n  }\n}\nexport const onEdge = () => process.env.NEXT_RUNTIME !== \"edge\" && ready();\nconst mode = process.env.MODE === \"x\";\n",
+            "src/instrumentation.ts",
+        );
+        reparses(&instrumentation, "src/instrumentation.ts");
+        assert!(
+            instrumentation
+                .code
+                .contains("if (process.env.NEXT_RUNTIME === \"nodejs\")"),
+            "{}",
+            instrumentation.code
+        );
+        for original in [
+            "\"nodejs\"",
+            "process.env.NEXT_RUNTIME === \"nodejs\"",
+            "\"edge\"",
+            "process.env.NEXT_RUNTIME !== \"edge\" && ready()",
+        ] {
+            assert_eq!(
+                reason(&instrumentation, original).as_deref(),
+                Some(NEXT_RUNTIME_CONDITION),
+                "{original}"
+            );
+        }
+        // The branch's own code, a function around a test switched whole,
+        // and another variable's test keep their switches.
+        assert_eq!(reason(&instrumentation, "1 + 2"), None);
+        assert_eq!(
+            reason(
+                &instrumentation,
+                "() => process.env.NEXT_RUNTIME !== \"edge\" && ready()"
+            ),
+            None
+        );
+        assert_eq!(reason(&instrumentation, "\"x\""), None);
     }
 
     /// Strong mode instruments in place of the probes, and only when asked.
