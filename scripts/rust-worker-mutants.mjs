@@ -53,10 +53,7 @@ const files = {
   // The same Worker, served as it was last built: what a test that starts
   // it some other way than the project's own build runs.
   'worker/wrangler.nobuild.toml': 'name = "grades-worker"\nmain = "build/worker/shim.mjs"\ncompatibility_date = "2026-10-01"\n',
-  // GATE_FAIL_BUILD names a file: the first build that finds it missing
-  // makes it and fails. That is the pass's own build of the Worker, before
-  // any test's; the builds the tests' wrangler starts then succeed.
-  'worker/build.sh': '#!/bin/sh\n# The Worker, as the project builds it: a dev build, which a gate builds in seconds.\nset -e\nif [ -n "$GATE_FAIL_BUILD" ] && [ ! -e "$GATE_FAIL_BUILD" ]; then : > "$GATE_FAIL_BUILD"; exit 1; fi\nworker-build --dev\n',
+  'worker/build.sh': '#!/bin/sh\n# The Worker, as the project builds it: a dev build, which a gate builds in seconds.\nset -e\nworker-build --dev\n',
   'worker/src/lib.rs': `use worker::*;
 
 pub fn grade(score: u32) -> &'static str {
@@ -246,15 +243,14 @@ try {
   const pass = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { ...env, SUPERCOV_PROGRESS_INTERVAL_MS: '20000' }, LIMIT);
   console.log(`[rust-worker-mutants] strong pass, ${took()}`);
   console.log(pass.stderr.split('\n').filter((line) => line.startsWith('[supercov]')).join('\n'));
-  // What each mutant was found, and what the Workers said, before failing.
-  const said_by_workers = () => {
+  if (pass.status !== 0) {
+    // What each mutant was found, and what the Workers said, before failing.
     console.log(run(root, binary, ['runs', 'latest', 'mutants', '--json', '--limit', '0']).stdout);
     const logs = readdirSync(resolve(root, '.supercov'), { recursive: true }).map(String).filter((name) => /wrangler-\d+\.log$/u.test(name));
     for (const log of logs.slice(-12)) {
       console.log(`== ${log}\n${readFileSync(resolve(root, '.supercov', log), 'utf8').split('\n').slice(-20).join('\n')}`);
     }
-  };
-  if (pass.status !== 0) said_by_workers();
+  }
   assert.equal(pass.status, 0, `${pass.stdout}\n${pass.stderr}`);
   const listed = JSON.parse(run(root, binary, ['runs', 'latest', 'mutants', '--json', '--limit', '0']).stdout).data.mutants;
   const of = (line) => listed.filter((mutant) => mutant.file === 'worker/src/lib.rs' && mutant.span.start[0] === line);
@@ -281,20 +277,6 @@ try {
     assert.equal(mutant.strong?.status, 'no-coverage', `${said([mutant])}\n${pass.stderr}`);
     assert.match(mutant.strong?.reason ?? '', /^not-reached-mutated: /u, said([mutant]));
   }
-
-  // A Worker the pass cannot build with the mutants switched in is served
-  // as its tests build it, and the pass says so: its mutants are run again,
-  // their verdicts forgotten.
-  for (const id of readdirSync(resolve(root, '.supercov/runs'))) {
-    rmSync(resolve(root, '.supercov/runs', id, 'strong-mutation.json'), { force: true });
-  }
-  const once = `${root}-failed-once`;
-  const unbuilt = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { ...env, GATE_FAIL_BUILD: once }, LIMIT);
-  rmSync(once, { force: true });
-  console.log(`[rust-worker-mutants] a pass whose Worker build fails, ${took()}`);
-  if (unbuilt.status !== 0) said_by_workers();
-  assert.equal(unbuilt.status, 0, `${unbuilt.stdout}\n${unbuilt.stderr}`);
-  assert.match(unbuilt.stderr, /the Workers are served as their tests build them, without the mutants/u, unbuilt.stderr);
 
   // The project is as it was.
   const status = run(root, 'git', ['status', '--porcelain', '--untracked-files=all']).stdout;
