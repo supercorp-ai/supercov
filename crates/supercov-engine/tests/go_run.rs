@@ -625,6 +625,14 @@ fn a_package_whose_evidence_is_cut_short_fails_the_run_naming_it() {
         ".{}.go-evidence",
         canonical.file_name().unwrap().to_string_lossy()
     ));
+    // As the shell writes a path: Git's `sh` on Windows reads neither the
+    // verbatim prefix `canonicalize` puts there (`\\?\C:\...`) nor its
+    // backslashes, and its loop found no file to cut short.
+    let evidence = evidence
+        .display()
+        .to_string()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
     let request = DirectGoRunRequest {
         root: root.to_path_buf(),
         command: vec![
@@ -632,7 +640,7 @@ fn a_package_whose_evidence_is_cut_short_fails_the_run_naming_it() {
             "-c".into(),
             format!(
                 "\"$0\" test ./... && for file in '{}'/*; do printf x > \"$file\"; done",
-                evidence.display()
+                evidence
             ),
             go.display().to_string(),
         ],

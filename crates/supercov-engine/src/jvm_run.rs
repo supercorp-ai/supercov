@@ -5980,12 +5980,17 @@ e: /w/copy/src/A.kt: (x, 2): no line
     }
 
     /// The product classes a strong pass switches, and a test of them.
+    #[cfg(unix)]
     const STRONG_API: &str = "package app;\npublic class Api {\n  public int add(int a, int b) { return a + b; }\n  public boolean big(int a) { return a > 3; }\n}\n";
+    #[cfg(unix)]
     const STRONG_OTHER: &str =
         "package app;\npublic class Other {\n  public int sub(int a, int b) { return a - b; }\n}\n";
+    #[cfg(unix)]
     const API: &str = "src/main/java/app/Api.java";
+    #[cfg(unix)]
     const OTHER: &str = "src/main/java/app/Other.java";
 
+    #[cfg(unix)]
     fn strong_project(name: &str) -> PathBuf {
         let root = temporary_root(name);
         write(&root.join(API), STRONG_API).unwrap();
@@ -5999,6 +6004,7 @@ e: /w/copy/src/A.kt: (x, 2): no line
     }
 
     /// A file's mutants, as a strong pass lists them.
+    #[cfg(unix)]
     fn listed_mutants(root: &Path, file: &str) -> Vec<crate::jvm_mutants::JvmMutant> {
         let index = crate::jvm_strong::index_of(root, &[file.to_owned()]);
         let source = fs::read_to_string(root.join(file)).unwrap();
@@ -6011,6 +6017,7 @@ e: /w/copy/src/A.kt: (x, 2): no line
 
     /// A plan of one test, `ApiTest#t()`, and `mutants` as (id, file,
     /// index), each run by that test.
+    #[cfg(unix)]
     fn strong_plan(mutants: &[(String, &str, usize)]) -> serde_json::Value {
         serde_json::json!({
             "tests": [{
@@ -6032,6 +6039,7 @@ e: /w/copy/src/A.kt: (x, 2): no line
 
     /// A request for a strong pass over `root` whose plan, results and
     /// logs are in `out`.
+    #[cfg(unix)]
     fn strong_request(
         root: &Path,
         out: &Path,
@@ -6052,6 +6060,7 @@ e: /w/copy/src/A.kt: (x, 2): no line
 
     /// `ids` as verdict lines of `status`, written to a file a command
     /// appends to the results.
+    #[cfg(unix)]
     fn verdicts_file(out: &Path, ids: &[&String], status: &str) -> PathBuf {
         let path = out.join(format!("{status}.jsonl"));
         fs::create_dir_all(out).unwrap();
@@ -6066,6 +6075,7 @@ e: /w/copy/src/A.kt: (x, 2): no line
     }
 
     /// The statuses of a pass's results, by mutant.
+    #[cfg(unix)]
     fn statuses(request: &StrongJvmRequest) -> BTreeMap<String, String> {
         Results::new(&request.results)
             .lines()
@@ -6193,6 +6203,7 @@ e: /w/copy/src/A.kt: (x, 2): no line
     }
 
     /// The 1-based line and column of a byte offset of `text`.
+    #[cfg(unix)]
     fn position_of(text: &str, offset: usize) -> (usize, usize) {
         let before = &text[..offset];
         let line_start = before.rfind('\n').map_or(0, |at| at + 1);
