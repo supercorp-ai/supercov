@@ -251,7 +251,9 @@ try {
     console.log(run(root, binary, ['runs', 'latest', 'mutants', '--json', '--limit', '0']).stdout);
     const logs = readdirSync(resolve(root, '.supercov'), { recursive: true }).map(String).filter((name) => /wrangler-\d+\.log$/u.test(name));
     for (const log of logs.slice(-12)) {
-      console.log(`== ${log}\n${readFileSync(resolve(root, '.supercov', log), 'utf8').split('\n').slice(-20).join('\n')}`);
+      const text = readFileSync(resolve(root, '.supercov', log), 'utf8');
+      const errors = text.split('\n').filter((line) => /error(\[E\d+\])?:|^\s*-->|\|\s/u.test(line)).slice(0, 40);
+      console.log(`== ${log}\n${errors.join('\n')}\n${text.split('\n').slice(-20).join('\n')}`);
     }
   };
   if (pass.status !== 0) said_by_workers();
