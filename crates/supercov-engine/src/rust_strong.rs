@@ -518,6 +518,8 @@ fn pass(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     let worker_build = format!("{}-{nonce}", std::process::id());
+    let mut served = runner_environment.clone();
+    served.push(crate::rust_worker::served_rustflags());
     let mut switched_environment = runner_environment.clone();
     switched_environment.extend(crate::rust_worker::strong_environment(
         &root,
@@ -538,6 +540,7 @@ fn pass(
         &Workers {
             packages: worker_packages,
             build: worker_build,
+            served,
         },
         diagnostics,
         stop,
@@ -1288,6 +1291,10 @@ fn switched_build(
 struct Workers {
     packages: BTreeSet<String>,
     build: String,
+    /// What the tests are given where the Workers are served as their tests
+    /// build them: the pass's environment without Supercov's `wrangler`,
+    /// and the lints capped as the pass's own Worker build caps them.
+    served: Vec<(String, String)>,
 }
 
 /// The Workers' wasm, built from the switched copy `prepared` holds: the
@@ -1295,7 +1302,8 @@ struct Workers {
 /// switched build and are built on their own, where the Worker's own build
 /// of each fails as it would. Where none is to blame, the wasm does not
 /// build here: each Worker is served as its tests' wrangler builds it, with
-/// no mutant (`runner_environment` loses Supercov's `wrangler`), and a
+/// no mutant (`runner_environment` becomes `workers.served`: no Supercov
+/// `wrangler`, and the lints capped as the pass's build caps them), and a
 /// mutant none of them runs switched on is said not reached. Otherwise each
 /// Worker is built once for the tests, in the same target as the check;
 /// one that does not build is served the same way.
@@ -1358,8 +1366,7 @@ fn check_workers(
             diagnostics,
             "[supercov] the Workers are served as their tests build them, without the mutants ({reason})"
         );
-        runner_environment
-            .retain(|(name, _)| !crate::rust_worker::STRONG_ENVIRONMENT.contains(&name.as_str()));
+        runner_environment.clone_from(&workers.served);
     }
     Ok(out)
 }
@@ -5037,7 +5044,10 @@ mod tests {
                 ("src/lib.rs", "pub fn one(v: u32) -> u32 {\n    v + 1\n}\n"),
                 (
                     "tests/t.rs",
-                    "#[test] fn one() { assert_eq!(fixture::one(1), 2); }\n",
+                    // What a test's own builds would get, by the copy it ran
+                    // in (`.supercov/strong/rust/switched` or `plain`):
+                    // written where the copies are not.
+                    "#[test] fn one() { let copy = std::env::current_dir().unwrap(); let _ = std::fs::write(format!(\"../../../../rustflags-{}.txt\", copy.file_name().unwrap().to_string_lossy()), std::env::var(\"RUSTFLAGS\").unwrap_or_default()); assert_eq!(fixture::one(1), 2); }\n",
                 ),
                 (
                     "wrangler.toml",
@@ -5065,11 +5075,13 @@ mod tests {
                 concat!(
                     "case \" $* \" in *\" wasm32-unknown-unknown \"*) ;; *) exec cargo \"$@\" ;; esac\n",
                     "at() {{ o=$(grep -boF \"$2\" \"$1\" | head -1 | cut -d: -f1); echo $((o + $3)); }}\n",
+                    "if [ -f \"{silent}\" ]; then echo 'no wasm today' >&2; exit 101; fi\n",
                     "if [ -f \"{broken}\" ]; then printf '{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"code\":null,\"message\":\"unplaced\",\"rendered\":\"error: unplaced\",\"spans\":[],\"children\":[]}}}}\\n'; exit 101; fi\n",
                     "if grep -qF 'on(\"src/lib.rs\", 0)' src/lib.rs; then o=$(at src/lib.rs '{prefix}' {length}); printf '{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"code\":{{\"code\":\"E0308\"}},\"message\":\"mismatched\",\"rendered\":\"error: mismatched\",\"spans\":[{{\"file_name\":\"src/lib.rs\",\"byte_start\":%s,\"byte_end\":%s}}],\"children\":[]}}}}\\n' \"$o\" \"$((o + 1))\"; exit 101; fi\n",
                     "exit 0\n",
                 ),
                 broken = root.join("broken").display(),
+                silent = root.join("silent").display(),
                 prefix = prefix,
                 length = prefix.len(),
             ),
@@ -5100,7 +5112,8 @@ mod tests {
             found.values().all(|verdict| verdict["status"] != "error"),
             "{found:?}\n{said}"
         );
-        // The Worker's build fails: served as its tests build it.
+        // The Worker's build fails: served as its tests build it, with the
+        // lints capped as the pass's own build caps them.
         build(1);
         let (said, _) = pass("unbuilt.jsonl");
         assert!(
@@ -5109,6 +5122,12 @@ mod tests {
             ),
             "{said}"
         );
+        let flags =
+            std::fs::read_to_string(root.join("rustflags-switched.txt")).unwrap_or_default();
+        assert!(
+            flags.ends_with("--cap-lints=warn -A unused_parens"),
+            "{flags:?}"
+        );
         // The wasm does not build for no mutant's sake: the same.
         build(0);
         std::fs::write(root.join("broken"), "").unwrap();
@@ -5116,6 +5135,16 @@ mod tests {
         assert!(
             said.contains("without the mutants (they do not build for wasm: unplaced"),
             "{said}"
+        );
+        // A wasm build that fails without a compiler message (Cargo itself
+        // failed) ends the pass, with what it said.
+        std::fs::remove_file(root.join("broken")).unwrap();
+        std::fs::write(root.join("silent"), "").unwrap();
+        let mut silent = request.clone();
+        silent.results = root.join("silent.jsonl");
+        assert_eq!(
+            run_strong_rust(&silent, &mut Vec::new()),
+            Err("cargo build for wasm: no wasm today".into())
         );
         let _ = std::fs::remove_dir_all(root);
     }

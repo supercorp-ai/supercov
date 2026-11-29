@@ -106,8 +106,8 @@ them in. CI's first job fails a pull request that is not a release and edits
 ### Waiting for CI
 
 `scripts/wait-ci.sh <pull request number or URL | run id or URL>` waits for a
-pull request's checks, or for one run. A number means the repository of the
-current directory, and the first line names the repository it waits on. On a
+pull request's checks, or for one run. A number means supercorp-ai/supercov,
+wherever it is started, and the first line names the repository it waits on. On a
 pull request, the checks its base requires (`Fast tier` and `Slow tier`)
 decide, and one not posted yet is waited for: right after a push, the
 deferred `Slow tier` alone has passed nothing. It
