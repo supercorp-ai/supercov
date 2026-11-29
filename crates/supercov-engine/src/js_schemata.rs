@@ -2426,8 +2426,8 @@ mod tests {
     /// What is and is not such a call or such a test: a side-effect import
     /// of a `next/font` module names nothing; a loader reached through a
     /// member of a member, or a callee that is itself a call, is not one;
-    /// the runtime compared from the right is a test, one read alone is a
-    /// test, and `NEXT_RUNTIME` read off anything but `process.env` is not;
+    /// the runtime compared from the right is a test, one read alone (here
+    /// negated) is a test, and `NEXT_RUNTIME` read off anything but `process.env` is not;
     /// and a function inside a switched expression that does not hold the
     /// test does not keep it as written.
     #[test]
@@ -2454,13 +2454,13 @@ mod tests {
             assert_eq!(reason(&calls, original), None, "{original}");
         }
         let tests = strong(
-            "export const a = \"web\" === process.env.NEXT_RUNTIME;\nexport const b = env.NEXT_RUNTIME === \"a1\";\nexport const c = process.config.NEXT_RUNTIME === \"a2\";\nexport const d = other.env.NEXT_RUNTIME === \"a3\";\nexport const e = process.env.NEXT_RUNTIME ? \"a6\" : \"a7\";\nexport const f = [() => 1, process.env.NEXT_RUNTIME === \"a8\"];\n",
+            "export const a = \"web\" === process.env.NEXT_RUNTIME;\nexport const b = env.NEXT_RUNTIME === \"a1\";\nexport const c = process.config.NEXT_RUNTIME === \"a2\";\nexport const d = other.env.NEXT_RUNTIME === \"a3\";\nexport const e = !process.env.NEXT_RUNTIME ? \"a6\" : \"a7\";\nexport const f = [() => 1, process.env.NEXT_RUNTIME === \"a8\"];\n",
             "src/instrumentation.ts",
         );
         reparses(&tests, "src/instrumentation.ts");
         for original in [
             "\"web\"",
-            "process.env.NEXT_RUNTIME",
+            "!process.env.NEXT_RUNTIME",
             "[() => 1, process.env.NEXT_RUNTIME === \"a8\"]",
         ] {
             assert_eq!(
