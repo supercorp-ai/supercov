@@ -125,7 +125,7 @@ export function readScopedServerEvidence(scope, evidencePath = serverEvidencePat
         return [];
     }
 }
-export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride, phases = [], serverEvidenceSource, snapshot = false) {
+export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride, phases = [], serverEvidenceSource, snapshot = false, durationMs = undefined) {
     const evidenceDirectory = evidenceDirectoryOverride ?? process.env["SUPERCOV_EVIDENCE_DIR"];
     if (!evidenceDirectory)
         return;
@@ -138,6 +138,7 @@ export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOv
         title: identity.name.split(" > ").at(-1) ?? identity.name,
         retry: identity.retry ?? 0,
         status,
+        ...(typeof durationMs === "number" ? { durationMs: Math.round(durationMs) } : {}),
         ...(identity.role ? { role: identity.role } : {}),
         provenance: inferTestProvenance({
             runner: identity.runner,

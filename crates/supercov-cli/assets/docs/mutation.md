@@ -643,6 +643,20 @@ no mutants shows none of this.
 - **Jest and Mocha** run in resident runners, as StrykerJS's do; `node:test`,
   AVA, node-tap, `bun:test` and Vitest Browser Mode run one test file per
   start of the command, with the mutant on from its start.
+  Jobs run side by side, several of one test file at once. A test file that
+  does not run beside a copy of itself as it does alone (a server on a fixed
+  port, a fixed temporary path) would let one job's tests reach another's
+  server, with another mutant or none. Its first baseline runs as two copies
+  at once, and where they end differently its jobs run one at a time, and
+  the pass names it (`[supercov] tests/api.test.ts does not run beside a copy
+  of itself ...`). Giving such a test a free port makes it fast again. Two
+  copies without a mutant that share a server can both pass, as either
+  server answers alike; such a file is not caught, and only its own free
+  port makes its verdicts sound.
+  A job past its limit runs again beside its tests without the mutant (a
+  control), under the same load, its limit 3× the slower of the control and
+  its baseline, and 10 s; the pass no longer waits for the machine to empty
+  first, which kept it half idle where some jobs take minutes.
 - Rust compiled to wasm and loaded by these tests is mutated too:
   the command builds the wasm with the mutants switched in, and each wasm
   instance, in Node or in a Playwright page, runs the test's mutant.

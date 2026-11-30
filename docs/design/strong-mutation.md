@@ -1826,13 +1826,45 @@ time per mutant and its files cheapest first:
   A stopped job may only have waited: on the jobs beside it (the CPU,
   Cargo's lock on the build directory every job of Rust compiled to wasm
   builds in), or on a machine busier than when its baseline ran (other work
-  on it). So it runs again alone, after its tests ran alone without the
-  mutant, with a limit of 3× the slower of that run and its baseline, and
-  10 s; only one past that is a `timeout`. Judged by the baseline alone, a
-  kill and a survivor of a pass over Rust compiled to wasm came back as
-  `timeout`s on a loaded machine.
+  on it). So it runs again beside its tests without the mutant (a control,
+  `controls` in the summary), under the same load, with the longest limit
+  the control could set until the control ends, and then a limit of 3× the
+  slower of the control and its baseline, and 10 s; only one past that is a
+  `timeout`. (A resident runner cannot change a running job's limit: there
+  the control runs first. A file that runs one job at a time runs its
+  control first anyway, as it is queued first.) An earlier try ran the
+  control first everywhere: 1111 s for the 89 mutants below, against 916 s
+  side by side. Judged by the baseline alone, a kill and a
+  survivor of a pass over Rust compiled to wasm came back as `timeout`s on a
+  loaded machine. Until 4.30.3 both ran alone: the pass let every job under
+  way end and started none meanwhile. Where jobs take minutes (supergateway's
+  end-to-end files), that kept the machine half idle (5.7 of 14 slots busy
+  on average); with the control beside the same jobs, the same 89 mutants
+  took 916 s, with the very verdicts of the run alone, which took 1182 s
+  and, run again, 1774 s (waiting for the machine to empty depends on what
+  else runs). Two passes run alike may differ in 1–4 of those 89 verdicts,
+  on mutants that start a race.
   A mutant that passed its hit limit (`<results>.timeouts.jsonl`; under
   Browser Mode, sent to node) is a `timeout`.
+- **A test file beside a copy of itself.** A pass runs many mutants against
+  one test file at once, which the project's own runner never does. A file
+  that starts a server on a fixed port (supergateway's
+  `stdioToStatelessStreamableHttp.test.ts`, port 11005) then shares it: one
+  job's server cannot listen, and its client reaches another job's, with
+  another mutant or none. In supergateway's pass that test "killed" mutants
+  through the other job's server, and a control run without any mutant
+  failed it too. So a file's first baseline runs as two copies at once
+  (where the pass has two slots): where they end alike (the same outcome
+  for each test, neither past its limit), the file runs side by side as
+  before; where not, its jobs run one at a time from then on (each waits for
+  the file's job before it, then for a slot), its baseline runs again so,
+  and the pass names the file on stderr and in its summary (`oneAtATime`).
+  A file that is merely flaky runs one at a time too, which costs time,
+  never a verdict. Not caught: two copies that share a server and both pass
+  (without a mutant either server answers alike; supergateway's file was
+  such a one, its gateway a child process, and was fixed with a free port),
+  and a port shared by two different test files, which never run as two
+  copies of one file.
 - A job that ended without reporting a test its baseline reported (a module
   that throws as it loads, a process that exits) killed the mutant: the test
   file did not finish.

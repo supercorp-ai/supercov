@@ -6,13 +6,13 @@ import test from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { delimiter } from "node:path";
-import { WASM_OUT, avaArguments, buildOnce, commandFor, drive, nodeTestWords, shellQuoted, shellWords, jestArguments, mochaArguments, outcomes, packageIsCommonJs, slots, turns, vitestArguments, withoutNpx } from "../../runtime/javascript/strongJobs.mjs";
+import { WASM_OUT, avaArguments, buildOnce, commandFor, drive, nodeTestWords, shellQuoted, shellWords, jestArguments, mochaArguments, outcomes, packageIsCommonJs, slots, vitestArguments, withoutNpx } from "../../runtime/javascript/strongJobs.mjs";
 
 const runner = resolve(import.meta.dirname, "fixtures/strong-jobs-runner.mjs");
 
 // A strong pass's driver over a runner whose tests do what `rules` says
 // (fixtures/strong-jobs-runner.mjs), each mutant's verdict by id.
-async function pass({ tests, mutants, listed, rules, files, workers = 4, aloneGraceMs, build }) {
+async function pass({ tests, mutants, listed, rules, files, workers = 4, aloneGraceMs, baselineGraceMs = 1_500, build }) {
     const root = mkdtempSync(join(tmpdir(), "supercov-strong-jobs-"));
     try {
         mkdirSync(join(root, ".supercov/frontend-evidence"), { recursive: true });
@@ -28,7 +28,7 @@ async function pass({ tests, mutants, listed, rules, files, workers = 4, aloneGr
             workers,
             environment: { ...process.env, FAKE_SUITE: join(root, "suite.json") },
             graceMs: 1_500,
-            baselineGraceMs: 1_500,
+            baselineGraceMs,
             ...(aloneGraceMs === undefined ? {} : { aloneGraceMs }),
         });
         const records = readFileSync(resultsPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
@@ -163,26 +163,28 @@ test("jobs wait their turn by priority, first come first served among equals", a
 
 // Every job holds a lock the others wait on (Cargo's on the build directory
 // where each job builds Rust compiled to wasm): side by side, the last jobs
-// wait past a limit set by a baseline that ran alone. Each runs again alone,
-// and the verdicts are the ones a pass that ran them one at a time reaches.
-// Side by side, the limit's grace is short, so the waits pass it; alone, it
-// is the pass's own 10 s: with every test file of the suite running at once,
-// a 1 s run alone took more than 3 x 1 s + 1.5 s, and four survivors were
-// timeouts.
-test("a job past its limit beside others runs again alone before it is a timeout", async () => {
+// wait past a limit set by a baseline that ran alone. Each runs again after
+// its tests ran without the mutant beside the same jobs (a control), its
+// limit from that run, and the verdicts are the ones a pass that ran them one
+// at a time reaches. Side by side, the limit's grace is short, so the waits
+// pass it; after a control, it is the pass's own 10 s: with every test file
+// of the suite running at once, a 1 s run alone took more than 3 x 1 s +
+// 1.5 s, and four survivors were timeouts. The baseline's grace lets its two
+// copies wait on each other's lock: the file runs beside itself.
+test("a job past its limit beside others runs again after a control before it is a timeout", async () => {
     const tests = [test_("w1", "t/w.test.js"), test_("w2", "t/w.test.js")];
     const mutants = Array.from({ length: 8 }, (_, n) => ({ id: `m${n}`, file: "src/a.js", candidates: [{ test: 0, reason: "infected" }] }));
     const listed = mutants.map(({ id }) => ({ id }));
     const rules = { "*": { w1: "locked" }, "src/a.js#0": { w1: "locked,fail" }, "src/a.js#7": { w1: "locked,fail" } };
-    const { verdicts, summary } = await pass({ tests, mutants, listed, rules, files: { "t/w.test.js": ["w1", "w2"] }, workers: 8, aloneGraceMs: 10_000 });
+    const { verdicts, summary } = await pass({ tests, mutants, listed, rules, files: { "t/w.test.js": ["w1", "w2"] }, workers: 8, aloneGraceMs: 10_000, baselineGraceMs: 5_000 });
     const status = Object.fromEntries(Object.entries(verdicts).map(([id, verdict]) => [id, verdict.status]));
     assert.deepEqual(status, { m0: "killed", m1: "survived", m2: "survived", m3: "survived", m4: "survived", m5: "survived", m6: "survived", m7: "killed" }, JSON.stringify({ summary, verdicts }));
-    assert.ok(summary.alone >= 1, JSON.stringify(summary));
+    assert.ok(summary.controls >= 1, JSON.stringify(summary));
 });
 
 // The machine slows down once the baselines have run (other work on it):
 // every job then takes 2.5 s, past the limit their 1 ms baselines set. One
-// job at a time, so none waited on another: each runs again alone, its limit
+// job at a time, so none waited on another: each runs again, its limit
 // from its tests run again without the mutant, and the verdicts are the ones
 // a machine as slow throughout reaches. Before, every one was a timeout.
 test("a job past its limit on a machine slower than at its baseline is judged at the machine's speed now", async () => {
@@ -193,7 +195,52 @@ test("a job past its limit on a machine slower than at its baseline is judged at
     const { verdicts, summary } = await pass({ tests, mutants, listed, rules, files: { "t/w.test.js": ["w1", "w2"] }, workers: 1 });
     const status = Object.fromEntries(Object.entries(verdicts).map(([id, verdict]) => [id, verdict.status]));
     assert.deepEqual(status, { m0: "killed", m1: "survived", m2: "timeout" }, JSON.stringify(summary));
-    assert.equal(summary.alone, 3, JSON.stringify(summary));
+    assert.equal(summary.controls, 3, JSON.stringify(summary));
+});
+
+// A job past its limit runs again beside its control, with the longest limit
+// the control could set (its tests' measured 5 s make that about 50 s) until
+// the control ends: then the limit is the control's, 3x its 0.8 s and the
+// grace. A mutant that hangs is a timeout seconds after its control ended,
+// not at the longest limit.
+test("a job beside its control takes the limit the control sets once it ends", async () => {
+    const tests = [test_("s1", "t/s.test.js", 5_000)];
+    const mutants = [{ id: "m0", file: "src/a.js", candidates: [{ test: 0, reason: "infected" }] }];
+    const rules = { "*": { s1: "slow" }, "src/a.js#0": { s1: "hang" } };
+    const { verdicts, summary } = await pass({ tests, mutants, listed: [{ id: "m0" }], rules, files: { "t/s.test.js": ["s1"] }, workers: 4 });
+    assert.equal(verdicts.m0.status, "timeout", JSON.stringify({ summary, verdicts }));
+    assert.equal(summary.controls, 1, JSON.stringify(summary));
+    assert.ok(verdicts.m0.durationMs < 20_000, JSON.stringify(verdicts.m0));
+});
+
+// A test file that binds a fixed port: a job of it beside another job of it
+// fails, as the second server cannot listen, or its client reaches the first
+// job's server, which runs another mutant or none. Side by side, a survivor
+// was killed and a kill could be no kill. Its first baseline, two copies at
+// once, shows it: its jobs run one at a time, the pass says so, and every
+// verdict is the one a pass that ran them one at a time reaches. A mutant
+// that hangs there is a timeout after its control, which ran just before it.
+test("a test file that fails beside a copy of itself runs one job at a time", async () => {
+    const tests = [test_("p1", "t/p.test.js"), test_("p2", "t/p.test.js"), test_("q1", "t/q.test.js")];
+    const mutants = Array.from({ length: 6 }, (_, n) => ({ id: `m${n}`, file: "src/a.js", candidates: [{ test: n % 2 === 0 ? 0 : 2, reason: "infected" }] }));
+    const listed = mutants.map(({ id }) => ({ id }));
+    const rules = { "*": { p1: "port", q1: "slow" }, "src/a.js#0": { p1: "port,fail" }, "src/a.js#2": { p1: "hang" } };
+    const { verdicts, summary } = await pass({ tests, mutants, listed, rules, files: { "t/p.test.js": ["p1", "p2"], "t/q.test.js": ["q1"] }, workers: 6 });
+    const status = Object.fromEntries(Object.entries(verdicts).map(([id, verdict]) => [id, verdict.status]));
+    assert.deepEqual(status, { m0: "killed", m1: "survived", m2: "timeout", m3: "survived", m4: "survived", m5: "survived" }, JSON.stringify({ summary, verdicts }));
+    assert.deepEqual(summary.oneAtATime, ["t/p.test.js"]);
+    assert.equal(summary.controls, 1, JSON.stringify(summary));
+});
+
+// A file that runs beside a copy of itself as it does alone keeps running
+// side by side, its first baseline ran twice.
+test("a test file that runs beside a copy of itself keeps its jobs side by side", async () => {
+    const tests = [test_("q1", "t/q.test.js")];
+    const mutants = Array.from({ length: 3 }, (_, n) => ({ id: `m${n}`, file: "src/a.js", candidates: [{ test: 0, reason: "infected" }] }));
+    const { verdicts, summary } = await pass({ tests, mutants, listed: mutants.map(({ id }) => ({ id })), rules: { "*": { q1: "slow" }, "src/a.js#1": { q1: "fail" } }, files: { "t/q.test.js": ["q1"] }, workers: 4 });
+    assert.deepEqual(Object.fromEntries(Object.entries(verdicts).map(([id, verdict]) => [id, verdict.status])), { m0: "survived", m1: "killed", m2: "survived" });
+    assert.deepEqual(summary.oneAtATime, []);
+    assert.equal(summary.jobs, 5, JSON.stringify(summary));
 });
 
 // Once the pass is told to stop, its jobs are stopped under their tests: a
@@ -208,28 +255,6 @@ test("a job that ends once the pass is told to stop decides nothing", async () =
     const { verdicts, summary } = await pass({ tests, mutants, listed: [{ id: "m0" }], rules, files: { "t/w.test.js": ["w1"] }, workers: 1 });
     assert.deepEqual(verdicts, {}, JSON.stringify(summary));
     assert.ok(summary, "the pass still says what it did");
-});
-
-// Alone work waits for the shared work under way, and holds back the work
-// that comes after it, first come first served; shared work knows whether it
-// had company.
-test("work alone waits for the machine to be free", async () => {
-    const machine = turns();
-    const order = [];
-    let release;
-    const first = machine.shared((turn) => new Promise((done) => { release = () => done(turn); }));
-    const second = machine.shared(async (turn) => { order.push("second"); return turn; });
-    const alone = machine.alone(async (turn) => { order.push("alone"); return turn; });
-    const late = machine.shared(async (turn) => { order.push("late"); return turn; });
-    const otherAlone = machine.alone(async () => order.push("other alone"));
-    await second;
-    release();
-    const [firstTurn, secondTurn, aloneTurn, lateTurn] = await Promise.all([first, second, alone, late, otherAlone]);
-    assert.deepEqual(order, ["second", "alone", "late", "other alone"]);
-    assert.equal(firstTurn.crowded, true);
-    assert.equal(secondTurn.crowded, true);
-    assert.equal(aloneTurn.crowded, false);
-    assert.equal(lateTurn.crowded, false);
 });
 
 // Ctrl-C reaches the driver, not its jobs, which run in process groups of
@@ -250,12 +275,13 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
         });
         const ended = new Promise((done) => driver.once("exit", (code) => done(code)));
         const started = () => (existsSync(pids) ? readFileSync(pids, "utf8").split("\n").filter(Boolean).map(Number) : []);
-        // The baseline's process, then the mutant's, which never ends.
-        while (started().length < 2)
+        // The baseline's two processes (the file beside a copy of itself),
+        // then the mutant's, which never ends.
+        while (started().length < 3)
             await new Promise((done) => setTimeout(done, 50));
         await new Promise((done) => setTimeout(done, 200));
-        // The baseline's job is over: its directory is gone.
-        assert.deepEqual(readdirSync(join(root, "results.jsonl.jobs")).filter((name) => /^\d+$/.test(name)), ["2"]);
+        // The baseline's jobs are over: their directories are gone.
+        assert.deepEqual(readdirSync(join(root, "results.jsonl.jobs")).filter((name) => /^\d+$/.test(name)), ["3"]);
         driver.kill(signal);
         assert.equal(await ended, signal === "SIGINT" ? 130 : 143);
         const alive = (pid) => {

@@ -12,7 +12,9 @@
 //   "loaded" (once any job with a mutant has started, every job's test
 //   takes 2.5 s: a machine other work made slower after the baselines ran),
 //   "stops" (marks the pass as told to stop, `stopped-at` beside its
-//   results, and the process ends, nothing written: a job the stop ended).
+//   results, and the process ends, nothing written: a job the stop ended),
+//   "port" (holds its file's fixed port for 0.3 s, and fails where another
+//   job of the file holds it: a server that cannot listen).
 // A test id may also carry a second rule after a comma: "slow,subset-fail".
 import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -99,6 +101,18 @@ for (const [file, chosen] of Object.entries(job.files)) {
             if (holderOf() === String(process.pid))
                 rmSync(lock, { force: true });
         }
+        let portTaken = false;
+        if (also === "port" || rule === "port") {
+            const port = join(dirname(process.env.FAKE_SUITE), `${file.replaceAll("/", "_")}.port`);
+            try {
+                writeFileSync(port, String(process.pid), { flag: "wx" });
+                await new Promise((done) => setTimeout(done, 300));
+                rmSync(port, { force: true });
+            }
+            catch {
+                portTaken = true;
+            }
+        }
         if (rule === "hang")
             await new Promise(() => setInterval(() => { }, 1000));
         if (rule === "crash")
@@ -114,7 +128,7 @@ for (const [file, chosen] of Object.entries(job.files)) {
         }
         // Fails where the test before it in the file did not run first.
         const alone = rule === "subset-fail" && all.indexOf(testId) > 0 && running[at - 1] !== all[all.indexOf(testId) - 1];
-        const fails = rule === "fail" || alone;
+        const fails = rule === "fail" || alone || portTaken;
         if (fails)
             failed = true;
         write(testId, fails ? "failed" : "passed");

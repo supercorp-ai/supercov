@@ -28,9 +28,13 @@
 // only have waited: on the jobs beside it (the CPU; Cargo's lock on a build
 // directory, where each job builds Rust compiled to wasm), or on a machine
 // busier than when its baseline ran (other work on it, beyond the pass's
-// own). So it runs again alone, after its tests ran alone without the
-// mutant, and its limit there is 3x the slower of that run and its
-// baseline, and 10 s: only a job past that is a timeout.
+// own). So its tests run again without the mutant, beside the same jobs
+// (a control), and the mutant again after them, its limit 3x the slower of
+// that run and its baseline, and 10 s: only a job past that is a timeout.
+// Nothing waits for the machine to empty. A test file runs beside a copy of
+// itself, as a pass runs many mutants against one file at once; one whose
+// first baseline does not do there what it does alone (a fixed port, a fixed
+// path) runs one job at a time from then on, and the pass says so.
 import { fork, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, constants, cpus } from "node:os";
@@ -103,49 +107,6 @@ export function slots(size) {
             else
                 free += 1;
         }
-    };
-}
-
-// Turns at the machine: `shared` work runs beside other shared work, and
-// `alone` work waits until none runs, while no shared work starts. A shared
-// turn learns whether other work ran beside it (`crowded`).
-export function turns() {
-    const running = new Set();
-    const idle = [];
-    let alone;
-    return {
-        async shared(work) {
-            while (alone)
-                await alone;
-            const turn = { crowded: running.size > 0 };
-            for (const other of running)
-                other.crowded = true;
-            running.add(turn);
-            try {
-                return await work(turn);
-            }
-            finally {
-                running.delete(turn);
-                if (running.size === 0)
-                    for (const wake of idle.splice(0))
-                        wake();
-            }
-        },
-        async alone(work) {
-            while (alone)
-                await alone;
-            let end;
-            alone = new Promise((done) => { end = done; });
-            try {
-                if (running.size > 0)
-                    await new Promise((wake) => idle.push(wake));
-                return await work({ crowded: false });
-            }
-            finally {
-                alone = undefined;
-                end();
-            }
-        },
     };
 }
 
@@ -732,19 +693,28 @@ export async function drive({ command, build, plan, resultsPath, root = process.
         });
         return handed ? parallel(work, priority) : result;
     };
-    const profile = { jobs: 0, baselines: 0, confirmations: 0, overturned: 0, stopped: 0, alone: 0, jobMs: 0, residentJobs: 0, residentFallbacks: 0 };
-    const machine = turns();
+    const profile = { jobs: 0, baselines: 0, confirmations: 0, overturned: 0, stopped: 0, controls: 0, jobMs: 0, residentJobs: 0, residentFallbacks: 0, oneAtATime: [] };
+    // Test files that do not run as they should beside a copy of
+    // themselves: one job of each at a time, in turn.
+    const oneAtATime = new Map();
     let jobNumber = 0;
 
     // One start of the command: `tests` of `file` (null: all of them), with
     // `mutant` on (null: none), stopped at `limitMs`. A job of a mutant's
     // later batch (`priority` 1, 2, ...) waits behind every first file's,
     // so that the kills most mutants get at once come first, and a
-    // survivor's many files fill what is left. One run `alone` waits for no
-    // slot: it has the machine to itself.
-    function job({ mutant, file, tests: chosen, bail, limitMs, priority = 0, alone = false, command: asCommand = false }) {
-        const start = (work) => (alone ? machine.alone(work) : run(() => machine.shared(work), priority));
-        return start((turn) => new Promise((resolveJob) => {
+    // survivor's many files fill what is left. A job of a file that runs one
+    // at a time waits for the file's job before it, then for a slot.
+    function job({ mutant, file, tests: chosen, bail, limitMs, priority = 0, command: asCommand = false, handle }) {
+        const start = (work) => {
+            const before = oneAtATime.get(file);
+            if (before === undefined)
+                return run(work, priority);
+            const mine = before.then(() => run(work, priority));
+            oneAtATime.set(file, mine.catch(() => undefined));
+            return mine;
+        };
+        return start(() => new Promise((resolveJob) => {
             const number = ++jobNumber;
             profile.jobs += 1;
             const directory = join(work, String(number));
@@ -762,7 +732,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                 const statuses = outcomes(evidence);
                 if (environment.SUPERCOV_STRONG_KEEP !== "1")
                     rmSync(directory, { recursive: true, force: true });
-                return { ...outcome, statuses, crowded: turn.crowded };
+                return { ...outcome, statuses };
             };
             // A runner's own command, started for this job alone.
             const spawnJob = () => {
@@ -810,11 +780,19 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                     child.stdout.resume();
                     child.stderr.resume();
                     let timedOut = false;
-                    const timer = setTimeout(() => {
+                    const expire = () => {
                         timedOut = true;
                         profile.stopped += 1;
                         stop(child);
-                    }, limitMs);
+                    };
+                    let timer = setTimeout(expire, handle?.limitMs ?? limitMs);
+                    // A job started beside its control is given its limit
+                    // once the control ends, or starts with it.
+                    if (handle)
+                        handle.setLimit = (ms) => {
+                            clearTimeout(timer);
+                            timer = setTimeout(expire, Math.max(0, begun + ms - Date.now()));
+                        };
                     const finish = (code, error) => {
                         clearTimeout(timer);
                         profile.jobMs += Date.now() - begun;
@@ -905,12 +883,32 @@ export async function drive({ command, build, plan, resultsPath, root = process.
         .reduce((sum, id) => sum + (byId.get(id)?.durationMs ?? 1_000), 0);
     const baselineLimit = (file, chosen) => 3 * cost(file, chosen) + baselineGraceMs;
     const passedAll = (result, chosen) => !result.timedOut && [...chosen].every((id) => result.statuses.get(id) === "passed");
+    // A file's first baseline: two copies at once, where the pass runs jobs
+    // side by side. Where the copies end alike, the file runs beside itself
+    // as it does alone; where they do not, its jobs run one at a time from
+    // then on, and its baseline runs again so.
+    const probed = new Set();
+    const alike = (one, other) => one.timedOut === other.timedOut
+        && one.statuses.size === other.statuses.size
+        && [...one.statuses].every(([id, status]) => other.statuses.get(id) === status);
+    async function baselineJob(spec) {
+        if (workers < 2 || probed.has(spec.file) || oneAtATime.has(spec.file))
+            return job(spec);
+        probed.add(spec.file);
+        const [one, other] = await Promise.all([job(spec), job(spec)]);
+        if (alike(one, other))
+            return one;
+        oneAtATime.set(spec.file, Promise.resolve());
+        profile.oneAtATime.push(spec.file);
+        console.error(`[supercov] ${spec.file} does not run beside a copy of itself as it runs alone (a fixed port or path?): its jobs run one at a time`);
+        return job(spec);
+    }
     async function wholeBaseline(file) {
         const state = fileState(file);
         state.whole ??= (async () => {
             const once = async () => {
                 profile.baselines += 1;
-                const result = await job({ mutant: null, file, tests: null, bail: false, limitMs: baselineLimit(file, null) });
+                const result = await baselineJob({ mutant: null, file, tests: null, bail: false, limitMs: baselineLimit(file, null) });
                 const passing = new Set([...result.statuses].filter(([, status]) => status === "passed").map(([id]) => id));
                 return { ...result, passing, finished: !result.timedOut && passing.size > 0 };
             };
@@ -937,7 +935,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                 const once = async () => {
                     profile.baselines += 1;
                     const chosen = new Set(state.union);
-                    const result = await job({ mutant: null, file, tests: chosen, bail: false, limitMs: baselineLimit(file, chosen) });
+                    const result = await baselineJob({ mutant: null, file, tests: chosen, bail: false, limitMs: baselineLimit(file, chosen) });
                     return { ...result, chosen, finished: passedAll(result, chosen) };
                 };
                 return commandWhereResidentFails(file, once, (result) => result.finished);
@@ -981,18 +979,40 @@ export async function drive({ command, build, plan, resultsPath, root = process.
             const killerIn = (outcome) => [...outcome.statuses].find(([id, status]) => status === "failed" && (chosen === null || chosen.has(id)) && !excluded(id))?.[0];
             // Past its limit with nothing failed: it may only have waited, on
             // the jobs beside it or on a machine busier than when its
-            // baseline ran. It runs again alone, its limit from the same
-            // tests without the mutant run alone just before it, at the
-            // machine's speed now.
+            // baseline ran. It runs again beside the same tests without the
+            // mutant (a control), under the same load, and its limit is 3x
+            // the slower of the control and its baseline, and the grace: at
+            // the machine's speed now. Neither waits for the machine to
+            // empty, which, with long jobs, kept it half idle.
             if (result.timedOut && !result.mutantTimedOut && killerIn(result) === undefined) {
-                profile.alone += 1;
+                profile.controls += 1;
                 // A resident runner's limit is tighter than a command's, which
                 // starts the runner and the browser within it: the job runs
                 // again as a command, with a command's limit.
                 const asCommand = Boolean(result.resident);
-                const now = await job({ mutant: null, file: group.file, tests: chosen, bail: false, limitMs: baselineLimit(group.file, chosen), alone: true, command: asCommand });
-                const slowest = Math.max(baseline.durationMs, now.durationMs);
-                result = await job({ mutant, file: group.file, tests: chosen, bail, limitMs: 3 * slowest + aloneGraceMs, alone: true, command: asCommand });
+                const controlLimit = baselineLimit(group.file, chosen);
+                const limitAfter = (control) => 3 * Math.max(baseline.durationMs, control.durationMs) + aloneGraceMs;
+                const control = { mutant: null, file: group.file, tests: chosen, bail: false, limitMs: controlLimit, priority: -1, command: asCommand };
+                // A resident runner cannot change a job's limit once it
+                // runs: the control first, then the mutant. (A file that
+                // runs one job at a time runs them so anyway, its control
+                // queued first.)
+                if (!asCommand && residentFor(group.file)) {
+                    const now = await job(control);
+                    result = await job({ mutant, file: group.file, tests: chosen, bail, limitMs: limitAfter(now), priority: -1, command: asCommand });
+                }
+                else {
+                    // Its limit is the longest the control could set, until
+                    // the control ends and sets it. The control is queued
+                    // first: with one slot, it runs first.
+                    const handle = { limitMs: limitAfter({ durationMs: controlLimit }) };
+                    const controlled = job(control);
+                    const pending = job({ mutant, file: group.file, tests: chosen, bail, limitMs: handle.limitMs, priority: -1, command: asCommand, handle });
+                    const now = await controlled;
+                    handle.limitMs = limitAfter(now);
+                    handle.setLimit?.(handle.limitMs);
+                    result = await pending;
+                }
             }
             const ran = [...result.statuses].filter(([id, status]) => status !== "skipped" && (chosen === null || chosen.has(id)));
             const killer = killerIn(result);
