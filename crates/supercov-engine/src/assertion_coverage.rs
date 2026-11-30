@@ -214,10 +214,16 @@ impl Language {
             Self::Ruby => "nil",
             Self::Go => "the zero value",
             Self::Rust => "`Default::default()`",
-            Self::Jvm => "the default value (null, or 0 or false for a primitive)",
+            Self::Jvm => "the default value of its type",
         }
     }
 }
+
+/// What the JVM's default value is, said after the change rather than in
+/// parentheses: asked as "the default value (null, or 0 or false for a
+/// primitive)", Jev judged a test reading a field of an object that became
+/// null would still pass (0.3-0.4, against 0.85-0.9 with the rule stated).
+const JVM_DEFAULTS: &str = "null for an object, 0 or false for a primitive";
 
 /// What separates a test's name from the groups it sits in.
 fn separator(language: Language, runner: &str) -> &'static str {
@@ -2020,13 +2026,11 @@ impl Population {
                     }) =>
             {
                 vec![format!(
-                    "every value `{line}` returns becomes {} instead (the returned expressions still run)",
-                    self.language.nothing()
+                    "every value `{line}` returns becomes the default value of the return type instead: {JVM_DEFAULTS} (the returned expressions still run)"
                 )]
             }
             Change::ReturnUndefined if self.language == Language::Jvm => vec![format!(
-                "`{line}` returns {} instead (its expression still runs)",
-                self.language.nothing()
+                "`{line}` returns the default value of its return type instead: {JVM_DEFAULTS} (its expression still runs)"
             )],
             Change::ReturnUndefined if matches!(self.language, Language::Ruby | Language::Rust) => {
                 let nothing = match self.language {
@@ -2053,7 +2057,7 @@ impl Population {
                 "`{line}`: after it runs, the variables it assigns hold the zero value of their type instead"
             )],
             Change::ValueUndefined if self.language == Language::Jvm => vec![format!(
-                "`{line}`: after it runs, the variable it assigns holds {} instead",
+                "`{line}`: after it runs, the variable it assigns holds {} instead: {JVM_DEFAULTS}",
                 self.language.nothing()
             )],
             Change::ValueUndefined if matches!(self.language, Language::Ruby | Language::Rust) => {
@@ -2870,7 +2874,7 @@ mod tests {
                 "nil",
                 "the zero value",
                 "`Default::default()`",
-                "the default value (null, or 0 or false for a primitive)",
+                "the default value of its type",
             ]
         );
         let [javascript, python, ruby, go, rust, jvm] = languages;
@@ -4720,13 +4724,13 @@ mod tests {
         assert_eq!(
             jvm.questions(0),
             [
-                "A.java:3: `int y = x + 1;`: after it runs, the variable it assigns holds the default value (null, or 0 or false for a primitive) instead."
+                "A.java:3: `int y = x + 1;`: after it runs, the variable it assigns holds the default value of its type instead: null for an object, 0 or false for a primitive."
             ]
         );
         assert_eq!(
             jvm.questions(1),
             [
-                "A.java:4: `return y;` returns the default value (null, or 0 or false for a primitive) instead (its expression still runs)."
+                "A.java:4: `return y;` returns the default value of its return type instead: null for an object, 0 or false for a primitive (its expression still runs)."
             ]
         );
 

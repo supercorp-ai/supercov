@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**Fixed**
+
+- Java and Kotlin assertion coverage: a test that reads a field of what a method returns now counts as asserting that return. Jev was asked whether the test fails if the return becomes "the default value (null, or 0 or false for a primitive)", and judged it would still pass even when the test called a method on the result, so `return new Order(...)` came out not asserted. The question now states the rule after the change ("the default value of its return type instead: null for an object, 0 or false for a primitive"). On a two-test checkout example the Java and Kotlin runs went from 25% to 75% asserted, the same as Go, JavaScript, Python, Ruby and Rust.
+
 ## 4.30.1
 
 **Fixed**
