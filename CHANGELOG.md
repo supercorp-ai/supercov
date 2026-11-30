@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 4.30.2
 
 **Fixed**
 
+- JavaScript tests that read a measured file as text now see it as written. A test that parsed a browser script's first line, ran the script with `vm.runInNewContext`, or checked it with `node --check` failed under Supercov, because it read the instrumented copy. Reads from a test file (`*.test.*`, `*.spec.*`, or under `test/`, `tests/`, `__tests__/`, `spec/` or `e2e/`) now return the original; servers, helpers and bundlers still read the copy. A measured file's text run in a `vm` context runs the copy with the runtime, so it is still measured. A process started with `--check` turns source maps off, which Node 24 needs for any file with an inline map.
 - Java and Kotlin assertion coverage: a test that reads a field of what a method returns now counts as asserting that return. Jev was asked whether the test fails if the return becomes "the default value (null, or 0 or false for a primitive)", and judged it would still pass even when the test called a method on the result, so `return new Order(...)` came out not asserted. The question now states the rule after the change ("the default value of its return type instead: null for an object, 0 or false for a primitive"). On a two-test checkout example the Java and Kotlin runs went from 25% to 75% asserted, the same as Go, JavaScript, Python, Ruby and Rust.
 
 ## 4.30.1
