@@ -5,6 +5,10 @@
 // copy, with the plan (SUPERCOV_STRONG_PLAN) and where the verdicts go
 // (SUPERCOV_STRONG_RESULTS).
 //
+// A command that builds and then tests (`sh -c "<build> && <tests>"`) is
+// split by the engine: the driver runs the build once, before any job, and
+// each job starts the tests' steps (`buildOnce`).
+//
 // Each job is one start of the command for one test file: the mutant on in
 // every process from its start (SUPERCOV_ACTIVE_MUTANT), only the job's tests
 // run (SUPERCOV_STRONG_JOB, read by the runner's adapter through
@@ -408,7 +412,61 @@ function stop(child) {
     }
 }
 
-export async function drive({ command, plan, resultsPath, root = process.cwd(), workers = parallelism(), environment = process.env, graceMs = 10_000, baselineGraceMs = 60_000, aloneGraceMs = graceMs }) {
+// Runs a command's build once, before any job (`--build`, where the engine
+// split `sh -c "<build> && <tests>"`): its output goes to `log`. Whether it
+// passed, and if not, what it said last.
+export function buildOnce(build, { root, environment, log }) {
+    return new Promise((resolveBuild) => {
+        const [program, ...args] = build;
+        let child;
+        try {
+            child = spawn(program, args, {
+                cwd: root,
+                // No mutant is on in the build: the switches are read while
+                // the tests run, and the build is the same for every one.
+                env: { ...environment, SUPERCOV_ACTIVE_MUTANT: "-", SUPERCOV_STRONG_PLAN: "" },
+                stdio: ["ignore", "pipe", "pipe"],
+                detached: process.platform !== "win32",
+                shell: process.platform === "win32",
+                windowsHide: true,
+            });
+        }
+        catch (error) {
+            resolveBuild({ passed: false, said: String(error?.message ?? error) });
+            return;
+        }
+        track(child);
+        const keep = (chunk) => {
+            try {
+                appendFileSync(log, chunk);
+            }
+            catch {
+                // The log is for reading only.
+            }
+        };
+        child.stdout.on("data", keep);
+        child.stderr.on("data", keep);
+        const done = (code, error) => {
+            if (code === 0) {
+                resolveBuild({ passed: true });
+                return;
+            }
+            let output = "";
+            try {
+                output = readFileSync(log, "utf8");
+            }
+            catch {
+                // Nothing was written.
+            }
+            const last = output.trim().split("\n").slice(-5).join("\n");
+            resolveBuild({ passed: false, said: error ? String(error.message ?? error) : `exited ${code}${last ? `: ${last}` : ""}` });
+        };
+        child.once("error", (error) => done(null, error));
+        child.once("close", (code) => done(code));
+    });
+}
+
+export async function drive({ command, build, plan, resultsPath, root = process.cwd(), workers = parallelism(), environment = process.env, graceMs = 10_000, baselineGraceMs = 60_000, aloneGraceMs = graceMs }) {
     const started = Date.now();
     // Once the pass is told to stop (`stopped-at` beside the results), its
     // jobs are stopped under their tests: one that ends then says nothing of
@@ -870,10 +928,22 @@ export async function drive({ command, plan, resultsPath, root = process.cwd(), 
         write({ id: mutant.id, status: "survived", tests: ran, durationMs: Date.now() - begun });
     }
 
+    // The command's build, once: every job runs the tests' steps alone. A
+    // build that fails leaves no mutant a job could test.
+    let unbuilt;
+    if (build && plan.mutants.some((planned) => !planned.decided)) {
+        const built = await buildOnce(build, { root, environment, log: join(work, "build.log") });
+        if (!built.passed)
+            unbuilt = `the command's build, \`${build.at(-1)}\`, did not pass without a mutant (${built.said}), so it could not test this one`;
+    }
     const pending = [];
     for (const planned of plan.mutants) {
         if (planned.decided)
             continue;
+        if (unbuilt !== undefined) {
+            write({ id: planned.id, status: "error", reason: unbuilt, tests: 0, durationMs: 0 });
+            continue;
+        }
         // A Rust mutant (Rust compiled to wasm) is switched by its index in
         // its file's list, as the pass's build placed it.
         const found = planned.language === "rust" ? { index: planned.index, entry: {} } : indexes.get(planned.id);
@@ -940,11 +1010,17 @@ export async function drive({ command, plan, resultsPath, root = process.cwd(), 
     return 0;
 }
 
-// `node strongJobs.mjs -- <command>`
+// `node strongJobs.mjs [--build=<words as JSON>] -- <command>`
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    let first = 2;
+    let build;
+    if (process.argv[first]?.startsWith("--build=")) {
+        build = JSON.parse(process.argv[first].slice("--build=".length));
+        first += 1;
+    }
     // Bun leaves the `--` out of process.argv.
-    const at = process.argv.indexOf("--", 2);
-    const command = process.argv.slice(at < 0 ? 2 : at + 1);
+    const at = process.argv.indexOf("--", first);
+    const command = process.argv.slice(at < 0 ? first : at + 1);
     const planPath = process.env.SUPERCOV_STRONG_PLAN;
     const resultsPath = process.env.SUPERCOV_STRONG_RESULTS;
     if (!command.length || !planPath || !resultsPath) {
@@ -961,5 +1037,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
     process.on("exit", stopStarted);
     const plan = JSON.parse(readFileSync(planPath, "utf8"));
-    process.exitCode = await drive({ command, plan, resultsPath });
+    process.exitCode = await drive({ command, build, plan, resultsPath });
 }

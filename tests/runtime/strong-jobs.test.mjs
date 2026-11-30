@@ -6,13 +6,13 @@ import test from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { delimiter } from "node:path";
-import { WASM_OUT, avaArguments, commandFor, drive, jestArguments, mochaArguments, outcomes, packageIsCommonJs, slots, turns, vitestArguments, withoutNpx } from "../../runtime/javascript/strongJobs.mjs";
+import { WASM_OUT, avaArguments, buildOnce, commandFor, drive, jestArguments, mochaArguments, outcomes, packageIsCommonJs, slots, turns, vitestArguments, withoutNpx } from "../../runtime/javascript/strongJobs.mjs";
 
 const runner = resolve(import.meta.dirname, "fixtures/strong-jobs-runner.mjs");
 
 // A strong pass's driver over a runner whose tests do what `rules` says
 // (fixtures/strong-jobs-runner.mjs), each mutant's verdict by id.
-async function pass({ tests, mutants, listed, rules, files, workers = 4, aloneGraceMs }) {
+async function pass({ tests, mutants, listed, rules, files, workers = 4, aloneGraceMs, build }) {
     const root = mkdtempSync(join(tmpdir(), "supercov-strong-jobs-"));
     try {
         mkdirSync(join(root, ".supercov/frontend-evidence"), { recursive: true });
@@ -21,6 +21,7 @@ async function pass({ tests, mutants, listed, rules, files, workers = 4, aloneGr
         const resultsPath = join(root, "results.jsonl");
         await drive({
             command: [process.execPath, runner],
+            ...(build === undefined ? {} : { build: build(root) }),
             plan: { tests, mutants },
             resultsPath,
             root,
@@ -385,4 +386,81 @@ test("a rebuild of the same wasm glue changes nothing in place", () => {
   finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// A build that notes, in `builds` beside the suite, the mutant on while it
+// ran; `exit` is its exit code.
+const noting = (exit = 0) => (root) => [process.execPath, "-e", `require("node:fs").appendFileSync(${JSON.stringify(join(root, "builds"))}, (process.env.SUPERCOV_ACTIVE_MUTANT ?? "unset") + "\\n"); console.error("broken here"); process.exit(${exit})`];
+
+test("a command's build runs once, with no mutant on, before every job", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "supercov-strong-builds-"));
+    try {
+        const listed = [{ id: "kill-a" }, { id: "survive" }];
+        const mutants = [mutant("kill-a", ["a2"]), mutant("survive", ["a1"])];
+        const { verdicts, summary } = await pass({
+            tests, mutants, listed, files, rules: { "src/a.js#0": { a2: "fail" } },
+            build: () => noting()(outside),
+        });
+        assert.equal(verdicts["kill-a"].status, "killed");
+        assert.equal(verdicts.survive.status, "survived");
+        assert.ok(summary.jobs >= 2, JSON.stringify(summary));
+        assert.equal(readFileSync(join(outside, "builds"), "utf8"), "-\n");
+    }
+    finally {
+        rmSync(outside, { recursive: true, force: true });
+    }
+});
+
+test("a command's build runs once: what it noted", async () => {
+    const root = mkdtempSync(join(tmpdir(), "supercov-strong-build-"));
+    try {
+        const log = join(root, "build.log");
+        const passed = await buildOnce(noting()(root), { root, environment: { ...process.env, SUPERCOV_ACTIVE_MUTANT: "src/a.js#3" }, log });
+        assert.deepEqual(passed, { passed: true });
+        assert.equal(readFileSync(join(root, "builds"), "utf8"), "-\n");
+        assert.match(readFileSync(log, "utf8"), /broken here/);
+        const failed = await buildOnce(noting(3)(root), { root, environment: process.env, log: join(root, "failed.log") });
+        assert.deepEqual(failed, { passed: false, said: "exited 3: broken here" });
+        // Nothing printed, nothing said but the code.
+        const silent = await buildOnce([process.execPath, "-e", "process.exit(4)"], { root, environment: process.env, log: join(root, "silent.log") });
+        assert.deepEqual(silent, { passed: false, said: "exited 4" });
+        // A program that does not start, and one that cannot be named.
+        const missing = await buildOnce([join(root, "no-such-build")], { root, environment: process.env, log: join(root, "missing.log") });
+        assert.equal(missing.passed, false);
+        assert.match(missing.said, /ENOENT/);
+        const unnamed = await buildOnce([], { root, environment: process.env, log: join(root, "unnamed.log") });
+        assert.equal(unnamed.passed, false);
+        assert.match(unnamed.said, /file/);
+    }
+    finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("a build that fails makes each mutant left to run an error that says so, and no job runs", async () => {
+    const listed = [{ id: "kill-a" }, { id: "survive" }];
+    const mutants = [mutant("kill-a", ["a2"]), mutant("survive", ["a1"]), mutant("decided", [], { decided: "survived" })];
+    const { verdicts, summary } = await pass({ tests, mutants, listed, files, rules: { "kill-a": ["a2"] }, build: noting(3) });
+    for (const id of ["kill-a", "survive"]) {
+        assert.equal(verdicts[id].status, "error");
+        assert.match(verdicts[id].reason, /^the command's build, `require\("node:fs"\)[^`]*process\.exit\(3\)`, did not pass without a mutant \(exited 3: broken here\), so it could not test this one$/);
+    }
+    assert.equal(verdicts.decided, undefined);
+    assert.equal(summary.jobs, 0);
+});
+
+test("a pass with no mutant left to run does not build", async () => {
+    const root = mkdtempSync(join(tmpdir(), "supercov-strong-unbuilt-"));
+    try {
+        const { verdicts } = await pass({
+            tests, listed: [], files, rules: {},
+            mutants: [mutant("decided", [], { decided: "survived" })],
+            build: () => noting()(root),
+        });
+        assert.deepEqual(verdicts, {});
+        assert.equal(existsSync(join(root, "builds")), false);
+    }
+    finally {
+        rmSync(root, { recursive: true, force: true });
+    }
 });

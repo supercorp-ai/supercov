@@ -2548,6 +2548,29 @@ mod tests {
             strong_command(&strong, &command(&["/usr/bin/bun", "test"]), workspace),
             command(&["/usr/bin/bun", &driver, "--", "/usr/bin/bun", "test"])
         );
+        // A shell command that builds and then tests: its build once, its
+        // tests' steps in each job.
+        let build = |words: &[&str]| format!("--build={}", serde_json::json!(words));
+        assert_eq!(
+            strong_command(
+                &strong,
+                &command(&[
+                    "sh",
+                    "-c",
+                    "npm run build:types && npx tsc --build && npx jest --ci"
+                ]),
+                workspace
+            ),
+            command(&[
+                "node",
+                &driver,
+                &build(&["sh", "-c", "npm run build:types && npx tsc --build"]),
+                "--",
+                "sh",
+                "-c",
+                "npx jest --ci"
+            ])
+        );
         // Vitest drives itself from within the command.
         std::fs::write(&strong.plan, plan("vitest").to_string()).unwrap();
         assert_eq!(
@@ -2555,6 +2578,115 @@ mod tests {
             command(&["npx", "vitest"])
         );
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A script is split into its `&&` steps only where nothing else a
+    /// shell reads between commands is outside quotes.
+    #[test]
+    fn a_script_s_steps_are_its_chain_of_ands() {
+        let steps = |script: &str| and_steps(script);
+        let owned = |words: &[&str]| Some(words.iter().map(|word| (*word).to_owned()).collect());
+        assert_eq!(
+            steps("npm run build && node --test 'tests/**/*.test.ts'"),
+            owned(&["npm run build", "node --test 'tests/**/*.test.ts'"])
+        );
+        // Quoted or escaped, what a shell would read is only text.
+        assert_eq!(
+            steps(r#"a "x && y; z|w" && b 'p && q (r)' && c \&\& d"#),
+            owned(&["a \"x && y; z|w\"", "b 'p && q (r)'", r"c \&\& d"])
+        );
+        assert_eq!(steps("a\\ b && c"), owned(&["a\\ b", "c"]));
+        for other in [
+            "only one",
+            "a && b || c",
+            "a | b && c",
+            "a; b && c",
+            "a & b && c",
+            "(a) && b",
+            "a &&\nb",
+            "a &&\r\nb",
+            "a $(b) && c",
+            "a \"$(b)\" && c",
+            "a `b` && c",
+            "a && && b",
+            "a && ",
+            "a 'b && c",
+            "a \"b && c",
+            "a && b \\",
+        ] {
+            assert_eq!(steps(other), None, "{other}");
+        }
+        // In single quotes `$(` and a backquote are text.
+        assert_eq!(steps("a '$(b) `c`' && d"), owned(&["a '$(b) `c`'", "d"]));
+    }
+
+    /// A command that builds and then tests is `sh -c` (or another shell's)
+    /// with a script whose build's steps come first and whose last steps
+    /// are not a build; any other command stays whole.
+    #[test]
+    fn a_command_builds_and_then_tests_only_as_a_shell_s_chain_of_ands() {
+        let root = std::env::temp_dir().join(format!(
+            "supercov-build-then-test-{}-{}",
+            std::process::id(),
+            now_nonce()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::test_directory::TestDirectory::adopt(root);
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts": {"build": "tsc -p tsconfig.build.json", "test": "node --test"}}"#,
+        )
+        .unwrap();
+        let split = |words: &[&str]| {
+            build_then_test(
+                &words
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .collect::<Vec<_>>(),
+                &root,
+            )
+        };
+        let parts = |shell: &str, build: &str, tests: &str| {
+            Some((shell.to_owned(), build.to_owned(), tests.to_owned()))
+        };
+        assert_eq!(
+            split(&[
+                "sh",
+                "-c",
+                "npm run build && node --test 'tests/**/*.test.ts'"
+            ]),
+            parts("sh", "npm run build", "node --test 'tests/**/*.test.ts'")
+        );
+        assert_eq!(
+            split(&[
+                "/bin/bash",
+                "-c",
+                "npm run build && pnpm web:build && npm test && npx c8 report"
+            ]),
+            parts(
+                "/bin/bash",
+                "npm run build && pnpm web:build",
+                "npm test && npx c8 report"
+            )
+        );
+        for shell in ["dash", "zsh"] {
+            assert!(split(&[shell, "-c", "npm run build && npm test"]).is_some());
+        }
+        for whole in [
+            &["sh", "-c", "npm test"][..],
+            &["sh", "-c", "npm test && npm run build"],
+            &["sh", "-c", "npm run build && npm test && npm run build"],
+            &["sh", "-c", "npm run build && npm run build"],
+            &["sh", "-c", "npm run build; npm test"],
+            &["sh", "-c", "npm run build && npm test", "name"],
+            &["sh", "-e", "npm run build && npm test"],
+            &["fish", "-c", "npm run build && npm test"],
+            &["npm", "run", "build"],
+            &["sh"],
+            &["/"],
+        ] {
+            assert_eq!(split(whole), None, "{whole:?}");
+        }
     }
 
     /// The files a strong pass switches are those of the plan's mutants it
@@ -3168,10 +3300,99 @@ fn judge_playwright_pass(
         .status();
 }
 
+/// A shell command that builds and then tests, `sh -c "<build> && <tests>"`:
+/// the shell, the build's steps and the tests' steps. The jobs driver starts
+/// the command once per job, and a build in it ran in every job: on
+/// supergateway, `npm run build` (its `prebuild` deletes `dist`, then `tsc`
+/// writes it again) ran thousands of times, under the tests of the jobs
+/// beside it, which start `node dist/index.js`. The switched copy builds the
+/// same with any mutant, as a switch is read while the tests run, so the
+/// driver builds it once and each job runs the tests' steps.
+///
+/// Only a script that is a plain chain of `&&` is split, its build's steps
+/// first and every step after them not a build (`builds`: a step that names
+/// `build`, a `build:` or `:build` script, or a script that runs one; a bare
+/// `tsc` is not one, and such a command stays whole): a pipe, `||`,
+/// `;`, a background `&`, a subshell, a substitution or a line break leaves
+/// the command whole, as does a script with arguments after it.
+fn build_then_test(command: &[String], workspace: &Path) -> Option<(String, String, String)> {
+    let [shell, flag, script] = command else {
+        return None;
+    };
+    let name = Path::new(shell).file_name()?.to_str()?;
+    if !matches!(name, "sh" | "bash" | "dash" | "zsh") || flag != "-c" {
+        return None;
+    }
+    let steps = and_steps(script)?;
+    let scripts = package_scripts(workspace);
+    let built = steps
+        .iter()
+        .take_while(|step| builds(step, &scripts, &mut std::collections::BTreeSet::new()))
+        .count();
+    let rest = &steps[built..];
+    if built == 0
+        || rest.is_empty()
+        || rest
+            .iter()
+            .any(|step| builds(step, &scripts, &mut std::collections::BTreeSet::new()))
+    {
+        return None;
+    }
+    Some((
+        shell.clone(),
+        steps[..built].join(" && "),
+        rest.join(" && "),
+    ))
+}
+
+/// The steps of a script that is a chain of `&&` and nothing else a shell
+/// reads between commands, each trimmed; `None` for any other script.
+fn and_steps(script: &str) -> Option<Vec<String>> {
+    let mut steps = Vec::new();
+    let mut step = String::new();
+    let mut chars = script.chars().peekable();
+    let (mut single, mut double) = (false, false);
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !single => {
+                step.push(c);
+                step.push(chars.next()?);
+                continue;
+            }
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            // A substitution runs a command of its own, in quotes or not.
+            '`' if !single => return None,
+            '$' if !single && chars.peek() == Some(&'(') => return None,
+            _ if single || double => {}
+            '&' if chars.peek() == Some(&'&') => {
+                chars.next();
+                steps.push(std::mem::take(&mut step));
+                continue;
+            }
+            '&' | '|' | ';' | '(' | ')' | '\n' | '\r' => return None,
+            _ => {}
+        }
+        step.push(c);
+    }
+    if single || double {
+        return None;
+    }
+    steps.push(step);
+    let steps = steps
+        .into_iter()
+        .map(|step| step.trim().to_owned())
+        .collect::<Vec<_>>();
+    (steps.len() > 1 && steps.iter().all(|step| !step.is_empty())).then_some(steps)
+}
+
 /// What a strong pass starts: the command itself, which Vitest's and
 /// Playwright's configurations turn into their drivers, or, where a mutant's
 /// candidates ran under a runner of `JAVASCRIPT_JOB_RUNNERS`, the jobs driver with the
-/// command after `--`. It runs on Bun where the command is Bun's.
+/// command after `--`. It runs on Bun where the command is Bun's. A command
+/// that builds and then tests (`build_then_test`) gives the driver its build
+/// (`--build=<words as JSON>`), run once, and its tests' steps as the
+/// command.
 fn strong_command(strong: &StrongRun, command: &[String], workspace: &Path) -> Vec<String> {
     let Some(plan) = std::fs::read(&strong.plan)
         .ok()
@@ -3210,8 +3431,16 @@ fn strong_command(strong: &StrongRun, command: &[String], workspace: &Path) -> V
             .join(".supercov/node_modules/strongJobs.mjs")
             .display()
             .to_string(),
-        "--".to_owned(),
     ];
+    if let Some((shell, build, tests)) = build_then_test(command, workspace) {
+        driver.push(format!(
+            "--build={}",
+            serde_json::json!([shell.clone(), "-c", build])
+        ));
+        driver.extend(["--".to_owned(), shell, "-c".to_owned(), tests]);
+        return driver;
+    }
+    driver.push("--".to_owned());
     driver.extend(command.iter().cloned());
     driver
 }

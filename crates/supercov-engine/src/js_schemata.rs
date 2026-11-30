@@ -18,6 +18,27 @@
 //! timeout error past its limit. With no mutant active every switch takes
 //! the original.
 //!
+//! # Types
+//!
+//! A switched TypeScript file is `@ts-nocheck`, but the types its exports
+//! are inferred to have are what every other file in the program sees, and
+//! a mutant's code is inferred along with the original's: on supergateway,
+//! `const wholeList = (request, result) => ...` switched to `() => undefined`
+//! was inferred to return `boolean | undefined | unknown`, and `tsc` failed
+//! in two files that called it, in every job of a pass whose command builds.
+//! So in TypeScript a switch gives the checker the original's types alone,
+//! with nothing changed at run time:
+//!
+//! - an expression's replacement is `never`: `(... ? ((h(), <replacement>)
+//!   as never) : <original>)`, and `never | T` is `T`;
+//! - the record is declared `{ a: number; h(): never }`, so the code after
+//!   `h();` in a statement's branch is unreachable to the checker, and a
+//!   branch that falls through where the original returns adds no
+//!   `undefined` to the function's return type;
+//! - in a statement's branch, what the function's own `return` and `yield`
+//!   give is `as never` (a bare `return;` gives `undefined as never`), as the
+//!   checker reads a `return` it knows cannot be reached for the type too.
+//!
 //! # Placement
 //!
 //! StrykerJS's placers decide where a mutant's switch goes: the mutated node
@@ -1774,6 +1795,99 @@ impl<'a> Visitable<'a> for SwitchCase<'a> {
     }
 }
 
+/// `<value> as never`.
+fn untyped<'a>(ast: AstBuilder<'a>, value: Expression<'a>) -> Expression<'a> {
+    ast.expression_ts_as(
+        Span::default(),
+        ast.expression_parenthesized(Span::default(), value),
+        ast.ts_type_never_keyword(Span::default()),
+    )
+}
+
+/// In a TypeScript switch's branch, what the function's own `return` and
+/// `yield` give, `as never`: the checker infers the function's types from
+/// the original's alone (the module's `# Types`). A function or class
+/// inside the branch keeps its own.
+struct UntypedExits<'a> {
+    ast: AstBuilder<'a>,
+}
+
+impl<'a> VisitMut<'a> for UntypedExits<'a> {
+    fn visit_return_statement(&mut self, statement: &mut oxc_ast::ast::ReturnStatement<'a>) {
+        walk_mut::walk_return_statement(self, statement);
+        let value = statement
+            .argument
+            .take()
+            .unwrap_or_else(|| self.ast.void_0(Span::default()));
+        statement.argument = Some(untyped(self.ast, value));
+    }
+
+    fn visit_yield_expression(&mut self, expression: &mut oxc_ast::ast::YieldExpression<'a>) {
+        walk_mut::walk_yield_expression(self, expression);
+        // `yield*` hands on what another iterator yields, typed by it.
+        if expression.delegate {
+            if let Some(value) = expression.argument.take() {
+                expression.argument = Some(untyped(self.ast, value));
+            }
+            return;
+        }
+        let value = expression
+            .argument
+            .take()
+            .unwrap_or_else(|| self.ast.void_0(Span::default()));
+        expression.argument = Some(untyped(self.ast, value));
+    }
+
+    fn visit_function(
+        &mut self,
+        _function: &mut oxc_ast::ast::Function<'a>,
+        _flags: oxc_syntax::scope::ScopeFlags,
+    ) {
+    }
+
+    fn visit_arrow_function_expression(
+        &mut self,
+        _function: &mut oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
+    }
+
+    fn visit_class(&mut self, _class: &mut oxc_ast::ast::Class<'a>) {}
+}
+
+/// The record's type in a TypeScript file, `{ a: number; h(): never }`:
+/// written where the record is declared, as the checker takes a call for
+/// one that never returns only through a declaration that names its type.
+pub(crate) fn record_type<'a>(ast: AstBuilder<'a>) -> oxc_ast::ast::TSType<'a> {
+    let key = |name: &str| {
+        PropertyKey::StaticIdentifier(ast.alloc_identifier_name(Span::default(), ast.ident(name)))
+    };
+    let active = ast.ts_signature_property_signature(
+        Span::default(),
+        false,
+        false,
+        false,
+        key("a"),
+        Some(ast.ts_type_annotation(Span::default(), ast.ts_type_number_keyword(Span::default()))),
+    );
+    let count = ast.ts_signature_method_signature(
+        Span::default(),
+        key("h"),
+        false,
+        false,
+        oxc_ast::ast::TSMethodSignatureKind::Method,
+        NONE,
+        NONE,
+        ast.alloc_formal_parameters(
+            Span::default(),
+            FormalParameterKind::Signature,
+            ast.vec(),
+            NONE,
+        ),
+        Some(ast.ts_type_annotation(Span::default(), ast.ts_type_never_keyword(Span::default()))),
+    );
+    ast.ts_type_type_literal(Span::default(), ast.vec_from_array([active, count]))
+}
+
 struct Switches<'p, 'a> {
     ast: AstBuilder<'a>,
     record: &'p str,
@@ -1781,6 +1895,9 @@ struct Switches<'p, 'a> {
     plans: &'p [MutantPlan],
     /// By the node a switch goes on: the mutants, in order.
     places: HashMap<PlaceKey, Vec<usize>>,
+    /// Whether the file is TypeScript, whose switches keep the original's
+    /// types (the module's `# Types`).
+    typescript: bool,
 }
 
 impl<'a> Switches<'_, 'a> {
@@ -1839,10 +1956,21 @@ impl<'a> Switches<'_, 'a> {
                 self.ast
                     .vec_from_array([count(self.ast, self.record), applied]),
             );
+            let mut consequent = self.ast.expression_parenthesized(Span::default(), counted);
+            if self.typescript {
+                consequent = self.ast.expression_parenthesized(
+                    Span::default(),
+                    self.ast.expression_ts_as(
+                        Span::default(),
+                        consequent,
+                        self.ast.ts_type_never_keyword(Span::default()),
+                    ),
+                );
+            }
             result = self.ast.expression_conditional(
                 span,
                 switch_test(self.ast, self.record, index),
-                self.ast.expression_parenthesized(Span::default(), counted),
+                consequent,
                 result,
             );
         }
@@ -1858,7 +1986,13 @@ impl<'a> Switches<'_, 'a> {
     ) -> Statement<'a> {
         let ast = self.ast;
         let mut result = ast.statement_block(Span::default(), original);
-        for (index, applied) in branches.into_iter().rev() {
+        for (index, mut applied) in branches.into_iter().rev() {
+            if self.typescript {
+                let mut untyped = UntypedExits { ast };
+                for statement in applied.iter_mut() {
+                    untyped.visit_statement(statement);
+                }
+            }
             let mut body =
                 ast.vec1(ast.statement_expression(Span::default(), count(ast, self.record)));
             body.extend(applied);
@@ -1981,6 +2115,7 @@ pub(crate) fn place<'a>(
         mutants,
         plans: &plans,
         places,
+        typescript: program.source_type.is_typescript(),
     };
     switches.visit_program(program);
     plans
@@ -2736,6 +2871,70 @@ mod tests {
             let test = format!("r.a === {index}");
             assert_eq!(code.matches(&test).count(), 1, "{test}: {code}");
         }
+    }
+
+    /// In TypeScript a switch gives the checker the original's types alone:
+    /// a replacement expression is `never`, and in a statement's copy what
+    /// the function's own `return` and `yield` give is `never` too; a
+    /// function or class in the copy keeps its own. JavaScript is written
+    /// as before.
+    #[test]
+    fn a_typescript_switch_keeps_the_original_s_types() {
+        let source = "export function f(x: number) {\n  switch (x) {\n    case 0: return \"zero\";\n    case 1: let y = x; return y;\n    default: return;\n  }\n}\nexport function* g(n: number) {\n  switch (n) {\n    case 0: yield n; yield; yield* [n]; const inner = () => { return n; }; function named() { return n; } class K { m() { return 1; } } break;\n    case 1: let q = n; h(q);\n  }\n}\nexport const s = (a: number, b: number) => a + b;\n";
+        let mutants = [
+            on(
+                source,
+                "case 1: let y = x; return y;",
+                "ConditionalExpression",
+                "empty",
+            ),
+            on(
+                source,
+                "case 1: let q = n; h(q);",
+                "ConditionalExpression",
+                "empty",
+            ),
+            on(source, "a + b", "ArithmeticOperator", "-"),
+        ];
+        let (code, placed) = switched(source, "src/t.ts", &mutants, &HashSet::default());
+        parses(&code, "src/t.ts");
+        assert!(
+            placed.iter().all(|mutant| mutant.unplaceable.is_none()),
+            "{placed:?}"
+        );
+        for written in [
+            "r.a === 2 ? (r.h(), a - b) as never : a + b",
+            "return \"zero\" as never;",
+            "return void 0 as never;",
+            "yield n as never;",
+            "yield void 0 as never;",
+            "yield* [n] as never;",
+        ] {
+            assert!(code.contains(written), "{written}: {code}");
+        }
+        // Once in each copy, and as written.
+        assert_eq!(code.matches("return \"zero\";").count(), 1, "{code}");
+        assert_eq!(code.matches("return n;").count(), 4, "{code}");
+        assert_eq!(code.matches("return 1;").count(), 2, "{code}");
+        assert_eq!(code.matches("as never").count(), 6, "{code}");
+
+        let script = source.replace(": number", "").replace("export ", "");
+        let mutants = [
+            on(
+                &script,
+                "case 1: let y = x; return y;",
+                "ConditionalExpression",
+                "empty",
+            ),
+            on(&script, "a + b", "ArithmeticOperator", "-"),
+        ];
+        let (code, _) = switched(&script, "src/t.js", &mutants, &HashSet::default());
+        parses(&code, "src/t.js");
+        assert!(!code.contains("never"), "{code}");
+        assert!(
+            code.contains("r.a === 1 ? (r.h(), a - b) : a + b"),
+            "{code}"
+        );
     }
 
     /// A `var` is wrapped where a lexical declaration is not, and a `declare
