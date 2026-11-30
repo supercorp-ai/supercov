@@ -1824,13 +1824,8 @@ impl<'a> VisitMut<'a> for UntypedExits<'a> {
 
     fn visit_yield_expression(&mut self, expression: &mut oxc_ast::ast::YieldExpression<'a>) {
         walk_mut::walk_yield_expression(self, expression);
-        // `yield*` hands on what another iterator yields, typed by it.
-        if expression.delegate {
-            if let Some(value) = expression.argument.take() {
-                expression.argument = Some(untyped(self.ast, value));
-            }
-            return;
-        }
+        // A bare `yield` gives `undefined`; `yield*` always names what it
+        // hands on.
         let value = expression
             .argument
             .take()

@@ -2596,7 +2596,14 @@ mod tests {
             owned(&["a \"x && y; z|w\"", "b 'p && q (r)'", r"c \&\& d"])
         );
         assert_eq!(steps("a\\ b && c"), owned(&["a\\ b", "c"]));
+        // A quote of the other kind, a backslash in single quotes and a `$`
+        // that starts no substitution are text.
+        assert_eq!(
+            steps(r#"a "it's" && b 'say "hi" \' && c $HOME"#),
+            owned(&[r#"a "it's""#, r#"b 'say "hi" \'"#, "c $HOME"])
+        );
         for other in [
+            "",
             "only one",
             "a && b || c",
             "a | b && c",
@@ -2684,6 +2691,8 @@ mod tests {
             &["npm", "run", "build"],
             &["sh"],
             &["/"],
+            &["/", "-c", "npm run build && npm test"],
+            &["/bin/", "-c", "npm run build && npm test"],
         ] {
             assert_eq!(split(whole), None, "{whole:?}");
         }
@@ -3319,8 +3328,11 @@ fn build_then_test(command: &[String], workspace: &Path) -> Option<(String, Stri
     let [shell, flag, script] = command else {
         return None;
     };
-    let name = Path::new(shell).file_name()?.to_str()?;
-    if !matches!(name, "sh" | "bash" | "dash" | "zsh") || flag != "-c" {
+    if !matches!(
+        shell.rsplit('/').next(),
+        Some("sh" | "bash" | "dash" | "zsh")
+    ) || flag != "-c"
+    {
         return None;
     }
     let steps = and_steps(script)?;
