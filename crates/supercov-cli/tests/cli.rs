@@ -6892,6 +6892,176 @@ fn typescript_tests_compiled_into_another_directory_run_and_are_measured() {
     assert!(line.contains("small orders pay ["), "{line}");
 }
 
+/// A command that builds its TypeScript with `tsc` and then tests the
+/// build, end to end: the strong pass builds the switched copy once, and
+/// every job runs the tests against that build. The switches keep the types
+/// another file infers from a switched one: `label`'s replacement
+/// `() => undefined`, and a body emptied where the original returns, would
+/// each fail `tsc` in `use.ts`, and every mutant would be an error. Each
+/// job starts only its own test file.
+#[cfg(unix)]
+#[test]
+fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
+    let project = Project::empty("tsc-build-strong");
+    let builds = project.root.join("builds.log");
+    project.write(
+        "package.json",
+        r#"{ "name": "tsc-build-strong", "scripts": { "build": "node count.js && tsc -p ." } }"#,
+    );
+    let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules");
+    std::os::unix::fs::symlink(
+        modules.canonicalize().unwrap(),
+        project.root.join("node_modules"),
+    )
+    .unwrap();
+    project.write(".gitignore", "node_modules\ndist\nbuilds.log\n");
+    // Each build says whether a strong pass ran it, where the test reads it.
+    project.write(
+        "count.js",
+        &format!(
+            "require('node:fs').appendFileSync({:?}, (process.env.SUPERCOV_STRONG_RESULTS ? 'strong' : 'measured') + '\\n');\n",
+            builds.display().to_string()
+        ),
+    );
+    project.write(
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "module": "commonjs", "target": "es2022", "outDir": "dist", "rootDir": "src", "strict": true, "types": ["node"] }, "include": ["src"] }"#,
+    );
+    project.write(
+        "src/names.ts",
+        "export const label = (name: string) => name.trim() || \"anonymous\";\n\nexport function fee(sum: number) {\n  if (sum > 100) {\n    return 0;\n  }\n  return 5;\n}\n\nexport function* steps(to: number) {\n  for (let at = 1; at <= to; at++) {\n    yield at;\n  }\n}\n",
+    );
+    // `use.ts` has no mutant, so it is checked as written: the types it
+    // reads from `names.ts` are what the switches leave them. (A file with a
+    // mutant is `@ts-nocheck` in the copy, and would check nothing.)
+    project.write(
+        "src/input.ts",
+        "export const given = process.argv[2] as string;\nexport const total = Number(process.argv[3]);\n",
+    );
+    project.write(
+        "src/use.ts",
+        "import { fee, label, steps } from \"./names\";\nimport { given, total } from \"./input\";\n\nexport const shown: string = label(given);\nexport const charged: number = fee(total);\nexport const counted: Generator<number, void, unknown> = steps(total);\n",
+    );
+    project.write(
+        "src/main.ts",
+        "import { charged, counted, shown } from \"./use\";\n\nconsole.log([shown, charged, [...counted].length].join(\" \"));\n",
+    );
+    project.write(
+        "tests/built.test.js",
+        "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { execFileSync } = require('node:child_process');\nconst run = (...args) => execFileSync(process.execPath, ['dist/main.js', ...args], { encoding: 'utf8' }).trim();\ntest('big orders ship free', () => equal(run(' ann ', '150'), 'ann 0 150'));\ntest('small orders pay, unnamed', () => equal(run('  ', '10'), 'anonymous 5 10'));\ntest('one step', () => equal(run('b', '1'), 'b 5 1'));\n",
+    );
+    // A test file no mutant has for a candidate: no job starts a process
+    // for it, as a node:test job starts `node --test` with its own file
+    // alone. `started.js`, which node:test loads in each file's process,
+    // notes the job processes started for it.
+    project.write(
+        "tests/other.test.js",
+        "require('node:test').test('arithmetic', () => require('node:assert/strict').equal(1 + 1, 2));\n",
+    );
+    project.write(
+        "started.js",
+        &format!(
+            "if (process.env.SUPERCOV_STRONG_JOB && /other\\.test\\.js$/.test(process.argv[1] ?? '')) require('node:fs').appendFileSync({:?}, 'other\\n');\n",
+            builds.display().to_string()
+        ),
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let tested = project
+        .supercov(&[
+            "mutants",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "npm run build && node --require ./started.js --test 'tests/*.test.js'",
+        ])
+        .json();
+    // Every mutant was tested, through the build: the tests read only
+    // `dist/`.
+    assert_eq!(tested["summary"]["error"], 0, "{tested}");
+    assert!(
+        tested["summary"]["killed"].as_u64().unwrap_or(0) > 5,
+        "{tested}"
+    );
+    let said = std::fs::read_to_string(&builds).unwrap();
+    assert_eq!(
+        said.lines().filter(|line| *line == "strong").count(),
+        1,
+        "{said}"
+    );
+    assert!(!said.contains("other"), "{said}");
+}
+
+/// A build that fails in the switched copy makes every mutant an error that
+/// says so, and no job runs.
+#[cfg(unix)]
+#[test]
+fn a_build_that_fails_in_the_switched_copy_makes_its_mutants_errors() {
+    let project = Project::empty("strong-build-fails");
+    project.write(
+        "package.json",
+        r#"{ "name": "strong-build-fails", "scripts": { "build": "node build.js" } }"#,
+    );
+    project.write(".gitignore", "dist\n");
+    project.write(
+        "build.js",
+        "const fs = require('node:fs');\nif (process.env.SUPERCOV_STRONG_RESULTS) { console.error('no build in a pass'); process.exit(3); }\nfs.mkdirSync('dist', { recursive: true });\nfs.copyFileSync('src/fee.js', 'dist/fee.js');\n",
+    );
+    project.write(
+        "src/fee.js",
+        "function fee(sum) {\n  return sum > 100 ? 0 : 5;\n}\nmodule.exports = { fee };\n",
+    );
+    project.write(
+        "tests/fee.test.js",
+        "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { fee } = require('../src/fee.js');\ntest('small orders pay', () => equal(fee(1), 5));\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let tested = project
+        .supercov(&[
+            "mutants",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "npm run build && node --test tests/fee.test.js",
+        ])
+        .json();
+    assert_eq!(tested["summary"]["killed"], 0, "{tested}");
+    assert!(
+        tested["summary"]["error"].as_u64().unwrap_or(0) > 0,
+        "{tested}"
+    );
+    let listed = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "mutants",
+            "src/fee.js",
+            "--json",
+            "--limit",
+            "0",
+        ])
+        .json();
+    // Each mutant the pass was to run; the plan decides the others without
+    // a job.
+    for mutant in listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|mutant| mutant["status"] != "not-infected")
+    {
+        assert_eq!(mutant["strong"]["status"], "error", "{mutant}");
+        let reason = mutant["strong"]["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("`npm run build`, did not pass without a mutant (exited 3")
+                && reason.contains("no build in a pass"),
+            "{mutant}"
+        );
+    }
+}
+
 #[test]
 fn the_command_runs_as_given_and_a_build_is_the_commands_to_run() {
     let project = Project::empty("built");

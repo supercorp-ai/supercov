@@ -5,6 +5,10 @@
 // copy, with the plan (SUPERCOV_STRONG_PLAN) and where the verdicts go
 // (SUPERCOV_STRONG_RESULTS).
 //
+// A command that builds and then tests (`sh -c "<build> && <tests>"`) is
+// split by the engine: the driver runs the build once, before any job, and
+// each job starts the tests' steps (`buildOnce`).
+//
 // Each job is one start of the command for one test file: the mutant on in
 // every process from its start (SUPERCOV_ACTIVE_MUTANT), only the job's tests
 // run (SUPERCOV_STRONG_JOB, read by the runner's adapter through
@@ -28,7 +32,7 @@
 // mutant, and its limit there is 3x the slower of that run and its
 // baseline, and 10 s: only a job past that is a timeout.
 import { fork, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, constants, cpus } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -215,7 +219,155 @@ export function commandFor(command, file, root = process.cwd(), runner = undefin
         return [process.execPath, file];
     if (program && /^bun(?:\.exe)?$/.test(basename(program)) && first === "test")
         return [...command, `./${file}`];
+    if (runner === "node:test") {
+        const narrowed = nodeTestFor(command, file, root);
+        if (narrowed)
+            return narrowed;
+    }
     return withoutNpx(command, root);
+}
+
+// Node's options that take a value as the next word (`--import tsx`); one
+// written `--name=value` takes none.
+const NODE_VALUE_OPTIONS = new Set([
+    "--import", "--require", "-r", "--loader", "--experimental-loader", "--conditions", "-C",
+    "--env-file", "--env-file-if-exists", "--input-type", "--title", "--inspect-port",
+    "--test-reporter", "--test-reporter-destination", "--test-concurrency", "--test-timeout",
+    "--test-name-pattern", "--test-skip-pattern", "--test-shard", "--test-isolation",
+    "--test-coverage-include", "--test-coverage-exclude", "--test-coverage-branches",
+    "--test-coverage-functions", "--test-coverage-lines", "--test-global-setup", "--watch-path",
+]);
+
+// `node [options] --test [patterns]` with the patterns replaced by the job's
+// file, as words, or undefined where `words` is not such a command. Node
+// starts a process for each test file its patterns name, and a file the job
+// does not run still costs that process its start and its loaders: a job
+// on supergateway, whose 227 files each load tsx, took 45 s to run one
+// file's tests, and its baseline passed its limit beside the jobs next to it.
+// A word that may be the value of an option this does not know (one that is
+// no test file, directory or glob) leaves the command as it is.
+export function nodeTestWords(words, file, root) {
+    let at = 0;
+    while (at < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at]))
+        at += 1;
+    if (!/^node(?:\.exe)?$/.test(basename(words[at] ?? "")))
+        return undefined;
+    const kept = words.slice(0, at + 1);
+    let test = false;
+    for (let index = at + 1; index < words.length; index += 1) {
+        const word = words[index];
+        if (word === "--")
+            return undefined;
+        if (word === "--test") {
+            test = true;
+            kept.push(word);
+            continue;
+        }
+        if (word.startsWith("-")) {
+            kept.push(word);
+            if (!word.includes("=") && NODE_VALUE_OPTIONS.has(word)) {
+                if (index + 1 >= words.length)
+                    return undefined;
+                kept.push(words[++index]);
+            }
+            continue;
+        }
+        const names = /[*?[{]/.test(word) || /\.[cm]?[jt]sx?$/.test(word) || isDirectory(join(root, word));
+        if (!names)
+            return undefined;
+    }
+    return test ? [...kept, `./${file}`] : undefined;
+}
+
+function isDirectory(path) {
+    try {
+        return statSync(path).isDirectory();
+    }
+    catch {
+        return false;
+    }
+}
+
+// The command for a node:test job: `node ... --test` with only the job's
+// file (`nodeTestWords`), itself or as the one command of a shell's `-c`
+// script (the tests' steps of a command that builds first).
+function nodeTestFor(command, file, root) {
+    const [program, flag, script, ...rest] = command;
+    if (/^(?:sh|bash|dash|zsh)$/.test(basename(program ?? "")) && flag === "-c" && typeof script === "string" && rest.length === 0) {
+        const words = shellWords(script);
+        const narrowed = words && nodeTestWords(words, file, root);
+        return narrowed && [program, flag, narrowed.map(shellQuoted).join(" ")];
+    }
+    return nodeTestWords(command, file, root);
+}
+
+// A shell script's words, unquoted, where it is one simple command: no
+// operator, substitution, expansion, redirection or line break outside
+// single quotes. Undefined for any other script.
+export function shellWords(script) {
+    const words = [];
+    let word;
+    let single = false;
+    let double = false;
+    for (let index = 0; index < script.length; index += 1) {
+        const c = script[index];
+        if (single) {
+            if (c === "'")
+                single = false;
+            else
+                word += c;
+            continue;
+        }
+        if (c === "\\") {
+            const next = script[index + 1];
+            if (next === undefined || next === "\n")
+                return undefined;
+            if (double && !"$`\"\\".includes(next))
+                word = (word ?? "") + c;
+            word = (word ?? "") + next;
+            index += 1;
+            continue;
+        }
+        if (double) {
+            if (c === "\"")
+                double = false;
+            else if (c === "$" || c === "`")
+                return undefined;
+            else
+                word += c;
+            continue;
+        }
+        if (c === "'") {
+            single = true;
+            word ??= "";
+            continue;
+        }
+        if (c === "\"") {
+            double = true;
+            word ??= "";
+            continue;
+        }
+        if (c === " " || c === "\t") {
+            if (word !== undefined)
+                words.push(word);
+            word = undefined;
+            continue;
+        }
+        if ("|&;()<>$`\n\r#~".includes(c))
+            return undefined;
+        word = (word ?? "") + c;
+    }
+    if (single || double)
+        return undefined;
+    if (word !== undefined)
+        words.push(word);
+    return words.length ? words : undefined;
+}
+
+// A word as a POSIX shell reads it back: as it is where nothing in it is
+// special, else in single quotes.
+export function shellQuoted(word) {
+    return /^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
 }
 
 // `npx <tool> ...` where the project has the tool: the tool itself. npx
@@ -408,7 +560,61 @@ function stop(child) {
     }
 }
 
-export async function drive({ command, plan, resultsPath, root = process.cwd(), workers = parallelism(), environment = process.env, graceMs = 10_000, baselineGraceMs = 60_000, aloneGraceMs = graceMs }) {
+// Runs a command's build once, before any job (`--build`, where the engine
+// split `sh -c "<build> && <tests>"`): its output goes to `log`. Whether it
+// passed, and if not, what it said last.
+export function buildOnce(build, { root, environment, log }) {
+    return new Promise((resolveBuild) => {
+        const [program, ...args] = build;
+        let child;
+        try {
+            child = spawn(program, args, {
+                cwd: root,
+                // No mutant is on in the build: the switches are read while
+                // the tests run, and the build is the same for every one.
+                env: { ...environment, SUPERCOV_ACTIVE_MUTANT: "-", SUPERCOV_STRONG_PLAN: "" },
+                stdio: ["ignore", "pipe", "pipe"],
+                detached: process.platform !== "win32",
+                shell: process.platform === "win32",
+                windowsHide: true,
+            });
+        }
+        catch (error) {
+            resolveBuild({ passed: false, said: String(error?.message ?? error) });
+            return;
+        }
+        track(child);
+        const keep = (chunk) => {
+            try {
+                appendFileSync(log, chunk);
+            }
+            catch {
+                // The log is for reading only.
+            }
+        };
+        child.stdout.on("data", keep);
+        child.stderr.on("data", keep);
+        const done = (code, error) => {
+            if (code === 0) {
+                resolveBuild({ passed: true });
+                return;
+            }
+            let output = "";
+            try {
+                output = readFileSync(log, "utf8");
+            }
+            catch {
+                // Nothing was written.
+            }
+            const last = output.trim().split("\n").slice(-5).join("\n");
+            resolveBuild({ passed: false, said: error ? String(error.message ?? error) : `exited ${code}${last ? `: ${last}` : ""}` });
+        };
+        child.once("error", (error) => done(null, error));
+        child.once("close", (code) => done(code));
+    });
+}
+
+export async function drive({ command, build, plan, resultsPath, root = process.cwd(), workers = parallelism(), environment = process.env, graceMs = 10_000, baselineGraceMs = 60_000, aloneGraceMs = graceMs }) {
     const started = Date.now();
     // Once the pass is told to stop (`stopped-at` beside the results), its
     // jobs are stopped under their tests: one that ends then says nothing of
@@ -870,10 +1076,22 @@ export async function drive({ command, plan, resultsPath, root = process.cwd(), 
         write({ id: mutant.id, status: "survived", tests: ran, durationMs: Date.now() - begun });
     }
 
+    // The command's build, once: every job runs the tests' steps alone. A
+    // build that fails leaves no mutant a job could test.
+    let unbuilt;
+    if (build && plan.mutants.some((planned) => !planned.decided)) {
+        const built = await buildOnce(build, { root, environment, log: join(work, "build.log") });
+        if (!built.passed)
+            unbuilt = `the command's build, \`${build.at(-1)}\`, did not pass without a mutant (${built.said}), so it could not test this one`;
+    }
     const pending = [];
     for (const planned of plan.mutants) {
         if (planned.decided)
             continue;
+        if (unbuilt !== undefined) {
+            write({ id: planned.id, status: "error", reason: unbuilt, tests: 0, durationMs: 0 });
+            continue;
+        }
         // A Rust mutant (Rust compiled to wasm) is switched by its index in
         // its file's list, as the pass's build placed it.
         const found = planned.language === "rust" ? { index: planned.index, entry: {} } : indexes.get(planned.id);
@@ -940,11 +1158,17 @@ export async function drive({ command, plan, resultsPath, root = process.cwd(), 
     return 0;
 }
 
-// `node strongJobs.mjs -- <command>`
+// `node strongJobs.mjs [--build=<words as JSON>] -- <command>`
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    let first = 2;
+    let build;
+    if (process.argv[first]?.startsWith("--build=")) {
+        build = JSON.parse(process.argv[first].slice("--build=".length));
+        first += 1;
+    }
     // Bun leaves the `--` out of process.argv.
-    const at = process.argv.indexOf("--", 2);
-    const command = process.argv.slice(at < 0 ? 2 : at + 1);
+    const at = process.argv.indexOf("--", first);
+    const command = process.argv.slice(at < 0 ? first : at + 1);
     const planPath = process.env.SUPERCOV_STRONG_PLAN;
     const resultsPath = process.env.SUPERCOV_STRONG_RESULTS;
     if (!command.length || !planPath || !resultsPath) {
@@ -961,5 +1185,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
     process.on("exit", stopStarted);
     const plan = JSON.parse(readFileSync(planPath, "utf8"));
-    process.exitCode = await drive({ command, plan, resultsPath });
+    process.exitCode = await drive({ command, build, plan, resultsPath });
 }

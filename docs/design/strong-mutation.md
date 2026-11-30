@@ -874,6 +874,54 @@ and before any of the job's tests could start. A measured run still checks:
 whether its command passes is the project's. Next says `Skipping validation
 of types` in the strong command's log.
 
+**A TypeScript switch keeps the original's types.** A switched TypeScript
+file is `@ts-nocheck`, but the types its exports are inferred to have are
+what every other file sees, and a mutant's code was inferred along with the
+original's. On supergateway, `const wholeList = (request, result) => ...`
+switched to `() => undefined` made `tsc` fail in the two files that call it,
+so `npm run build` failed in every job, and all 7,078 mutants of the pass
+were `error`s ("does not finish without a mutant"). In TypeScript a switch
+now gives the checker the original's types alone, with nothing changed at
+run time (`js_schemata.rs`, `# Types`): an expression's replacement is
+`as never` (`never | T` is `T`); the record is declared
+`{ a: number; h(): never }`, so a statement's branch after `h();` is
+unreachable to the checker and one that falls through where the original
+returns adds no `undefined`; and in a statement's copy, what the function's
+own `return` and `yield` give is `as never`, as the checker reads an
+unreachable `return` for the type too. JavaScript is written as before.
+
+**A command that builds, then tests.** The jobs driver starts the command
+once per job, and a build in it ran in every job: `sh -c "npm run build &&
+node --test ..."` ran supergateway's build (its `prebuild` deletes `dist`,
+then `tsc` writes it again) thousands of times, under the tests of the jobs
+beside it, which start `node dist/index.js`. The switched copy builds the same
+with any mutant, as a switch is read while the tests run. So where the
+command is a shell's `-c` script that is a plain chain of `&&`, its build's
+steps first (a step that names `build`, a `build:` or `:build` script, or a
+script that runs one) and none after them, the engine gives the driver the
+build (`--build=<words>`) and the tests' steps as the command
+(`build_then_test` in `javascript_run.rs`). The driver builds once, with no
+mutant on, before any job (`buildOnce`), its output in the pass's
+`build.log`; a build that fails makes each mutant left to run an `error`
+that quotes its last lines, and no job starts. Any other script (a pipe,
+`||`, `;`, a subshell or substitution, a bare `tsc` the words do not call a
+build) runs whole in each job, as before. On supergateway's `toolNames.ts`
+against two test files: 245 mutants in 17 s, the verdicts of the same
+command without its build, where every job building took 75 s.
+
+**A node:test job starts its own file.** `node --test` starts a process
+for each test file its patterns name, and the adapter (`strongJob.mjs`) runs
+none of a file's tests that the job does not: but each such file still cost
+its process, its start and its loaders. On supergateway, whose 227 test files
+each load tsx, a job took 45 s to run one file's tests, its baseline passed
+its limit beside the jobs next to it, and the file "did not finish without a
+mutant". A node:test job now starts `node ... --test` with its own file in
+place of the command's patterns (`nodeTestWords`), where the command is
+`node` itself or the one command of a shell's `-c` script (the tests' steps
+of a command that builds first). A word that may be the value of an option
+Supercov does not know (one that is no test file, directory or glob), `--`,
+or a script that is not one simple command leaves the command as it is.
+
 **Static mutants.** A mutant whose switch is evaluated while the module
 loads (no function or instance field initializer around it) carries
 `"static": true` in `mutants.json`.

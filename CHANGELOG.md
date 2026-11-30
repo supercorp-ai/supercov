@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.30.1
+
+**Fixed**
+
+- JavaScript strong pass over TypeScript that a command builds with `tsc` (`sh -c "npm run build && node --test ..."`): every mutant was an `error` ("does not finish without a mutant"), because a switched file's mutants changed the types other files infer from it, and the build failed. Switches in TypeScript now leave the checker the original's types, with nothing changed at run time.
+- A command that builds and then tests, `sh -c "<build> && <tests>"`, now builds once per strong pass instead of once per job. Rebuilding in every job was slow, and a build that deletes its output could break the tests of jobs running beside it. A build that fails without a mutant makes every mutant left to run an `error` that quotes its output. On one TypeScript project, 245 mutants went from 75 s to 17 s, with the same verdicts.
+- A node:test strong pass now starts only the job's own test file, where the command is `node --test <patterns>`, directly or in `sh -c`. Every job used to start a process for every test file, which took 45 s per job on a 227-file suite and pushed baselines past their limits, so their mutants were `error`s.
+
 ## 4.30.0
 
 **Added**

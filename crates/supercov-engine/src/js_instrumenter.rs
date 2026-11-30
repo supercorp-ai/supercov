@@ -6809,7 +6809,12 @@ fn instrument_strong<'a>(
                 Span::default(),
                 runtime_declaration_kind,
                 ast.binding_pattern_binding_identifier(Span::default(), ast.ident(&record)),
-                NONE,
+                program.source_type.is_typescript().then(|| {
+                    ast.alloc_ts_type_annotation(
+                        Span::default(),
+                        crate::js_schemata::record_type(ast),
+                    )
+                }),
                 Some(slot),
                 false,
             )),
