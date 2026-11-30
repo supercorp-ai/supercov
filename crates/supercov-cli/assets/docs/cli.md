@@ -1302,11 +1302,12 @@ The merged run keeps the strong verdicts the runs saved (`mutants test`,
 from each run, and how many the merged run's plan decides without running
 them (`1265 strong verdict(s) kept from runs r8, r7: 1103 from r8, 150 from
 r7, 12 the merged run's plan decides`). A verdict two runs hold alike counts
-for the first run named. A kill in any run is a kill. A survival stands only where the run that
-let the mutant survive measured every test of the merged suite that could
-kill it; where another run's tests could, and it has no verdict, the mutant is
-left for a pass over the merged run to run. An error stands only where no run
-holds anything else. A run whose verdicts are of another mutant set than the
+for the first run named. A kill in any run is a kill. A survival stands only
+where every test of the merged suite that could kill it ran with the mutant in
+a run that let it survive, or in one whose tests passed without running the
+mutated code; where another run's tests could, and it has no verdict, the
+mutant is left for a pass over the merged run to run. An error stands only
+where no run holds anything else. A run whose verdicts are of another mutant set than the
 merged run lists lends none, and `merge` names it; a run some of whose tests
 another measured again lends none either. Split a strong pass across jobs this
 way: each job measures and runs `supercov mutants --shard k/n -- <command>`,
