@@ -25,6 +25,16 @@ if ((process.env.NODE_OPTIONS ?? "").split(/\s+/).filter((option) => option === 
     !process.execArgv.includes("--enable-source-maps") &&
     typeof Module.setSourceMapsSupport === "function")
     Module.setSourceMapsSupport(true, { nodeModules: false, generatedCode: true });
+// `node --check` with source maps on fails on any file with an inline map
+// ("TypeError: WeakRef: invalid target", Node 24), and every instrumented
+// copy has one: a site's `node --check assets/scripts/landing.js` failed its
+// test command. A syntax check runs nothing that a stack trace could name.
+if (process.execArgv.includes("--check") || process.execArgv.includes("-c")) {
+    if (typeof Module.setSourceMapsSupport === "function")
+        Module.setSourceMapsSupport(false);
+    else
+        process.setSourceMapsEnabled?.(false);
+}
 // Before anything else loads: every module after this compiles from the
 // code the run's earlier processes left (atomic.mjs says why). Not in npm's
 // own process (`npm run`, `npx`, `npm exec`), which runs none of the
@@ -155,6 +165,184 @@ virtualMachine.createContext = function createContextWithRuntime(...parameters) 
     }
     return context;
 };
+// A test can read a measured file as text instead of importing it: to check
+// what it says, or to run it in a `vm` sandbox of its own, as a browser
+// script's test does without a browser. The instrumented copy then changed
+// the test's result: a test that parsed the script's first line failed on
+// the runtime loader there, and a script run in a fresh context failed on
+// "Cannot read properties of undefined (reading 'mcdcBegin')". Code
+// Supercov does not measure (tests, their helpers, the project's scripts)
+// reads a measured file as its author wrote it. Measured code and tools under
+// node_modules still read the copy: an application serving its own browser
+// script, or a bundler, serves what Supercov measures. Text that is a
+// measured file, run in a `vm` context, runs as the copy with the process's
+// runtime there, so a sandboxed script is still measured.
+installProjectSourceText();
+function installProjectSourceText() {
+    const workspace = fileURLToPath(new URL("../../", import.meta.url));
+    let authored;
+    try {
+        authored = new Set(JSON.parse(readFileSync(new URL("./authored-sources.json", import.meta.url), "utf8")));
+    }
+    catch {
+        return;
+    }
+    if (authored.size === 0)
+        return;
+    const authoredRoot = fileURLToPath(new URL("./.authored/", import.meta.url));
+    const changedRoot = fileURLToPath(new URL("./.changed/", import.meta.url));
+    const roots = [...new Set([workspace, (() => {
+                try {
+                    return realpathSync(workspace);
+                }
+                catch {
+                    return workspace;
+                }
+            })()])];
+    const local = (file) => {
+        let absolute;
+        try {
+            absolute = resolve(file instanceof URL ? fileURLToPath(file) : file);
+        }
+        catch {
+            return undefined;
+        }
+        for (const root of roots) {
+            const inside = relative(root, absolute);
+            if (inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside))
+                return inside.split(sep).join("/");
+        }
+        return undefined;
+    };
+    const { readFileSync: readSync, readFile: readCallback, existsSync: exists } = fs;
+    const { readFile: readPromise } = fs.promises;
+    // The text a tool of the command wrote to the file, or what its author wrote.
+    const authoredText = (file) => {
+        const changed = resolve(changedRoot, file);
+        return exists(changed) ? changed : resolve(authoredRoot, file);
+    };
+    // Whether the first frame above `above` is project code Supercov does not
+    // measure. A measured file carries the probe registration.
+    const unmeasured = new Map();
+    const readByUnmeasuredCode = (above) => {
+        const holder = {};
+        const limit = Error.stackTraceLimit;
+        try {
+            Error.stackTraceLimit = 8;
+            Error.captureStackTrace(holder, above);
+        }
+        finally {
+            Error.stackTraceLimit = limit;
+        }
+        for (const line of String(holder.stack).split("\n").slice(1)) {
+            const frame = /\(?((?:file:\/\/)?[^\s()]+?):\d+:\d+\)?$/.exec(line.trim())?.[1];
+            if (frame === undefined || frame.startsWith("node:"))
+                continue;
+            const caller = frame.startsWith("file:") ? fileURLToPath(frame) : frame;
+            const inside = local(caller);
+            // Supercov's own wrappers of the same read sit in between.
+            if (inside?.split("/").includes(".supercov"))
+                continue;
+            if (inside === undefined || inside.split("/").includes("node_modules"))
+                return false;
+            if (!unmeasured.has(inside)) {
+                let text = "";
+                try {
+                    text = String(Reflect.apply(readSync, fs, [caller, "utf8"]));
+                }
+                catch { }
+                unmeasured.set(inside, !text.includes("__supercovRegisterProbeV2"));
+            }
+            return unmeasured.get(inside);
+        }
+        return false;
+    };
+    const asAuthored = (target, above) => {
+        if (typeof target !== "string" && !(target instanceof URL))
+            return target;
+        const inside = local(target);
+        return inside !== undefined && authored.has(inside) && readByUnmeasuredCode(above)
+            ? authoredText(inside)
+            : target;
+    };
+    fs.readFileSync = function readFileSync(target, ...rest) {
+        return Reflect.apply(readSync, this, [asAuthored(target, readFileSync), ...rest]);
+    };
+    fs.readFile = function readFile(target, ...rest) {
+        return Reflect.apply(readCallback, this, [asAuthored(target, readFile), ...rest]);
+    };
+    fs.promises.readFile = function readFile(target, ...rest) {
+        return Reflect.apply(readPromise, this, [asAuthored(target, readFile), ...rest]);
+    };
+    // Measured files by their authored text, read the first time a `vm` call
+    // is given text as long as one of them.
+    let byText;
+    const lengths = new Set();
+    for (const file of authored) {
+        try {
+            lengths.add(fs.statSync(authoredText(file)).size);
+        }
+        catch { }
+    }
+    const copyOf = (code) => {
+        if (typeof code !== "string" || !lengths.has(Buffer.byteLength(code)))
+            return undefined;
+        if (byText === undefined) {
+            byText = new Map();
+            for (const file of authored) {
+                try {
+                    byText.set(String(Reflect.apply(readSync, fs, [authoredText(file), "utf8"])), resolve(roots[0], file));
+                }
+                catch { }
+            }
+        }
+        const copy = byText.get(code);
+        if (copy === undefined)
+            return undefined;
+        try {
+            const instrumented = String(Reflect.apply(readSync, fs, [copy, "utf8"]));
+            return instrumented.includes("__SUPERCOV_DIRECT_RUNTIME__") ? instrumented : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const withRuntime = (context) => {
+        if (context === null || (typeof context !== "object" && typeof context !== "function"))
+            return;
+        if (Object.prototype.hasOwnProperty.call(context, "__SUPERCOV_DIRECT_RUNTIME__"))
+            return;
+        try {
+            Object.defineProperty(context, "__SUPERCOV_DIRECT_RUNTIME__", {
+                configurable: true,
+                enumerable: false,
+                get: () => globalThis.__SUPERCOV_DIRECT_RUNTIME__ ?? process.__SUPERCOV_DIRECT_RUNTIME__,
+                set(value) {
+                    Object.defineProperty(context, "__SUPERCOV_DIRECT_RUNTIME__", {
+                        configurable: true, enumerable: false, writable: true, value,
+                    });
+                },
+            });
+        }
+        catch { }
+    };
+    const { runInContext, runInNewContext } = virtualMachine;
+    virtualMachine.runInContext = function runInContextMeasured(code, context, ...rest) {
+        const copy = copyOf(code);
+        if (copy === undefined)
+            return Reflect.apply(runInContext, this, [code, context, ...rest]);
+        withRuntime(context);
+        return Reflect.apply(runInContext, this, [copy, context, ...rest]);
+    };
+    virtualMachine.runInNewContext = function runInNewContextMeasured(code, context, ...rest) {
+        const copy = copyOf(code);
+        if (copy === undefined)
+            return Reflect.apply(runInNewContext, this, [code, context, ...rest]);
+        const sandbox = context ?? {};
+        withRuntime(sandbox);
+        return Reflect.apply(runInNewContext, this, [copy, sandbox, ...rest]);
+    };
+}
 // Workers are independent Node processes and an explicit `execArgv: []`
 // otherwise strips the preload that supplies the isolated runtime. Preserve
 // every user option while adding exactly one Supercov import.
