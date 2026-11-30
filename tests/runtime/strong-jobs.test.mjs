@@ -6,7 +6,7 @@ import test from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { delimiter } from "node:path";
-import { WASM_OUT, avaArguments, buildOnce, commandFor, drive, jestArguments, mochaArguments, outcomes, packageIsCommonJs, slots, turns, vitestArguments, withoutNpx } from "../../runtime/javascript/strongJobs.mjs";
+import { WASM_OUT, avaArguments, buildOnce, commandFor, drive, nodeTestWords, shellQuoted, shellWords, jestArguments, mochaArguments, outcomes, packageIsCommonJs, slots, turns, vitestArguments, withoutNpx } from "../../runtime/javascript/strongJobs.mjs";
 
 const runner = resolve(import.meta.dirname, "fixtures/strong-jobs-runner.mjs");
 
@@ -463,4 +463,55 @@ test("a pass with no mutant left to run does not build", async () => {
     finally {
         rmSync(root, { recursive: true, force: true });
     }
+});
+
+test("a node:test job starts node with its own file in place of the command's patterns", () => {
+    const root = mkdtempSync(join(tmpdir(), "supercov-node-test-"));
+    try {
+        mkdirSync(join(root, "tests"));
+        const file = "tests/a.test.ts";
+        const job = (command) => commandFor(command, file, root, "node:test");
+        assert.deepEqual(job(["node", "--import", "tsx", "--test", "--test-concurrency=1", "tests/**/*.test.ts"]), ["node", "--import", "tsx", "--test", "--test-concurrency=1", "./tests/a.test.ts"]);
+        assert.deepEqual(job(["/usr/bin/node", "--test"]), ["/usr/bin/node", "--test", "./tests/a.test.ts"]);
+        assert.deepEqual(job(["node", "--test", "tests", "x.test.mjs", "y.cts"]), ["node", "--test", "./tests/a.test.ts"]);
+        assert.deepEqual(job(["NODE_ENV=test", "node", "-r", "x", "--test", "t/**"]), ["NODE_ENV=test", "node", "-r", "x", "--test", "./tests/a.test.ts"]);
+        // In a shell's script, the one command of its tests' steps.
+        assert.deepEqual(
+            job(["sh", "-c", "node --import tsx --test --test-concurrency=1 --experimental-test-module-mocks 'tests/**/*.test.ts'"]),
+            ["sh", "-c", "node --import tsx --test --test-concurrency=1 --experimental-test-module-mocks ./tests/a.test.ts"]);
+        assert.deepEqual(job(["bash", "-c", "node --test --test-name-pattern 'a b' \"t/*\""]), ["bash", "-c", "node --test --test-name-pattern 'a b' ./tests/a.test.ts"]);
+        // Anything else is started as it is.
+        for (const command of [
+            ["node", "--test", "--some-option", "value"],
+            ["node", "--import"],
+            ["node", "--test", "--", "a.test.js"],
+            ["node", "a.test.js"],
+            ["npm", "test"],
+            ["sh", "-c", "node --test && echo done"],
+            ["sh", "-c", "npm test"],
+            ["sh", "-c", "node --test", "extra"],
+            ["sh", "-e", "node --test"],
+        ])
+            assert.deepEqual(job(command), command, JSON.stringify(command));
+        // Other runners are not narrowed.
+        assert.deepEqual(commandFor(["node", "--test", "t/*"], file, root, "mocha"), ["node", "--test", "t/*"]);
+        assert.equal(nodeTestWords([], file, root), undefined);
+    }
+    finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("a shell script's words are read only where it is one simple command, and quoted back", () => {
+    assert.deepEqual(shellWords("node --test 'a b' \"c d\" e\\ f"), ["node", "--test", "a b", "c d", "e f"]);
+    assert.deepEqual(shellWords("a \"x\\\"y\\$z\\q\" '' \"\""), ["a", "x\"y$z\\q", "", ""]);
+    assert.deepEqual(shellWords("  a\tb  "), ["a", "b"]);
+    for (const script of ["a | b", "a && b", "a; b", "a > f", "a $B", "a \"$B\"", "a `b`", "a \"`b`\"", "(a)", "a\nb", "a #c", "~/a", "'a", "\"a", "a \\", "a \\\nb", "", "   "])
+        assert.equal(shellWords(script), undefined, JSON.stringify(script));
+    for (const word of ["plain", "./t/a.test.ts", "--x=1", "a b", "it's", "", "*"]) {
+        const quoted = shellQuoted(word);
+        assert.deepEqual(shellWords(`x ${quoted}`), ["x", word], quoted);
+    }
+    assert.equal(shellQuoted("--test-concurrency=1"), "--test-concurrency=1");
+    assert.equal(shellQuoted("it's"), "'it'\\''s'");
 });

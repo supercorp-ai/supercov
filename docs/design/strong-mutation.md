@@ -909,6 +909,19 @@ build) runs whole in each job, as before. On supergateway's `toolNames.ts`
 against two test files: 245 mutants in 17 s, the verdicts of the same
 command without its build, where every job building took 75 s.
 
+**A node:test job starts its own file.** `node --test` starts a process
+for each test file its patterns name, and the adapter (`strongJob.mjs`) runs
+none of a file's tests that the job does not: but each such file still cost
+its process, its start and its loaders. On supergateway, whose 227 test files
+each load tsx, a job took 45 s to run one file's tests, its baseline passed
+its limit beside the jobs next to it, and the file "did not finish without a
+mutant". A node:test job now starts `node ... --test` with its own file in
+place of the command's patterns (`nodeTestWords`), where the command is
+`node` itself or the one command of a shell's `-c` script (the tests' steps
+of a command that builds first). A word that may be the value of an option
+Supercov does not know (one that is no test file, directory or glob), `--`,
+or a script that is not one simple command leaves the command as it is.
+
 **Static mutants.** A mutant whose switch is evaluated while the module
 loads (no function or instance field initializer around it) carries
 `"static": true` in `mutants.json`.

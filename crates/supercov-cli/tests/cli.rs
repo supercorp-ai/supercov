@@ -6897,7 +6897,8 @@ fn typescript_tests_compiled_into_another_directory_run_and_are_measured() {
 /// every job runs the tests against that build. The switches keep the types
 /// another file infers from a switched one: `label`'s replacement
 /// `() => undefined`, and a body emptied where the original returns, would
-/// each fail `tsc` in `use.ts`, and every mutant would be an error.
+/// each fail `tsc` in `use.ts`, and every mutant would be an error. Each
+/// job starts only its own test file.
 #[cfg(unix)]
 #[test]
 fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
@@ -6949,6 +6950,21 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
         "tests/built.test.js",
         "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { execFileSync } = require('node:child_process');\nconst run = (...args) => execFileSync(process.execPath, ['dist/main.js', ...args], { encoding: 'utf8' }).trim();\ntest('big orders ship free', () => equal(run(' ann ', '150'), 'ann 0 150'));\ntest('small orders pay, unnamed', () => equal(run('  ', '10'), 'anonymous 5 10'));\ntest('one step', () => equal(run('b', '1'), 'b 5 1'));\n",
     );
+    // A test file no mutant has for a candidate: no job starts a process
+    // for it, as a node:test job starts `node --test` with its own file
+    // alone. `started.js`, which node:test loads in each file's process,
+    // notes the job processes started for it.
+    project.write(
+        "tests/other.test.js",
+        "require('node:test').test('arithmetic', () => require('node:assert/strict').equal(1 + 1, 2));\n",
+    );
+    project.write(
+        "started.js",
+        &format!(
+            "if (process.env.SUPERCOV_STRONG_JOB && /other\\.test\\.js$/.test(process.argv[1] ?? '')) require('node:fs').appendFileSync({:?}, 'other\\n');\n",
+            builds.display().to_string()
+        ),
+    );
     project.git(&["init", "-q"]);
     project.commit("fixture");
     let tested = project
@@ -6958,7 +6974,7 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
             "--",
             "sh",
             "-c",
-            "npm run build && node --test tests/built.test.js",
+            "npm run build && node --require ./started.js --test 'tests/*.test.js'",
         ])
         .json();
     // Every mutant was tested, through the build: the tests read only
@@ -6974,6 +6990,7 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
         1,
         "{said}"
     );
+    assert!(!said.contains("other"), "{said}");
 }
 
 /// A build that fails in the switched copy makes every mutant an error that

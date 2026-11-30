@@ -32,7 +32,7 @@
 // mutant, and its limit there is 3x the slower of that run and its
 // baseline, and 10 s: only a job past that is a timeout.
 import { fork, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, constants, cpus } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -219,7 +219,155 @@ export function commandFor(command, file, root = process.cwd(), runner = undefin
         return [process.execPath, file];
     if (program && /^bun(?:\.exe)?$/.test(basename(program)) && first === "test")
         return [...command, `./${file}`];
+    if (runner === "node:test") {
+        const narrowed = nodeTestFor(command, file, root);
+        if (narrowed)
+            return narrowed;
+    }
     return withoutNpx(command, root);
+}
+
+// Node's options that take a value as the next word (`--import tsx`); one
+// written `--name=value` takes none.
+const NODE_VALUE_OPTIONS = new Set([
+    "--import", "--require", "-r", "--loader", "--experimental-loader", "--conditions", "-C",
+    "--env-file", "--env-file-if-exists", "--input-type", "--title", "--inspect-port",
+    "--test-reporter", "--test-reporter-destination", "--test-concurrency", "--test-timeout",
+    "--test-name-pattern", "--test-skip-pattern", "--test-shard", "--test-isolation",
+    "--test-coverage-include", "--test-coverage-exclude", "--test-coverage-branches",
+    "--test-coverage-functions", "--test-coverage-lines", "--test-global-setup", "--watch-path",
+]);
+
+// `node [options] --test [patterns]` with the patterns replaced by the job's
+// file, as words, or undefined where `words` is not such a command. Node
+// starts a process for each test file its patterns name, and a file the job
+// does not run still costs that process its start and its loaders: a job
+// on supergateway, whose 227 files each load tsx, took 45 s to run one
+// file's tests, and its baseline passed its limit beside the jobs next to it.
+// A word that may be the value of an option this does not know (one that is
+// no test file, directory or glob) leaves the command as it is.
+export function nodeTestWords(words, file, root) {
+    let at = 0;
+    while (at < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at]))
+        at += 1;
+    if (!/^node(?:\.exe)?$/.test(basename(words[at] ?? "")))
+        return undefined;
+    const kept = words.slice(0, at + 1);
+    let test = false;
+    for (let index = at + 1; index < words.length; index += 1) {
+        const word = words[index];
+        if (word === "--")
+            return undefined;
+        if (word === "--test") {
+            test = true;
+            kept.push(word);
+            continue;
+        }
+        if (word.startsWith("-")) {
+            kept.push(word);
+            if (!word.includes("=") && NODE_VALUE_OPTIONS.has(word)) {
+                if (index + 1 >= words.length)
+                    return undefined;
+                kept.push(words[++index]);
+            }
+            continue;
+        }
+        const names = /[*?[{]/.test(word) || /\.[cm]?[jt]sx?$/.test(word) || isDirectory(join(root, word));
+        if (!names)
+            return undefined;
+    }
+    return test ? [...kept, `./${file}`] : undefined;
+}
+
+function isDirectory(path) {
+    try {
+        return statSync(path).isDirectory();
+    }
+    catch {
+        return false;
+    }
+}
+
+// The command for a node:test job: `node ... --test` with only the job's
+// file (`nodeTestWords`), itself or as the one command of a shell's `-c`
+// script (the tests' steps of a command that builds first).
+function nodeTestFor(command, file, root) {
+    const [program, flag, script, ...rest] = command;
+    if (/^(?:sh|bash|dash|zsh)$/.test(basename(program ?? "")) && flag === "-c" && typeof script === "string" && rest.length === 0) {
+        const words = shellWords(script);
+        const narrowed = words && nodeTestWords(words, file, root);
+        return narrowed && [program, flag, narrowed.map(shellQuoted).join(" ")];
+    }
+    return nodeTestWords(command, file, root);
+}
+
+// A shell script's words, unquoted, where it is one simple command: no
+// operator, substitution, expansion, redirection or line break outside
+// single quotes. Undefined for any other script.
+export function shellWords(script) {
+    const words = [];
+    let word;
+    let single = false;
+    let double = false;
+    for (let index = 0; index < script.length; index += 1) {
+        const c = script[index];
+        if (single) {
+            if (c === "'")
+                single = false;
+            else
+                word += c;
+            continue;
+        }
+        if (c === "\\") {
+            const next = script[index + 1];
+            if (next === undefined || next === "\n")
+                return undefined;
+            if (double && !"$`\"\\".includes(next))
+                word = (word ?? "") + c;
+            word = (word ?? "") + next;
+            index += 1;
+            continue;
+        }
+        if (double) {
+            if (c === "\"")
+                double = false;
+            else if (c === "$" || c === "`")
+                return undefined;
+            else
+                word += c;
+            continue;
+        }
+        if (c === "'") {
+            single = true;
+            word ??= "";
+            continue;
+        }
+        if (c === "\"") {
+            double = true;
+            word ??= "";
+            continue;
+        }
+        if (c === " " || c === "\t") {
+            if (word !== undefined)
+                words.push(word);
+            word = undefined;
+            continue;
+        }
+        if ("|&;()<>$`\n\r#~".includes(c))
+            return undefined;
+        word = (word ?? "") + c;
+    }
+    if (single || double)
+        return undefined;
+    if (word !== undefined)
+        words.push(word);
+    return words.length ? words : undefined;
+}
+
+// A word as a POSIX shell reads it back: as it is where nothing in it is
+// special, else in single quotes.
+export function shellQuoted(word) {
+    return /^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
 }
 
 // `npx <tool> ...` where the project has the tool: the tool itself. npx
