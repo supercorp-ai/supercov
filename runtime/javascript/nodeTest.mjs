@@ -196,6 +196,10 @@ function wrappedRegistration(original, parentTestId, forcedStatus) {
             // environment while testing integrations. Keep this attempt's transport
             // destination fixed to the value present when the test was registered.
             beginBufferedServerEvidence(scope);
+            // How long the test took, its t.after callbacks included: a
+            // strong pass orders a mutant's test files and sets its limits
+            // by it, and took every node:test test for 1 s without it.
+            const begun = performance.now();
             // A todo test runs, and stays todo whether its body passes or fails.
             let status = marked ?? "passed";
             const job = strongJob();
@@ -234,7 +238,7 @@ function wrappedRegistration(original, parentTestId, forcedStatus) {
                     return;
                 emitted = true;
                 const flushedServerEvidence = flushBufferedServerEvidence(scope);
-                writeRunnerEvidence(identity, nextStatus, scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushedServerEvidence);
+                writeRunnerEvidence(identity, nextStatus, scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushedServerEvidence, false, performance.now() - begun);
             };
             const finishBody = () => {
                 // User t.after callbacks run after the body. Register last so
