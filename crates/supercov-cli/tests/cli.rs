@@ -1886,6 +1886,45 @@ fn every_way_of_importing_node_assert_is_credited_to_its_test() {
 }
 
 #[test]
+fn a_browser_script_read_as_text_by_its_tests_behaves_as_written() {
+    // A site tests its browser script without a browser: it reads the file,
+    // checks what its first line says, runs it in a `vm` sandbox of its own,
+    // and syntax-checks it. Each read the instrumented copy: the first line
+    // was the runtime loader, the sandbox had no runtime ("Cannot read
+    // properties of undefined (reading 'mcdcBegin')"), and `node --check`
+    // with source maps on failed on the copy's inline map.
+    let project = Project::empty("script-text");
+    project.write(
+        "package.json",
+        r#"{ "name": "script-text", "private": true, "type": "module", "scripts": { "test": "node --test && node --check assets/widget.js" } }"#,
+    );
+    project.write(
+        "assets/widget.js",
+        "window.widgetConfig = {\"mode\": \"on\"};\n(() => {\n  const config = window.widgetConfig;\n  window.widgetLabel = config.mode === \"on\" ? \"enabled\" : \"disabled\";\n})();\n",
+    );
+    project.write(
+        "test/widget.test.js",
+        "import test from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport fs from \"node:fs\";\nimport { readFile } from \"node:fs/promises\";\nimport vm from \"node:vm\";\nconst source = fs.readFileSync(new URL(\"../assets/widget.js\", import.meta.url), \"utf8\");\ntest(\"the first line is the config, as JSON\", async () => {\n  const line = source.split(\"\\n\")[0].replace(\"window.widgetConfig = \", \"\").replace(/;$/, \"\");\n  assert.equal(JSON.parse(line).mode, \"on\");\n  assert.equal(await readFile(new URL(\"../assets/widget.js\", import.meta.url), \"utf8\"), source);\n});\ntest(\"the script runs in a sandbox of its own\", () => {\n  const window = {};\n  vm.runInNewContext(source, { window });\n  assert.equal(window.widgetLabel, \"enabled\");\n  const other = vm.createContext({ window: { widgetConfig: { mode: \"off\" } } });\n  vm.runInContext(source.split(\"\\n\").slice(1).join(\"\\n\"), other);\n  assert.equal(other.window.widgetLabel, \"disabled\");\n});\n",
+    );
+    project.git(&["init", "-q"]);
+    let measured = project
+        .supercov_with(
+            &["--", "npm", "test"],
+            &[("SUPERCOV_SOURCE_ROOTS", "assets")],
+        )
+        .succeeds();
+    assert!(measured.contains("pass 2"), "{measured}");
+    // The sandboxed run of the whole file is measured; the second run is of
+    // text that is not the file, and runs as written.
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(summary.contains("Lines      100.00% (4/4)"), "{summary}");
+    let file = project
+        .supercov(&["runs", "latest", "file", "assets/widget.js"])
+        .succeeds();
+    assert!(file.contains("Tests touching this file: 1"), "{file}");
+}
+
+#[test]
 fn a_function_shipped_as_text_runs_where_no_probe_exists() {
     // A function sent to a worker, a `vm` context or a browser page goes as
     // its source text; a probe inside it names a global that is not there.
