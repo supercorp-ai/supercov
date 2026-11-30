@@ -24,6 +24,10 @@ function project(t) {
   // Measured application code that serves the script.
   write("src/server.cjs", "var __supercovRegisterProbeV2_y;\nconst fs = require('node:fs');\nmodule.exports = (file) => fs.readFileSync(file, 'utf8');\n");
   write("node_modules/bundler/index.cjs", "const fs = require('node:fs');\nmodule.exports = (file) => fs.readFileSync(file, 'utf8');\n");
+  // A server of the project's own, outside any test directory.
+  write("server.cjs", "const fs = require('node:fs');\nmodule.exports = (file) => fs.readFileSync(file, 'utf8');\n");
+  // A helper that runs the script in a sandbox, for a test.
+  write("scripts/harness.cjs", "const fs = require('node:fs');\nconst vm = require('node:vm');\nmodule.exports = (file) => { const window = {}; vm.runInNewContext(fs.readFileSync(file, 'utf8'), { window }); return window.label; };\n");
   write("test/read.cjs", `
     const fs = require("node:fs");
     const vm = require("node:vm");
@@ -39,6 +43,8 @@ function project(t) {
         promised: await fs.promises.readFile(file, "utf8"),
         callback: await new Promise((done) => fs.readFile(file, "utf8", (_, value) => done(value))),
         served: require("../src/server.cjs")(file),
+        ownServer: require("../server.cjs")(file),
+        harnessed: require("../scripts/harness.cjs")(file),
         bundled: require("../node_modules/bundler/index.cjs")(file),
         sandboxed: window.label,
       }));
@@ -51,7 +57,7 @@ const run = (copy, args) => spawnSync(process.execPath, [`--import=${resolve(cop
   cwd: copy, encoding: "utf8", timeout: 15000,
 });
 
-test("a test reads a measured file as written; measured code and tools read the copy", t => {
+test("a test file reads a measured file as written; servers, helpers and tools read the copy", t => {
   const { copy, authored } = project(t);
   const result = run(copy, ["test/read.cjs"]);
   assert.equal(result.status, 0, result.stderr);
@@ -60,6 +66,9 @@ test("a test reads a measured file as written; measured code and tools read the 
   assert.equal(seen.promised, authored);
   assert.equal(seen.callback, authored);
   assert.match(seen.served, /instrumented/);
+  assert.match(seen.ownServer, /instrumented/);
+  // A helper reads the copy and runs it in a sandbox with the runtime there.
+  assert.equal(seen.harnessed, "instrumented");
   assert.match(seen.bundled, /instrumented/);
   // The file's text run in a sandbox runs as the copy, with the runtime.
   assert.equal(seen.sandboxed, "instrumented");

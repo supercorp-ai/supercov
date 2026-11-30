@@ -35,7 +35,6 @@ function project(t) {
     const path = require("node:path");
     module.exports = {
       read: (file) => fs.readFileSync(file, "utf8"),
-      load: (file) => fs.promises.readFile(file, "utf8"),
       through: (read, file) => read(file, "utf8"),
       relative: (from, to) => path.relative(from, to),
     };
@@ -51,8 +50,7 @@ function project(t) {
       process.stdout.write(JSON.stringify({
         vitest: from("vitest/dist/chunks/print.cjs").read(file),
         vite: from("vite/dist/node/load.cjs").read(file),
-        // Vite loads a module through fs.promises, from node_modules.
-        loaded: await from("vite/dist/node/load.cjs").load(file),
+        loaded: await fs.promises.readFile(file, "utf8"),
         jest: from("jest-message-util/build/index.cjs").read(file),
         printed: from("jest-message-util/build/index.cjs").relative(process.cwd(), ${JSON.stringify(resolve(root, "lib/crypto.ts"))}),
         elsewhere: from("jest-runner/build/runTest.cjs").relative(process.cwd(), ${JSON.stringify(resolve(root, "lib/crypto.ts"))}),

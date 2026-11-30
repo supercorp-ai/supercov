@@ -170,13 +170,14 @@ virtualMachine.createContext = function createContextWithRuntime(...parameters) 
 // script's test does without a browser. The instrumented copy then changed
 // the test's result: a test that parsed the script's first line failed on
 // the runtime loader there, and a script run in a fresh context failed on
-// "Cannot read properties of undefined (reading 'mcdcBegin')". Code
-// Supercov does not measure (tests, their helpers, the project's scripts)
-// reads a measured file as its author wrote it. Measured code and tools under
-// node_modules still read the copy: an application serving its own browser
-// script, or a bundler, serves what Supercov measures. Text that is a
-// measured file, run in a `vm` context, runs as the copy with the process's
-// runtime there, so a sandboxed script is still measured.
+// "Cannot read properties of undefined (reading 'mcdcBegin')". A test file
+// (`*.test.*`, `*.spec.*`, or one under test/, tests/, __tests__/, spec/ or
+// e2e/) reads a measured file as its author wrote it. Everything else reads
+// the copy: a server of the project's own, a bundler, a helper, so a browser
+// is served what Supercov measures. Supercov's own browser fixtures serve
+// public/app.js from a server.mjs that reads it with fs. Code run in a `vm`
+// context that is a measured file, as written or as the copy, runs as the
+// copy with the process's runtime there, so a sandboxed script is measured.
 installProjectSourceText();
 function installProjectSourceText() {
     const workspace = fileURLToPath(new URL("../../", import.meta.url));
@@ -221,10 +222,10 @@ function installProjectSourceText() {
         const changed = resolve(changedRoot, file);
         return exists(changed) ? changed : resolve(authoredRoot, file);
     };
-    // Whether the first frame above `above` is project code Supercov does not
-    // measure. A measured file carries the probe registration.
-    const unmeasured = new Map();
-    const readByUnmeasuredCode = (above) => {
+    const testFile = (file) => /(?:^|\/)(?:tests?|__tests__|specs?|e2e)\//.test(file) ||
+        /[._-](?:test|spec)\.[cm]?[jt]sx?$/.test(file);
+    // Whether the first project frame above `above` is a test file's.
+    const readByTest = (above) => {
         const holder = {};
         const limit = Error.stackTraceLimit;
         try {
@@ -245,15 +246,7 @@ function installProjectSourceText() {
                 continue;
             if (inside === undefined || inside.split("/").includes("node_modules"))
                 return false;
-            if (!unmeasured.has(inside)) {
-                let text = "";
-                try {
-                    text = String(Reflect.apply(readSync, fs, [caller, "utf8"]));
-                }
-                catch { }
-                unmeasured.set(inside, !text.includes("__supercovRegisterProbeV2"));
-            }
-            return unmeasured.get(inside);
+            return testFile(inside);
         }
         return false;
     };
@@ -261,7 +254,7 @@ function installProjectSourceText() {
         if (typeof target !== "string" && !(target instanceof URL))
             return target;
         const inside = local(target);
-        return inside !== undefined && authored.has(inside) && readByUnmeasuredCode(above)
+        return inside !== undefined && authored.has(inside) && readByTest(above)
             ? authoredText(inside)
             : target;
     };
@@ -284,8 +277,13 @@ function installProjectSourceText() {
         }
         catch { }
     }
+    // The copy to run for `code`: itself when it is already instrumented.
     const copyOf = (code) => {
-        if (typeof code !== "string" || !lengths.has(Buffer.byteLength(code)))
+        if (typeof code !== "string")
+            return undefined;
+        if (code.includes("__SUPERCOV_DIRECT_RUNTIME__"))
+            return code;
+        if (!lengths.has(Buffer.byteLength(code)))
             return undefined;
         if (byText === undefined) {
             byText = new Map();
