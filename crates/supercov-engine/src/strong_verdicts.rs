@@ -192,10 +192,13 @@ pub fn merged_marks(
 /// kill in any run is a kill (killed before timeout), and a mutant that did
 /// not compile in one did not in any. Survived stands only where every test
 /// of the merged suite that could kill it (its candidates, and the tests of
-/// the files it runs whole) is one a run that let it survive measured: a
-/// test only another run had, which reached it with no verdict for it,
-/// leaves it undecided, and a later pass runs it. An error stands only where
-/// no run holds anything else.
+/// the files it runs whole) is one a run that let it survive measured, or a
+/// run whose tests passed with it without running the mutated code: a test
+/// only another run had, which reached it with no verdict for it, leaves it
+/// undecided, and a later pass runs it. A pass's own `no-coverage` stands
+/// only where no run killed the mutant or let it survive: a survival
+/// elsewhere means a test ran it. An error stands only where no run holds
+/// anything else.
 pub fn merged_verdicts(
     plan: &StrongPlan,
     lent: &[Lent<'_>],
@@ -232,20 +235,27 @@ pub fn merged_verdicts(
         // A pass's own `no-coverage`: its tests passed but never ran the
         // mutated code. Another run's plan-decided `no-coverage` is that
         // run's measuring, which the merged plan decides again.
+        let own_not_reached = |verdict: &Verdict| {
+            verdict.status == "no-coverage"
+                && verdict
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with(NOT_REACHED_MUTATED))
+        };
         let not_reached = || {
             held.iter()
-                .find(|(.., verdict)| {
-                    verdict.status == "no-coverage"
-                        && verdict
-                            .reason
-                            .as_deref()
-                            .is_some_and(|reason| reason.starts_with(NOT_REACHED_MUTATED))
-                })
+                .find(|(.., verdict)| own_not_reached(verdict))
                 .map(|(index, _, verdict)| (*index, (*verdict).clone()))
         };
-        let survived_in = held
+        let survived = held
             .iter()
-            .filter(|(.., verdict)| verdict.status == "survived")
+            .any(|(.., verdict)| verdict.status == "survived");
+        // The tests the mutant lived through: those of a run that let it
+        // survive, and those of a run whose tests passed with it without
+        // running the mutated code, which could not kill it either.
+        let lived_through = held
+            .iter()
+            .filter(|(.., verdict)| verdict.status == "survived" || own_not_reached(verdict))
             .map(|(_, run, _)| run.tests)
             .collect::<Vec<_>>();
         let kept = if let Some(definite) = ["killed", "timeout", "unviable"]
@@ -253,7 +263,7 @@ pub fn merged_verdicts(
             .find_map(first_of)
         {
             Some(definite)
-        } else if survived_in.is_empty() {
+        } else if !survived {
             not_reached().or_else(|| first_of("error"))
         } else {
             let whole = plan.tests.iter().filter(|test| {
@@ -269,12 +279,9 @@ pub fn merged_verdicts(
                 .collect::<Vec<_>>();
             let all_measured = could_kill
                 .iter()
-                .all(|test| survived_in.iter().any(|tests| tests.contains(&test.id)));
+                .all(|test| lived_through.iter().any(|tests| tests.contains(&test.id)));
             all_measured.then(|| first_of("survived")).flatten()
         };
-        // A pass's own `no-coverage` (its tests passed but never ran the
-        // mutated code): where no run killed it or let it survive.
-        let kept = kept.or_else(not_reached);
         if let Some((index, verdict)) = kept {
             taken[index] += 1;
             merged.insert(mutant.id.clone(), verdict);
@@ -739,6 +746,147 @@ mod tests {
             ]
         );
         assert_eq!(taken, [1, 2]);
+    }
+
+    /// Shards of one strong pass: one let the mutant survive its test, the
+    /// other's test passed with it without running the mutated code. Every
+    /// test that could kill it ran with it and none did: it survived, and a
+    /// test ran it, so it is not `no-coverage`. Where a test no such run had
+    /// could kill it, it is left for a later pass, not called unreached.
+    #[test]
+    fn a_survival_beside_another_shard_s_no_coverage_is_a_survival() {
+        let plan = StrongPlan {
+            mutant_set: "set".into(),
+            tests: vec![
+                test("t0", "t/a.test.js"),
+                test("t1", "t/b.test.js"),
+                test("t2", "t/c.test.js"),
+            ],
+            mutants: vec![
+                mutant("both", "src/a.js", &[0, 1], &[]),
+                mutant("open", "src/a.js", &[0, 1, 2], &[]),
+            ],
+        };
+        let mut not_reached = verdict("no-coverage");
+        not_reached.reason = Some(format!("{NOT_REACHED_MUTATED}: its 1 test(s) passed"));
+        let survived = verdicts(&[("both", "survived"), ("open", "survived")]);
+        let unreached = BTreeMap::from([
+            ("both".to_owned(), not_reached.clone()),
+            ("open".to_owned(), not_reached),
+        ]);
+        let (first, second) = (ids(&["t0"]), ids(&["t1"]));
+        let none = BTreeSet::new();
+        let nothing = Progress::new();
+        let lent = [(&survived, &first), (&unreached, &second)].map(|(verdicts, tests)| Lent {
+            verdicts,
+            progress: &nothing,
+            lived: &none,
+            tests,
+            other_bytes: &none,
+        });
+        let (merged, taken) = merged_verdicts(&plan, &lent);
+        assert_eq!(statuses(&merged), [("both", "survived")]);
+        assert_eq!(taken, [1, 0]);
+    }
+
+    /// The merge's rules, over every combination of three runs, each with
+    /// any of two tests and any verdict or none, and a mutant two tests
+    /// could kill: the statuses kept do not depend on the order the runs are
+    /// named in; a kill anywhere is a kill; `no-coverage` stands only where
+    /// no run killed the mutant or let it survive; and `survived` only where
+    /// every test that could kill it ran with it in a run it lived through.
+    #[test]
+    fn merged_statuses_follow_the_rules_for_every_small_merge() {
+        let plan = StrongPlan {
+            mutant_set: "set".into(),
+            tests: vec![test("t0", "t/a.test.js"), test("t1", "t/b.test.js")],
+            mutants: vec![mutant("m", "src/a.js", &[0, 1], &[])],
+        };
+        let mut own = verdict("no-coverage");
+        own.reason = Some(format!("{NOT_REACHED_MUTATED}: its tests passed"));
+        let kinds = [
+            None,
+            Some(verdict("killed")),
+            Some(verdict("timeout")),
+            Some(verdict("unviable")),
+            Some(verdict("survived")),
+            Some(own),
+            Some(verdict("no-coverage")),
+            Some(verdict("error")),
+        ];
+        let measured = [ids(&[]), ids(&["t0"]), ids(&["t1"]), ids(&["t0", "t1"])];
+        let runs = measured
+            .iter()
+            .flat_map(|tests| {
+                kinds.iter().map(move |kind| {
+                    let verdicts = kind
+                        .iter()
+                        .map(|verdict| ("m".to_owned(), verdict.clone()))
+                        .collect::<BTreeMap<_, _>>();
+                    (tests, verdicts)
+                })
+            })
+            .collect::<Vec<_>>();
+        let none = BTreeSet::new();
+        let nothing = Progress::new();
+        let status = |order: &[&(&BTreeSet<String>, BTreeMap<String, Verdict>)]| {
+            let lent = order
+                .iter()
+                .map(|(tests, verdicts)| Lent {
+                    verdicts,
+                    progress: &nothing,
+                    lived: &none,
+                    tests,
+                    other_bytes: &none,
+                })
+                .collect::<Vec<_>>();
+            merged_verdicts(&plan, &lent)
+                .0
+                .remove("m")
+                .map(|verdict| verdict.status)
+        };
+        let mut merges = 0;
+        for a in &runs {
+            for b in &runs {
+                for c in &runs {
+                    let kept = status(&[a, b, c]);
+                    for order in [[a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]] {
+                        assert_eq!(status(&order), kept);
+                    }
+                    let held = |wanted: &str| {
+                        [a, b, c].iter().any(|(_, verdicts)| {
+                            verdicts.get("m").is_some_and(|v| v.status == wanted)
+                        })
+                    };
+                    if held("killed") {
+                        assert_eq!(kept.as_deref(), Some("killed"));
+                    }
+                    if kept.as_deref() == Some("no-coverage") {
+                        assert!(
+                            !["killed", "timeout", "unviable", "survived"]
+                                .iter()
+                                .any(|s| held(s))
+                        );
+                    }
+                    if kept.as_deref() == Some("survived") {
+                        let lived = |test: &str| {
+                            [a, b, c].iter().any(|(tests, verdicts)| {
+                                tests.contains(test)
+                                    && verdicts.get("m").is_some_and(|v| {
+                                        v.status == "survived"
+                                            || v.reason
+                                                .as_deref()
+                                                .is_some_and(|r| r.starts_with(NOT_REACHED_MUTATED))
+                                    })
+                            })
+                        };
+                        assert!(lived("t0") && lived("t1"));
+                    }
+                    merges += 1;
+                }
+            }
+        }
+        assert_eq!(merges, 32 * 32 * 32);
     }
 
     /// The plan decides what it decides; the rest are each said once, and

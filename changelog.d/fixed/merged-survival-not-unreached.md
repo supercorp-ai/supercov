@@ -1,0 +1,1 @@
+- `merge` of a split strong pass: a mutant that survived one job's tests, where another job's tests passed without running the mutated code, came out `no-coverage`, as if no test ran it. It is now `survived`, since every test that could kill it ran with it. Where a test no such job ran could kill it, the mutant is left for a later pass, not called `no-coverage`.

@@ -635,7 +635,9 @@ What a verdict claims decides how it merges:
   against each of its candidates, and its other tests did not infect it. For
   the merged suite that holds only if every test that could kill it there
   (its candidates in the merged plan, and the tests of the files it runs
-  whole) is a test some run that let it survive measured, by test id. Shards
+  whole) is a test some run that let it survive measured, by test id, or
+  one a run's tests passed with without running the mutated code (that
+  run's own `no-coverage`), which could not kill it either. Shards
   of one suite each measure every test, so a survival in one stands. A unit
   run and an end-to-end run do not: where an end-to-end test infects the
   mutant and that run has no verdict, survived is not known for the merged
@@ -646,7 +648,9 @@ What a verdict claims decides how it merges:
   survival.
 - `no-coverage` and `equivalent` from one run, where the merged plan does not
   decide the mutant, say only that run's tests could not reach it: they claim
-  nothing for the merged suite.
+  nothing for the merged suite. A run's own `no-coverage` stands only where no
+  run killed the mutant or let it survive: a survival elsewhere means a test
+  ran it.
 
 Runs whose mutant lists differ are refused before this (above); runs whose
 verdicts are of a set the merged run does not list are skipped, not refused,
