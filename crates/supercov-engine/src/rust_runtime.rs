@@ -875,6 +875,92 @@ fn main() {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// A Worker's take carries the region's header and the body pages its
+    /// bitmap marks, nothing else. A decision entry follows the 8-byte
+    /// slots, so it can start eight bytes before a page ends: its sighting
+    /// and values are on the next page, which its record must mark too, or
+    /// the take reads the entry as empty and loses the decision.
+    #[test]
+    fn a_decision_entry_across_a_page_is_read_from_marked_pages_alone() {
+        // Pad the statements until the decision's first entry starts 8
+        // bytes before a page ends (the slots are 8 bytes each).
+        let mut padding = 0;
+        let (transformed, entry_at) = loop {
+            let source = format!(
+                "fn main() {{\n    if std::env::args().count() > 0 {{ println!(\"some\"); }}\n{}}}\n",
+                "    let _ = 0;\n".repeat(padding)
+            );
+            let transformed =
+                instrument_rust_source("src/main.rs", &source, "crate::__supercov_runtime_v1")
+                    .unwrap();
+            let probes = &transformed.probes;
+            assert_eq!(probes.decisions.len(), 1);
+            let entry_at = (probes.hits.len() + probes.assertions.len()) * 8;
+            if entry_at % 4096 == 4096 - 8 {
+                break (transformed, entry_at);
+            }
+            padding += 1;
+        };
+        let runtime = region_runtime(&transformed.probes);
+        let directory = temporary_directory("entry-across-a-page");
+        let input = directory.join("main.rs");
+        let binary = directory.join("program");
+        let evidence = directory.join("evidence");
+        fs::write(&input, format!("{}\n{runtime}", transformed.code)).unwrap();
+        let compile = Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(&input)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let output = Command::new(&binary)
+            .env("SUPERCOV_RUST_EVIDENCE_DIR", &evidence)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let region = fs::read_dir(&evidence)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "region")
+            })
+            .unwrap();
+        let mut bytes = fs::read(&region).unwrap();
+        // The take: every body page the bitmap leaves unmarked is zeros.
+        let body_at = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+        let pages = (bytes.len() - body_at).div_ceil(4096);
+        for page in 0..pages {
+            if bytes[128 + page / 8] & (1 << (page % 8)) == 0 {
+                let from = body_at + page * 4096;
+                let to = bytes.len().min(from + 4096);
+                bytes[from..to].fill(0);
+            }
+        }
+        let decisions = parse_rust_region(&bytes, None, TOKEN, &transformed.probes)
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry.observation {
+                RustProbeObservation::Decision {
+                    values, outcome, ..
+                } => Some((values, outcome)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decisions,
+            [(vec![Some(true)], true)],
+            "the entry at body offset {entry_at}"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     /// A Supercov a test starts -- Supercov measuring itself -- names the
     /// shared evidence directory anew for its own tests. Code of the outer
     /// instrumentation running below them still writes where its own run
