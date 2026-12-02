@@ -231,11 +231,17 @@ mod __SUPERCOV_MODULE__ {
 
     #[inline(always)]
     fn touched(base: *mut u8, offset: usize) {
+        mark(base, offset);
+        channel::persist(base, offset);
+    }
+
+    /// Set the bitmap bit of the body page `offset` is on.
+    #[inline(always)]
+    fn mark(base: *mut u8, offset: usize) {
         let page = (offset - BODY_AT) / PAGE;
         // SAFETY: the bitmap covers every body page.
         let byte = unsafe { &*base.add(HEADER + page / 8).cast::<AtomicU8>() };
         byte.fetch_or(1 << (page % 8), Ordering::Relaxed);
-        channel::persist(base, offset);
     }
 
     // ------------------------------------------------------------ hit probes
@@ -559,6 +565,10 @@ mod __SUPERCOV_MODULE__ {
                     atomic_u64(base, entry + 8).store((sequence << 32) | thread() as u64, Ordering::Relaxed);
                     state.store(2, Ordering::Release);
                     touched(base, entry);
+                    // Entries follow the 8-byte slots, so one may end on the
+                    // next page: a host that reads only marked pages (a
+                    // Worker's take) must read that page too.
+                    mark(base, entry + ENTRY - 1);
                     return;
                 }
                 _ => {
