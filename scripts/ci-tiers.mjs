@@ -16,6 +16,9 @@
 //     Whether this event runs the slow tier, in full or on the changed lines,
 //     as the step outputs run, full and reason. A pull request's commit it
 //     does not run on gets `Slow tier` success, "runs in the merge queue".
+//     A merge group with the tree of its pull request's head, which passed
+//     it in full there, runs nothing and gets success that names that head
+//     (`reusedFrom`); the fast tier's plan does the same (ci-affected.mjs).
 //   node scripts/ci-tiers.mjs report <context>
 //     The status of <context> for SHA, from RESULTS (the `needs` of the job,
 //     as JSON): success when every job passed or was not needed, failure
@@ -61,12 +64,32 @@ export function withQueuedPull(name, payload = {}, fetch = (number) => JSON.pars
 }
 
 /**
+ * The commit whose `context` a merge group's commit reuses: its pull
+ * request's head, when the two have one tree (the pull request was up to
+ * date with main and the queue held nothing beside it) and the head's newest
+ * status for `context` from GitHub Actions says it passed in full. The same
+ * tree is the same code, workflows included: running every test on every
+ * platform again decides nothing new. '' when there is none, and the tier
+ * runs.
+ */
+export function reusedFrom(context, { tree, head, headTree, statuses = [] }) {
+  if (!tree || !head || tree !== headTree) return '';
+  const status = statuses.find((each) => each.context === context && each.creator?.login === ACTIONS);
+  return status?.state === 'success' && status.description?.startsWith(IN_FULL) ? head : '';
+}
+
+/** What a tier reused from `head` says on the merge group's commit. */
+export const reusedDescription = (head) => `${IN_FULL} on ${head.slice(0, 12)}, the pull request's head, of this tree`;
+
+/**
  * Whether an event runs the slow tier: {run, full, reason}, and for a pull
  * request event it does not run on, the status to set: success that says the
  * merge queue runs it (`deferred`), pending (`pending`, a release or `full-ci`
- * draft), or none (`quiet`: a label that asks for nothing).
+ * draft), or none (`quiet`: a label that asks for nothing). `reused`: the
+ * commit a merge group reuses the tier from ([`reusedFrom`]), which it says
+ * as its own status instead of running.
  */
-export function decide(name, payload = {}) {
+export function decide(name, payload = {}, reused = '') {
   if (name === 'schedule') return { run: true, full: true, reason: 'the nightly run of main' };
   if (name === 'workflow_dispatch') return { run: true, full: true, reason: 'a run by hand measures in full' };
   const pull = payload.pull_request ?? {};
@@ -79,6 +102,8 @@ export function decide(name, payload = {}) {
   // or `full-ci`.
   if (name === 'merge_group') {
     const number = queuedNumber(payload);
+    const group = `the merge queue's group for ${number > 0 ? `#${number}` : 'a pull request'}`;
+    if (reused) return { run: false, reused, reason: `${group} has the tree of its head ${reused.slice(0, 12)}, which passed in full: nothing runs again` };
     return { run: true, full, reason: `the merge queue's group for ${number > 0 ? `#${number}` : 'a pull request'}${full ? `, in full (${release ? 'a release pull request' : `the \`${FULL_LABEL}\` label`})` : ', on the changed lines'}` };
   }
   if (name !== 'pull_request') return { run: false, quiet: true, reason: `a ${name} event runs no slow tier` };
@@ -100,13 +125,17 @@ export function decide(name, payload = {}) {
   return { run: false, deferred: IN_QUEUE, reason: 'the merge queue runs it, on the commit it merges' };
 }
 
-/** A tier's commit status from its jobs' results: {state, description}. */
-export function verdict(results, full) {
+/**
+ * A tier's commit status from its jobs' results: {state, description}.
+ * `reused`: the commit whose pass in full the run reused, its jobs skipped.
+ */
+export function verdict(results, full, reused = '') {
   const failed = Object.entries(results ?? {})
     .filter(([, need]) => need.result === 'failure' || need.result === 'cancelled')
     .map(([job, need]) => `${job} ${need.result === 'cancelled' ? 'was cancelled' : 'failed'}`);
   if (Object.keys(results ?? {}).length === 0) return { state: 'failure', description: 'No job ran' };
   if (failed.length > 0) return { state: 'failure', description: failed.join(', ').slice(0, 140) };
+  if (reused) return { state: 'success', description: reusedDescription(reused) };
   return { state: 'success', description: full ? IN_FULL : 'Passed on what the change can affect' };
 }
 
@@ -181,6 +210,24 @@ function post(sha, context, state, description) {
   console.log(`${context} on ${sha}: ${state}, ${description}`);
 }
 
+/**
+ * For a merge group, the commit it reuses `context` from ([`reusedFrom`]),
+ * read from GitHub: both trees through the API (a sparse checkout has no
+ * history to read them from) and the head's statuses. '' for any other
+ * event, and where GitHub cannot say: the tier then runs, as it always did.
+ */
+export function queueReuse(context, name, payload = {}) {
+  const head = payload.pull_request?.head?.sha;
+  const sha = process.env.GITHUB_SHA ?? payload.merge_group?.head_sha;
+  if (name !== 'merge_group' || !head || !sha) return '';
+  try {
+    const treeOf = (commit) => gh('api', `repos/${repository()}/commits/${commit}`, '--jq', '.commit.tree.sha').trim();
+    return reusedFrom(context, { tree: treeOf(sha), head, headTree: treeOf(head), statuses: statusesOf(head) });
+  } catch {
+    return '';
+  }
+}
+
 function output(values) {
   const lines = Object.entries(values).map(([key, value]) => `${key}=${value}`).join('\n');
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines}\n`);
@@ -215,7 +262,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   if (command === 'decide') {
     const name = process.env.GITHUB_EVENT_NAME;
     const payload = withQueuedPull(name, event());
-    const decision = decide(name, payload);
+    const decision = decide(name, payload, queueReuse(SLOW, name, payload));
     // A merge group's commit is the event's, not the head of the pull
     // request it was made for.
     const sha = name === 'merge_group' ? process.env.GITHUB_SHA : (payload.pull_request?.head?.sha ?? process.env.GITHUB_SHA);
@@ -231,6 +278,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     }
     if (decision.pending) post(sha, SLOW, 'pending', decision.pending);
     if (decision.deferred) post(sha, SLOW, 'success', decision.deferred);
+    if (decision.reused) post(sha, SLOW, 'success', reusedDescription(decision.reused));
     if (decision.run) post(sha, SLOW, 'pending', `Running: ${decision.reason}`);
     output({ run: decision.run, full: Boolean(decision.full), 'self-coverage': selfCoverage, sha });
     if (process.env.GITHUB_STEP_SUMMARY) {
@@ -239,7 +287,8 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   } else if (command === 'report') {
     const [context] = rest;
     const results = JSON.parse(process.env.RESULTS || '{}');
-    const { state, description } = verdict(results, process.env.FULL === 'true');
+    // REUSED: the commit the run's plan reused this tier from, its jobs skipped.
+    const { state, description } = verdict(results, process.env.FULL === 'true', process.env.REUSED ?? '');
     post(process.env.SHA, context, state, description);
     process.exit(state === 'success' ? 0 : 1);
   } else if (command === 'verify-release') {

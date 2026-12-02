@@ -158,3 +158,24 @@ test('a map a few merges old misses no test: the files changed since its commit 
   assert.deepEqual(testsInFiles(pull, read), []);
   assert.deepEqual(testsInFiles(unmapped(pull, sinceMap), read), ['written_after_the_map']);
 });
+
+test("a merge group reusing its pull request's pass in full skips every fast-tier job", async () => {
+  const { triage, plan } = await import('../../scripts/ci-affected.mjs');
+  const group = {
+    action: 'checks_requested',
+    merge_group: { head_ref: 'refs/heads/gh-readonly-queue/main/pr-433-0123abcd', base_sha: 'b', head_sha: 'h' },
+    pull_request: { title: 'Release 4.30.3', head: { ref: 'release/4.30.3' }, labels: [] },
+  };
+  const mode = triage('merge_group', group, ['Cargo.toml'], 'ci', '44cc49b6f0e1d2c3');
+  assert.deepEqual([mode.mode, mode.reused, mode.platforms], ['reused', '44cc49b6f0e1d2c3', 'linux']);
+  assert.match(mode.reason, /head 44cc49b6f0e1, which passed in full/u);
+  // Without a head to reuse it runs in full, as a release does; a pull request event is never reused.
+  assert.equal(triage('merge_group', group, ['Cargo.toml'], 'ci', '').mode, 'full');
+  assert.equal(triage('pull_request', { action: 'synchronize', pull_request: group.pull_request }, ['Cargo.toml'], 'ci', 'abc').mode, 'full');
+  const { jobs } = plan('ci', {}, mode, ['Cargo.toml']);
+  assert.ok(Object.keys(jobs).length > 5);
+  for (const [name, job] of Object.entries(jobs)) {
+    assert.deepEqual([job.run, job.mode], [false, 'skip'], name);
+    assert.match(job.why, /passed in full/u, name);
+  }
+});

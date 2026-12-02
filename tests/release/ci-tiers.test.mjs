@@ -91,3 +91,54 @@ test("the merge queue's commit runs the slow tier as its pull request would", ()
   assert.equal(decide('merge_group', group({ labels: [{ name: 'full-ci' }] })).full, true);
   assert.deepEqual([decide('merge_group', { merge_group: {} }).run, decide('merge_group', { merge_group: {} }).full], [true, false]);
 });
+
+test("a merge group with its pull request's tree reuses a tier that passed there in full", async () => {
+  const { reusedFrom, reusedDescription } = await import('../../scripts/ci-tiers.mjs');
+  const by = (context, state, description, login = 'github-actions[bot]') => ({ context, state, description, creator: { login } });
+  const head = '44cc49b6f0e1d2c3b4a5968778695a4b3c2d1e0f';
+  const passed = [by('Fast tier', 'success', IN_FULL), by('Slow tier', 'success', IN_FULL)];
+  const same = { tree: 't1', head, headTree: 't1', statuses: passed };
+  assert.equal(reusedFrom('Slow tier', same), head);
+  assert.equal(reusedFrom('Fast tier', same), head);
+  // Another tree (main moved, or the queue held another pull request beside it) runs.
+  assert.equal(reusedFrom('Slow tier', { ...same, headTree: 't2' }), '');
+  assert.equal(reusedFrom('Slow tier', { ...same, tree: '' }), '');
+  assert.equal(reusedFrom('Slow tier', { ...same, head: '' }), '');
+  // Only a pass in full from GitHub Actions, the newest that tier has: not
+  // the queue's deferral, a pass on part of the tests, a failure after a pass,
+  // or a status anyone else posted.
+  for (const statuses of [
+    [by('Slow tier', 'success', IN_QUEUE)],
+    [by('Fast tier', 'success', 'Passed on what the change can affect')],
+    [by('Slow tier', 'failure', 'react failed'), by('Slow tier', 'success', IN_FULL)],
+    [by('Slow tier', 'pending', 'Running: a push to a release pull request, in full')],
+    [by('Slow tier', 'success', IN_FULL, 'someone')],
+    [],
+  ]) {
+    assert.equal(reusedFrom('Slow tier', { ...same, statuses }) || reusedFrom('Fast tier', { ...same, statuses }), '', JSON.stringify(statuses));
+  }
+  // What it says counts as a pass in full for a release, and names the head.
+  const description = reusedDescription(head);
+  assert.equal(description.startsWith(IN_FULL), true);
+  assert.match(description, /44cc49b6f0e1/u);
+  assert.deepEqual(missing([by('Fast tier', 'success', description), by('Slow tier', 'success', description)]), []);
+  assert.ok(description.length <= 140);
+});
+
+test('the slow tier of a reused merge group runs nothing and says whose pass stands', () => {
+  const group = { action: 'checks_requested', merge_group: { head_ref: 'refs/heads/gh-readonly-queue/main/pr-433-0123456789abcdef0123456789abcdef01234567' }, pull_request: pull({ title: 'Release 4.30.3' }) };
+  const reused = decide('merge_group', group, '44cc49b6f0e1d2c3');
+  assert.deepEqual([reused.run, reused.reused], [false, '44cc49b6f0e1d2c3']);
+  assert.match(reused.reason, /#433 has the tree of its head 44cc49b6f0e1, which passed in full/u);
+  // Nothing reused: it runs as before. A pull request event never reuses.
+  assert.deepEqual([decide('merge_group', group, '').run, decide('merge_group', group, '').full], [true, true]);
+  assert.equal(decide('pull_request', { action: 'synchronize', pull_request: pull({ title: 'Release 4.30.3' }) }, 'abc').run, true);
+});
+
+test("the fast tier's verdict of a reused run names the head, unless a job failed", async () => {
+  const { reusedDescription } = await import('../../scripts/ci-tiers.mjs');
+  const skipped = { plan: { result: 'success' }, check: { result: 'skipped' }, lint: { result: 'skipped' } };
+  assert.deepEqual(verdict(skipped, false, '44cc49b6f0e1'), { state: 'success', description: reusedDescription('44cc49b6f0e1') });
+  assert.equal(verdict({ plan: { result: 'failure' } }, false, '44cc49b6f0e1').state, 'failure');
+  assert.deepEqual(verdict(skipped, true, ''), { state: 'success', description: IN_FULL });
+});

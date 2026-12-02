@@ -19,8 +19,14 @@ outputs:
     description: Each job's {run, mode, matrix, why}, as JSON
     value: ${{ steps.plan.outputs.jobs }}
   mode:
-    description: How the run goes (full, map, corpus or skip), before the map is read
+    description: How the run goes (full, map, corpus, skip or reused), before the map is read
     value: ${{ steps.map.outputs.mode }}
+  reused:
+    description: >-
+      For a merge group with the tree of its pull request's head, which passed
+      this tier in full: that head, whose pass stands (scripts/ci-tiers.mjs
+      reusedFrom). Empty otherwise.
+    value: ${{ steps.map.outputs.reused }}
 runs:
   using: composite
   steps:
@@ -53,8 +59,10 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        mode=$(node scripts/ci-affected.mjs triage "${{ inputs.workflow }}" | jq -r .mode)
+        triage=$(node scripts/ci-affected.mjs triage "${{ inputs.workflow }}")
+        mode=$(jq -r .mode <<< "$triage")
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
+        echo "reused=$(jq -r '.reused // ""' <<< "$triage")" >> "$GITHUB_OUTPUT"
         [ "$mode" = map ] || exit 0
         base="${AFFECTED_BASE:-$(git rev-parse HEAD^1)}"
         # The newest Self Coverage run whose commit the base holds, with its

@@ -41,11 +41,14 @@ compatibility corpus (`tests/compat`) runs the `compat` tests alone.
 2. Queue it (`gh pr merge <number> --match-head-commit <sha>`) once release
    native builds have passed
    and the `Fast tier` and `Slow tier` statuses both say "Passed in full".
-   The merge queue runs both tiers in full again on its commit and merges
-   that commit. Bring the branch up to date with main before queuing it (and
-   let release native builds pass on that commit), and queue nothing else
-   beside it: the queue's commit then has the tree release native builds
-   built, which is the tree a release publishes.
+   Bring the branch up to date with main before queuing it (and let release
+   native builds pass on that commit), and queue nothing else beside it: the
+   queue's commit then has the tree release native builds built, which is
+   the tree a release publishes. With that tree, the queue runs neither tier
+   again: each says "Passed in full on <head>", the pull request's head that
+   passed it (`scripts/ci-tiers.mjs reusedFrom`), and the queue merges in
+   minutes. A queue commit of any other tree (main moved, or another pull
+   request beside it) runs both tiers in full on that commit.
 3. A failure of a download or the network (a job that says
    `SUPERCOV_INFRA_FAILURE`, a registry's 429 or 5xx) is rerun, not treated as a
    code failure.
