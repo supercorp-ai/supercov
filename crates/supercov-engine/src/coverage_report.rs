@@ -6,7 +6,7 @@
 //! Rust owns merging, attempt outcomes, attribution confidence, filtering and
 //! every structural coverage verdict.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
