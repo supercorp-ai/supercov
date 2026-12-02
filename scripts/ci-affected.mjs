@@ -11,8 +11,10 @@
 //     pull request runs on Linux alone: in full where CI itself changed, as a
 //     corpus check where only tests/compat changed, and otherwise from the
 //     map. The merge queue's commit (a `merge_group` event) runs as the pull
-//     request it was made for would, on what the group changes on main.
-//     Prints JSON {platforms, mode, reason}.
+//     request it was made for would, on what the group changes on main; for
+//     ci, a group with the tree of its pull request's head, which passed the
+//     fast tier in full, is `reused` and runs nothing again.
+//     Prints JSON {platforms, mode, reason}, and `reused` (that head).
 //   node scripts/ci-affected.mjs plan <workflow> [answer directory]
 //     Each job of the workflow (ci, compatibility, self-coverage, next, react)
 //     with whether it runs, its matrix and why, as the `jobs` output; the
@@ -46,7 +48,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { withQueuedPull } from './ci-tiers.mjs';
+import { FAST, queueReuse, withQueuedPull } from './ci-tiers.mjs';
 
 // The checkout CI runs in: the working directory, as every step runs there.
 const repository = process.cwd();
@@ -130,7 +132,13 @@ const CORPUS = ['tests/compat/**'];
  * How a run of `workflow` runs: on every platform (`all`) or on Linux alone,
  * and in full, from the map, as a corpus change, or not at all.
  */
-export function triage(name = process.env.GITHUB_EVENT_NAME, payload = event(), changed = changedFiles(), workflow = '') {
+export function triage(name = process.env.GITHUB_EVENT_NAME, payload = event(), changed = changedFiles(), workflow = '', reused = '') {
+  // A merge group with the tree of its pull request's head, which passed the
+  // fast tier in full (`reused`, scripts/ci-tiers.mjs reusedFrom): nothing
+  // runs again, and the verdict says whose pass it is.
+  if (name === 'merge_group' && reused) {
+    return { platforms: 'linux', mode: 'reused', reused, reason: `the group has the tree of its pull request's head ${reused.slice(0, 12)}, which passed in full` };
+  }
   // The merge queue's commit runs as its pull request does, on the files the
   // group changes (.github/actions/affected lists them from the group's base).
   if (name !== 'pull_request' && name !== 'merge_group') {
@@ -502,9 +510,10 @@ export function plan(workflow, answer, mode = { platforms: 'linux', mode: 'map',
   const touched = (patterns) => changed.filter((file) => matches(file, patterns ?? []));
   const timing = seconds();
   for (const [name, spec] of Object.entries(specs)) {
-    const own = spec.ownPlatform && mode.mode !== 'skip' && touched(spec.paths).length > 0;
+    const skipped = mode.mode === 'skip' || mode.mode === 'reused';
+    const own = spec.ownPlatform && !skipped && touched(spec.paths).length > 0;
     const os = spec.os && (mode.platforms === 'all' || own ? spec.os : spec.os.filter((each) => each === LINUX));
-    if (mode.mode === 'skip') {
+    if (skipped) {
       jobs[name] = { run: false, mode: 'skip', why: mode.reason, matrix: spec.matrix?.(true), os };
       continue;
     }
@@ -615,7 +624,7 @@ function fullMatrix(spec) {
 function summary(workflow, result, mode) {
   const lines = [`### Affected tests: ${workflow}`, ''];
   lines.push(mode.platforms === 'all' ? 'Every platform.' : `Linux alone: macOS, Windows and ARM legs run on release pull requests, main, a run by hand and the \`${FULL_LABEL}\` label.`, '');
-  if (mode.mode !== 'map' || result.why) lines.push(`${mode.mode === 'skip' ? 'Every job is skipped' : mode.mode === 'corpus' ? 'A corpus change' : 'Every job runs in full'}: ${mode.mode === 'map' ? result.why : mode.reason}.`, '');
+  if (mode.mode !== 'map' || result.why) lines.push(`${mode.mode === 'skip' || mode.mode === 'reused' ? 'Every job is skipped' : mode.mode === 'corpus' ? 'A corpus change' : 'Every job runs in full'}: ${mode.mode === 'map' ? result.why : mode.reason}.`, '');
   lines.push('| Job | Runs | Why |', '| --- | --- | --- |');
   for (const [name, job] of Object.entries(result.jobs)) {
     const runs = !job.run ? 'skipped' : job.mode === 'full' ? 'in full' : job.whole ? 'its tests, in part' : 'in part';
@@ -726,11 +735,14 @@ export function changedLines(base) {
 
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('ci-affected.mjs')) {
   const [command, ...rest] = process.argv.slice(2);
+  // The fast tier (ci) reuses a pass in full of the same tree; the slow tier's
+  // workflows run only when it runs, which decides that for itself.
+  const reuse = (workflow) => (workflow === 'ci' ? queueReuse(FAST, process.env.GITHUB_EVENT_NAME, event()) : '');
   if (command === 'triage') {
-    console.log(JSON.stringify(triage(undefined, undefined, undefined, rest[0])));
+    console.log(JSON.stringify(triage(undefined, undefined, undefined, rest[0], reuse(rest[0]))));
   } else if (command === 'plan') {
     const [workflow, directory] = rest;
-    const mode = triage(undefined, undefined, undefined, workflow);
+    const mode = triage(undefined, undefined, undefined, workflow, reuse(workflow));
     const answer = {};
     const file = (name) => (directory && existsSync(resolve(directory, name)) ? readFileSync(resolve(directory, name), 'utf8') : null);
     if (mode.mode === 'map' && file('affected.json')) {

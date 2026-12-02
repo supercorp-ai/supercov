@@ -8,7 +8,10 @@ name: Slow tier
 #   - on the merge queue's commit (`merge_group`): the pull request on main as
 #     main is now, on what the group changes, or in full for a release pull
 #     request or `full-ci`. The queue merges once this run's `Slow tier`
-#     status on that commit passes;
+#     status on that commit passes. A commit with the tree of the pull
+#     request's head, which passed it in full there (a release pull request
+#     up to date with main), runs nothing again: its status says whose pass
+#     stands;
 #   - on a pull request, only every push to a release pull request and
 #     `full-ci` when it is added, in full. Any other pull request's commit is
 #     given `Slow tier` success, "runs in the merge queue", and runs nothing:

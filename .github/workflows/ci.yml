@@ -59,6 +59,7 @@ jobs:
     outputs:
       jobs: ${{ steps.affected.outputs.jobs }}
       mode: ${{ steps.affected.outputs.mode }}
+      reused: ${{ steps.affected.outputs.reused }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -583,4 +584,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ toJSON(needs) }}
           FULL: ${{ needs.plan.outputs.mode == 'full' }}
+          # A merge group's pass in full, reused from its pull request's head
+          # of the same tree: every job above was skipped.
+          REUSED: ${{ needs.plan.outputs.reused }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
