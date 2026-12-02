@@ -1829,6 +1829,47 @@ fn groups_apart(processes: &[ProcessSnapshot], own: i32) -> std::collections::BT
         .collect()
 }
 
+/// A variable name for one supervised command: every process it starts
+/// inherits it, so they are found wherever their parents left them. Named
+/// apart for each command and each Supercov, so the commands of a run
+/// Supercov's own tests start keep the outer run's marker beside theirs.
+#[cfg(unix)]
+fn supervision_marker() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("SUPERCOV_SUPERVISED_{}_{next}", std::process::id())
+}
+
+/// The process groups apart from `own` (and this process's) of every
+/// process started with `marker` in its environment.
+#[cfg(unix)]
+fn marked_groups(marker: &str, own: i32) -> std::collections::BTreeSet<i32> {
+    use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
+    let set = format!("{marker}=");
+    let system = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_processes(ProcessRefreshKind::nothing().with_environ(UpdateKind::Always)),
+    );
+    let marked = system
+        .processes()
+        .iter()
+        .filter(|(_, process)| {
+            process
+                .environ()
+                .iter()
+                .any(|variable| variable.as_encoded_bytes().starts_with(set.as_bytes()))
+        })
+        .map(|(pid, _)| ProcessSnapshot {
+            pid: pid.as_u32(),
+            parent_pid: 0,
+            state: None,
+            cpu_tenths: None,
+            executable: String::new(),
+        })
+        .collect::<Vec<_>>();
+    groups_apart(&marked, own)
+}
+
 /// Waits until `deadline` for `groups`, told to end, to be gone, and then
 /// ends what is left of them with SIGKILL. A command that ended at once on
 /// its signal returned before them: a stopped Playwright pass's web server,
@@ -1988,6 +2029,8 @@ impl ProcessSupervisor {
             });
         }
         let mut command = spec.command()?;
+        let marker = supervision_marker();
+        command.env(&marker, "1");
         let targets = Relays::request(&mut command, spec.console.as_ref());
         let (mut child, _parent_death_guard) = spawn_contained(
             &mut command,
@@ -1998,14 +2041,16 @@ impl ProcessSupervisor {
         // command; held, the pipe would never end.
         drop(command);
         let relays = Relays::start(&mut child, targets, spec.console.as_ref());
-        let result = self.monitor(&mut child, options, writer);
+        let result = self.monitor(&mut child, &marker, options, writer);
         relays.finish();
         result
     }
 
+    /// `marker`: the variable every process the command starts carries.
     fn monitor(
         &self,
         child: &mut Child,
+        marker: &str,
         options: SupervisionOptions,
         writer: &mut dyn Write,
     ) -> Result<SupervisedResult, SupervisionError> {
@@ -2035,8 +2080,19 @@ impl ProcessSupervisor {
             if let Some(status) = status {
                 // A command told to end may end before the groups apart
                 // from it that were told too: they still go before this
-                // returns, or a web server's port stays taken.
-                if let Some((terminated_at, _)) = termination {
+                // returns, or a web server's port stays taken. So does a
+                // group whose parent died as it made it, no descendant of
+                // the command any more by the time it was looked for.
+                if let Some((terminated_at, signal)) = termination {
+                    let orphaned = marked_groups(marker, child.id() as i32)
+                        .into_iter()
+                        .filter(|group| !detached.contains(group))
+                        .collect();
+                    signal_groups(
+                        &orphaned,
+                        signal.map_or(libc::SIGTERM, ForwardedSignal::raw),
+                    );
+                    detached.extend(orphaned);
                     end_groups(&detached, terminated_at + options.termination_grace);
                 }
                 let (status, signal) = exit_parts(status);
@@ -2980,6 +3036,79 @@ mod tests {
         assert!(
             !alive(),
             "the group {pid} started after the signal outlived the command"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A command that, told to end, starts a process group of its own and
+    /// dies at once: Playwright's runner, stopped as it starts its web
+    /// server, finishes the `spawn` before the signal's handler runs and dies
+    /// by the signal, which skips the exit handler that would end the server.
+    /// The server's parent is gone before any look at the command's
+    /// descendants finds it, so it is no descendant to find; it carries the
+    /// command's marker all the same, and is ended with the command.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_orphaned_as_its_command_ends_is_ended_too() {
+        let root = std::env::temp_dir().join(format!(
+            "supercov-detached-orphan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let pid_file = root.join("pid");
+        let spec = CommandSpec {
+            program: "/bin/sh".into(),
+            arguments: vec![
+                "-c".into(),
+                format!(
+                    "trap \"perl -e 'setpgrp(0, 0); \\$SIG{{TERM}} = \\\"IGNORE\\\"; open(my \\$f, \\\">\\\", \\\"{}\\\"); print \\$f \\$\\$; close(\\$f); sleep 30' & exit 0\" TERM; while :; do sleep 0.1; done",
+                    pid_file.display()
+                )
+                .into(),
+            ],
+            cwd: root.clone(),
+            environment: None,
+            captured_output: None,
+            keep_failed_output: false,
+            console: None,
+        };
+        let options = SupervisionOptions {
+            diagnostic_interval: Duration::from_secs(60),
+            timeout: Some(Duration::from_millis(500)),
+            termination_grace: Duration::from_millis(1_000),
+        };
+        let result = supervise_command(&spec, options, &mut Vec::new()).unwrap();
+        assert!(result.timed_out);
+        // The orphan writes its pid as it starts, after the command ended.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        // Gone, or a zombie no one has reaped yet.
+        let alive = || {
+            let state = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
+            !pid.trim().is_empty() && !state.is_empty() && !state.starts_with('Z')
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let outlived = alive();
+        if outlived {
+            let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+        }
+        assert!(
+            !outlived,
+            "the group {pid} orphaned as its command ended outlived it"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
