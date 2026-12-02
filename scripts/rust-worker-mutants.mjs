@@ -21,7 +21,7 @@
 // gate says so; a job that installed them sets SUPERCOV_REQUIRE_RUST_WORKER=1.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, resolve } from 'node:path';
 
 const repository = resolve(import.meta.dirname, '..');
@@ -216,6 +216,20 @@ fn the_hidden_route_answers() {
 `,
 };
 
+// What the Workers said, the logs written last first: a failed pass's own,
+// not the earlier passes' that sort after them by name.
+function showWranglerLogs(count, lines) {
+  const logs = readdirSync(resolve(root, '.supercov'), { recursive: true })
+    .map(String)
+    .filter((name) => /wrangler-\d+\.log$/u.test(name))
+    .map((name) => ({ name, at: statSync(resolve(root, '.supercov', name)).mtimeMs }))
+    .sort((a, b) => b.at - a.at)
+    .slice(0, count);
+  for (const { name } of logs) {
+    console.log(`== ${name}\n${readFileSync(resolve(root, '.supercov', name), 'utf8').split('\n').slice(-lines).join('\n')}`);
+  }
+}
+
 try {
   for (const [file, text] of Object.entries(files)) {
     mkdirSync(dirname(resolve(root, file)), { recursive: true });
@@ -249,10 +263,7 @@ try {
   if (pass.status !== 0) {
     // What each mutant was found, and what the Workers said, before failing.
     console.log(run(root, binary, ['runs', 'latest', 'mutants', '--json', '--limit', '0']).stdout);
-    const logs = readdirSync(resolve(root, '.supercov'), { recursive: true }).map(String).filter((name) => /wrangler-\d+\.log$/u.test(name));
-    for (const log of logs.slice(-12)) {
-      console.log(`== ${log}\n${readFileSync(resolve(root, '.supercov', log), 'utf8').split('\n').slice(-20).join('\n')}`);
-    }
+    showWranglerLogs(12, 20);
   }
   assert.equal(pass.status, 0, `${pass.stdout}\n${pass.stderr}`);
   const listed = JSON.parse(run(root, binary, ['runs', 'latest', 'mutants', '--json', '--limit', '0']).stdout).data.mutants;
@@ -292,9 +303,7 @@ try {
   rmSync(once, { force: true });
   console.log(`[rust-worker-mutants] a pass whose Worker build fails, ${took()}`);
   if (unbuilt.status !== 0) {
-    for (const log of readdirSync(resolve(root, '.supercov'), { recursive: true }).map(String).filter((name) => /wrangler-\d+\.log$/u.test(name)).slice(-6)) {
-      console.log(`== ${log}\n${readFileSync(resolve(root, '.supercov', log), 'utf8').split('\n').slice(-60).join('\n')}`);
-    }
+    showWranglerLogs(6, 60);
   }
   assert.equal(unbuilt.status, 0, `${unbuilt.stdout}\n${unbuilt.stderr}`);
   assert.match(unbuilt.stderr, /the Workers are served as their tests build them, without the mutants/u, unbuilt.stderr);

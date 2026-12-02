@@ -8046,6 +8046,13 @@ fn runs_started_at_once_each_have_a_copy_and_all_are_recorded() {
     slow_suite(&project, "unit", "total", "total([], null)");
     slow_suite(&project, "integration", "shipping", "shipping(10, true)");
     slow_suite(&project, "e2e", "describe", "describe([])");
+    // A test that says it is running and runs until it is let go: a clean
+    // asked for then meets a run that is surely active, however slow the
+    // machine (a fixed wait was too short on Windows ARM now and then).
+    project.write(
+        "test/held.test.js",
+        "import { existsSync, writeFileSync } from \"node:fs\";\nimport test from \"node:test\";\n\ntest(\"held\", async () => {\n  writeFileSync(process.env.HELD_STARTED, \"\");\n  while (!existsSync(process.env.HELD_RELEASE)) {\n    await new Promise((done) => setTimeout(done, 20));\n  }\n});\n",
+    );
     project.commit("three suites");
     let ran = std::thread::scope(|scope| {
         ["unit", "integration", "e2e"]
@@ -8096,12 +8103,27 @@ fn runs_started_at_once_each_have_a_copy_and_all_are_recorded() {
     }
 
     // Cleaning wants the store to itself, and says who has it.
+    let started = project.root.join(".held-started");
+    let release = project.root.join(".held-release");
     let cleaned = std::thread::scope(|scope| {
-        let running =
-            scope.spawn(|| project.supercov(&["--", "node", "--test", "test/unit.test.js"]));
-        std::thread::sleep(std::time::Duration::from_millis(350));
+        let running = scope.spawn(|| {
+            project.supercov_with(
+                &["--", "node", "--test", "test/held.test.js"],
+                &[
+                    ("HELD_STARTED", started.to_str().unwrap()),
+                    ("HELD_RELEASE", release.to_str().unwrap()),
+                ],
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !started.exists() && !running.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let cleaned = project.supercov(&["runs", "clean"]);
-        assert_eq!(running.join().unwrap().code(), 0);
+        std::fs::write(&release, "").unwrap();
+        let running = running.join().unwrap();
+        assert_eq!(running.code(), 0, "{}", running.stderr());
+        assert!(started.exists(), "{}", running.stderr());
         cleaned
     });
     assert_eq!(cleaned.code(), 2, "{}", cleaned.stderr());
@@ -29583,7 +29605,10 @@ fn mutants_only_an_unfinished_test_file_covers_are_errors() {
 /// A mutant that leaves work re-arming itself after the tests (a ticker that
 /// should stop after three ticks and never does): no single evaluation runs
 /// away, but the mutant keeps running after the tests ended, as a run
-/// waiting on its worker would never end. It is a timeout.
+/// waiting on its worker would never end. It is a timeout. The test waits
+/// for event-loop turns, not a time: with a 20 ms timer, a loaded machine
+/// ended the test before the ticker's third tick, the measured run never saw
+/// `n < 3` false, and the mutant was rightly "decision always true".
 #[cfg(unix)]
 #[test]
 fn a_mutant_whose_work_keeps_rearming_after_the_tests_is_a_timeout() {
@@ -29594,7 +29619,7 @@ fn a_mutant_whose_work_keeps_rearming_after_the_tests_is_a_timeout() {
     );
     project.write(
         "test/ticker.test.js",
-        "import { expect, it } from \"vitest\";\nimport { tick } from \"../src/ticker.js\";\nit(\"ticks\", async () => {\n  const seen = [];\n  tick((n) => seen.push(n));\n  await new Promise((resolve) => setTimeout(resolve, 20));\n  expect(seen.length).toBeLessThan(2);\n});\n",
+        "import { expect, it } from \"vitest\";\nimport { tick } from \"../src/ticker.js\";\nit(\"ticks\", async () => {\n  const seen = [];\n  tick((n) => seen.push(n));\n  for (let turn = 0; turn < 10; turn++) {\n    await new Promise((resolve) => setImmediate(resolve));\n  }\n  expect(seen.length).toBeLessThan(2);\n});\n",
     );
     project.commit("ticker");
     project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
