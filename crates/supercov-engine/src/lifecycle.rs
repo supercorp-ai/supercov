@@ -309,17 +309,18 @@ fn move_to_trash(
     } else {
         root.join(target)
     };
+    let store = root.join(".supercov");
+    let trash = root.join(TRASH);
+    // The workspace container is a directory of the store, so its copies are
+    // stored trees like any other. A path outside the store is refused
+    // whether or not it is there: missing, it was taken for removed.
+    if !lexical_descendant(&store, &target) || lexical_descendant(&trash, &target) {
+        return Err(LifecycleError::UnsafePath(target));
+    }
     match fs::symlink_metadata(&target) {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(io_error(&target, source)),
-    }
-    let store = root.join(".supercov");
-    let trash = root.join(TRASH);
-    // The workspace container is a directory of the store, so its copies are
-    // stored trees like any other.
-    if !lexical_descendant(&store, &target) || lexical_descendant(&trash, &target) {
-        return Err(LifecycleError::UnsafePath(target));
     }
     reject_linked_ancestors(&store, &target, false)?;
     reject_linked_ancestors(&root, &trash, true)?;
@@ -2188,6 +2189,23 @@ mod tests {
             remove_stored_tree_deferred(&root, &root.join("src")),
             Err(LifecycleError::UnsafePath(_))
         ));
+        // A path outside the store is refused even where nothing is there:
+        // taken for removed, a test of the refusal passed with nothing
+        // checked. Missing inside the store, it is removed already.
+        for remove in [remove_stored_tree_deferred, remove_scratch_tree_deferred] {
+            assert!(matches!(
+                remove(&root, &root.join("missing")),
+                Err(LifecycleError::UnsafePath(_))
+            ));
+            assert!(matches!(
+                remove(&root, &root.join(".supercov/.trash/missing")),
+                Err(LifecycleError::UnsafePath(_))
+            ));
+            assert!(matches!(
+                remove(&root, &root.join(".supercov/evidence/missing")),
+                Ok(None)
+            ));
+        }
         assert_eq!(sweep_trash(&root).unwrap(), 1);
         assert!(root.join("src/index.js").exists());
         fs::remove_dir_all(root).unwrap();
