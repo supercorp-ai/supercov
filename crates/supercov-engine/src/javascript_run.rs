@@ -819,8 +819,17 @@ fn run_javascript(
         servers.push(Server::Jvm(server));
     }
     // A Rust Worker is instrumented in the copy too, and `wrangler dev`
-    // builds it there when the suite starts it.
-    if serves_rust_worker {
+    // builds it there when the suite starts it; in a strong pass it is built
+    // there with the mutants switched in, each request running its test's.
+    let mut worker_strong = None;
+    if serves_rust_worker && let Some(strong) = &request.strong {
+        worker_strong = Some(crate::rust_worker::switch_for_strong_pass(
+            &root,
+            &workspace,
+            strong,
+            diagnostics,
+        )?);
+    } else if serves_rust_worker {
         servers.extend(
             crate::rust_worker::RustWorkerServer::prepare(
                 &root,
@@ -856,7 +865,11 @@ fn run_javascript(
             .map(Server::RustWasm),
         );
     }
-    if project.source_files.is_empty() && servers.is_empty() && wasm_strong.is_none() {
+    if project.source_files.is_empty()
+        && servers.is_empty()
+        && wasm_strong.is_none()
+        && worker_strong.is_none()
+    {
         return Err(
             crate::project_discovery::no_source_error(&root, &environment)
                 .to_string()
@@ -1012,6 +1025,7 @@ fn run_javascript(
         );
         overrides.insert("NODE_OPTIONS".into(), options);
         overrides.extend(wasm_strong.clone().unwrap_or_default());
+        overrides.extend(worker_strong.clone().unwrap_or_default());
         if let Some(files) = strong.switched_files() {
             let mut files = files.into_iter().collect::<Vec<_>>();
             files.sort();

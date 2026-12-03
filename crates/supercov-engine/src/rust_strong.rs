@@ -1760,6 +1760,17 @@ pub(crate) struct WasmCargo {
     pub rustflags: String,
 }
 
+impl WasmCargo {
+    /// The Cargo that started Supercov, if any, else `cargo` on the path,
+    /// with the user's `RUSTFLAGS`.
+    pub(crate) fn of_environment() -> Self {
+        Self {
+            program: std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()),
+            rustflags: std::env::var("RUSTFLAGS").unwrap_or_default(),
+        }
+    }
+}
+
 fn wasm_check(
     cargo: &WasmCargo,
     workspace: &Path,

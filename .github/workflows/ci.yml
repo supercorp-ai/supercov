@@ -453,6 +453,15 @@ jobs:
         with:
           tool: cargo-nextest@0.9.140
       - uses: ./.github/actions/npm-ci
+      # The mutants gate's suite opens a page too.
+      - if: matrix.gate == 'rust-worker-playwright-mutants'
+        uses: ./.github/actions/system-packages
+        with:
+          command: npx playwright install-deps chromium
+          key: apt-chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          prefix: apt-chromium-${{ runner.os }}-${{ runner.arch }}-
+      - if: matrix.gate == 'rust-worker-playwright-mutants'
+        run: npx playwright install chromium
       - run: cargo build -p supercov
       - run: node scripts/${{ matrix.gate }}.mjs
         env:

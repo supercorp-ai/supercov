@@ -89,3 +89,4 @@ workspaces_attribution	0
 engine_contract	0
 import_line_evidence	0
 rust_host_loader	0
+rust_worker_playwright_mutants	600

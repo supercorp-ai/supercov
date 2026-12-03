@@ -95,6 +95,16 @@ first pass of their own:
   it), each test's mutant switched on in the Worker's wasm, so its verdicts
   are those of a Worker built with the mutant. A mutant that does not
   compile for wasm is built on its own.
+- a Rust Worker that a Playwright suite starts with `wrangler dev` is built
+  in the suite's copy with its mutants switched in, as the suite's own
+  `wrangler dev` builds it, and each request runs the mutant its test names.
+  The Worker's wasm has one switch, so requests with different mutants take
+  turns: a request waits while the Worker serves another mutant's, until
+  their handlers and `waitUntil` work end, or their clients go away. The
+  copy's configuration gets the `enable_request_signal` flag for that, unless
+  it sets `disable_request_signal`. A request that names no test (a Durable
+  Object's, a readiness check) waits for none. A mutant whose evaluations
+  pass the hit limit makes its request fail, a kill.
 
 Each of these shortcuts is exact. Where the run cannot prove a test is
 irrelevant, the test runs.
@@ -660,6 +670,9 @@ no mutants shows none of this.
 - Rust compiled to wasm and loaded by these tests is mutated too:
   the command builds the wasm with the mutants switched in, and each wasm
   instance, in Node or in a Playwright page, runs the test's mutant.
+  So is a Rust Worker a Playwright suite starts with `wrangler dev`: each of
+  its requests runs the mutant of the test that sent it (see the strong pass's
+  shortcuts, above).
 - Limits: wasm loaded in Vitest Browser Mode's pages is not measured, so its
   mutants are not planned. A function body StrykerJS empties where no switch
   can be placed is `error`.
