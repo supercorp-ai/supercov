@@ -22,10 +22,10 @@ test('a pull request leaves the slow tier to main, after the merge, and says so 
   }
 });
 
-test('full-ci and a release pull request run it on the pull request as well, in full; main each night', () => {
+test('full-ci and a release pull request run it on the pull request as well, in full; main on each push and each night', () => {
   const everything = decide('pull_request', { action: 'labeled', label: { name: 'full-ci' }, pull_request: pull({ labels: [{ name: 'full-ci' }] }) });
   assert.deepEqual([everything.run, everything.full], [true, true]);
-  // A later push to a full-ci pull request leaves it to the queue, which runs it in full.
+  // A later push to a full-ci pull request leaves it to main, which runs it in full after the merge.
   assert.equal(decide('pull_request', { action: 'synchronize', pull_request: pull({ labels: [{ name: 'full-ci' }] }) }).deferred, ON_MAIN);
   for (const fields of [{ title: 'Release 4.30.0' }, { head: { ref: 'release/4.30.0', sha: 'abc' } }]) {
     const release = decide('pull_request', { action: 'synchronize', pull_request: pull(fields) });
@@ -36,7 +36,7 @@ test('full-ci and a release pull request run it on the pull request as well, in 
   assert.match(draft.pending, /draft/u);
   assert.deepEqual([decide('schedule').run, decide('schedule').full], [true, true]);
   assert.deepEqual([decide('workflow_dispatch').run, decide('workflow_dispatch').full], [true, true]);
-  assert.equal(decide('push').run, false);
+  assert.deepEqual([decide('push').run, decide('push').full], [true, true]);
 });
 
 test('a tier passes when no job failed or was cancelled, and says whether every test ran', () => {
