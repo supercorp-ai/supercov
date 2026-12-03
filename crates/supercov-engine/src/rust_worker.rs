@@ -3335,10 +3335,15 @@ mod tests {
         });
         assert!(!session(stop, silent));
         stopper.join().unwrap();
-        // Reset: closed with no lingering.
+        // Reset: closed with no lingering, just after the session's first
+        // question, so that it reads next (every 20 ms) and asks again only
+        // 50 ms on. A reset as the question was sent was taken by the send,
+        // whose error the session ignores, and the read then saw the end of
+        // the stream: the reset's own error was read only some of the time.
         let reset = |socket: &mut tungstenite::WebSocket<TcpStream>| {
             use std::os::fd::AsRawFd;
             assert_eq!(receive(socket)["method"], "Runtime.enable");
+            assert_eq!(receive(socket)["id"], 2);
             let linger = libc::linger {
                 l_onoff: 1,
                 l_linger: 0,
