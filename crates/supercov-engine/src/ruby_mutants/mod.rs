@@ -757,7 +757,8 @@ pub(crate) fn candidates(
 ) -> Vec<crate::mutant_list::CandidateMutant> {
     use crate::coverage_analysis::PointKind;
     let enumeration = enumerate(source);
-    // The innermost point of `kind` around `start..end` inside `within`.
+    // The innermost point of `kind` around `start..end` inside `within`, not
+    // `within` itself: the `def` statement spans its method exactly.
     let innermost = |kind: PointKind, start: usize, end: usize, within: (usize, usize)| {
         obligations
             .point_spans
@@ -768,6 +769,7 @@ pub(crate) fn candidates(
                     && end <= *to
                     && within.0 <= *from
                     && *to <= within.1
+                    && (*from, *to) != within
             })
             .min_by_key(|(_, (_, from, to))| to - from)
             .map(|(id, _)| id.clone())
