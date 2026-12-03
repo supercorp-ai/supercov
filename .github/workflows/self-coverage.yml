@@ -366,7 +366,32 @@ jobs:
         with:
           name: supercov-self-${{ matrix.os }}
           path: ${{ runner.temp }}/self
-      - uses: actions/download-artifact@v5
+      # The 2 GB workspace, which ten slices fetch at once, came in 0.3 to
+      # 3 minutes on one run and 0.4 to 14 on the next (2026-12-03), the
+      # slow ones holding the Slow tier while the fast slices waited: a
+      # download that crawls is given up and started again, on a new
+      # connection, before the last try, which has no limit.
+      - id: workspace-first
+        uses: actions/download-artifact@v5
+        timeout-minutes: 3
+        continue-on-error: true
+        with:
+          name: measured-workspace-${{ matrix.os }}
+          path: ${{ runner.temp }}/workspace
+      - if: steps.workspace-first.outcome != 'success'
+        run: rm -rf "$RUNNER_TEMP/workspace"
+      - id: workspace-second
+        if: steps.workspace-first.outcome != 'success'
+        uses: actions/download-artifact@v5
+        timeout-minutes: 6
+        continue-on-error: true
+        with:
+          name: measured-workspace-${{ matrix.os }}
+          path: ${{ runner.temp }}/workspace
+      - if: steps.workspace-first.outcome != 'success' && steps.workspace-second.outcome != 'success'
+        run: rm -rf "$RUNNER_TEMP/workspace"
+      - if: steps.workspace-first.outcome != 'success' && steps.workspace-second.outcome != 'success'
+        uses: actions/download-artifact@v5
         with:
           name: measured-workspace-${{ matrix.os }}
           path: ${{ runner.temp }}/workspace
