@@ -1759,7 +1759,9 @@ const REQUEST_ENTRY_FILE: &str = "supercov-worker-strong-entry.mjs";
 /// An isolate's wasm has one switch, and the futures of every request it
 /// serves run in one queue, so two requests with different mutants cannot
 /// run at once and each keep its own: a request whose mutant is not the one
-/// running waits until no request with it is left. A request holds its
+/// running waits until no request with it is left, polling on a timer: a
+/// promise another request settles is one workerd calls hung, and cancels
+/// the request waiting on it. A request holds its
 /// mutant until its handler settles, the client goes away
 /// (`request.signal`, the `enable_request_signal` flag), and each promise it
 /// gave `waitUntil` settles. A request no test's scope names (a Durable
@@ -1775,7 +1777,6 @@ const NONE = 0xffffffffffffffffn;
 const instances = [];
 let active = "-";
 let running = 0;
-let waiting = [];
 function apply(instance) {{
   const exports = instance.exports;
   if (!exports || !exports.memory) return;
@@ -1853,16 +1854,14 @@ function mutantOf(request) {{
   }}
 }}
 function leave() {{
-  if (--running > 0) return;
-  switchTo("-");
-  const woken = waiting;
-  waiting = [];
-  for (const wake of woken) wake();
+  if (--running === 0) switchTo("-");
 }}
 async function serve(request, context, handle) {{
   const mutant = mutantOf(request);
   if (mutant === undefined) return handle(context);
-  while (running > 0 && active !== mutant) await new Promise((wake) => waiting.push(wake));
+  // Waits on a timer of its own: workerd cancels a request that waits on a
+  // promise only another request can settle, as one that hung.
+  while (running > 0 && active !== mutant) await new Promise((wake) => setTimeout(wake, 2));
   switchTo(mutant);
   running++;
   let open = 0;

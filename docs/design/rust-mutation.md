@@ -288,7 +288,11 @@ Node server reads each switch from the request being served; a Worker
 cannot, as the wasm has one switch and wasm-bindgen-futures runs every
 request's futures from one queue, in one call into the module. So the switch
 serves one mutant at a time: a request whose mutant is not the one switched
-on waits until no request with it is left, then switches. A request holds
+on waits until no request with it is left, then switches. It waits on a
+2 ms timer of its own, not on a promise the last such request settles:
+workerd cancels a request waiting on a promise only another request can
+settle, as code that hung (the gate's pass at two workers had its waiting
+requests canceled so, each a false kill). A request holds
 its mutant until its handler settles, each promise it gave `waitUntil`
 settles, or its client goes away: `request.signal`, which the copy's
 configuration turns on with `enable_request_signal` (left off where the
