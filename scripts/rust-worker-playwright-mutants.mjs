@@ -182,6 +182,12 @@ try {
   for (const id of JSON.parse(run(root, binary, ['runs', '--json']).stdout).data.runs.map((listed) => listed.id)) {
     rmSync(resolve(root, '.supercov/runs', id, 'strong-mutation.json'), { force: true });
   }
+  // A switch the pass cannot write beside the Worker's configuration ends
+  // the pass, saying where.
+  const unwritten = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { SUPERCOV_TEST_FAULT: 'fs.write#rust-worker.point-at-request-switch' });
+  assert.notEqual(unwritten.status, 0, `${unwritten.stdout}${unwritten.stderr}`);
+  assert.ok(unwritten.stderr.includes('test fault at fs (rust-worker.point-at-request-switch'), unwritten.stderr);
+
   const two = strongPass('two workers', ['npx', 'playwright', 'test', '--workers', '2']);
   const status = (mutants) => Object.fromEntries(mutants.map((mutant) => [mutant.id, mutant.strong?.status]));
   assert.deepEqual(status(two), status(one), `one worker:\n${said(one)}\ntwo workers:\n${said(two)}`);

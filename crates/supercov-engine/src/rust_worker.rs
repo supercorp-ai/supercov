@@ -1891,6 +1891,7 @@ fn point_at_request_switch(config: &WorkerConfig, prefix: &str, limit: u64) -> R
     let directory = config.path.parent().unwrap_or(Path::new("."));
     let write = |name: &str, text: String| {
         let path = directory.join(name);
+        // fault-site: rust-worker.point-at-request-switch
         fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))
     };
     write(REQUEST_SWITCH_FILE, request_switch_module(prefix, limit))?;
@@ -4994,6 +4995,10 @@ mod tests {
             results: root.join("results.jsonl"),
         };
         assert!(switch_for_strong_pass(&root, &workspace, &unread, &mut Vec::new()).is_err());
+        // A copy with no Worker in it switches nothing.
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(switch_for_strong_pass(&root, &empty, &strong, &mut Vec::new()).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 
