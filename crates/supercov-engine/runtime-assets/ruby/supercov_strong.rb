@@ -1032,6 +1032,10 @@ module Supercov
 
         Strong.start
         self.class.need_auto_run = false
+        # The mediator the pass runs tests through is loaded by test-unit's
+        # console runner, which the pass replaces: without it, every mutant
+        # was an error (`uninitialized constant ...TestRunnerMediator`).
+        require "test/unit/ui/testrunnermediator"
         suite = @collector[self]
         Pass.new(TestUnitRunner.new(suite)).run if suite
         true
