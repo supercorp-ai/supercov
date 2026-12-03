@@ -757,16 +757,40 @@ pub(crate) fn candidates(
 ) -> Vec<crate::mutant_list::CandidateMutant> {
     use crate::coverage_analysis::PointKind;
     let enumeration = enumerate(source);
-    let innermost = |kind: PointKind, start: usize, end: usize| {
+    // The innermost point of `kind` around `start..end` inside `within`, not
+    // `within` itself: the `def` statement spans its method exactly.
+    let innermost = |kind: PointKind, start: usize, end: usize, within: (usize, usize)| {
         obligations
             .point_spans
             .iter()
-            .filter(|(_, (each, from, to))| *each == kind && *from <= start && end <= *to)
+            .filter(|(_, (each, from, to))| {
+                *each == kind
+                    && *from <= start
+                    && end <= *to
+                    && within.0 <= *from
+                    && *to <= within.1
+                    && (*from, *to) != within
+            })
             .min_by_key(|(_, (_, from, to))| to - from)
             .map(|(id, _)| id.clone())
     };
     let mut out = Vec::new();
     for (mutant, start, end, descriptor) in described(source, enumeration) {
+        let function = innermost(
+            PointKind::Function,
+            mutant.start,
+            mutant.end,
+            (0, usize::MAX),
+        );
+        // A statement inside the method, if the mutant is in one. The
+        // statement around a method is its `def`, which ran once, as the file
+        // loaded: a whole body, a default argument or an `ensure` linked to
+        // it ran in no test that called the method, and the strong pass
+        // judged the mutant "no-coverage" with every such test refused.
+        let within = function
+            .as_ref()
+            .and_then(|id| obligations.point_spans.get(id))
+            .map_or((0, usize::MAX), |(_, from, to)| (*from, *to));
         out.push(crate::mutant_list::CandidateMutant {
             log_only: false,
             id: String::new(),
@@ -787,8 +811,8 @@ pub(crate) fn candidates(
             value_used: false,
             // A condition is probed only where it reads a variable.
             effects: false,
-            statement: innermost(PointKind::Statement, mutant.start, mutant.end),
-            function: innermost(PointKind::Function, mutant.start, mutant.end),
+            statement: innermost(PointKind::Statement, mutant.start, mutant.end, within),
+            function,
             decision: None,
             branch: None,
             chain: None,
