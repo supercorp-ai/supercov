@@ -819,7 +819,18 @@ go, or in code the instrumenter keeps as written (a function whose source
 the program reads, a `with` body), gets no switch: `mutants.json` says
 `"unplaceable": "<reason>"` (`no-placeable-ancestor`, `function-source`,
 `with-statement`, `next-segment-config`, `next-literal-argument`,
-`next-runtime-condition`), and the driver reports it `error`.
+`next-runtime-condition`, `module-path-argument`), and the driver reports
+it `error`.
+
+The path an `import()` or a `require()` loads stays as written too
+(`module-path-argument`). A bundler reads it to know what to bundle: from
+`` import(`./locales/${language}/${namespace}.json`) `` it takes in every
+file the pattern can name. A switch there is an expression it cannot read,
+so it bundles no file and the import fails at run time. StrykerJS's
+StringLiteral leaves a string there alone but empties a template, and on
+Rallly (Next.js 16, Turbopack) that one switch in its translation loader
+left every page of the strong copy showing translation keys: two of its
+tests failed without a mutant, and no mutant of theirs could be judged.
 
 Next.js reads some exports from a file's source without running it: a
 route's segment config (`dynamic`, `dynamicParams`, `revalidate`,
