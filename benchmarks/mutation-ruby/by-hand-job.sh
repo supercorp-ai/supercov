@@ -76,11 +76,15 @@ start=$(seconds)
 timeout 120 "$SUPERCOV_BIN" -- "${command[@]}" > "$out/supercov-run.log" 2>&1
 measured_seconds=$(echo "$(seconds) - $start" | bc)
 start=$(seconds)
-SUPERCOV_STRONG_JOBS="$jobs" timeout "${STRONG_TIMEOUT:-240}" "$SUPERCOV_BIN" runs latest mutants test --json > "$out/supercov-strong.json" 2> "$out/supercov-strong.log" || true
+# SUPERCOV_STRONG_KEEP: a finished pass keeps its plan and results, which
+# by-hand.rb reads; without it the pass removes them once its verdicts are
+# saved, and by-hand.rb found "no strong pass". On 4 CPUs json_test_data's
+# 1,313 mutants take about 13 minutes.
+SUPERCOV_STRONG_KEEP=1 SUPERCOV_STRONG_JOBS="$jobs" timeout "${STRONG_TIMEOUT:-1800}" "$SUPERCOV_BIN" runs latest mutants test --json > "$out/supercov-strong.json" 2> "$out/supercov-strong.log" || true
 strong_seconds=$(echo "$(seconds) - $start" | bc)
 
 start=$(seconds)
-timeout "${BY_HAND_TIMEOUT:-300}" ruby "$here/by-hand.rb" . "$jobs" -- "${command[@]}" > "$out/by-hand.json" 2> "$out/by-hand.log" || true
+BY_HAND_SHARD="${BY_HAND_SHARD:-1/1}" BY_HAND_SECONDS="${BY_HAND_SECONDS:-2100}" timeout "${BY_HAND_TIMEOUT:-2400}" ruby "$here/by-hand.rb" . "$jobs" -- "${command[@]}" > "$out/by-hand.json" 2> "$out/by-hand.log" || true
 by_hand_seconds=$(echo "$(seconds) - $start" | bc)
 
 ruby -rjson -e '

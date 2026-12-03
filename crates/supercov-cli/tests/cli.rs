@@ -33249,3 +33249,139 @@ fn a_go_mutant_vet_rejects_is_unviable() {
         "{verdict}"
     );
 }
+
+/// A Minitest project of two test files, each the only one to reach its
+/// own library file, and a suite file that runs both.
+#[cfg(unix)]
+fn ruby_two_part_project(name: &str) -> Project {
+    let project = Project::empty(name);
+    project.write(
+        "lib/calc.rb",
+        "class Calc\n  def big?(n)\n    n > 10\n  end\nend\n",
+    );
+    project.write(
+        "lib/half.rb",
+        "class Half\n  def of(n)\n    n / 2\n  end\nend\n",
+    );
+    project.write(
+        "test/calc_test.rb",
+        "require 'minitest/autorun'\nrequire 'calc'\n\nclass CalcTest < Minitest::Test\n  def test_big\n    assert Calc.new.big?(20)\n    refute Calc.new.big?(3)\n  end\nend\n",
+    );
+    project.write(
+        "test/half_test.rb",
+        "require 'minitest/autorun'\nrequire 'half'\n\nclass HalfTest < Minitest::Test\n  def test_half\n    assert_equal 4, Half.new.of(8)\n  end\nend\n",
+    );
+    project.write(
+        "test/all_test.rb",
+        "require 'minitest/autorun'\nrequire_relative 'calc_test'\nrequire_relative 'half_test'\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+}
+
+/// Ruby shards run one after the other against the same run decide every
+/// mutant between them, and a pass after them has nothing left to run.
+#[cfg(unix)]
+#[test]
+fn ruby_shards_run_in_turn_decide_every_mutant() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = ruby_two_part_project("ruby-shards");
+    project
+        .supercov(&["--", ruby.as_str(), "-Ilib", "test/all_test.rb"])
+        .succeeds();
+    let planned = project
+        .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
+        .json();
+    // Each shard saves into a run of its own made from the latest, so the
+    // second continues the first's: its summary counts both shards'
+    // verdicts, every mutant of the plan.
+    let mut last = serde_json::Value::Null;
+    for shard in ["1/2", "2/2"] {
+        let ran = project.supercov(&[
+            "runs", "latest", "mutants", "test", "--shard", shard, "--json",
+        ]);
+        let said = ran.stderr();
+        let reply = ran.json();
+        assert_eq!(ran.code(), 0, "{shard}: {reply}\n{said}");
+        assert_eq!(reply["summary"]["error"], 0, "{shard}: {reply}\n{said}");
+        last = reply;
+    }
+    assert_eq!(
+        last["summary"]["mutants"].as_u64(),
+        planned["summary"]["mutants"].as_u64(),
+        "{planned}\n{last}"
+    );
+    let statuses = strong_statuses(&project);
+    assert!(
+        statuses.keys().any(|id| id.starts_with("lib/calc.rb"))
+            && statuses.keys().any(|id| id.starts_with("lib/half.rb")),
+        "{statuses:?}"
+    );
+    assert!(
+        statuses.values().all(|status| status != "-"),
+        "{statuses:?}"
+    );
+    let again = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(again["summary"]["ran"], 0, "{again}");
+}
+
+/// A merge of two Ruby runs, each of one test file, runs its mutants under a
+/// command that runs both files, and every mutant has a verdict; without
+/// that command, the pass says the run is merged and asks for one.
+#[cfg(unix)]
+#[test]
+fn a_merged_ruby_run_s_mutants_run_under_a_command_that_runs_its_parts() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = ruby_two_part_project("ruby-merged");
+    let mut parts = Vec::new();
+    for file in ["test/calc_test.rb", "test/half_test.rb"] {
+        project
+            .supercov(&["--", ruby.as_str(), "-Ilib", file])
+            .succeeds();
+        parts.push(project.latest());
+    }
+    project
+        .supercov(&["merge", &parts[0], &parts[1]])
+        .succeeds();
+    let refused = project.supercov(&["runs", "latest", "mutants", "test"]);
+    assert_ne!(refused.code(), 0, "{}", refused.stderr());
+    contains_all(
+        &refused.stderr(),
+        &["is a merged run", "mutants test -- <test command>"],
+    );
+    let ran = project.supercov(&[
+        "runs",
+        "latest",
+        "mutants",
+        "test",
+        "--json",
+        "--",
+        ruby.as_str(),
+        "-Ilib",
+        "test/all_test.rb",
+    ]);
+    let said = ran.stderr();
+    let reply = ran.json();
+    assert_eq!(ran.code(), 0, "{reply}\n{said}");
+    assert_eq!(reply["summary"]["error"], 0, "{reply}\n{said}");
+    let statuses = strong_statuses(&project);
+    for file in ["lib/calc.rb", "lib/half.rb"] {
+        assert!(
+            statuses
+                .iter()
+                .any(|(id, status)| id.starts_with(file) && status == "killed"),
+            "{file}: {statuses:?}"
+        );
+    }
+    assert!(
+        statuses.values().all(|status| status != "-"),
+        "{statuses:?}"
+    );
+}

@@ -1,0 +1,93 @@
+name: Ruby mutation validation
+
+# The mutant gem 0.17.1, with every test a candidate for every subject,
+# against Supercov's strong pass on the public projects in
+# benchmarks/mutation-ruby/jobs.json, one project per runner; projects
+# whose runner mutant has no integration for are run again by hand, every
+# mutant on its own. See docs/design/ruby-mutation.md.
+
+on:
+  push:
+    branches: [bench/mutation-ruby]
+    paths:
+      - .github/workflows/mutation-ruby.yml
+      - benchmarks/mutation-ruby/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-ruby-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      projects: ${{ steps.projects.outputs.projects }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: projects
+        run: |
+          echo "projects=$(jq -c '[.projects[] | {script: .[0], project: .[1], shard: (.[2] // ""), name: (if .[2] then "\(.[1]) \(.[2] | sub("/"; " of "))" else .[1] end), artifact: (if .[2] then "\(.[1])-\(.[2] | sub("/"; "-of-"))" else .[1] end)}]' benchmarks/mutation-ruby/jobs.json)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mutation-ruby
+      - run: cargo build --release -p supercov
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supercov
+          path: target/release/supercov
+          retention-days: 3
+
+  project:
+    needs: build
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    # A by-hand project's strong pass and its share of the by-hand check
+    # take most of an hour on 4 CPUs (json_test_data: a 19-minute strong
+    # pass, then an eighth of its 1,313 mutants, each a whole Cucumber run).
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.projects) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - uses: actions/download-artifact@v4
+        with:
+          name: supercov
+          path: ${{ runner.temp }}/bin
+      - run: chmod +x "$RUNNER_TEMP/bin/supercov"
+      - run: SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov" BY_HAND_SHARD="${{ matrix.shard }}" benchmarks/mutation-ruby/${{ matrix.script }} ${{ matrix.project }} out
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.name }}
+          path: out
+
+  summary:
+    needs: project
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      # Every project's counts, and any disagreement or weak violation in
+      # full.
+      - run: |
+          for summary in results/*/summary.json; do
+            echo "### $(jq -r .project "$summary")"
+            echo '```json'
+            jq '{mutants, counts, join, strong, weak, byHand, weakSoundnessViolations, disagreements, errorsMutantJudged, seconds, overhead}
+                | with_entries(select(.value != null))' "$summary"
+            echo '```'
+          done | tee -a "$GITHUB_STEP_SUMMARY"

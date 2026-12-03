@@ -264,6 +264,10 @@ every mutant a test reached is run both ways; the weak verdicts come from a
 second run with the probes, and one of not infected for a mutant the suite
 killed by hand counts as a violation.
 
+`.github/workflows/mutation-ruby.yml` runs every project in
+`benchmarks/mutation-ruby/jobs.json` on a runner of its own and shows each
+project's counts and disagreements in the run's summary.
+
 Both jobs also time five runs each of the plain suite, Supercov without the
 value probes and Supercov with them, and take the medians.
 
