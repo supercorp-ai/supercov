@@ -31923,7 +31923,7 @@ fn a_ruby_mutant_reached_only_after_an_earlier_test_is_run_after_it() {
     );
     project.write(
         "test/notify_test.rb",
-        "require 'minitest/autorun'\nrequire 'notify'\n\nclass NotifyTest < Minitest::Test\n  def self.test_order\n    :alphabetical\n  end\n\n  def test_a_hooked\n    assert_equal 'hook', Notify.call(1)\n  ensure\n    Notify.hook = nil\n  end\n\n  def test_b_doubles\n    assert_equal 4, Notify.call(2)\n  end\nend\n",
+        "require 'minitest/autorun'\nrequire 'notify'\n\nclass NotifyTest < Minitest::Test\n  def self.test_order\n    :sorted\n  end\n\n  def test_a_hooked\n    assert_equal 'hook', Notify.call(1)\n  ensure\n    Notify.hook = nil\n  end\n\n  def test_b_doubles\n    assert_equal 4, Notify.call(2)\n  end\nend\n",
     );
     project.git(&["init", "-q"]);
     project.commit("fixture");
