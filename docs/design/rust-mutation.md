@@ -293,13 +293,13 @@ on waits until no request with it is left, then switches. It waits on a
 workerd cancels a request waiting on a promise only another request can
 settle, as code that hung (the gate's pass at two workers had its waiting
 requests canceled so, each a false kill). A request holds
-its mutant until its handler settles, each promise it gave `waitUntil`
-settles, or its client goes away: `request.signal`, which the copy's
-configuration turns on with `enable_request_signal` (left off where the
-project set `disable_request_signal`; a request whose client left then holds
-its mutant until its handler settles). Without it a test that left a request
-the Worker kept serving would hold every other mutant out until that request
-ended, and the tests after it would time out. A request that names no test
+its mutant until its handler settles and each promise it gave `waitUntil`
+settles. Its client going away does not end that: the Worker still runs the
+request, with its mutant. Releasing the turn on `request.signal` (with
+`enable_request_signal`) was tried; under `wrangler dev` an abandoned request
+kept its turn, and a gate test that left a 60 s request made the other
+worker's tests wait past their limits. So a request a test leaves running
+holds its mutant to its end, a limit the user guide names. A request that names no test
 waits for nothing and runs the mutant switched on, none where none is: a
 Durable Object's request is sent by a request that holds its mutant, and a
 readiness check comes before any test.

@@ -100,10 +100,11 @@ first pass of their own:
   `wrangler dev` builds it, and each request runs the mutant its test names.
   The Worker's wasm has one switch, so requests with different mutants take
   turns: a request waits while the Worker serves another mutant's, until
-  their handlers and `waitUntil` work end, or their clients go away. The
-  copy's configuration gets the `enable_request_signal` flag for that, unless
-  it sets `disable_request_signal`. A request that names no test (a Durable
-  Object's, a readiness check) waits for none. A mutant whose evaluations
+  their handlers and `waitUntil` work end. A request that names no test (a
+  Durable Object's, a readiness check) waits for none. Limit: a request a
+  test leaves running (a stream, a long poll it never reads to the end)
+  holds its mutant until the Worker ends it, and other tests' requests wait
+  for it, past their time limits where it outlasts them. A mutant whose evaluations
   pass the hit limit makes its request fail, a kill.
 
 Each of these shortcuts is exact. Where the run cannot prove a test is

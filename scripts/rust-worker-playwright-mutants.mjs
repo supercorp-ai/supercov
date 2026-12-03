@@ -7,9 +7,7 @@
 // in, where the suite's own `wrangler dev` builds the Worker, and each
 // request runs the mutant its test's scope names. An isolate's wasm has one
 // switch, so requests with different mutants take turns: the pass at two
-// workers must reach the verdicts of the pass at one. A test that leaves a
-// request the Worker is still serving must not hold its mutant past the
-// client going away, or every test after it would wait out its limit.
+// workers must reach the verdicts of the pass at one.
 // Without worker-build or the wasm target there is nothing to build, and
 // the gate says so.
 import assert from 'node:assert/strict';
@@ -71,10 +69,6 @@ async fn fetch(request: Request, _env: Env, _ctx: Context) -> Result<Response> {
     match url.path() {
         "/ready" => Response::ok("ready"),
         "/shout" => Response::ok(shout("hey")),
-        "/slow" => {
-            Delay::from(std::time::Duration::from_secs(number("seconds"))).await;
-            Response::ok("slow")
-        }
         _ => Response::ok(grade(number("score") as u32)),
     }
 }
@@ -121,22 +115,6 @@ test('a page reads its grade', async ({ page }) => {
   await pause();
   await page.goto('/?score=91');
   await expect(page.locator('body')).toHaveText('A');
-  await pause();
-});
-`,
-  // In a strong pass this test leaves a request the Worker serves for a
-  // minute: the Worker must let the next test's mutant in once it has gone.
-  'tests/leave.spec.js': `import { test } from '@playwright/test';
-
-const pause = () => new Promise((resolve) => setTimeout(resolve, 300));
-
-test('a test that leaves its request', async ({ request }) => {
-  await pause();
-  if (process.env.SUPERCOV_STRONG) {
-    await request.get('/slow?seconds=60', { timeout: 300 }).catch(() => {});
-  } else {
-    await request.get('/slow?seconds=0');
-  }
   await pause();
 });
 `,
@@ -194,8 +172,8 @@ try {
   for (const mutant of shouted) {
     assert.equal(mutant.strong?.status, 'survived', said([mutant]));
   }
-  // No test waited out its limit behind the request the leaving test left,
-  // and every mutant the pass could run was run.
+  // No test waited out its limit for another mutant's turn, and every
+  // mutant the pass could run was run.
   for (const mutant of one) {
     assert.ok(!['timeout', 'error', undefined].includes(mutant.strong?.status), said([mutant]));
   }
@@ -204,10 +182,8 @@ try {
   for (const id of JSON.parse(run(root, binary, ['runs', '--json']).stdout).data.runs.map((listed) => listed.id)) {
     rmSync(resolve(root, '.supercov/runs', id, 'strong-mutation.json'), { force: true });
   }
-  // Without the test that leaves its request: a request the Worker still
-  // serves holds its mutant, and the other worker's tests wait it out.
-  const two = strongPass('two workers', ['npx', 'playwright', 'test', 'tests/grades.spec.js', '--workers', '2']);
-  const status = (mutants) => Object.fromEntries(mutants.filter((mutant) => mutant.span.start[0] < 27).map((mutant) => [mutant.id, mutant.strong?.status]));
+  const two = strongPass('two workers', ['npx', 'playwright', 'test', '--workers', '2']);
+  const status = (mutants) => Object.fromEntries(mutants.map((mutant) => [mutant.id, mutant.strong?.status]));
   assert.deepEqual(status(two), status(one), `one worker:\n${said(one)}\ntwo workers:\n${said(two)}`);
 
   // The project is as it was.
