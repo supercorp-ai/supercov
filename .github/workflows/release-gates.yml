@@ -40,7 +40,7 @@ jobs:
       # release promises; this runner's own glibc is 2.39, so the binary is
       # linked the way native-artifacts.yml links it, with cargo-zigbuild.
       - run: python3 -m pip install --user --break-system-packages cargo-zigbuild ziglang
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       - run: npm run test:watchdog
       - run: npm run test:engine-contract
       - run: npm run test:agent

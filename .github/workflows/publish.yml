@@ -117,7 +117,9 @@ jobs:
           path: native-release
       # The downloaded artifacts are about to create these same-version
       # optional packages, so the publisher intentionally does not fetch them.
-      - run: npm ci --omit=optional
+      - uses: ./.github/actions/npm-ci
+        with:
+          args: --omit=optional
       # The release commit is validated locally before tagging. Revalidate the
       # exact native package surface before publishing.
       - run: node scripts/package-preflight.mjs

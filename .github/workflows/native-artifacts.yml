@@ -85,7 +85,9 @@ jobs:
       # The same-version native packages do not exist until this matrix
       # publishes them. Install the reproducible JS toolchain while omitting
       # that circular optional dependency.
-      - run: npm ci --omit=optional
+      - uses: ./.github/actions/npm-ci
+        with:
+          args: --omit=optional
       - run: node scripts/package-preflight.mjs
       - name: Read package version
         run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV, 'SUPERCOV_VERSION=' + require('./package.json').version + '\n')"

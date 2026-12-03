@@ -61,8 +61,9 @@ jobs:
           cache: npm
           cache-dependency-path: tests/fixtures/next-playwright/package-lock.json
       - uses: dtolnay/rust-toolchain@1.95.0
-      - run: npm ci
-        working-directory: tests/fixtures/next-playwright
+      - uses: ./.github/actions/npm-ci
+        with:
+          directory: tests/fixtures/next-playwright
       # The system's own libraries, by a Playwright that knows this system,
       # from Ubuntu's sources alone and kept between runs.
       - uses: ./.github/actions/system-packages

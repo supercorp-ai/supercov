@@ -59,7 +59,7 @@ jobs:
         with:
           shared-key: ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       # Chromium's system libraries, once and from the Actions cache (fetched
       # from the Ubuntu mirror, they took six minutes of a run), and the
       # Chromium of each Playwright pinned: the repository's and the
