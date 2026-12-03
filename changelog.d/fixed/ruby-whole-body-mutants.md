@@ -4,3 +4,6 @@
   the file loads and in no test, so every test was refused and the mutant
   was reported "no-coverage" although tests ran it: 65 of 67 disagreements
   with the mutant gem on dry-inflector, and most on erubi and dotenv.
+- A Ruby test the measured run skipped still runs in a strong pass, as it
+  does for Python and Go: a mutant can make it fail before it skips. A
+  mutant only such a test reached was reported survived without running.
