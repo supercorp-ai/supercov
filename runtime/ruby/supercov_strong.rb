@@ -385,6 +385,10 @@ module Supercov
           return
         end
         @failing = baseline[:failed].to_h { |id| [id, true] }
+        # The order the tests ran in, together in one process, without a
+        # mutant: a mutant whose candidates passed without reaching it runs
+        # again after the tests that ran before them here.
+        @order = baseline[:sequence]
         warn("[supercov] strong baseline: #{baseline[:sequence].size} test(s), failing without a mutant: #{baseline[:failed].join(', ')}") if ENV["SUPERCOV_STRONG_DEBUG"]
         @durations = baseline[:durations]
         queue = @plan["mutants"].select do |mutant|
@@ -460,13 +464,13 @@ module Supercov
           write(mutant, "error", nil, ids.size, 0, "its tests ran past their time with the mutant, and did not finish without it either")
           return
         end
-        unless without[:failed].empty?
+        unless without[:failed].all? { |id| @failing[id] }
           write(mutant, "error", nil, ids.size, 0, "its tests ran past their time with the mutant, and did not pass without it when run again")
           return
         end
         limit = (seconds * 3) + 10 + Float(@plan["extraSeconds"] || 0)
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        outcome = run_isolated(mutant["key"], ids, limit, all: false)
+        outcome = run_isolated(mutant["key"], ids, limit, all: job[:all])
         return if stopped?
 
         duration = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
@@ -478,6 +482,21 @@ module Supercov
       end
 
       private
+
+      # What a verdict from the candidates' run after the tests before them
+      # says of how it was reached.
+      AFTER_EARLIER = "ran its tests after the tests that ran before them without a mutant: alone they passed without reaching the mutated code"
+
+      # The tests the baseline ran up to a mutant's last candidate, in its
+      # order; nil where that adds no test to the candidates it ran.
+      def after_earlier_tests(ran)
+        wanted = ran.to_h { |id| [id, true] }
+        last = @order.rindex { |id| wanted[id] }
+        return nil unless last
+
+        earlier = @order.take(last + 1)
+        earlier.size > ran.size ? earlier : nil
+      end
 
       def candidates(mutant, tests)
         mutant_tests(mutant).select { |id| tests.key?(id) && !@failing[id] }
@@ -499,6 +518,9 @@ module Supercov
         if job[:kind] == :confirm
           # In the pool, so a confirmation holds a worker, not the pass.
           return job.merge(key: -1, ids: job[:sequence], all: true, limit: limit(job[:sequence]))
+        end
+        if job[:kind] == :after_earlier
+          return job.merge(key: job[:mutant]["key"], all: true, limit: limit(job[:ids]))
         end
 
         mutant = job[:mutant]
@@ -589,22 +611,33 @@ module Supercov
           write(mutant, "timeout", outcome[:failed].first, outcome[:ran], duration, "the mutant ran past its hit limit")
           return
         end
-        killer = outcome[:failed].first
+        after_earlier = job[:kind] == :after_earlier
+        # Tests the baseline saw fail run in a sequence after earlier tests
+        # too; only another test's failure is the mutant's.
+        killer = outcome[:failed].find { |id| !@failing[id] }
         unless killer
           # Tests that passed without ever evaluating the mutated code (it ran
           # while the suite loaded, before the pass switched it on, or in a
           # process that did not load the switches) could not have failed.
           if outcome[:ran].positive? && outcome[:reached] == false
-            write(mutant, "no-coverage", nil, outcome[:ran], duration, "not-reached-mutated: its #{outcome[:ran]} test(s) passed but never ran the mutated code; it ran before the pass switched the mutant on (while the suite loaded) or in a process that did not load the pass's switches, so they could not fail")
+            # The state a test reaches code in can be what earlier tests
+            # left (a global one of them set and another cleared): the
+            # candidates run once more after every test the baseline ran
+            # before them.
+            if !after_earlier && (earlier = after_earlier_tests(job[:ids]))
+              @queue.unshift({ kind: :after_earlier, mutant: mutant, ids: earlier })
+              return
+            end
+            write(mutant, "no-coverage", nil, outcome[:ran], duration, "not-reached-mutated: its #{outcome[:ran]} test(s) passed but never ran the mutated code#{after_earlier ? ', also after the tests that ran before them without a mutant' : ''}; it ran before the pass switched the mutant on (while the suite loaded) or in a process that did not load the pass's switches, so they could not fail")
             return
           end
-          write(mutant, "survived", nil, outcome[:ran], duration, nil)
+          write(mutant, "survived", nil, outcome[:ran], duration, after_earlier ? AFTER_EARLIER : nil)
           return
         end
-        kill = { mutant: mutant, killer: killer, ran: outcome[:ran], duration: duration }
+        kill = { mutant: mutant, killer: killer, ran: outcome[:ran], duration: duration, reason: after_earlier ? AFTER_EARLIER : nil }
         sequence = outcome[:sequence]
         case @confirmed[sequence]
-        when true then write(mutant, "killed", killer, outcome[:ran], duration, nil)
+        when true then write(mutant, "killed", killer, outcome[:ran], duration, kill[:reason])
         when false then overturn(kill)
         else
           # The first kill after these tests asks for their confirmation;
@@ -619,11 +652,12 @@ module Supercov
 
       def confirmed(job, outcome)
         sequence = job[:sequence]
-        passed = !outcome.nil? && outcome[:failed].empty?
+        # Passed: no test failed that the baseline saw pass.
+        passed = !outcome.nil? && outcome[:failed].all? { |id| @failing[id] }
         @confirmed[sequence] = passed
         (@waiting.delete(sequence) || []).each do |kill|
           if passed
-            write(kill[:mutant], "killed", kill[:killer], kill[:ran], kill[:duration], nil)
+            write(kill[:mutant], "killed", kill[:killer], kill[:ran], kill[:duration], kill[:reason])
           else
             overturn(kill)
           end
