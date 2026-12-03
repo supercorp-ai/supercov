@@ -407,7 +407,17 @@ jobs:
           echo "$gates" > "$lists/gates"
           printf '%s\n' $elsewhere $tests_elsewhere $corpus > "$lists/excluded"
           # Every gate and every test costing two seconds or more, dearest
-          # first, each to the slice with the least so far. A test costs the
+          # first. The gates take turns through one file lock
+          # (crates/supercov-cli/tests/e2e_gates.rs), so a slice's gates run
+          # one after another, each waiting gate holding one of its four test
+          # threads: on 2026-12-03 slice 1's gates queued behind each other
+          # for 16 minutes (rust_worker_mutants alone took 10) while every
+          # other slice was done in 9. Each gate goes to the slice with the
+          # fewest gate seconds so far; each other test to the slice whose
+          # gates and a fourth of its tests' seconds are the least. A gate
+          # costs its own seconds, from the lock taken to its end
+          # (.github/gate-seconds.tsv): its seconds as a test count the
+          # turns it waited, and dealt by those every slice looked full. A test costs the
           # larger of the seconds it took in a run and the processor seconds
           # it and the children it waited for used (test-seconds.tsv, those of
           # main's newest run first, as the plan found them; a gate not timed
@@ -428,7 +438,7 @@ jobs:
             FILENAME == lists "/gates" {
               if (NF) {
                 unit[++count] = $1; gate[$1] = 1
-                cost[count] = ($1 in test_seconds) ? test_seconds[$1] : ($1 in gate_seconds) ? gate_seconds[$1] : 60
+                cost[count] = ($1 in gate_seconds) ? gate_seconds[$1] : ($1 in test_seconds) ? test_seconds[$1] : 60
               }
               next
             }
@@ -436,15 +446,20 @@ jobs:
               for (name in test_seconds) {
                 if (name in excluded || name in gate) continue
                 if (test_seconds[name] >= 2) { unit[++count] = name; cost[count] = test_seconds[name] }
-                else load[0] += test_seconds[name] + 0.2
+                else tests[0] += test_seconds[name] + 0.2
               }
               for (i = 1; i <= count; i++) order[i] = i
               for (i = 1; i <= count; i++) for (j = i + 1; j <= count; j++)
                 if (cost[order[j]] > cost[order[i]] || (cost[order[j]] == cost[order[i]] && unit[order[j]] < unit[order[i]])) { t = order[i]; order[i] = order[j]; order[j] = t }
               for (i = 1; i <= count; i++) {
                 best = 0
-                for (k = 1; k < n; k++) if (load[k] < load[best]) best = k
-                load[best] += cost[order[i]]
+                if (unit[order[i]] in gate) {
+                  for (k = 1; k < n; k++) if (gates[k] < gates[best] || (gates[k] == gates[best] && tests[k] < tests[best])) best = k
+                  gates[best] += cost[order[i]]
+                } else {
+                  for (k = 1; k < n; k++) if (gates[k] + tests[k] / 4 < gates[best] + tests[best] / 4) best = k
+                  tests[best] += cost[order[i]]
+                }
                 if (s == 0 && best != 0) print "--skip " unit[order[i]]
                 if (s != 0 && best == s) print unit[order[i]]
               }
