@@ -40,7 +40,7 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       - run: npm run build
       - name: Install external repository
         working-directory: external

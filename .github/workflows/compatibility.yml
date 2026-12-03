@@ -80,7 +80,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       # `npm run check` runs on every Node in CI's check job.
       - run: npm run build
         timeout-minutes: 10
@@ -121,7 +121,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       - name: Select runner versions
         env:
           PLAYWRIGHT_VERSION: ${{ matrix.playwright }}
@@ -168,7 +168,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       - run: npx playwright install --with-deps ${{ matrix.browser }}
       - run: npm run build
         timeout-minutes: 10
@@ -216,7 +216,7 @@ jobs:
         with:
           shared-key: compatibility
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       # The workspace's tests run Maven and Gradle where a JDK is found, and
       # every runner here has one. Restored only: the JDK jobs below keep
       # what the platform's builds fetch, one cache per platform rather than
@@ -291,7 +291,7 @@ jobs:
         with:
           shared-key: compatibility
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       # Built in a step of its own: with no Rust cache yet for this platform
       # (a pull request's first run), the build alone took 14 of the test
       # step's 15 minutes on macOS, and the limit meant for a hung test
@@ -352,7 +352,7 @@ jobs:
         with:
           shared-key: compatibility
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       # Before Ruby, and that order is the whole point. `ruby/setup-ruby`
       # installs an MSYS2 toolchain on arm64 Windows and puts its clang on
       # PATH; `ring` has to compile C for `aarch64-pc-windows-msvc`, picks up
@@ -399,7 +399,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.140
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       # Built in a step of its own: with no Rust cache yet for this platform
       # (a pull request's first run), the build alone took 14 of the test
       # step's 15 minutes on macOS, and the limit meant for a hung test
@@ -450,7 +450,7 @@ jobs:
         with:
           shared-key: compatibility
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       # Built in a step of its own: with no Rust cache yet for this platform
       # (a pull request's first run), the build alone took 14 of the test
       # step's 15 minutes on macOS, and the limit meant for a hung test
@@ -555,7 +555,7 @@ jobs:
         with:
           shared-key: compatibility
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       # Built in a step of its own: with no Rust cache yet for this platform
       # (a pull request's first run), the build alone took 14 of the test
       # step's 15 minutes on macOS, and the limit meant for a hung test

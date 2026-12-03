@@ -38,7 +38,9 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: examples/checkout-verification/package-lock.json
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
+        with:
+          directory: examples/checkout-verification
       - run: npm run demo
       - run: node scripts/verify-tutorial.mjs
       - name: Package the tutorial starter

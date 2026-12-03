@@ -46,7 +46,9 @@ jobs:
       # The same-version native packages do not exist until a release publishes
       # them, so the circular optional dependency is omitted here as it is
       # everywhere else that installs before a release.
-      - run: npm ci --omit=optional
+      - uses: ./.github/actions/npm-ci
+        with:
+          args: --omit=optional
       - run: cargo build --release --target ${{ matrix.target }} -p supercov
       - name: Packed install and real Rust run, first pass
         env:

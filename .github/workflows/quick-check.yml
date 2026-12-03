@@ -76,7 +76,7 @@ jobs:
       - uses: ./.github/actions/jvm-dependencies
         with:
           step: restore
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       - if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings

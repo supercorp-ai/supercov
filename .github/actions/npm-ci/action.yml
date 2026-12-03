@@ -1,0 +1,21 @@
+name: npm ci
+description: >
+  `npm ci` that outlasts a registry that stalls: npm's own fetch retries
+  with shorter timeouts, the install tried again after a wait, and then
+  through a mirror registry. The lockfile's integrity hashes check every
+  tarball, wherever it came from.
+inputs:
+  args:
+    description: Arguments for `npm ci`, such as `--omit=optional`.
+    default: ""
+  directory:
+    description: Where to install, relative to the workspace.
+    default: "."
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ inputs.directory }}
+      env:
+        NPM_CI_ARGS: ${{ inputs.args }}
+      run: '"$GITHUB_ACTION_PATH/npm-ci.sh" $NPM_CI_ARGS'
