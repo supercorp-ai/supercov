@@ -832,18 +832,19 @@ impl<'a> Planner<'_, 'a> {
     /// tests failed without a mutant. StrykerJS's StringLiteral mutates a
     /// template there (it leaves a string alone); its mutants get no switch.
     fn in_module_path(&self, index: usize) -> bool {
-        let span = self.stack[index].span();
+        // Within an `import()` a node is in its path or in its options,
+        // which follow the path; within a `require()`, in an argument (its
+        // callee is the name `require`, which holds no mutant). So a node
+        // is in the path when it ends by the path's end.
+        let end = self.stack[index].span().end;
         self.stack[..index].iter().any(|ancestor| match ancestor {
-            AstKind::ImportExpression(import) => {
-                let source = import.source.span();
-                source.start <= span.start && span.end <= source.end
-            }
+            AstKind::ImportExpression(import) => end <= import.source.span().end,
             AstKind::CallExpression(call) => {
                 is_require(&call.callee)
-                    && call.arguments.first().is_some_and(|argument| {
-                        let path = argument.span();
-                        path.start <= span.start && span.end <= path.end
-                    })
+                    && call
+                        .arguments
+                        .first()
+                        .is_some_and(|argument| end <= argument.span().end)
             }
             _ => false,
         })
@@ -2554,14 +2555,14 @@ mod tests {
                 .unplaceable
                 .clone()
         };
-        let source = "export const load = (language, namespace) =>\n  import(`../locales/${language}/${namespace}.json`);\nexport const legacy = (name) => require(`./legacy/${name}.js`);\nexport const label = (name) => `label ${name}`;\n";
+        let source = "export const load = (language, namespace) =>\n  import(`../locales/${language}/${namespace}.json`, { with: { type: \"json\" } });\nexport const legacy = (name) => require(`./legacy/${name}.js`, `second ${name}`);\nexport const label = (name) => `label ${name}`;\n";
         let loader = strong(source, "src/i18n.ts");
         reparses(&loader, "src/i18n.ts");
         assert!(
             loader
                 .code
-                .contains("import(`../locales/${language}/${namespace}.json`)")
-                && loader.code.contains("require(`./legacy/${name}.js`)"),
+                .contains("import(`../locales/${language}/${namespace}.json`,")
+                && loader.code.contains("require(`./legacy/${name}.js`,"),
             "{}",
             loader.code
         );
@@ -2575,9 +2576,12 @@ mod tests {
                 "{original}"
             );
         }
-        // A template that names no module, and the function around the
-        // call, keep their switches.
+        // A template that names no module, the import's options and a
+        // require's later argument, and the function around the call, keep
+        // their switches.
         assert_eq!(reason(&loader, "`label ${name}`"), None);
+        assert_eq!(reason(&loader, "\"json\""), None);
+        assert_eq!(reason(&loader, "`second ${name}`"), None);
         let around = loader
             .mutants
             .iter()
