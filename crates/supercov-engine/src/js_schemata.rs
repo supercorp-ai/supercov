@@ -97,6 +97,7 @@ pub(crate) const NODE_NOT_FOUND: &str = "node-not-found";
 pub(crate) const NEXT_SEGMENT_CONFIG: &str = "next-segment-config";
 pub(crate) const NEXT_LITERAL_ARGUMENT: &str = "next-literal-argument";
 pub(crate) const NEXT_RUNTIME_CONDITION: &str = "next-runtime-condition";
+pub(crate) const MODULE_PATH_ARGUMENT: &str = "module-path-argument";
 
 /// Whether `read` is `process.env.NEXT_RUNTIME`, which Next.js replaces
 /// with the runtime's name as it builds each runtime's bundle.
@@ -196,6 +197,11 @@ impl<'a> Visit<'a> for NextRuntimeTests {
 /// unplaceable, as the segment config's are.
 fn next_literal_module(source: &str) -> bool {
     source == "next/dynamic" || source.starts_with("next/font/")
+}
+
+/// Whether `callee` is `require` (CommonJS's, or a bundler's in its place).
+fn is_require(callee: &Expression<'_>) -> bool {
+    matches!(callee.get_inner_expression(), Expression::Identifier(identifier) if identifier.name == "require")
 }
 
 /// The names `program` imports from a module whose calls Next.js compiles
@@ -816,7 +822,40 @@ impl<'a> Planner<'_, 'a> {
         })
     }
 
+    /// Whether the node at `index` is in the path an `import()` or a
+    /// `require()` loads. A bundler reads that path as written: from
+    /// `` import(`./locales/${language}/${namespace}.json`) `` it bundles
+    /// every file the pattern can name, and a switch there leaves it a
+    /// pattern it cannot read, so the build takes in no file and the import
+    /// fails at run time. On a Next.js (Turbopack) app the strong copy's
+    /// translations never loaded: every page showed its keys, and the
+    /// tests failed without a mutant. StrykerJS's StringLiteral mutates a
+    /// template there (it leaves a string alone); its mutants get no switch.
+    fn in_module_path(&self, index: usize) -> bool {
+        let span = self.stack[index].span();
+        self.stack[..index].iter().any(|ancestor| match ancestor {
+            AstKind::ImportExpression(import) => {
+                let source = import.source.span();
+                source.start <= span.start && span.end <= source.end
+            }
+            AstKind::CallExpression(call) => {
+                is_require(&call.callee)
+                    && call.arguments.first().is_some_and(|argument| {
+                        let path = argument.span();
+                        path.start <= span.start && span.end <= path.end
+                    })
+            }
+            _ => false,
+        })
+    }
+
     fn plan(&self, index: usize) -> MutantPlan {
+        if self.in_module_path(index) {
+            return MutantPlan {
+                placement: Err(MODULE_PATH_ARGUMENT),
+                is_static: !self.in_function(index),
+            };
+        }
         if self.in_static_export(index) {
             return MutantPlan {
                 placement: Err(NEXT_SEGMENT_CONFIG),
@@ -2498,6 +2537,57 @@ mod tests {
         );
         assert_eq!(reason(&plain, "\"swap\""), None);
         assert_eq!(reason(&plain, "false"), None);
+    }
+
+    /// The path an `import()` or a `require()` loads stays as written, so a
+    /// bundler can read it: a template there keeps its text and its
+    /// mutants get no switch. The call around it, and the code around the
+    /// call, keep their switches.
+    #[test]
+    fn module_paths_stay_as_written() {
+        let reason = |output: &CandidateOutput, original: &str| {
+            output
+                .mutants
+                .iter()
+                .find(|mutant| mutant.original == original)
+                .unwrap_or_else(|| panic!("{original}: {:#?}", output.mutants))
+                .unplaceable
+                .clone()
+        };
+        let source = "export const load = (language, namespace) =>\n  import(`../locales/${language}/${namespace}.json`);\nexport const legacy = (name) => require(`./legacy/${name}.js`);\nexport const label = (name) => `label ${name}`;\n";
+        let loader = strong(source, "src/i18n.ts");
+        reparses(&loader, "src/i18n.ts");
+        assert!(
+            loader
+                .code
+                .contains("import(`../locales/${language}/${namespace}.json`)")
+                && loader.code.contains("require(`./legacy/${name}.js`)"),
+            "{}",
+            loader.code
+        );
+        for original in [
+            "`../locales/${language}/${namespace}.json`",
+            "`./legacy/${name}.js`",
+        ] {
+            assert_eq!(
+                reason(&loader, original).as_deref(),
+                Some(MODULE_PATH_ARGUMENT),
+                "{original}"
+            );
+        }
+        // A template that names no module, and the function around the
+        // call, keep their switches.
+        assert_eq!(reason(&loader, "`label ${name}`"), None);
+        let around = loader
+            .mutants
+            .iter()
+            .filter(|mutant| mutant.mutator == "ArrowFunction")
+            .collect::<Vec<_>>();
+        assert_eq!(around.len(), 3, "{:#?}", loader.mutants);
+        assert!(
+            around.iter().all(|mutant| mutant.unplaceable.is_none()),
+            "{around:#?}"
+        );
     }
 
     /// A test of `process.env.NEXT_RUNTIME` stays as Next.js decides it at
