@@ -1988,7 +1988,7 @@ pub fn sync_outputs_of(
         fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
         match naming_the_project(&from, &places)? {
             Some(text) => {
-                fs::write(&to, text).map_err(|error| io_error(&to, error))?;
+                once_unshared(|| fs::write(&to, &text)).map_err(|error| io_error(&to, error))?;
                 if let Ok(metadata) =
                     crate::fault::io("writeback-mode", io::ErrorKind::NotFound, || {
                         fs::metadata(&from)
@@ -1998,7 +1998,7 @@ pub fn sync_outputs_of(
                 }
             }
             None => {
-                fs::copy(&from, &to).map_err(|error| io_error(&to, error))?;
+                once_unshared(|| fs::copy(&from, &to)).map_err(|error| io_error(&to, error))?;
             }
         }
         sync.synced += 1;
@@ -2012,6 +2012,39 @@ pub fn sync_outputs_of(
         }
     }
     Ok(sync)
+}
+
+/// How long a write back waits on a file another process holds open.
+#[cfg(windows)]
+const SHARED_FILE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `write`, tried again while Windows says another process has the file
+/// open (a sharing or lock violation): runs side by side in one project
+/// write the same report back (Surefire's), and one of three such runs
+/// failed on JDK 21, Windows ARM (2026-12-03). Elsewhere a file another
+/// process has open is written as it is.
+fn once_unshared<T>(mut write: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let deadline = std::time::Instant::now() + SHARED_FILE_WAIT;
+        loop {
+            match write() {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                done => return done,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    write()
 }
 
 /// What flowed back and what stayed, as the lines a run prints about it.
@@ -2622,6 +2655,44 @@ fn let_copy_be_scanned(workspace: &Path) {
 
 #[cfg(test)]
 mod tests {
+
+    /// On Windows a write back to a file another process holds open waits
+    /// for it to be let go, rather than failing the run.
+    #[cfg(windows)]
+    #[test]
+    fn a_write_back_waits_for_a_file_another_process_holds_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "supercov-unshared-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let to = root.join("report.txt");
+        fs::write(&to, "before").unwrap();
+        // Open with no sharing: every other open fails until it is closed.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&to)
+            .unwrap();
+        assert!(
+            fs::write(&to, "x").is_err(),
+            "a held file must refuse a write"
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        once_unshared(|| fs::write(&to, "after")).unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "after");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn small_entries_above_a_repository_are_copied_and_large_ones_stay_linked() {
