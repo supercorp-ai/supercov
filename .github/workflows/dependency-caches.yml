@@ -89,7 +89,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.140
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       # engine-integrations' and rust-wasm-js's Chromium libraries.
       - uses: ./.github/actions/system-packages
         with:
@@ -157,7 +157,9 @@ jobs:
           cache: ${{ github.ref == 'refs/heads/main' && 'npm' || '' }}
       # What fills npm's cache, when there is one to save.
       - if: github.ref == 'refs/heads/main' && steps.node.outputs.cache-hit != 'true'
-        run: npm ci --ignore-scripts
+        uses: ./.github/actions/npm-ci
+        with:
+          args: --ignore-scripts
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -252,7 +254,7 @@ jobs:
       # The scripts engine-integrations runs that build with Maven.
       - if: runner.os == 'Linux' && runner.arch == 'X64'
         run: |
-          npm ci
+          .github/actions/npm-ci/npm-ci.sh
           node scripts/java-syntax-zoo.mjs || true
           node scripts/mutation-report-formats.mjs || true
           node scripts/assertions-integration.mjs || true

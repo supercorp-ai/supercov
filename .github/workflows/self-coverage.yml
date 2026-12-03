@@ -164,7 +164,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       # The system packages the slices' browsers need, fetched once here and
       # kept before any slice starts: ten slices fetching them at once from
       # a slow mirror held some for half an hour, the cache being saved only
@@ -307,7 +307,7 @@ jobs:
           curl -q -sSfL --retry 6 --retry-all-errors --retry-delay 10 "https://github.com/bytecodealliance/wasmtime/releases/download/v49.0.3/wasmtime-v49.0.3-$build.tar.xz" -o "$RUNNER_TEMP/wasmtime.tar.xz"
           tar -xJf "$RUNNER_TEMP/wasmtime.tar.xz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/wasmtime-v49.0.3-$build" >> "$GITHUB_PATH"
-      - run: npm ci
+      - uses: ./.github/actions/npm-ci
       # The browsers of every pinned Playwright, kept while no lockfile
       # changes; the system libraries they need are installed each time.
       # The lockfiles hashed once, before the tests: a cache's post step

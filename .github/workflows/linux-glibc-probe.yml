@@ -46,7 +46,9 @@ jobs:
       # finds zig through `python3 -m ziglang`, so both live in the user site.
       - run: python3 -m pip install --user --break-system-packages cargo-zigbuild ziglang
       - run: cargo-zigbuild --version && python3 -m ziglang version
-      - run: npm ci --omit=optional
+      - uses: ./.github/actions/npm-ci
+        with:
+          args: --omit=optional
       - run: cargo zigbuild --release --target ${{ matrix.target }}.2.28 -p supercov
       - name: The binary's real glibc floor
         run: node scripts/elf-glibc-floor.mjs target/${{ matrix.target }}/release/supercov --max 2.28
@@ -84,7 +86,9 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - run: rustc --version && cargo --version && ldd --version | head -1
-      - run: npm ci --omit=optional
+      - uses: ./.github/actions/npm-ci
+        with:
+          args: --omit=optional
       - run: cargo build --release --target ${{ matrix.target }} -p supercov
       - name: The binary's real glibc floor
         run: node scripts/elf-glibc-floor.mjs target/${{ matrix.target }}/release/supercov --max 2.28
