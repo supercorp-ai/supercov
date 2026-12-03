@@ -1,0 +1,11 @@
+<!-- Google's mirror of Maven Central, for a build whose download from Maven
+     Central failed (a 429 or 5xx). -->
+<settings>
+  <mirrors>
+    <mirror>
+      <id>google-maven-central</id>
+      <mirrorOf>central</mirrorOf>
+      <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+    </mirror>
+  </mirrors>
+</settings>
