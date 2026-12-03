@@ -36,8 +36,9 @@ compatibility corpus (`tests/compat`) runs the `compat` tests alone.
 1. A release pull request carries the `Release <v>` commit. Its changelog
    section comes from `node scripts/changelog.mjs release <v>`: "Unreleased"
    and every fragment in `changelog.d/` made into `## <v>`, the fragments
-   deleted. Release native builds (`release-native.yml`) start on it, beside
-   both tiers, which run in full on every platform on every push to it.
+   deleted. Release native builds (CI's `native-artifacts` job) start on
+   it, beside both tiers, which run in full on every platform on every push
+   to it.
 2. Queue it (`gh pr merge <number> --match-head-commit <sha>`) once release
    native builds have passed
    and the `Fast tier` and `Slow tier` statuses both say "Passed in full".

@@ -49,10 +49,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-  # The release pull request built this tree's native matrix while its CI ran
-  # (release-native.yml); the merge queue's commit of a release queued up to
-  # date with main, and alone, leaves main with that tree. A run of
-  # it that succeeded on the same tree is reused, and nothing is built again.
+  # The release pull request built this tree's native matrix while its CI
+  # ran (ci.yml's `release` and `native-artifacts` jobs); the merge queue's
+  # commit of a release queued up to date with main, and alone, leaves main
+  # with that tree. A CI run of it that succeeded on the same tree is
+  # reused, and nothing is built again.
   # A run id given by hand wins; with none found, the matrix is built here.
   prebuilt:
     name: Native builds of this tree
@@ -70,7 +71,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
-          runs=$(gh run list --workflow release-native.yml --status success --limit 30 --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"')
+          runs=$(gh run list --workflow ci.yml --event pull_request --status success --limit 30 --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"')
           while read -r id sha; do
             [ -n "$id" ] || continue
             git cat-file -e "$sha^{commit}" 2>/dev/null || git fetch -q origin "$sha" 2>/dev/null || continue
