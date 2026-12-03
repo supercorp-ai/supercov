@@ -98,6 +98,9 @@ impl StrongRun {
     }
 }
 
+/// How many frames of an out-of-memory report's JavaScript stack are said.
+const STACK_FRAMES: usize = 3;
+
 /// The Node processes of a pass in `work` that ran out of heap, a sentence
 /// each, from the reports `node_report_options` asked for. Reads and removes
 /// every report there: each holds the process's environment.
@@ -143,6 +146,21 @@ pub fn out_of_memory(work: &Path) -> Vec<String> {
             command.join(" "),
             header["processId"]
         );
+        // Where it was when the heap ran out: the report's JavaScript stack,
+        // its first frames. The process is gone, and this is the only record
+        // of what grew.
+        let frames = report["javascriptStack"]["stack"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|frame| !frame.is_empty())
+            .take(STACK_FRAMES)
+            .collect::<Vec<_>>();
+        if !frames.is_empty() {
+            sentence.push_str(&format!(", in {}", frames.join(" < ")));
+        }
         // A test runner's process: the one that reads the plan.
         if command
             .iter()
@@ -720,6 +738,19 @@ mod tests {
             &["node", "node_modules/vitest/vitest.mjs"],
         );
         report("report.5.json", oom, &["node", "server.js"]);
+        // A report that keeps its JavaScript stack says where it was.
+        let stacked = serde_json::json!({
+            "header": { "event": oom, "processId": 42, "commandLine": ["node", "worker.js"] },
+            "javascriptHeap": { "memoryLimit": 469_762_048_u64 },
+            "javascriptStack": { "message": "No stack.", "stack": [
+                "at replaceClose (node_modules/picocolors/picocolors.js:12:5)",
+                "at formatter (node_modules/picocolors/picocolors.js:6:14)",
+                "at format (lib/report.js:40:3)",
+                "at run (lib/report.js:2:1)",
+                "",
+            ] },
+        });
+        std::fs::write(work.join("report.6.json"), stacked.to_string()).unwrap();
         let blamed = "; the strong plan was too large for its heap: give it more (NODE_OPTIONS=--max-old-space-size=<MB>) or run fewer mutants at once (--file, --shard)";
         assert_eq!(
             out_of_memory(&work),
@@ -731,6 +762,8 @@ mod tests {
                     "a Node process ran out of memory at its 4048 MB heap: node node_modules/vitest/vitest.mjs (pid 41){blamed}"
                 ),
                 "a Node process ran out of memory at its 4048 MB heap: node server.js (pid 41)"
+                    .to_owned(),
+                "a Node process ran out of memory at its 448 MB heap: node worker.js (pid 42), in at replaceClose (node_modules/picocolors/picocolors.js:12:5) < at formatter (node_modules/picocolors/picocolors.js:6:14) < at format (lib/report.js:40:3)"
                     .to_owned(),
             ]
         );
