@@ -84,7 +84,7 @@ SUPERCOV_STRONG_KEEP=1 SUPERCOV_STRONG_JOBS="$jobs" timeout "${STRONG_TIMEOUT:-1
 strong_seconds=$(echo "$(seconds) - $start" | bc)
 
 start=$(seconds)
-timeout "${BY_HAND_TIMEOUT:-1800}" ruby "$here/by-hand.rb" . "$jobs" -- "${command[@]}" > "$out/by-hand.json" 2> "$out/by-hand.log" || true
+BY_HAND_SECONDS="${BY_HAND_SECONDS:-1500}" timeout "${BY_HAND_TIMEOUT:-1800}" ruby "$here/by-hand.rb" . "$jobs" -- "${command[@]}" > "$out/by-hand.json" 2> "$out/by-hand.log" || true
 by_hand_seconds=$(echo "$(seconds) - $start" | bc)
 
 ruby -rjson -e '

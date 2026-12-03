@@ -60,9 +60,15 @@ queue = Queue.new
 plan["mutants"].each { |mutant| queue << mutant }
 queue.close
 checked = Queue.new
+# BY_HAND_SECONDS: past it, no mutant starts, and what was checked is
+# written; a suite too slow to check every mutant in the job's time (a
+# whole Cucumber suite per mutant, 1,313 times, on 4 CPUs) reports a part.
+stop_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) + Float(ENV.fetch("BY_HAND_SECONDS", "Infinity"))
 Array.new(jobs) do
   Thread.new do
     while (mutant = queue.pop)
+      break if Process.clock_gettime(Process::CLOCK_MONOTONIC) > stop_at
+
       outcome, = run.call("#{mutant['file']}##{mutant['index']}")
       checked << [mutant["id"], outcome]
     end
@@ -85,4 +91,4 @@ until checked.empty?
 
   disagreements << { id: id, strong: strong, byHand: by_hand, outcome: outcome }
 end
-puts JSON.pretty_generate(mutants: plan["mutants"].size, counts: counts, disagreements: disagreements, killed: killed_by_hand.sort)
+puts JSON.pretty_generate(mutants: plan["mutants"].size, checked: counts.select { |key, _| key.start_with?("byHand:") }.values.sum, counts: counts, disagreements: disagreements, killed: killed_by_hand.sort)
