@@ -1,0 +1,1 @@
+- A strong pass whose Node process runs out of heap now says where it was: the first frames of the process's JavaScript stack, from the diagnostic report Node writes as it fails, after the process and its heap. Before, the report was read only for the process and its heap, and what grew was lost with it.
