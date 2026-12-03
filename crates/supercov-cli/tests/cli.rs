@@ -33054,7 +33054,10 @@ fn ruby_shards_run_in_turn_decide_every_mutant() {
     let planned = project
         .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
         .json();
-    let mut shares = 0;
+    // Each shard saves into a run of its own made from the latest, so the
+    // second continues the first's: its summary counts both shards'
+    // verdicts, every mutant of the plan.
+    let mut last = serde_json::Value::Null;
     for shard in ["1/2", "2/2"] {
         let ran = project.supercov(&[
             "runs", "latest", "mutants", "test", "--shard", shard, "--json",
@@ -33063,12 +33066,12 @@ fn ruby_shards_run_in_turn_decide_every_mutant() {
         let reply = ran.json();
         assert_eq!(ran.code(), 0, "{shard}: {reply}\n{said}");
         assert_eq!(reply["summary"]["error"], 0, "{shard}: {reply}\n{said}");
-        shares += reply["summary"]["mutants"].as_u64().unwrap();
+        last = reply;
     }
     assert_eq!(
-        Some(shares),
+        last["summary"]["mutants"].as_u64(),
         planned["summary"]["mutants"].as_u64(),
-        "{planned}"
+        "{planned}\n{last}"
     );
     let statuses = strong_statuses(&project);
     assert!(
