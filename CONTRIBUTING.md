@@ -34,23 +34,41 @@ It works on macOS and Linux; it needs `cargo-nextest`
 | --- | --- | --- |
 | Workflow | `ci.yml` | `slow-tier.yml`, calling `self-coverage.yml`, `compatibility.yml`, `react-compatibility.yml`, `next-compatibility.yml` and `release-gates.yml` |
 | What | build, `cargo fmt`, clippy, the tests the change can affect, engine integrations, wasm and worker gates | Self Coverage with its 100% gate on the changed lines, Compatibility, React, Next.js, the release gates (release build, packed install, benchmark) |
-| When | every push to every pull request, drafts included; the merge queue's commit; each night on main | the merge queue's commit; every push to a release pull request; `full-ci`; each night on main |
-| How long | about ten minutes | about twenty to thirty minutes |
-| Platforms | Linux; every platform on a release pull request, at night and with `full-ci` | Linux; every platform on a release pull request, at night and with `full-ci` |
+| When | every push to every pull request, drafts included; every push to main, in full; each night on main | every push to main, in full; every push to a release pull request; `full-ci`; each night on main |
+| How long | about ten minutes | about twenty to forty minutes |
+| Platforms | Linux on a pull request; every platform on main, on a release pull request and with `full-ci` | Linux on a pull request; every platform on main, on a release pull request and with `full-ci` |
 | Answer | the `Fast tier` commit status | the `Slow tier` commit status |
 
-Both statuses are required before a merge, on the merge queue's commit. A
-status, not a job's check: a run that decided to run nothing (a label's)
-leaves its jobs skipped, and a skipped check counts as passed.
+`Fast tier` is what a pull request needs to merge. A status, not a job's
+check: a run that decided to run nothing (a label's) leaves its jobs skipped,
+and a skipped check counts as passed.
 
-### Running the slow tier
+### Merging
 
-The slow tier runs in the merge queue, once, on the commit that merges (see
-below). On a pull request it says so: its `Slow tier` status passes as "Runs
-in the merge queue, on the commit it merges", and nothing runs. There is no
-label to add.
+A pull request merges once `Fast tier` passes on its head:
+`gh pr merge <number> --merge --match-head-commit <sha>`. Then both tiers run
+on main, in full, on every platform: what merged, with whatever merged beside
+it. A newer push to main replaces the run of the one before, so a burst of
+merges is checked once, together. When main goes red, fix it forward at once:
+the run's step summary names what failed.
 
-It runs on the pull request as well, in full on every platform:
+There was a merge queue until 2026-12-03, which ran both tiers again on each
+group of pull requests before merging them: about forty minutes a round, and
+a flaky failure restarted every group behind it, so on a day of many small
+pull requests most of the day went to waiting. Merging on the fast tier and
+checking main after is one run for many merges.
+
+Two pull requests that each pass alone can still break main together: that
+is what the run on main is for. Pull requests that change the same code are
+better merged into one branch first and run in full there
+(`gh workflow run ci.yml --ref <branch>` and `gh workflow run slow-tier.yml
+--ref <branch>`), then merged together.
+
+### Running the slow tier on a pull request
+
+On a pull request the slow tier says it runs on main: its `Slow tier` status
+passes as "Runs on main, after the merge", and nothing runs. It runs on the
+pull request as well, in full on every platform:
 
 - on every push to a release pull request (titled `Release <v>`, or on a
   `release/` branch);
@@ -58,35 +76,6 @@ It runs on the pull request as well, in full on every platform:
 
 By hand, in full, on any branch: `gh workflow run slow-tier.yml --ref
 <branch>`.
-
-### Merging: the merge queue
-
-A pull request whose `Fast tier` passed goes into the merge queue:
-`gh pr merge <number> --match-head-commit <sha>` (the queue merges with a
-merge commit; there is no method to choose). The queue makes a commit of main
-as it is now with the pull request merged in (and the pull requests queued
-before it), runs both tiers on it as a `merge_group` event, and merges that
-commit once its `Fast tier` and `Slow tier` pass. The tiers run there on what
-the group changes since main, or in full for a release pull request or
-`full-ci` (scripts/ci-tiers.mjs, scripts/ci-affected.mjs). If they fail, the
-pull request leaves the queue and main is untouched: fix it, push, and queue
-it again.
-
-Queue only once `Fast tier` is success on the pull request's head commit:
-before then `gh pr merge` can exit without queuing anything (the queue
-refuses with "Required status check 'Fast tier' is expected", and `gh` does
-not always say so). Then check that it is queued:
-
-```sh
-gh api graphql -f query='query { repository(owner: "supercorp-ai", name: "supercov") {
-  pullRequest(number: <number>) { mergeQueueEntry { state position } } } }'
-```
-
-A `null` entry means it is not in the queue.
-
-There is no need to keep a pull request up to date with main by hand: the
-queue tests it on the newest main, so a merge never waits on a rebase and a
-second run of both tiers.
 
 On a pull request, Self Coverage measures the affected tests and the tests
 written in the files the change touches, and holds the lines the change adds or
@@ -97,8 +86,8 @@ tests="<names>"` measures named tests alone, to see what they cover.
 
 A pull request's changelog entry is a new file under `changelog.d/<kind>/`
 (`added`, `changed`, `fixed` or `removed`), not an edit to `CHANGELOG.md`:
-pull requests that each added lines under "Unreleased" conflicted, and the
-merge queue dropped them one after another. `changelog.d/README.md` says how
+pull requests that each added lines under "Unreleased" conflicted with each
+other. `changelog.d/README.md` says how
 to write one; `node scripts/changelog.mjs preview` shows "Unreleased" with
 them in. CI's first job fails a pull request that is not a release and edits
 `CHANGELOG.md`.
@@ -121,12 +110,12 @@ polling that way used it up in minutes.
 
 ### Branch protection
 
-The required checks are the two statuses, from GitHub Actions:
+The required check is the fast tier's status, from GitHub Actions:
 
 ```sh
 gh api -X POST repos/supercorp-ai/supercov/rulesets --input - <<'JSON'
 {
-  "name": "Both tiers before a merge",
+  "name": "Both tiers before a merge branch",
   "target": "branch",
   "enforcement": "active",
   "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
@@ -136,21 +125,8 @@ gh api -X POST repos/supercorp-ai/supercov/rulesets --input - <<'JSON'
       "parameters": {
         "strict_required_status_checks_policy": false,
         "required_status_checks": [
-          { "context": "Fast tier", "integration_id": 15368 },
-          { "context": "Slow tier", "integration_id": 15368 }
+          { "context": "Fast tier", "integration_id": 15368 }
         ]
-      }
-    },
-    {
-      "type": "merge_queue",
-      "parameters": {
-        "merge_method": "MERGE",
-        "grouping_strategy": "ALLGREEN",
-        "max_entries_to_build": 3,
-        "min_entries_to_merge": 1,
-        "max_entries_to_merge": 5,
-        "min_entries_to_merge_wait_minutes": 0,
-        "check_response_timeout_minutes": 90
       }
     }
   ]
@@ -158,9 +134,6 @@ gh api -X POST repos/supercorp-ai/supercov/rulesets --input - <<'JSON'
 JSON
 ```
 
-The merge queue merges the commit both tiers passed on, main as it was then
-with the pull request merged in: a release publishes that tree without running
-anything again (RELEASING.md). So the branch need not be up to date with main
-(`strict` is off): the queue's commit always is. `max_entries_to_build` is how
-many queue commits run at once, each holding the pull requests before it;
-`check_response_timeout_minutes` covers the slow tier's longest run.
+The branch need not be up to date with main (`strict` is off): main runs both
+tiers on what merged. A release is the exception (RELEASING.md): it is merged
+up to date with main, so that main has the tree both tiers passed on.

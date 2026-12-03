@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // Changelog fragments: each pull request adds its own file under
 // changelog.d/<kind>/ instead of editing CHANGELOG.md, so two pull requests
-// never change the same lines and the merge queue never drops one for a
-// conflict under "Unreleased". A release assembles them.
+// never change the same lines under "Unreleased". A release assembles them.
 //
 //   node scripts/changelog.mjs preview
 //     Prints "Unreleased" as it would read with every fragment in it.
@@ -118,7 +117,7 @@ export function checkChange({ paths, release, read }) {
     problems.push(
       'CHANGELOG.md is edited only by a release. Put this pull request\'s entry in a new file ' +
         'changelog.d/<added|changed|fixed|removed>/<short-name>.md instead (changelog.d/README.md): ' +
-        'edits under "Unreleased" conflict with every other pull request in the merge queue.',
+        'edits under "Unreleased" conflict with every other open pull request.',
     );
   }
   for (const path of paths) {

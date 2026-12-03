@@ -2,19 +2,19 @@
 // what a release requires of the statuses of its tree.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { decide, IN_FULL, IN_QUEUE, missing, queuedNumber, verdict, withQueuedPull } from '../../scripts/ci-tiers.mjs';
+import { decide, IN_FULL, ON_MAIN, missing, verdict } from '../../scripts/ci-tiers.mjs';
 
 const pull = (fields = {}) => ({ title: 'Measure the thing', head: { ref: 'feature/x', sha: 'abc' }, labels: [], draft: false, ...fields });
 
-test('a pull request leaves the slow tier to the merge queue, and says so as a passing status', () => {
+test('a pull request leaves the slow tier to main, after the merge, and says so as a passing status', () => {
   for (const action of ['opened', 'synchronize', 'reopened', 'ready_for_review']) {
     const decided = decide('pull_request', { action, pull_request: pull({ labels: [{ name: 'ready' }] }) });
-    assert.deepEqual([decided.run, decided.deferred, decided.pending], [false, IN_QUEUE, undefined]);
+    assert.deepEqual([decided.run, decided.deferred, decided.pending], [false, ON_MAIN, undefined]);
   }
-  // A draft cannot be queued, and says the same.
-  assert.equal(decide('pull_request', { action: 'synchronize', pull_request: pull({ draft: true }) }).deferred, IN_QUEUE);
-  // It is not "in full": a release reads the statuses of the commit the queue merged.
-  assert.equal(IN_QUEUE.startsWith(IN_FULL), false);
+  // A draft says the same.
+  assert.equal(decide('pull_request', { action: 'synchronize', pull_request: pull({ draft: true }) }).deferred, ON_MAIN);
+  // It is not "in full": a release reads the statuses of the commit it publishes.
+  assert.equal(ON_MAIN.startsWith(IN_FULL), false);
   // The ready label, or any label but full-ci, asks for nothing and leaves the commit as it is.
   for (const name of ['ready', 'documentation']) {
     const labelled = decide('pull_request', { action: 'labeled', label: { name }, pull_request: pull({ labels: [{ name }] }) });
@@ -22,11 +22,11 @@ test('a pull request leaves the slow tier to the merge queue, and says so as a p
   }
 });
 
-test('full-ci and a release pull request run it on the pull request as well, in full; main each night', () => {
+test('full-ci and a release pull request run it on the pull request as well, in full; main on each push and each night', () => {
   const everything = decide('pull_request', { action: 'labeled', label: { name: 'full-ci' }, pull_request: pull({ labels: [{ name: 'full-ci' }] }) });
   assert.deepEqual([everything.run, everything.full], [true, true]);
-  // A later push to a full-ci pull request leaves it to the queue, which runs it in full.
-  assert.equal(decide('pull_request', { action: 'synchronize', pull_request: pull({ labels: [{ name: 'full-ci' }] }) }).deferred, IN_QUEUE);
+  // A later push to a full-ci pull request leaves it to main, which runs it in full after the merge.
+  assert.equal(decide('pull_request', { action: 'synchronize', pull_request: pull({ labels: [{ name: 'full-ci' }] }) }).deferred, ON_MAIN);
   for (const fields of [{ title: 'Release 4.30.0' }, { head: { ref: 'release/4.30.0', sha: 'abc' } }]) {
     const release = decide('pull_request', { action: 'synchronize', pull_request: pull(fields) });
     assert.deepEqual([release.run, release.full], [true, true]);
@@ -36,7 +36,7 @@ test('full-ci and a release pull request run it on the pull request as well, in 
   assert.match(draft.pending, /draft/u);
   assert.deepEqual([decide('schedule').run, decide('schedule').full], [true, true]);
   assert.deepEqual([decide('workflow_dispatch').run, decide('workflow_dispatch').full], [true, true]);
-  assert.equal(decide('push').run, false);
+  assert.deepEqual([decide('push').run, decide('push').full], [true, true]);
 });
 
 test('a tier passes when no job failed or was cancelled, and says whether every test ran', () => {
@@ -67,32 +67,13 @@ test('the newest run that set a tier on a commit stands, and an older one does n
   assert.equal(standingRun([], 'Slow tier'), 0);
 });
 
-test("the merge queue's commit runs the slow tier as its pull request would", () => {
-  const group = (fields) => ({
-    action: 'checks_requested',
-    merge_group: { head_ref: 'refs/heads/gh-readonly-queue/main/pr-355-0123456789abcdef0123456789abcdef01234567', base_sha: 'b', head_sha: 'h' },
-    ...(fields ? { pull_request: pull(fields) } : {}),
-  });
-  assert.equal(queuedNumber(group()), 355);
-  assert.equal(queuedNumber({ merge_group: { head_ref: 'refs/heads/main' } }), 0);
-  assert.equal(queuedNumber({}), 0);
-  // The group's pull request is read for its title and labels; other events are left as they are.
-  const read = withQueuedPull('merge_group', group(), (number) => pull({ number }));
-  assert.equal(read.pull_request.number, 355);
-  const untouched = { action: 'opened', pull_request: pull() };
-  assert.equal(withQueuedPull('pull_request', untouched, () => assert.fail('read a pull request')), untouched);
-  assert.equal(withQueuedPull('merge_group', { merge_group: { head_ref: 'refs/heads/x' } }, () => assert.fail('read a pull request')).pull_request, undefined);
-  // On the changed lines, or in full for a release pull request or full-ci: the label that ran it on the pull request is not needed again.
-  const plain = decide('merge_group', group({ labels: [{ name: 'ready' }] }));
-  assert.deepEqual([plain.run, plain.full, plain.pending, plain.stale], [true, false, undefined, undefined]);
-  assert.match(plain.reason, /#355, on the changed lines/u);
-  assert.deepEqual([decide('merge_group', group({})).run, decide('merge_group', group({})).full], [true, false]);
-  assert.equal(decide('merge_group', group({ title: 'Release 4.30.0' })).full, true);
-  assert.equal(decide('merge_group', group({ labels: [{ name: 'full-ci' }] })).full, true);
-  assert.deepEqual([decide('merge_group', { merge_group: {} }).run, decide('merge_group', { merge_group: {} }).full], [true, false]);
+test('a push to main runs the slow tier in full: what merged, with whatever merged beside it', () => {
+  const pushed = decide('push', { ref: 'refs/heads/main' });
+  assert.deepEqual([pushed.run, pushed.full, pushed.deferred, pushed.pending], [true, true, undefined, undefined]);
+  assert.match(pushed.reason, /a push to main, in full/u);
 });
 
-test("a merge group with its pull request's tree reuses a tier that passed there in full", async () => {
+test("a push to main with its pull request's tree reuses a tier that passed there in full", async () => {
   const { reusedFrom, reusedDescription } = await import('../../scripts/ci-tiers.mjs');
   const by = (context, state, description, login = 'github-actions[bot]') => ({ context, state, description, creator: { login } });
   const head = '44cc49b6f0e1d2c3b4a5968778695a4b3c2d1e0f';
@@ -100,15 +81,15 @@ test("a merge group with its pull request's tree reuses a tier that passed there
   const same = { tree: 't1', head, headTree: 't1', statuses: passed };
   assert.equal(reusedFrom('Slow tier', same), head);
   assert.equal(reusedFrom('Fast tier', same), head);
-  // Another tree (main moved, or the queue held another pull request beside it) runs.
+  // Another tree (main moved before the merge, so the merge holds more) runs.
   assert.equal(reusedFrom('Slow tier', { ...same, headTree: 't2' }), '');
   assert.equal(reusedFrom('Slow tier', { ...same, tree: '' }), '');
   assert.equal(reusedFrom('Slow tier', { ...same, head: '' }), '');
   // Only a pass in full from GitHub Actions, the newest that tier has: not
-  // the queue's deferral, a pass on part of the tests, a failure after a pass,
+  // the pull request's deferral to main, a pass on part of the tests, a failure after a pass,
   // or a status anyone else posted.
   for (const statuses of [
-    [by('Slow tier', 'success', IN_QUEUE)],
+    [by('Slow tier', 'success', ON_MAIN)],
     [by('Fast tier', 'success', 'Passed on what the change can affect')],
     [by('Slow tier', 'failure', 'react failed'), by('Slow tier', 'success', IN_FULL)],
     [by('Slow tier', 'pending', 'Running: a push to a release pull request, in full')],
@@ -125,13 +106,12 @@ test("a merge group with its pull request's tree reuses a tier that passed there
   assert.ok(description.length <= 140);
 });
 
-test('the slow tier of a reused merge group runs nothing and says whose pass stands', () => {
-  const group = { action: 'checks_requested', merge_group: { head_ref: 'refs/heads/gh-readonly-queue/main/pr-433-0123456789abcdef0123456789abcdef01234567' }, pull_request: pull({ title: 'Release 4.30.3' }) };
-  const reused = decide('merge_group', group, '44cc49b6f0e1d2c3');
+test('the slow tier of a reused push to main runs nothing and says whose pass stands', () => {
+  const reused = decide('push', { ref: 'refs/heads/main' }, '44cc49b6f0e1d2c3');
   assert.deepEqual([reused.run, reused.reused], [false, '44cc49b6f0e1d2c3']);
-  assert.match(reused.reason, /#433 has the tree of its head 44cc49b6f0e1, which passed in full/u);
-  // Nothing reused: it runs as before. A pull request event never reuses.
-  assert.deepEqual([decide('merge_group', group, '').run, decide('merge_group', group, '').full], [true, true]);
+  assert.match(reused.reason, /the tree of its pull request's head 44cc49b6f0e1, which passed in full/u);
+  // Nothing reused: it runs in full. A pull request event never reuses.
+  assert.deepEqual([decide('push', {}, '').run, decide('push', {}, '').full], [true, true]);
   assert.equal(decide('pull_request', { action: 'synchronize', pull_request: pull({ title: 'Release 4.30.3' }) }, 'abc').run, true);
 });
 

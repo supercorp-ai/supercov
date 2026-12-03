@@ -19,9 +19,9 @@ It is a pre-check: CI and Compatibility still decide.
 
 ## What a pull request runs
 
-Two tiers (CONTRIBUTING.md): the fast tier (`ci.yml`) on every push, the slow
-tier (`slow-tier.yml`) in the merge queue, and both on the commit the queue
-merges. Each runs on Linux alone: the tests its
+Two tiers (CONTRIBUTING.md): the fast tier (`ci.yml`) on every push to a pull
+request, which is what it needs to merge, and both tiers on every push to main,
+in full. On a pull request each runs on Linux alone: the tests its
 change can affect, by Supercov's own `tests affected` over the Self Coverage
 map of main
 (`scripts/ci-affected.mjs`; each workflow's step summary says why each job ran
@@ -39,17 +39,16 @@ compatibility corpus (`tests/compat`) runs the `compat` tests alone.
    deleted. Release native builds (CI's `native-artifacts` job) start on
    it, beside both tiers, which run in full on every platform on every push
    to it.
-2. Queue it (`gh pr merge <number> --match-head-commit <sha>`) once release
-   native builds have passed
-   and the `Fast tier` and `Slow tier` statuses both say "Passed in full".
-   Bring the branch up to date with main before queuing it (and let release
-   native builds pass on that commit), and queue nothing else beside it: the
-   queue's commit then has the tree release native builds built, which is
-   the tree a release publishes. With that tree, the queue runs neither tier
-   again: each says "Passed in full on <head>", the pull request's head that
-   passed it (`scripts/ci-tiers.mjs reusedFrom`), and the queue merges in
-   minutes. A queue commit of any other tree (main moved, or another pull
-   request beside it) runs both tiers in full on that commit.
+2. Merge it (`gh pr merge <number> --merge --match-head-commit <sha>`) once
+   release native builds have passed and the `Fast tier` and `Slow tier`
+   statuses both say "Passed in full". Bring the branch up to date with main
+   first (and let release native builds and both tiers pass on that commit),
+   and merge nothing else in between: the merge commit then has the tree
+   release native builds built, which is the tree a release publishes. With
+   that tree, the run on main runs neither tier again: each says "Passed in
+   full on <head>", the pull request's head that passed it
+   (`scripts/ci-tiers.mjs reusedFrom`). A merge of any other tree (main moved
+   in between) runs both tiers in full on main.
 3. A failure of a download or the network (a job that says
    `SUPERCOV_INFRA_FAILURE`, a registry's 429 or 5xx) is rerun, not treated as a
    code failure.
