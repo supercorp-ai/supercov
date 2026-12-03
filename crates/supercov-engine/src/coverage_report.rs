@@ -4910,6 +4910,7 @@ mod tests {
     use crate::evidence_archive::{EvidenceArchiveEntry, write_archive};
 
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn a_view_holds_one_copy_of_each_id_it_names() {
