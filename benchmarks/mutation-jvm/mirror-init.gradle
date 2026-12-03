@@ -1,0 +1,27 @@
+// Google's mirror of Maven Central, put before the repositories of a build
+// whose download from Maven Central failed (a 429 or 5xx): Gradle moves on to
+// the next repository only when one says "not found", so the mirror must come
+// first for the retry to skip Maven Central. Added only where the build
+// names repositories already: an empty list means Gradle's defaults (the
+// plugin portal for plugins), which one more entry would replace.
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+def first = { handler ->
+  if (handler.isEmpty()) return
+  def repository = handler.maven {
+    name = 'mavenCentralMirror'
+    url = mirror
+  }
+  handler.remove(repository)
+  handler.addFirst(repository)
+}
+beforeSettings { settings ->
+  def plugins = settings.pluginManagement.repositories
+  // The plugin portal, said out loud, so the mirror can go before it.
+  if (plugins.isEmpty()) plugins.gradlePluginPortal()
+  first(plugins)
+  first(settings.dependencyResolutionManagement.repositories)
+}
+allprojects {
+  first(buildscript.repositories)
+  first(repositories)
+}

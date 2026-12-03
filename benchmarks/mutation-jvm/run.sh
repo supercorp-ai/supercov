@@ -142,18 +142,27 @@ if [ "$build" = ant ]; then
   done
 fi
 
+# A build's download that failed (Maven Central's 429, a 5xx, a timeout):
+# run again after a wait, through Google's mirror of Maven Central
+# (MIRROR=1), rather than taking the failure for the project's.
+download_failed() {
+  grep -qE "Received status code (429|5[0-9][0-9])|status code: (429|5[0-9][0-9])|Could not (GET|HEAD) '|Read timed out|Connection reset|Could not transfer artifact|Failed to transfer file" "$1"
+}
+mirror_gradle() { [ "${MIRROR:-}" = 1 ] && echo "--init-script $here/mirror-init.gradle"; true; }
+mirror_maven() { [ "${MIRROR:-}" = 1 ] && echo "-s $here/mirror-settings.xml"; true; }
+
 tests_command() {
   if [ "$build" = ant ]; then
     # shellcheck disable=SC2086
     echo ant -noinput $flags "$(field antTarget)"
   elif [ "$build" = maven ]; then
     # shellcheck disable=SC2086
-    echo mvn -B -q $flags test
+    echo mvn -B -q $(mirror_maven) $flags test
   else
     local task="test"
     [ -n "$module" ] && task=":$module:test"
     # shellcheck disable=SC2086
-    echo ./gradlew --no-daemon -q $flags "$task"
+    echo ./gradlew --no-daemon -q $(mirror_gradle) $flags "$task"
   fi
 }
 
@@ -230,7 +239,7 @@ open(p, 'w').write(s)
 PY
     fi
     # shellcheck disable=SC2086
-    mvn -B -q $flags test-compile org.pitest:pitest-maven:mutationCoverage >&2
+    mvn -B -q $(mirror_maven) $flags test-compile org.pitest:pitest-maven:mutationCoverage >&2
     find . -path '*pit-reports*' -name mutations.xml | head -1
   else
     local task="pitest"
@@ -238,7 +247,7 @@ PY
     PIT_MATRIX="$matrix" PIT_THREADS="$threads" PIT_TARGETS="$targets" PIT_TESTS="$all_targets" \
       PIT_JUNIT5="$([ "$junit5" = true ] && echo 1 || echo 0)" \
       PIT_TESTNG="$([ "$testng" = true ] && echo 1 || echo 0)" \
-      ./gradlew --no-daemon -q $flags --init-script "$here/pit-init.gradle" "$task" >&2
+      ./gradlew --no-daemon -q $(mirror_gradle) $flags --init-script "$here/pit-init.gradle" "$task" >&2
     find . -path '*reports/pitest*' -name mutations.xml | head -1
   fi
 }
@@ -247,9 +256,16 @@ case "$scenario" in
   pit-matrix | pit)
     matrix=1
     [ "$scenario" = pit ] && matrix=0
-    started="$(now)"
-    report="$(run_pit "$matrix")"
-    ended="$(now)"
+    for attempt in 1 2 3 4; do
+      started="$(now)"
+      report="$(run_pit "$matrix" 2> "$results/$scenario.log")" || true
+      ended="$(now)"
+      cat "$results/$scenario.log" >&2
+      download_failed "$results/$scenario.log" && [ "$attempt" -lt 4 ] || break
+      echo "[mutation-jvm] a download failed (attempt $attempt): again in $((30 * attempt)) s through Maven Central's mirror" >&2
+      sleep $((30 * attempt))
+      export MIRROR=1
+    done
     cp "$report" "$results/$scenario.xml"
     echo "{\"project\":\"$project\",\"scenario\":\"$scenario\",\"shard\":\"${SHARD:-}\",\"ms\":$(elapsed "$started" "$ended"),\"threads\":$threads}" > "$results/$scenario.json"
     ;;
@@ -264,12 +280,19 @@ case "$scenario" in
       $command > "$results/plain.log" 2>&1 || true
       plain_ms="$(elapsed "$plain_started" "$(now)")"
     fi
-    started="$(now)"
-    # shellcheck disable=SC2086
-    # Measured with the mutants listed and their values recorded, as
-    # `supercov mutants` measures.
-    SUPERCOV_MUTANTS=1 "$supercov" -- $command > "$results/supercov-run.log" 2>&1 || true
-    measured="$(now)"
+    for attempt in 1 2 3 4; do
+      started="$(now)"
+      # shellcheck disable=SC2086
+      # Measured with the mutants listed and their values recorded, as
+      # `supercov mutants` measures.
+      SUPERCOV_MUTANTS=1 "$supercov" -- $command > "$results/supercov-run.log" 2>&1 || true
+      measured="$(now)"
+      download_failed "$results/supercov-run.log" && [ "$attempt" -lt 4 ] || break
+      echo "[mutation-jvm] a download failed (attempt $attempt): again in $((30 * attempt)) s through Maven Central's mirror" >&2
+      sleep $((30 * attempt))
+      export MIRROR=1
+      command="$(tests_command)"
+    done
     # shellcheck disable=SC2086
     file_options=()
     for f in "${shard_files[@]}"; do file_options+=(--file "$f"); done
