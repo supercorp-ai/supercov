@@ -1,0 +1,1 @@
+- On Windows, a run that writes the command's outputs back to the project waits up to five seconds for a file another process holds open (a sharing or lock violation) instead of failing: of three runs side by side in one Maven project, one failed writing back Surefire's report while another run wrote it.
