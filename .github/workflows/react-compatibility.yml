@@ -18,6 +18,14 @@ concurrency:
   group: react-compatibility-${{ github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.run_id || 'run' }}
   cancel-in-progress: true
 
+# A cache (npm's, Cargo's, apt's, Maven's) whose download stalls is given up
+# after three minutes a segment, and the job goes on without it: a cache only
+# saves time. On 2026-12-03 Self Coverage's build sat 35 minutes in its setup
+# (the cancelled job kept no log) and the job's limit ended it; a restore
+# that stalls retries for up to ten minutes a segment by default.
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+
 jobs:
   # Whether this change can affect the job (scripts/ci-affected.mjs), as in
   # CI: the step summary says why it runs or not.
