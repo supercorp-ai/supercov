@@ -516,6 +516,42 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A wasm crate of a Cargo workspace above the copy is not the
+    /// project's: a strong pass switches nothing in it.
+    #[test]
+    fn a_wasm_crate_of_a_workspace_above_the_copy_is_left_alone() {
+        let root = std::env::temp_dir().join(format!(
+            "supercov-rust-wasm-above-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let write = |relative: &str, text: &str| {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"copy\"]\nresolver = \"2\"\n",
+        );
+        write(
+            "copy/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\nwasm-bindgen = \"0.2\"\n",
+        );
+        write("copy/src/lib.rs", "");
+        let strong = crate::strong_driver::StrongRun {
+            plan: root.join("no-plan.json"),
+            results: root.join("results.jsonl"),
+        };
+        let environment =
+            switch_for_strong_pass(&root, &root.join("copy"), &strong, &mut Vec::new()).unwrap();
+        assert_eq!(environment["SUPERCOV_WASM_STRONG"], "[]");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn the_build_caps_lints_after_the_user_s_own_flags() {
         assert_eq!(
