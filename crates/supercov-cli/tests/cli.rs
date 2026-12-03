@@ -31803,6 +31803,65 @@ fn a_ruby_mutant_its_tests_never_evaluate_with_it_on_is_not_reached() {
     );
 }
 
+/// A Ruby test can reach code only in the state an earlier test left: here
+/// loading the library sets a hook, and only the first test, which never
+/// reaches the mutated line, clears it. Alone, the second test passes
+/// without reaching the line; the pass runs it again after the tests that
+/// ran before it without a mutant, where it reaches it and fails.
+#[cfg(unix)]
+#[test]
+fn a_ruby_mutant_reached_only_after_an_earlier_test_is_run_after_it() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-strong-after-earlier");
+    project.write(
+        "lib/notify.rb",
+        "module Notify\n  class << self\n    attr_accessor :hook\n  end\n  self.hook = :loud\n\n  def self.call(x)\n    if hook\n      'hook'\n    else\n      x * 2\n    end\n  end\nend\n",
+    );
+    project.write(
+        "test/notify_test.rb",
+        "require 'minitest/autorun'\nrequire 'notify'\n\nclass NotifyTest < Minitest::Test\n  def self.test_order\n    :alphabetical\n  end\n\n  def test_a_hooked\n    assert_equal 'hook', Notify.call(1)\n  ensure\n    Notify.hook = nil\n  end\n\n  def test_b_doubles\n    assert_equal 4, Notify.call(2)\n  end\nend\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+        .supercov(&["--", ruby.as_str(), "-Ilib", "test/notify_test.rb"])
+        .succeeds();
+    let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+    let said = ran.stderr();
+    let strong = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "500"])
+        .json();
+    let doubled = strong["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|mutant| {
+            mutant["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("lib/notify.rb:11:")
+        })
+        .collect::<Vec<_>>();
+    assert!(!doubled.is_empty(), "{strong}\n{said}");
+    for mutant in doubled {
+        assert_eq!(mutant["strong"]["status"], "killed", "{mutant}\n{said}");
+        assert!(
+            mutant["strong"]["killedBy"]
+                .as_str()
+                .is_some_and(|test| test.ends_with("test_b_doubles")),
+            "{mutant}"
+        );
+        assert!(
+            mutant["strong"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("after the tests that ran before them")),
+            "{mutant}"
+        );
+    }
+}
+
 /// A Ruby mutant none of whose candidate tests the pass's command runs is an
 /// error, never a survivor: no test ran against it. Here the strong pass is
 /// given a command that loads one of the two test files the run measured.
