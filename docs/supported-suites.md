@@ -23,7 +23,7 @@ npx supercov -- mvn test
 | Rust | Available | `npx supercov -- cargo test` | cargo-mutants 27.1.0's mutants |
 | Python | Available | `npx supercov -- pytest` | mutmut 3.8.1's mutants (Linux and macOS) |
 | Ruby | Available | `npx supercov -- rspec` | Preview: mutant 0.17.1's mutants |
-| Go | Available | `npx supercov -- go test ./...` | Preview: Gremlins 0.6.0's mutants |
+| Go | Available | `npx supercov -- go test ./...` | Gremlins 0.6.0's mutants |
 | Java | Available | `npx supercov -- mvn test` | PIT 1.17.1's mutants |
 | Kotlin | Available | `npx supercov -- ./gradlew test` | PIT 1.17.1's mutants |
 | Zig | Coming soon | — | — |
@@ -651,8 +651,8 @@ what changes is whether a line can be traced to the test that ran it.
 
 | Runner | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| `go test` | Exact per test | Go 1.22 or newer | Preview: each package run whole, with the command's own flags |
-| A test that calls `t.Parallel()` | Aggregate: its coverage counts run-wide | — | Preview, with the rest of its package |
+| `go test` | Exact per test | Go 1.22 or newer | Each package run whole, with the command's own flags |
+| A test that calls `t.Parallel()` | Aggregate: its coverage counts run-wide | — | With the rest of its package |
 | An `Example` with an `Output` comment, and a `Fuzz` target's seed corpus | Aggregate: measured, but named by no test | — | Preview, with the rest of their package |
 
 Supercov instruments an isolated copy of the module and runs your own command
@@ -706,7 +706,7 @@ npx supercov -- go test -run TestParser ./internal/...
 npx supercov -- go test ./core/... ./app/...
 ```
 
-### Mutation testing in Go (preview)
+### Mutation testing in Go
 
 `npx supercov mutants -- go test ./...` lists Gremlins 0.6.0's mutants of
 every Go source the run measures and runs each against the tests that ran
