@@ -10,10 +10,9 @@
 //     and one labelled `full-ci` run every job on every platform. Any other
 //     pull request runs on Linux alone: in full where CI itself changed, as a
 //     corpus check where only tests/compat changed, and otherwise from the
-//     map. The merge queue's commit (a `merge_group` event) runs as the pull
-//     request it was made for would, on what the group changes on main; for
-//     ci, a group with the tree of its pull request's head, which passed the
-//     fast tier in full, is `reused` and runs nothing again.
+//     map. For ci, a push to main with the tree of the pull request it
+//     merged, whose head passed the fast tier in full (a release pull request
+//     up to date with main), is `reused` and runs nothing again.
 //     Prints JSON {platforms, mode, reason}, and `reused` (that head).
 //   node scripts/ci-affected.mjs plan <workflow> [answer directory]
 //     Each job of the workflow (ci, compatibility, self-coverage, next, react)
@@ -48,7 +47,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { FAST, queueReuse, withQueuedPull } from './ci-tiers.mjs';
+import { FAST, mainReuse } from './ci-tiers.mjs';
 
 // The checkout CI runs in: the working directory, as every step runs there.
 const repository = process.cwd();
@@ -97,8 +96,7 @@ const matches = (file, patterns) => patterns.some((pattern) => glob(pattern).tes
 
 function event() {
   const path = process.env.GITHUB_EVENT_PATH;
-  const payload = path && existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
-  return withQueuedPull(process.env.GITHUB_EVENT_NAME, payload);
+  return path && existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
 }
 
 function listed(path) {
@@ -133,15 +131,13 @@ const CORPUS = ['tests/compat/**'];
  * and in full, from the map, as a corpus change, or not at all.
  */
 export function triage(name = process.env.GITHUB_EVENT_NAME, payload = event(), changed = changedFiles(), workflow = '', reused = '') {
-  // A merge group with the tree of its pull request's head, which passed the
-  // fast tier in full (`reused`, scripts/ci-tiers.mjs reusedFrom): nothing
-  // runs again, and the verdict says whose pass it is.
-  if (name === 'merge_group' && reused) {
-    return { platforms: 'linux', mode: 'reused', reused, reason: `the group has the tree of its pull request's head ${reused.slice(0, 12)}, which passed in full` };
+  // A push to main with the tree of the pull request it merged, whose head
+  // passed the fast tier in full (`reused`, scripts/ci-tiers.mjs reusedFrom):
+  // nothing runs again, and the verdict says whose pass it is.
+  if (name === 'push' && reused) {
+    return { platforms: 'linux', mode: 'reused', reused, reason: `the merge has the tree of its pull request's head ${reused.slice(0, 12)}, which passed in full` };
   }
-  // The merge queue's commit runs as its pull request does, on the files the
-  // group changes (.github/actions/affected lists them from the group's base).
-  if (name !== 'pull_request' && name !== 'merge_group') {
+  if (name !== 'pull_request') {
     return { platforms: 'all', mode: 'full', reason: name === 'push' ? 'a push to main runs every test on every platform and keeps the map current' : `a ${name} run runs every test on every platform` };
   }
   const pull = payload.pull_request ?? {};
@@ -737,7 +733,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   const [command, ...rest] = process.argv.slice(2);
   // The fast tier (ci) reuses a pass in full of the same tree; the slow tier's
   // workflows run only when it runs, which decides that for itself.
-  const reuse = (workflow) => (workflow === 'ci' ? queueReuse(FAST, process.env.GITHUB_EVENT_NAME, event()) : '');
+  const reuse = (workflow) => (workflow === 'ci' ? mainReuse(FAST, process.env.GITHUB_EVENT_NAME) : '');
   if (command === 'triage') {
     console.log(JSON.stringify(triage(undefined, undefined, undefined, rest[0], reuse(rest[0]))));
   } else if (command === 'plan') {

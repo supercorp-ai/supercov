@@ -49,11 +49,9 @@ on:
         description: "Space-separated path prefixes: the step summary counts the gaps in these files. Most useful with tests."
         type: string
         default: ""
-  # Main's measurement, the map: every three hours, not on every merge. On
-  # every merge it was a full measurement (ten slices and a build, about 150
-  # job-minutes) for each pull request the merge queue merged, beside the
-  # queue's own runs on the same runners. A map a few merges old answers as
-  # well: the files changed since its commit have their tests run
+  # Main's measurement, the map: every three hours, and in the slow tier
+  # that runs on main's newest push (slow-tier.yml). A map a few merges old
+  # answers as well: the files changed since its commit have their tests run
   # (scripts/ci-affected.mjs unmapped).
   schedule:
     - cron: "40 */3 * * *"
@@ -590,15 +588,15 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       # Gaps in files no commit has changed since main last held 100% were
       # covered there by the same code: coverage a race decides. Kept beside
-      # the gaps (flaky-gaps.json) for the merge queue's re-queue and the
-      # flaky census (scripts/queue-flakes.mjs); a run measured in part has
-      # none to tell.
+      # the gaps (flaky-gaps.json) for the flaky census
+      # (scripts/coverage-flakes.mjs); a run measured in part has none to
+      # tell.
       - name: Tell flaky coverage from the change's
         if: always() && inputs.tests == '' && matrix.os == 'ubuntu-latest'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/queue-flakes.mjs coverage "$RUNNER_TEMP/out"
+        run: node scripts/coverage-flakes.mjs coverage "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -619,24 +617,16 @@ jobs:
       # 100% lines, branches and MC/DC by the affected tests. Every other line
       # is covered as it was on main, where every test runs and the whole is
       # held to 100%.
-      # Since the pull request's base, or for the merge queue's commit since
-      # main: the commits of pull requests queued before it are changes too.
+      # Since the pull request's base.
       - name: Hold the changed lines to 100% coverage
         if: env.AFFECTED == 'true'
-        env:
-          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
-          base=HEAD^1
-          if [ -n "$MERGE_GROUP_BASE" ]; then
-            base="$MERGE_GROUP_BASE"
-            git fetch -q --depth=1 origin "$base"
-          fi
-          node scripts/ci-affected.mjs changed-gaps "$base" "$RUNNER_TEMP/out"/lines-gaps.jsonl "$RUNNER_TEMP/out"/branches-gaps.jsonl "$RUNNER_TEMP/out"/mcdc-gaps.jsonl
+          node scripts/ci-affected.mjs changed-gaps HEAD^1 "$RUNNER_TEMP/out"/lines-gaps.jsonl "$RUNNER_TEMP/out"/branches-gaps.jsonl "$RUNNER_TEMP/out"/mcdc-gaps.jsonl
       # Each test's seconds and processor seconds in this full measurement,
       # a name in several slices summed: CI's plan hands them to every job
       # that deals tests by their time (.github/actions/affected).
       - name: Keep the test seconds
-        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && inputs.tests == '' && matrix.os == 'ubuntu-latest'
+        if: github.event_name != 'pull_request' && inputs.tests == '' && matrix.os == 'ubuntu-latest'
         run: |
           mkdir -p "$RUNNER_TEMP/seconds"
           find "$RUNNER_TEMP/runs" -name test-seconds.tsv -exec cat {} + \
@@ -644,7 +634,7 @@ jobs:
             | LC_ALL=C sort > "$RUNNER_TEMP/seconds/test-seconds.tsv"
           wc -l "$RUNNER_TEMP/seconds/test-seconds.tsv"
       - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && inputs.tests == '' && matrix.os == 'ubuntu-latest'
+        if: github.event_name != 'pull_request' && inputs.tests == '' && matrix.os == 'ubuntu-latest'
         with:
           name: test-seconds
           path: ${{ runner.temp }}/seconds/test-seconds.tsv
@@ -653,7 +643,7 @@ jobs:
       # reads: the runs (without
       # what only queries read) and the build that answers for them.
       - name: Keep the map
-        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && inputs.tests == '' && matrix.os == 'ubuntu-latest'
+        if: github.event_name != 'pull_request' && inputs.tests == '' && matrix.os == 'ubuntu-latest'
         run: |
           map="$RUNNER_TEMP/map"
           mkdir -p "$map"
@@ -662,7 +652,7 @@ jobs:
           cp "$RUNNER_TEMP/out/merged-id" "$map/merged-id"
           du -sh "$map"/*
       - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && inputs.tests == '' && matrix.os == 'ubuntu-latest'
+        if: github.event_name != 'pull_request' && inputs.tests == '' && matrix.os == 'ubuntu-latest'
         with:
           name: affected-map
           path: ${{ runner.temp }}/map

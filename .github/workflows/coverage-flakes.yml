@@ -3,8 +3,7 @@ name: Flaky coverage
 # Self Coverage on main left gaps in files no commit had changed since main
 # last held 100%: a test covers them only some of the time. Each such run's
 # gaps go to one comment on the flaky-test census (issue 394), kept current,
-# so a race is fixed before it drops a pull request from the merge queue
-# (scripts/queue-flakes.mjs report).
+# so a race is fixed while it is fresh (scripts/coverage-flakes.mjs report).
 
 on:
   workflow_run:
@@ -28,4 +27,4 @@ jobs:
           sparse-checkout: scripts
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/queue-flakes.mjs report "${{ github.event.workflow_run.id }}"
+        run: node scripts/coverage-flakes.mjs report "${{ github.event.workflow_run.id }}"

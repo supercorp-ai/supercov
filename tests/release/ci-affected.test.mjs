@@ -123,20 +123,11 @@ test('a workflow file runs in full only the workflows that run by it', async () 
   assert.equal(mode(['.github/workflows/mutation-jvm.yml']), 'full');
 });
 
-test("the merge queue's commit runs as its pull request does, on what the group changes", async () => {
+test('a push to main runs every test on every platform', async () => {
   const { triage } = await import('../../scripts/ci-affected.mjs');
-  const group = (fields = {}) => ({
-    action: 'checks_requested',
-    merge_group: { head_ref: 'refs/heads/gh-readonly-queue/main/pr-355-0123abcd', base_sha: 'b', head_sha: 'h' },
-    pull_request: { title: 'x', head: { ref: 'x' }, labels: [], ...fields },
-  });
   for (const workflow of ['ci', 'self-coverage', 'compatibility', 'react', 'next']) {
-    assert.deepEqual(triage('merge_group', group(), ['crates/x.rs'], workflow), { platforms: 'linux', mode: 'map', reason: '' });
-    assert.equal(triage('merge_group', group(), ['scripts/ci-affected.mjs'], workflow).mode, 'full');
-    assert.equal(triage('merge_group', group({ title: 'Release 4.30.0' }), ['crates/x.rs'], workflow).platforms, 'all');
-    assert.equal(triage('merge_group', group({ labels: [{ name: 'full-ci' }] }), ['crates/x.rs'], workflow).mode, 'full');
-    // Changed files it could not list run everything.
-    assert.equal(triage('merge_group', group(), null, workflow).mode, 'full');
+    const mode = triage('push', { ref: 'refs/heads/main' }, ['crates/x.rs'], workflow);
+    assert.deepEqual([mode.platforms, mode.mode], ['all', 'full']);
   }
 });
 
@@ -159,19 +150,15 @@ test('a map a few merges old misses no test: the files changed since its commit 
   assert.deepEqual(testsInFiles(unmapped(pull, sinceMap), read), ['written_after_the_map']);
 });
 
-test("a merge group reusing its pull request's pass in full skips every fast-tier job", async () => {
+test("a push to main reusing its pull request's pass in full skips every fast-tier job", async () => {
   const { triage, plan } = await import('../../scripts/ci-affected.mjs');
-  const group = {
-    action: 'checks_requested',
-    merge_group: { head_ref: 'refs/heads/gh-readonly-queue/main/pr-433-0123abcd', base_sha: 'b', head_sha: 'h' },
-    pull_request: { title: 'Release 4.30.3', head: { ref: 'release/4.30.3' }, labels: [] },
-  };
-  const mode = triage('merge_group', group, ['Cargo.toml'], 'ci', '44cc49b6f0e1d2c3');
+  const release = { title: 'Release 4.30.3', head: { ref: 'release/4.30.3' }, labels: [] };
+  const mode = triage('push', { ref: 'refs/heads/main' }, ['Cargo.toml'], 'ci', '44cc49b6f0e1d2c3');
   assert.deepEqual([mode.mode, mode.reused, mode.platforms], ['reused', '44cc49b6f0e1d2c3', 'linux']);
   assert.match(mode.reason, /head 44cc49b6f0e1, which passed in full/u);
   // Without a head to reuse it runs in full, as a release does; a pull request event is never reused.
-  assert.equal(triage('merge_group', group, ['Cargo.toml'], 'ci', '').mode, 'full');
-  assert.equal(triage('pull_request', { action: 'synchronize', pull_request: group.pull_request }, ['Cargo.toml'], 'ci', 'abc').mode, 'full');
+  assert.equal(triage('push', { ref: 'refs/heads/main' }, ['Cargo.toml'], 'ci', '').mode, 'full');
+  assert.equal(triage('pull_request', { action: 'synchronize', pull_request: release }, ['Cargo.toml'], 'ci', 'abc').mode, 'full');
   const { jobs } = plan('ci', {}, mode, ['Cargo.toml']);
   assert.ok(Object.keys(jobs).length > 5);
   for (const [name, job] of Object.entries(jobs)) {

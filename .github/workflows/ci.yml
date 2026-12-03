@@ -2,8 +2,10 @@ name: CI
 
 # The fast tier: every push to a pull request, drafts included, says in about
 # ten minutes whether its build, lint and affected tests pass, as the `Fast
-# tier` status. The slow tier (slow-tier.yml: Self Coverage, Compatibility,
-# React, Next.js and the release gates) runs in the merge queue.
+# tier` status, which is what a pull request needs to merge. Every push to
+# main runs it again, in full, on every platform; the slow tier
+# (slow-tier.yml: Self Coverage, Compatibility, React, Next.js and the release
+# gates) runs there too.
 # CONTRIBUTING.md says how each is asked for.
 on:
   workflow_dispatch:
@@ -21,11 +23,13 @@ on:
   # platform (scripts/ci-affected.mjs).
   pull_request:
     types: [opened, synchronize, reopened, labeled]
-  # The merge queue's commit: the pull request on main as main is now. Its
-  # `Fast tier` status, on that commit, is what the queue waits for before it
-  # merges (scripts/ci-tiers.mjs).
-  merge_group:
-    types: [checks_requested]
+  # main after each merge, in full: what merged, with whatever merged beside
+  # it. A newer push replaces the run of the one before (the concurrency
+  # group below), so a burst of merges is checked once, together. A merge
+  # with the tree of a pull request head that passed in full there (a release
+  # pull request up to date with main) runs nothing again.
+  push:
+    branches: [main]
   # The fast tier each night on main, every job on every platform: a gate
   # whose own pull requests are rare goes stale where nothing runs it, and a
   # release then finds it broken. Its `Fast tier` status on main's commit is
@@ -65,9 +69,8 @@ jobs:
         with:
           fetch-depth: 0
       # A pull request's changelog entry is a fragment (changelog.d/README.md):
-      # edits to CHANGELOG.md under "Unreleased" conflicted with each other
-      # and the merge queue dropped them. Pull requests only, so one queued
-      # before fragments still lands.
+      # edits to CHANGELOG.md under "Unreleased" conflicted with each other.
+      # Pull requests only.
       - if: github.event_name == 'pull_request'
         run: node scripts/changelog.mjs check
         env:
@@ -561,8 +564,8 @@ jobs:
   # A pull request that changes the version Supercov carries is a release:
   # its native target matrix is built and verified here, beside the rest of
   # CI, instead of after the merge. publish.yml then finds this run by the
-  # tree it built -- the merge queue's commit of a release queued up to date
-  # with main, and alone, leaves main with the pull request's tree -- and
+  # tree it built -- a release pull request merged up to date with main
+  # leaves main with the pull request's tree -- and
   # publishes its artifacts without building them again. A workflow of its
   # own started a run on every push to every pull request for this one
   # check.

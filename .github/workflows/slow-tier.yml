@@ -1,22 +1,19 @@
 name: Slow tier
 
-# What a pull request must pass before it merges beyond the fast tier (CI):
-# Self Coverage with its 100% gate on the lines the change adds or changes,
-# Compatibility, React, Next.js and the release gates. It runs once, on the
-# commit that merges (scripts/ci-tiers.mjs decide):
+# Self Coverage with its 100% gate, Compatibility, React, Next.js and the
+# release gates. A pull request merges on the fast tier (CI); this runs
+# (scripts/ci-tiers.mjs decide):
 #
-#   - on the merge queue's commit (`merge_group`): the pull request on main as
-#     main is now, on what the group changes, or in full for a release pull
-#     request or `full-ci`. The queue merges once this run's `Slow tier`
-#     status on that commit passes. A commit with the tree of the pull
+#   - on every push to main, in full: what merged, with whatever merged
+#     beside it. A newer push replaces the run of the one before, so a burst
+#     of merges is checked once, together. A merge with the tree of its pull
 #     request's head, which passed it in full there (a release pull request
 #     up to date with main), runs nothing again: its status says whose pass
 #     stands;
 #   - on a pull request, only every push to a release pull request and
 #     `full-ci` when it is added, in full. Any other pull request's commit is
-#     given `Slow tier` success, "runs in the merge queue", and runs nothing:
-#     run there as well, it took the runners twice, and the slow tiers of
-#     every ready pull request starved the queue's own runs;
+#     given `Slow tier` success, "runs on main, after the merge", and runs
+#     nothing;
 #   - each night on main, in full;
 #   - by hand, in full: `gh workflow run slow-tier.yml --ref <branch>`.
 #
@@ -25,8 +22,8 @@ name: Slow tier
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, ready_for_review]
-  merge_group:
-    types: [checks_requested]
+  push:
+    branches: [main]
   schedule:
     - cron: "15 1 * * *"
   workflow_dispatch:
@@ -35,11 +32,12 @@ permissions:
   contents: read
 
 # A newer push or a newer `full-ci` replaces the run before it, and a push
-# makes a run on the commit before it moot. A label that asks for nothing is
+# makes a run on the commit before it moot: on main too, where the newest
+# push's run checks every merge before it. A label that asks for nothing is
 # a run of its own and cancels nothing.
 concurrency:
   group: slow-tier-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.run_id || 'tier' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   decide:

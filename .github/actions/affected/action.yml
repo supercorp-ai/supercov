@@ -23,17 +23,15 @@ outputs:
     value: ${{ steps.map.outputs.mode }}
   reused:
     description: >-
-      For a merge group with the tree of its pull request's head, which passed
-      this tier in full: that head, whose pass stands (scripts/ci-tiers.mjs
-      reusedFrom). Empty otherwise.
+      For a push to main with the tree of the pull request it merged, whose
+      head passed this tier in full: that head, whose pass stands
+      (scripts/ci-tiers.mjs reusedFrom). Empty otherwise.
     value: ${{ steps.map.outputs.reused }}
 runs:
   using: composite
   steps:
     - name: What the pull request changes
       shell: bash
-      env:
-        MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
       run: |
         changed="$RUNNER_TEMP/changed.txt"
         : > "$changed"
@@ -42,11 +40,6 @@ runs:
           # The checkout is the merge of the pull request into its base: its
           # first parent is the base, so this is the pull request's change.
           base=$(git rev-parse HEAD^1)
-        elif [ "$GITHUB_EVENT_NAME" = merge_group ]; then
-          # The merge queue's commit: main as it is now, then each pull
-          # request queued before this one, then this one. What it changes
-          # is everything since main.
-          base="$MERGE_GROUP_BASE"
         fi
         if [ -n "$base" ]; then
           git diff --name-only "$base" HEAD > "$changed" || rm -f "$changed"
