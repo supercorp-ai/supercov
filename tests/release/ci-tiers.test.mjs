@@ -11,9 +11,9 @@ test('a pull request leaves the slow tier to main, after the merge, and says so 
     const decided = decide('pull_request', { action, pull_request: pull({ labels: [{ name: 'ready' }] }) });
     assert.deepEqual([decided.run, decided.deferred, decided.pending], [false, ON_MAIN, undefined]);
   }
-  // A draft cannot be queued, and says the same.
+  // A draft says the same.
   assert.equal(decide('pull_request', { action: 'synchronize', pull_request: pull({ draft: true }) }).deferred, ON_MAIN);
-  // It is not "in full": a release reads the statuses of the commit the queue merged.
+  // It is not "in full": a release reads the statuses of the commit it publishes.
   assert.equal(ON_MAIN.startsWith(IN_FULL), false);
   // The ready label, or any label but full-ci, asks for nothing and leaves the commit as it is.
   for (const name of ['ready', 'documentation']) {
