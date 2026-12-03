@@ -1080,7 +1080,7 @@ impl RustWorkerServer {
         }
         let mut servers = Vec::new();
         for (index, (cargo_root, configs)) in by_workspace.into_iter().enumerate() {
-            let Ok(relative) = cargo_root.strip_prefix(workspace) else {
+            let Some(relative) = in_copy(&cargo_root, workspace) else {
                 continue;
             };
             let source_roots = crate::source_discovery::configured_source_roots(
@@ -1105,7 +1105,7 @@ impl RustWorkerServer {
             let mut project =
                 crate::rust_project::prepare_rust_project_for(&cargo_root, None, cfg.as_ref())
                     .map_err(|error| error.to_string())?;
-            crate::rust_wasm_evidence::root_paths(&mut project, relative);
+            crate::rust_wasm_evidence::root_paths(&mut project, &relative);
             let directory = root
                 .join(".supercov/work")
                 .join(run_id)
@@ -1934,7 +1934,7 @@ pub(crate) fn switch_for_strong_pass(
     );
     for (cargo_root, configs) in by_workspace {
         // A Cargo workspace above the copy is not the project's.
-        let Ok(relative) = cargo_root.strip_prefix(workspace) else {
+        let Some(relative) = in_copy(&cargo_root, workspace) else {
             continue;
         };
         let relative = relative.to_string_lossy().replace('\\', "/");
@@ -2665,6 +2665,22 @@ pub(crate) fn region_token(bytes: &[u8]) -> Option<&str> {
         .position(|byte| *byte == 0)
         .unwrap_or(field.len());
     std::str::from_utf8(&field[..end]).ok()
+}
+
+/// `cargo_root`, a directory Cargo named, relative to the copy at
+/// `workspace`; None for one outside the copy. Cargo names a directory by
+/// its resolved path, which the copy's own may not be: on macOS the
+/// temporary directory `/var/folders/..` is `/private/var/folders/..` to
+/// Cargo, and a project under it had its Worker and wasm crates skipped.
+pub(crate) fn in_copy(cargo_root: &Path, workspace: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = cargo_root.strip_prefix(workspace) {
+        return Some(relative.to_owned());
+    }
+    let resolved = fs::canonicalize(workspace).ok()?;
+    cargo_root
+        .strip_prefix(resolved)
+        .ok()
+        .map(Path::to_path_buf)
 }
 
 /// The root of the Cargo workspace `directory`'s crate belongs to.
@@ -5010,5 +5026,32 @@ mod tests {
         assert_eq!(hit_limit(Some(" 50 ")), 50);
         assert_eq!(hit_limit(Some("0")), 1_000_000);
         assert_eq!(hit_limit(Some("many")), 1_000_000);
+    }
+
+    /// A Cargo root is found in the copy by the copy's path or by its
+    /// resolved one, as Cargo names it under a link; one outside it, or a
+    /// copy that is not there, is not.
+    #[test]
+    fn a_cargo_root_is_found_in_the_copy_by_either_path() {
+        let root = temporary("in-copy");
+        let real = root.join("real");
+        fs::create_dir_all(real.join("worker")).unwrap();
+        assert_eq!(
+            in_copy(&real.join("worker"), &real),
+            Some(PathBuf::from("worker"))
+        );
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let resolved = fs::canonicalize(&real).unwrap();
+            assert_eq!(
+                in_copy(&resolved.join("worker"), &link),
+                Some(PathBuf::from("worker"))
+            );
+        }
+        assert_eq!(in_copy(&root.join("elsewhere"), &real), None);
+        assert_eq!(in_copy(&real.join("worker"), &root.join("gone")), None);
+        fs::remove_dir_all(root).unwrap();
     }
 }
