@@ -9,7 +9,7 @@
 // this module (`judge`), which gives each mutant the round left without a
 // verdict its verdict, or the round that runs it next: one verdict a mutant,
 // from whichever invocations ran it, and what was cut short is unfinished.
-import { appendFileSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { attemptPath, baselineOf, entries, invocation, EVERYWHERE, firstWords, stripAnsi, giveVerdict, key, loadPass, outcomeOf, placeOf, queuedWork, ranByRequests, readJson, reasonOf, serialFile, settleAttempt, strongPass, unreached, verdictOf, withoutCopy, writeJson } from "./playwrightStrong.mjs";
@@ -177,6 +177,24 @@ export default class SupercovPlaywrightStrongReporter {
             attempt = settleAttempt(this.pass, { ...attempt, outcome, message });
         }
         this.lastEndedAt = Date.now();
+        // Debug (benchmark branch only): a test that failed without a
+        // mutant keeps its attachments (its trace) and errors in the pass.
+        if (attempt.kind !== "mutant" && (attempt.outcome === "failed" || attempt.outcome === "timed-out")) {
+            try {
+                const kept = `${this.pass.round}/failed-without-mutant/${attempt.attemptId ?? Date.now()}`;
+                mkdirSync(kept, { recursive: true });
+                writeFileSync(`${kept}/errors.txt`, (result.errors ?? []).map((error) => stripAnsi(`${error.message ?? ""}\n${error.stack ?? ""}`)).join("\n\n"));
+                for (const [at, attachment] of (result.attachments ?? []).entries()) {
+                    if (attachment.path && existsSync(attachment.path))
+                        cpSync(attachment.path, `${kept}/${at}-${attachment.name}-${attachment.path.split("/").pop()}`, { recursive: true });
+                    else if (attachment.body)
+                        writeFileSync(`${kept}/${at}-${attachment.name}`, attachment.body);
+                }
+            }
+            catch (error) {
+                console.log(`[supercov] keeping a failed test's attachments: ${error}`);
+            }
+        }
         this.say(attempt);
         this.writeStatus(false);
     }
