@@ -1,0 +1,1 @@
+- A Ruby mutant whose tests reach its code only in the state earlier tests leave (a global the library sets when it loads and one test clears) gets a real verdict: when its tests pass alone without reaching the mutated code, the strong pass runs them again after every test that ran before them without a mutant, instead of calling it not covered.
