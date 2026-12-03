@@ -47,7 +47,9 @@ jobs:
     needs: build
     name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # A by-hand project's strong pass and its by-hand check of every mutant
+    # take most of an hour on 4 CPUs (json_test_data's 1,313 mutants).
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
