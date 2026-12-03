@@ -429,16 +429,20 @@ fn failed(raw: &RawTestResult) -> bool {
     }
 }
 
-/// A Python or Go test the measured run skipped: it still runs in a strong
-/// pass, as mutmut and `go test` run it, since a mutant can turn a skip into
-/// a failure (a subtest skipped before an assertion that fails, a Go test
-/// whose `t.Skip` depends on what the code under test says). Its baseline in
-/// the pass says whether it passes without the mutant.
+/// A Python, Go or Ruby test the measured run skipped: it still runs in a
+/// strong pass, as mutmut, `go test` and the mutant gem run it, since a
+/// mutant can turn a skip into a failure (a subtest skipped before an
+/// assertion that fails, a Go test whose `t.Skip` depends on what the code
+/// under test says, a Minitest test that asserts and then skips). Its
+/// baseline in the pass says whether it passes without the mutant; a skip
+/// in the pass fails nothing (`supercov_strong.rb`).
 fn skipped_but_runs(raw: &RawTestResult) -> bool {
     let runner = raw.provenance.runner.as_str();
     raw.status.as_deref() == Some("skipped")
         && !raw.flaky
-        && (crate::python_strong::RUNNERS.contains(&runner) || runner == GO_TEST_RUNNER)
+        && (crate::python_strong::RUNNERS.contains(&runner)
+            || runner == GO_TEST_RUNNER
+            || crate::ruby_run::RUBY_STRONG_RUNNERS.contains(&runner))
 }
 
 /// The runner a `go test` run's tests are recorded under.
@@ -524,8 +528,8 @@ fn could_infect(
     // ran once, when the module loaded, in whichever test loaded it first.
     // Where this test ran the function and the run ran the statement, the
     // statement counts as run here: it only ever adds a candidate. Only a
-    // JavaScript mutant's statement can hold its function: a Python
-    // mutant's is always inside it (`python_mutants`). It is counted, not
+    // JavaScript mutant's statement can hold its function: a Python or Ruby
+    // mutant's is always inside it (`python_mutants`, `ruby_mutants`). It is counted, not
     // added to a copy of what the test saw: copying a record's observations
     // for each mutant it ran was most of planning a large run.
     let widened = match (&mutant.statement, &mutant.function) {
