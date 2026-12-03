@@ -153,7 +153,7 @@ impl RustWasmServer {
         }
         let mut servers = Vec::new();
         for (index, cargo_root) in by_workspace.into_keys().enumerate() {
-            let Ok(relative) = cargo_root.strip_prefix(workspace) else {
+            let Some(relative) = crate::rust_worker::in_copy(&cargo_root, workspace) else {
                 continue;
             };
             let source_roots = crate::source_discovery::configured_source_roots(
@@ -178,7 +178,7 @@ impl RustWasmServer {
             let mut project =
                 crate::rust_project::prepare_rust_project_for(&cargo_root, None, cfg.as_ref())
                     .map_err(|error| error.to_string())?;
-            crate::rust_wasm_evidence::root_paths(&mut project, relative);
+            crate::rust_wasm_evidence::root_paths(&mut project, &relative);
             let directory = root
                 .join(".supercov/work")
                 .join(run_id)
@@ -369,14 +369,11 @@ pub fn switch_for_strong_pass(
             crate::rust_worker::cargo_workspace_root(&crate_directory).unwrap_or(crate_directory)
         })
         // A Cargo workspace above the copy is not the project's.
-        .filter(|cargo_root| cargo_root.starts_with(workspace))
-        .map(|cargo_root| {
-            let relative = cargo_root
-                .strip_prefix(workspace)
-                .expect("a root inside the copy")
+        .filter_map(|cargo_root| {
+            let relative = crate::rust_worker::in_copy(&cargo_root, workspace)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            (relative, cargo_root)
+            Some((relative, cargo_root))
         })
         .collect::<BTreeMap<_, _>>();
     let cargo = crate::rust_strong::WasmCargo::of_environment();
