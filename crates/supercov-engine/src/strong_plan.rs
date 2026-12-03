@@ -524,8 +524,8 @@ fn could_infect(
     // ran once, when the module loaded, in whichever test loaded it first.
     // Where this test ran the function and the run ran the statement, the
     // statement counts as run here: it only ever adds a candidate. Only a
-    // JavaScript mutant's statement can hold its function: a Python
-    // mutant's is always inside it (`python_mutants`). It is counted, not
+    // JavaScript mutant's statement can hold its function: a Python or Ruby
+    // mutant's is always inside it (`python_mutants`, `ruby_mutants`). It is counted, not
     // added to a copy of what the test saw: copying a record's observations
     // for each mutant it ran was most of planning a large run.
     let widened = match (&mutant.statement, &mutant.function) {
