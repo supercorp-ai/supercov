@@ -19,6 +19,10 @@ on:
         description: "Run each shard's suite once without Supercov first, to time what measuring adds"
         type: boolean
         default: false
+      mirror:
+        description: "Download through Google's mirror of Maven Central from the start (run.sh uses it on its own after a failed download)"
+        type: boolean
+        default: false
       handchecks:
         description: "Disagreements to check by hand, separated by `;`: project|file:line:from:to|test. Each applies the mutant (the line's text `from` made `to`), runs the test alone and the whole suite."
         required: false
@@ -120,6 +124,7 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
           WORK: ${{ runner.temp }}/work
+          MIRROR: ${{ inputs.mirror && '1' || '' }}
         run: |
           out="out/${{ matrix.project }}/${{ matrix.shard }}"
           /usr/bin/time -v -o time.txt timeout 540 \
@@ -175,6 +180,7 @@ jobs:
           SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
           WORK: ${{ runner.temp }}/work
           SUPERCOV: ${{ github.workspace }}/bin/supercov
+          MIRROR: ${{ inputs.mirror && '1' || '' }}
           # The pass stops in time, its verdicts so far saved; what it
           # leaves shows as mutants without a verdict.
           BUDGET: 420
