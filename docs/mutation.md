@@ -16,7 +16,7 @@ counts and verdicts can be compared with that tool's:
 | Python | mutmut 3.8.1 | Full, under pytest and `python -m unittest`, on Linux and macOS |
 | Rust | cargo-mutants 27.1.0 | Full, under `cargo test` (libtest and doctests) and cargo-nextest |
 | Java, Kotlin | PIT 1.17.1, its default mutators | Full, under JUnit 5, JUnit 4, Kotest, Spock and TestNG, with Maven, Gradle and Ant |
-| Go | Gremlins 0.6.0, every mutator | Preview |
+| Go | Gremlins 0.6.0, every mutator | Full, under `go test` |
 | Ruby | mutant 0.17.1, light operators | Preview |
 
 A preview language works end to end and was validated against its tool on
@@ -564,7 +564,7 @@ no mutants shows none of this.
 | Python | pytest, `python -m unittest` |
 | Rust | `cargo test` (libtest and doctests), cargo-nextest; wasm in Node, under WASI and in Chrome |
 | Java, Kotlin | JUnit 5, JUnit 4 (through Vintage and under Ant's `<junit>`), Kotest, Spock, TestNG; Maven, Gradle, Ant |
-| Go (preview) | `go test` |
+| Go | `go test` |
 | Ruby (preview) | RSpec, Minitest, test-unit, Cucumber |
 
 ### JavaScript and TypeScript
@@ -780,7 +780,7 @@ boundary, work outside every test is credited to every test of the run. On
 Windows without the right to make links, the JVMs share one directory and
 say so.
 
-### Go (preview)
+### Go
 
 Each package's test binary is built once (`go test -c`); each mutant runs the
 packages that hold a candidate, whole, as `go test` runs them, with the
@@ -1028,22 +1028,21 @@ kotlinpoet's and 11 of picnic's as `other`. Supercov's own extra Kotlin
 mutants include operators on a type the source does not show that the
 compiler refuses (`unviable`). Details in `docs/design/jvm-mutation.md`.
 
-### Go (preview), against Gremlins 0.6.0
+### Go, against Gremlins 0.6.0
 
 Five modules at their tags, Gremlins with every test per mutant
 (`--integration`, `-count=1`), each tool on its own machine of the same type.
 Supercov's time is the whole of `supercov mutants -- go test ./...`, its
 measured run and builds included. 16 CPUs: AWS c8a.4xlarge, 2026-11-22. 4
-CPUs: GitHub's `ubuntu-latest`, 2026-11-22, measured before a change that
-shortened Supercov's retries:
+CPUs: GitHub's `ubuntu-latest`, 2026-12-03:
 
 | Module | Mutants | Killed (Gremlins / Supercov) | Unviable | 16 CPUs: Gremlins / Supercov | 4 CPUs: Gremlins / Supercov |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| go-humanize 1.0.1 | 332 | 234 / 211 | 84 | 15.5 / 12.3 s | 61.2 / 24.7 s |
-| btree 1.1.3 | 367 | 140 / 134 | 21 | 11.3 / 11.4 s | 41.1 / 29.0 s |
-| golang-lru 2.0.7 | 165 | 120 / 104 | 11 | 31.7 / 17.9 s | 165.3 / 59.3 s |
-| uuid 1.6.0 | 205 | 130 / 145 | 1 | 15.3 / 13.6 s | 90.0 / 43.7 s |
-| cast 1.7.1 | 190 | 129 / 122 | 7 | 9.4 / 8.8 s | 59.4 / 22.9 s |
+| go-humanize 1.0.1 | 332 | 234 / 211 | 84 | 15.5 / 12.3 s | 62.0 / 24.1 s |
+| btree 1.1.3 | 367 | 140 / 134 | 21 | 11.3 / 11.4 s | 43.7 / 18.5 s |
+| golang-lru 2.0.7 | 165 | 120 / 104 | 11 | 31.7 / 17.9 s | 137.8 / 27.9 s |
+| uuid 1.6.0 | 205 | 130 / 145 | 1 | 15.3 / 13.6 s | 94.8 / 31.5 s |
+| cast 1.7.1 | 190 | 129 / 122 | 7 | 9.4 / 8.8 s | 39.1 / 13.5 s |
 
 Gremlins counts mutants that do not compile as killed; Supercov counts them
 unviable. Supercov kills 16 mutants of go-humanize's and 16 of uuid's constant
