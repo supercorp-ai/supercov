@@ -14,7 +14,7 @@
 // the gate says so.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { freePort } from './free-ports.mjs';
 
@@ -84,7 +84,7 @@ async fn fetch(request: Request, _env: Env, _ctx: Context) -> Result<Response> {
   workers: 1,
   reporter: 'line',
   use: { baseURL: 'http://127.0.0.1:${port}' },
-  webServer: { command: 'npx wrangler dev --port ${port} --ip 127.0.0.1', url: 'http://127.0.0.1:${port}/ready', reuseExistingServer: false, timeout: 600000 },
+  webServer: { command: 'npx wrangler dev --port ${port} --ip 127.0.0.1', url: 'http://127.0.0.1:${port}/ready', reuseExistingServer: false, timeout: 600000, stdout: 'pipe', stderr: 'pipe' },
 };
 `,
   // Paused on each side: a measured run credits the Worker's work to a
@@ -154,12 +154,18 @@ function strongPass(label, command) {
   console.log(`[rust-worker-playwright-mutants] ${label}: measured, ${took()}`);
   assert.equal(measured.status, 0, `${measured.stdout}${measured.stderr}`);
   assert.match(measured.stderr, /Rust Worker coverage/u, measured.stderr);
-  const pass = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { SUPERCOV_PROGRESS_INTERVAL_MS: '20000' });
+  const pass = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { SUPERCOV_PROGRESS_INTERVAL_MS: '20000', SUPERCOV_STRONG_KEEP: '1' }, 10 * 60 * 1000);
   console.log(`[rust-worker-playwright-mutants] ${label}: strong pass, ${took()}`);
   console.log(pass.stderr.split('\n').filter((line) => line.startsWith('[supercov]')).join('\n'));
+  if (pass.status !== 0) {
+    // What the suite and its Worker said, the pass cut short or failed.
+    for (const name of readdirSync(resolve(root, '.supercov'), { recursive: true }).map(String).filter((name) => name.endsWith('.log'))) {
+      console.log(`== ${name}\n${readFileSync(resolve(root, '.supercov', name), 'utf8').split('\n').slice(-150).join('\n')}`);
+    }
+  }
   const mutants = verdicts();
   console.log(said(mutants));
-  assert.equal(pass.status, 0, `${pass.stdout}\n${pass.stderr}`);
+  assert.equal(pass.status, 0, `${pass.error ?? ''}\n${pass.stdout}\n${pass.stderr}`);
   return mutants;
 }
 
