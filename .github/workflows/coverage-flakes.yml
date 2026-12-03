@@ -1,0 +1,31 @@
+name: Flaky coverage
+
+# Self Coverage on main left gaps in files no commit had changed since main
+# last held 100%: a test covers them only some of the time. Each such run's
+# gaps go to one comment on the flaky-test census (issue 394), kept current,
+# so a race is fixed before it drops a pull request from the merge queue
+# (scripts/queue-flakes.mjs report).
+
+on:
+  workflow_run:
+    workflows: ["Self Coverage", "Slow tier"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+jobs:
+  report:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/queue-flakes.mjs report "${{ github.event.workflow_run.id }}"

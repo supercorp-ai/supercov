@@ -1,0 +1,49 @@
+name: Queue again
+
+# When the merge queue drops a pull request, it goes back in once for its
+# head where every failure of its group was not the change's own: a
+# download, coverage a race decides in files it does not change, or a test
+# that passed on its own CI or on main's. Anything else leaves it out. Either
+# way the pull request says why (scripts/queue-flakes.mjs requeue). A pull
+# request taken out by hand, or merged, is left alone.
+#
+# COMPAT_PR_TOKEN (contents and pull-requests write on this repository)
+# queues it as a user: queued with the workflow's own token, the merge
+# group would start no checks.
+
+on:
+  pull_request:
+    types: [dequeued]
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  pull-requests: read
+
+concurrency:
+  group: requeue-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  requeue:
+    if: github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # main's script, not the pull request's: it runs with a token that
+      # can queue and comment.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ secrets.COMPAT_PR_TOKEN }}
+          REASON: ${{ github.event.reason }}
+        run: |
+          # GitHub's reason, for the log: what decides is whether the group
+          # failed just now (a pull request taken out by hand is left out).
+          echo "dequeued: ${REASON:-no reason given}"
+          if [ -z "$GH_TOKEN" ]; then echo "::warning::COMPAT_PR_TOKEN is not set: not queued again"; exit 0; fi
+          node scripts/queue-flakes.mjs requeue "${{ github.event.pull_request.number }}"

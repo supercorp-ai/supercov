@@ -588,6 +588,17 @@ jobs:
             cat "$out/summary.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      # Gaps in files no commit has changed since main last held 100% were
+      # covered there by the same code: coverage a race decides. Kept beside
+      # the gaps (flaky-gaps.json) for the merge queue's re-queue and the
+      # flaky census (scripts/queue-flakes.mjs); a run measured in part has
+      # none to tell.
+      - name: Tell flaky coverage from the change's
+        if: always() && inputs.tests == '' && matrix.os == 'ubuntu-latest'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/queue-flakes.mjs coverage "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
