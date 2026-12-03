@@ -135,7 +135,7 @@ export function checkChange({ paths, release, read }) {
   return problems;
 }
 
-/** A release pull request, as release-native.yml tells one. */
+/** A release pull request, as ci.yml's `release` job tells one. */
 export function isReleasePullRequest({ title, branch }) {
   return /^Release \d+\.\d+\.\d+/u.test(title ?? '') || (branch ?? '').startsWith('release/');
 }
