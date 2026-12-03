@@ -31523,6 +31523,108 @@ fn ruby_value_probes_tell_which_mutants_no_test_infects() {
     }
 }
 
+/// A Ruby test the measured run skipped still runs in the strong pass, as a
+/// Go or Python one does: it asserts before it skips, and a mutant that
+/// changes what it asserts makes it fail. It was the mutant's only test, and
+/// the plan called the mutant survived without running it.
+#[cfg(unix)]
+#[test]
+fn a_ruby_test_the_run_skipped_can_kill_a_mutant() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-strong-skipped");
+    project.write(
+        "lib/half.rb",
+        "class Half\n  def of(n)\n    n / 2\n  end\nend\n",
+    );
+    project.write(
+        "test/half_test.rb",
+        "require 'minitest/autorun'\nrequire 'half'\n\nclass HalfTest < Minitest::Test\n  def test_half\n    assert_equal 4, Half.new.of(8)\n    skip 'not yet'\n  end\nend\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+        .supercov(&["--", ruby.as_str(), "-Ilib", "test/half_test.rb"])
+        .succeeds();
+    let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+    let said = ran.stderr();
+    assert_eq!(ran.code(), 0, "{}\n{said}", ran.stdout());
+    let strong = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "500"])
+        .json();
+    let mutants = strong["data"]["mutants"].as_array().unwrap();
+    // `n / 2` made `n * 2`: 16, not 4, before the skip.
+    let times = mutants
+        .iter()
+        .find(|mutant| {
+            mutant["span"]["start"][0] == 3
+                && mutant["replacement"]
+                    .as_str()
+                    .is_some_and(|text| text.contains('*'))
+        })
+        .unwrap_or_else(|| panic!("{strong}"));
+    assert_eq!(times["strong"]["status"], "killed", "{times}\n{said}");
+    for mutant in mutants {
+        assert_ne!(
+            mutant["strong"]["reason"], "no-passing-candidate",
+            "{mutant}\n{said}"
+        );
+    }
+}
+
+/// A mutant no statement inside its method holds (a whole body, a default
+/// argument) runs against the tests that called the method. It was linked to
+/// the method's `def`, a statement that ran once, as the file loaded, in no
+/// test: every test was refused, and each such mutant was "no-coverage"
+/// though tests ran it (65 of dry-inflector's 67 disagreements with mutant).
+#[cfg(unix)]
+#[test]
+fn a_ruby_mutant_of_a_whole_body_or_a_default_runs_against_the_tests_that_called_it() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-strong-whole-body");
+    project.write(
+        "lib/greet.rb",
+        "class Greet\n  def hello(name, loud: false)\n    text = \"hello #{name}\"\n    loud ? text.upcase : text\n  end\nend\n",
+    );
+    project.write(
+        "test/greet_test.rb",
+        "require 'minitest/autorun'\nrequire 'greet'\n\nclass GreetTest < Minitest::Test\n  def test_hello\n    assert_equal 'hello bob', Greet.new.hello('bob')\n    assert_equal 'HELLO BOB', Greet.new.hello('bob', loud: true)\n  end\nend\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+        .supercov(&["--", ruby.as_str(), "-Ilib", "test/greet_test.rb"])
+        .succeeds();
+    let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+    let said = ran.stderr();
+    assert_eq!(ran.json()["summary"]["error"], 0, "{said}");
+    let strong = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "500"])
+        .json();
+    let mutants = strong["data"]["mutants"].as_array().unwrap();
+    let whole = mutants
+        .iter()
+        .filter(|mutant| mutant["mutator"] == "Begin" && mutant["span"]["start"][0] == 3)
+        .collect::<Vec<_>>();
+    assert!(!whole.is_empty(), "{strong}");
+    for mutant in whole {
+        assert_eq!(mutant["strong"]["status"], "killed", "{mutant}\n{said}");
+    }
+    // Every mutant of the method ran: none is "no-coverage".
+    for mutant in mutants
+        .iter()
+        .filter(|mutant| mutant["span"]["start"][0].as_u64() >= Some(2))
+    {
+        assert_ne!(
+            mutant["strong"]["status"], "no-coverage",
+            "{mutant}\n{said}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn ruby_mutants_are_mutant_gems_and_the_strong_pass_runs_them_in_minitest() {
