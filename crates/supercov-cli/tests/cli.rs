@@ -28587,7 +28587,7 @@ fn a_large_playwright_plan_runs_in_a_small_heap() {
         &[
             roots[0],
             roots[1],
-            ("NODE_OPTIONS", "--max-old-space-size=256"),
+            ("NODE_OPTIONS", "--max-old-space-size=256 --heapsnapshot-near-heap-limit=1 --diagnostic-dir=/tmp/heap-snapshots"),
             ("SUPERCOV_PLAYWRIGHT_COPIES", "60"),
             // Its attempts, kept to time them.
             ("SUPERCOV_STRONG_KEEP", "1"),

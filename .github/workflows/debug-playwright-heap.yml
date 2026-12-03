@@ -1,0 +1,44 @@
+name: Debug Playwright heap
+
+# Temporary: runs the large-plan heap test alone, four times, keeping a heap
+# snapshot of any process that nears its heap limit.
+
+on:
+  push:
+    branches: [debug/playwright-heap]
+
+permissions:
+  contents: read
+
+jobs:
+  heap:
+    name: heap (${{ matrix.copy }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 25
+          cache: npm
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci
+          save-if: false
+      - run: npm ci
+      - run: mkdir -p /tmp/heap-snapshots
+      - run: cargo test -p supercov --test cli a_large_playwright_plan_runs_in_a_small_heap -- --exact --nocapture 2>&1 | tail -c 200000
+      - if: always()
+        run: ls -la /tmp/heap-snapshots; free -m; nproc
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: heap-${{ matrix.copy }}
+          path: /tmp/heap-snapshots
+          retention-days: 3
+          if-no-files-found: ignore
