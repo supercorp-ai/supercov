@@ -379,10 +379,7 @@ pub fn switch_for_strong_pass(
             (relative, cargo_root)
         })
         .collect::<BTreeMap<_, _>>();
-    let cargo = crate::rust_strong::WasmCargo {
-        program: std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()),
-        rustflags: std::env::var("RUSTFLAGS").unwrap_or_default(),
-    };
+    let cargo = crate::rust_strong::WasmCargo::of_environment();
     cargo_roots.iter().try_for_each(|(prefix, cargo_root)| {
         crate::rust_strong::switch_wasm_workspace(
             root,

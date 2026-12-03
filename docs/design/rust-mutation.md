@@ -272,6 +272,44 @@ build does:
 A mutant built on its own is served by the real `wrangler`, which builds the
 plain copy's mutated source itself.
 
+**Rust Workers under browser tests.** A Worker a Playwright suite starts
+with `wrangler dev` (its `webServer`) is run by the JavaScript driver, as
+wasm a page loads is: its mutants' candidates are Playwright tests
+(`strong_driver::driver_of`). The pass switches the plan's mutants of the
+Worker's Cargo workspace into the suite's copy (`switch_wasm_workspace`,
+which takes the unviable ones out by building for wasm), and points the
+copy's configuration at an entry that loads a switch first
+(`rust_worker::request_switch_module`); the suite's own `wrangler dev`
+builds the Worker there, once.
+
+The mutant travels in the test's scope, as it does to a Node server: the
+`x-supercov-scope` header, or the scope cookie of a page's navigation. A
+Node server reads each switch from the request being served; a Worker
+cannot, as the wasm has one switch and wasm-bindgen-futures runs every
+request's futures from one queue, in one call into the module. So the switch
+serves one mutant at a time: a request whose mutant is not the one switched
+on waits until no request with it is left, then switches. It waits on a
+2 ms timer of its own, not on a promise the last such request settles:
+workerd cancels a request waiting on a promise only another request can
+settle, as code that hung (the gate's pass at two workers had its waiting
+requests canceled so, each a false kill). A request holds
+its mutant until its handler settles and each promise it gave `waitUntil`
+settles. Its client going away does not end that: the Worker still runs the
+request, with its mutant. Releasing the turn on `request.signal` (with
+`enable_request_signal`) was tried; under `wrangler dev` an abandoned request
+kept its turn, and a gate test that left a 60 s request made the other
+worker's tests wait past their limits. So a request a test leaves running
+holds its mutant to its end, a limit the user guide names. A request that names no test
+waits for nothing and runs the mutant switched on, none where none is: a
+Durable Object's request is sent by a request that holds its mutant, and a
+readiness check comes before any test.
+
+The hit limit holds as in a process: the switch sets it through the
+runtime's `__supercov_strong_limit_*` export (`SUPERCOV_MUTANT_HIT_LIMIT`,
+else a million), and past it the instance traps, failing the request. A
+Worker serves every test from one instance, so a loop a mutant made endless
+would otherwise hold the isolate, and every test after it.
+
 A mutant in a `const fn` is linked to no statement: the instrumenter
 declares a `const fn`'s body (`unmeasured`) and cannot probe it, so its
 points are in the run's record and never hit. Linked to one, the mutant read

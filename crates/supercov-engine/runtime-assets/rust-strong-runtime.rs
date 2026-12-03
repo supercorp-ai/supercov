@@ -117,6 +117,17 @@ mod __SUPERCOV_MODULE__ {
         ACTIVE.store(if index < NONE { index } else { NONE }, Ordering::Relaxed);
     }
 
+    /// Bounds the active mutant's evaluations in this instance, as
+    /// `SUPERCOV_MUTANT_HIT_LIMIT` does a process's: a Worker serves every
+    /// test from one instance, and a loop a mutant made endless there would
+    /// hold it, and each test after, for good. Past the limit the instance
+    /// traps, and the request that ran it fails.
+    #[cfg(target_arch = "wasm32")]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn __SUPERCOV_LIMIT_EXPORT__(limit: u64) {
+        LIMIT.store(limit, Ordering::Relaxed);
+    }
+
     /// How often the active mutant was evaluated in this instance: the
     /// host of a Worker reads it after each call into the module, as a
     /// Worker has no file to say so in.

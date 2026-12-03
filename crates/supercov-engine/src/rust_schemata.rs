@@ -346,6 +346,10 @@ pub(crate) fn runtime(module: &str, key: &str) -> String {
             "__SUPERCOV_HITS_EXPORT__",
             &format!("__supercov_strong_hits_{key}"),
         )
+        .replace(
+            "__SUPERCOV_LIMIT_EXPORT__",
+            &format!("__supercov_strong_limit_{key}"),
+        )
 }
 
 const STRONG_RUNTIME: &str = include_str!("../runtime-assets/rust-strong-runtime.rs");
@@ -466,6 +470,7 @@ mod tests {
         assert!(reasons.contains(&None));
         assert!(runtime("rt", "k").contains("mod rt"));
         assert!(runtime("rt", "k").contains("__supercov_strong_activate_k"));
+        assert!(runtime("rt", "k").contains("__supercov_strong_limit_k"));
     }
 
     #[test]
