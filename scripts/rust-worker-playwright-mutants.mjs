@@ -204,8 +204,10 @@ try {
   for (const id of JSON.parse(run(root, binary, ['runs', '--json']).stdout).data.runs.map((listed) => listed.id)) {
     rmSync(resolve(root, '.supercov/runs', id, 'strong-mutation.json'), { force: true });
   }
-  const two = strongPass('two workers', ['npx', 'playwright', 'test', '--workers', '2']);
-  const status = (mutants) => Object.fromEntries(mutants.map((mutant) => [mutant.id, mutant.strong?.status]));
+  // Without the test that leaves its request: a request the Worker still
+  // serves holds its mutant, and the other worker's tests wait it out.
+  const two = strongPass('two workers', ['npx', 'playwright', 'test', 'tests/grades.spec.js', '--workers', '2']);
+  const status = (mutants) => Object.fromEntries(mutants.filter((mutant) => mutant.span.start[0] < 27).map((mutant) => [mutant.id, mutant.strong?.status]));
   assert.deepEqual(status(two), status(one), `one worker:\n${said(one)}\ntwo workers:\n${said(two)}`);
 
   // The project is as it was.
