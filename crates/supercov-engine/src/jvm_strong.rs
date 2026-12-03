@@ -1570,6 +1570,9 @@ mod tests {
             .map(|(start, end)| &source[start..end])
             .collect::<Vec<_>>();
         assert_eq!(bodies, ["n * 2", "a_b + 1", "3 + 1"]);
+        // A file that declares nothing has no body.
+        let empty = crate::jvm_instrumenter::parse("", JvmLanguage::Kotlin).unwrap();
+        assert!(crate::jvm_mutants::kotlin_expression_bodies(&empty, "").is_empty());
     }
 
     /// A Kotlin expression body's mutants with no point and no value probe
