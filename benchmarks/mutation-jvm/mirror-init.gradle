@@ -19,7 +19,10 @@ beforeSettings { settings ->
   // The plugin portal, said out loud, so the mirror can go before it.
   if (plugins.isEmpty()) plugins.gradlePluginPortal()
   first(plugins)
-  first(settings.dependencyResolutionManagement.repositories)
+  // Gradle 6.8 and later: picnic's older Gradle has no such block.
+  if (settings.hasProperty('dependencyResolutionManagement')) {
+    first(settings.dependencyResolutionManagement.repositories)
+  }
 }
 allprojects {
   first(buildscript.repositories)
