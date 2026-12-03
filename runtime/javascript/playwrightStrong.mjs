@@ -9,7 +9,8 @@
 // disk that every worker and every invocation of the pass share. A mutant
 // goes from candidate to candidate as copies take it, and stops at its first
 // kill; nothing waits for a stage to end, and no worker restarts for a
-// mutant, nor after one fails its test (`keepsWorker`). A test's first run
+// mutant, nor after one fails its test (`keepsWorker`; one that runs out of
+// time, whose test may still be running, ends its worker). A test's first run
 // in each invocation is a control, with no mutant: the pass's baseline the
 // first time; and after a kill, the test's next run is one too, the check
 // that it still passes without the mutant on the same server, which
@@ -2089,12 +2090,17 @@ export function ranInWorker(claimed, attemptId) {
 }
 
 /**
- * Whether a mutant attempt that failed or ran out of time keeps its worker
- * for the next copy: Playwright ends a worker after a test fails, to start
- * the next test in a new one with a new browser, and on a large app's e2e
- * suite a failed attempt was one in seven. The failure is the mutant's, in
- * the app it was switched on in, and the worker's process ran none of it
- * (`ranInWorker`), so the worker is as before. The attempt is marked as
+ * Whether a mutant attempt that failed keeps its worker for the next copy:
+ * Playwright ends a worker after a test fails, to start the next test in a
+ * new one with a new browser, and on a large app's e2e suite a failed
+ * attempt was one in seven. The failure is the mutant's, in the app it was
+ * switched on in, and the worker's process ran none of it (`ranInWorker`),
+ * so the worker is as before. An attempt that ran out of time (or that the
+ * pass ended as stalled) ends its worker, as Playwright would: its test's
+ * body may still be running, and nothing stops it. On Rallly a stalled
+ * attempt's `expect().toPass()` went on clicking and filling the page its
+ * serial describe shares, under the next copies, and three of its controls
+ * then failed without a mutant. The attempt is marked as
  * expected to end so (`expectedStatus`), which Playwright reads after the
  * test's fixtures are torn down; its verdict is read from its status, as
  * before. A control that fails (no mutant) still ends its worker, and so
@@ -2104,7 +2110,7 @@ export function ranInWorker(claimed, attemptId) {
  * in doubt.
  */
 export function keepsWorker(claimed, ranHere, status) {
-    return claimed?.kind === "mutant" && !ranHere && (status === "failed" || status === "timedOut");
+    return claimed?.kind === "mutant" && !ranHere && status === "failed";
 }
 
 /**
