@@ -5,4 +5,6 @@
   skipping the exit handler that ends it; the server, in a process group of
   its own and no longer under the command, kept its port, and the next pass's
   server could not start. Every process a command starts now carries a mark
-  of that command, and what still carries it is ended with the command.
+  of that command, and what still carries it is ended with the command,
+  including a process that moves to a process group of its own only after
+  the command has ended.
