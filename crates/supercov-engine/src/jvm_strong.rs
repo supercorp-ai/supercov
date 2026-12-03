@@ -137,12 +137,13 @@ pub fn probe_edits(
                         link.probe = Some(site.clone());
                     }
                 }
-                ProbeKind::Return => {
+                // A return: a mutant's own probe is a compare, an operation
+                // or a return; a reach probe is a body's (`reach_probe`).
+                _ => {
                     if is_return(other.mutator) {
                         link.probe = Some(site.clone());
                     }
                 }
-                ProbeKind::Reach => {}
             }
         }
         sites.insert(
@@ -1585,7 +1586,20 @@ mod tests {
         mutant.probe = None;
         let mut deferred = mutant.clone();
         deferred.deferred = Some(body);
-        let mutants = [mutant.clone(), deferred, mutant.clone()];
+        // Outside the body: before it, and ending past it.
+        let mut before = mutant.clone();
+        before.range = (0, 3);
+        let mut past = mutant.clone();
+        past.range = (18, 21);
+        let mutants = [
+            mutant.clone(),
+            deferred,
+            mutant.clone(),
+            mutant.clone(),
+            mutant.clone(),
+            before,
+            past,
+        ];
         let mut listed = vec![
             candidate(&mutants[0], &[]),
             candidate(&mutants[1], &[]),
@@ -1593,6 +1607,17 @@ mod tests {
                 statement: Some("p".into()),
                 ..candidate(&mutants[2], &[])
             },
+            // Placed already by its function, or by a compare's probe.
+            CandidateMutant {
+                function: Some("f".into()),
+                ..candidate(&mutants[3], &[])
+            },
+            CandidateMutant {
+                compare: Some("c".into()),
+                ..candidate(&mutants[4], &[])
+            },
+            candidate(&mutants[5], &[]),
+            candidate(&mutants[6], &[]),
         ];
         let mut next_probe = 0;
         let (edits, sites) = probe_edits(
@@ -1608,10 +1633,9 @@ mod tests {
         assert_eq!(site.kind, crate::jvm_mutants::ProbeKind::Reach);
         assert!(site.site.ends_with("#reach"), "{}", site.site);
         assert_eq!(listed[0].probe.as_ref(), Some(&site.site));
-        assert_eq!(
-            (listed[1].probe.as_ref(), listed[2].probe.as_ref()),
-            (None, None)
-        );
+        for (at, link) in listed.iter().enumerate().skip(1) {
+            assert_eq!(link.probe, None, "mutant {at}");
+        }
         assert_eq!(
             crate::jvm_instrumenter::rewrite_plain(source, &edits),
             "fun f(x: Int) = kotlin.run { com.supercorp.supercov.Supercov.wreach(1); g(x) }\n"
@@ -1625,6 +1649,11 @@ mod tests {
             &[body],
             &mut next_probe,
         );
+        assert!(edits.is_empty() && sites.is_empty());
+        assert_eq!(next_probe, 1);
+        // A body in a file with no mutants: nothing to place, no probe.
+        let (edits, sites) =
+            probe_edits("src/A.kt", source, &[], &mut [], &[body], &mut next_probe);
         assert!(edits.is_empty() && sites.is_empty());
         assert_eq!(next_probe, 1);
         assert_eq!(

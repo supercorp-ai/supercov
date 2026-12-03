@@ -3101,6 +3101,67 @@ mod tests {
         ends_a_group_orphaned_as_its_command_ends("0.3");
     }
 
+    /// A process left in the command's own group without its marker (it
+    /// cleared its environment) and deaf to SIGTERM: nothing is marked, but
+    /// the group is not empty, so the command's end waits out the grace and
+    /// then kills the group, the process with it.
+    #[cfg(unix)]
+    #[test]
+    fn an_unmarked_process_left_in_the_command_s_group_is_killed_at_the_grace_s_end() {
+        let root = std::env::temp_dir().join(format!(
+            "supercov-unmarked-left-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let pid_file = root.join("pid");
+        let spec = CommandSpec {
+            program: "/bin/sh".into(),
+            arguments: vec![
+                "-c".into(),
+                format!(
+                    "for name in $(env | sed -n 's/^\\(SUPERCOV_SUPERVISED_[^=]*\\)=.*/\\1/p'); do unset \"$name\"; done; perl -e '$SIG{{TERM}} = \"IGNORE\"; open(my $f, \">\", \"{}\"); print $f $$; close($f); sleep 30' & trap 'exit 0' TERM; while :; do sleep 0.1; done",
+                    pid_file.display(),
+                )
+                .into(),
+            ],
+            cwd: root.clone(),
+            environment: None,
+            captured_output: None,
+            keep_failed_output: false,
+            console: None,
+        };
+        let options = SupervisionOptions {
+            diagnostic_interval: Duration::from_secs(60),
+            timeout: Some(Duration::from_millis(500)),
+            termination_grace: Duration::from_millis(1_000),
+        };
+        let result = supervise_command(&spec, options, &mut Vec::new()).unwrap();
+        assert!(result.timed_out);
+        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        assert!(!pid.trim().is_empty(), "the unmarked process never started");
+        let state = || {
+            let out = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(state().is_empty() || state().starts_with('Z')) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let left = state();
+        assert!(
+            left.is_empty() || left.starts_with('Z'),
+            "still running: {left}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     fn ends_a_group_orphaned_as_its_command_ends(moves_after: &str) {
         let root = std::env::temp_dir().join(format!(

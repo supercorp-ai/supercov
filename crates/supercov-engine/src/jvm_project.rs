@@ -394,6 +394,18 @@ pub fn prepare_jvm_project(
     root: &Path,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
 ) -> Result<PreparedJvmProject, String> {
+    // A run that lists its mutants places a value probe at each mutant that
+    // can take one, and keeps the list.
+    let listing = std::env::var("SUPERCOV_MUTANTS").is_ok_and(|value| value == "1");
+    prepare_listing(root, roots, listing)
+}
+
+/// [`prepare_jvm_project`], listing the mutants where `listing`.
+fn prepare_listing(
+    root: &Path,
+    roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
+    listing: bool,
+) -> Result<PreparedJvmProject, String> {
     let mut files = discover_jvm_files(root)?;
     if let Some(roots) = roots {
         roots.narrow(
@@ -425,9 +437,6 @@ pub fn prepare_jvm_project(
     let mut unparseable = Vec::new();
     let mut next_probe = 0_u64;
     let mut next_decision = 0_u32;
-    // A run that lists its mutants places a value probe at each mutant that
-    // can take one, and keeps the list.
-    let listing = std::env::var("SUPERCOV_MUTANTS").is_ok_and(|value| value == "1");
     let index = listing.then(|| {
         let sources = files
             .sources
@@ -965,6 +974,57 @@ mod tests {
                 "{fault}"
             );
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A run that lists its mutants gives a Kotlin expression body whose
+    /// mutants nothing else places a reach probe, `kotlin.run`; a Java
+    /// file has no expression bodies, and none of its mutants takes one.
+    #[test]
+    fn a_listing_run_probes_a_kotlin_expression_body() {
+        let root = fixture("kotlin-reach");
+        write(
+            &root,
+            "build.gradle.kts",
+            "plugins { kotlin(\"jvm\") version \"2.0.0\" }\n",
+        );
+        write(
+            &root,
+            "src/main/kotlin/app/Twice.kt",
+            // Its return mutants end in braced branches, where no value
+            // probe goes: they take the body's reach probe.
+            "package app\n\nfun pick(b: Boolean) = if (b) { 1 } else { 2 }\n",
+        );
+        write(
+            &root,
+            "src/main/java/app/Half.java",
+            "package app;\n\nclass Half { static int half(int n) { return n / 2; } }\n",
+        );
+        let project = prepare_listing(&root, None, true).unwrap();
+        let rewritten = |file: &str| {
+            project
+                .instrumented
+                .iter()
+                .find(|(path, _)| path == file)
+                .map(|(_, text)| text.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            rewritten("src/main/kotlin/app/Twice.kt").contains("kotlin.run {"),
+            "{}",
+            rewritten("src/main/kotlin/app/Twice.kt")
+        );
+        assert!(!rewritten("src/main/java/app/Half.java").contains("kotlin.run"));
+        let listed = project.mutants.expect("a listing run keeps its mutants");
+        assert!(listed["src/main/kotlin/app/Twice.kt"].iter().any(|mutant| {
+            mutant
+                .probe
+                .as_deref()
+                .is_some_and(|probe| probe.ends_with("#reach"))
+        }));
+        // Not listing: no mutants, no reach probe.
+        let plain = prepare_listing(&root, None, false).unwrap();
+        assert!(plain.mutants.is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

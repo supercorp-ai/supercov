@@ -1165,7 +1165,6 @@ struct Class {
     lambdas: usize,
 }
 
-/// Enumerates one file's mutants.
 /// The expression bodies of a Kotlin file's functions and getters
 /// (`fun f() = e`, `get() = e`), where a reach probe goes
 /// (`jvm_strong::probe_edits`): no statement point is in one. Not a
@@ -1174,7 +1173,11 @@ struct Class {
 pub fn kotlin_expression_bodies(tree: &tree_sitter::Tree, source: &str) -> Vec<Range> {
     let mut found = Vec::new();
     let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
+    // The root first: the stack is never empty until every node is read.
+    loop {
+        let Some(node) = stack.pop() else {
+            break;
+        };
         stack.extend(named_children(node));
         if node.kind() != "function_body" {
             continue;
@@ -1200,6 +1203,7 @@ pub fn kotlin_expression_bodies(tree: &tree_sitter::Tree, source: &str) -> Vec<R
     found
 }
 
+/// Enumerates one file's mutants.
 pub fn enumerate(
     source: &str,
     tree: &tree_sitter::Tree,

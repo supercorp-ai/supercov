@@ -339,6 +339,43 @@ fn every_fixture_mutant_has_a_switch_and_the_switched_file_parses_on_its_lines()
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A method defined under a modifier (`def two ... end if cond`) sits in a
+/// statement that starts with it and ends past it: that statement holds the
+/// method's mutants, but they are linked to the statement inside the method.
+#[test]
+fn a_mutant_of_a_method_under_a_modifier_takes_the_statement_inside_it() {
+    use crate::coverage_analysis::PointKind;
+    let source = b"def two\n  2\nend if defined?(Integer)\n";
+    let mut next = 0;
+    let obligations =
+        crate::ruby_instrumenter::build_ruby_obligations_with("a.rb", source, &mut next, true)
+            .unwrap();
+    let statement_at = |want: &[u8]| {
+        obligations
+            .point_spans
+            .iter()
+            .find(|(_, (kind, from, to))| {
+                *kind == PointKind::Statement && &source[*from..*to] == want
+            })
+            .map(|(id, _)| id.clone())
+    };
+    let inner = statement_at(b"2").expect("the method's statement is a point");
+    let outer = statement_at(b"def two\n  2\nend if defined?(Integer)");
+    let listed = candidates("a.rb", source, &obligations);
+    let literal = listed
+        .iter()
+        .filter(|mutant| mutant.start.0 == 2)
+        .collect::<Vec<_>>();
+    assert!(!literal.is_empty(), "{listed:?}");
+    for mutant in literal {
+        assert_eq!(
+            mutant.statement.as_ref(),
+            Some(&inner),
+            "{mutant:?} (outer {outer:?})"
+        );
+    }
+}
+
 /// Each mutant a value probe computes is linked to its kind at the probe's
 /// site, and only where the probe records that kind.
 #[test]
