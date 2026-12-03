@@ -31498,6 +31498,56 @@ fn ruby_value_probes_tell_which_mutants_no_test_infects() {
     }
 }
 
+/// A Ruby test the measured run skipped still runs in the strong pass, as a
+/// Go or Python one does: it asserts before it skips, and a mutant that
+/// changes what it asserts makes it fail. It was the mutant's only test, and
+/// the plan called the mutant survived without running it.
+#[cfg(unix)]
+#[test]
+fn a_ruby_test_the_run_skipped_can_kill_a_mutant() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-strong-skipped");
+    project.write(
+        "lib/half.rb",
+        "class Half\n  def of(n)\n    n / 2\n  end\nend\n",
+    );
+    project.write(
+        "test/half_test.rb",
+        "require 'minitest/autorun'\nrequire 'half'\n\nclass HalfTest < Minitest::Test\n  def test_half\n    assert_equal 4, Half.new.of(8)\n    skip 'not yet'\n  end\nend\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+        .supercov(&["--", ruby.as_str(), "-Ilib", "test/half_test.rb"])
+        .succeeds();
+    let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+    let said = ran.stderr();
+    assert_eq!(ran.code(), 0, "{}\n{said}", ran.stdout());
+    let strong = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "500"])
+        .json();
+    let mutants = strong["data"]["mutants"].as_array().unwrap();
+    // `n / 2` made `n * 2`: 16, not 4, before the skip.
+    let times = mutants
+        .iter()
+        .find(|mutant| {
+            mutant["span"]["start"][0] == 3
+                && mutant["replacement"]
+                    .as_str()
+                    .is_some_and(|text| text.contains('*'))
+        })
+        .unwrap_or_else(|| panic!("{strong}"));
+    assert_eq!(times["strong"]["status"], "killed", "{times}\n{said}");
+    for mutant in mutants {
+        assert_ne!(
+            mutant["strong"]["reason"], "no-passing-candidate",
+            "{mutant}\n{said}"
+        );
+    }
+}
+
 /// A mutant no statement inside its method holds (a whole body, a default
 /// argument) runs against the tests that called the method. It was linked to
 /// the method's `def`, a statement that ran once, as the file loaded, in no
