@@ -22,7 +22,7 @@ npx supercov -- mvn test
 | TypeScript | Available | `npx supercov -- npm test` | StrykerJS 10.1.1's mutants |
 | Rust | Available | `npx supercov -- cargo test` | cargo-mutants 27.1.0's mutants |
 | Python | Available | `npx supercov -- pytest` | mutmut 3.8.1's mutants (Linux and macOS) |
-| Ruby | Available | `npx supercov -- rspec` | Preview: mutant 0.17.1's mutants |
+| Ruby | Available | `npx supercov -- rspec` | mutant 0.17.1's mutants |
 | Go | Available | `npx supercov -- go test ./...` | Gremlins 0.6.0's mutants |
 | Java | Available | `npx supercov -- mvn test` | PIT 1.17.1's mutants |
 | Kotlin | Available | `npx supercov -- ./gradlew test` | PIT 1.17.1's mutants |
@@ -37,9 +37,9 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 `npx supercov mutants -- <test command>` lists the mutants the language's
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
-that reach them. JavaScript, TypeScript, Rust, Java, Kotlin and Python are
-fully supported (Python's strong pass on Linux and macOS); Go and Ruby are
-in preview, each validated against its tool on public projects. The
+that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go and
+Ruby are fully supported (Python's and Ruby's strong pass on Linux and
+macOS), each validated against its tool on public projects. The
 Mutation testing column of
 each runner table below says whether that runner's tests run against mutants.
 A runner without a strong driver still gets the mutants list and the weak
@@ -537,12 +537,12 @@ when you set it, list the Python directories as well.
 
 | Runner | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| RSpec | Exact example and before/example/after phase identity | Ruby 3.4 or newer for full measurement; run with `npx supercov -- rspec` or `bundle exec rspec` | Preview |
-| Minitest (including Minitest::Spec and ActiveSupport::TestCase) | Exact test and setup/test/teardown identity; skips recorded | `ruby -Itest ...`, `rake test`, `rails test` | Preview |
-| test-unit | Exact test and setup/test/teardown identity; omissions and pendings recorded | `ruby -Itest ...`, `rake test` | Preview (test-unit 3.7 verified) |
-| parallel_tests, Rails process workers | Exact per worker process | Workers inherit the run through `RUBYOPT`; verified on a Rails app with bootsnap, Zeitwerk and two forked workers | Preview, not verified |
-| Thread-parallel Minitest (`parallelize_me!`, `parallelize(with: :threads)`) | Probe observations exact per test; line, method and simple-branch observations made while phases overlapped go to the run, declared | | Preview, not verified |
-| Cucumber | Exact scenario identity (`features/x.feature:LINE`), hook steps as setup/teardown | `cucumber`, `bundle exec cucumber` | Preview (Cucumber 12 verified) |
+| RSpec | Exact example and before/example/after phase identity | Ruby 3.4 or newer for full measurement; run with `npx supercov -- rspec` or `bundle exec rspec` | Yes |
+| Minitest (including Minitest::Spec and ActiveSupport::TestCase) | Exact test and setup/test/teardown identity; skips recorded | `ruby -Itest ...`, `rake test`, `rails test` | Yes |
+| test-unit | Exact test and setup/test/teardown identity; omissions and pendings recorded | `ruby -Itest ...`, `rake test` | Yes (test-unit 3.7 verified) |
+| parallel_tests, Rails process workers | Exact per worker process | Workers inherit the run through `RUBYOPT`; verified on a Rails app with bootsnap, Zeitwerk and two forked workers | Not verified |
+| Thread-parallel Minitest (`parallelize_me!`, `parallelize(with: :threads)`) | Probe observations exact per test; line, method and simple-branch observations made while phases overlapped go to the run, declared | | Not verified |
+| Cucumber | Exact scenario identity (`features/x.feature:LINE`), hook steps as setup/teardown | `cucumber`, `bundle exec cucumber` | Yes (Cucumber 12 verified) |
 
 Every test is credited with every line it runs: each statement of an
 instrumented file carries a probe. Code Supercov cannot instrument -- a file
@@ -560,7 +560,7 @@ stay unchanged. RSpec, Minitest and test-unit assertions can identify execution
 before a passing assertion. That timing evidence alone does not show which
 values the assertion checks.
 
-Mutation testing of Ruby is in preview: `supercov mutants` lists a Ruby run's
+Mutation testing of Ruby: `supercov mutants` lists a Ruby run's
 mutants as the mutant gem (0.17.1, its light operators) makes them for every
 method, and runs them under RSpec, Minitest, test-unit and Cucumber, one fork
 of the loaded suite per mutant (`supercov runs latest mutants test` runs them

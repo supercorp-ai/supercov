@@ -17,13 +17,11 @@ counts and verdicts can be compared with that tool's:
 | Rust | cargo-mutants 27.1.0 | Full, under `cargo test` (libtest and doctests) and cargo-nextest |
 | Java, Kotlin | PIT 1.17.1, its default mutators | Full, under JUnit 5, JUnit 4, Kotest, Spock and TestNG, with Maven, Gradle and Ant |
 | Go | Gremlins 0.6.0, every mutator | Full, under `go test` |
-| Ruby | mutant 0.17.1, light operators | Preview |
+| Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
 
-A preview language works end to end and was validated against its tool on
-public projects (see [Compared with the established tools](#compared-with-the-established-tools)),
-but has been run on fewer projects than JavaScript and may change in a later
-release. On Windows,
-Python's and Ruby's mutants are listed and the weak report reads them, but
+Each language was validated against its tool on public projects (see
+[Compared with the established tools](#compared-with-the-established-tools)).
+On Windows, Python's and Ruby's mutants are listed and the weak report reads them, but
 the strong pass does not run them: their drivers fork the loaded suite, which
 Windows cannot, so each is counted "not run" under its runner.
 
@@ -565,7 +563,7 @@ no mutants shows none of this.
 | Rust | `cargo test` (libtest and doctests), cargo-nextest; wasm in Node, under WASI and in Chrome |
 | Java, Kotlin | JUnit 5, JUnit 4 (through Vintage and under Ant's `<junit>`), Kotest, Spock, TestNG; Maven, Gradle, Ant |
 | Go | `go test` |
-| Ruby (preview) | RSpec, Minitest, test-unit, Cucumber |
+| Ruby | RSpec, Minitest, test-unit, Cucumber |
 
 ### JavaScript and TypeScript
 
@@ -793,7 +791,7 @@ own.
 Limits: floating-point operations have no value probe. On Windows, the
 command's flags are read only from a `go test` the command names itself.
 
-### Ruby (preview)
+### Ruby
 
 The pass runs once the suite has loaded: one fork of the loaded process per
 mutant, its candidate tests in the suite's order, through RSpec's own
@@ -1053,20 +1051,22 @@ and a `//go:build ignore` file Gremlins mutates and `go test ./...` never
 builds, time-dependent kills of clock arithmetic, and a flaky Example; none is
 a soundness violation.
 
-### Ruby (preview), against mutant 0.17.1
+### Ruby, against mutant 0.17.1
 
-On 16-CPU Linux machines (AWS c8a and m8a.4xlarge, Ruby 3.4.13, 16 jobs for
-both tools), 2026-11-22, mutant with every test a candidate for every subject:
+On GitHub's `ubuntu-24.04` runners (4 CPUs, Ruby 3.4, 4 jobs for both
+tools), 2026-12-03, mutant with every test a candidate for every subject
+(`.github/workflows/mutation-ruby.yml`):
 
 | Project | mutant's mutants | Joined | Disagreements | mutant | Supercov measure + strong |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| dry-inflector 1.3.1 (RSpec) | 2,061 | 2,061 | 0 | 30.6 s | 1.6 + 17.8 s |
-| dotenv 3.2.0 (RSpec) | 1,345 | 1,345 | 0 | 21.0 s | 1.0 + 18.2 s |
-| erubi 1.13.1 (Minitest) | 1,571 | 1,571 | 0 | 14.2 s | 0.4 + 1.5 s |
+| dry-inflector 1.3.1 (RSpec) | 2,061 | 2,061 | 0 | 274.6 s | 2.9 + 181.1 s |
+| dotenv 3.2.0 (RSpec) | 1,345 | 1,345 | 0 | 159.0 s | 1.3 + 146.4 s |
+| erubi 1.13.1 (Minitest) | 1,571 | 1,571 | 0 | 35.4 s | 0.5 + 5.3 s |
 
 mutant has no test-unit or Cucumber integration; on ostruct 0.6.3 (test-unit,
-824 mutants run) and json_test_data 1.2.0 (Cucumber, 1,313) every mutant the
-pass ran was run again by hand with the whole suite, with no disagreement.
+824 mutants run) and json_test_data 1.2.0 (Cucumber, 1,313, checked in eight
+shares, one a runner) every mutant the pass ran was run again by hand with
+the whole suite, with no disagreement.
 
 ## Cost, and turning it off
 
