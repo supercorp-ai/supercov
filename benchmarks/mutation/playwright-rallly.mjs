@@ -53,9 +53,8 @@ export default {
   workers: 1,
   retries: 0,
   reporter: [['list']],
-  // A failed test's trace (its page errors, console and network) where
-  // the benchmark collects it, whichever copy of the project ran it.
-  outputDir: ${JSON.stringify(join(out, "test-results"))},
+  // A failed test's trace (its page errors, console and network), which
+  // the benchmark collects from the project and the pass's copies.
   use: { ...base.use, trace: 'retain-on-failure' },
   webServer: {
     ...base.webServer,
