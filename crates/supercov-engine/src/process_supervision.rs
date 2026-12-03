@@ -1840,51 +1840,93 @@ fn supervision_marker() -> String {
     format!("SUPERCOV_SUPERVISED_{}_{next}", std::process::id())
 }
 
-/// The process groups apart from `own` (and this process's) of every
-/// process started with `marker` in its environment.
+/// The live processes started with `marker` in their environment (a
+/// zombie has ended: only its parent's wait is left of it), with the
+/// process group each is in now.
 #[cfg(unix)]
-fn marked_groups(marker: &str, own: i32) -> std::collections::BTreeSet<i32> {
-    use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
+fn marked_processes(marker: &str) -> Vec<(i32, i32)> {
+    use sysinfo::{ProcessRefreshKind, ProcessStatus, RefreshKind, System, UpdateKind};
     let set = format!("{marker}=");
     let system = System::new_with_specifics(
         RefreshKind::nothing()
             .with_processes(ProcessRefreshKind::nothing().with_environ(UpdateKind::Always)),
     );
-    let marked = system
+    system
         .processes()
         .iter()
         .filter(|(_, process)| {
-            process
-                .environ()
-                .iter()
-                .any(|variable| variable.as_encoded_bytes().starts_with(set.as_bytes()))
+            process.status() != ProcessStatus::Zombie
+                && process
+                    .environ()
+                    .iter()
+                    .any(|variable| variable.as_encoded_bytes().starts_with(set.as_bytes()))
         })
-        .map(|(pid, _)| ProcessSnapshot {
-            pid: pid.as_u32(),
-            parent_pid: 0,
-            state: None,
-            cpu_tenths: None,
-            executable: String::new(),
+        // SAFETY: `getpgid` takes no pointer; of a process gone since the
+        // list was read it fails (-1), and the process is left out.
+        .map(|(pid, _)| {
+            (pid.as_u32() as i32, unsafe {
+                libc::getpgid(pid.as_u32() as i32)
+            })
         })
-        .collect::<Vec<_>>();
-    groups_apart(&marked, own)
+        .filter(|(_, group)| *group > 0)
+        .collect()
 }
 
-/// Waits until `deadline` for `groups`, told to end, to be gone, and then
-/// ends what is left of them with SIGKILL. A command that ended at once on
-/// its signal returned before them: a stopped Playwright pass's web server,
-/// whose process handles the signal (Supercov's own runtime in it writes
-/// what it measured first), outlived the pass on a loaded machine, and the
-/// next pass found its port "already used".
+/// Ends what is left of a command told to end that has ended: every
+/// process started with `marker` in its environment, in whatever group it
+/// is in by now, and `groups`, the groups apart from the command already
+/// told. A group not told yet is sent `signal` as it is found; a process
+/// that moves to a group of its own after a look is found at the next.
+/// Whatever is left at `deadline` is ended with SIGKILL. A command that
+/// ended at once on its signal returned before them: a stopped Playwright
+/// pass's web server, whose process handles the signal (Supercov's own
+/// runtime in it writes what it measured first), outlived the pass on a
+/// loaded machine, and the next pass found its port "already used"; a
+/// server started as the command ended, still in the command's group at
+/// one look and in its own the moment after, outlived it too.
 #[cfg(unix)]
-fn end_groups(groups: &std::collections::BTreeSet<i32>, deadline: Instant) {
-    // SAFETY: signal 0 sends nothing; it asks whether the group has a member.
-    let alive = |group: &&i32| unsafe { libc::kill(-**group, 0) } == 0;
-    while groups.iter().any(|group| alive(&group)) && Instant::now() < deadline {
-        thread::sleep(POLL_INTERVAL);
+fn end_marked(
+    marker: &str,
+    own: i32,
+    mut groups: std::collections::BTreeSet<i32>,
+    signal: i32,
+    deadline: Instant,
+) {
+    // SAFETY: neither call takes a pointer. Signal 0 sends nothing; it
+    // asks whether the group has a member.
+    let ours = unsafe { libc::getpgrp() };
+    let alive = |group: &i32| unsafe { libc::kill(-*group, 0) } == 0;
+    // The command's own group was told as the command was.
+    groups.insert(own);
+    loop {
+        let marked: Vec<(i32, i32)> = marked_processes(marker)
+            .into_iter()
+            .filter(|(_, group)| *group != ours)
+            .collect();
+        let fresh = marked
+            .iter()
+            .map(|(_, group)| *group)
+            .filter(|group| !groups.contains(group))
+            .collect();
+        signal_groups(&fresh, signal);
+        groups.extend(fresh);
+        if marked.is_empty() && !groups.iter().any(alive) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let left = groups.iter().copied().filter(alive).collect();
+            signal_groups(&left, libc::SIGKILL);
+            for (pid, _) in marked {
+                // SAFETY: as `signal_process_group`; a process gone since
+                // is no error.
+                let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            return;
+        }
+        thread::sleep(
+            DETACHED_RESCAN_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-    let left = groups.iter().filter(alive).copied().collect();
-    signal_groups(&left, libc::SIGKILL);
 }
 
 /// Sends `signal` to each of `groups`.
@@ -2084,16 +2126,13 @@ impl ProcessSupervisor {
                 // group whose parent died as it made it, no descendant of
                 // the command any more by the time it was looked for.
                 if let Some((terminated_at, signal)) = termination {
-                    let orphaned = marked_groups(marker, child.id() as i32)
-                        .into_iter()
-                        .filter(|group| !detached.contains(group))
-                        .collect();
-                    signal_groups(
-                        &orphaned,
+                    end_marked(
+                        marker,
+                        child.id() as i32,
+                        std::mem::take(&mut detached),
                         signal.map_or(libc::SIGTERM, ForwardedSignal::raw),
+                        terminated_at + options.termination_grace,
                     );
-                    detached.extend(orphaned);
-                    end_groups(&detached, terminated_at + options.termination_grace);
                 }
                 let (status, signal) = exit_parts(status);
                 // With the terminal lent, Ctrl-C went to the command alone.
@@ -3050,6 +3089,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_group_orphaned_as_its_command_ends_is_ended_too() {
+        ends_a_group_orphaned_as_its_command_ends("0");
+    }
+
+    /// As above, with the orphan still in the command's own group when the
+    /// command's end is seen, and in a group of its own only after: a look
+    /// once, as the command ended, missed it (Linux CI, now and then).
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_leaves_the_group_after_its_command_ends_is_ended_too() {
+        ends_a_group_orphaned_as_its_command_ends("0.3");
+    }
+
+    #[cfg(unix)]
+    fn ends_a_group_orphaned_as_its_command_ends(moves_after: &str) {
         let root = std::env::temp_dir().join(format!(
             "supercov-detached-orphan-{}-{}",
             std::process::id(),
@@ -3065,8 +3118,9 @@ mod tests {
             arguments: vec![
                 "-c".into(),
                 format!(
-                    "trap \"perl -e 'setpgrp(0, 0); \\$SIG{{TERM}} = \\\"IGNORE\\\"; open(my \\$f, \\\">\\\", \\\"{}\\\"); print \\$f \\$\\$; close(\\$f); sleep 30' & exit 0\" TERM; while :; do sleep 0.1; done",
-                    pid_file.display()
+                    "trap \"perl -e '\\$SIG{{TERM}} = \\\"IGNORE\\\"; open(my \\$f, \\\">\\\", \\\"{}\\\"); print \\$f \\$\\$; close(\\$f); select(undef, undef, undef, {moves_after}); setpgrp(0, 0); sleep 30' & exit 0\" TERM; while :; do sleep 0.1; done",
+                    pid_file.display(),
+                    moves_after = moves_after,
                 )
                 .into(),
             ],
@@ -3083,12 +3137,16 @@ mod tests {
         };
         let result = supervise_command(&spec, options, &mut Vec::new()).unwrap();
         assert!(result.timed_out);
-        // The orphan writes its pid as it starts, after the command ended.
+        // The orphan writes its pid as it starts, after the command ended
+        // and before it leaves the command's group: a process ended before
+        // it said who it is would pass with nothing checked.
+        let read = || std::fs::read_to_string(&pid_file).unwrap_or_default();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !pid_file.exists() && Instant::now() < deadline {
+        while read().trim().is_empty() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        let pid = read();
+        assert!(!pid.trim().is_empty(), "the orphan never started");
         // Gone, or a zombie no one has reaped yet.
         let alive = || {
             let state = Command::new("ps")
