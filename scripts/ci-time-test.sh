@@ -14,13 +14,20 @@ for argument in "$@"; do
 done
 [ -n "$name" ] && [ -n "${TEST_SECONDS:-}" ] || exec "$@"
 # Its seconds and the processor seconds it and its children used: tests run
-# side by side, so what one costs a slice is the latter.
+# side by side, so what one costs a slice is the latter. Then when it started
+# and ended (epoch seconds): a test that took minutes of wall time on seconds
+# of processor time waited on something, and what else of its slice ran then
+# says what (three gates each waited over three minutes beside a twelve-minute
+# Worker build on 2026-12-03, and the seconds alone could not say why).
 TIMEFORMAT='%R %U %S'
 report=$(mktemp)
+started=$(date +%s.%N)
 { time "$@" 2>&3; } 3>&2 2>"$report"
 status=$?
+ended=$(date +%s.%N)
 read -r real user system < "$report"
 rm -f "$report"
 awk -v name="$name" -v real="$real" -v cpu="$(awk -v u="$user" -v s="$system" 'BEGIN { print u + s }')" \
-  'BEGIN { printf "%s\t%.1f\t%.1f\n", name, real, cpu }' >> "$TEST_SECONDS"
+  -v started="$started" -v ended="$ended" \
+  'BEGIN { printf "%s\t%.1f\t%.1f\t%.1f\t%.1f\n", name, real, cpu, started, ended }' >> "$TEST_SECONDS"
 exit $status
