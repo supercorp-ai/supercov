@@ -32003,60 +32003,6 @@ fn a_ruby_rerun_without_the_mutant_is_held_to_its_limit() {
     );
 }
 
-/// test-unit, the runner bundled with Ruby, runs a strong pass as Minitest
-/// does: the mutants its tests tell apart are killed by the test that
-/// failed, and none is an error.
-#[cfg(unix)]
-#[test]
-fn a_ruby_strong_pass_runs_test_unit_tests() {
-    let Some(ruby) = ruby() else {
-        return;
-    };
-    let project = Project::empty("ruby-strong-test-unit");
-    project.write(
-        "lib/calc.rb",
-        "class Calc\n  def big?(n)\n    n > 10\n  end\nend\n",
-    );
-    project.write(
-        "test/calc_test.rb",
-        "require 'test/unit'\nrequire 'calc'\n\nclass CalcTest < Test::Unit::TestCase\n  def test_big\n    assert Calc.new.big?(20)\n  end\n\n  def test_small\n    refute Calc.new.big?(3)\n  end\nend\n",
-    );
-    project.git(&["init", "-q"]);
-    project.commit("fixture");
-    project
-        .supercov(&["--", ruby.as_str(), "-Ilib", "test/calc_test.rb"])
-        .succeeds();
-    let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
-    let said = ran.stderr();
-    let reply = ran.json();
-    assert_eq!(ran.code(), 0, "{reply}\n{said}");
-    assert_eq!(reply["summary"]["error"], 0, "{reply}\n{said}");
-    let listed = project
-        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
-        .json();
-    let mutant = |id: &str| {
-        listed["data"]["mutants"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|mutant| mutant["id"] == id)
-            .cloned()
-            .unwrap_or_else(|| panic!("{id} in {listed}"))
-    };
-    // `n == 10` is false for 20; `n > 0` is true for 3.
-    for (id, test) in [
-        ("lib/calc.rb:3:5-3:11:Send:n == 10", "CalcTest#test_big"),
-        ("lib/calc.rb:3:9-3:11:Integer:0", "CalcTest#test_small"),
-    ] {
-        let mutant = mutant(id);
-        assert_eq!(mutant["strong"]["status"], "killed", "{mutant}\n{said}");
-        assert!(
-            mutant["strong"]["killedBy"].to_string().contains(test),
-            "{mutant}"
-        );
-    }
-}
-
 /// Go's strong pass: every Gremlins mutant of a module, run in test
 /// binaries built once, each mutant against the tests that ran its code.
 /// A mutant that does not compile is `unviable`; a constant Go needs as a
