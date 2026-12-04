@@ -372,8 +372,8 @@ function requestLifetime(request, response) {
   const answer = () => queueMicrotask(() => {
     lifetime.answered = true;
   });
-  for (const event of ["finish", "close"])
-    response.once(event, answer);
+  response.once("finish", answer);
+  response.once("close", answer);
   return lifetime;
 }
 function probeV2ContextKey(context) {
@@ -1620,6 +1620,9 @@ function enqueueScopedLine(target, line) {
 }
 // A first hit, written as appendServer writes `{ type: "hit", id, timestampMs,
 // phaseId }`: the same line, byte for byte.
+// The end of a first hit's line, for the phase the last one was in: a test's
+// first hits come in runs of one phase.
+var hitLinePhase = { phaseId: void 0, tail: "" };
 function appendServerHit(id, timestampMs, phaseId, context) {
   const target = scopedRecordTarget(phaseId, context);
   if (target === void 0) {
@@ -1629,7 +1632,12 @@ function appendServerHit(id, timestampMs, phaseId, context) {
   const ids = persistedHitsOf(persistedOf(target.scope), phaseId);
   if (builtinSetHas.call(ids, id))
     return;
-  enqueueScopedLine(target, `{"type":"hit","id":${JSON.stringify(id)},"timestampMs":${JSON.stringify(timestampMs)},"phaseId":${JSON.stringify(phaseId)}}\n`);
+  if (phaseId !== hitLinePhase.phaseId)
+    hitLinePhase = { phaseId, tail: `,"phaseId":${JSON.stringify(phaseId)}}\n` };
+  // A finite number is written as JSON writes it; anything else a mocked
+  // Date.now gives goes through JSON as before.
+  const time = typeof timestampMs === "number" && isFinite(timestampMs) ? timestampMs : JSON.stringify(timestampMs);
+  enqueueScopedLine(target, `{"type":"hit","id":${JSON.stringify(id)},"timestampMs":${time}${hitLinePhase.tail}`);
   builtinSetAdd.call(ids, id);
 }
 // A decision's vector, as appendServer writes it: the record's own keys, in
@@ -2293,8 +2301,18 @@ const patchedEmitterInstances = runtimeGlobal.__SUPERCOV_EMITTER_PATCHED_INSTANC
 // them alone (`tests affected`, `merge`). Its CommonJS modules are noted
 // here, once each, as requests come; the loader notes its ES modules.
 var supportNoted = { served: new Set(), modules: new Set(), lastUnscoped: 0 };
+// The file and the project root, read once per environment object, as
+// SUPERCOV_CONTEXT is: register.mjs sets the file as the process starts, and
+// each read of process.env is an interceptor's call, two on every request.
+var supportEnvironment = { env: void 0, file: void 0, root: void 0 };
+var supportModuleBuiltin;
 function noteSupport(scope) {
-  const file = typeof process !== "undefined" && process.env ? process.env.__SUPERCOV_SUPPORT_FILE : void 0;
+  const env = typeof process !== "undefined" ? process.env : void 0;
+  if (!env)
+    return;
+  if (env !== supportEnvironment.env)
+    supportEnvironment = { env, file: env.__SUPERCOV_SUPPORT_FILE, root: env.SUPERCOV_PROJECT_ROOT };
+  const file = supportEnvironment.file;
   if (!file)
     return;
   const fs = getFs();
@@ -2314,9 +2332,11 @@ function noteSupport(scope) {
     }
   }
   try {
-    const moduleBuiltin = typeof process.getBuiltinModule === "function" ? process.getBuiltinModule("node:module") : void 0;
+    if (supportModuleBuiltin === void 0 && typeof process.getBuiltinModule === "function")
+      supportModuleBuiltin = process.getBuiltinModule("node:module");
+    const moduleBuiltin = supportModuleBuiltin;
     const cache = moduleBuiltin && moduleBuiltin._cache;
-    const root = process.env.SUPERCOV_PROJECT_ROOT;
+    const root = supportEnvironment.root;
     // The in-thread module hooks count every load (resolve-loader.mjs): a
     // cache nothing was loaded into since the last request holds nothing
     // new. Listing a Next server's thousands of keys on every request was
