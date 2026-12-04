@@ -104,7 +104,7 @@ jobs:
         # The tests in parts that take about as long, dealt by the seconds
         # each took in main's newest Self Coverage run (scripts/ci-affected.mjs
         # nextest): the affected ones in as many parts as keep each to a few
-        # minutes, or every test in three. Split by a hash of their names,
+        # minutes, or every test in five. Split by a hash of their names,
         # the affected tests' one part took fifteen minutes and a half of
         # every test eighteen, the other half eight.
         part: ${{ fromJSON(needs.plan.outputs.jobs).check.matrix.part }}
