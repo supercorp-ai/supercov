@@ -6404,6 +6404,38 @@ mod tests {
                 whole.view_of(which)
             );
         }
+        // What fails the views fails the one view: no evidence, or an event
+        // of no kind the analysis knows.
+        let mut none = request.clone();
+        none.raw_results.clear();
+        assert!(matches!(
+            analyze_coverage_view(&none, crate::coverage_index::CoverageViewId::All),
+            Err(ReportError::NoEvidence(_))
+        ));
+        let mut unknown = request.clone();
+        unknown.raw_results[0].phases = vec![CoveragePhase {
+            id: "a".into(),
+            kind: "action".into(),
+            operation: "a".into(),
+            source: None,
+            caused_by_phase_id: None,
+            started_at_ms: 0,
+            ended_at_ms: Some(10),
+            status: Some("passed".into()),
+            error: None,
+        }];
+        unknown.raw_results[0].runtime[0].events = vec![RuntimeEvent {
+            event_type: "logical".into(),
+            id: "hit".into(),
+            vector: None,
+            timestamp_ms: 1,
+            phase_id: Some("a".into()),
+            environment: "server".into(),
+        }];
+        assert!(matches!(
+            analyze_coverage_view(&unknown, crate::coverage_index::CoverageViewId::All),
+            Err(ReportError::InvalidEvent(kind)) if kind == "logical"
+        ));
         assert!(!report.filters.passed.points[0].covered);
         assert!(report.filters.passed.points[1].covered);
         assert!(!report.filters.passed.points[2].covered);
