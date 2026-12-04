@@ -26178,6 +26178,145 @@ fn a_module_level_value_s_mutants_run_against_the_tests_that_read_it() {
     assert!(killed >= 6, "{broad_context}");
 }
 
+/// A serial describe whose tests lean on one another, as a web app's often
+/// do: its `beforeAll` opens a page for a guest of its own, the first test
+/// makes the guest's one record (a second is refused: a limit, like a
+/// guest's one open poll), and the second removes it. Each copy of the
+/// describe is the whole describe, with a guest of its own and one mutant
+/// through both tests. Copies of one test alone shared the first copy's
+/// guest: the next copy of the first test met the guest's record already
+/// made, failed, and every mutant it ran was a false kill.
+#[cfg(unix)]
+#[test]
+fn a_serial_describe_runs_its_tests_together_with_one_mutant() {
+    let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules");
+    let available = std::process::Command::new("node")
+        .args(["--input-type=module", "-e", "import { chromium } from '@playwright/test'; import { existsSync } from 'node:fs'; process.exit(existsSync(chromium.executablePath()) ? 0 : 1)"])
+        .current_dir(modules.parent().unwrap())
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !available {
+        assert!(
+            std::env::var_os("SUPERCOV_REQUIRE_BROWSER").is_none(),
+            "Playwright and Chromium are required"
+        );
+        eprintln!("skipping: Playwright or Chromium is unavailable");
+        return;
+    }
+    let port = common::free_port();
+    let project = Project::empty("strong-playwright-serial-groups");
+    project.write(
+        "package.json",
+        r#"{ "name": "strong-playwright-serial-groups", "private": true, "type": "module" }"#,
+    );
+    std::os::unix::fs::symlink(
+        modules.canonicalize().unwrap(),
+        project.root.join("node_modules"),
+    )
+    .unwrap();
+    project.write(".gitignore", "node_modules\n.supercov\n");
+    project.write(
+        "support/server.js",
+        "import http from \"node:http\";\nimport * as app from \"../server/app.js\";\nhttp.createServer((request, response) => {\n  const url = new URL(request.url, \"http://local\");\n  const route = app[url.pathname.slice(1)];\n  if (typeof route !== \"function\") {\n    response.statusCode = 404;\n    return response.end(\"none\");\n  }\n  response.setHeader(\"content-type\", \"text/html\");\n  response.end(`<p id=\"out\">${route(url.searchParams.get(\"guest\"))}</p>`);\n}).listen(Number(process.env.PORT));\n",
+    );
+    project.write(
+        "server/app.js",
+        "const open = new Set();\nexport function create(guest) {\n  if (open.has(guest)) {\n    return \"limit\";\n  }\n  open.add(guest);\n  console.info(\"created for\", guest);\n  return \"created\";\n}\nexport function remove(guest) {\n  open.delete(guest);\n  return \"removed\";\n}\nexport function ready() {\n  return \"ready\";\n}\n",
+    );
+    project.write(
+        "playwright.config.js",
+        &format!(
+            "export default {{\n  testDir: \"tests\",\n  workers: 2,\n  fullyParallel: true,\n  reporter: \"line\",\n  use: {{ baseURL: \"http://127.0.0.1:{port}\" }},\n  webServer: {{ command: \"node support/server.js\", url: \"http://127.0.0.1:{port}/ready\", reuseExistingServer: false, timeout: 20000, env: {{ PORT: \"{port}\" }} }},\n}};\n"
+        ),
+    );
+    project.write(
+        "tests/records.spec.js",
+        concat!(
+            "import { test, expect } from \"@playwright/test\";\n",
+            "test.describe.serial(() => {\n",
+            "  let page;\n",
+            "  let guest;\n",
+            "  test.beforeAll(async ({ browser }) => {\n",
+            "    page = await browser.newPage();\n",
+            "    guest = Math.random().toString(36).slice(2);\n",
+            "  });\n",
+            "  test(\"makes the guest's one record\", async () => {\n",
+            "    await page.goto(`/create?guest=${guest}`);\n",
+            "    await expect(page.locator(\"#out\")).toHaveText(\"created\");\n",
+            "    await page.goto(`/create?guest=${guest}`);\n",
+            "    await expect(page.locator(\"#out\")).toHaveText(\"limit\");\n",
+            "  });\n",
+            "  test(\"removes it\", async () => {\n",
+            "    await page.goto(`/remove?guest=${guest}`);\n",
+            "    await expect(page.locator(\"#out\")).toHaveText(\"removed\");\n",
+            "    await page.goto(`/create?guest=${guest}`);\n",
+            "    await expect(page.locator(\"#out\")).toHaveText(\"created\");\n",
+            "  });\n",
+            "});\n",
+        ),
+    );
+    project.git(&["init", "-q"]);
+    project.commit("a serial describe");
+    let roots = ("SUPERCOV_SOURCE_ROOTS", "server");
+    project
+        .supercov_with(
+            &["--", "npx", "playwright", "test"],
+            &[roots, ("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let ran = project.supercov_with(&["runs", "latest", "mutants", "test", "--json"], &[roots]);
+    let said = ran.stderr();
+    let reply = ran.json();
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let mutants = listed["data"]["mutants"].as_array().unwrap();
+    let shown = mutants
+        .iter()
+        .map(|mutant| format!("{} {}", mutant["id"], mutant["strong"]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let context = format!("{reply}\n{shown}\n{said}");
+    let on = |line: u32| {
+        mutants
+            .iter()
+            .filter(|mutant| {
+                mutant["id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("server/app.js:{line}:"))
+            })
+            .map(|mutant| {
+                mutant["strong"]["status"]
+                    .as_str()
+                    .unwrap_or("none")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    // No copy met another copy's guest: nothing failed for it, and nothing
+    // was left undecided.
+    for mutant in mutants {
+        let status = mutant["strong"]["status"].as_str().unwrap_or("none");
+        assert!(!["timeout", "error"].contains(&status), "{context}");
+    }
+    // The log line no test reads lives; the limit, the record and the
+    // removal (judged by the second test, on the first test's record) are
+    // each killed.
+    let logged = on(7);
+    assert!(
+        !logged.is_empty() && logged.iter().all(|status| status == "survived"),
+        "{logged:?}\n{context}"
+    );
+    for line in [3, 4, 8, 10, 12] {
+        let found = on(line);
+        assert!(
+            !found.is_empty() && found.iter().all(|status| status == "killed"),
+            "{line}: {found:?}\n{context}"
+        );
+    }
+}
+
 /// `mutants test` over Playwright tests that reach the server without a
 /// page navigation: a request context the test makes itself, the page's
 /// own `request`, Node's `fetch` and `http`, a routed request

@@ -1211,6 +1211,13 @@ export function installCopies(baseTest) {
             return;
         const suite = this._currentSuite?.(location, "test()");
         const file = suite?._requireFile ?? location?.file;
+        // A serial describe's test is copied with its describe, whole.
+        if (declaringGroup) {
+            if (!declaringGroup.sealed)
+                declaringGroup.titles.push(title);
+            serialGroups.set(declarationKey(file, title), declaringGroup);
+            return;
+        }
         const copies = copiesOf(file, title);
         if (copies < 2)
             return;
@@ -1224,14 +1231,56 @@ export function installCopies(baseTest) {
         arrange(suite);
     };
     prototype._describe = function (type, location, ...rest) {
-        if (type === "serial" || type === "serial.only")
-            declaredSerial(location);
-        return describe.call(this, type === "serial" ? "default" : type === "serial.only" ? "only" : type, location, ...rest);
+        if (type !== "serial" && type !== "serial.only")
+            return describe.call(this, type, location, ...rest);
+        declaredSerial(location);
+        const callback = rest[rest.length - 1];
+        // One nested in a group is declared, and copied, with that group.
+        if (declaringGroup || typeof callback !== "function")
+            return describe.call(this, type, location, ...rest);
+        // Its tests may lean on what the ones before them left (a page from
+        // its `beforeAll`, a record the first test made): it is copied whole,
+        // its callback run again, so each copy has the state of its own, and
+        // runs in serial mode, one mutant through all of its tests
+        // (`groupClaim`). A copy of one of its tests alone met what other
+        // copies had left: on a web app's suite a copy of "create a new
+        // poll" found the guest's one open poll already taken, stalled on
+        // the dialog that said so, and was taken for a kill.
+        const group = { id: `${realFile(location?.file ?? "")}:${location?.line}:${location?.column}`, titles: [], sealed: false };
+        const parent = this._currentSuite?.(location, "describe()");
+        declaringGroup = group;
+        try {
+            describe.call(this, type, location, ...rest);
+        }
+        finally {
+            declaringGroup = undefined;
+        }
+        group.sealed = true;
+        const file = parent?._requireFile ?? location?.file;
+        // A copy for each mutant or control any of its tests may take.
+        const copies = 1 + group.titles.reduce((sum, title) => sum + copiesOf(file, title) - 1, 0);
+        group.copies = copies;
+        const cost = group.titles.reduce((sum, title) => sum + costOf(file, title), 0);
+        for (let copy = 1; copy < copies; copy++) {
+            declaringGroup = group;
+            try {
+                describe.call(this, type, location, copyTitle(copy), () => describe.call(this, type, location, ...rest));
+            }
+            finally {
+                declaringGroup = undefined;
+            }
+            const made = Array.isArray(parent?._entries) ? parent._entries[parent._entries.length - 1] : undefined;
+            if (made)
+                sweeps.set(made, { copy, cost });
+        }
+        arrange(parent);
     };
     prototype._configure = function (location, options) {
         if (options?.mode === "serial")
             declaredSerial(location);
-        return configure.call(this, location, options?.mode === "serial" ? { ...options, mode: "default" } : options);
+        // A serial group stays serial: its copies run each in order, and stop at a failure.
+        const asDefault = options?.mode === "serial" && !declaringGroup;
+        return configure.call(this, location, asDefault ? { ...options, mode: "default" } : options);
     };
     return true;
 }
@@ -1252,6 +1301,19 @@ function declaredSerial(location) {
 /** Whether this process loaded `file` (a real path) with a serial describe in it. */
 export function serialFile(file) {
     return Boolean(globalThis[SERIAL_FILES]?.has(realFile(file)));
+}
+
+/**
+ * The serial describes this process declared, each a group: an id (where it
+ * is declared), its tests' titles in order, and whether its first
+ * declaration is done. By each of its tests' declaration keys.
+ */
+const serialGroups = new Map();
+let declaringGroup;
+
+/** The serial group a test is declared in, if any. */
+export function groupOf(file, title) {
+    return file ? serialGroups.get(declarationKey(file, title)) : undefined;
 }
 
 let declaredCopies;
@@ -1313,9 +1375,10 @@ export function placeOf(test) {
 
 /** A title path without its copy's describe, and which copy it is: 0 for the test as declared. */
 export function withoutCopy(path) {
-    const at = path.length - 2;
+    // Around the test (a test's own copy), or around its serial describe.
+    const at = path.findLastIndex((title, index) => index < path.length - 1 && COPY_TITLE.test(title));
     const found = at >= 0 ? COPY_TITLE.exec(path[at]) : null;
-    return found ? { path: [...path.slice(0, at), path[at + 1]], copy: Number(found[1]) } : { path, copy: 0 };
+    return found ? { path: [...path.slice(0, at), ...path.slice(at + 1)], copy: Number(found[1]) } : { path, copy: 0 };
 }
 
 /** The test the plan names for a copy, as its invocation's reporter wrote it. */
@@ -1705,6 +1768,96 @@ function holdTimeout(testInfo, timeout) {
     };
 }
 
+/** What each copy of a serial group runs, by group and copy, as its first test to start took it. */
+const groupClaims = new Map();
+
+/**
+ * The tests of a serial group the round runs, in their declared order: their
+ * ids, from the titles the group declared in `file`.
+ */
+function membersOf(shape, group, file) {
+    group.members ??= group.titles
+        .map((title) => Object.keys(shape.tests).find((id) => shape.tests[id].title === title && realFile(shape.tests[id].file) === realFile(file)))
+        .filter(Boolean);
+    return group.members;
+}
+
+/**
+ * What a copy of a serial group runs, decided once, by its first test to
+ * start, for every test of the copy: `skip` (nothing left for it, or one of
+ * its tests cannot be trusted here), a `control` (a kill or a cold failure
+ * of one of its tests waits for one: the whole group runs without a mutant,
+ * as the test ran with its predecessors' state), or one mutant (from its
+ * tests' queues, in their order), which each of its tests runs with: in a
+ * run of the mutated program its first test also runs it, and leaves the
+ * state the next one meets.
+ */
+function groupClaim(pass, shape, group, testInfo) {
+    const copy = withoutCopy(testInfo.titlePath).copy;
+    const at = `${group.id}#${copy}`;
+    if (groupClaims.has(at))
+        return groupClaims.get(at);
+    const members = membersOf(shape, group, testInfo.file);
+    let claim = { kind: "skip" };
+    const unreliable = (member) => entries(`${pass.round}/unreliable/${invocation()}/${key(member)}`).length >= CONTROL_FAILURES;
+    if (members.length === 0 || members.some(unreliable))
+        claim = { kind: "skip" };
+    else if (!shape.everywhere && members.some((member) => needsControl(pass, member)))
+        claim = members.some((member) => workLeft(pass, member)) ? { kind: "control" } : { kind: "skip" };
+    // A test that fails without a mutant leaves its group's state unknown.
+    else if (!members.some((member) => baselineOf(pass, member) === "failed")) {
+        const only = shape.batch ? invocationMutant(pass) ?? null : undefined;
+        let id;
+        for (const member of members) {
+            id = only === undefined ? takeRetry(pass, member) : undefined;
+            if (id)
+                break;
+        }
+        const copiesLeft = (group.copies ?? 1) - 1 - copy;
+        for (const member of members) {
+            if (id)
+                break;
+            const limitMs = limitOf(baselineMsOf(pass, member, shape.tests[member]), shape.timeoutFactor);
+            const freshOnly = !shape.everywhere && only === undefined && spreadOnly(pass, shape.tests[member].file);
+            id = takeJob(pass, shape, member, only, limitMs, copiesLeft, freshOnly);
+        }
+        if (id) {
+            const entry = mutantOf(pass, id);
+            // Its other candidates in the group run it here too.
+            for (const member of members) {
+                if (entry.tests.includes(member))
+                    mark(claimPath(pass, id, member));
+            }
+            claim = { kind: "mutant", id, mutant: entry.mutant };
+        }
+    }
+    groupClaims.set(at, claim);
+    return claim;
+}
+
+/**
+ * The attempt of a serial group's test in a copy whose claim is `claim`:
+ * none (`skip`), its baseline or a control, or the copy's mutant, with this
+ * test's time limit. A test of the group that is no candidate of the mutant
+ * runs it all the same (a `bystander`): the tests after it meet the state it
+ * leaves; it fails only for the mutant's doing, and then kills it as any
+ * test does, confirmed by a control of the group.
+ */
+function groupAttempt(pass, shape, claim, original, test, configured) {
+    if (claim.kind === "skip")
+        return undefined;
+    if (claim.kind === "control")
+        return shape.baselines && baselineOf(pass, original) === undefined
+            ? { kind: "baseline", id: null, mutant: "-" }
+            : { kind: "control", id: null, mutant: "-" };
+    const baselineMs = baselineMsOf(pass, original, test);
+    const derived = limitOf(baselineMs, shape.timeoutFactor);
+    const limitMs = configured > 0 ? Math.min(derived, configured) : derived;
+    const cold = !shape.everywhere && !warm(pass, original);
+    const bystander = !mutantOf(pass, claim.id).tests.includes(original);
+    return { kind: "mutant", id: claim.id, mutant: claim.mutant, baselineMs, limitMs, timeoutFactor: shape.timeoutFactor, ...(cold ? { cold } : {}), ...(bystander ? { bystander } : {}) };
+}
+
 /**
  * What this copy of a test does: `undefined` outside strong mode, `null` to
  * skip, else its attempt: a control (no mutant, `-`) or the mutant it took
@@ -1722,16 +1875,28 @@ export async function strongClaim(testInfo) {
         return undefined;
     const original = await originalTestId(pass, testInfo);
     const test = original && shape.tests[original];
+    const group = groupOf(testInfo.file, testInfo.title);
+    // A test of a serial group that no mutant needs still runs, as it is:
+    // the tests after it lean on what it leaves.
     if (!test)
-        return null;
+        return group ? undefined : null;
     const configured = testInfo.timeout;
     // Waiting is not the test's time.
     testInfo.setTimeout(0);
     const unreliable = `${pass.round}/unreliable/${invocation()}/${key(original)}`;
-    if (entries(unreliable).length >= CONTROL_FAILURES)
+    if (!group && entries(unreliable).length >= CONTROL_FAILURES)
         return null;
     let attempt;
-    if (!shape.everywhere && needsControl(pass, original)) {
+    if (group) {
+        attempt = groupAttempt(pass, shape, groupClaim(pass, shape, group, testInfo), original, test, configured);
+        if (!attempt)
+            return null;
+        if (attempt.kind === "mutant") {
+            mark(`${pass.round}/inflight/${key(attempt.id)}`);
+            writeFileSync(`${pass.round}/inflight/${key(attempt.id)}/${process.pid}-${key(testInfo.testId)}`, String(Date.now()));
+        }
+    }
+    else if (!shape.everywhere && needsControl(pass, original)) {
         // The test's first run in this invocation, the first since it failed
         // here, or the first since a kill here: without a mutant, the
         // round's baseline or a kill's control.
