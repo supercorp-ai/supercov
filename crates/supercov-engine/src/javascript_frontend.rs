@@ -306,13 +306,15 @@ pub fn read_javascript_frontend_cache(
 ) -> Option<JavascriptFrontendCache> {
     let metadata: JavascriptFrontendCache =
         serde_json::from_slice(&fs::read(workspace.join(FRONTEND_CACHE_FILE)).ok()?).ok()?;
+    // Each artifact is read and hashed on a core of its own: one after
+    // another, a large project's were most of a cached run's start.
     if metadata.schema_version != FRONTEND_CACHE_SCHEMA_VERSION
         || metadata.key != key
         || metadata.artifacts.is_empty()
-        || metadata
-            .artifacts
-            .iter()
-            .any(|artifact| !valid_cached_artifact(workspace, artifact))
+        || crate::threads::parallel_map(&metadata.artifacts, |artifact| {
+            valid_cached_artifact(workspace, artifact)
+        })
+        .contains(&false)
     {
         return None;
     }
@@ -360,7 +362,10 @@ pub fn load_cached_javascript_frontend(
     workspace: &Path,
     cache: &JavascriptFrontendCache,
 ) -> Result<PreparedJavascriptFrontend, JavascriptFrontendError> {
-    for artifact in &cache.artifacts {
+    // Restored side by side, as they were written: one after another, the
+    // copy of a large project restored from the cache took longer than
+    // instrumenting it. The first artifact that fails is the error.
+    crate::threads::parallel_map(&cache.artifacts, |artifact| {
         let cache_path = workspace.join(&artifact.cache_file);
         // fault-site: javascript-frontend.load-cached-javascript-frontend.read-1
         let contents = fs::read(&cache_path).map_err(|source| io_error(&cache_path, source))?;
@@ -370,8 +375,10 @@ pub fn load_cached_javascript_frontend(
                 artifact.cache_file
             )));
         }
-        restore_cached_file(&workspace.join(&artifact.path), &contents)?;
-    }
+        restore_cached_file(&workspace.join(&artifact.path), &contents)
+    })
+    .into_iter()
+    .collect::<Result<(), _>>()?;
     let generated = workspace.join(".supercov");
     let manifest_path = generated.join("manifest.json");
     let manifest = serde_json::from_slice(

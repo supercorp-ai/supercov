@@ -67,9 +67,14 @@ pub fn capture(
 
 /// `entries` with the run's record of its sources added. A run's entries are
 /// built by Supercov, and never hold that record already.
-pub fn append(
+pub fn append(entries: Vec<EvidenceArchiveEntry>, inputs: &Inputs) -> Vec<EvidenceArchiveEntry> {
+    append_manifest(entries, &inputs.manifest())
+}
+
+/// [`append`] for a manifest already made of the run's inputs.
+pub fn append_manifest(
     mut entries: Vec<EvidenceArchiveEntry>,
-    inputs: &Inputs,
+    manifest: &InputManifest,
 ) -> Vec<EvidenceArchiveEntry> {
     assert!(
         !entries.iter().any(|e| e.path == ARCHIVE_PATH),
@@ -77,7 +82,7 @@ pub fn append(
     );
     entries.push(EvidenceArchiveEntry {
         path: ARCHIVE_PATH.into(),
-        contents: serde_json::to_vec(&inputs.manifest()).expect("plain data serializes"),
+        contents: serde_json::to_vec(manifest).expect("plain data serializes"),
     });
     entries
 }
@@ -96,8 +101,15 @@ pub fn current_sources_for(
     needed: impl Fn(&str) -> bool,
 ) -> Result<Inputs, String> {
     let root = canonicalize_simplified(root).map_err(|e| e.to_string())?;
-    let mut files = Files::new();
-    for (file, expected) in manifest.files.iter().filter(|(file, _)| needed(file)) {
+    let wanted = manifest
+        .files
+        .iter()
+        .filter(|(file, _)| needed(file))
+        .collect::<Vec<_>>();
+    // Read and hashed a file per core: one after another they were most of
+    // publishing a JavaScript run. The first file in order that fails is the
+    // error, as it was.
+    let files = crate::threads::parallel_map(&wanted, |(file, expected)| {
         if !local_path(file) {
             return Err(format!("Invalid source path: {file}"));
         }
@@ -119,8 +131,10 @@ pub fn current_sources_for(
                 "Current source differs from the run or is unavailable: {file}; rerun tests for the current checkout"
             ));
         };
-        files.insert(file.clone(), source);
-    }
+        Ok(((*file).clone(), source))
+    })
+    .into_iter()
+    .collect::<Result<Files, String>>()?;
     Ok(manifest.with_sources(files))
 }
 
