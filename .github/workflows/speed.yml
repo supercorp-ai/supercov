@@ -171,8 +171,10 @@ jobs:
           SPEED_OUTPUT: ${{ runner.temp }}/speed
           SPEED_DIAGNOSE: ${{ matrix.diagnose }}
           SPEED_ANSWERS: ${{ matrix.answers }}
-          NODE_DISABLE_COMPILE_CACHE: ${{ matrix.nocache }}
-        run: node scripts/speed-benchmark.mjs
+          NOCACHE: ${{ matrix.nocache }}
+        run: |
+          if [ "$NOCACHE" = 1 ]; then export NODE_DISABLE_COMPILE_CACHE=1; fi
+          node scripts/speed-benchmark.mjs
       - if: always()
         uses: actions/upload-artifact@v4
         with:
