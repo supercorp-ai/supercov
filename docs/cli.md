@@ -568,9 +568,11 @@ phpunit`). See `docs/design/strong-mutation.md`,
 - `--fail-on survived,timeout,no-coverage,error`: fail on any asked mutant with
   one of these.
 - Accepted equivalents: `supercov.accepted.json` at the project root, a list of
-  `{ "id": "<mutant id>", "reason": "<why no test can tell it apart>" }`. An
-  accepted mutant still runs, shows as accepted, and never fails the command;
-  an entry whose mutant is killed or gone is listed as stale.
+  `{ "id": "<mutant id>", "anchor": "<its anchor>", "reason": "<why no test can tell it apart>" }`.
+  With its `anchor` (in `--json`'s `gate.failing`), an entry finds its mutant
+  after lines above its function move its id. An accepted mutant still runs,
+  shows as accepted, and never fails the command; an entry whose mutant is
+  killed or gone is listed as stale.
 - A second `mutants test` over the same run runs only what has no verdict yet.
   The pass saves each verdict as it comes: one that stops early (a test worker
   that never ended, Ctrl-C, a killed job) keeps what it decided, and the next
