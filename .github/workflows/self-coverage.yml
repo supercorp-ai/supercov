@@ -76,7 +76,7 @@ concurrency:
 # that stalls retries for up to ten minutes a segment by default.
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-  SLICES: 10
+  SLICES: 14
 
 jobs:
   # On a schedule, whether main changed since it was last measured: a commit
@@ -220,9 +220,9 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.platforms.outputs.os) }}
-        # Slice 0 is every test but the gates and half the CLI's; slice 9
-        # is that half, which ran last and longest in slice 0; slices 1..8
-        # share the gates by their time.
+        # Slice 0 runs the cheap tests; the others share the gates and the
+        # dearer tests by their seconds (the dealer, below). Fourteen: at ten
+        # the slowest slice took 15 of the tier's 30 minutes (2026-12-03).
         # A targeted measurement (`tests`) is one slice of the named tests.
         # A pull request's affected tests take as few slices as hold them.
         slice: ${{ inputs.tests != '' && fromJSON('[0]') || fromJSON(needs.plan.outputs.jobs).measure.matrix.slice }}
