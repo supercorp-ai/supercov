@@ -1576,6 +1576,7 @@ fn run_javascript(
         // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-2
         remove_stored_tree_deferred(&root, &server_evidence_root)
             .map_err(|error| error.to_string())?;
+        crate::lifecycle::sweep_trash_in_background(&root);
         if published.is_none()
             && let Some(error) = failure
         {
@@ -1692,9 +1693,14 @@ fn run_javascript(
             recorded_inputs.files.entry(file).or_insert(text);
         });
     }
-    let entries = crate::source_capture::append(entries, &recorded_inputs);
+    // The manifest is handed to publication as archived, with the statement
+    // exclusions beside it: publication decompressed the archive it had just
+    // been given to find the two.
+    let manifest = recorded_inputs.manifest();
+    let entries = crate::source_capture::append_manifest(entries, &manifest);
     let entries = crate::evidence_archive::canonicalize_entries(entries)
         .map_err(|error| error.to_string())?;
+    let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
     // The evidence is analysed as publication would analyse the archive --
     // the same entries in its order, with the run's integrity record -- while
     // the archive is compressed: publication read a gigabyte of it back and
@@ -1726,6 +1732,7 @@ fn run_javascript(
         .map_err(|error| error.to_string())?;
     // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-4
     remove_stored_tree_deferred(&root, &server_evidence_root).map_err(|error| error.to_string())?;
+    crate::lifecycle::sweep_trash_in_background(&root);
     let evidence_publication_ms = elapsed_ms(publication_started);
     let timings = RunTimings {
         initialization_ms: rounded_millisecond(initialization_ms),
@@ -1818,7 +1825,8 @@ fn run_javascript(
         &archive_path,
         crate::lifecycle::Archived {
             report: analysed,
-            inputs: None,
+            inputs: Some(manifest),
+            statement_exclusions,
             parts: None,
         },
     )

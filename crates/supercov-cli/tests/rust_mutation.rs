@@ -57,6 +57,61 @@ fn rust_mutants_project(label: &str) -> Project {
     project
 }
 
+/// A project's `.cargo/mutants.toml` says which files cargo-mutants leaves
+/// out, and Supercov leaves them out too: a test helper module excluded by
+/// name lists no mutant, the rest of the crate lists its own. A config that
+/// does not parse leaves out nothing.
+#[test]
+fn files_cargo_mutants_config_leaves_out_list_no_mutants() {
+    let project = rust_mutants_project("rust-mutants-toml");
+    project.write(
+        "src/lib.rs",
+        "mod testkit;\npub use testkit::expect_two;\n\npub fn two() -> u32 {\n    1 + 1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn two() {\n        super::expect_two(super::two());\n    }\n}\n",
+    );
+    project.write(
+        "src/testkit.rs",
+        "pub fn expect_two(value: u32) {\n    assert_eq!(value, 2);\n}\n",
+    );
+    std::fs::remove_file(project.root.join("tests/greet.rs")).unwrap();
+    project.write(".cargo/mutants.toml", "exclude_globs = [\"testkit.rs\"]\n");
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    let files = |listed: &Value| {
+        listed["data"]["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|mutant| mutant["file"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    assert_eq!(
+        files(&listed),
+        std::collections::BTreeSet::from(["src/lib.rs".to_owned()]),
+        "{listed}"
+    );
+    // `examine_globs` keeps only what it names; a broken config, nothing out.
+    for (config, expected) in [
+        (
+            "examine_globs = [\"src/test*.rs\"]\n",
+            vec!["src/testkit.rs"],
+        ),
+        ("exclude_globs = [", vec!["src/lib.rs", "src/testkit.rs"]),
+    ] {
+        project.write(".cargo/mutants.toml", config);
+        project.supercov(&["--", "cargo", "test"]).succeeds();
+        let listed = project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+            .json();
+        assert_eq!(
+            files(&listed),
+            expected.into_iter().map(str::to_owned).collect(),
+            "{config}: {listed}"
+        );
+    }
+}
+
 fn strong_of(listed: &Value, id: &str) -> Value {
     listed["data"]["mutants"]
         .as_array()
@@ -106,6 +161,7 @@ fn a_rust_run_lists_cargo_mutants_mutants_and_runs_them_from_one_build() {
         &[
             ("SUPERCOV_STRONG_JOBS", "2"),
             ("SUPERCOV_MUTANT_HIT_LIMIT", "0"),
+            ("SUPERCOV_PROGRESS_INTERVAL_MS", "100"),
         ],
     );
     let said = ran.stderr();
@@ -113,6 +169,22 @@ fn a_rust_run_lists_cargo_mutants_mutants_and_runs_them_from_one_build() {
     let summary = &reply["summary"];
     assert_eq!(summary["error"], 0, "{reply}\n{said}");
     assert!(said.contains("switched"), "{said}");
+    // While it builds and runs its baselines it says so, and no time left:
+    // the mutants found not to compile then are no pace for the rest.
+    let progress = said
+        .lines()
+        .filter(|line| line.starts_with("[supercov] strong pass: ") && line.contains(" mutants ("))
+        .collect::<Vec<_>>();
+    assert!(
+        progress.iter().any(|line| line.contains("; building ")),
+        "{said}"
+    );
+    assert!(
+        !progress.iter().any(|line| (line.contains("; building ")
+            || line.contains(" without a mutant first"))
+            && line.contains(" left")),
+        "{said}"
+    );
     let listed = project
         .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
         .json();

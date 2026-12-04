@@ -602,34 +602,22 @@ fn pass(
             }),
     };
 
-    // Baselines: every test a mutant runs against, with no mutant.
-    let needed = switchable
-        .iter()
-        .chain(alone.iter().map(|(at, _)| at))
-        .flat_map(|at| jobs[*at].candidates.iter().copied())
-        .collect::<BTreeSet<_>>();
-    stop.phase(Some(format!(
-        "running each of {} test(s) without a mutant first",
-        needed.len()
-    )));
-    let phase = Instant::now();
-    let baselines = baselines(&runner, &tests, &needed, request.workers);
-    let baselines_took = phase.elapsed();
-    stop.phase(None);
-    // Baselines a stop cut short tell no mutant's candidates.
-    if stop.now() {
-        return Ok(0);
-    }
+    // Baselines: each test a mutant runs against, with no mutant, run the
+    // first time a mutant needs it. A mutant tries its candidates cheapest
+    // first and most end at the first: run up front, every candidate's
+    // baseline was most of a pass (a share of 75 mutants ran 1,036 of them
+    // in 21 minutes, then its mutants in 4).
+    let baselines = Baselines::new(&runner, &tests);
     let usable = |test: usize| {
         tests[test].runnable
             && baselines
-                .get(&test)
+                .of(test)
                 .is_some_and(|ran| ran.outcome == Outcome::Passed)
     };
     let limit_of = |test: usize| {
         limit(
             baselines
-                .get(&test)
+                .of(test)
                 .map_or(Duration::from_secs(10), |ran| ran.duration),
         )
     };
@@ -798,13 +786,14 @@ fn pass(
         }
     }
     let alone_took = phase.elapsed();
+    let (baselines_took, ran_baselines) = baselines.ran();
     let seconds = |took: Duration| format!("{:.1} s", took.as_secs_f64());
     let _ = writeln!(
         diagnostics,
         "[supercov] Rust pass times: switched build {}, each test without a mutant {} ({} tests), {} switched mutant(s) tested {}, {} built on their own {} (building {})",
         seconds(switched_build),
         seconds(baselines_took),
-        baselines.len(),
+        ran_baselines.len(),
         switchable.len(),
         seconds(switched_tests),
         alone.len(),
@@ -822,8 +811,8 @@ fn pass(
         "switched": switchable.len(),
         "builtAlone": alone.len(),
         "unviable": unviable.len() + counts.get("unviable").copied().unwrap_or(0),
-        "baselines": baselines.len(),
-        "failedBaselines": baselines.values().filter(|ran| ran.outcome != Outcome::Passed).count(),
+        "baselines": ran_baselines.len(),
+        "failedBaselines": ran_baselines.iter().filter(|ran| ran.outcome != Outcome::Passed).count(),
         "statuses": counts,
         "durationMs": started.elapsed().as_millis() as u64,
         "timesMs": {
@@ -2548,27 +2537,53 @@ fn libtest_ran_nothing(stdout: &str) -> bool {
 }
 
 /// Each needed test run once with no mutant.
-fn baselines(
-    runner: &TestRunner<'_>,
-    tests: &[PlannedTest],
-    needed: &BTreeSet<usize>,
-    workers: usize,
-) -> BTreeMap<usize, Ran> {
-    let needed = needed.iter().copied().collect::<Vec<_>>();
-    let next = AtomicUsize::new(0);
-    let found = Mutex::new(BTreeMap::new());
-    pool(workers.min(needed.len()), || {
-        // As the mutants: each worker takes the next test until none is
-        // left (once the pass stops, each ends at once).
-        std::iter::from_fn(|| needed.get(next.fetch_add(1, Ordering::Relaxed))).for_each(|test| {
-            let Some((ran, _)) = runner.attempt(tests, &[*test], None, 0, Duration::from_secs(600))
-            else {
-                return;
-            };
-            found.lock().expect("baselines").insert(*test, ran);
-        });
-    });
-    found.into_inner().expect("baselines")
+/// Each test's run without a mutant, made the first time a mutant needs it
+/// and kept for the rest of the pass: workers that need one test's at once
+/// wait for the one run.
+struct Baselines<'r> {
+    runner: &'r TestRunner<'r>,
+    tests: &'r [PlannedTest],
+    ran: Vec<std::sync::OnceLock<Option<Ran>>>,
+    took: Mutex<Duration>,
+}
+
+impl<'r> Baselines<'r> {
+    fn new(runner: &'r TestRunner<'r>, tests: &'r [PlannedTest]) -> Self {
+        Self {
+            runner,
+            tests,
+            ran: (0..tests.len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+            took: Mutex::new(Duration::ZERO),
+        }
+    }
+
+    /// `test`'s run without a mutant; none where it could not run.
+    fn of(&self, test: usize) -> Option<&Ran> {
+        self.ran[test]
+            .get_or_init(|| {
+                let started = Instant::now();
+                let ran = self
+                    .runner
+                    .attempt(self.tests, &[test], None, 0, Duration::from_secs(600))
+                    .map(|(ran, _)| ran);
+                *self.took.lock().expect("baselines") += started.elapsed();
+                ran
+            })
+            .as_ref()
+    }
+
+    /// The time the baselines took, summed, and those that ran.
+    fn ran(&self) -> (Duration, Vec<&Ran>) {
+        (
+            *self.took.lock().expect("baselines"),
+            self.ran
+                .iter()
+                .filter_map(|ran| ran.get()?.as_ref())
+                .collect(),
+        )
+    }
 }
 
 /// Judges again, alone, a mutant whose test ran past its limit beside the
@@ -2587,7 +2602,7 @@ fn judge_alone(
     plain: &TestRunner<'_>,
     mutated: &TestRunner<'_>,
     usable: &dyn Fn(usize) -> bool,
-    baselines: &BTreeMap<usize, Ran>,
+    baselines: &Baselines<'_>,
     ordinal: Option<&str>,
     results: &Results,
 ) -> Ended {
@@ -2618,7 +2633,7 @@ fn judge_alone(
     let share = duration / again.tests.len() as u32;
     let limit_of = |test: usize| {
         let baseline = baselines
-            .get(&test)
+            .of(test)
             .map_or(Duration::from_secs(10), |ran| ran.duration);
         let base = if again.tests.contains(&test) {
             baseline.max(share)
@@ -2657,42 +2672,32 @@ fn run_job(
 ) -> Ended {
     let started = Instant::now();
     let passed_before = again.map(|slow| slow.passed.as_slice()).unwrap_or_default();
-    let mut candidates = job
+    // Cheapest first, as the plan has them (by the measured run's times), so
+    // a candidate's baseline runs only once the cheaper ones let it live.
+    let candidates = job
         .candidates
         .iter()
         .copied()
-        .filter(|test| usable(*test) && !passed_before.contains(test))
+        .filter(|test| !passed_before.contains(test))
         .collect::<Vec<_>>();
-    // Judged again, a mutant has the test that ran past its limit left.
-    if candidates.is_empty() {
-        // Tests the measured run saw fail cannot tell a mutant apart: it
-        // lives, as StrykerJS's rule has it. Tests that passed there and
-        // cannot run here say nothing of it: an error.
-        if job.candidates.iter().any(|test| tests[*test].runnable) {
-            results.verdict(
-                &job.id,
-                "error",
-                None,
-                0,
-                started,
-                Some("its tests did not pass without a mutant in the pass's build".into()),
-            );
-            return Ended::Decided("error");
-        }
-        let reason = if job.candidates.is_empty() {
-            "no test can kill it"
-        } else {
-            "every test that reaches it failed in the measured run"
-        };
-        results.verdict(&job.id, "survived", None, 0, started, Some(reason.into()));
-        return Ended::Decided("survived");
-    }
-    candidates.sort_by_key(|test| limit_of(*test));
     let mut ran = passed_before.len();
     let mut passed = passed_before.to_vec();
-    // The first attempt that decides the mutant, its candidates cheapest
-    // first; past them all, it survived.
-    let decided = attempts(candidates, tests).into_iter().find_map(|members| {
+    let mut any_usable = false;
+    // The first attempt that decides the mutant; past them all, it survived.
+    let decided = attempts(candidates, tests).into_iter().find_map(|group| {
+        let members = group
+            .into_iter()
+            .filter(|test| usable(*test))
+            .collect::<Vec<_>>();
+        // A baseline the stop cut short tells nothing of the mutant: it is
+        // left for the next pass.
+        if runner.stop.now() {
+            return Some(Ended::Stopped);
+        }
+        if members.is_empty() {
+            return None;
+        }
+        any_usable = true;
         let limit = members.iter().map(|test| limit_of(*test)).sum::<Duration>();
         let (outcome, failed) = runner.attempt(tests, &members, ordinal, hit_limit(), limit)?;
         ran += members.len();
@@ -2731,6 +2736,30 @@ fn run_job(
         results.verdict(&job.id, status, killed_by, ran, started, reason);
         Some(Ended::Decided(status))
     });
+    // No candidate left to run: none passed without the mutant.
+    if decided.is_none() && !any_usable {
+        // Tests the measured run saw fail cannot tell a mutant apart: it
+        // lives, as StrykerJS's rule has it. Tests that passed there and
+        // cannot run here say nothing of it: an error.
+        if job.candidates.iter().any(|test| tests[*test].runnable) {
+            results.verdict(
+                &job.id,
+                "error",
+                None,
+                0,
+                started,
+                Some("its tests did not pass without a mutant in the pass's build".into()),
+            );
+            return Ended::Decided("error");
+        }
+        let reason = if job.candidates.is_empty() {
+            "no test can kill it"
+        } else {
+            "every test that reaches it failed in the measured run"
+        };
+        results.verdict(&job.id, "survived", None, 0, started, Some(reason.into()));
+        return Ended::Decided("survived");
+    }
     decided.unwrap_or_else(|| {
         // Every candidate passed. Where no process ever ran the mutated
         // code, the tests never ran it in its mutated form -- they ran a

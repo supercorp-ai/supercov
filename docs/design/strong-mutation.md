@@ -465,8 +465,10 @@ the cost decided did not (a Rust shard said "about 32s left", then 37 s, then
 (a mutant the plan decided that the build found not to compile is not one of
 its "of"), with a column for those that did not compile, and says what the
 driver is doing while it decides none (`building 53 switched mutant(s) (build
-2)`, `running each of 120 test(s) without a mutant first`), in place of the
-command's start-up lines.
+2)`), in place of the command's start-up lines. While the driver says what it
+does before its first mutant runs (Rust's builds), no time left is said, and
+the pace is measured from when it says nothing: Rust's first verdicts, the
+mutants that do not compile, come from its builds.
 
 ## Order and early exit
 

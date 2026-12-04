@@ -623,6 +623,7 @@ fn run_direct_python_in(
             Archived {
                 report: analysed,
                 inputs: Some(source_inputs.manifest()),
+                statement_exclusions: Ok(Vec::new()),
                 parts: None,
             },
         )
@@ -886,6 +887,7 @@ impl PythonServer {
                         Archived {
                             report: analysed,
                             inputs: Some(self.source_inputs.manifest()),
+                            statement_exclusions: Ok(Vec::new()),
                             parts: None,
                         },
                     )

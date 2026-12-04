@@ -13063,9 +13063,15 @@ fn a_comparison_of_runs_that_measure_different_code_says_why_the_percentages_mov
         ],
     );
     assert!(!said.contains("showing"), "{said}");
-    // Each stale run of the two names what changed since it.
+    // Each stale run of the two names what changed since it. Supercov's own
+    // store is none of it, though Git sees it: a store downloaded whole
+    // comes without the .gitignore that hides it (upload-artifact leaves
+    // dotfiles out).
     project.write("src/added.js", "export const added = 2;\n");
+    std::fs::remove_file(project.root.join(".supercov/.gitignore")).unwrap();
+    project.write(".supercov/downloaded/run.js", "export const run = 1;\n");
     let stale = project.supercov(&["diff", &first, &second]).stderr();
+    assert!(!stale.contains(".supercov/"), "{stale}");
     contains_all(
         &stale,
         &[
@@ -30439,6 +30445,42 @@ fn mutants_test_narrows_shares_and_gates_what_it_asks_about() {
         "timeout",
     ])
     .succeeds();
+
+    // A failing mutant is shown with its anchor, to accept it by.
+    let failing = gated(&["--fail-on", "survived", "--json"]).json();
+    let anchor = failing["gate"]["failing"][0]["anchor"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{failing}"))
+        .to_owned();
+    assert_eq!(failing["gate"]["failing"][0]["id"], survivor, "{failing}");
+    // An entry whose id lines above it moved finds its mutant by its anchor;
+    // one whose anchor names no mutant now is stale, whatever its id.
+    let moved = "src/cart.js:40:7-40:16:EqualityOperator:>";
+    project.write(
+        "supercov.accepted.json",
+        &serde_json::json!([
+            {"id": moved, "anchor": anchor, "reason": "no order costs exactly 50"},
+            {"id": survivor, "anchor": "0000000000000000", "reason": "an old judgement"},
+        ])
+        .to_string(),
+    );
+    let found = gated(&["--fail-on", "survived"]).succeeds();
+    assert!(
+        found.contains(
+            "  1 accepted mutant(s) in supercov.accepted.json were found by their anchor: their ids moved\n"
+        ),
+        "{found}"
+    );
+    let found = gated(&["--fail-on", "survived", "--json"]).json();
+    assert_eq!(found["gate"]["accepted"][0]["id"], survivor, "{found}");
+    assert_eq!(
+        found["gate"]["movedAccepted"],
+        serde_json::json!([{"id": moved, "now": survivor}])
+    );
+    assert_eq!(
+        found["gate"]["staleAccepted"],
+        serde_json::json!([survivor])
+    );
 
     // Accepted: the survivor passes; an accepted mutant since killed is
     // named for removal.

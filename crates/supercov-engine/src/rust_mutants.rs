@@ -101,6 +101,82 @@ pub(crate) fn enumerate(source: &str) -> Option<Vec<RustMutant>> {
     Some(walker.mutants)
 }
 
+/// The files a project's `.cargo/mutants.toml` lets cargo-mutants mutate:
+/// its `examine_globs` (only these, where given) and `exclude_globs` (not
+/// these), matched as cargo-mutants matches them. A glob with a `/` matches
+/// the path from the workspace's root, `**` any number of directories; one
+/// without matches a file or directory name in any directory; `*` never
+/// matches a `/`. A file it leaves out lists no mutants, as cargo-mutants
+/// lists none. Its `exclude_re` and `examine_re`, which match cargo-mutants'
+/// names for mutants, are not read.
+#[derive(Default)]
+pub(crate) struct FileFilter {
+    examine: Option<globset::GlobSet>,
+    exclude: Option<globset::GlobSet>,
+}
+
+impl FileFilter {
+    /// `root`'s `.cargo/mutants.toml`; one that cannot be read or parsed
+    /// leaves out nothing.
+    pub(crate) fn of(root: &std::path::Path) -> Self {
+        let Ok(text) = crate::fault_fs::read_to_string(root.join(".cargo/mutants.toml")) else {
+            return Self::default();
+        };
+        let Ok(config) = text.parse::<toml::Table>() else {
+            return Self::default();
+        };
+        let globs = |key: &str| {
+            let globs = config
+                .get(key)?
+                .as_array()?
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>();
+            glob_set(&globs)
+        };
+        Self {
+            examine: globs("examine_globs"),
+            exclude: globs("exclude_globs"),
+        }
+    }
+
+    /// Whether cargo-mutants mutates `file`, a path from the root.
+    pub(crate) fn mutates(&self, file: &str) -> bool {
+        self.examine.as_ref().is_none_or(|set| set.is_match(file))
+            && !self.exclude.as_ref().is_some_and(|set| set.is_match(file))
+    }
+}
+
+/// cargo-mutants' `build_glob_set`: none where no glob is given or one does
+/// not build.
+fn glob_set(globs: &[&str]) -> Option<globset::GlobSet> {
+    if globs.is_empty() {
+        return None;
+    }
+    let mut builder = globset::GlobSetBuilder::new();
+    for glob in globs {
+        let whole_path = if cfg!(windows) {
+            glob.contains(['/', '\\'])
+        } else {
+            glob.contains('/')
+        };
+        let adjusted = if whole_path {
+            vec![(*glob).to_owned()]
+        } else {
+            vec![format!("**/{glob}"), format!("**/{glob}/**")]
+        };
+        for pattern in adjusted {
+            builder.add(
+                globset::GlobBuilder::new(&pattern)
+                    .literal_separator(true)
+                    .build()
+                    .ok()?,
+            );
+        }
+    }
+    builder.build().ok()
+}
+
 /// A file's mutants as `mutants.json` lists them, each linked to the
 /// evidence the run recorded of its code: the innermost statement and
 /// function around it, the arm a `MatchArm` mutant deletes, and the guard a
@@ -1297,6 +1373,56 @@ fn path_replacements(path: &ast::Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// cargo-mutants' glob rules (its `glob.rs` tests): a name without a
+    /// `/` matches that file or directory anywhere, a path matches from the
+    /// root, `**` any number of directories, `*` within one.
+    #[test]
+    fn files_are_left_out_as_cargo_mutants_leaves_them_out() {
+        let root = std::env::temp_dir().join(format!(
+            "supercov-mutants-toml-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        let filter = |config: &str| {
+            std::fs::write(root.join(".cargo/mutants.toml"), config).unwrap();
+            FileFilter::of(&root)
+        };
+        let excluded =
+            filter("exclude_globs = [\"console\", \"t*.rs\", \"src/db/*.rs\", \"src/**/x.rs\"]\n");
+        for (file, mutated) in [
+            ("src/console/mod.rs", false),
+            ("src/console.rs", true),
+            ("src/deep/tool.rs", false),
+            ("src/db/a.rs", false),
+            ("src/db/inner/a.rs", true),
+            ("src/x.rs", false),
+            ("src/a/b/x.rs", false),
+            ("src/lib.rs", true),
+        ] {
+            assert_eq!(excluded.mutates(file), mutated, "{file}");
+        }
+        let examined = filter("examine_globs = [\"src/db/*.rs\"]\nexclude_globs = [\"b.rs\"]\n");
+        assert!(examined.mutates("src/db/a.rs"));
+        assert!(!examined.mutates("src/db/b.rs"));
+        assert!(!examined.mutates("src/lib.rs"));
+        // No globs, a key that is no list, a glob that does not build, a
+        // file that does not parse, and no file: nothing left out.
+        for config in [
+            "",
+            "exclude_globs = \"x\"\n",
+            "exclude_globs = [\"a[\"]\n",
+            "[",
+        ] {
+            assert!(filter(config).mutates("src/lib.rs"), "{config}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(FileFilter::of(&root).mutates("src/lib.rs"));
+    }
+
     use std::{fs, path::Path};
 
     use serde_json::Value;

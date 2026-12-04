@@ -1831,35 +1831,56 @@ pub(crate) fn javascript_coverage_model() -> CoverageModelDeclaration {
 /// Re-deriving a file's denominator independently is how a gate and a report
 /// come to disagree about the same run, so this filters the same results and
 /// calls the same core.
-pub fn coverage_summary_for_file(
+/// Each file's own summary, every file of the view at once: what summarising
+/// the file's decisions, points, branches and lines alone gives. Picking each
+/// file's out of the whole view, file by file, was most of publishing a run
+/// with many files.
+pub fn coverage_summaries_by_file(
     view: &CoverageView,
-    file: &str,
-) -> Result<CoverageSummary, ReportError> {
-    let decisions = view
-        .decisions
-        .iter()
-        .filter(|decision| decision.meta.file == file)
-        .cloned()
-        .collect::<Vec<_>>();
-    let points = view
-        .points
-        .iter()
-        .filter(|point| point.meta.file == file)
-        .cloned()
-        .collect::<Vec<_>>();
-    let branches = view
-        .branches
-        .iter()
-        .filter(|branch| branch.meta.file == file)
-        .cloned()
-        .collect::<Vec<_>>();
-    let lines = view
-        .lines
-        .iter()
-        .filter(|line| line.file == file)
-        .cloned()
-        .collect::<Vec<_>>();
-    summary_for_results(&decisions, &points, &branches, &lines, None)
+) -> Result<BTreeMap<&str, CoverageSummary>, ReportError> {
+    #[derive(Default)]
+    struct OfFile<'a> {
+        decisions: Vec<&'a DecisionResult>,
+        points: Vec<&'a PointResult>,
+        branches: Vec<&'a BranchResult>,
+        lines: Vec<&'a LineResult>,
+    }
+    let mut files = BTreeMap::<&str, OfFile<'_>>::new();
+    for decision in &view.decisions {
+        files
+            .entry(decision.meta.file.as_str())
+            .or_default()
+            .decisions
+            .push(decision);
+    }
+    for point in &view.points {
+        files
+            .entry(point.meta.file.as_str())
+            .or_default()
+            .points
+            .push(point);
+    }
+    for branch in &view.branches {
+        files
+            .entry(branch.meta.file.as_str())
+            .or_default()
+            .branches
+            .push(branch);
+    }
+    for line in &view.lines {
+        files
+            .entry(line.file.as_str())
+            .or_default()
+            .lines
+            .push(line);
+    }
+    files
+        .into_iter()
+        .map(|(file, of)| {
+            summary_for_results(of.decisions, of.points, of.branches, of.lines, None)
+                .map(|summary| (file, summary))
+        })
+        .collect()
 }
 
 /// The entries whose coverage a kind's row counts: every test of the view,
@@ -1899,11 +1920,11 @@ pub(crate) fn summary_for_tests(view: &CoverageView) -> Result<CoverageSummary, 
     )
 }
 
-fn summary_for_results(
-    decisions: &[DecisionResult],
-    points: &[PointResult],
-    branches: &[BranchResult],
-    lines: &[LineResult],
+fn summary_for_results<'a>(
+    decisions: impl IntoIterator<Item = &'a DecisionResult>,
+    points: impl IntoIterator<Item = &'a PointResult>,
+    branches: impl IntoIterator<Item = &'a BranchResult>,
+    lines: impl IntoIterator<Item = &'a LineResult>,
     test_ids: Option<&BTreeSet<String>>,
 ) -> Result<CoverageSummary, ReportError> {
     // Hashed once: every obligation asks it about each of its tests.
@@ -1919,7 +1940,7 @@ fn summary_for_results(
     };
     let input = CoverageCoreInput {
         decisions: decisions
-            .iter()
+            .into_iter()
             .map(|decision| DecisionCoverage {
                 condition_count: decision.meta.conditions.len(),
                 vectors: decision
@@ -1931,14 +1952,14 @@ fn summary_for_results(
             })
             .collect(),
         points: points
-            .iter()
+            .into_iter()
             .map(|point| PointCoverage {
                 kind: point.meta.kind.clone(),
                 covered: includes(&point.tests, point.covered),
             })
             .collect(),
         branches: branches
-            .iter()
+            .into_iter()
             .map(|branch| BranchCoverage {
                 kind: branch.meta.kind.clone(),
                 alternatives: branch
@@ -1951,7 +1972,7 @@ fn summary_for_results(
         // A line every frontend declined carries no coverage question, so it
         // is absent from the total rather than counted as uncovered.
         lines: lines
-            .iter()
+            .into_iter()
             .filter(|line| line.measured)
             .map(|line| includes(&line.tests, line.covered))
             .collect(),

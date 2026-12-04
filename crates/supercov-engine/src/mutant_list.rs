@@ -166,19 +166,34 @@ fn list_rust_mutants(
     recorded: &BTreeMap<String, std::collections::BTreeSet<String>>,
 ) -> ListedMutants {
     let files = recorded.iter().collect::<Vec<_>>();
+    // What the project's .cargo/mutants.toml leaves out, as cargo-mutants
+    // leaves it out.
+    let filter = crate::rust_mutants::FileFilter::of(root);
     let listed = crate::threads::parallel_map(&files, |(file, points)| {
         let source = std::fs::read_to_string(root.join(file)).ok()?;
-        crate::rust_mutants::list(file, &source, points).or_else(|| {
-            // A crate in a directory of the project (Rust compiled to wasm
-            // that JavaScript tests load) names its points by its files'
-            // paths in its Cargo workspace.
-            file.match_indices('/').find_map(|(at, _)| {
-                root.join(&file[..at])
-                    .join("Cargo.toml")
-                    .is_file()
-                    .then(|| crate::rust_mutants::list(&file[at + 1..], &source, points))
-                    .flatten()
-            })
+        let listed = crate::rust_mutants::list(file, &source, points);
+        if listed.is_some() {
+            return listed.filter(|_| filter.mutates(file)).or(Some(Vec::new()));
+        }
+        // A crate in a directory of the project (Rust compiled to wasm that
+        // JavaScript tests load) names its points by its files' paths in its
+        // Cargo workspace, whose own .cargo/mutants.toml says what it leaves
+        // out.
+        file.match_indices('/').find_map(|(at, _)| {
+            let crate_root = root.join(&file[..at]);
+            let inner = &file[at + 1..];
+            crate_root
+                .join("Cargo.toml")
+                .is_file()
+                .then(|| crate::rust_mutants::list(inner, &source, points))
+                .flatten()
+                .map(|listed| {
+                    if crate::rust_mutants::FileFilter::of(&crate_root).mutates(inner) {
+                        listed
+                    } else {
+                        Vec::new()
+                    }
+                })
         })
     });
     let mut mutants = BTreeMap::new();

@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, statSync } from "node:fs";
 import Module, { syncBuiltinESMExports } from "node:module";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { types } from "node:util";
 
 // In a container Supercov's `docker` launcher mounts the run's directory
 // into, its user (root) owns what it creates there; a directory made with
@@ -618,6 +619,33 @@ function patchBuilder(builder) {
     });
     patchedBuilders.add(builder);
 }
+// The walk reads an object's first 200 own keys. `Reflect.ownKeys` lists all
+// of them, a string per index first: an exported Buffer or table of tens of
+// thousands of entries cost a process milliseconds to drop all but 200. Own
+// keys list indices first, ascending, so these two answer without the list:
+// a typed array of 200 or more holds numbers at its first 200 keys, which the
+// walk passes over; an array (not a proxy, whose traps the list would run)
+// with its first 200 indices present has exactly those as its first keys.
+const EXPORT_KEY_LIMIT = 200;
+const FIRST_INDEX_KEYS = Array.from({ length: EXPORT_KEY_LIMIT }, (_, index) => String(index));
+const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length").get;
+function firstOwnKeys(object) {
+    if (ArrayBuffer.isView(object)) {
+        if (!types.isDataView(object) &&
+            Reflect.apply(typedArrayLength, object, []) >= EXPORT_KEY_LIMIT)
+            return [];
+    }
+    else if (Array.isArray(object) &&
+        !types.isProxy(object) &&
+        object.length >= EXPORT_KEY_LIMIT) {
+        let present = 0;
+        while (present < EXPORT_KEY_LIMIT && Object.hasOwn(object, present))
+            present++;
+        if (present === EXPORT_KEY_LIMIT)
+            return FIRST_INDEX_KEYS;
+    }
+    return Reflect.ownKeys(object);
+}
 function inspectExports(value, depth = 0) {
     if (((!value || typeof value !== "object") && typeof value !== "function") ||
         depth > 2)
@@ -632,7 +660,10 @@ function inspectExports(value, depth = 0) {
     // process a descriptor read per key of every export's members.
     if (depth === 2)
         return;
-    for (const key of Reflect.ownKeys(object).slice(0, 200)) {
+    const keys = firstOwnKeys(object);
+    const count = keys.length < EXPORT_KEY_LIMIT ? keys.length : EXPORT_KEY_LIMIT;
+    for (let index = 0; index < count; index++) {
+        const key = keys[index];
         if (key === "prototype" || key === "caller" || key === "callee")
             continue;
         try {
