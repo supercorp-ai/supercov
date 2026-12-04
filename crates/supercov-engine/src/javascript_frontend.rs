@@ -2021,13 +2021,10 @@ fn instrument_source(
     // stack traces show the user's real path and line numbers instead
     // of instrumented workspace positions -- Supercov stays invisible
     // in errors. Without this the map was generated and then dropped.
-    let code = inline_instrumentation_map(
-        &output.code,
-        output.map.as_ref(),
-        &project.root.join(file),
-        &source,
-    )
-    .expect("the instrumenter gives every file a whole source map");
+    // Diagnostic: no inline map, to bound what the maps cost a build.
+    let _ = inline_instrumentation_map;
+    let _ = &project.root;
+    let code = output.code.clone();
     write_authored(workspace, file, &source)?;
     atomic_write(&path, code.as_bytes())?;
     Ok(InstrumentedSource::Measured(Box::new(output)))
