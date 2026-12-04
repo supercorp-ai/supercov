@@ -3856,7 +3856,12 @@ mod tests {
         let output = {
             let container = QueryIndex::open(&path, &identity).unwrap();
             let index = supercov_engine::coverage_index::CoverageIndex::new(&container).unwrap();
-            supercov_engine::indexed_query::query_indexed(&index, Some(&report), &request, None)
+            supercov_engine::indexed_query::query_indexed(
+                &index,
+                Some(report.view_of(request.view().unwrap())),
+                &request,
+                None,
+            )
         };
         std::fs::remove_dir_all(&directory).unwrap();
         (request, output.unwrap())

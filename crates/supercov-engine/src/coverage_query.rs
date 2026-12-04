@@ -4622,21 +4622,23 @@ impl Search<'_> {
         if !self.seen.insert(state) {
             return Ok(());
         }
-        let mut unmet = self
+        // The unmet obligation with the fewest options left, then the least
+        // id: the first of a stable sort by those, found without sorting them
+        // all (`min_by_key` keeps the first of equals). A large run's search
+        // sorted a few hundred thousand obligations at every state.
+        let Some(obligation) = self
             .obligations
             .iter()
             .copied()
             .filter(|obligation| {
                 !skipped.contains(&obligation.key) && !obligation_satisfied(obligation, &selected)
             })
-            .collect::<Vec<_>>();
-        if unmet.is_empty() {
+            .min_by_key(|obligation| (feasible(obligation, &selected), &obligation.id))
+        else {
             self.best = selected;
             self.best_len = selected_len;
             return Ok(());
-        }
-        unmet.sort_by_cached_key(|obligation| (feasible(obligation, &selected), &obligation.id));
-        let obligation = unmet[0];
+        };
         for addition in additions(obligation, &selected) {
             if selected_len + addition.len() >= self.best_len {
                 continue;

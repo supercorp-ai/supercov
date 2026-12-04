@@ -3564,6 +3564,37 @@ fn check_results(request: &CoverageReportRequest) -> Result<(), ReportError> {
     Ok(())
 }
 
+/// One view of a request's results, built alone: all of them, those that
+/// passed, or those that failed, exactly as `analyze_coverage_results` builds
+/// that view beside the others. `minimize` reads one view; building all three
+/// held two whole copies of a large run's view at once, about 10 GB of
+/// Excalidraw's.
+pub fn analyze_coverage_view(
+    request: &CoverageReportRequest,
+    which: crate::coverage_index::CoverageViewId,
+) -> Result<CoverageView, ReportError> {
+    use crate::coverage_index::CoverageViewId;
+    check_results(request)?;
+    let default_model = javascript_coverage_model();
+    let coverage_model = request.coverage_model.as_ref().unwrap_or(&default_model);
+    let results = match which {
+        CoverageViewId::All => request.raw_results.iter().collect::<Vec<_>>(),
+        CoverageViewId::Passed => passing_coverage_results(&request.raw_results),
+        CoverageViewId::Failed => failed_coverage_results(&request.raw_results),
+    };
+    let mut view = create_coverage_view_with_model(
+        &request.manifest,
+        &results,
+        &request.generated_at,
+        coverage_model,
+        &mut Interner::default(),
+    )?;
+    if let Some(integrity) = &request.integrity {
+        view.integrity = Some(integrity.clone());
+    }
+    Ok(view)
+}
+
 pub fn analyze_coverage_results(
     request: &CoverageReportRequest,
 ) -> Result<CoverageReport, ReportError> {
@@ -3926,6 +3957,34 @@ pub fn analyze_coverage_archive(
 ) -> Result<CoverageReport, ReportError> {
     let (_, normalized, transport, _, mutation) = archive_request(request)?;
     finish_archive_analysis(normalized, transport, mutation)
+}
+
+/// One view of a stored run's evidence (`analyze_coverage_view`), with what
+/// its processes reported, as `analyze_coverage_archive` gives each of its
+/// views.
+pub fn analyze_coverage_archive_view(
+    request: &ArchiveReportRequest,
+    which: crate::coverage_index::CoverageViewId,
+) -> Result<CoverageView, ReportError> {
+    let (_, normalized, transport, _, _) = archive_request(request)?;
+    let view = analyze_coverage_view(&normalized, which).map(|mut view| {
+        view.transport = Some(transport);
+        view
+    });
+    std::thread::spawn(move || drop(normalized));
+    view
+}
+
+impl CoverageReport {
+    /// The view `which` names.
+    pub fn view_of(&self, which: crate::coverage_index::CoverageViewId) -> &CoverageView {
+        use crate::coverage_index::CoverageViewId;
+        match which {
+            CoverageViewId::All => &self.view,
+            CoverageViewId::Passed => &self.filters.passed,
+            CoverageViewId::Failed => &self.filters.failed,
+        }
+    }
 }
 
 fn finish_archive_analysis(
@@ -6326,6 +6385,25 @@ mod tests {
             test_exit_code: ExitCodeInput::Missing,
         };
         let report = analyze_coverage_results(&request).unwrap();
+        // Each view built alone, as `minimize` builds the one it reads, is
+        // the view built beside the others, integrity included or not.
+        let mut with_integrity = request.clone();
+        with_integrity.integrity = Some(serde_json::json!({"fingerprint": "f"}));
+        let whole = analyze_coverage_results(&with_integrity).unwrap();
+        for which in [
+            crate::coverage_index::CoverageViewId::All,
+            crate::coverage_index::CoverageViewId::Passed,
+            crate::coverage_index::CoverageViewId::Failed,
+        ] {
+            assert_eq!(
+                &analyze_coverage_view(&request, which).unwrap(),
+                report.view_of(which)
+            );
+            assert_eq!(
+                &analyze_coverage_view(&with_integrity, which).unwrap(),
+                whole.view_of(which)
+            );
+        }
         assert!(!report.filters.passed.points[0].covered);
         assert!(report.filters.passed.points[1].covered);
         assert!(!report.filters.passed.points[2].covered);
