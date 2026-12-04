@@ -62,6 +62,34 @@ export function reusedFrom(context, { tree, head, headTree, statuses = [] }) {
   return status?.state === 'success' && status.description?.startsWith(IN_FULL) ? head : '';
 }
 
+/**
+ * Whether a release pull request changes only what a release changes, over
+ * the commit of main it was cut from (`files`: GitHub's compare of the two):
+ * the changelog and the README, changelog fragments removed, the compatibility
+ * corpus's recordings of the new release added (the fast tier's `compat`
+ * tests read them), and elsewhere only lines whose one change is the version,
+ * `from` to `to`. '' when it does; otherwise the first file that is more.
+ */
+export function beyondRelease(files, from, to) {
+  if (!from || !to || from === to || files.length === 0) return 'no version bump';
+  for (const file of files) {
+    const path = file.filename;
+    if (path === 'CHANGELOG.md' || path === 'README.md') continue;
+    if (path.startsWith('changelog.d/') && file.status === 'removed') continue;
+    if (path.startsWith('tests/compat/runs/') && path.split('/')[4] === to && file.status === 'added') continue;
+    if (file.status !== 'modified' || !file.patch) return path;
+    const lines = file.patch.split('\n');
+    const removed = lines.filter((line) => line.startsWith('-')).map((line) => line.slice(1));
+    const added = lines.filter((line) => line.startsWith('+')).map((line) => line.slice(1));
+    if (removed.length === 0 || removed.length !== added.length) return path;
+    if (removed.some((line, index) => line === added[index] || line.replaceAll(from, to) !== added[index])) return path;
+  }
+  return '';
+}
+
+/** What a release pull request's tier says when it reused `base`'s pass. */
+export const releasedDescription = (base) => `${IN_FULL}: release files only over ${base.slice(0, 12)}, which passed in full; its release gates ran here`;
+
 /** What a tier reused from `head` says on the merged commit. */
 export const reusedDescription = (head) => `${IN_FULL} on ${head.slice(0, 12)}, the pull request's head, of this tree`;
 
@@ -73,7 +101,7 @@ export const reusedDescription = (head) => `${IN_FULL} on ${head.slice(0, 12)}, 
  * commit a push to main reuses the tier from ([`reusedFrom`]), which it says
  * as its own status instead of running.
  */
-export function decide(name, payload = {}, reused = '') {
+export function decide(name, payload = {}, reused = '', released = '') {
   if (name === 'schedule') return { run: true, full: true, reason: 'the nightly run of main' };
   if (name === 'workflow_dispatch') return { run: true, full: true, reason: 'a run by hand measures in full' };
   const pull = payload.pull_request ?? {};
@@ -98,6 +126,10 @@ export function decide(name, payload = {}, reused = '') {
   const asked = release ? 'a push to a release pull request' : action === 'labeled' ? `the \`${FULL_LABEL}\` label` : '';
   if (asked) {
     if (pull.draft) return { run: false, pending: 'A draft runs the fast tier alone: mark it ready for review to run the slow tier', reason: 'a draft' };
+    // Cut from a commit of main that passed both tiers in full, and changing
+    // only what a release changes: the same code, measured there. Only the
+    // release gates (native builds and packages of the new version) run.
+    if (release && released) return { run: true, full: true, released, reason: `a release pull request that changes only release files over ${released.slice(0, 12)}, which passed both tiers in full: only its release gates run` };
     return { run: true, full: true, reason: `${asked}, in full` };
   }
   // Any other pull request: main runs it, in full, once it merges. Running
@@ -109,13 +141,14 @@ export function decide(name, payload = {}, reused = '') {
  * A tier's commit status from its jobs' results: {state, description}.
  * `reused`: the commit whose pass in full the run reused, its jobs skipped.
  */
-export function verdict(results, full, reused = '') {
+export function verdict(results, full, reused = '', released = '') {
   const failed = Object.entries(results ?? {})
     .filter(([, need]) => need.result === 'failure' || need.result === 'cancelled')
     .map(([job, need]) => `${job} ${need.result === 'cancelled' ? 'was cancelled' : 'failed'}`);
   if (Object.keys(results ?? {}).length === 0) return { state: 'failure', description: 'No job ran' };
   if (failed.length > 0) return { state: 'failure', description: failed.join(', ').slice(0, 140) };
   if (reused) return { state: 'success', description: reusedDescription(reused) };
+  if (released) return { state: 'success', description: releasedDescription(released) };
   return { state: 'success', description: full ? IN_FULL : 'Passed on what the change can affect' };
 }
 
@@ -210,6 +243,30 @@ export function mainReuse(context, name) {
   }
 }
 
+/**
+ * For a release pull request, the commit of main it was cut from, when it
+ * passed both tiers in full and the pull request changes only release files
+ * over it ([`beyondRelease`]). '' otherwise, and where GitHub cannot say: the
+ * tier then runs in full, as it always did.
+ */
+export function releaseReuse(payload) {
+  const pull = payload.pull_request;
+  if (!pull || !isRelease(pull) || pull.draft) return '';
+  try {
+    const compare = JSON.parse(gh('api', `repos/${repository()}/compare/${pull.base.sha}...${pull.head.sha}`));
+    const base = compare.merge_base_commit?.sha;
+    // GitHub lists 300 files at most: a longer list is not all of it.
+    if (!base || !Array.isArray(compare.files) || compare.files.length >= 300) return '';
+    if (missing(statusesOf(base)).length > 0) return '';
+    const version = (sha) => JSON.parse(gh('api', `repos/${repository()}/contents/package.json?ref=${sha}`, '-H', 'Accept: application/vnd.github.raw')).version;
+    const more = beyondRelease(compare.files, version(base), version(pull.head.sha));
+    if (more) console.log(`Not release files only over ${base.slice(0, 12)}: ${more}`);
+    return more ? '' : base;
+  } catch {
+    return '';
+  }
+}
+
 function output(values) {
   const lines = Object.entries(values).map(([key, value]) => `${key}=${value}`).join('\n');
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines}\n`);
@@ -244,13 +301,13 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   if (command === 'decide') {
     const name = process.env.GITHUB_EVENT_NAME;
     const payload = event();
-    const decision = decide(name, payload, mainReuse(SLOW, name));
+    const decision = decide(name, payload, mainReuse(SLOW, name), releaseReuse(payload));
     // A pull request's head, or main's commit.
     const sha = payload.pull_request?.head?.sha ?? process.env.GITHUB_SHA;
     // Each night measures main again, but for Self Coverage when this commit
     // has a map already: Self Coverage's own schedule (every three hours) or
     // an older push measured it, and the map it keeps is the measurement.
-    let selfCoverage = decision.run;
+    let selfCoverage = decision.run && !decision.released;
     if (process.env.GITHUB_EVENT_NAME === 'schedule') {
       const measured = gh('run', 'list', '--repo', repository(), '--workflow', 'self-coverage.yml', '--commit', sha,
         '--status', 'success', '--limit', '20', '--json', 'event',
@@ -261,7 +318,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     if (decision.deferred) post(sha, SLOW, 'success', decision.deferred);
     if (decision.reused) post(sha, SLOW, 'success', reusedDescription(decision.reused));
     if (decision.run) post(sha, SLOW, 'pending', `Running: ${decision.reason}`);
-    output({ run: decision.run, full: Boolean(decision.full), 'self-coverage': selfCoverage, sha });
+    output({ run: decision.run, full: Boolean(decision.full), 'self-coverage': selfCoverage, released: decision.released ?? '', sha });
     if (process.env.GITHUB_STEP_SUMMARY) {
       appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Slow tier\n\n${decision.run ? 'Runs' : 'Does not run'}: ${decision.reason}.${selfCoverage || !decision.run ? '' : ' Self Coverage measured this commit on its push already.'}\n`);
     }
@@ -269,7 +326,8 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     const [context] = rest;
     const results = JSON.parse(process.env.RESULTS || '{}');
     // REUSED: the commit the run's plan reused this tier from, its jobs skipped.
-    const { state, description } = verdict(results, process.env.FULL === 'true', process.env.REUSED ?? '');
+    // RELEASED: the commit of main a release pull request reused the tier from.
+    const { state, description } = verdict(results, process.env.FULL === 'true', process.env.REUSED ?? '', process.env.RELEASED ?? '');
     post(process.env.SHA, context, state, description);
     process.exit(state === 'success' ? 0 : 1);
   } else if (command === 'verify-release') {

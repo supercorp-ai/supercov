@@ -229,15 +229,16 @@ jobs:
     if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',filesystems,')) && fromJSON(needs.plan.outputs.jobs)['filesystems'].run }}
     name: Filesystem safety (${{ matrix.os }}, ${{ matrix.partition }})
     runs-on: ${{ matrix.os }}
-    # Windows builds the workspace in about 7 minutes and ran its tests in
-    # about 23 minutes more, past the step's limit: a third of the tests
-    # each, side by side.
+    # Windows builds the workspace in about 5 minutes and ran its tests in
+    # about 23 minutes more, past the step's limit; at a fourth each, the
+    # slowest part still took 15 (4.32.0's release run). An eighth each, side
+    # by side: its longest test (about 7 minutes) is the floor.
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).filesystems.os }}
-        # Four parts of every test, or one of the affected tests alone.
+        # Eight parts of every test, or one of the affected tests alone.
         partition: ${{ fromJSON(needs.plan.outputs.jobs).filesystems.matrix.partition }}
     env:
       AFFECTED: ${{ fromJSON(needs.plan.outputs.jobs).filesystems.mode == 'partial' }}
@@ -282,7 +283,7 @@ jobs:
           node scripts/ci-affected.mjs nextest selection.json "$RUNNER_TEMP/tests.json" | tee -a "$GITHUB_STEP_SUMMARY"
       # A test that fails runs once more, as in CI's check job: one that then
       # passes is named, one that fails twice fails the job.
-      - run: cargo nextest run --workspace ${{ env.AFFECTED == 'true' && '--profile affected' || '' }} --retries 1 --no-fail-fast --no-tests=pass --partition hash:${{ matrix.partition }}/${{ env.AFFECTED == 'true' && 1 || 4 }}
+      - run: cargo nextest run --workspace ${{ env.AFFECTED == 'true' && '--profile affected' || '' }} --retries 1 --no-fail-fast --no-tests=pass --partition hash:${{ matrix.partition }}/${{ env.AFFECTED == 'true' && 1 || 8 }}
         timeout-minutes: 30
       - if: ${{ !cancelled() }}
         uses: ./.github/actions/flaky-tests
