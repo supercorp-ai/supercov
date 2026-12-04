@@ -96,24 +96,61 @@ pub fn success<T: Serialize>(
         }
         other => other,
     };
-    let json = newline_json(&SuccessEnvelope {
-        schema_version: AGENT_JSON_SCHEMA_VERSION,
-        ok: true,
-        command,
-        data,
-        pagination: page,
-    })
-    .expect("serializing a Supercov JSON envelope must not fail");
     // A test fault leaves room for no reply: each command's answer to one
     // too large runs under test.
     let max_bytes = crate::fault::or("reply-too-large", || 0, || AGENT_JSON_MAX_BYTES);
-    if json.len() > max_bytes {
+    // Kept only while it fits, and counted past that: every entry of a large
+    // run, asked for at once, was a gigabyte of text written only to be
+    // measured and refused.
+    let mut reply = Bounded {
+        kept: Vec::new(),
+        max_bytes,
+        written: 0,
+    };
+    serde_json::to_writer(
+        &mut reply,
+        &SuccessEnvelope {
+            schema_version: AGENT_JSON_SCHEMA_VERSION,
+            ok: true,
+            command,
+            data,
+            pagination: page,
+        },
+    )
+    .expect("serializing a Supercov JSON envelope must not fail");
+    // The reply ends with its newline.
+    let actual_bytes = reply.written + 1;
+    if actual_bytes > max_bytes {
         return Err(ResponseTooLarge {
-            actual_bytes: json.len(),
+            actual_bytes,
             max_bytes,
         });
     }
+    let mut json = String::from_utf8(reply.kept).expect("serde_json writes UTF-8");
+    json.push('\n');
     Ok(json)
+}
+
+/// A writer that keeps what it is given up to `max_bytes` and counts all of
+/// it.
+struct Bounded {
+    kept: Vec<u8>,
+    max_bytes: usize,
+    written: usize,
+}
+
+impl std::io::Write for Bounded {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.written += bytes.len();
+        if self.written <= self.max_bytes {
+            self.kept.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 pub fn failure(command: Option<&str>, error: &AgentError) -> String {
@@ -197,6 +234,45 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A reply is measured whole, the newline it ends with included, and
+    /// kept only while it fits: one byte over is refused with its size, as
+    /// when it was written out first.
+    #[test]
+    fn a_reply_s_size_is_counted_whole_and_its_text_kept_only_while_it_fits() {
+        let envelope = |data: &str| {
+            let mut json = serde_json::to_string(&SuccessEnvelope {
+                schema_version: AGENT_JSON_SCHEMA_VERSION,
+                ok: true,
+                command: "coverage.file",
+                data: &data,
+                pagination: None,
+            })
+            .unwrap();
+            json.push('\n');
+            json
+        };
+        let overhead = envelope("").len();
+        let fits = "x".repeat(AGENT_JSON_MAX_BYTES - overhead);
+        assert_eq!(
+            success("coverage.file", &fits, None).unwrap(),
+            envelope(&fits)
+        );
+        let over = format!("{fits}y");
+        assert_eq!(
+            success("coverage.file", &over, None),
+            Err(ResponseTooLarge {
+                actual_bytes: AGENT_JSON_MAX_BYTES + 1,
+                max_bytes: AGENT_JSON_MAX_BYTES,
+            })
+        );
+        let mut writer = Bounded {
+            kept: Vec::new(),
+            max_bytes: 1,
+            written: 0,
+        };
+        std::io::Write::flush(&mut writer).unwrap();
     }
 
     #[test]
