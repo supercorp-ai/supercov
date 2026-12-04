@@ -170,15 +170,14 @@ fn glob_set(globs: &[&str]) -> Option<globset::GlobSet> {
     for glob in globs {
         // With a separator, a glob matches the path from the root; without,
         // a file or directory name in any directory.
-        if glob.contains(SEPARATORS) {
-            add(glob)?;
+        let patterns = if glob.contains(SEPARATORS) {
+            vec![(*glob).to_owned()]
         } else {
-            add(&format!("**/{glob}"))?;
-            add(&format!("**/{glob}/**"))?;
-        }
+            vec![format!("**/{glob}"), format!("**/{glob}/**")]
+        };
+        patterns.iter().try_for_each(|pattern| add(pattern))?;
     }
-    let set = builder.build().ok()?;
-    (!set.is_empty()).then_some(set)
+    builder.build().ok().filter(|set| !set.is_empty())
 }
 
 /// A file's mutants as `mutants.json` lists them, each linked to the
