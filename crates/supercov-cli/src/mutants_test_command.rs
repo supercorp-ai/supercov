@@ -59,9 +59,12 @@ kills nothing, so the verdicts cannot gate) or no mutant could be run, and
 refuses a run that recorded no test.
 
 Accepted mutants: supercov.accepted.json at the project root, a list of
-{ \"id\": <mutant id>, \"reason\": <why no test can tell it apart> }. An
-accepted mutant still runs; it is shown as accepted and never fails the
-command. An entry whose mutant is killed or gone is listed as stale.
+{ \"id\": <mutant id>, \"anchor\": <its anchor>, \"reason\": <why no test
+can tell it apart> }. A failing mutant's anchor is in --json's gate. With
+an anchor, the entry finds its mutant wherever lines added above its
+function move its id; without one, by its id. An accepted mutant still
+runs; it is shown as accepted and never fails the command. An entry whose
+mutant is killed or gone is listed as stale.
 ";
 
 #[derive(Debug, Default)]
@@ -1161,6 +1164,8 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
     // mutants' tiers.
     let killers = supercov_engine::strong_tiers::killers(&plan, &earlier);
     drop(earlier);
+    // Every mutant of the run, which an accepted entry may name.
+    let whole = plan.clone();
     narrow(&mut plan, &root, run, options)?;
     let narrowed = plan.clone();
     // A shard's share is dealt from every mutant of the run, whatever has a
@@ -1364,7 +1369,18 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
     if let Some(budget) = options.budget {
         data["budget"]["seconds"] = json!(budget.as_secs());
     }
-    data["gate"] = gate(&root, &asked, &verdicts, options)?;
+    data["gate"] = gate(
+        &root,
+        &asked,
+        &whole
+            .mutants
+            .iter()
+            .map(|mutant| mutant.id.clone())
+            .collect(),
+        || anchors_of(&root, run, &whole),
+        &verdicts,
+        options,
+    )?;
     data["survivors"] = survivors(run, &asked, &verdicts);
     // What keeps this pass from gating, as `runs patch` says of a failed
     // suite: the answer stands, and the command exits 2.
@@ -1940,16 +1956,25 @@ fn plan_text(data: &Value) -> String {
     )
 }
 
-/// `supercov.accepted.json`: mutants a person judged equivalent, by id,
+/// One entry of `supercov.accepted.json`: a mutant a person judged
+/// equivalent, by its id and, where given, its anchor (`strong_anchors`),
 /// with the reason.
-fn read_accepted(root: &Path) -> Result<std::collections::BTreeMap<String, String>, String> {
+struct Accepted {
+    id: String,
+    /// Found by this where its id no longer names a mutant: lines added
+    /// above its declaration move its id, not its anchor.
+    anchor: Option<String>,
+    reason: String,
+}
+
+fn read_accepted(root: &Path) -> Result<Vec<Accepted>, String> {
     let path = root.join("supercov.accepted.json");
     let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(Default::default());
+        return Ok(Vec::new());
     };
     let entries = serde_json::from_slice::<Vec<Value>>(&bytes)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut accepted = std::collections::BTreeMap::new();
+    let mut accepted = Vec::new();
     for entry in entries {
         let id = entry["id"]
             .as_str()
@@ -1961,7 +1986,11 @@ fn read_accepted(root: &Path) -> Result<std::collections::BTreeMap<String, Strin
                 path.display()
             ));
         }
-        accepted.insert(id.to_owned(), reason.to_owned());
+        accepted.push(Accepted {
+            id: id.to_owned(),
+            anchor: entry["anchor"].as_str().map(str::to_owned),
+            reason: reason.to_owned(),
+        });
     }
     Ok(accepted)
 }
@@ -1991,14 +2020,61 @@ fn critical(file: &str, globs: &[String]) -> bool {
         .any(|glob| matches(glob.as_bytes(), file.as_bytes()))
 }
 
-/// The gate over the mutants asked about.
+/// The gate over the mutants asked about. `whole` is every mutant of the
+/// run, before `--diff` or `--file` narrowed it, and `anchors` gives each
+/// one's anchor (`strong_anchors`): an accepted entry names one of them, by
+/// its id or, once lines moved its id, by its anchor. A failing mutant is
+/// shown with its anchor, to accept it by.
 fn gate(
     root: &Path,
     asked: &[(String, String)],
+    whole: &BTreeSet<String>,
+    anchors: impl FnOnce() -> std::collections::BTreeMap<String, String>,
     verdicts: &std::collections::BTreeMap<String, Verdict>,
     options: &Options,
 ) -> Result<Value, String> {
-    let accepted = read_accepted(root)?;
+    let entries = read_accepted(root)?;
+    let mut anchors = Some(anchors);
+    let mut computed = None;
+    let mut anchor_of = || {
+        computed
+            .get_or_insert_with(|| anchors.take().map(|of| of()).unwrap_or_default())
+            .clone()
+    };
+    let by_anchor = if entries.iter().any(|entry| entry.anchor.is_some()) {
+        anchor_of()
+            .into_iter()
+            .map(|(id, anchor)| (anchor, id))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    } else {
+        Default::default()
+    };
+    // Each entry's mutant now: by its anchor where it has one (lines added
+    // above its declaration move its id, not its anchor), else by its id.
+    let mut accepted = std::collections::BTreeMap::new();
+    let mut moved = Vec::new();
+    let mut stale = Vec::new();
+    for entry in &entries {
+        let now = match &entry.anchor {
+            Some(anchor) => by_anchor.get(anchor).cloned(),
+            None => whole.contains(&entry.id).then(|| entry.id.clone()),
+        };
+        // Gone, or killed: no longer equivalent. One with no verdict here
+        // (another share's, or left out of this pass) is not judged.
+        let killed = now.as_ref().is_some_and(|now| {
+            verdicts
+                .get(now)
+                .is_some_and(|verdict| !UNDETECTED.contains(&verdict.status.as_str()))
+        });
+        let Some(now) = now.filter(|_| !killed) else {
+            stale.push(entry.id.clone());
+            continue;
+        };
+        if now != entry.id {
+            moved.push(json!({"id": entry.id, "now": now}));
+        }
+        accepted.insert(now, entry.reason.as_str());
+    }
     let mut failing = Vec::new();
     let mut accepted_shown = Vec::new();
     for (id, file) in asked {
@@ -2019,23 +2095,16 @@ fn gate(
                 "status": verdict.status,
                 "critical": in_critical,
                 "reason": verdict.reason,
+                "anchor": anchor_of().get(id),
             }));
         }
     }
-    let stale = accepted
-        .keys()
-        .filter(|id| {
-            verdicts
-                .get(*id)
-                .is_none_or(|verdict| !UNDETECTED.contains(&verdict.status.as_str()))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
     Ok(json!({
         "failed": !failing.is_empty(),
         "failing": failing,
         "accepted": accepted_shown,
         "staleAccepted": stale,
+        "movedAccepted": moved,
     }))
 }
 
@@ -2057,6 +2126,12 @@ fn gate_text(gate: &Value) -> String {
     if stale > 0 {
         text.push_str(&format!(
             "  {stale} accepted mutant(s) in supercov.accepted.json are killed or gone: remove them\n"
+        ));
+    }
+    let moved = gate["movedAccepted"].as_array().map_or(0, Vec::len);
+    if moved > 0 {
+        text.push_str(&format!(
+            "  {moved} accepted mutant(s) in supercov.accepted.json were found by their anchor: their ids moved\n"
         ));
     }
     text
@@ -2446,6 +2521,9 @@ impl Progress {
             // When the pass's first attempt with a mutant began: its pace is
             // measured from there, not from the command's start.
             let mut first_mutant_at = None;
+            // Whether the driver has said what it does first (a build, its
+            // baselines).
+            let mut said_a_phase = false;
             let mut estimate = Estimate::default();
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                 stopped.recv_timeout(SAVE_INTERVAL.min(interval))
@@ -2469,18 +2547,33 @@ impl Progress {
                     let status = crate::strong_status::read(
                         &results.with_file_name("playwright").join("status"),
                     );
-                    first_mutant_at = first_mutant_at
-                        .or(status.as_ref().and_then(|status| status.first_mutant_at));
-                    let pace = first_mutant_at.map_or(started.elapsed(), |first| {
-                        std::time::Duration::from_millis(now.saturating_sub(first))
-                    });
-                    let left = status.as_ref().and_then(|status| status.left_ms);
-                    let estimate =
-                        estimate.left(&verdicts, &costs, pace, std::time::Instant::now());
                     let phase = std::fs::read_to_string(
                         results.with_file_name(supercov_engine::strong_driver::PHASE),
                     )
                     .ok();
+                    first_mutant_at = first_mutant_at
+                        .or(status.as_ref().and_then(|status| status.first_mutant_at));
+                    // A driver that says no first attempt (Rust's) says what
+                    // it does first instead: once it says nothing, its builds
+                    // and baselines are over and its mutants run.
+                    if phase.is_some() {
+                        said_a_phase = true;
+                    } else if said_a_phase && first_mutant_at.is_none() {
+                        first_mutant_at = Some(now);
+                    }
+                    let pace = first_mutant_at.map_or(started.elapsed(), |first| {
+                        std::time::Duration::from_millis(now.saturating_sub(first))
+                    });
+                    let left = status.as_ref().and_then(|status| status.left_ms);
+                    // Before then, the verdicts so far (mutants that do not
+                    // compile, found by building) are no pace: 26 minutes of
+                    // building and baselines over the first 7 mutants said
+                    // "about 228m left" of a pass that ended 4 minutes on.
+                    let estimate = if said_a_phase && first_mutant_at.is_none() {
+                        None
+                    } else {
+                        estimate.left(&verdicts, &costs, pace, std::time::Instant::now())
+                    };
                     eprintln!(
                         "{}",
                         progress_line(
