@@ -745,6 +745,15 @@ A mutant the compiler refuses is `unviable`, as cargo-mutants reports it,
 those no test reaches included; a mutant in code the compiler evaluates
 (`const`, `static`, `const fn`) is built on its own.
 
+Files the project's `.cargo/mutants.toml` leaves out list no mutants, as
+cargo-mutants lists none: its `exclude_globs`, and `examine_globs` (only
+these), matched as cargo-mutants matches them. A glob with a `/` matches the
+path from the workspace's root; one without matches a file or directory name
+anywhere, so `exclude_globs = ["testkit"]` leaves out a `crates/testkit`
+helper crate's files. Coverage still counts those files, as cargo-llvm-cov
+does. Its `exclude_re` and `examine_re`, which match cargo-mutants' names
+for mutants, are not read.
+
 - **Candidates** run cheapest first, by the measured run's times. A test's
   baseline (its run without a mutant, in the switched build) runs the first
   time a mutant gets to it, and serves the rest of the pass: most mutants
