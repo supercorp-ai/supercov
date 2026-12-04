@@ -217,12 +217,20 @@ var pendingDefaults = /* @__PURE__ */ new Map();
 function vectorKey(vector) {
   return vector.values.map((value) => value === null ? "-" : value ? "T" : "F").join("") + ":" + (vector.outcome ? "T" : "F");
 }
+// node:fs, once found: a built-in module is one object for the process's
+// life, and a server asked for it on every first hit.
+var foundFs;
 function getFs() {
+  if (foundFs !== void 0)
+    return foundFs;
   if (isBrowser || typeof process === "undefined")
     return void 0;
   try {
     const getBuiltinModule = process.getBuiltinModule;
-    return getBuiltinModule == null ? void 0 : getBuiltinModule("node:fs");
+    const fs = getBuiltinModule == null ? void 0 : getBuiltinModule("node:fs");
+    if (fs)
+      foundFs = fs;
+    return fs;
   } catch (e) {
     return void 0;
   }
@@ -1583,16 +1591,23 @@ function persistedKey(record) {
 // thousands. Anything else -- no test, no phase, a buffered attempt, a
 // snapshot-kept run, an attempt file's first line -- goes through
 // appendServer.
-function scopedRecordTarget(phaseId) {
+// The target is one object per scope and root, kept on the scope's location.
+// A first hit that already worked out its request's context passes it.
+function scopedRecordTarget(phaseId, context) {
   if (!phaseId || state.runtimeSnapshots)
     return void 0;
-  const scope = currentRequestContext().scope;
+  const scope = (context === void 0 ? currentRequestContext() : context).scope;
   if (scope === void 0 || !scope.runId || !getFs())
     return void 0;
   if (state.bufferedAttempts.size !== 0 && state.bufferedAttempts.has(cachedAttemptKey(scope)))
     return void 0;
   const location = scopedEvidenceLocation(scope);
-  return scopedPathsWritten.has(location.path) ? { scope, location } : void 0;
+  if (!scopedPathsWritten.has(location.path))
+    return void 0;
+  let target = location.target;
+  if (target === void 0 || target.scope !== scope)
+    target = location.target = { scope, location };
+  return target;
 }
 function enqueueScopedLine(target, line) {
   try {
@@ -1605,8 +1620,8 @@ function enqueueScopedLine(target, line) {
 }
 // A first hit, written as appendServer writes `{ type: "hit", id, timestampMs,
 // phaseId }`: the same line, byte for byte.
-function appendServerHit(id, timestampMs, phaseId) {
-  const target = scopedRecordTarget(phaseId);
+function appendServerHit(id, timestampMs, phaseId, context) {
+  const target = scopedRecordTarget(phaseId, context);
   if (target === void 0) {
     appendServer(phaseId ? { type: "hit", id, timestampMs, phaseId } : { type: "hit", id, timestampMs });
     return;
@@ -1660,8 +1675,7 @@ function appendServer(record) {
     // Work done while handling a request that named no test -- a webhook a
     // mock server sends -- says so, with the request's number.
     const stored = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore();
-    const unscopedRequest = !scope && stored && stored.request && !answered(stored) ? { request: stored.request } : {};
-    const serialized = __spreadValues(__spreadValues(__spreadValues({}, record), scope ? { scope } : {}), unscopedRequest);
+    const serialized = scope ? { ...record, scope } : stored && stored.request && !answered(stored) ? { ...record, request: stored.request } : { ...record };
     if (scope && state.bufferedAttempts.has(attemptKey(scope))) {
       const key = attemptKey(scope);
       const buffered = (_c = state.serverBuffers.get(key)) != null ? _c : {
@@ -1739,8 +1753,16 @@ function withCoverageCarrier(carrier, callback) {
   const decoded = typeof carrier === "string" ? decodeCoverageCarrier(carrier) : carrier;
   if (!serverPhaseStorage || !decoded)
     return callback();
-  const context = __spreadValues(__spreadValues(__spreadValues({}, decoded.scope ? { scope: decoded.scope } : {}), decoded.phaseId ? { phaseId: decoded.phaseId } : {}), decoded[REQUEST_LIFETIME] ? { [REQUEST_LIFETIME]: decoded[REQUEST_LIFETIME] } : {});
+  const context = carriedContext(decoded.scope, decoded.phaseId, decoded[REQUEST_LIFETIME]);
   return serverPhaseStorage.run(context, () => withProbeV2Context(context, callback));
+}
+// The context a carrier runs its callback in: its scope, its phase and its
+// request's lifetime, those it has, in that order, as one literal each.
+function carriedContext(scope, phaseId, lifetime) {
+  const context = scope ? phaseId ? { scope, phaseId } : { scope } : phaseId ? { phaseId } : {};
+  if (lifetime)
+    __defProp(context, REQUEST_LIFETIME, { __proto__: null, enumerable: true, configurable: true, writable: true, value: lifetime });
+  return context;
 }
 function assertionPhaseState(scope) {
   const key = attemptKey(scope);
@@ -2153,6 +2175,18 @@ installServerChildPropagation();
 function phaseBelongsToAttempt(phaseId, attemptId) {
   return typeof phaseId === "string" && typeof attemptId === "string" && attemptId.length > 0 && phaseId.startsWith(`${attemptId}:`);
 }
+function contextPhaseId(context) {
+  const active = runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__;
+  if (context.phaseId && active && !phaseBelongsToAttempt(context.phaseId, active.attemptId))
+    return void 0;
+  return context.phaseId;
+}
+// currentPhaseId in a process, given the current request's context.
+function serverPhaseId(context) {
+  if (runtimeGlobal.__SUPERCOV_PHASE_ID__)
+    return runtimeGlobal.__SUPERCOV_PHASE_ID__;
+  return contextPhaseId(context);
+}
 function currentPhaseId() {
   if (runtimeGlobal.__SUPERCOV_PHASE_ID__)
     return runtimeGlobal.__SUPERCOV_PHASE_ID__;
@@ -2165,11 +2199,7 @@ function currentPhaseId() {
     // Where the process knows which test is running, only that test's phases
     // are honoured; a server process, which learns its test from the request,
     // keeps the carried phase.
-    const context = currentRequestContext();
-    const active = runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__;
-    if (context.phaseId && active && !phaseBelongsToAttempt(context.phaseId, active.attemptId))
-      return void 0;
-    return context.phaseId;
+    return contextPhaseId(currentRequestContext());
   }
   try {
     // The stored phase is per origin, so in a browser context that outlives
@@ -2225,6 +2255,10 @@ function requestCoverageContext(value) {
       if (separator < 0)
         continue;
       const name = part.slice(0, separator).trim();
+      // Only Supercov's own cookies are read: decoding every other cookie a
+      // request carries, on every request, kept none of them.
+      if (name !== COVERAGE_SCOPE_COOKIE && name !== COVERAGE_PHASE_COOKIE && name !== COVERAGE_SCOPE_SITE_COOKIE && name !== COVERAGE_PHASE_SITE_COOKIE)
+        continue;
       const encoded = part.slice(separator + 1).trim();
       try {
         cookies.set(name, decodeURIComponent(encoded));
@@ -2241,7 +2275,7 @@ function requestCoverageContext(value) {
   // the stored phase does (see currentPhaseId); a request carrying a scope
   // and a phase from different attempts keeps the scope and drops the phase.
   const phaseId = typeof rawPhaseId === "string" && rawPhaseId.length > 0 && (!scope || phaseBelongsToAttempt(rawPhaseId, scope.attemptId)) ? rawPhaseId : void 0;
-  return __spreadValues(__spreadValues({}, scope ? { scope } : {}), phaseId ? { phaseId } : {});
+  return carriedContext(scope, phaseId, void 0);
 }
 // Keep connection ownership on the emitter, without changing listener
 // identity (removeListener/off and once still see the original callbacks).
@@ -2370,18 +2404,50 @@ function installNodeRequestPropagation() {
           owningRequest(message.server, message.request, message.response);
       });
   } catch {}
-  EventEmitter.prototype.emit = function(event, ...args) {
+  // The context an emitter's events run in, made once per context it
+  // carries: what withCoverageCarrier({ version: 1, ...context }) runs them
+  // in, which built three objects and a carrier for every event of every
+  // request's streams, and a new context each time, whose epoch was then
+  // looked up by its key.
+  const carriedContexts = new WeakMap();
+  const emitterContext = (context) => {
+    const scope = context.scope;
+    const phaseId = context.phaseId;
+    const lifetime = context[REQUEST_LIFETIME];
+    const carried = carriedContexts.get(context);
+    if (carried !== void 0 && carried.scope === scope && carried.phaseId === phaseId && carried.lifetime === lifetime)
+      return carried.context;
+    const made = carriedContext(scope, phaseId, lifetime);
+    carriedContexts.set(context, { scope, phaseId, lifetime, context: made });
+    return made;
+  };
+  EventEmitter.prototype.emit = function(event) {
     let context = emitterCoverageContexts.get(this);
     if ((event === "request" || event === "upgrade") &&
         ((Server && this instanceof Server) || (SecureServer && this instanceof SecureServer))) {
-      const owner = owningRequest(this, args[0], args[1]);
+      const owner = owningRequest(this, arguments[1], arguments[2]);
       if (owner) context = owner;
     }
-    const invoke = () => Reflect.apply(original, this, [event, ...args]);
+    // Most events are of emitters no request owns: they are emitted as they
+    // are, with no closure or copy of their arguments.
+    if (!context) {
+      if (event !== "close")
+        return Reflect.apply(original, this, arguments);
+      try {
+        return Reflect.apply(original, this, arguments);
+      } finally {
+        emitterCoverageContexts.delete(this);
+      }
+    }
+    const args = arguments;
+    const invoke = () => Reflect.apply(original, this, args);
     try {
-      if (context && context.request && !context.scope)
+      if (context.request && !context.scope)
         return serverPhaseStorage.run(context, () => withProbeV2Context(context, invoke));
-      return context ? withCoverageCarrier({ version: 1, ...context }, invoke) : invoke();
+      if (!serverPhaseStorage)
+        return invoke();
+      const carried = emitterContext(context);
+      return serverPhaseStorage.run(carried, () => withProbeV2Context(carried, invoke));
     } finally {
       if (event === "close") emitterCoverageContexts.delete(this);
     }
@@ -2410,7 +2476,7 @@ function withRequestPhase(handler, event) {
     // An untagged request to a test-owned server must not erase that server's
     // owner. Shared servers have no captured test scope and stay unattributed.
     const inheritedContext = requestContext && requestContext.scope ? {} : registeredContext.scope ? registeredContext : requestContext === void 0 ? currentRequestContext() : {};
-    const context = __spreadValues(__spreadValues({}, ((_a8 = requestContext == null ? void 0 : requestContext.scope) != null ? _a8 : inheritedContext.scope) ? { scope: (_b = requestContext == null ? void 0 : requestContext.scope) != null ? _b : inheritedContext.scope } : {}), ((_c = requestContext == null ? void 0 : requestContext.phaseId) != null ? _c : inheritedContext.phaseId) ? { phaseId: (_d = requestContext == null ? void 0 : requestContext.phaseId) != null ? _d : inheritedContext.phaseId } : {});
+    const context = carriedContext((_b = requestContext == null ? void 0 : requestContext.scope) != null ? _b : inheritedContext.scope, (_d = requestContext == null ? void 0 : requestContext.phaseId) != null ? _d : inheritedContext.phaseId, void 0);
     if (requestContext !== void 0 && !context.scope)
       context.request = nextUnscopedRequest();
     let lifetime = requestContext !== void 0 ? args.map((argument) => argument && typeof argument === "object" ? argument[REQUEST_LIFETIME] : void 0).find((found) => found !== void 0) : void 0;
@@ -2504,16 +2570,22 @@ function recordCoverageHit(id) {
     return;
   builtinMapSet.call(state.hitEpochs, id, epoch);
   const timestampMs = Date.now();
-  const phaseId = currentPhaseId();
   if (isBrowser) {
+    const phaseId = currentPhaseId();
     if (recordBrowserEvent("hit", id, void 0, timestampMs, phaseId, "browser"))
       persistBrowser();
-  } else if (state.runtimeSnapshots) {
+    return;
+  }
+  // The request's context, looked up once for the phase and the record's
+  // target: the same store both lookups found.
+  const context = currentRequestContext();
+  const phaseId = serverPhaseId(context);
+  if (state.runtimeSnapshots) {
     // What appendServer does with a snapshot-kept run's record, without the
     // record: an object built per first hit only to be read once.
     recordBrowserEvent("hit", id, void 0, timestampMs, phaseId, "server");
   } else {
-    appendServerHit(id, timestampMs, phaseId);
+    appendServerHit(id, timestampMs, phaseId, context);
   }
 }
 // A first hit's event, built as one literal in the order the spread helpers
@@ -2913,12 +2985,7 @@ function noteValue(epochs, type, id, outcome) {
   if (!known)
     workerEvidenceChanged();
   const phaseId = currentPhaseId();
-  appendServer(__spreadValues({
-    type,
-    id,
-    outcome,
-    timestampMs: Date.now()
-  }, phaseId ? { phaseId } : {}));
+  appendServer(phaseId ? { type, id, outcome, timestampMs: Date.now(), phaseId } : { type, id, outcome, timestampMs: Date.now() });
 }
 function probePrimitive(value) {
   return value === null || typeof value !== "object" && typeof value !== "function" && typeof value !== "symbol";
