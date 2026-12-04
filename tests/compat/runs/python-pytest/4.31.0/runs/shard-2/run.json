@@ -1,7 +1,7 @@
 {
-  "id": "run_a93723fa84e67a6c",
-  "startedAt": "2026-12-04T01:35:30.869Z",
-  "durationMs": 91.2,
+  "id": "run_aa42f67df4ae59fd",
+  "startedAt": "2026-12-04T02:22:46.253Z",
+  "durationMs": 170.5,
   "command": [
     "python3",
     "-m",
@@ -37,15 +37,15 @@
     "file": "evidence.raw.gz",
     "files": 6,
     "uncompressedBytes": 13398,
-    "compressedBytes": 5403
+    "compressedBytes": 5418
   },
   "timings": {
-    "initializationMs": 0.2,
+    "initializationMs": 0.1,
     "workspacePreparationMs": 0,
-    "adapterSetupMs": 4.8,
+    "adapterSetupMs": 5.6,
     "instrumentedBuildMs": 0,
-    "testCommandMs": 81.7,
-    "evidencePublicationMs": 4.4
+    "testCommandMs": 162.3,
+    "evidencePublicationMs": 2.4
   },
   "recordedBy": "4.31.0"
 }
