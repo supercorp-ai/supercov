@@ -239,38 +239,53 @@ fn serve_together(crates: &[&str]) -> Option<Dev> {
 }
 
 fn start(directory: &std::path::Path, configs: &[String], vars: &[&str]) -> Dev {
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let storage = std::env::temp_dir().join(format!("planes-storage-{}-{port}", std::process::id()));
-    let mut command = Command::new("wrangler");
-    command
-        .current_dir(directory)
-        .arg("dev")
-        .args(configs)
-        .args(["--local", "--ip", "127.0.0.1", "--port", &port.to_string(), "--show-interactive-dev-session=false"])
-        .args(["--persist-to", &storage.display().to_string()]);
-    for var in vars {
-        command.args(["--var", var]);
-    }
-    // What wrangler says, kept to say why a Worker never answered.
-    let log = std::env::temp_dir().join(format!("planes-wrangler-{}-{port}.log", std::process::id()));
-    let output = std::fs::File::create(&log).unwrap();
-    let child = command
-        .stdin(Stdio::null())
-        .stdout(output.try_clone().unwrap())
-        .stderr(output)
-        .process_group(0)
-        .spawn()
-        .expect("wrangler on PATH");
-    let dev = Dev { child, port, storage };
-    for _ in 0..1200 {
-        if get(port, "/ready").as_deref() == Some("ready") {
-            return dev;
+    // A port free when asked for can be taken before wrangler binds it, by
+    // another test's Worker starting beside it: wrangler then exits at once
+    // ("Address already in use"), and waiting on it out the ten minutes
+    // failed the gate. One that exits is started again on another port.
+    for _ in 0..5 {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let storage = std::env::temp_dir().join(format!("planes-storage-{}-{port}", std::process::id()));
+        let mut command = Command::new("wrangler");
+        command
+            .current_dir(directory)
+            .arg("dev")
+            .args(configs)
+            .args(["--local", "--ip", "127.0.0.1", "--port", &port.to_string(), "--show-interactive-dev-session=false"])
+            .args(["--persist-to", &storage.display().to_string()]);
+        for var in vars {
+            command.args(["--var", var]);
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // What wrangler says, kept to say why a Worker never answered.
+        let log = std::env::temp_dir().join(format!("planes-wrangler-{}-{port}.log", std::process::id()));
+        let output = std::fs::File::create(&log).unwrap();
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .process_group(0)
+            .spawn()
+            .expect("wrangler on PATH");
+        let mut dev = Dev { child, port, storage };
+        let mut exited = false;
+        for _ in 0..1200 {
+            if get(port, "/ready").as_deref() == Some("ready") {
+                return dev;
+            }
+            if dev.child.try_wait().unwrap().is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        let tail = said.lines().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        if !exited {
+            panic!("wrangler dev never answered:\n{tail}");
+        }
+        eprintln!("wrangler dev exited before it answered; started again on another port:\n{tail}");
     }
-    let said = std::fs::read_to_string(&log).unwrap_or_default();
-    let tail = said.lines().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-    panic!("wrangler dev never answered:\n{tail}");
+    panic!("wrangler dev exited before it answered, on five ports");
 }
 
 #[test]

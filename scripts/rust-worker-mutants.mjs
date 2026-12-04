@@ -149,31 +149,42 @@ fn get(port: u16, path: &str) -> Option<String> {
 }
 
 fn serve_with(wrangler: &str, config: &str) -> Dev {
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    // What wrangler said, for the gate to show when a test fails.
-    let log = std::fs::File::create(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../wrangler-{port}.log")),
-    )
-    .unwrap();
-    let child = Command::new(wrangler)
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../worker"))
-        .args(["dev", "-c", config, "--local", "--ip", "127.0.0.1", "--port", &port.to_string(), "--show-interactive-dev-session=false"])
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .process_group(0)
-        .spawn()
-        .expect("wrangler");
-    let dev = Dev { child, port };
-    // Four minutes, for a real wrangler that builds the Worker first: one
-    // that never answers fails its test, not the job.
-    for _ in 0..480 {
-        if get(port, "/ready").as_deref() == Some("ready") {
-            return dev;
+    // A port free when asked for can be taken before wrangler binds it, by
+    // another test's Worker starting beside it: wrangler then exits at once.
+    // One that exits is started again on another port.
+    for _ in 0..5 {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // What wrangler said, for the gate to show when a test fails.
+        let log = std::fs::File::create(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../wrangler-{port}.log")),
+        )
+        .unwrap();
+        let child = Command::new(wrangler)
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../worker"))
+            .args(["dev", "-c", config, "--local", "--ip", "127.0.0.1", "--port", &port.to_string(), "--show-interactive-dev-session=false"])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .process_group(0)
+            .spawn()
+            .expect("wrangler");
+        let mut dev = Dev { child, port };
+        // Four minutes, for a real wrangler that builds the Worker first: one
+        // that never answers fails its test, not the job.
+        for _ in 0..480 {
+            if get(port, "/ready").as_deref() == Some("ready") {
+                return dev;
+            }
+            if dev.child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        if dev.child.try_wait().unwrap().is_none() {
+            panic!("wrangler dev never answered");
+        }
     }
-    panic!("wrangler dev never answered");
+    panic!("wrangler dev exited before it answered, on five ports");
 }
 
 #[test]
