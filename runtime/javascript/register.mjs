@@ -217,10 +217,26 @@ function installProjectSourceText() {
     };
     const { readFileSync: readSync, readFile: readCallback, existsSync: exists } = fs;
     const { readFile: readPromise } = fs.promises;
+    // `file` is a project path as authored-sources.json lists it. One of
+    // plain segments joins to its root as `resolve` would put it together,
+    // without the work `resolve` does per call: every process works out each
+    // measured file's place once (`lengths` below).
+    const changedBase = resolve(changedRoot);
+    const authoredBase = resolve(authoredRoot);
+    const plainPath = (file) => sep === "/" &&
+        typeof file === "string" &&
+        file !== "" &&
+        !file.endsWith("/") &&
+        !file.startsWith("/") &&
+        !file.includes("\\") &&
+        !file.includes("//") &&
+        !/(?:^|\/)\.{1,2}(?:\/|$)/.test(file);
+    const under = (root, base, file) => plainPath(file) && base !== "/" ? `${base}/${file}` : resolve(root, file);
+    const changedText = (file) => under(changedRoot, changedBase, file);
     // The text a tool of the command wrote to the file, or what its author wrote.
     const authoredText = (file) => {
-        const changed = resolve(changedRoot, file);
-        return exists(changed) ? changed : resolve(authoredRoot, file);
+        const changed = changedText(file);
+        return exists(changed) ? changed : under(authoredRoot, authoredBase, file);
     };
     const testFile = (file) => /(?:^|\/)(?:tests?|__tests__|specs?|e2e)\//.test(file) ||
         /[._-](?:test|spec)\.[cm]?[jt]sx?$/.test(file);
@@ -285,9 +301,18 @@ function installProjectSourceText() {
     // is given text as long as one of them.
     let byText;
     const lengths = new Set();
+    // The size of the file `authoredText` names: the command's change when
+    // one exists, else the authored text. One stat answers both whether the
+    // change exists and its size; `existsSync` is false on any error, as the
+    // change is passed over here on one.
     for (const file of authored) {
         try {
-            lengths.add(fs.statSync(authoredText(file)).size);
+            let found;
+            try {
+                found = fs.statSync(changedText(file), { throwIfNoEntry: false });
+            }
+            catch { }
+            lengths.add((found ?? fs.statSync(under(authoredRoot, authoredBase, file))).size);
         }
         catch { }
     }
