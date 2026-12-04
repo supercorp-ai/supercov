@@ -163,6 +163,8 @@ jobs:
           key: apt-chromium-speed-${{ runner.os }}-${{ runner.arch }}-1.49.1
           prefix: apt-chromium-speed-${{ runner.os }}-${{ runner.arch }}-
       - name: Measure and strong pass
+        env:
+          RALLLY_STRONG_FILE: instrumentation-client.ts
         run: node benchmarks/mutation/playwright-rallly.mjs --supercov bin/supercov --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" --budget 240
       - name: Where the pass's time went
         if: ${{ !cancelled() }}
