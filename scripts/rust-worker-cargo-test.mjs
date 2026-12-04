@@ -131,24 +131,36 @@ fn get(port: u16, path: &str) -> Option<String> {
 }
 
 fn serve() -> Dev {
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let child = Command::new("wrangler")
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../worker"))
-        .args(["dev", "--local", "--ip", "127.0.0.1", "--port", &port.to_string(), "--show-interactive-dev-session=false"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .expect("wrangler on PATH");
-    let dev = Dev { child, port };
-    for _ in 0..1200 {
-        if get(port, "/ready").as_deref() == Some("ready") {
-            return dev;
+    // A port free when asked for can be taken before wrangler binds it, by
+    // another test's Worker starting beside it: wrangler then exits at once,
+    // and waiting on it out the ten minutes failed the gate. One that exits
+    // is started again on another port.
+    for _ in 0..5 {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let child = Command::new("wrangler")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../worker"))
+            .args(["dev", "--local", "--ip", "127.0.0.1", "--port", &port.to_string(), "--show-interactive-dev-session=false"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("wrangler on PATH");
+        let mut dev = Dev { child, port };
+        for _ in 0..1200 {
+            if get(port, "/ready").as_deref() == Some("ready") {
+                return dev;
+            }
+            if dev.child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        if dev.child.try_wait().unwrap().is_none() {
+            panic!("wrangler dev never answered");
+        }
     }
-    panic!("wrangler dev never answered");
+    panic!("wrangler dev exited before it answered, on five ports");
 }
 
 #[test]
