@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import test from "node:test";
 
 // A copy as a run lays it out: a measured browser script rewritten with its
@@ -54,8 +53,8 @@ function project(t) {
   return { copy, authored };
 }
 
-const run = (copy, args, env = {}) => spawnSync(process.execPath, [`--import=${resolve(copy, ".supercov/node_modules/register.mjs")}`, ...args], {
-  cwd: copy, encoding: "utf8", timeout: 15000, env: { ...process.env, ...env },
+const run = (copy, args) => spawnSync(process.execPath, [`--import=${resolve(copy, ".supercov/node_modules/register.mjs")}`, ...args], {
+  cwd: copy, encoding: "utf8", timeout: 15000,
 });
 
 test("a test file reads a measured file as written; servers, helpers and tools read the copy", t => {
@@ -81,55 +80,4 @@ test("a syntax check of a file with an inline map passes with source maps on", t
   writeFileSync(resolve(copy, "assets/mapped.js"), `var x = 1;\n//# sourceMappingURL=data:application/json;base64,${map}\n`);
   const result = run(copy, ["--enable-source-maps", "--check", "assets/mapped.js"]);
   assert.equal(result.status, 0, result.stderr);
-});
-
-// The lengths of the measured files' text are worked out by the first
-// process that runs text in a sandbox and kept beside the run's compiled
-// code; the processes after it read them there.
-test("the measured files' lengths are worked out once a run and read by later processes", t => {
-  const { copy, authored } = project(t);
-  const cache = resolve(copy, ".supercov/evidence/compile-cache-run_test");
-  const first = run(copy, ["test/read.cjs"], { SUPERCOV_COMPILE_CACHE: cache });
-  assert.equal(first.status, 0, first.stderr);
-  assert.equal(JSON.parse(first.stdout).sandboxed, "instrumented");
-  const kept = readdirSync(cache).filter((name) => name.startsWith("authored-lengths-"));
-  assert.equal(kept.length, 1);
-  assert.deepEqual(JSON.parse(readFileSync(resolve(cache, kept[0]), "utf8")), [Buffer.byteLength(authored)]);
-  // A later process takes the kept lengths: with none that match, the text
-  // runs as it was given.
-  writeFileSync(resolve(cache, kept[0]), "[]");
-  const later = run(copy, ["test/read.cjs"], { SUPERCOV_COMPILE_CACHE: cache });
-  assert.equal(later.status, 0, later.stderr);
-  assert.equal(JSON.parse(later.stdout).sandboxed, "authored");
-  // Kept lengths that cannot be read are worked out again.
-  writeFileSync(resolve(cache, kept[0]), "not json");
-  const unreadable = run(copy, ["test/read.cjs"], { SUPERCOV_COMPILE_CACHE: cache });
-  assert.equal(unreadable.status, 0, unreadable.stderr);
-  assert.equal(JSON.parse(unreadable.stdout).sandboxed, "instrumented");
-});
-
-test("a file a tool of the command wrote to is looked at as it is now", t => {
-  const { copy } = project(t);
-  const cache = resolve(copy, ".supercov/evidence/compile-cache-run_test");
-  mkdirSync(cache, { recursive: true });
-  // Kept lengths say nothing of a file written since.
-  const kept = `authored-lengths-${createHash("sha256").update(JSON.stringify(["assets/widget.js"])).digest("hex").slice(0, 32)}.json`;
-  writeFileSync(resolve(cache, kept), "[]");
-  const changed = "window.label = 'changed by a tool';\n";
-  mkdirSync(resolve(copy, ".supercov/node_modules/.changed/assets"), { recursive: true });
-  writeFileSync(resolve(copy, ".supercov/node_modules/.changed/assets/widget.js"), changed);
-  const result = run(copy, ["test/read.cjs"], { SUPERCOV_COMPILE_CACHE: cache });
-  assert.equal(result.status, 0, result.stderr);
-  const seen = JSON.parse(result.stdout);
-  assert.equal(seen.test, changed);
-  assert.equal(seen.sandboxed, "instrumented");
-  assert.deepEqual(readdirSync(cache).filter((name) => name.startsWith("authored-lengths-")), [kept]);
-  assert.equal(readFileSync(resolve(cache, kept), "utf8"), "[]");
-});
-
-test("without a compile cache the lengths are worked out in each process", t => {
-  const { copy } = project(t);
-  const result = run(copy, ["test/read.cjs"], { SUPERCOV_COMPILE_CACHE: "" });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(JSON.parse(result.stdout).sandboxed, "instrumented");
 });

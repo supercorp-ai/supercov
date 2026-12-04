@@ -10,12 +10,11 @@ import Module, { register, syncBuiltinESMExports } from "node:module";
 import fs, { closeSync, openSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import path, { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createHash } from "node:crypto";
 import { isMainThread } from "node:worker_threads";
 import { installLaunchSupervisor, wrapImportedCapability } from "./launchSupervisor.mjs";
 import { __supercovBindCapabilityWrapper } from "./capability.mjs";
 import { adaptRunnerEntry, noteSkippedCoverageThresholds } from "./runnerEntry.mjs";
-import { enableNodeCompileCache, writeFileWhole, writePlaywrightCacheWhole } from "./atomic.mjs";
+import { enableNodeCompileCache, writePlaywrightCacheWhole } from "./atomic.mjs";
 // Supercov runs Node with --enable-source-maps so a stack through an
 // instrumented copy names the project's file. The flag also reads the maps
 // every package ships, which a plain run never does: a third of the CPU a
@@ -285,53 +284,20 @@ function installProjectSourceText() {
     // Measured files by their authored text, read the first time a `vm` call
     // is given text as long as one of them.
     let byText;
-    // How long each measured file's text is, worked out on the first `vm`
-    // call that is given text. Every process of a run started by looking at
-    // each file: a stat and two paths per file, about a third of a second of
-    // CPU per process of a Vitest suite of 900 measured files, and jsdom
-    // makes a `vm` call in every window it creates. What the author wrote
-    // stays as it is for the run, so its lengths are worked out once, by the
-    // first process that needs them, and kept beside the run's compiled code
-    // for the rest. A file a tool of the command wrote to is read as it is
-    // now, so where there is one, each file is looked at as before.
-    let lengths;
-    const textLengths = () => {
-        if (lengths !== undefined)
-            return lengths;
-        const directory = process.env.SUPERCOV_COMPILE_CACHE;
-        const lengthsKept = directory
-            ? resolve(directory, `authored-lengths-${createHash("sha256").update(JSON.stringify([...authored])).digest("hex").slice(0, 32)}.json`)
-            : undefined;
-        const changed = exists(changedRoot);
-        if (!changed && lengthsKept !== undefined) {
-            try {
-                lengths = new Set(JSON.parse(String(Reflect.apply(readSync, fs, [lengthsKept, "utf8"]))));
-                return lengths;
-            }
-            catch { }
+    const lengths = new Set();
+    for (const file of authored) {
+        try {
+            lengths.add(fs.statSync(authoredText(file)).size);
         }
-        lengths = new Set();
-        for (const file of authored) {
-            try {
-                lengths.add(fs.statSync(changed ? authoredText(file) : resolve(authoredRoot, file)).size);
-            }
-            catch { }
-        }
-        if (!changed && lengthsKept !== undefined) {
-            try {
-                writeFileWhole(lengthsKept, JSON.stringify([...lengths]));
-            }
-            catch { }
-        }
-        return lengths;
-    };
+        catch { }
+    }
     // The copy to run for `code`: itself when it is already instrumented.
     const copyOf = (code) => {
         if (typeof code !== "string")
             return undefined;
         if (code.includes("__SUPERCOV_DIRECT_RUNTIME__"))
             return code;
-        if (!textLengths().has(Buffer.byteLength(code)))
+        if (!lengths.has(Buffer.byteLength(code)))
             return undefined;
         if (byText === undefined) {
             byText = new Map();
@@ -821,10 +787,8 @@ process.__SUPERCOV_FAILURE_OUTPUT__ ??= function supercovFailureOutput(runner) {
     if (globalThis[Symbol.for("source-map-support/sharedData")])
         adopt();
     const load = Module._load;
-    // Every require comes through here: the three arguments Node's own takes,
-    // passed on as they came, with no list made of them.
-    Module._load = function supercovSourceMapSupportLoad(request, parent, isMain) {
-        const loaded = load.call(this, request, parent, isMain);
+    Module._load = function supercovSourceMapSupportLoad(request, ...rest) {
+        const loaded = Reflect.apply(load, this, [request, ...rest]);
         if (typeof request === "string" && request.includes("source-map-support"))
             adopt();
         return loaded;
@@ -845,12 +809,12 @@ else {
     const jest = /(?:^|[\\/])(?:jest|jest-cli|@jest[\\/]core|jest-runner)(?:[\\/]|$)/;
     const load = Module._load;
     let loaded = false;
-    Module._load = function supercovJestLoad(request, parent, isMain) {
+    Module._load = function supercovJestLoad(request, ...rest) {
         if (!loaded && typeof request === "string" && request.includes("jest") && jest.test(request)) {
             loaded = true;
             process.__SUPERCOV_FAILURE_OUTPUT__("jest");
         }
-        return load.call(this, request, parent, isMain);
+        return Reflect.apply(load, this, [request, ...rest]);
     };
 }
 // Next.js looks for lockfiles from its directory upwards, takes the outermost
