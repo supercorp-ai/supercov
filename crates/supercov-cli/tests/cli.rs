@@ -3200,9 +3200,10 @@ fn the_harness_commands_refuse_input_they_cannot_read() {
             "{name}"
         );
     }
-    // A command still running is reported at each interval, in ms then s.
-    // The interval is short enough that a busy machine still reports once
-    // before the first second.
+    // A command still running is reported at each interval. Whether a report
+    // lands before the first second is the machine's: a busy Windows arm64
+    // runner first reported at 1s (2026-12-04). The ms form is
+    // `format_duration`'s, tested in process_supervision.rs.
     let slow = project
         .supercov_with(
             &["__supervise", "--", "sleep", "2.5"],
@@ -3213,7 +3214,6 @@ fn the_harness_commands_refuse_input_they_cannot_read() {
         .lines()
         .filter(|line| line.starts_with("[supercov] command still running after "))
         .collect::<Vec<_>>();
-    assert!(reports.iter().any(|line| line.ends_with("ms")), "{slow}");
     assert!(
         reports
             .iter()
