@@ -674,7 +674,7 @@ class CoveragePhaseController {
         parts.push(`(${announceAttempt})(${JSON.stringify({
             attemptId: this.scope.attemptId,
             scopeHeader: COVERAGE_SCOPE_HEADER,
-            scopeValue: encodeCoverageScope(this.scope),
+            scopeValue: this.scopeValue,
             scopeCookie: COVERAGE_SCOPE_COOKIE,
             scopeSiteCookie: COVERAGE_SCOPE_SITE_COOKIE,
         })});`);
@@ -774,7 +774,7 @@ class CoveragePhaseController {
         }, {
             attemptId: this.scope.attemptId,
             scopeHeader: COVERAGE_SCOPE_HEADER,
-            scopeValue: encodeCoverageScope(this.scope),
+            scopeValue: this.scopeValue,
             phaseHeader: COVERAGE_PHASE_HEADER,
             phase: phaseId,
         })
@@ -1080,7 +1080,7 @@ class CoveragePhaseController {
         const optionIndex = 1;
         const phaseId = this.requestPhaseId();
         const coverageHeaders = {
-            [COVERAGE_SCOPE_HEADER]: encodeCoverageScope(this.scope),
+            [COVERAGE_SCOPE_HEADER]: this.scopeValue,
             ...(phaseId ? { [COVERAGE_PHASE_HEADER]: phaseId } : {}),
         };
         const options = scoped[optionIndex] && typeof scoped[optionIndex] === "object"
@@ -1189,7 +1189,7 @@ class CoveragePhaseController {
             attemptId: this.scope.attemptId,
             storageKey: PHASE_STORAGE_KEY,
             scopeCookie: COVERAGE_SCOPE_COOKIE,
-            scopeValue: encodeCoverageScope(this.scope),
+            scopeValue: this.scopeValue,
             phaseCookie: COVERAGE_PHASE_COOKIE,
             scopeSiteCookie: COVERAGE_SCOPE_SITE_COOKIE,
             phaseSiteCookie: COVERAGE_PHASE_SITE_COOKIE,
@@ -1216,18 +1216,20 @@ class CoveragePhaseController {
                 this.unresponsiveWorkers.add(worker);
         })));
     }
+    /** The test's scope as its header and cookies carry it: the same for the whole test. */
+    get scopeValue() {
+        return (this.encodedScope ??= encodeCoverageScope(this.scope));
+    }
     /**
-     * Tell the app which test and phase its requests belong to, in cookies on
-     * the app's hosts. Headers set on the context went with every request the
-     * browser made, to any origin, and a header on a request to another
-     * origin makes the browser ask that origin first: one that allows only the
-     * headers it uses refused, and the page's request failed under
-     * measurement alone. A cookie never does. The page sends it to its own
-     * site from the first navigation on, and, on a secure origin, to frames
-     * of the app's other hosts as well.
+     * The cookies `updateContextHeaders` gives a context for a phase: the
+     * same for every context of the test, so an action that tells several
+     * contexts its phase builds them once.
      */
-    async updateContextHeaders(context, phaseId, documentPhaseId) {
-        const scope = encodeURIComponent(encodeCoverageScope(this.scope));
+    contextCookies(phaseId, documentPhaseId) {
+        const cached = this.cookiesCache;
+        if (cached && cached.phaseId === phaseId && cached.documentPhaseId === documentPhaseId)
+            return cached;
+        const scope = encodeURIComponent(this.scopeValue);
         const phase = phaseId ? encodeURIComponent(phaseId) : undefined;
         const documentPhase = documentPhaseId ? encodeURIComponent(documentPhaseId) : undefined;
         const pairs = (scopeName, phaseName, documentName) => [
@@ -1265,7 +1267,22 @@ class CoveragePhaseController {
             if (!distinct.has(key))
                 distinct.set(key, cookie);
         }
-        await context.addCookies([...distinct.values()]).catch((error) => {
+        this.cookiesCache = { phaseId, documentPhaseId, cookies: [...distinct.values()], byHost };
+        return this.cookiesCache;
+    }
+    /**
+     * Tell the app which test and phase its requests belong to, in cookies on
+     * the app's hosts. Headers set on the context went with every request the
+     * browser made, to any origin, and a header on a request to another
+     * origin makes the browser ask that origin first: one that allows only the
+     * headers it uses refused, and the page's request failed under
+     * measurement alone. A cookie never does. The page sends it to its own
+     * site from the first navigation on, and, on a secure origin, to frames
+     * of the app's other hosts as well.
+     */
+    async updateContextHeaders(context, phaseId, documentPhaseId) {
+        const { cookies, byHost } = this.contextCookies(phaseId, documentPhaseId);
+        await context.addCookies(cookies).catch((error) => {
             timingCount(timingBuckets ? `activate.cookiesRefused: ${String(error?.message ?? error).split("\n")[0].slice(0, 120)}` : "activate.cookiesRefused");
             return Promise.all(byHost.map((cookies) => context.addCookies(cookies).catch(() => timingCount("activate.hostCookiesRefused"))));
         });
