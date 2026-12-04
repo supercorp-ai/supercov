@@ -516,7 +516,7 @@ pub(crate) fn analyze(
 /// every other pass: whatever they placed inside it stays inside it.
 pub(crate) struct ReadTransformer<'a, 'n> {
     pub ast: AstBuilder<'a>,
-    /// The file's probe binding (`__supercovFile`).
+    /// The file's probe binding (`__scF`).
     pub file: String,
     /// The helper's local name, named where a literal or an await is.
     pub helper: &'n mut dyn FnMut(&'static str) -> String,
@@ -614,7 +614,7 @@ pub(crate) fn awaits_at_top_level(program: &Program<'_>) -> bool {
 /// `for await` body.
 pub(crate) struct ResumeTransformer<'a, 'n> {
     pub ast: AstBuilder<'a>,
-    /// The file's probe binding (`__supercovFile`).
+    /// The file's probe binding (`__scF`).
     pub file: String,
     pub helper: &'n mut dyn FnMut(&'static str) -> String,
 }

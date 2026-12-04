@@ -4008,7 +4008,9 @@ impl<'a> VisitMut<'a> for AssertedTargetTransformer<'a> {
     ) {
         let name = reference.name.as_str();
         // A file's probes read the same few names thousands of times.
-        if name.starts_with("__supercov") && !self.referenced.contains(&name) {
+        if (name.starts_with("__sc") || name.starts_with("__supercov"))
+            && !self.referenced.contains(&name)
+        {
             self.referenced.push(name);
         }
     }
@@ -6003,35 +6005,38 @@ fn instrument_candidate_with_binding(
     let mcdc_begin = names.allocate("__supercovMcdcBegin");
     let mcdc_condition = names.allocate("__supercovMcdcCondition");
     let mcdc_end = names.allocate("__supercovMcdcEnd");
-    let coverage_hit = names.allocate("__supercovCoverageHit");
+    let coverage_hit = names.allocate("__scCH");
+    // Keeps the long prefix: a file that has it is an instrumented one to
+    // `register.mjs`, which maps such a file's source to its copy.
     let register_probe_v2 = names.allocate("__supercovRegisterProbeV2");
     let mcdc_end_v2 = names.allocate("__supercovMcdcEndV2");
-    // Short: these four are in every statement probe of the file.
-    let coverage_hit_v2 = names.allocate("__supercovHit");
-    let probe_file_v2 = names.allocate("__supercovFile");
-    let probe_clock_v2 = names.allocate("__supercovClock");
-    let probe_hits_v2 = names.allocate("__supercovHits");
+    // Short, like every name a file repeats per probe: on Rallly's sources
+    // the long names were 1.0 MB of the 1.5 MB instrumenting added.
+    let coverage_hit_v2 = names.allocate("__scK");
+    let probe_file_v2 = names.allocate("__scF");
+    let probe_clock_v2 = names.allocate("__scC");
+    let probe_hits_v2 = names.allocate("__scS");
     // The file's own hit, bound to it: a statement probe calls it by place.
-    let probe_hit_at_v2 = names.allocate("__supercovHitAt");
+    let probe_hit_at_v2 = names.allocate("__scH");
     // The file's own decision end, bound to it like its hit.
-    let probe_end_v2 = names.allocate("__supercovEnd");
+    let probe_end_v2 = names.allocate("__scE");
     let _probe_decisions_v2 = names.allocate("__supercovProbeDecisionsV2");
     let _probe_complete_v2 = names.allocate("__supercovProbeCompleteV2");
     let parenthesized_assignment_value = names.allocate("__supercovParenthesizedAssignmentValue");
     let with_request_phase = names.allocate("__supercovWithRequestPhase");
-    let optional_select_v2 = names.allocate("__supercovOptionalSelectV2");
+    let optional_select_v2 = names.allocate("__scOS");
     let select_short_v2 = names.allocate("__supercovSelectShortV2");
     let select_right_v2 = names.allocate("__supercovSelectRightV2");
     let select_named_right_v2 = names.allocate("__supercovSelectNamedRightV2");
     let select_assign_end_v2 = names.allocate("__supercovSelectAssignEndV2");
     let select_path_v2 = names.allocate("__supercovSelectPathV2");
-    let select_end2_v2 = names.allocate("__supercovSelectEnd2V2");
-    let select_end_v2 = names.allocate("__supercovSelectEndV2");
+    let select_end2_v2 = names.allocate("__scSE2");
+    let select_end_v2 = names.allocate("__scSE");
     let select_next_v2 = names.allocate("__supercovSelectNextV2");
-    let rendered_value_v2 = names.allocate("__supercovRenderedValueV2");
-    let optional_call_end_v2 = names.allocate("__supercovOptionalCallEndV2");
-    let default_selected_v2 = names.allocate("__supercovDefaultSelectedV2");
-    let default_entered_v2 = names.allocate("__supercovDefaultEnteredV2");
+    let rendered_value_v2 = names.allocate("__scRV");
+    let optional_call_end_v2 = names.allocate("__scOCE");
+    let default_selected_v2 = names.allocate("__scDS");
+    let default_entered_v2 = names.allocate("__scDE");
     let typescript = parsed.program.source_type.is_typescript();
     let ast = AstBuilder::new(&allocator);
     let mut assignment_name_safety = AssignmentNameSafetyTransformer {
@@ -6557,7 +6562,7 @@ fn instrument_candidate_with_binding(
         runtime_imports.insert(10, ("withRequestPhase", &with_request_phase));
     }
     // The runtime's global, bound once for the helpers after the first.
-    let runtime_object = name_base.fresh().allocate("__supercovRuntimeObject");
+    let runtime_object = name_base.fresh().allocate("__scR");
     let runtime_locals = runtime_imports
         .iter()
         .map(|(_, local)| (*local).clone())
@@ -6732,13 +6737,13 @@ fn instrument_strong<'a>(
     let mcdc_begin = names.allocate("__supercovMcdcBegin");
     let mcdc_condition = names.allocate("__supercovMcdcCondition");
     let mcdc_end = names.allocate("__supercovMcdcEnd");
-    let coverage_hit = names.allocate("__supercovCoverageHit");
+    let coverage_hit = names.allocate("__scCH");
     let register_probe_v2 = names.allocate("__supercovRegisterProbeV2");
     let mcdc_end_v2 = names.allocate("__supercovMcdcEndV2");
-    let coverage_hit_v2 = names.allocate("__supercovHit");
-    let probe_file_v2 = names.allocate("__supercovFile");
-    let probe_clock_v2 = names.allocate("__supercovClock");
-    let probe_hits_v2 = names.allocate("__supercovHits");
+    let coverage_hit_v2 = names.allocate("__scK");
+    let probe_file_v2 = names.allocate("__scF");
+    let probe_clock_v2 = names.allocate("__scC");
+    let probe_hits_v2 = names.allocate("__scS");
     let placed = crate::js_schemata::place(
         allocator,
         program,
@@ -6822,7 +6827,7 @@ fn instrument_strong<'a>(
         )),
     );
     runtime_imports.push(("strongSlot", &strong_slot));
-    let runtime_object = names.allocate("__supercovRuntimeObject");
+    let runtime_object = names.allocate("__scR");
     insert_runtime_bindings(
         allocator,
         program,
@@ -8375,7 +8380,7 @@ impl<'a> ExtendedTransformer<'a, '_> {
         span: Span,
         first: usize,
     ) -> Statement<'a> {
-        let flag = self.scratch("_supercovTryFrame");
+        let flag = self.scratch("_scTry");
         let reset = self.reset(&flag);
         // Recorded the moment the catch starts, not when the construct is
         // left: `process.exit()` in a catch skips the `finally`.
@@ -8404,7 +8409,7 @@ impl<'a> ExtendedTransformer<'a, '_> {
     /// Records an enumeration loop's entry in its body; the statements that
     /// reset its flag and record the loop's end, for the block around it.
     fn instrument_loop(&mut self, body: &mut Statement<'a>, first: usize) -> [Statement<'a>; 2] {
-        let flag = self.scratch("_supercovLoopFrame");
+        let flag = self.scratch("_scLoop");
         let reset = self.reset(&flag);
         let entered = self.first_time(&flag, first + 1);
         Self::prepend(body, entered, self.ast);
@@ -8955,7 +8960,7 @@ impl<'a> LogicalValueTransformer<'a, '_> {
         let shape = self.selection_shape(logical, &[], &mut leaves);
         let mut before = vec![Vec::new(); leaves.len()];
         shape.before(&mut before);
-        let frame = self.scratch("_supercovSelected");
+        let frame = self.scratch("_scSel");
         let tree = (leaves.len() > 2).then(|| {
             // The table for `selectNextV2`, by the leaf reached and the one
             // before it.
@@ -9006,7 +9011,7 @@ impl<'a> LogicalValueTransformer<'a, '_> {
             }
             _ => None,
         };
-        let right_evaluated = self.scratch("_supercovAssignedRight");
+        let right_evaluated = self.scratch("_scAR");
         let set = |value| {
             self.ast.expression_assignment(
                 Span::default(),
@@ -9256,7 +9261,7 @@ impl<'a> SwitchTransformer<'a, '_> {
         node: &mut SwitchStatement<'a>,
         target: &SwitchTarget,
     ) -> String {
-        let entered = self.names.allocate("_supercovSwitchEntered");
+        let entered = self.names.allocate("_scSw");
         for (index, case) in node.cases.iter_mut().enumerate() {
             let probe = self.probe(
                 target
@@ -10179,7 +10184,7 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         pending: Vec<(AppliedDecision, ValueShape)>,
     ) {
         let inline = pending.iter().any(|(applied, _)| applied.inline);
-        let result = self.scratch_for("_supercovR", inline);
+        let result = self.scratch_for("_scR", inline);
         // The decision that left the tree pending, at least, each with a
         // condition at least.
         let mut steps = self
@@ -10442,7 +10447,7 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         reads: DecisionReads,
     ) -> Option<AppliedDecision> {
         if plan.condition_count > 32 {
-            let frame_name = self.scratch_for("_supercovF", plan.inline_frame);
+            let frame_name = self.scratch_for("_scF", plan.inline_frame);
             let mut next_index = 0;
             self.instrument_conditions_v1(test, &frame_name, &mut next_index);
             debug_assert_eq!(next_index, plan.condition_count);
@@ -10494,13 +10499,13 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         // Nothing reads its value, and the frame only where the caller does.
         let keeps_values = reads == DecisionReads::Values || forced.contains(&None);
         let frame = if keeps_values || reads == DecisionReads::Frame {
-            self.scratch_for("_supercovF", plan.inline_frame)
+            self.scratch_for("_scF", plan.inline_frame)
         } else {
             String::new()
         };
         let values = if keeps_values {
             (0..plan.condition_count)
-                .map(|_| self.scratch_for("_supercovV", plan.inline_frame))
+                .map(|_| self.scratch_for("_scV", plan.inline_frame))
                 .collect()
         } else {
             Vec::new()
@@ -13249,7 +13254,7 @@ export const r = v && w && q;
                 .unwrap();
             assert_eq!(
                 pair.lines()
-                    .filter(|line| line.trim().starts_with("__supercovHitAt"))
+                    .filter(|line| line.trim().starts_with("__scH"))
                     .count(),
                 1,
                 "{}",
@@ -13293,7 +13298,7 @@ export const r = v && w && q;
             lines[at - 1]
         };
         let call = |line: &str| {
-            line.starts_with("__supercovHitAt") && line.ends_with(");") && !line.contains(" || ")
+            line.starts_with("__scH") && line.ends_with(");") && !line.contains(" || ")
         };
         let inline = |line: &str| line.contains(".e || __supercovHitAt");
         assert!(call(before("let total = 0;")), "{}", output.code);
@@ -13324,7 +13329,7 @@ export const r = v && w && q;
             .code
             .lines()
             .map(str::trim)
-            .filter(|line| line.starts_with("__supercovHitAt") && line.ends_with(");"))
+            .filter(|line| line.starts_with("__scH") && line.ends_with(");"))
             .collect::<Vec<_>>();
         let probed = |place: usize| {
             probes
@@ -15545,11 +15550,11 @@ export function shapes(n: number): unknown {
 
     fn decision_shape(source: &str, file: &str) -> String {
         let output = without_probes(source, file);
-        // The file's own end, `__supercovEnd<n>`, bound beside its hit.
+        // The file's own end, `__scE<n>`, bound beside its hit.
         let bound = output
             .code
-            .find("= __supercovFile")
-            .and_then(|_| output.code.find("__supercovEnd"))
+            .find("= __scF")
+            .and_then(|_| output.code.find("__scE"))
             .expect("an outcome is recorded");
         let length = output.code[bound..]
             .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
@@ -15559,19 +15564,19 @@ export function shapes(n: number): unknown {
         let mut names: Vec<&str> = Vec::new();
         let mut shaped = String::new();
         let mut rest = code.as_str();
-        while let Some(at) = rest.find("_supercov") {
+        while let Some(at) = rest.find("_sc") {
             shaped.push_str(&rest[..at]);
             let tail = &rest[at..];
             let length = tail
                 .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
                 .unwrap_or(tail.len());
             let name = &tail[..length];
-            // The decisions' temporaries are `_supercovF…`, `_supercovV…` and
-            // `_supercovR…`; the runtime's own helpers are bound to
-            // `__supercov…`, and other temporaries keep their names.
+            // The decisions' temporaries are `_scF…`, `_scV…` and
+            // `_scR…`; the runtime's own helpers are bound to
+            // `__sc…`, and other temporaries keep their names.
             let temporary = !shaped.ends_with('_')
                 && matches!(
-                    name.as_bytes().get("_supercov".len()..="_supercovF".len()),
+                    name.as_bytes().get("_sc".len()..="_scF".len()),
                     Some([b'F' | b'V' | b'R', b'0'..=b'9'])
                 );
             if !temporary {
@@ -15822,8 +15827,8 @@ export function shapes(n: number): unknown {
                 .code
                 .contains(&format!("= {}.end", runtime.probe_file_v2))
         );
-        assert!(output.code.contains("_supercovF"));
-        assert!(output.code.contains("_supercovV"));
+        assert!(output.code.contains("_scF"));
+        assert!(output.code.contains("_scV"));
         assert_eq!(output.decisions.len(), 1);
         assert!(output.points.iter().any(|point| point.kind == "statement"));
         assert!(output.points.iter().any(|point| point.kind == "function"));
@@ -16012,7 +16017,7 @@ export function shapes(n: number): unknown {
         let mut names: Vec<&str> = Vec::new();
         let mut shaped = String::new();
         let mut rest = code.as_str();
-        while let Some(at) = rest.find("_supercovSelected") {
+        while let Some(at) = rest.find("_scSel") {
             shaped.push_str(&rest[..at]);
             let tail = &rest[at..];
             let length = tail
