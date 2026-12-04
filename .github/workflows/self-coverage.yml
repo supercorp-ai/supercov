@@ -545,7 +545,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: run-${{ matrix.os }}-${{ matrix.slice }}
+          # One per attempt: a rerun slice's artifact must not share a name
+          # with the one its cancelled or failed attempt left.
+          name: run-${{ matrix.os }}-${{ matrix.slice }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/out
           retention-days: 7
       - name: Fail the slice when a test failed
@@ -590,7 +592,12 @@ jobs:
           mkdir -p .supercov/runs "$out"
           # Each slice's files, wherever the download put them: in a folder of
           # the slice's name, or, when only one slice ran, straight in runs/.
-          slices=$(find "$RUNNER_TEMP/runs" -name run.tar.gz -exec dirname {} \; | sort)
+          # A slice that ran again left one per attempt: its latest is its run.
+          slices=$(find "$RUNNER_TEMP/runs" -name run.tar.gz -exec dirname {} \; | awk '{
+            key = $0; attempt = 0
+            if (match($0, /-a[0-9]+$/)) { key = substr($0, 1, RSTART - 1); attempt = substr($0, RSTART + 2) + 0 }
+            if (!(key in best) || attempt > best[key]) { best[key] = attempt; path[key] = $0 }
+          } END { for (key in path) print path[key] }' | sort)
           for slice in $slices; do
             tar -C .supercov/runs -xzf "$slice/run.tar.gz"
             echo "$(basename "$slice"): $(tail -1 "$slice/measure.log")"
