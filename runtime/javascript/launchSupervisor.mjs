@@ -1,7 +1,7 @@
 import childProcess from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, statSync } from "node:fs";
-import Module, { syncBuiltinESMExports } from "node:module";
+import Module, { isBuiltin, syncBuiltinESMExports } from "node:module";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -816,8 +816,10 @@ export function installLaunchSupervisor() {
         // package. That package can import a VM/container/process SDK without
         // any project-owned module ever crossing the SDK boundary. Inspect all
         // newly loaded export graphs (deduplicated by `exportedValues`) so
-        // capability discovery remains provider- and runner-neutral.
-        inspectExports(exports);
+        // capability discovery remains provider- and runner-neutral. Node's
+        // own modules are no SDK, and each process walked dozens of them.
+        if (!isBuiltin(request))
+            inspectExports(exports);
         return exports;
     };
     record({
