@@ -407,8 +407,24 @@ Some mutants no test can tell apart from the original. Accept them in
 
 An accepted mutant still runs, is shown as accepted, and never fails the
 command. An entry whose mutant is killed or no longer exists is listed as
-stale. A mutant's id is its file, its span, its mutator and what it becomes,
-and stays the same while that code does.
+stale. A mutant with no verdict in this pass, such as one in another job's
+share, is not judged.
+
+A mutant's id is its file, its span, its mutator and what it becomes, so
+lines added above its function change it. Give an entry the mutant's
+`anchor` as well, and it finds the mutant wherever its function moved:
+
+```json
+[
+  { "id": "src/quota.ts:12:21-12:26:EqualityOperator:>=", "anchor": "3f9a0c2e71d4b85a", "reason": "n is never 0 here: the caller returns early" }
+]
+```
+
+A failing mutant's anchor is in the gate of `--json` (`gate.failing[].anchor`).
+The anchor is the mutant's place in the text of the function or declaration
+it sits in: an edit inside that function gives it a new one, and the entry
+is then listed as stale, to judge again. An entry found by its anchor whose
+id moved is listed in `gate.movedAccepted`.
 
 ### A pass split across jobs
 

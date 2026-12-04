@@ -1977,7 +1977,10 @@ fn changed_since_run(root: &Path, run: &StoredRun) -> Vec<String> {
         added.extend(listed.split('\0').map(str::to_owned));
     }
     for file in added {
+        // Supercov's own store, which Git sees where it came without its
+        // .gitignore (a downloaded artifact), is no change to the checkout.
         if !file.is_empty()
+            && !file.split('/').any(|part| part == ".supercov")
             && !recorded.contains_key(&file)
             && Path::new(&file)
                 .extension()
