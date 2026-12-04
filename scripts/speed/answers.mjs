@@ -7,7 +7,8 @@
 // file (with its tests and phases), every decision (MC/DC vectors and
 // witness pairs), every test, the mutants and their candidates, and every
 // record of its evidence. --quick, for a large run, leaves out the files,
-// lines, decisions and, past 300, the tests: each is a query of its own.
+// lines, decisions and, past 300, the tests: each is a query of its own;
+// and of the mutants, it compares the first 1,000.
 // Random ids (run, attempt, worker, test key), times, process ids and paths
 // are replaced by stable names, and lists are sorted after that. A change meant
 // not to change what Supercov measures leaves two runs' files equal byte for
@@ -108,7 +109,11 @@ function scrub(value, key) {
 const answers = {};
 // The mutants first: asking for them stores their summary, which the run's
 // summary then shows.
-answers.mutants = query(['mutants', '--limit', '0']);
+// --quick asks for the first 1,000: each mutant's answer holds its original
+// text, a block's with every block inside it, and Excalidraw's all came to
+// about a gigabyte, which Supercov took 8 GB to write and this script 2.7 GB
+// to read (2026-12-04): the runner ran out of memory and GitHub lost it.
+answers.mutants = query(['mutants', '--limit', quick ? '1000' : '0']);
 const summary = query([]);
 answers.summary = summary;
 for (const view of ['files', 'gaps', 'kinds', 'runners', 'scope']) answers[view] = query([view, '--limit', '0']);
