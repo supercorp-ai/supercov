@@ -76,7 +76,7 @@ concurrency:
 # that stalls retries for up to ten minutes a segment by default.
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-  SLICES: 14
+  SLICES: 24
 
 jobs:
   # On a schedule, whether main changed since it was last measured: a commit

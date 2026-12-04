@@ -72,7 +72,7 @@ test('tests are dealt into parts of about equal seconds, the same way in every j
 
   const timing = new Map([['slow', 2000], ['mid', 1200], ['quick', 2]]);
   assert.equal(partsFor(['quick'], timing), 1);
-  assert.equal(partsFor(Array.from({ length: 2000 }, (_, index) => `untimed_${index}`), timing), 6);
+  assert.equal(partsFor(Array.from({ length: 2000 }, (_, index) => `untimed_${index}`), timing), 10);
 
   const listing = {
     'rust-suites': {
