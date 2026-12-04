@@ -90,11 +90,14 @@ jobs:
             diagnose: 0
             binaries: new=binaries/supercov-new/supercov
           # A large Vite app: its Vitest suite and its production build.
+          # Without the profiler: profiled, its unit suite starved the runner
+          # until GitHub stopped it, 280 s into the first round, on three runs
+          # of 2026-12-04. Bulletproof and Rallly still profile.
           - app: excalidraw
             label: excalidraw
             node: 22
             rounds: 3
-            diagnose: 1
+            diagnose: 0
             binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
           - app: rallly
             label: rallly-diagnose
