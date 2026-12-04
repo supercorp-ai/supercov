@@ -8,7 +8,7 @@
 // witness pairs), every test, the mutants and their candidates, and every
 // record of its evidence. --quick, for a large run, leaves out the files,
 // lines, decisions and, past 300, the tests: each is a query of its own;
-// and of the mutants, it compares the first 1,000.
+// of the mutants, it compares the first 1,000, and it leaves out minimize.
 // Random ids (run, attempt, worker, test key), times, process ids and paths
 // are replaced by stable names, and lists are sorted after that. A change meant
 // not to change what Supercov measures leaves two runs' files equal byte for
@@ -117,7 +117,10 @@ answers.mutants = query(['mutants', '--limit', quick ? '1000' : '0']);
 const summary = query([]);
 answers.summary = summary;
 for (const view of ['files', 'gaps', 'kinds', 'runners', 'scope']) answers[view] = query([view, '--limit', '0']);
-answers.minimize = query(['minimize']);
+// --quick leaves out minimize: on Excalidraw's run it outgrew the runner's
+// memory and the job was killed (exit 143, 2026-12-04). A small run's
+// answers still compare it.
+if (!quick) answers.minimize = query(['minimize']);
 answers.withoutEvidence = query(['tests', 'without-evidence', '--limit', '0']);
 const files = (answers.files.data?.files ?? []).map((file) => file.file);
 answers.file = {};
