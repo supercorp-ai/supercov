@@ -4152,6 +4152,9 @@ mod tests {
                 // As `b`, for a constant the mutant is built alone in, which
                 // it tells by the constant's value.
                 "#[test] fn k() {{ let said = std::path::Path::new({0:?}); let mutated = fixture::k() != 5; if mutated && !said.join(\"round2-k\").exists() {{ std::thread::sleep(std::time::Duration::from_secs(300)); }} if !mutated && said.join(\"k-seen\").exists() {{ std::fs::write(said.join(\"round2-k\"), \"\").unwrap(); std::thread::sleep(std::time::Duration::from_secs(2)); }} if !mutated {{ std::fs::write(said.join(\"k-seen\"), \"\").unwrap(); }} assert_eq!(fixture::k(), 5); }}\n",
+                // Passes, with a mutant or without: a candidate after a slow
+                // one, run once that one is judged again.
+                "#[test] fn z() {{ assert!(fixture::small(1)); }}\n",
             ),
             said.display().to_string()
         );
@@ -4171,9 +4174,10 @@ mod tests {
             &["src/lib.rs"],
         );
         // `true` lives through `b`, `false` dies of it, `*=` never ends.
-        // `true` passes `h` first (its baseline is the shorter), then `b`.
+        // `true` passes `h` first (the cheapest), then `b`, judged again
+        // alone, and then `z` under the limits of that judging.
         let kept = [
-            ("src/lib.rs:2:5-2:11:FnValue:true", &[1, 0][..]),
+            ("src/lib.rs:2:5-2:11:FnValue:true", &[1, 0, 4][..]),
             ("src/lib.rs:2:5-2:11:FnValue:false", &[0]),
             ("src/lib.rs:7:11-7:13:BinaryOperator:*=", &[1]),
             ("src/lib.rs:2:7-2:8:BinaryOperator:==", &[2]),
@@ -4206,8 +4210,9 @@ mod tests {
         let found = verdicts(&request);
         let status = |id: &str| found[id]["status"].as_str().unwrap().to_owned();
         assert_eq!(status(kept[0].0), "survived", "{found:?}");
-        // `h`, which it passed beside the others, ran once with it.
-        assert_eq!(found[kept[0].0]["tests"], 2, "{found:?}");
+        // `h`, which it passed beside the others, ran once with it; `b`
+        // again, and `z` after it.
+        assert_eq!(found[kept[0].0]["tests"], 3, "{found:?}");
         assert_eq!(status(kept[1].0), "killed", "{found:?}");
         let endless = &found[kept[2].0];
         assert_eq!(endless["status"], "timeout", "{found:?}");

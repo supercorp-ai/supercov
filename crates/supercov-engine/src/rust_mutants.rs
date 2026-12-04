@@ -147,34 +147,38 @@ impl FileFilter {
     }
 }
 
+/// What separates a path's parts in a glob, as cargo-mutants reads one: `\\`
+/// too on Windows.
+#[cfg(windows)]
+const SEPARATORS: &[char] = &['/', '\\'];
+#[cfg(not(windows))]
+const SEPARATORS: &[char] = &['/'];
+
 /// cargo-mutants' `build_glob_set`: none where no glob is given or one does
 /// not build.
 fn glob_set(globs: &[&str]) -> Option<globset::GlobSet> {
-    if globs.is_empty() {
-        return None;
-    }
     let mut builder = globset::GlobSetBuilder::new();
+    let mut add = |pattern: &str| {
+        globset::GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .map(|glob| {
+                builder.add(glob);
+            })
+            .ok()
+    };
     for glob in globs {
-        let whole_path = if cfg!(windows) {
-            glob.contains(['/', '\\'])
+        // With a separator, a glob matches the path from the root; without,
+        // a file or directory name in any directory.
+        if glob.contains(SEPARATORS) {
+            add(glob)?;
         } else {
-            glob.contains('/')
-        };
-        let adjusted = if whole_path {
-            vec![(*glob).to_owned()]
-        } else {
-            vec![format!("**/{glob}"), format!("**/{glob}/**")]
-        };
-        for pattern in adjusted {
-            builder.add(
-                globset::GlobBuilder::new(&pattern)
-                    .literal_separator(true)
-                    .build()
-                    .ok()?,
-            );
+            add(&format!("**/{glob}"))?;
+            add(&format!("**/{glob}/**"))?;
         }
     }
-    builder.build().ok()
+    let set = builder.build().ok()?;
+    (!set.is_empty()).then_some(set)
 }
 
 /// A file's mutants as `mutants.json` lists them, each linked to the
@@ -1409,10 +1413,11 @@ mod tests {
         assert!(examined.mutates("src/db/a.rs"));
         assert!(!examined.mutates("src/db/b.rs"));
         assert!(!examined.mutates("src/lib.rs"));
-        // No globs, a key that is no list, a glob that does not build, a
+        // No globs, an empty list, a key that is no list, a glob that does not build, a
         // file that does not parse, and no file: nothing left out.
         for config in [
             "",
+            "exclude_globs = []\n",
             "exclude_globs = \"x\"\n",
             "exclude_globs = [\"a[\"]\n",
             "[",

@@ -166,35 +166,30 @@ fn list_rust_mutants(
     recorded: &BTreeMap<String, std::collections::BTreeSet<String>>,
 ) -> ListedMutants {
     let files = recorded.iter().collect::<Vec<_>>();
-    // What the project's .cargo/mutants.toml leaves out, as cargo-mutants
-    // leaves it out.
-    let filter = crate::rust_mutants::FileFilter::of(root);
     let listed = crate::threads::parallel_map(&files, |(file, points)| {
         let source = std::fs::read_to_string(root.join(file)).ok()?;
-        let listed = crate::rust_mutants::list(file, &source, points);
-        if listed.is_some() {
-            return listed.filter(|_| filter.mutates(file)).or(Some(Vec::new()));
-        }
-        // A crate in a directory of the project (Rust compiled to wasm that
-        // JavaScript tests load) names its points by its files' paths in its
-        // Cargo workspace, whose own .cargo/mutants.toml says what it leaves
-        // out.
-        file.match_indices('/').find_map(|(at, _)| {
-            let crate_root = root.join(&file[..at]);
-            let inner = &file[at + 1..];
-            crate_root
-                .join("Cargo.toml")
-                .is_file()
-                .then(|| crate::rust_mutants::list(inner, &source, points))
-                .flatten()
-                .map(|listed| {
-                    if crate::rust_mutants::FileFilter::of(&crate_root).mutates(inner) {
-                        listed
-                    } else {
-                        Vec::new()
-                    }
+        // The file's mutants, with the Cargo workspace it is named from: the
+        // project, or a crate in a directory of the project (Rust compiled
+        // to wasm that JavaScript tests load), which names its points by its
+        // files' paths in its own workspace.
+        let (listed, workspace, inner) = crate::rust_mutants::list(file, &source, points)
+            .map(|listed| (listed, root.to_path_buf(), file.as_str()))
+            .or_else(|| {
+                file.match_indices('/').find_map(|(at, _)| {
+                    let crate_root = root.join(&file[..at]);
+                    let inner = &file[at + 1..];
+                    crate_root
+                        .join("Cargo.toml")
+                        .is_file()
+                        .then(|| crate::rust_mutants::list(inner, &source, points))
+                        .flatten()
+                        .map(|listed| (listed, crate_root, inner))
                 })
-        })
+            })?;
+        // What that workspace's .cargo/mutants.toml leaves out, as
+        // cargo-mutants leaves it out.
+        let mutated = crate::rust_mutants::FileFilter::of(&workspace).mutates(inner);
+        Some(if mutated { listed } else { Vec::new() })
     });
     let mut mutants = BTreeMap::new();
     let mut changed = Vec::new();

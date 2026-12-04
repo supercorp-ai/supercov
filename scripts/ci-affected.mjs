@@ -408,7 +408,7 @@ const WORKFLOWS = {
   ci: {
     // A pull request's affected tests run on one Node (24), in as many parts
     // as keep each to a few minutes, dealt by their recorded seconds; every
-    // Node runs them all on a release, main and `full-ci`, in three parts.
+    // Node runs them all on a release, main and `full-ci`, in five parts.
     check: {
       nextest: true,
       shards: true,
@@ -467,14 +467,17 @@ const WORKFLOWS = {
   'self-coverage': { measure: { selfCoverage: true } },
 };
 
-const SLICE_SECONDS = 600;
-const MAX_SLICES = 14;
+// Smaller and more slices and parts: the organisation runs 120 jobs at once,
+// and a run's slowest slice is its wait. With 14 slices of 600 s a slice's
+// measuring took up to 10 of its 12 minutes (setup is about two).
+const SLICE_SECONDS = 360;
+const MAX_SLICES = 24;
 // CI's check job: a part's share of the tests, in nextest seconds, which are
-// about half of Self Coverage's (no instrumentation): some three minutes on
-// the runner's four processors. Every Node runs every test in three parts.
-const PART_SECONDS = 700;
-const MAX_PARTS = 6;
-const FULL_PARTS = 3;
+// about half of Self Coverage's (no instrumentation): some two minutes on
+// the runner's four processors. Every Node runs every test in five parts.
+const PART_SECONDS = 420;
+const MAX_PARTS = 10;
+const FULL_PARTS = 5;
 // A test no run has timed, in nextest seconds.
 const UNTIMED_SECONDS = 3;
 // The first part also runs the doctests and the tooling checks, about two
