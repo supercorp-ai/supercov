@@ -75,6 +75,22 @@ export function atomicWriteFileSync(path, data, options) {
         rmSync(temporary, { force: true });
     }
 }
+/**
+ * Write a file a process may read while another writes it: whole or not at
+ * all, never torn. Not made durable: it is worked out again when it is gone.
+ */
+export function writeFileWhole(path, data) {
+    makeDirectory(dirname(path));
+    const partial = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+        writeFileSync(partial, data, { mode: fileMode() });
+        openToAll(partial);
+        renameSync(partial, path);
+    }
+    finally {
+        rmSync(partial, { force: true });
+    }
+}
 /** Append one recoverable JSONL record and make the completed line durable. */
 export function appendJsonLineDurableSync(path, data) {
     makeDirectory(dirname(path));
