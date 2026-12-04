@@ -348,16 +348,23 @@ static BACKGROUND_SWEEP: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
 /// `EINVAL: invalid argument, scandir '.supercov/.trash/…'`.
 ///
 /// The tree is not needed from the moment it is in the trash, so it goes while
-/// the tests run.
+/// the tests run. So does the evidence a run has archived, while the run is
+/// published: emptied once Supercov was done, it was a sixteenth of a second
+/// at the end of every run. A sweep started while another runs starts when
+/// that one has finished, which holds the trash meanwhile.
 pub fn sweep_trash_in_background(project_root: &Path) {
     let root = project_root.to_owned();
-    let sweep = std::thread::spawn(move || {
-        let _ = sweep_trash(&root);
-    });
     // Never poisoned: nothing that holds it can panic.
-    *BACKGROUND_SWEEP
+    let mut running = BACKGROUND_SWEEP
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sweep);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let earlier = running.take();
+    *running = Some(std::thread::spawn(move || {
+        if let Some(earlier) = earlier {
+            let _ = earlier.join();
+        }
+        let _ = sweep_trash(&root);
+    }));
 }
 
 /// Wait for the sweep the run started, for as long as `patience`. True when
@@ -965,13 +972,28 @@ pub fn publish_run(
 /// so it need not read the archive back: the analysis of the archived
 /// request, and the assertion inputs archived beside it. Each must be what
 /// the archive gives; a frontend that cannot say so leaves it out.
-#[derive(Default)]
 pub struct Archived {
     pub report: Option<crate::coverage_report::CoverageReport>,
     pub inputs: Option<crate::source_manifest::InputManifest>,
+    /// The statement exclusions archived beside `inputs`
+    /// (`statement-exclusions.json`), which reading the archive back gives
+    /// with its manifest -- none where the archive holds none -- or why
+    /// reading them back fails.
+    pub statement_exclusions: Result<Vec<serde_json::Value>, String>,
     /// A merge's directory of what each of its runs answers with, moved into
     /// the run as `parts` (`run_store::PARTS_DIRECTORY`).
     pub parts: Option<PathBuf>,
+}
+
+impl Default for Archived {
+    fn default() -> Self {
+        Self {
+            report: None,
+            inputs: None,
+            statement_exclusions: Ok(Vec::new()),
+            parts: None,
+        }
+    }
 }
 
 /// `publish_run` for a frontend that holds what it archived; see `Archived`.
@@ -1089,10 +1111,15 @@ pub(crate) fn publish_run_with_fault(
             .ok()
             .map(std::sync::Arc::new)
     };
+    let statement_exclusions = archived.statement_exclusions;
     let archived_inputs = match archived
         .inputs
         .map(|manifest| {
-            crate::source_manifest::archived_manifest(manifest, hex_digest(&evidence_sha256))
+            crate::source_manifest::archived_manifest(
+                manifest,
+                hex_digest(&evidence_sha256),
+                statement_exclusions,
+            )
         })
         .transpose()
     {
@@ -3936,12 +3963,47 @@ mod tests {
             Archived {
                 report: None,
                 inputs: Some(inputs),
+                statement_exclusions: Ok(Vec::new()),
                 parts: None,
             },
         )
         .unwrap_err();
         assert!(
             refused.to_string().contains("source manifest publication"),
+            "{refused}"
+        );
+        assert!(!root.join(".supercov/runs").join(id).exists());
+        let _ = sweep_trash(&root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A frontend whose archived statement exclusions cannot be read back is
+    /// refused as reading them back from the archive was, and nothing is
+    /// published.
+    #[test]
+    fn a_publication_handed_unreadable_statement_exclusions_is_refused() {
+        let id = "2026-01-01T00-00-00-100Z";
+        let root = project();
+        let (evidence, metadata) = analysable_evidence(&root, id);
+        let refused = publish_archived_run(
+            &root,
+            &metadata,
+            &evidence,
+            Archived {
+                inputs: Some(crate::source_manifest::InputManifest {
+                    schema_version: crate::source_manifest::MANIFEST_SCHEMA,
+                    language: "javascript".into(),
+                    files: Default::default(),
+                }),
+                statement_exclusions: Err("not a list".into()),
+                ..Archived::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("source manifest publication: not a list"),
             "{refused}"
         );
         assert!(!root.join(".supercov/runs").join(id).exists());

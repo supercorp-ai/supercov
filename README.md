@@ -341,9 +341,9 @@ Supercov uses exact per-test attribution where an adapter is available. For othe
 | pytest and `python -m unittest` | Exact test and setup/call/teardown phase identity | mutmut's mutants |
 | `go test` | Exact per test | Gremlins' mutants |
 | JUnit 5, JUnit 4, Kotest, Spock and TestNG | Exact per test | PIT's mutants |
-| RSpec | Exact example and before/example/after phase identity | Preview: mutant's mutants |
-| Minitest and test-unit | Exact test and setup/test/teardown identity | Preview: mutant's mutants |
-| Cucumber | Exact scenario and hook-phase identity | Preview: mutant's mutants |
+| RSpec | Exact example and before/example/after phase identity | mutant's mutants |
+| Minitest and test-unit | Exact test and setup/test/teardown identity | mutant's mutants |
+| Cucumber | Exact scenario and hook-phase identity | mutant's mutants |
 
 Supercov works with Vite, Next, Turbopack, Webpack, esbuild, SWC, and projects with no build step. One command can collect evidence from several supported runners into a single run.
 

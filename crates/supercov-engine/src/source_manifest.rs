@@ -111,14 +111,17 @@ pub struct InputManifest {
 pub const MANIFEST_SCHEMA: u32 = 3;
 impl Inputs {
     pub fn manifest(&self) -> InputManifest {
+        // Each file is parsed for its units, one file per core: one after
+        // another they were a twentieth of a second of every JavaScript run.
+        let files = self.files.iter().collect::<Vec<_>>();
         InputManifest {
             schema_version: MANIFEST_SCHEMA,
             language: self.language.clone(),
-            files: self
-                .files
-                .iter()
-                .map(|(p, s)| (p.clone(), FileFingerprint::read(p, s)))
-                .collect(),
+            files: crate::threads::parallel_map(&files, |(p, s)| {
+                ((*p).clone(), FileFingerprint::read(p, s))
+            })
+            .into_iter()
+            .collect(),
         }
     }
 }
@@ -431,10 +434,9 @@ fn load_optional_manifest(run: &StoredRun) -> Result<Option<RunManifest>, String
     Ok(Some(RunManifest {
         manifest,
         evidence_digest,
-        statement_exclusions: the_one(&entries, |path| named(path, "statement-exclusions.json"))?
-            .map(|value| serde_json::from_value(value).map_err(|e| e.to_string()))
-            .transpose()?
-            .unwrap_or_default(),
+        statement_exclusions: statement_exclusions_in(&entries, |path| {
+            named(path, "statement-exclusions.json")
+        })?,
     }))
 }
 fn validate_manifest(manifest: &InputManifest) -> Result<(), String> {
@@ -452,13 +454,32 @@ fn validate_manifest(manifest: &InputManifest) -> Result<(), String> {
 pub(crate) fn archived_manifest(
     manifest: InputManifest,
     evidence_digest: String,
+    statement_exclusions: Result<Vec<Value>, String>,
 ) -> Result<RunManifest, String> {
     validate_manifest(&manifest)?;
     Ok(RunManifest {
         manifest,
         evidence_digest,
-        statement_exclusions: Vec::new(),
+        statement_exclusions: statement_exclusions?,
     })
+}
+
+/// The statement exclusions a run's own entries archive, as reading the
+/// archive back gives them; an error where reading it back would fail.
+pub(crate) fn archived_statement_exclusions(
+    entries: &[crate::evidence_archive::EvidenceArchiveEntry],
+) -> Result<Vec<Value>, String> {
+    statement_exclusions_in(entries, |path| path == "statement-exclusions.json")
+}
+
+fn statement_exclusions_in(
+    entries: &[crate::evidence_archive::EvidenceArchiveEntry],
+    named: impl Fn(&str) -> bool,
+) -> Result<Vec<Value>, String> {
+    Ok(the_one(entries, named)?
+        .map(|value| serde_json::from_value(value).map_err(|e| e.to_string()))
+        .transpose()?
+        .unwrap_or_default())
 }
 fn write_json(
     root: &Path,
@@ -1911,6 +1932,23 @@ fn byte_column_in(
 
 #[cfg(test)]
 mod tests {
+    /// A run's archived statement exclusions read from its entries as from
+    /// its archive: a list, none where there is no entry, and the error that
+    /// reading back a list that is not one gives.
+    #[test]
+    fn archived_statement_exclusions_read_as_the_archive_does() {
+        let entry = |contents: &str| crate::evidence_archive::EvidenceArchiveEntry {
+            path: "statement-exclusions.json".into(),
+            contents: contents.as_bytes().to_vec(),
+        };
+        assert_eq!(
+            super::archived_statement_exclusions(&[entry(r#"[{"file":"a.js"}]"#)]),
+            Ok(vec![serde_json::json!({"file": "a.js"})])
+        );
+        assert_eq!(super::archived_statement_exclusions(&[]), Ok(Vec::new()));
+        assert!(super::archived_statement_exclusions(&[entry(r#"{"file":"a.js"}"#)]).is_err());
+    }
+
     /// On an empty line of JavaScript the first column is the line's end,
     /// and no other column is on it.
     #[test]
