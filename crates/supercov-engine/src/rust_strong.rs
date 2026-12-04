@@ -2552,7 +2552,9 @@ impl<'r> Baselines<'r> {
         Self {
             runner,
             tests,
-            ran: (0..tests.len()).map(|_| std::sync::OnceLock::new()).collect(),
+            ran: (0..tests.len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
             took: Mutex::new(Duration::ZERO),
         }
     }
@@ -2576,7 +2578,10 @@ impl<'r> Baselines<'r> {
     fn ran(&self) -> (Duration, Vec<&Ran>) {
         (
             *self.took.lock().expect("baselines"),
-            self.ran.iter().filter_map(|ran| ran.get()?.as_ref()).collect(),
+            self.ran
+                .iter()
+                .filter_map(|ran| ran.get()?.as_ref())
+                .collect(),
         )
     }
 }
