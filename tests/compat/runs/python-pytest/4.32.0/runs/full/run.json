@@ -1,7 +1,7 @@
 {
-  "id": "run_735857fe199b6078",
-  "startedAt": "2026-12-04T17:37:57.831Z",
-  "durationMs": 140,
+  "id": "run_2a693a74dec65b48",
+  "startedAt": "2026-12-04T23:27:57.435Z",
+  "durationMs": 179.3,
   "command": [
     "python3",
     "-m",
@@ -23,9 +23,9 @@
       "tests": "b1e71d06068bbc5c7111bf9366dc29464c1c349d025f2b971ccbc1d341acc727",
       "dependencies": "14bff2a5f80f439287b6961b035410bd48e99e21664e10f06a3fa041a44375ed",
       "configuration": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "instrumenter": "ca14e9bc1b9fb6ffa16cd53a5756f925f2cf4729b0f9d9d509dff130cad0d3c7",
+      "instrumenter": "12a2608f7849426df71f9ce2530298a6d0230392d17c43580ccdb500f2b5b485",
       "execution": "71b8062fbe23cab014d435c0500dde6d7c462f0eac70b398fb09f0c9cc127a8a",
-      "combined": "c525d992182f19da4f2c12c13fa2d13afcc1d64aef35d7fe5850e4e265f2ae4a",
+      "combined": "eb2e88aa2401ec7994243c6b05a457460859151b2263c6e278cebaaf8b0183a4",
       "sourceFiles": 2,
       "testFiles": 2
     }
@@ -36,15 +36,15 @@
     "file": "evidence.raw.gz",
     "files": 8,
     "uncompressedBytes": 17958,
-    "compressedBytes": 6141
+    "compressedBytes": 6121
   },
   "timings": {
-    "initializationMs": 0.7,
+    "initializationMs": 0.2,
     "workspacePreparationMs": 0,
-    "adapterSetupMs": 7.2,
+    "adapterSetupMs": 4,
     "instrumentedBuildMs": 0,
-    "testCommandMs": 124.3,
-    "evidencePublicationMs": 7.4
+    "testCommandMs": 171.8,
+    "evidencePublicationMs": 3.1
   },
   "recordedBy": "4.32.0"
 }
