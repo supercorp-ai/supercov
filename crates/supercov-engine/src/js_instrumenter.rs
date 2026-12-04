@@ -13504,7 +13504,7 @@ export const r = v && w && q;
         let call = |line: &str| {
             line.starts_with("__scH") && line.ends_with(");") && !line.contains(" || ")
         };
-        let inline = |line: &str| line.contains(".e || __supercovHitAt");
+        let inline = |line: &str| line.contains(".e || __scH");
         assert!(call(before("let total = 0;")), "{}", output.code);
         assert!(inline(before("total += item;")), "{}", output.code);
         assert!(call(before("total += x;")), "{}", output.code);
@@ -14199,7 +14199,7 @@ export function shapes(n: number): unknown {
                     .find(&format!("{helper} as "))
                     .or_else(|| code.find(&format!("__supercovRuntime.{helper}")))
                     // Helpers after the first read the global's one binding.
-                    .or_else(|| code.find(&format!("__supercovRuntimeObject.{helper}")))
+                    .or_else(|| code.find(&format!("__scR.{helper}")))
                     .unwrap_or_else(|| panic!("{file} binds no {helper}:\n{code}"));
                 assert!(
                     bound < first_user_code,
@@ -15020,7 +15020,7 @@ export function shapes(n: number): unknown {
         assert!(rendered[0].column != rendered[1].column || rendered[0].line != rendered[1].line);
         // `{label}` is reached exactly when the tree is, and the handler is
         // measured where it is called; neither earns an obligation.
-        assert!(!output.code.contains("title={__supercovRenderedValueV2"));
+        assert!(!output.code.contains("title={__scRV"));
         // JSX forbids a bare comma operator, so the probe has to carry the
         // value through a call rather than a sequence expression.
         assert!(!output.code.contains("), format(copied)}"));
@@ -16506,7 +16506,7 @@ export function shapes(n: number): unknown {
         let (on, off) = (instrumented(true, siteless), instrumented(false, siteless));
         // But for the end of the module's top level, marked for the reads
         // of module-level values (`js_value_reads`).
-        assert_eq!(on.code, format!("{}__supercovFile7.loaded();\n", off.code));
+        assert_eq!(on.code, format!("{}__scF7.loaded();\n", off.code));
         assert!(!on.mutants.is_empty());
         assert!(off.mutants.is_empty());
         // A file with only arithmetic imports its helper alone, and no other
@@ -16887,10 +16887,10 @@ export function shapes(n: number): unknown {
             // operand is a decision too: its conditions are recorded in the
             // leaves and its outcome after the tree, from their values with
             // `&`, so the tree stays one tree and narrows as written.
-            "(s1 = 0, _supercovF29 = 1, _supercovV31 = 0, _supercovV30 = total > 0) && (s1 = 1, _supercovF29 += 3, _supercovV31 = name !== \"x\") || (NEXT(0, s1, 2), s1 = 2, !!name), s1)",
+            "(s1 = 0, _scF29 = 1, _scV31 = 0, _scV30 = total > 0) && (s1 = 1, _scF29 += 3, _scV31 = name !== \"x\") || (NEXT(0, s1, 2), s1 = 2, !!name), s1)",
             // The outcome is passed as 0 or 1, which the file's end reads as
             // false or true.
-            "+!!_supercovV30 & +!!_supercovV31), _supercovR32;",
+            "+!!_scV30 & +!!_scV31), _scR32;",
             "|| (NEXT(1, s2, 2), s2 = 2, force), s2)",
             // Only `b` can come before `c`: a first `??` that kept `a` ends
             // the second.
@@ -16949,11 +16949,11 @@ export function shapes(n: number): unknown {
 
     #[test]
     fn allocates_runtime_and_scratch_names_away_from_user_bindings() {
-        let source = "const __supercovMcdcEndV2 = 1, _supercovF1 = 2;\nif (a && b) work();";
+        let source = "const __supercovMcdcEndV2 = 1, _scF1 = 2;\nif (a && b) work();";
         let output = instrument_candidate(source, "app/collisions.js").unwrap();
         let runtime = output.runtime.expect("candidate runtime binding");
         assert_ne!(runtime.mcdc_end_v2, "__supercovMcdcEndV2");
-        assert!(!output.code.contains("let _supercovF1,"));
+        assert!(!output.code.contains("let _scF1,"));
     }
 
     #[test]
