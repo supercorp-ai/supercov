@@ -179,9 +179,9 @@ export default class SupercovPlaywrightStrongReporter {
         this.lastEndedAt = Date.now();
         // Debug (benchmark branch only): a test that failed without a
         // mutant keeps its attachments (its trace) and errors in the pass.
-        if (attempt.kind !== "mutant" && (attempt.outcome === "failed" || attempt.outcome === "timed-out")) {
+        if (attempt.outcome === "failed" || attempt.outcome === "timed-out") {
             try {
-                const kept = `${this.pass.round}/failed-without-mutant/${attempt.attemptId ?? Date.now()}`;
+                const kept = `${this.pass.round}/failed-attempts/${attempt.kind}-${(attempt.mutant ?? "-").replace(/[^A-Za-z0-9._-]/g, "_")}-${attempt.attemptId ?? Date.now()}`;
                 mkdirSync(kept, { recursive: true });
                 writeFileSync(`${kept}/errors.txt`, (result.errors ?? []).map((error) => stripAnsi(`${error.message ?? ""}\n${error.stack ?? ""}`)).join("\n\n"));
                 for (const [at, attachment] of (result.attachments ?? []).entries()) {
