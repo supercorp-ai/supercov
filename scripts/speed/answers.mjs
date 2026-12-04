@@ -117,9 +117,9 @@ answers.mutants = query(['mutants', '--limit', quick ? '1000' : '0']);
 const summary = query([]);
 answers.summary = summary;
 for (const view of ['files', 'gaps', 'kinds', 'runners', 'scope']) answers[view] = query([view, '--limit', '0']);
-// --quick leaves out minimize: on Excalidraw's run it outgrew the runner's
-// memory and the job was killed (exit 143, 2026-12-04). A small run's
-// answers still compare it.
+// --quick leaves out minimize: on Rallly's runs it answers only that it
+// passed its 5,000-state budget, and on Excalidraw's it outgrew the runner's
+// memory and the job was killed (exit 143, 2026-12-04).
 if (!quick) answers.minimize = query(['minimize']);
 answers.withoutEvidence = query(['tests', 'without-evidence', '--limit', '0']);
 const files = (answers.files.data?.files ?? []).map((file) => file.file);
