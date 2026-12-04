@@ -581,6 +581,17 @@ if (process.env.SPEED_DIAGNOSE === '1') {
         .slice(0, 25)
         .map(([what, seconds]) => `${seconds.toFixed(3)}s  ${what}`);
       writeFileSync(join(output, `profile-top-${variant}-${suite.name}.txt`), `${heaviest.join('\n')}\n`);
+      // Every one of Supercov's own functions, by its self time over every
+      // process: the top 25 above show one or two of them, and the rest of
+      // what Supercov's runtime costs was not to be read anywhere.
+      writeFileSync(
+        join(output, `profile-supercov-${variant}-${suite.name}.txt`),
+        Object.entries(functions)
+          .filter(([what]) => what.startsWith('supercov runtime: '))
+          .sort(([, a], [, b]) => b - a)
+          .map(([what, seconds]) => `${seconds.toFixed(3)}s  ${what}`)
+          .join('\n') + '\n',
+      );
       // Who called each of the heaviest: the two frames above it, by time.
       writeFileSync(
         join(output, `profile-callers-${variant}-${suite.name}.txt`),

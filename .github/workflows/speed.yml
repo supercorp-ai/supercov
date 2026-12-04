@@ -189,6 +189,7 @@ jobs:
             ${{ runner.temp }}/speed/samply-*
             ${{ runner.temp }}/speed/profile.md
             ${{ runner.temp }}/speed/profile-top-*.txt
+            ${{ runner.temp }}/speed/profile-supercov-*.txt
             ${{ runner.temp }}/speed/profile-processes-*.txt
             ${{ runner.temp }}/speed/profile-callers-*.txt
             ${{ runner.temp }}/speed/browser-profile-*
