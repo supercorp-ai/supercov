@@ -172,7 +172,6 @@ jobs:
           SPEED_DIAGNOSE: ${{ matrix.diagnose }}
           SPEED_ANSWERS: ${{ matrix.answers }}
           NODE_DISABLE_COMPILE_CACHE: ${{ matrix.nocache }}
-          SPEED_ANSWERS: ${{ matrix.answers }}
         run: node scripts/speed-benchmark.mjs
       - if: always()
         uses: actions/upload-artifact@v4
