@@ -4,7 +4,7 @@ import Module from "node:module";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import test from "node:test";
 
 import {
@@ -1737,6 +1737,50 @@ test("a process compiles into the run's cache unless the command named its own",
     const kept = run({ CACHE: directory, NODE_COMPILE_CACHE: theirs });
     if (kept.supported)
       assert.ok(kept.dir.startsWith(theirs), kept.dir);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// Of processes of one kind that start together, the first keeps its compiled
+// code and the others compile as Node does alone; one that starts after the
+// first has exited reads what it kept, and a first that died leaves its place.
+test("one process of a kind at a time keeps its compiled code", { skip: process.platform === "win32" }, async () => {
+  const atomicUrl = new URL("../../runtime/javascript/atomic.mjs", import.meta.url).href;
+  const directory = mkdtempSync(resolve(tmpdir(), "supercov-node-claims-"));
+  const script = (hold) => `
+    const { enableNodeCompileCache } = await import(${JSON.stringify(atomicUrl)});
+    const module = await import("node:module");
+    enableNodeCompileCache(process.env.CACHE);
+    console.log(JSON.stringify({ dir: module.getCompileCacheDir?.() ?? null, supported: typeof module.enableCompileCache === "function" }));
+    ${hold ? "await new Promise((done) => process.stdin.once('end', done).resume());" : ""}
+  `;
+  const env = { ...process.env, NODE_COMPILE_CACHE: undefined, CACHE: directory };
+  const once = () => {
+    const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script(false)], { encoding: "utf8", timeout: 15000, env });
+    assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+    return JSON.parse(ran.stdout.trim().split("\n").at(-1));
+  };
+  try {
+    const first = spawn(process.execPath, ["--input-type=module", "-e", script(true)], { env, stdio: ["pipe", "pipe", "inherit"] });
+    let printed = "";
+    await new Promise((done) => first.stdout.on("data", (chunk) => (printed += chunk, printed.includes("\n") && done())));
+    const firstReport = JSON.parse(printed.trim());
+    if (!firstReport.supported) {
+      first.stdin.end();
+      return;
+    }
+    assert.ok(firstReport.dir.startsWith(resolve(directory, "node")), firstReport.dir);
+    assert.equal(once().dir, null, "a sibling of a first still running compiles without the cache");
+    first.stdin.end();
+    await new Promise((done) => first.once("exit", done));
+    assert.ok(once().dir?.startsWith(resolve(directory, "node")), "one after the first reads what it kept");
+    // A first that ended without exiting leaves its claim, with its pid.
+    const claims = resolve(directory, "node-claims");
+    for (const claim of readdirSync(claims)) rmSync(resolve(claims, claim, "kept"));
+    const dead = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
+    for (const claim of readdirSync(claims)) writeFileSync(resolve(claims, claim, "pid"), dead.stdout);
+    assert.ok(once().dir?.startsWith(resolve(directory, "node")), "the next takes a dead first's place");
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

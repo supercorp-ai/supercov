@@ -248,7 +248,71 @@ export function enableNodeCompileCache(directory) {
     if (!directory || process.platform === "win32" || process.env.NODE_COMPILE_CACHE !== undefined ||
         typeof Module.enableCompileCache !== "function")
         return;
+    if (!firstOfItsKind(resolve(directory, "node-claims")))
+        return;
     Module.enableCompileCache(resolve(directory, "node"));
+}
+/**
+ * Whether this process may use the cache: no process of its kind (its entry
+ * script) is compiling into it now. Processes of a kind started together
+ * compile the same modules, find none of them kept, and each writes all of
+ * them as it exits: Rallly's build started 15 workers at once, and each spent
+ * up to 1.3 s of its 5 in that write, for code no other process read. The
+ * first of a kind keeps its code; the others compile as Node does without a
+ * cache, and those that start once it has ended read what it kept. A first
+ * that ended without exiting (a signal, which writes nothing) leaves its place
+ * to the next.
+ */
+function firstOfItsKind(claims) {
+    const kind = createHash("sha256").update(process.argv[1] ?? "").digest("hex").slice(0, 16);
+    const claim = resolve(claims, kind);
+    try {
+        makeDirectory(claims);
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                mkdirSync(claim);
+                writeFileSync(resolve(claim, "pid"), String(process.pid));
+                process.once("exit", () => {
+                    try {
+                        writeFileSync(resolve(claim, "kept"), "");
+                    }
+                    catch {
+                        // The next of its kind compiles without the cache.
+                    }
+                });
+                return true;
+            }
+            catch {
+                if (existsSync(resolve(claim, "kept")))
+                    return true;
+                if (claimantAlive(claim))
+                    return false;
+                // Set aside whole, so two that find it ended do not both take it.
+                renameSync(claim, `${claim}.ended.${process.pid}.${Math.random().toString(36).slice(2)}`);
+            }
+        }
+    }
+    catch {
+        // Unreadable or contended: compile as Node does without a cache.
+    }
+    return false;
+}
+function claimantAlive(claim) {
+    let pid;
+    try {
+        pid = Number(readFileSync(resolve(claim, "pid"), "utf8"));
+    }
+    catch {
+        // Claimed a moment ago and its pid not yet written.
+        return true;
+    }
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (error) {
+        return error?.code === "EPERM";
+    }
 }
 export function installCompileCache(directory) {
     if (!directory || vm.runInThisContext[STATE])
