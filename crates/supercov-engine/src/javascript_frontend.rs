@@ -2022,9 +2022,17 @@ fn instrument_source(
     // of instrumented workspace positions -- Supercov stays invisible
     // in errors. Without this the map was generated and then dropped.
     // Diagnostic: no inline map, to bound what the maps cost a build.
-    let _ = inline_instrumentation_map;
-    let _ = &project.root;
-    let code = output.code.clone();
+    let code = if std::env::var_os("SUPERCOV_DIAG_NO_MAPS").is_some() {
+        output.code.clone()
+    } else {
+        inline_instrumentation_map(
+            &output.code,
+            output.map.as_ref(),
+            &project.root.join(file),
+            &source,
+        )
+        .expect("the instrumenter gives every file a whole source map")
+    };
     write_authored(workspace, file, &source)?;
     atomic_write(&path, code.as_bytes())?;
     Ok(InstrumentedSource::Measured(Box::new(output)))

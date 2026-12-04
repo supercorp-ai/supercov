@@ -22,6 +22,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+process.env.SUPERCOV_DIAG_NO_MAPS = '1';
 
 const binaries = (process.env.SUPERCOV_BINARIES ?? '')
   .split(',')
