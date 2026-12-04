@@ -729,6 +729,10 @@ A mutant the compiler refuses is `unviable`, as cargo-mutants reports it,
 those no test reaches included; a mutant in code the compiler evaluates
 (`const`, `static`, `const fn`) is built on its own.
 
+- **Candidates** run cheapest first, by the measured run's times. A test's
+  baseline (its run without a mutant, in the switched build) runs the first
+  time a mutant gets to it, and serves the rest of the pass: most mutants
+  end at their first test, so most of the tests they reach never need one.
 - **Time limits** are cargo-mutants': a test's baseline × 5, at least 20 s.
   A test past its limit beside other tests runs again alone, after a run of
   it without the mutant sets its limit, so a busier machine makes no
