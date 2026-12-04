@@ -443,3 +443,5 @@ Ask questions, share what you measured, and talk to the people building Supercov
 - [@untitaker](https://github.com/untitaker)
 - [@artile](https://github.com/artile)
 - [@Fidasek009](https://github.com/Fidasek009)
+- [@npapagna](https://github.com/npapagna)
+- [@ujjwalD16](https://github.com/ujjwalD16)
