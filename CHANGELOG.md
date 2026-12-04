@@ -1,5 +1,86 @@
 # Changelog
 
+## 4.31.0
+
+**Added**
+
+- A Rust Worker that a Playwright suite starts with `wrangler dev` has its
+  mutants run by the suite's strong pass. The Worker is built once, in the
+  suite's copy, with the mutants switched in, and each request runs the
+  mutant its test names. Requests with different mutants take turns in the
+  Worker, so the verdicts at two workers match those at one. Before this,
+  the pass served the Worker without mutants, and its mutants were called
+  survivors.
+
+**Changed**
+
+- A Kotlin mutant in an expression body (`fun f() = e`) runs only against the
+  tests that ran the body: such a body has no statement for the measured run
+  to see, so every test was its candidate. On kotlinpoet and picnic a third
+  fewer tests run per mutant, the strong pass is 10–20% shorter, and mutants
+  no test ran are `no-coverage`, as PIT says, instead of `survived`.
+- A strong pass whose Node process runs out of heap now says where it was: the first frames of the process's JavaScript stack, from the diagnostic report Node writes as it fails, after the process and its heap. Before, the report was read only for the process and its heap, and what grew was lost with it.
+- A Node process that runs out of heap in a strong pass is said with what
+  filled its heap: its largest kinds of object, and the start of its
+  largest string. Each process writes one heap snapshot as it nears its
+  limit, which the pass reads and removes. The JavaScript stack it gave
+  before is "Unavailable." when the heap runs out during a collection,
+  which is the usual case, and is now left out.
+- Ruby and Go mutation testing are out of preview. Ruby's strong pass (RSpec,
+  Minitest, test-unit, Cucumber) agrees with the mutant gem on every mutant
+  of dry-inflector, erubi, dotenv, ostruct and json_test_data. Go's agrees
+  with Gremlins on five modules, apart from Gremlins' own spurious kills and
+  lines it counts as covered that no test reaches. Both comparisons run in
+  `mutation-ruby.yml` and `mutation-go.yml`.
+- Building a run's view is faster: about 8% on a whole run and 10% on a
+  merged run of Excalidraw's suite, 7% on an LCOV report. Each test's
+  decisions are kept by their place in the manifest, and each vector by
+  value, instead of in maps keyed by text made for every one. The output is
+  the same byte for byte.
+
+**Fixed**
+
+- The binary's TLS stack (`rustls`, `rustls-webpki`, the web PKI roots),
+  `url`, `cookie` and `rustix` are past their published advisories: none of
+  the locked crates has one now, against 15 advisories in 7 crates before.
+- A JavaScript strong pass no longer breaks an app whose bundler reads an `import()` or `require()` path as written (`` import(`./locales/${language}/${namespace}.json`) ``): a mutant of that template gets no switch, and is `error` with the reason `module-path-argument`. Before, the switch left the bundler unable to read the path, the files it names were not bundled, and on a Next.js app every page of the strong copy showed its translation keys, so its tests failed without a mutant.
+- A Playwright strong-pass attempt that runs out of time (or that the pass ends as stalled) ends its worker, as Playwright would. Its test's body could still be running, and the worker was kept: on a suite whose serial describe shares one page from `beforeAll`, a stalled attempt's `expect().toPass()` went on filling that page under the next tests, which then failed without a mutant, and the mutants they were to judge were `error`.
+- A Ruby mutant whose tests reach its code only in the state earlier tests leave (a global the library sets when it loads and one test clears) gets a real verdict: when its tests pass alone without reaching the mutated code, the strong pass runs them again after every test that ran before them without a mutant, instead of calling it not covered.
+- A Ruby strong pass over a test-unit suite runs its mutants. The pass runs
+  tests through test-unit's mediator, which test-unit loads only for its
+  console runner, the one the pass replaces: a suite run as `ruby -Ilib
+  test/x_test.rb` had every mutant come out an error (`uninitialized
+  constant Test::Unit::UI::TestRunnerMediator`).
+- A Ruby mutant that no statement inside its method holds (a whole method
+  body, a default argument, an `ensure`) is run against the tests that
+  called the method. It was linked to the method's `def`, which runs once as
+  the file loads and in no test, so every test was refused and the mutant
+  was reported "no-coverage" although tests ran it: 65 of 67 disagreements
+  with the mutant gem on dry-inflector, and most on erubi and dotenv.
+- A Ruby test the measured run skipped still runs in a strong pass, as it
+  does for Python and Go: a mutant can make it fail before it skips. A
+  mutant only such a test reached was reported survived without running.
+- A Rust Worker or wasm crate in a project under a symlinked path (on macOS,
+  any project in the temporary directory) is measured, and its mutants
+  switched, again. Cargo names the crate's directory by its resolved path,
+  which the copy's own path was compared with as written, so the crate was
+  skipped.
+- A command Supercov stops (a pass at its budget, a command past
+  `SUPERCOV_COMMAND_TIMEOUT_MS`, Ctrl-C) no longer now and then leaves its
+  web server running. Stopped as it was starting Playwright's `webServer`,
+  the runner could start the server and die by the signal straight after,
+  skipping the exit handler that ends it; the server, in a process group of
+  its own and no longer under the command, kept its port, and the next pass's
+  server could not start. Every process a command starts now carries a mark
+  of that command, and what still carries it is ended with the command,
+  including a process that moves to a process group of its own only after
+  the command has ended.
+- On Windows, a run that writes the command's outputs back to the project waits up to five seconds for a file another process holds open (a sharing or lock violation) instead of failing: of three runs side by side in one Maven project, one failed writing back Surefire's report while another run wrote it.
+
+**Contributors**
+
+- [@ujjwalD16](https://github.com/ujjwalD16)
+
 ## 4.30.3
 
 **Changed**
