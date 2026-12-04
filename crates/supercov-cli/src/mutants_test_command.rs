@@ -2521,9 +2521,11 @@ impl Progress {
             // When the pass's first attempt with a mutant began: its pace is
             // measured from there, not from the command's start.
             let mut first_mutant_at = None;
-            // Whether the driver has said what it does first (a build, its
-            // baselines).
+            // Whether the driver has said what it does (a build, its
+            // baselines), and how long it has said nothing since.
             let mut said_a_phase = false;
+            let mut quiet = std::time::Duration::ZERO;
+            let mut last_tick = std::time::Instant::now();
             let mut estimate = Estimate::default();
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                 stopped.recv_timeout(SAVE_INTERVAL.min(interval))
@@ -2554,25 +2556,30 @@ impl Progress {
                     first_mutant_at = first_mutant_at
                         .or(status.as_ref().and_then(|status| status.first_mutant_at));
                     // A driver that says no first attempt (Rust's) says what
-                    // it does first instead: once it says nothing, its builds
-                    // and baselines are over and its mutants run.
+                    // it does instead (a build, its baselines): its pace is
+                    // the time it said nothing, when its mutants ran. While
+                    // it says what it does, no time left is said, and one is
+                    // made afresh after: 26 minutes of building and
+                    // baselines over the first 7 mutants said "about 228m
+                    // left" of a pass that ended 4 minutes on.
+                    let tick = std::time::Instant::now();
                     if phase.is_some() {
                         said_a_phase = true;
-                    } else if said_a_phase && first_mutant_at.is_none() {
-                        first_mutant_at = Some(now);
+                        estimate = Estimate::default();
+                    } else if said_a_phase {
+                        quiet += tick.saturating_duration_since(last_tick);
                     }
-                    let pace = first_mutant_at.map_or(started.elapsed(), |first| {
-                        std::time::Duration::from_millis(now.saturating_sub(first))
-                    });
+                    last_tick = tick;
+                    let pace = match first_mutant_at {
+                        Some(first) => std::time::Duration::from_millis(now.saturating_sub(first)),
+                        None if said_a_phase => quiet,
+                        None => started.elapsed(),
+                    };
                     let left = status.as_ref().and_then(|status| status.left_ms);
-                    // Before then, the verdicts so far (mutants that do not
-                    // compile, found by building) are no pace: 26 minutes of
-                    // building and baselines over the first 7 mutants said
-                    // "about 228m left" of a pass that ended 4 minutes on.
-                    let estimate = if said_a_phase && first_mutant_at.is_none() {
+                    let estimate = if phase.is_some() {
                         None
                     } else {
-                        estimate.left(&verdicts, &costs, pace, std::time::Instant::now())
+                        estimate.left(&verdicts, &costs, pace, tick)
                     };
                     eprintln!(
                         "{}",
