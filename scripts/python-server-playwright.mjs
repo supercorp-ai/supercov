@@ -300,7 +300,10 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
       // A body the server reads after the view has returned.
       'streams/stream.spec.js': "import { expect, test } from '@playwright/test';\n\ntest('a streamed grade passes', async ({ request }) => {\n  expect(await (await request.get('/stream?score=70')).text()).toBe('pass');\n});\n",
     });
-    const packages = ['flask', 'fastapi', 'uvicorn', 'django', 'gunicorn'];
+    // opentelemetry-api 1.46.0 (2026-12-04) made get_logger's later
+    // arguments keyword-only, and FastAPI 0.165.1 passes them by position:
+    // every request to the FastAPI app failed, with or without Supercov.
+    const packages = ['flask', 'fastapi', 'uvicorn', 'django', 'gunicorn', 'opentelemetry-api<1.46'];
     // uv where it is installed; pip, upgraded first, where it is not.
     const uv = spawnSync('uv', ['--version']).status === 0;
     for (const step of uv
