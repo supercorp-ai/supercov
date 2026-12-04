@@ -120,10 +120,16 @@ pub fn coverage_minimize_query(
         }
         Some(ids)
     };
-    let mut solver_view = view.clone();
-    if let Some(selected) = &selected_ids {
-        solver_view.tests.retain(|test| selected.contains(&test.id));
-    }
+    // A copy only where a filter leaves some tests out: a large run's view
+    // is most of its memory.
+    let solver_view = match &selected_ids {
+        Some(selected) => {
+            let mut filtered = view.clone();
+            filtered.tests.retain(|test| selected.contains(&test.id));
+            std::borrow::Cow::Owned(filtered)
+        }
+        None => std::borrow::Cow::Borrowed(view),
+    };
     let minimized = minimum_test_set(
         &solver_view,
         options.target,
@@ -4212,12 +4218,99 @@ impl ObligationMetric {
     }
 }
 
-#[derive(Clone)]
+/// A set of candidate tests, by their numbers: a test's number is its place
+/// among the candidates in id order, so the numbers order as the ids do.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TestSet(Vec<u64>);
+
+impl TestSet {
+    fn empty(tests: usize) -> Self {
+        Self(vec![0; tests.div_ceil(64)])
+    }
+
+    fn full(tests: usize) -> Self {
+        let mut set = Self::empty(tests);
+        (0..tests as u32).for_each(|test| set.insert(test));
+        set
+    }
+
+    fn insert(&mut self, test: u32) {
+        self.0[test as usize / 64] |= 1 << (test % 64);
+    }
+
+    fn contains(&self, test: u32) -> bool {
+        self.0[test as usize / 64] & (1 << (test % 64)) != 0
+    }
+
+    fn len(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
+    fn intersects(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .zip(&other.0)
+            .any(|(left, right)| left & right != 0)
+    }
+
+    /// How many of these tests `selected` does not hold.
+    fn count_outside(&self, selected: &Self) -> usize {
+        self.0
+            .iter()
+            .zip(&selected.0)
+            .map(|(mine, theirs)| (mine & !theirs).count_ones() as usize)
+            .sum()
+    }
+
+    /// These tests, in order.
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().enumerate().flat_map(|(at, word)| {
+            let mut rest = *word;
+            std::iter::from_fn(move || {
+                (rest != 0).then(|| {
+                    let bit = rest.trailing_zeros();
+                    rest &= rest - 1;
+                    at as u32 * 64 + bit
+                })
+            })
+        })
+    }
+}
+
+/// One option of an obligation: one test, or two, packed so that options
+/// order as their ids joined in order do (`[a]` before `[a, b]`, then by
+/// `b`): the first test above, the second plus one below, or none.
+fn option_code(first: u32, second: Option<u32>) -> u64 {
+    match second {
+        Some(second) if second != first => {
+            let (low, high) = (first.min(second), first.max(second));
+            (u64::from(low) << 32) | (u64::from(high) + 1)
+        }
+        _ => u64::from(first) << 32,
+    }
+}
+
+fn option_tests(code: u64) -> (u32, Option<u32>) {
+    let second = (code & 0xffff_ffff) as u32;
+    ((code >> 32) as u32, second.checked_sub(1))
+}
+
+/// What satisfies an obligation: any one option, each a set of tests that
+/// must all run.
+enum Options {
+    /// One test, any of these (lines, statements, functions, branches).
+    Tests(std::rc::Rc<TestSet>),
+    /// The options of an MC/DC condition: a test for each side of an
+    /// independence pair, or one test on both, deduplicated and in order.
+    Codes(std::rc::Rc<Vec<u64>>),
+}
+
 struct Obligation {
     id: String,
+    /// Its id's number: obligations of one id are skipped together.
+    key: usize,
     metric: ObligationMetric,
-    /// Any one complete option satisfies this obligation.
-    options: Vec<Vec<String>>,
+    options: Options,
 }
 
 struct ObligationModel {
@@ -4244,24 +4337,16 @@ impl ObligationModel {
     }
 }
 
-fn deduplicate_options(options: impl IntoIterator<Item = Vec<String>>) -> Vec<Vec<String>> {
-    let mut unique = BTreeMap::<String, Vec<String>>::new();
-    for mut option in options {
-        option.sort();
-        option.dedup();
-        let key = option.join("\0");
-        unique.entry(key).or_insert(option);
-    }
-    unique.into_values().collect()
-}
-
+/// The candidate tests a piece of evidence names, each one an option: a
+/// candidate itself, or every candidate of the file a setup ran for.
 fn evidence_choices(
     ids: &[Id],
     tests: &HashMap<&str, &crate::coverage_report::TestCoverageResult>,
-    candidates: &BTreeSet<String>,
+    numbers: &HashMap<&str, u32>,
     tests_by_file: &BTreeMap<String, Vec<String>>,
-) -> Vec<Vec<String>> {
-    let mut choices = Vec::new();
+    count: usize,
+) -> TestSet {
+    let mut choices = TestSet::empty(count);
     for id in ids {
         let Some(test) = tests.get(id.as_str()) else {
             continue;
@@ -4270,26 +4355,31 @@ fn evidence_choices(
         // refuses a run whose background holds any evidence.
         if test.role == "setup" {
             if let Some(file) = &test.file {
-                choices.extend(
-                    tests_by_file
-                        .get(file)
-                        .into_iter()
-                        .flatten()
-                        .map(|candidate| vec![candidate.clone()]),
-                );
+                for candidate in tests_by_file.get(file).into_iter().flatten() {
+                    choices.insert(numbers[candidate.as_str()]);
+                }
             }
-        } else if candidates.contains(id.as_str()) {
-            choices.push(vec![id.to_string()]);
+        } else if let Some(number) = numbers.get(id.as_str()) {
+            choices.insert(*number);
         }
     }
-    deduplicate_options(choices)
+    choices
 }
 
-fn build_obligations(view: &CoverageView, candidates: &BTreeSet<String>) -> ObligationModel {
+/// The obligations of `view` over `candidates` (the tests, in id order):
+/// what each option holds is a candidate's number, its place in that order.
+/// Obligations with the same options share them: on a large app most of
+/// its lines are run by the same tests.
+fn build_obligations(view: &CoverageView, candidates: &[&str]) -> ObligationModel {
     let tests = view
         .tests
         .iter()
         .map(|test| (test.id.as_str(), test))
+        .collect::<HashMap<_, _>>();
+    let numbers = candidates
+        .iter()
+        .enumerate()
+        .map(|(number, id)| (*id, number as u32))
         .collect::<HashMap<_, _>>();
     let mut tests_by_file = BTreeMap::<String, Vec<String>>::new();
     let mut setup_by_file = BTreeMap::<String, Vec<String>>::new();
@@ -4317,18 +4407,36 @@ fn build_obligations(view: &CoverageView, candidates: &BTreeSet<String>) -> Obli
             _ => {}
         }
     }
-    let choices = |ids: &[Id]| evidence_choices(ids, &tests, candidates, &tests_by_file);
+    let count = candidates.len();
+    let choices = |ids: &[Id]| evidence_choices(ids, &tests, &numbers, &tests_by_file, count);
+    let mut sets = HashMap::<TestSet, std::rc::Rc<TestSet>>::new();
+    let mut shared = |set: TestSet| {
+        sets.entry(set.clone())
+            .or_insert_with(|| std::rc::Rc::new(set))
+            .clone()
+    };
+    let mut keys = HashMap::<String, usize>::new();
     let mut obligations = Vec::new();
+    let mut push = |id: String, metric: ObligationMetric, options: Options| {
+        let next = keys.len();
+        let key = *keys.entry(id.clone()).or_insert(next);
+        obligations.push(Obligation {
+            id,
+            key,
+            metric,
+            options,
+        });
+    };
     let mut unique_lines = BTreeMap::new();
     for line in &view.lines {
         unique_lines.insert((line.file.as_str(), line.line), line);
     }
     for ((file, line), result) in unique_lines {
-        obligations.push(Obligation {
-            id: format!("line:{file}:{line}"),
-            metric: ObligationMetric::Lines,
-            options: choices(&result.tests),
-        });
+        push(
+            format!("line:{file}:{line}"),
+            ObligationMetric::Lines,
+            Options::Tests(shared(choices(&result.tests))),
+        );
     }
     for point in &view.points {
         let (kind, metric) = match point.meta.kind {
@@ -4339,46 +4447,61 @@ fn build_obligations(view: &CoverageView, candidates: &BTreeSet<String>) -> Obli
                 ("function", ObligationMetric::Functions)
             }
         };
-        obligations.push(Obligation {
-            id: format!("{kind}:{}", point.meta.id),
+        push(
+            format!("{kind}:{}", point.meta.id),
             metric,
-            options: choices(&point.tests),
-        });
+            Options::Tests(shared(choices(&point.tests))),
+        );
     }
     for branch in &view.branches {
-        obligations.extend(branch.alternatives.iter().map(|alternative| Obligation {
-            id: format!("branch:{}:{}", branch.meta.id, alternative.id),
-            metric: ObligationMetric::Branches,
-            options: choices(&alternative.tests),
-        }));
+        for alternative in &branch.alternatives {
+            push(
+                format!("branch:{}:{}", branch.meta.id, alternative.id),
+                ObligationMetric::Branches,
+                Options::Tests(shared(choices(&alternative.tests))),
+            );
+        }
     }
+    let mut code_lists = HashMap::<Vec<u64>, std::rc::Rc<Vec<u64>>>::new();
     for decision in &view.decisions {
+        let sides = decision
+            .vector_observations
+            .iter()
+            .map(|observation| choices(&observation.tests))
+            .collect::<Vec<_>>();
         // A decision has a condition at least.
-        (0..decision.meta.conditions.len()).for_each(|condition| {
-            let mut options = Vec::new();
+        for condition in 0..decision.meta.conditions.len() {
+            let mut codes = Vec::new();
             for left in 0..decision.vector_observations.len() {
                 for right in (left + 1)..decision.vector_observations.len() {
-                    let first = &decision.vector_observations[left];
-                    let second = &decision.vector_observations[right];
-                    if !is_independence_pair(&first.vector, &second.vector, condition) {
+                    if !is_independence_pair(
+                        &decision.vector_observations[left].vector,
+                        &decision.vector_observations[right].vector,
+                        condition,
+                    ) {
                         continue;
                     }
-                    let seconds = choices(&second.tests);
-                    options.extend(choices(&first.tests).into_iter().flat_map(|first_choice| {
-                        seconds.iter().map(move |second_choice| {
-                            let mut combined = first_choice.clone();
-                            combined.extend(second_choice.iter().cloned());
-                            combined
-                        })
-                    }));
+                    for first in sides[left].iter() {
+                        codes.extend(
+                            sides[right]
+                                .iter()
+                                .map(|second| option_code(first, Some(second))),
+                        );
+                    }
                 }
             }
-            obligations.push(Obligation {
-                id: format!("mcdc:{}:{condition}", decision.meta.id),
-                metric: ObligationMetric::Mcdc,
-                options: deduplicate_options(options),
-            });
-        });
+            codes.sort_unstable();
+            codes.dedup();
+            let codes = code_lists
+                .entry(codes.clone())
+                .or_insert_with(|| std::rc::Rc::new(codes))
+                .clone();
+            push(
+                format!("mcdc:{}:{condition}", decision.meta.id),
+                ObligationMetric::Mcdc,
+                Options::Codes(codes),
+            );
+        }
     }
     ObligationModel {
         obligations,
@@ -4398,20 +4521,73 @@ fn percentage(metric: ObligationMetric, summary: &CoverageSummary) -> f64 {
     }
 }
 
-fn obligation_satisfied(obligation: &Obligation, selected: &BTreeSet<String>) -> bool {
-    obligation
-        .options
-        .iter()
-        .any(|option| option.iter().all(|test| selected.contains(test)))
+fn obligation_satisfied(obligation: &Obligation, selected: &TestSet) -> bool {
+    match &obligation.options {
+        Options::Tests(tests) => tests.intersects(selected),
+        Options::Codes(codes) => codes.iter().any(|code| {
+            let (first, second) = option_tests(*code);
+            selected.contains(first) && second.is_none_or(|second| selected.contains(second))
+        }),
+    }
+}
+
+/// How many of an obligation's options hold a test `selected` does not.
+fn feasible(obligation: &Obligation, selected: &TestSet) -> usize {
+    match &obligation.options {
+        Options::Tests(tests) => tests.count_outside(selected),
+        Options::Codes(codes) => codes
+            .iter()
+            .filter(|code| {
+                let (first, second) = option_tests(**code);
+                !selected.contains(first) || second.is_some_and(|second| !selected.contains(second))
+            })
+            .count(),
+    }
+}
+
+/// What each option adds to `selected`, each once, fewest tests first and
+/// then in order: none where the option is selected whole.
+fn additions(obligation: &Obligation, selected: &TestSet) -> Vec<Vec<u32>> {
+    match &obligation.options {
+        Options::Tests(tests) => tests
+            .iter()
+            .filter(|test| !selected.contains(*test))
+            .map(|test| vec![test])
+            .collect(),
+        Options::Codes(codes) => {
+            let mut added = codes
+                .iter()
+                .filter_map(|code| {
+                    let (first, second) = option_tests(*code);
+                    let first = (!selected.contains(first)).then_some(first);
+                    let second = second.filter(|test| !selected.contains(*test));
+                    match (first, second) {
+                        (Some(first), second) => Some(option_code(first, second)),
+                        (None, Some(second)) => Some(option_code(second, None)),
+                        (None, None) => None,
+                    }
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|code| {
+                    let (first, second) = option_tests(code);
+                    std::iter::once(first).chain(second).collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            added.sort_by_key(Vec::len);
+            added
+        }
+    }
 }
 
 struct Search<'a> {
-    obligations: &'a [Obligation],
+    obligations: &'a [&'a Obligation],
     skip_limits: BTreeMap<ObligationMetric, usize>,
-    best: BTreeSet<String>,
+    best: TestSet,
+    best_len: usize,
     explored_states: usize,
     max_states: usize,
-    seen: BTreeSet<String>,
+    seen: std::collections::HashSet<(Vec<u64>, Vec<usize>)>,
     candidate_tests: usize,
     target: Option<f64>,
     metric: MinimizeMetric,
@@ -4420,8 +4596,8 @@ struct Search<'a> {
 impl Search<'_> {
     fn visit(
         &mut self,
-        selected: BTreeSet<String>,
-        skipped: BTreeSet<String>,
+        selected: TestSet,
+        skipped: BTreeSet<usize>,
         skipped_by_metric: BTreeMap<ObligationMetric, usize>,
     ) -> Result<(), QueryError> {
         self.explored_states += 1;
@@ -4435,60 +4611,38 @@ impl Search<'_> {
                 metric: self.metric,
             });
         }
-        if selected.len() >= self.best.len() {
+        let selected_len = selected.len();
+        if selected_len >= self.best_len {
             return Ok(());
         }
-        let state_key = format!(
-            "{}|{}",
-            selected.iter().cloned().collect::<Vec<_>>().join(","),
-            skipped.iter().cloned().collect::<Vec<_>>().join(",")
+        let state = (
+            selected.0.clone(),
+            skipped.iter().copied().collect::<Vec<_>>(),
         );
-        if !self.seen.insert(state_key) {
+        if !self.seen.insert(state) {
             return Ok(());
         }
         let mut unmet = self
             .obligations
             .iter()
+            .copied()
             .filter(|obligation| {
-                !skipped.contains(&obligation.id) && !obligation_satisfied(obligation, &selected)
+                !skipped.contains(&obligation.key) && !obligation_satisfied(obligation, &selected)
             })
             .collect::<Vec<_>>();
         if unmet.is_empty() {
             self.best = selected;
+            self.best_len = selected_len;
             return Ok(());
         }
-        unmet.sort_by(|left, right| {
-            let feasible = |obligation: &Obligation| {
-                obligation
-                    .options
-                    .iter()
-                    .filter(|option| option.iter().any(|test| !selected.contains(test)))
-                    .count()
-            };
-            feasible(left)
-                .cmp(&feasible(right))
-                .then_with(|| left.id.cmp(&right.id))
-        });
+        unmet.sort_by_cached_key(|obligation| (feasible(obligation, &selected), &obligation.id));
         let obligation = unmet[0];
-        let mut additions = deduplicate_options(obligation.options.iter().filter_map(|option| {
-            let addition = option
-                .iter()
-                .filter(|test| !selected.contains(*test))
-                .cloned()
-                .collect::<Vec<_>>();
-            (!addition.is_empty()).then_some(addition)
-        }));
-        additions.sort_by(|left, right| {
-            left.len()
-                .cmp(&right.len())
-                .then_with(|| left.join("\0").cmp(&right.join("\0")))
-        });
-        for addition in additions {
-            if selected.len() + addition.len() >= self.best.len() {
+        for addition in additions(obligation, &selected) {
+            if selected_len + addition.len() >= self.best_len {
                 continue;
             }
             let mut next = selected.clone();
-            next.extend(addition);
+            addition.iter().for_each(|test| next.insert(*test));
             self.visit(next, skipped.clone(), skipped_by_metric.clone())?;
         }
         let skipped_count = skipped_by_metric
@@ -4503,7 +4657,7 @@ impl Search<'_> {
                 .unwrap_or(0)
         {
             let mut next_skipped = skipped;
-            next_skipped.insert(obligation.id.clone());
+            next_skipped.insert(obligation.key);
             let mut next_counts = skipped_by_metric;
             next_counts.insert(obligation.metric, skipped_count + 1);
             self.visit(selected, next_skipped, next_counts)?;
@@ -4550,12 +4704,16 @@ pub fn minimum_test_set(
         .filter(|test| test.role == "test")
         .map(|test| test.id.clone())
         .collect::<BTreeSet<_>>();
-    let model = build_obligations(view, &candidate_tests);
+    let numbered = candidate_tests
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let model = build_obligations(view, &numbered);
+    let all_candidates = TestSet::full(numbered.len());
     let obligations = model
         .obligations
         .iter()
         .filter(|obligation| obligation.metric.selected(metric))
-        .cloned()
         .collect::<Vec<_>>();
     let mut totals = BTreeMap::<ObligationMetric, usize>::new();
     obligations
@@ -4585,7 +4743,7 @@ pub fn minimum_test_set(
                     .iter()
                     .filter(|obligation| {
                         obligation.metric == *selected_metric
-                            && !obligation_satisfied(obligation, &candidate_tests)
+                            && !obligation_satisfied(obligation, &all_candidates)
                     })
                     .count(),
             };
@@ -4611,23 +4769,33 @@ pub fn minimum_test_set(
     let mut search = Search {
         obligations: &obligations,
         skip_limits,
-        best: candidate_tests.clone(),
+        best_len: numbered.len(),
+        best: all_candidates,
         explored_states: 0,
         max_states,
-        seen: BTreeSet::new(),
+        seen: std::collections::HashSet::new(),
         candidate_tests: candidate_tests.len(),
         target,
         metric,
     };
-    search.visit(BTreeSet::new(), BTreeSet::new(), BTreeMap::new())?;
-    let expanded = model.expand(&search.best);
+    search.visit(
+        TestSet::empty(numbered.len()),
+        BTreeSet::new(),
+        BTreeMap::new(),
+    )?;
+    let best = search
+        .best
+        .iter()
+        .map(|test| numbered[test as usize].to_owned())
+        .collect::<BTreeSet<_>>();
+    let expanded = model.expand(&best);
     let summary = coverage_summary_for_tests(view, &expanded)
         .expect("a view analysed whole summarises for any of its tests");
     Ok(MinimumTestSetResult {
         optimal: true,
         target,
         metric,
-        selected: search.best.into_iter().collect(),
+        selected: best.into_iter().collect(),
         expanded: expanded.into_iter().collect(),
         summary,
         explored_states: search.explored_states,
@@ -4636,6 +4804,48 @@ pub fn minimum_test_set(
 
 #[cfg(test)]
 mod tests {
+    /// Options packed as numbers order as their test ids joined did, so the
+    /// search tries them, and finds its answer, in the order it always did;
+    /// a set of tests counts, meets and lists as the ids it numbers.
+    #[test]
+    fn packed_options_order_as_their_joined_ids() {
+        let ids = ["a", "a b", "a,b", "b", "ba"];
+        let mut joined = Vec::new();
+        let mut packed = Vec::new();
+        for (first, left) in ids.iter().enumerate() {
+            joined.push(vec![left.to_string()]);
+            packed.push(super::option_code(first as u32, None));
+            for (second, right) in ids.iter().enumerate().skip(first + 1) {
+                joined.push(vec![left.to_string(), right.to_string()]);
+                packed.push(super::option_code(second as u32, Some(first as u32)));
+            }
+        }
+        let mut by_join = (0..joined.len()).collect::<Vec<_>>();
+        by_join.sort_by_key(|at| joined[*at].join("\0"));
+        let mut by_code = (0..packed.len()).collect::<Vec<_>>();
+        by_code.sort_by_key(|at| packed[*at]);
+        assert_eq!(by_join, by_code);
+        assert_eq!(
+            super::option_tests(super::option_code(3, Some(1))),
+            (1, Some(3))
+        );
+        assert_eq!(
+            super::option_tests(super::option_code(2, Some(2))),
+            (2, None)
+        );
+
+        let mut set = super::TestSet::empty(70);
+        [1, 64, 69].into_iter().for_each(|test| set.insert(test));
+        assert_eq!(set.iter().collect::<Vec<_>>(), [1, 64, 69]);
+        assert_eq!(set.len(), 3);
+        let mut selected = super::TestSet::empty(70);
+        assert!(!set.intersects(&selected));
+        selected.insert(64);
+        assert!(set.intersects(&selected) && set.contains(64) && !set.contains(2));
+        assert_eq!(set.count_outside(&selected), 2);
+        assert_eq!(super::TestSet::full(70).len(), 70);
+    }
+
     #[test]
     fn a_report_error_is_a_query_s_analysis_error() {
         let error = ReportError::InvalidEvent("e".into());
