@@ -190,6 +190,38 @@ jobs:
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure
 
+  # The only clippy pass that sees Windows- and macOS-only code, on the
+  # platforms Filesystem safety tests. A job of its own: in the first
+  # partition it added about ten minutes, and that partition ended last
+  # (26 minutes on Windows against 14 for the others, 2026-12-03).
+  lint:
+    needs: plan
+    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',filesystems,')) && fromJSON(needs.plan.outputs.jobs)['filesystems'].run }}
+    name: Lint (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).filesystems.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compatibility
+          save-if: false
+      - uses: ./.github/actions/npm-ci
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
   # Linux x64 is left out: CI's check job runs the workspace tests and clippy
   # there, and engine-integrations the supervision and crash scripts.
   filesystems:
@@ -205,7 +237,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).filesystems.os }}
-        # Three parts of every test, or one of the affected tests alone.
+        # Four parts of every test, or one of the affected tests alone.
         partition: ${{ fromJSON(needs.plan.outputs.jobs).filesystems.matrix.partition }}
     env:
       AFFECTED: ${{ fromJSON(needs.plan.outputs.jobs).filesystems.mode == 'partial' }}
@@ -232,9 +264,6 @@ jobs:
       - uses: ./.github/actions/jvm-dependencies
         with:
           step: restore
-      # The only clippy pass that sees Windows- and macOS-only code.
-      - if: matrix.partition == 1
-        run: cargo clippy --workspace --all-targets -- -D warnings
       # `npm run test:platform` under nextest: the test binaries side by side,
       # where `cargo test` ran them one after another.
       - uses: taiki-e/install-action@v2
@@ -253,7 +282,7 @@ jobs:
           node scripts/ci-affected.mjs nextest selection.json "$RUNNER_TEMP/tests.json" | tee -a "$GITHUB_STEP_SUMMARY"
       # A test that fails runs once more, as in CI's check job: one that then
       # passes is named, one that fails twice fails the job.
-      - run: cargo nextest run --workspace ${{ env.AFFECTED == 'true' && '--profile affected' || '' }} --retries 1 --no-fail-fast --no-tests=pass --partition hash:${{ matrix.partition }}/${{ env.AFFECTED == 'true' && 1 || 3 }}
+      - run: cargo nextest run --workspace ${{ env.AFFECTED == 'true' && '--profile affected' || '' }} --retries 1 --no-fail-fast --no-tests=pass --partition hash:${{ matrix.partition }}/${{ env.AFFECTED == 'true' && 1 || 4 }}
         timeout-minutes: 30
       - if: ${{ !cancelled() }}
         uses: ./.github/actions/flaky-tests

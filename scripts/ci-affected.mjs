@@ -440,7 +440,7 @@ const WORKFLOWS = {
       os: ['ubuntu-24.04-arm', 'macos-latest', 'windows-latest', 'windows-11-arm'],
       nextest: true,
       gates: ['rust_process_supervision', 'workspace_crash'],
-      matrix: (partial) => ({ partition: partial ? [1] : [1, 2, 3] }),
+      matrix: (partial) => ({ partition: partial ? [1] : [1, 2, 3, 4] }),
     },
     python: {
       os: EVERY_OS,
@@ -468,7 +468,7 @@ const WORKFLOWS = {
 };
 
 const SLICE_SECONDS = 600;
-const MAX_SLICES = 10;
+const MAX_SLICES = 14;
 // CI's check job: a part's share of the tests, in nextest seconds, which are
 // about half of Self Coverage's (no instrumentation): some three minutes on
 // the runner's four processors. Every Node runs every test in three parts.
