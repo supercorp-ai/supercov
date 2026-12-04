@@ -48,6 +48,7 @@ fn main() {
                 Archived {
                     report: Some(report),
                     inputs: None,
+                    statement_exclusions: Ok(Vec::new()),
                     parts: None,
                 },
             ),

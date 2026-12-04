@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::coverage_analysis::CoverageSummary;
-use crate::coverage_report::{CoverageView, coverage_summary_for_file};
+use crate::coverage_report::{CoverageView, coverage_summaries_by_file};
 
 pub const RUN_VIEW_SCHEMA_VERSION: u32 = 1;
 
@@ -490,11 +490,15 @@ pub fn build(
             });
         }
     }
+    // The view was summarised whole when it was analysed.
+    let mut summaries =
+        coverage_summaries_by_file(view).expect("an analysed view summarises by file");
     let mut built = Vec::new();
     for (path, mut file) in files {
-        // The view was summarised whole when it was analysed.
         file.metrics = metrics_of(
-            &coverage_summary_for_file(view, &path).expect("an analysed view summarises by file"),
+            &summaries
+                .remove(path.as_str())
+                .expect("every file of the view has its items"),
         );
         file.measured_lines.sort_unstable();
         file.measured_lines.dedup();
