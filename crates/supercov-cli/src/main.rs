@@ -3433,13 +3433,14 @@ fn execute_coverage_query(
             internal_agent_error(format!("Failed to read coverage index: {error}"))
         })?;
         drop(progress);
-        let report = if request.command == "minimize" {
-            Some(
-                analyze_stored_run_filtered(run, test_filter.as_ref())
+        // A view that does not parse is the query's own error, said as it
+        // says it.
+        let report = match request.view() {
+            Ok(which) if request.command == "minimize" => Some(
+                analyze_stored_run_view(run, test_filter.as_ref(), which)
                     .map_err(|error| internal_agent_error(error.to_string()))?,
-            )
-        } else {
-            None
+            ),
+            _ => None,
         };
 
         let newer_container;
@@ -4085,11 +4086,33 @@ struct StoredQueryRequest {
 }
 
 /// A stored run's coverage, of only the tests `filter` picks when it is given.
-fn analyze_stored_run_filtered(
+/// The one view of a stored run that `minimize` reads, rebuilt from its
+/// evidence alone.
+fn analyze_stored_run_view(
     run: &StoredRun,
     filter: Option<&supercov_engine::coverage_report::TestFilter>,
-) -> Result<supercov_engine::coverage_report::CoverageReport, String> {
-    analyze_coverage_archive(&ArchiveReportRequest {
+    which: supercov_engine::coverage_index::CoverageViewId,
+) -> Result<supercov_engine::coverage_report::CoverageView, String> {
+    supercov_engine::coverage_report::analyze_coverage_archive_view(
+        &archive_report_request(run, filter),
+        which,
+    )
+    .map_err(archive_error)
+}
+
+/// What a stored run's evidence that cannot be analysed says.
+fn archive_error(error: ReportError) -> String {
+    match error {
+        ReportError::NoTestMatches(filter) => format!("no test of the run matches {filter}"),
+        error => format!("invalid coverage archive: {error:?}"),
+    }
+}
+
+fn archive_report_request(
+    run: &StoredRun,
+    filter: Option<&supercov_engine::coverage_report::TestFilter>,
+) -> ArchiveReportRequest {
+    ArchiveReportRequest {
         archive_path: run.evidence_path.clone(),
         run_id: run.evidence_run_id().to_owned(),
         generated_at: run.metadata.started_at.clone(),
@@ -4098,11 +4121,14 @@ fn analyze_stored_run_filtered(
             run.metadata.test_exit_code,
         ),
         test_filter: filter.cloned(),
-    })
-    .map_err(|error| match error {
-        ReportError::NoTestMatches(filter) => format!("no test of the run matches {filter}"),
-        error => format!("invalid coverage archive: {error:?}"),
-    })
+    }
+}
+
+fn analyze_stored_run_filtered(
+    run: &StoredRun,
+    filter: Option<&supercov_engine::coverage_report::TestFilter>,
+) -> Result<supercov_engine::coverage_report::CoverageReport, String> {
+    analyze_coverage_archive(&archive_report_request(run, filter)).map_err(archive_error)
 }
 
 /// Internal differential surface for real persisted-run opening and indexing.
@@ -4135,10 +4161,11 @@ fn query_stored_run() -> ExitCode {
         let container =
             open_query_index_for(run, test_filter.as_ref()).map_err(|error| error.to_string())?;
         let index = CoverageIndex::new(&container).map_err(|error| error.to_string())?;
-        let report = if request.query.command == "minimize" {
-            Some(analyze_stored_run_filtered(run, test_filter.as_ref())?)
-        } else {
-            None
+        let report = match request.query.view() {
+            Ok(which) if request.query.command == "minimize" => {
+                Some(analyze_stored_run_view(run, test_filter.as_ref(), which)?)
+            }
+            _ => None,
         };
 
         let newer_container;

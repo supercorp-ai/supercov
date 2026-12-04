@@ -24,7 +24,6 @@ use crate::{
         coverage_file_decisions_query, coverage_file_detail_query, coverage_file_query,
         coverage_minimize_query, coverage_scope_query, coverage_summary_query, coverage_test_query,
     },
-    coverage_report::CoverageReport,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -556,11 +555,12 @@ impl IndexedQueryOutput {
 
 /// Execute a frozen agent query against an already authenticated index.
 ///
-/// Only minimization needs the reconstructed per-test report today. All other
-/// commands are served directly from the mmap-backed index.
+/// Only minimization needs a view rebuilt from the evidence (`report`: the
+/// view the request names). All other commands are served directly from the
+/// mmap-backed index.
 pub fn execute_indexed_query(
     index: &CoverageIndex<'_>,
-    report: Option<&CoverageReport>,
+    report: Option<&crate::coverage_report::CoverageView>,
     request: &IndexedQueryRequest,
     newer: Option<NewerQuery<'_>>,
 ) -> Result<String, IndexedQueryError> {
@@ -569,7 +569,7 @@ pub fn execute_indexed_query(
 
 pub fn query_indexed(
     index: &CoverageIndex<'_>,
-    report: Option<&CoverageReport>,
+    report: Option<&crate::coverage_report::CoverageView>,
     request: &IndexedQueryRequest,
     newer: Option<NewerQuery<'_>>,
 ) -> Result<IndexedQueryOutput, IndexedQueryError> {
@@ -621,12 +621,7 @@ pub fn query_indexed(
     }
 
     if request.command == "minimize" {
-        let report = report.ok_or(IndexedQueryError::MissingReport)?;
-        let coverage_view = match view {
-            CoverageViewId::All => &report.view,
-            CoverageViewId::Passed => &report.filters.passed,
-            CoverageViewId::Failed => &report.filters.failed,
-        };
+        let coverage_view = report.ok_or(IndexedQueryError::MissingReport)?;
         let (data, page) = coverage_minimize_query(
             coverage_view,
             CoverageMinimizeQueryOptions {
