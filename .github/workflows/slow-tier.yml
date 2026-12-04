@@ -11,7 +11,10 @@ name: Slow tier
 #     up to date with main), runs nothing again: its status says whose pass
 #     stands;
 #   - on a pull request, only every push to a release pull request and
-#     `full-ci` when it is added, in full. Any other pull request's commit is
+#     `full-ci` when it is added, in full. A release pull request cut from
+#     a commit of main that passed both tiers in full, changing only release
+#     files over it (the version, the changelog, the new recordings), runs
+#     its release gates alone: the rest is the same code, measured there. Any other pull request's commit is
 #     given `Slow tier` success, "runs on main, after the merge", and runs
 #     nothing;
 #   - each night on main, in full;
@@ -51,6 +54,7 @@ jobs:
       run: ${{ steps.decide.outputs.run }}
       full: ${{ steps.decide.outputs.full }}
       self-coverage: ${{ steps.decide.outputs.self-coverage }}
+      released: ${{ steps.decide.outputs.released }}
       sha: ${{ steps.decide.outputs.sha }}
     steps:
       - uses: actions/checkout@v6
@@ -71,7 +75,7 @@ jobs:
 
   compatibility:
     needs: decide
-    if: needs.decide.outputs.run == 'true'
+    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == ''
     uses: ./.github/workflows/compatibility.yml
     permissions:
       contents: read
@@ -80,7 +84,7 @@ jobs:
 
   react:
     needs: decide
-    if: needs.decide.outputs.run == 'true'
+    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == ''
     uses: ./.github/workflows/react-compatibility.yml
     permissions:
       contents: read
@@ -88,7 +92,7 @@ jobs:
 
   next:
     needs: decide
-    if: needs.decide.outputs.run == 'true'
+    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == ''
     uses: ./.github/workflows/next-compatibility.yml
     permissions:
       contents: read
@@ -125,4 +129,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ toJSON(needs) }}
           FULL: ${{ needs.decide.outputs.full }}
+          RELEASED: ${{ needs.decide.outputs.released }}
           SHA: ${{ needs.decide.outputs.sha }}

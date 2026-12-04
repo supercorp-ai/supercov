@@ -440,7 +440,7 @@ const WORKFLOWS = {
       os: ['ubuntu-24.04-arm', 'macos-latest', 'windows-latest', 'windows-11-arm'],
       nextest: true,
       gates: ['rust_process_supervision', 'workspace_crash'],
-      matrix: (partial) => ({ partition: partial ? [1] : [1, 2, 3, 4] }),
+      matrix: (partial) => ({ partition: partial ? [1] : [1, 2, 3, 4, 5, 6, 7, 8] }),
     },
     python: {
       os: EVERY_OS,

@@ -2,7 +2,7 @@
 // what a release requires of the statuses of its tree.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { decide, IN_FULL, ON_MAIN, missing, verdict } from '../../scripts/ci-tiers.mjs';
+import { beyondRelease, decide, IN_FULL, ON_MAIN, missing, verdict } from '../../scripts/ci-tiers.mjs';
 
 const pull = (fields = {}) => ({ title: 'Measure the thing', head: { ref: 'feature/x', sha: 'abc' }, labels: [], draft: false, ...fields });
 
@@ -121,4 +121,49 @@ test("the fast tier's verdict of a reused run names the head, unless a job faile
   assert.deepEqual(verdict(skipped, false, '44cc49b6f0e1'), { state: 'success', description: reusedDescription('44cc49b6f0e1') });
   assert.equal(verdict({ plan: { result: 'failure' } }, false, '44cc49b6f0e1').state, 'failure');
   assert.deepEqual(verdict(skipped, true, ''), { state: 'success', description: IN_FULL });
+});
+
+test('a release pull request over a commit that passed in full runs only its release gates, and says whose pass stands', () => {
+  const release = pull({ title: 'Release 4.33.0', head: { ref: 'release/4.33.0', sha: 'abc' } });
+  const base = '0123456789abcdef0123';
+  const decided = decide('pull_request', { action: 'synchronize', pull_request: release }, '', base);
+  assert.equal(decided.run, true);
+  assert.equal(decided.released, base);
+  // Without such a commit, in full as before; and never for another pull request.
+  assert.equal(decide('pull_request', { action: 'synchronize', pull_request: release }).released, undefined);
+  assert.equal(decide('pull_request', { action: 'synchronize', pull_request: pull() }, '', base).deferred, ON_MAIN);
+  const passed = verdict({ decide: { result: 'success' }, 'self-coverage': { result: 'skipped' }, 'release-gates': { result: 'success' } }, true, '', base);
+  assert.equal(passed.state, 'success');
+  assert.ok(passed.description.startsWith(IN_FULL));
+  assert.match(passed.description, /0123456789ab/u);
+  assert.ok(passed.description.length <= 140);
+  assert.equal(verdict({ 'release-gates': { result: 'failure' } }, true, '', base).state, 'failure');
+});
+
+test('release files are the version, the changelog, removed fragments and the new recordings', () => {
+  const bump = (filename, from, to) => ({ filename, status: 'modified', patch: `@@ -1,3 +1,3 @@\n context\n-  "version": "${from}",\n+  "version": "${to}",\n context` });
+  const release = [
+    bump('package.json', '4.32.0', '4.33.0'),
+    bump('Cargo.toml', '4.32.0', '4.33.0'),
+    { filename: 'CHANGELOG.md', status: 'modified', patch: '@@ -1 +1,3 @@\n+## 4.33.0\n+\n+- A fix' },
+    { filename: 'README.md', status: 'modified', patch: '@@ -1 +1 @@\n-Contributors: a\n+Contributors: a, b' },
+    { filename: 'changelog.d/fixed/a-fix.md', status: 'removed', patch: '@@ -1 +0,0 @@\n-A fix' },
+    { filename: 'tests/compat/runs/python-pytest/4.33.0/runs/full/summary.json', status: 'added', patch: '@@ -0,0 +1 @@\n+{}' },
+  ];
+  assert.equal(beyondRelease(release, '4.32.0', '4.33.0'), '');
+  // Anything more is the first file that is more.
+  const code = { filename: 'crates/supercov-engine/src/lib.rs', status: 'modified', patch: '@@ -1 +1 @@\n-let a = 1;\n+let a = 2;' };
+  assert.equal(beyondRelease([...release, code], '4.32.0', '4.33.0'), code.filename);
+  // A line beside the version, a dependency added, an old release's recording, a fragment added.
+  const beside = { filename: 'package.json', status: 'modified', patch: '@@ -1 +1 @@\n-  "version": "4.32.0", "x": 1\n+  "version": "4.33.0", "x": 2' };
+  assert.equal(beyondRelease([beside], '4.32.0', '4.33.0'), 'package.json');
+  const dependency = { filename: 'Cargo.toml', status: 'modified', patch: '@@ -1 +1,2 @@\n-version = "4.32.0"\n+version = "4.33.0"\n+serde = "1"' };
+  assert.equal(beyondRelease([dependency], '4.32.0', '4.33.0'), 'Cargo.toml');
+  const old = { filename: 'tests/compat/runs/python-pytest/4.31.0/runs/full/summary.json', status: 'added', patch: '@@ -0,0 +1 @@\n+{}' };
+  assert.equal(beyondRelease([old], '4.32.0', '4.33.0'), old.filename);
+  const fragment = { filename: 'changelog.d/fixed/b.md', status: 'added', patch: '@@ -0,0 +1 @@\n+B' };
+  assert.equal(beyondRelease([fragment], '4.32.0', '4.33.0'), fragment.filename);
+  // A file without a patch (too large to show), and no bump at all.
+  assert.equal(beyondRelease([{ filename: 'package-lock.json', status: 'modified' }], '4.32.0', '4.33.0'), 'package-lock.json');
+  assert.equal(beyondRelease(release, '4.32.0', '4.32.0'), 'no version bump');
 });
