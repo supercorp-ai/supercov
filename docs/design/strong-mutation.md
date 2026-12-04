@@ -1207,10 +1207,29 @@ one. A test that leans on what an earlier test of its file left in the worker
 that reason is followed by its control, which fails the same way and puts the
 kill in doubt.
 
-**Serial describes run in order but go on.** A `describe.serial` (or
-`describe.configure({ mode: 'serial' })`) runs as a default describe: in
-order, in one worker, but a failed test (a kill) does not skip the rest of
-the describe, which would leave their mutants for another invocation.
+**Serial describes run whole, one mutant through each copy.** A
+`describe.serial` is copied whole: each copy runs its callback again, so it
+has its own `beforeAll` (a page, a guest, a record of its own), and runs in
+serial mode, its tests in order, stopping at a failure. The first of its tests
+to start decides what the copy runs, for all of them: a control, where a kill
+or a cold failure of any of its tests waits for one, or one mutant, taken from
+its tests' queues in their order, which every test of the copy runs. In a run
+of the mutated program the first test runs the mutant too, and leaves the
+state the next one meets; a test of the group that is no candidate of the
+mutant (a `bystander`) runs it for that, and its failure kills the mutant as
+any test's does, confirmed by a control of the group. A copy whose tests have
+nothing left, or one of whose tests failed without a mutant or cannot be
+trusted on this server, runs none of them. Copies of one test alone, as the
+pass made them before, met what the copies before them had left: on a web
+app's suite the copies of "create a new poll" shared one page and its guest,
+whom the app allows one open poll; every copy after the first met the dialog
+that said so, stalled, and its mutant was taken for a kill (seven of the ten
+mutants of the app's Sentry setup that a debug run kept traces of, though the
+suite runs without a Sentry DSN). A serial mode set with
+`describe.configure({ mode: 'serial' })` has no callback to run again: such a
+describe, or a file, runs as a default one, its tests copied each alone, as
+before, and a test that leans on an earlier one's state is caught only by its
+control.
 
 **A worker a mutant ran in is not used again.** Requests carry their
 attempt's mutant to the server, which serves many attempts at once; the

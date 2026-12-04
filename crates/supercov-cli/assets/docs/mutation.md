@@ -628,6 +628,13 @@ no mutants shows none of this.
   still gets a new one.
   `--timeout-factor <x>` (or `SUPERCOV_STRONG_TIMEOUT_FACTOR`) changes the
   1.5: a suite whose tests' times vary widely between runs may want 2 or 3.
+  A `test.describe.serial` runs whole: each run of it is a fresh copy, its
+  `beforeAll` run again (a page, a signed-in user, a record of its own), its
+  tests in order with one mutant through all of them, as the mutated program
+  would run them; a kill is confirmed by a run of the whole describe without
+  a mutant. A serial mode set with `test.describe.configure({ mode:
+  'serial' })` is not: its tests run one at a time each, and a test that
+  needs an earlier one's state is caught only by its control.
   A mutant tries its candidates cheapest to a kill first (a test's time over
   how likely it is to kill: one that infected the mutant counts as four
   times likelier than one that only reached it), and a slow test runs it only
