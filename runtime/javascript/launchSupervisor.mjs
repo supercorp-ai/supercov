@@ -632,11 +632,23 @@ function inspectExports(value, depth = 0) {
     // process a descriptor read per key of every export's members.
     if (depth === 2)
         return;
-    for (const key of Reflect.ownKeys(object).slice(0, 200)) {
+    const keys = Reflect.ownKeys(object);
+    // Every descriptor in one call where there are no more than are looked
+    // at: the same descriptors, read without a call each.
+    let all;
+    if (keys.length <= 200) {
+        try {
+            all = Object.getOwnPropertyDescriptors(object);
+        }
+        catch {
+            all = undefined;
+        }
+    }
+    for (const key of keys.slice(0, 200)) {
         if (key === "prototype" || key === "caller" || key === "callee")
             continue;
         try {
-            const descriptor = Object.getOwnPropertyDescriptor(object, key);
+            const descriptor = all ? all[key] : Object.getOwnPropertyDescriptor(object, key);
             if (descriptor && "value" in descriptor)
                 inspectExports(descriptor.value, depth + 1);
         }

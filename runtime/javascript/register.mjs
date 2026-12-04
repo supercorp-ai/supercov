@@ -250,9 +250,23 @@ function installProjectSourceText() {
         }
         return false;
     };
+    // The last segment of each measured file a tool rewrote: a path that
+    // ends otherwise is none of them, and is read as it is without working
+    // out where it is (every module a process requires is read through here).
+    const names = new Set([...authored].map((file) => file.slice(file.lastIndexOf("/") + 1)));
+    const lastSegment = (target) => {
+        const at = Math.max(target.lastIndexOf("/"), target.lastIndexOf("\\"));
+        return target.slice(at + 1);
+    };
     const asAuthored = (target, above) => {
         if (typeof target !== "string" && !(target instanceof URL))
             return target;
+        if (typeof target === "string") {
+            const name = lastSegment(target);
+            // `.` and `..` name a directory resolve() works out.
+            if (name !== "." && name !== ".." && name !== "" && !names.has(name))
+                return target;
+        }
         const inside = local(target);
         return inside !== undefined && authored.has(inside) && readByTest(above)
             ? authoredText(inside)
@@ -1151,9 +1165,17 @@ if (supportDirectory) {
         // Then nothing is noted, and every test counts as before.
     }
     const projectRoot = process.env.SUPERCOV_PROJECT_ROOT;
+    const INSTALLED = /[\\/]node_modules[\\/]/;
+    const DOTTED = /(?:^|[\\/])\.{1,2}(?:[\\/]|$)/;
+    const modulesOutside = Boolean(projectRoot) && !INSTALLED.test(`${projectRoot}${sep}`);
     const read = new Set();
     const noteRead = (target) => {
         try {
+            // An installed package's file, told from the path as it is: an
+            // absolute path through a `node_modules` directory, with no `.`
+            // or `..` to resolve, under a project that is in none itself.
+            if (modulesOutside && typeof target === "string" && target.startsWith(sep) && INSTALLED.test(target) && !DOTTED.test(target))
+                return;
             const file = typeof target === "string"
                 ? resolve(target)
                 : target instanceof URL && target.protocol === "file:"
