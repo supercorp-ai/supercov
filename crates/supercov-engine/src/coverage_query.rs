@@ -4253,15 +4253,6 @@ impl TestSet {
             .any(|(left, right)| left & right != 0)
     }
 
-    /// How many of these tests `selected` does not hold.
-    fn count_outside(&self, selected: &Self) -> usize {
-        self.0
-            .iter()
-            .zip(&selected.0)
-            .map(|(mine, theirs)| (mine & !theirs).count_ones() as usize)
-            .sum()
-    }
-
     /// These tests, in order.
     fn iter(&self) -> impl Iterator<Item = u32> + '_ {
         self.0.iter().enumerate().flat_map(|(at, word)| {
@@ -4454,13 +4445,13 @@ fn build_obligations(view: &CoverageView, candidates: &[&str]) -> ObligationMode
         );
     }
     for branch in &view.branches {
-        for alternative in &branch.alternatives {
+        branch.alternatives.iter().for_each(|alternative| {
             push(
                 format!("branch:{}:{}", branch.meta.id, alternative.id),
                 ObligationMetric::Branches,
                 Options::Tests(shared(choices(&alternative.tests))),
             );
-        }
+        });
     }
     let mut code_lists = HashMap::<Vec<u64>, std::rc::Rc<Vec<u64>>>::new();
     for decision in &view.decisions {
@@ -4470,7 +4461,7 @@ fn build_obligations(view: &CoverageView, candidates: &[&str]) -> ObligationMode
             .map(|observation| choices(&observation.tests))
             .collect::<Vec<_>>();
         // A decision has a condition at least.
-        for condition in 0..decision.meta.conditions.len() {
+        (0..decision.meta.conditions.len()).for_each(|condition| {
             let mut codes = Vec::new();
             for left in 0..decision.vector_observations.len() {
                 for right in (left + 1)..decision.vector_observations.len() {
@@ -4481,13 +4472,11 @@ fn build_obligations(view: &CoverageView, candidates: &[&str]) -> ObligationMode
                     ) {
                         continue;
                     }
-                    for first in sides[left].iter() {
-                        codes.extend(
-                            sides[right]
-                                .iter()
-                                .map(|second| option_code(first, Some(second))),
-                        );
-                    }
+                    codes.extend(sides[left].iter().flat_map(|first| {
+                        sides[right]
+                            .iter()
+                            .map(move |second| option_code(first, Some(second)))
+                    }));
                 }
             }
             codes.sort_unstable();
@@ -4501,7 +4490,7 @@ fn build_obligations(view: &CoverageView, candidates: &[&str]) -> ObligationMode
                 ObligationMetric::Mcdc,
                 Options::Codes(codes),
             );
-        }
+        });
     }
     ObligationModel {
         obligations,
@@ -4531,22 +4520,17 @@ fn obligation_satisfied(obligation: &Obligation, selected: &TestSet) -> bool {
     }
 }
 
-/// How many of an obligation's options hold a test `selected` does not.
-fn feasible(obligation: &Obligation, selected: &TestSet) -> usize {
+/// How many of an unmet obligation's options hold a test not selected: all
+/// of them, since none is selected whole.
+fn feasible(obligation: &Obligation) -> usize {
     match &obligation.options {
-        Options::Tests(tests) => tests.count_outside(selected),
-        Options::Codes(codes) => codes
-            .iter()
-            .filter(|code| {
-                let (first, second) = option_tests(**code);
-                !selected.contains(first) || second.is_some_and(|second| !selected.contains(second))
-            })
-            .count(),
+        Options::Tests(tests) => tests.len(),
+        Options::Codes(codes) => codes.len(),
     }
 }
 
 /// What each option adds to `selected`, each once, fewest tests first and
-/// then in order: none where the option is selected whole.
+/// then in order. It is asked of unmet obligations only.
 fn additions(obligation: &Obligation, selected: &TestSet) -> Vec<Vec<u32>> {
     match &obligation.options {
         Options::Tests(tests) => tests
@@ -4557,15 +4541,14 @@ fn additions(obligation: &Obligation, selected: &TestSet) -> Vec<Vec<u32>> {
         Options::Codes(codes) => {
             let mut added = codes
                 .iter()
-                .filter_map(|code| {
+                .map(|code| {
+                    // Of an unmet obligation, every option misses a test.
                     let (first, second) = option_tests(*code);
-                    let first = (!selected.contains(first)).then_some(first);
-                    let second = second.filter(|test| !selected.contains(*test));
-                    match (first, second) {
-                        (Some(first), second) => Some(option_code(first, second)),
-                        (None, Some(second)) => Some(option_code(second, None)),
-                        (None, None) => None,
-                    }
+                    let mut missing = std::iter::once(first)
+                        .chain(second)
+                        .filter(|test| !selected.contains(*test));
+                    let one = missing.next().expect("an unmet option misses a test");
+                    option_code(one, missing.next())
                 })
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -4633,7 +4616,7 @@ impl Search<'_> {
             .filter(|obligation| {
                 !skipped.contains(&obligation.key) && !obligation_satisfied(obligation, &selected)
             })
-            .min_by_key(|obligation| (feasible(obligation, &selected), &obligation.id))
+            .min_by_key(|obligation| (feasible(obligation), &obligation.id))
         else {
             self.best = selected;
             self.best_len = selected_len;
@@ -4844,7 +4827,6 @@ mod tests {
         assert!(!set.intersects(&selected));
         selected.insert(64);
         assert!(set.intersects(&selected) && set.contains(64) && !set.contains(2));
-        assert_eq!(set.count_outside(&selected), 2);
         assert_eq!(super::TestSet::full(70).len(), 70);
     }
 
