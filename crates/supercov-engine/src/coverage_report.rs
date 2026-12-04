@@ -6413,12 +6413,23 @@ mod tests {
             Err(ReportError::NoEvidence(_))
         ));
         let mut unknown = request.clone();
+        unknown.raw_results[0].phases = vec![CoveragePhase {
+            id: "a".into(),
+            kind: "action".into(),
+            operation: "a".into(),
+            source: None,
+            caused_by_phase_id: None,
+            started_at_ms: 0,
+            ended_at_ms: Some(10),
+            status: Some("passed".into()),
+            error: None,
+        }];
         unknown.raw_results[0].runtime[0].events = vec![RuntimeEvent {
             event_type: "logical".into(),
             id: "hit".into(),
             vector: None,
-            timestamp_ms: 0,
-            phase_id: None,
+            timestamp_ms: 1,
+            phase_id: Some("a".into()),
             environment: "server".into(),
         }];
         assert!(matches!(
