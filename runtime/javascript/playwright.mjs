@@ -1158,53 +1158,43 @@ class CoveragePhaseController {
         // beside this; a document there writing them again was a round trip
         // to the cookie store per cookie, on every action. A context whose
         // headers are not known gets none, so its documents still write them.
-        const covered = (page) => this.adoptedContexts.has(page.context())
-            ? []
-            : this.appHosts.map((url) => new URL(url).hostname);
-        await timed("activate.frameEvaluate", () => Promise.all([...pages].filter((page) => !page.isClosed?.()).flatMap((page) => page.frames().map((frame) => [frame, covered(page)])).map(([frame, coveredHosts]) => frame
-            .evaluate(({ id, attemptId, storageKey, scopeCookie, scopeValue, phaseCookie, scopeSiteCookie, phaseSiteCookie, coveredHosts }) => {
-            globalThis.__SUPERCOV_PHASE_ID__ = id;
-            const coverageGlobal = globalThis;
-            // A document that loaded under an earlier test's attempt (a page
-            // adopted mid-life from a shared context) follows the current one.
-            coverageGlobal.__SUPERCOV_ATTEMPT__ = { attemptId, scopeValue };
-            coverageGlobal.__SUPERCOV_MCDC_TEST_ID__ = attemptId;
-            coverageGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__?.(attemptId, id);
-            try {
-                localStorage.setItem(storageKey, id);
-                if (coveredHosts.includes(location.hostname))
-                    return;
-                document.cookie = `${scopeCookie}=${encodeURIComponent(scopeValue)}; Path=/; SameSite=Lax`;
-                document.cookie = `${phaseCookie}=${encodeURIComponent(id)}; Path=/; SameSite=Lax`;
-                if (globalThis.isSecureContext) {
-                    document.cookie = `${scopeSiteCookie}=${encodeURIComponent(scopeValue)}; Path=/; SameSite=None; Secure`;
-                    document.cookie = `${phaseSiteCookie}=${encodeURIComponent(id)}; Path=/; SameSite=None; Secure`;
-                }
+        // Each document runs the same call, written once per phase as source
+        // with its arguments in it (`invocation`).
+        const calls = new Map();
+        const call = (page) => {
+            const coveredHosts = this.adoptedContexts.has(page.context())
+                ? []
+                : this.appHosts.map((url) => new URL(url).hostname);
+            const key = coveredHosts.join("\n");
+            let source = calls.get(key);
+            if (source === undefined) {
+                source = invocation(activateDocument, {
+                    id: phaseId,
+                    attemptId: this.scope.attemptId,
+                    storageKey: PHASE_STORAGE_KEY,
+                    scopeCookie: COVERAGE_SCOPE_COOKIE,
+                    scopeValue: this.scopeValue,
+                    phaseCookie: COVERAGE_PHASE_COOKIE,
+                    scopeSiteCookie: COVERAGE_SCOPE_SITE_COOKIE,
+                    phaseSiteCookie: COVERAGE_PHASE_SITE_COOKIE,
+                    coveredHosts,
+                });
+                calls.set(key, source);
             }
-            catch {
-                // Sandboxed/cross-origin frames may not expose localStorage.
-            }
-        }, {
-            id: phaseId,
-            attemptId: this.scope.attemptId,
-            storageKey: PHASE_STORAGE_KEY,
-            scopeCookie: COVERAGE_SCOPE_COOKIE,
-            scopeValue: this.scopeValue,
-            phaseCookie: COVERAGE_PHASE_COOKIE,
-            scopeSiteCookie: COVERAGE_SCOPE_SITE_COOKIE,
-            phaseSiteCookie: COVERAGE_PHASE_SITE_COOKIE,
-            coveredHosts,
-        })
-            .catch(() => timingCount("activate.frameRefused")))));
+            return source;
+        };
+        await timed("activate.frameEvaluate", () => Promise.all([...pages].filter((page) => !page.isClosed?.()).flatMap((page) => {
+            const source = call(page);
+            return page.frames().map((frame) => frame
+                .evaluate(source)
+                .catch(() => timingCount("activate.frameRefused")));
+        })));
     }
     async activateWorkers(phaseId) {
+        const source = invocation(activateWorker, phaseId);
         await timed("activate.workerEvaluate", () => Promise.all([...this.workers].map(async (worker) => {
             const activation = worker
-                .evaluate((id) => {
-                const coverageGlobal = globalThis;
-                coverageGlobal.__SUPERCOV_PHASE_ID__ = id;
-                coverageGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__?.(coverageGlobal.__SUPERCOV_MCDC_TEST_ID__ ?? "unscoped", id);
-            }, phaseId)
+                .evaluate(source)
                 .then(() => this.unresponsiveWorkers.delete(worker))
                 .catch(() => undefined);
             // Evaluations run in order, so one left queued still applies this
@@ -1317,6 +1307,48 @@ class CoveragePhaseController {
  * the end of every test (20,000 events: 470 ms, against 34 ms as one JSON
  * string), and doubled a 76-test suite's time.
  */
+/**
+ * `work` called with `argument`, as source to evaluate. Given a function and
+ * an argument, Playwright compiles the function's text in this process to
+ * check it, then validates and sends the argument field by field, and the
+ * page evaluates the same text and calls it with the argument rebuilt: the
+ * same call as this, which costs it neither, and an action makes one for
+ * every frame of every page the test has open. The argument must be plain
+ * JSON: strings, numbers, booleans, arrays and objects of them.
+ */
+function invocation(work, argument) {
+    return `(${work})(${JSON.stringify(argument)})`;
+}
+/** A document's part of a phase's activation (activateFrames). */
+function activateDocument({ id, attemptId, storageKey, scopeCookie, scopeValue, phaseCookie, scopeSiteCookie, phaseSiteCookie, coveredHosts }) {
+    globalThis.__SUPERCOV_PHASE_ID__ = id;
+    const coverageGlobal = globalThis;
+    // A document that loaded under an earlier test's attempt (a page
+    // adopted mid-life from a shared context) follows the current one.
+    coverageGlobal.__SUPERCOV_ATTEMPT__ = { attemptId, scopeValue };
+    coverageGlobal.__SUPERCOV_MCDC_TEST_ID__ = attemptId;
+    coverageGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__?.(attemptId, id);
+    try {
+        localStorage.setItem(storageKey, id);
+        if (coveredHosts.includes(location.hostname))
+            return;
+        document.cookie = `${scopeCookie}=${encodeURIComponent(scopeValue)}; Path=/; SameSite=Lax`;
+        document.cookie = `${phaseCookie}=${encodeURIComponent(id)}; Path=/; SameSite=Lax`;
+        if (globalThis.isSecureContext) {
+            document.cookie = `${scopeSiteCookie}=${encodeURIComponent(scopeValue)}; Path=/; SameSite=None; Secure`;
+            document.cookie = `${phaseSiteCookie}=${encodeURIComponent(id)}; Path=/; SameSite=None; Secure`;
+        }
+    }
+    catch {
+        // Sandboxed/cross-origin frames may not expose localStorage.
+    }
+}
+/** A worker's part of a phase's activation (activateWorkers). */
+function activateWorker(id) {
+    const coverageGlobal = globalThis;
+    coverageGlobal.__SUPERCOV_PHASE_ID__ = id;
+    coverageGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__?.(coverageGlobal.__SUPERCOV_MCDC_TEST_ID__ ?? "unscoped", id);
+}
 /**
  * The attempt a new document belongs to, for the app's server: its cookies,
  * and the header its fetch sends to its own origin.
