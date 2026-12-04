@@ -89,12 +89,16 @@ impl StrongRun {
     /// `NODE_OPTIONS` flags that make each Node process of the pass that dies
     /// of a fatal error (out of heap) write a diagnostic report into the
     /// pass's directory first: afterwards, the one record of which process
-    /// it was (`out_of_memory`).
+    /// it was (`out_of_memory`). And a heap snapshot as it nears its limit,
+    /// once: the report's JavaScript stack is "Unavailable" when the heap
+    /// runs out in a collection, and the snapshot is what says what grew.
     pub fn node_report_options(&self) -> String {
         let directory = self.results.with_file_name(".").display().to_string();
         // Quoted, as `NODE_OPTIONS` reads a value with spaces.
         let quoted = directory.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("--report-on-fatalerror --report-directory=\"{quoted}\"")
+        format!(
+            "--report-on-fatalerror --report-directory=\"{quoted}\" --heapsnapshot-near-heap-limit=1 --diagnostic-dir=\"{quoted}\""
+        )
     }
 }
 
@@ -102,20 +106,65 @@ impl StrongRun {
 const STACK_FRAMES: usize = 3;
 
 /// The Node processes of a pass in `work` that ran out of heap, a sentence
-/// each, from the reports `node_report_options` asked for. Reads and removes
-/// every report there: each holds the process's environment.
+/// each, from the reports and heap snapshots `node_report_options` asked
+/// for. Reads and removes every report and snapshot there: a report holds
+/// the process's environment, and a snapshot is as large as its heap.
 pub fn out_of_memory(work: &Path) -> Vec<String> {
-    let mut reports = std::fs::read_dir(work)
+    let files = std::fs::read_dir(work)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    let named = |path: &PathBuf| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut reports = files
+        .iter()
         .filter(|path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let name = named(path);
             name.starts_with("report.") && name.ends_with(".json")
         })
+        .cloned()
         .collect::<Vec<_>>();
     reports.sort();
+    // `Heap.<date>.<time>.<pid>.<thread>.<sequence>.heapsnapshot`.
+    let snapshots = files
+        .iter()
+        .filter(|path| named(path).ends_with(".heapsnapshot"))
+        .map(|path| {
+            (
+                named(path).split('.').nth(3).unwrap_or_default().to_owned(),
+                path.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let said = reported(reports);
+    let said = said
+        .into_iter()
+        .map(|(pid, mut sentence)| {
+            if let Some(summary) = snapshots
+                .iter()
+                .filter(|(of, _)| *of == pid)
+                .find_map(|(_, path)| heap_summary(path))
+            {
+                sentence.push_str(&summary);
+            }
+            sentence
+        })
+        .collect();
+    for (_, path) in snapshots {
+        let _ = std::fs::remove_file(path);
+    }
+    said
+}
+
+/// The processes the reports at `reports` say ran out of heap: each one's
+/// pid and its sentence. Removes each report.
+fn reported(reports: Vec<PathBuf>) -> Vec<(String, String)> {
     let mut said = Vec::new();
     for path in reports {
         let report = std::fs::read(&path)
@@ -155,7 +204,7 @@ pub fn out_of_memory(work: &Path) -> Vec<String> {
             .flatten()
             .filter_map(serde_json::Value::as_str)
             .map(str::trim)
-            .filter(|frame| !frame.is_empty())
+            .filter(|frame| frame.starts_with("at "))
             .take(STACK_FRAMES)
             .collect::<Vec<_>>();
         if !frames.is_empty() {
@@ -170,9 +219,93 @@ pub fn out_of_memory(work: &Path) -> Vec<String> {
                 "; the strong plan was too large for its heap: give it more (NODE_OPTIONS=--max-old-space-size=<MB>) or run fewer mutants at once (--file, --shard)",
             );
         }
-        said.push(sentence);
+        said.push((header["processId"].to_string(), sentence));
     }
     said
+}
+
+/// How many kinds of object a heap summary names.
+const HEAP_KINDS: usize = 3;
+/// How much of the largest object's text a heap summary shows.
+const HEAP_PREVIEW: usize = 80;
+
+/// The parts of a V8 heap snapshot a summary reads; the edges and the rest
+/// are skipped as they are parsed.
+#[derive(serde::Deserialize)]
+struct HeapSnapshot {
+    snapshot: HeapHeader,
+    nodes: Vec<u64>,
+    strings: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct HeapHeader {
+    meta: HeapMeta,
+}
+
+#[derive(serde::Deserialize)]
+struct HeapMeta {
+    node_fields: Vec<String>,
+    node_types: Vec<serde_json::Value>,
+}
+
+/// What filled the heap the snapshot at `path` was taken of: its largest
+/// kinds of object by their own size (an object by its constructor, any
+/// other node by its type), and the largest one object, with the start of
+/// its text where it is a string. None for a snapshot that cannot be read.
+fn heap_summary(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let snapshot: HeapSnapshot = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    let fields = &snapshot.snapshot.meta.node_fields;
+    let at = |name: &str| fields.iter().position(|field| field == name);
+    let (kind, name, size) = (at("type")?, at("name")?, at("self_size")?);
+    let types = snapshot.snapshot.meta.node_types.first()?.as_array()?;
+    let mut kinds = std::collections::HashMap::<String, (u64, u64)>::new();
+    let mut largest: Option<(u64, String, &str, &str)> = None;
+    for node in snapshot.nodes.chunks_exact(fields.len()) {
+        let of = types
+            .get(node[kind] as usize)
+            .and_then(serde_json::Value::as_str)?;
+        let text = snapshot.strings.get(node[name] as usize)?;
+        let key = if of == "object" || of == "native" {
+            text.clone()
+        } else {
+            of.to_owned()
+        };
+        let entry = kinds.entry(key.clone()).or_default();
+        entry.0 += node[size];
+        entry.1 += 1;
+        if largest.as_ref().is_none_or(|(most, ..)| node[size] > *most) {
+            largest = Some((node[size], key, of, text));
+        }
+    }
+    let mut kinds = kinds.into_iter().collect::<Vec<_>>();
+    kinds.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+    let (most, key, of, text) = largest?;
+    let named = kinds
+        .iter()
+        .take(HEAP_KINDS)
+        .map(|(key, (bytes, count))| format!("{} in {count} {key}", in_units(*bytes)))
+        .collect::<Vec<_>>();
+    let mut summary = format!(
+        "; its heap near the limit held {}; the largest, {} {key}",
+        named.join(", "),
+        in_units(most)
+    );
+    if of.contains("string") {
+        let preview = text.chars().take(HEAP_PREVIEW).collect::<String>();
+        summary.push_str(&format!(": {:?}", preview));
+    }
+    Some(summary)
+}
+
+/// `bytes` in megabytes, or kilobytes under one.
+fn in_units(bytes: u64) -> String {
+    if bytes >= 1 << 20 {
+        format!("{} MB", bytes >> 20)
+    } else {
+        format!("{} KB", bytes >> 10)
+    }
 }
 
 /// One language's strong pass: the command over a copy of the project with
@@ -697,8 +830,59 @@ mod tests {
         let joined = if cfg!(windows) { "\\\\." } else { "/." };
         assert_eq!(
             run.node_report_options(),
-            format!("--report-on-fatalerror --report-directory=\"/work/a \\\"b\\\\c\\\"{joined}\"")
+            format!(
+                "--report-on-fatalerror --report-directory=\"/work/a \\\"b\\\\c\\\"{joined}\" --heapsnapshot-near-heap-limit=1 --diagnostic-dir=\"/work/a \\\"b\\\\c\\\"{joined}\""
+            )
         );
+    }
+
+    /// A heap snapshot as V8 writes one: a 4 MB string, two objects and a
+    /// code object.
+    const HEAP_SNAPSHOT: &str = r#"{"snapshot":{"meta":{"node_fields":["type","name","id","self_size","edge_count"],"node_types":[["hidden","array","string","object","code"],"string","number","number","number"]},"node_count":4},"nodes":[2,0,1,4194304,0,3,1,2,2097152,0,3,1,3,1048576,0,4,2,4,512,0],"edges":[],"strings":["\u001b[4mtotals\u001b[24m","Object","(code)"]}"#;
+
+    /// A snapshot that is not there, not JSON, or not one V8 writes says
+    /// nothing; one whose largest object is no string shows no text.
+    #[test]
+    fn a_heap_snapshot_is_summarized_or_left_unsaid() {
+        let work = std::env::temp_dir().join(format!(
+            "supercov-heap-snapshots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&work).unwrap();
+        let summary = |text: &str| {
+            let path = work.join("snapshot");
+            std::fs::write(&path, text).unwrap();
+            heap_summary(&path)
+        };
+        assert_eq!(heap_summary(&work.join("none")), None);
+        let meta = |fields: &str, types: &str, nodes: &str| {
+            format!(
+                r#"{{"snapshot":{{"meta":{{"node_fields":{fields},"node_types":{types}}}}},"nodes":{nodes},"strings":["a"]}}"#
+            )
+        };
+        let fields = r#"["type","name","self_size"]"#;
+        for refused in [
+            "{ cut".to_owned(),
+            meta(r#"["name","self_size"]"#, r#"[["object"]]"#, "[0,0,1]"),
+            meta(r#"["type","self_size"]"#, r#"[["object"]]"#, "[0,0]"),
+            meta(r#"["type","name"]"#, r#"[["object"]]"#, "[0,0]"),
+            meta(fields, "[]", "[0,0,1]"),
+            meta(fields, r#"["object"]"#, "[0,0,1]"),
+            meta(fields, r#"[["object"]]"#, "[5,0,1]"),
+            meta(fields, r#"[["object"]]"#, "[0,5,1]"),
+            meta(fields, r#"[["object"]]"#, "[]"),
+        ] {
+            assert_eq!(summary(&refused), None, "{refused}");
+        }
+        assert_eq!(
+            summary(&meta(fields, r#"[["object"]]"#, "[0,0,2097152]")).as_deref(),
+            Some("; its heap near the limit held 2 MB in 1 a; the largest, 2 MB a")
+        );
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     /// Each process that ran out of heap, named by its command line, and
@@ -751,6 +935,25 @@ mod tests {
             ] },
         });
         std::fs::write(work.join("report.6.json"), stacked.to_string()).unwrap();
+        // One that ran out in a collection has no stack, and its snapshot,
+        // taken near the limit, says what filled its heap; another
+        // process's snapshot is removed unread.
+        let collecting = serde_json::json!({
+            "header": { "event": oom, "processId": 43, "commandLine": ["node", "worker.js"] },
+            "javascriptHeap": { "memoryLimit": 469_762_048_u64 },
+            "javascriptStack": { "message": "Unavailable.", "stack": ["Unavailable."] },
+        });
+        std::fs::write(work.join("report.7.json"), collecting.to_string()).unwrap();
+        std::fs::write(
+            work.join("Heap.20261204.010203.43.0.001.heapsnapshot"),
+            HEAP_SNAPSHOT,
+        )
+        .unwrap();
+        std::fs::write(
+            work.join("Heap.20261204.010203.44.0.001.heapsnapshot"),
+            "{}",
+        )
+        .unwrap();
         let blamed = "; the strong plan was too large for its heap: give it more (NODE_OPTIONS=--max-old-space-size=<MB>) or run fewer mutants at once (--file, --shard)";
         assert_eq!(
             out_of_memory(&work),
@@ -764,6 +967,8 @@ mod tests {
                 "a Node process ran out of memory at its 4048 MB heap: node server.js (pid 41)"
                     .to_owned(),
                 "a Node process ran out of memory at its 448 MB heap: node worker.js (pid 42), in at replaceClose (node_modules/picocolors/picocolors.js:12:5) < at formatter (node_modules/picocolors/picocolors.js:6:14) < at format (lib/report.js:40:3)"
+                    .to_owned(),
+                "a Node process ran out of memory at its 448 MB heap: node worker.js (pid 43); its heap near the limit held 4 MB in 1 string, 3 MB in 2 Object, 0 KB in 1 code; the largest, 4 MB string: \"\\u{1b}[4mtotals\\u{1b}[24m\""
                     .to_owned(),
             ]
         );
