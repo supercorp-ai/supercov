@@ -117,6 +117,19 @@ function throughRequireHook(resolved) {
 }
 // A specifier Supercov answers itself (`url`), or sends on as another
 // (`next`, answered as it is); undefined for every other.
+// Each `process.env` read is a call into the environment, and this runs for
+// every module a process resolves. These switches only ever turn on (the
+// preload sets SUPERCOV_INSIDE_PLAYWRIGHT as Playwright starts): read until
+// on, then remembered.
+const switchedOn = new Set();
+function on(name) {
+    if (switchedOn.has(name))
+        return true;
+    if (process.env[name] !== "1")
+        return false;
+    switchedOn.add(name);
+    return true;
+}
 function redirected(specifier, context) {
     // Some transpilers preserve the source-relative runtime import while moving
     // only the transformed application file to an output directory. The
@@ -130,26 +143,26 @@ function redirected(specifier, context) {
             shortCircuit: true,
         };
     }
-    if (process.env.SUPERCOV_CJS_INTERCEPT === "1" &&
-        (specifier === "node:test" || specifier === "test") &&
+    if ((specifier === "node:test" || specifier === "test") &&
+        on("SUPERCOV_CJS_INTERCEPT") &&
         belongsToProject(context.parentURL)) {
         return {
             url: new URL("./nodeTest.mjs", import.meta.url).href,
             shortCircuit: true,
         };
     }
-    if (process.env.SUPERCOV_CJS_INTERCEPT === "1" &&
-        ["assert", "node:assert", "assert/strict", "node:assert/strict"].includes(specifier) &&
+    if (["assert", "node:assert", "assert/strict", "node:assert/strict"].includes(specifier) &&
+        on("SUPERCOV_CJS_INTERCEPT") &&
         belongsToProject(context.parentURL)) {
         return {
             url: new URL(specifier.endsWith("/strict") ? "./nodeAssertStrict.mjs" : "./nodeAssert.mjs", import.meta.url).href,
             shortCircuit: true,
         };
     }
-    if (process.env.SUPERCOV_INSIDE_PLAYWRIGHT === "1" &&
-        TARGET &&
-        REPLACEMENT &&
+    if (TARGET &&
         specifier === TARGET &&
+        REPLACEMENT &&
+        on("SUPERCOV_INSIDE_PLAYWRIGHT") &&
         belongsToProject(context.parentURL)) {
         if (process.env.SUPERCOV_DEBUG === "1") {
             console.error(`[supercov] redirected ${specifier} for ${context.parentURL}`);
