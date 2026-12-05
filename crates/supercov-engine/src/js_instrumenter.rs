@@ -266,9 +266,21 @@ fn place_argument(call: &CallExpression<'_>, file: &str) -> Option<usize> {
     (number.value.fract() == 0.0).then_some(number.value as usize)
 }
 
-/// The place of a statement probe, `hit(place);` or, in a loop,
-/// `hits[place] === clock.e || hit(place);`.
+/// The place of a statement probe, `hit(place);`, in a loop
+/// `hits[place] === clock.e || hit(place);`, or in a function body
+/// `if (hits[place] !== clock.e) hit(place);`.
 fn statement_probe_place(statement: &Statement<'_>, hit: &str) -> Option<usize> {
+    let statement = match statement {
+        Statement::IfStatement(probe) => {
+            if probe.alternate.is_some()
+                || !matches!(&probe.test, Expression::BinaryExpression(unseen) if unseen.operator == BinaryOperator::StrictInequality)
+            {
+                return None;
+            }
+            &probe.consequent
+        }
+        statement => statement,
+    };
     let Statement::ExpressionStatement(statement) = statement else {
         return None;
     };
@@ -6158,11 +6170,14 @@ fn instrument_candidate_with_binding(
         targets: statement_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         loop_depth: 0,
+        function_depth: 0,
     };
     statement_transformer.visit_program(&mut parsed.program);
     let mut function_transformer = FunctionProbeTransformer {
         ast,
         coverage_hit_v2: probe_hit_at_v2.clone(),
+        probe_clock_v2: probe_clock_v2.clone(),
+        probe_hits_v2: probe_hits_v2.clone(),
         targets: function_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
@@ -7068,6 +7083,49 @@ fn probe_v2_hit_expression<'a>(
     ast.expression_logical(span, seen, LogicalOperator::Or, call)
 }
 
+/// `if (hits[index] !== clock.e) hit(index);`: a probe in a function body,
+/// which repeats with every call. A function V8 does not inline the bound
+/// hit into -- a large one, or one WebAssembly calls -- paid a call on every
+/// repeat to find the point recorded already. It is a statement, not the
+/// loop probe's `||`: V8's block coverage gives the right operand of `||` a
+/// range of its own, and one right after a `return` or `throw` ended the
+/// range of what follows there, so a Vitest or c8 report counted the rest of
+/// the function's statements as often as the function ran.
+fn probe_v2_hit_statement<'a>(
+    ast: AstBuilder<'a>,
+    hit: &str,
+    clock: &str,
+    hits: &str,
+    index: usize,
+) -> Statement<'a> {
+    let span = Span::default();
+    let index_literal =
+        || ast.expression_numeric_literal(span, index as f64, None, NumberBase::Decimal);
+    let unseen = ast.expression_binary(
+        span,
+        Expression::from(ast.member_expression_computed(
+            span,
+            ast.expression_identifier(span, ast.ident(hits)),
+            index_literal(),
+            false,
+        )),
+        BinaryOperator::StrictInequality,
+        // The epoch, by a one-letter name: a minifier keeps property names.
+        Expression::from(ast.member_expression_static(
+            span,
+            ast.expression_identifier(span, ast.ident(clock)),
+            ast.identifier_name(span, ast.ident("e")),
+            false,
+        )),
+    );
+    ast.statement_if(
+        span,
+        unseen,
+        ast.statement_expression(span, probe_v2_call(ast, hit, index)),
+        None,
+    )
+}
+
 /// `hit(index)`: the probe outside a loop. The file's bound hit checks the
 /// epoch itself and returns; a module is mostly code that runs a few times,
 /// and the inline check was most of what an instrumented line added for V8
@@ -7177,11 +7235,25 @@ struct StatementProbeTransformer<'a> {
     /// Loops around the statement in its own function: a statement in a loop
     /// body repeats, and its probe keeps the inline check there.
     loop_depth: usize,
+    /// Functions around the statement: a function's body runs once per call,
+    /// and a function called from a loop, a callback or WebAssembly repeats
+    /// as a loop body does. Its probe checks inline too: where the engine
+    /// does not inline the call into a large function, every repeat paid a
+    /// call to find the point already recorded.
+    function_depth: usize,
 }
 
 impl<'a> StatementProbeTransformer<'a> {
     fn probe(&self, target: &PointTarget) -> Statement<'a> {
-        if self.loop_depth > 0 {
+        if self.loop_depth == 0 && self.function_depth > 0 {
+            probe_v2_hit_statement(
+                self.ast,
+                &self.coverage_hit_v2,
+                &self.probe_clock_v2,
+                &self.probe_hits_v2,
+                target.index,
+            )
+        } else if self.loop_depth > 0 {
             probe_v2_hit(
                 self.ast,
                 &self.coverage_hit_v2,
@@ -7267,7 +7339,9 @@ impl<'a> VisitMut<'a> for StatementProbeTransformer<'a> {
         {
             return;
         }
+        self.function_depth += 1;
         self.within(0, |this| walk_mut::walk_function(this, function, flags));
+        self.function_depth -= 1;
     }
 
     fn visit_arrow_function_expression(&mut self, function: &mut ArrowFunctionExpression<'a>) {
@@ -7277,9 +7351,11 @@ impl<'a> VisitMut<'a> for StatementProbeTransformer<'a> {
         {
             return;
         }
+        self.function_depth += 1;
         self.within(0, |this| {
             walk_mut::walk_arrow_function_expression(this, function);
         });
+        self.function_depth -= 1;
     }
 
     // A with body is left uninstrumented: its object environment can
@@ -7402,16 +7478,22 @@ impl<'a> VisitMut<'a> for RenderedExpressionTransformer<'a> {
 struct FunctionProbeTransformer<'a> {
     ast: AstBuilder<'a>,
     coverage_hit_v2: String,
+    probe_clock_v2: String,
+    probe_hits_v2: String,
     targets: HashMap<SpanKey, PointTarget>,
     source_sensitive_functions: HashSet<SpanKey>,
 }
 
 impl<'a> FunctionProbeTransformer<'a> {
-    /// A function's entry runs once per call, never in a loop of its own.
+    /// A function's entry runs once per call, and every call after the first
+    /// in a context finds it recorded: the check is inline, as a loop body's.
     fn probe(&self, target: &PointTarget) -> Statement<'a> {
-        self.ast.statement_expression(
-            Span::default(),
-            probe_v2_call(self.ast, &self.coverage_hit_v2, target.index),
+        probe_v2_hit_statement(
+            self.ast,
+            &self.coverage_hit_v2,
+            &self.probe_clock_v2,
+            &self.probe_hits_v2,
+            target.index,
         )
     }
 }
@@ -10651,6 +10733,11 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
     }
 
     fn visit_if_statement(&mut self, statement: &mut IfStatement<'a>) {
+        // A statement probe's own check (`probe_v2_hit_statement`) is no
+        // decision of the program's: only source statements carry a span.
+        if statement.span == Span::default() {
+            return;
+        }
         let plan = decision_outcome_is_variable(&statement.test)
             .then(|| self.reserve_decision(&statement.test));
         self.visit_expression(&mut statement.test);
@@ -13249,7 +13336,7 @@ export const r = v && w && q;
                 .unwrap();
             assert_eq!(
                 pair.lines()
-                    .filter(|line| line.trim().starts_with("__supercovHitAt"))
+                    .filter(|line| line.trim().contains("__supercovHitAt"))
                     .count(),
                 1,
                 "{}",
@@ -13264,12 +13351,14 @@ export const r = v && w && q;
         }
     }
 
-    /// A statement in a loop body repeats, and its probe keeps the inline
-    /// check; outside a loop, and in a function a loop calls, a probe is the
-    /// call alone, which checks for itself.
+    /// A statement in a function body repeats with every call, as a loop
+    /// body's does, and its probe checks before the call (an `if`, which
+    /// leaves V8's coverage ranges as they were; a loop body's keeps `||`);
+    /// at a module's top level, which runs once, a probe is the call alone,
+    /// which checks for itself.
     #[test]
-    fn a_probe_in_a_loop_keeps_its_check_and_one_outside_is_a_call() {
-        let source = "export function f(items) {\n  let total = 0;\n  for (const item of items) {\n    total += item;\n    items.forEach((x) => {\n      total += x;\n    });\n  }\n  while (total > 10) total -= 10;\n  return total;\n}\n";
+    fn a_probe_in_a_function_keeps_its_check_and_one_at_the_top_level_is_a_call() {
+        let source = "let seed = 1;\nexport function f(items) {\n  let total = seed;\n  for (const item of items) {\n    total += item;\n    items.forEach((x) => {\n      total += x;\n    });\n  }\n  while (total > 10) total -= 10;\n  return total;\n}\nseed = 2;\n";
         let output = instrument_candidate(source, "src/f.js").unwrap();
         let lines = output.code.lines().map(str::trim).collect::<Vec<_>>();
         // A compound assignment carries its infection probe, which reads
@@ -13296,11 +13385,14 @@ export const r = v && w && q;
             line.starts_with("__supercovHitAt") && line.ends_with(");") && !line.contains(" || ")
         };
         let inline = |line: &str| line.contains(".e || __supercovHitAt");
-        assert!(call(before("let total = 0;")), "{}", output.code);
+        let checked = |line: &str| line.starts_with("if (") && line.contains(".e) __supercovHitAt");
+        assert!(call(before("let seed = 1;")), "{}", output.code);
+        assert!(call(before("seed = 2;")), "{}", output.code);
+        assert!(checked(before("let total = seed;")), "{}", output.code);
         assert!(inline(before("total += item;")), "{}", output.code);
-        assert!(call(before("total += x;")), "{}", output.code);
+        assert!(checked(before("total += x;")), "{}", output.code);
         assert!(inline(before("total -= 10;")), "{}", output.code);
-        assert!(call(before("return total;")), "{}", output.code);
+        assert!(checked(before("return total;")), "{}", output.code);
     }
 
     /// A function's entry and its first statement are one probe, which the
@@ -13317,14 +13409,13 @@ export const r = v && w && q;
         let point = |id: &str| output.points.iter().find(|point| point.id == id).unwrap();
         assert_eq!(point(id(leader)).kind, "function", "{:?}", table);
         assert_eq!(point(id(place)).kind, "statement", "{:?}", table);
-        // Outside a loop a probe is a call of the file's own hit by place,
-        // bound once beside it.
+        // A probe calls the file's own hit by place, bound once beside it.
         assert!(output.code.contains(".hit;"), "{}", output.code);
         let probes = output
             .code
             .lines()
             .map(str::trim)
-            .filter(|line| line.starts_with("__supercovHitAt") && line.ends_with(");"))
+            .filter(|line| line.contains("__supercovHitAt") && line.ends_with(");"))
             .collect::<Vec<_>>();
         let probed = |place: usize| {
             probes
@@ -13334,7 +13425,14 @@ export const r = v && w && q;
         assert!(probed(leader) && !probed(place), "{}", output.code);
         // The statement after the call keeps its probe.
         assert_eq!(probes.len(), 2, "{}", output.code);
-        assert!(!output.code.contains(".e || "), "{}", output.code);
+        // In a function body each checks before the call.
+        assert!(
+            probes
+                .iter()
+                .all(|line| line.starts_with("if (") && line.contains(".e) __supercovHitAt")),
+            "{}",
+            output.code
+        );
         // Another table than a module with every probe would name.
         assert_eq!(
             table.key,
@@ -17742,8 +17840,8 @@ export function shapes(n: number): unknown {
     }
 
     /// Only the shapes the instrumenter writes name a place: `h(file, n)`,
-    /// `hit(n)` and, in a loop, `hits[n] === clock.e || hit(n)`, with `n` a
-    /// whole number. Anything else in a statement list, as an uninstrumented
+    /// `hit(n)`, in a loop `hits[n] === clock.e || hit(n)` and in a function
+    /// body `if (hits[n] !== clock.e) hit(n)`, with `n` a whole number. Anything else in a statement list, as an uninstrumented
     /// function's body keeps, names none.
     #[test]
     fn only_a_probe_the_instrumenter_writes_names_a_place() {
@@ -17754,7 +17852,12 @@ export function shapes(n: number): unknown {
         };
         assert_eq!(place("hit(3);"), Some(3));
         assert_eq!(place("hits[3] === clock.e || hit(3);"), Some(3));
+        assert_eq!(place("if (hits[3] !== clock.e) hit(3);"), Some(3));
         for other in [
+            "if (hits[3] !== clock.e) hit(3); else x();",
+            "if (hits[3] === clock.e) hit(3);",
+            "if (a) hit(3);",
+            "if (hits[3] !== clock.e) other(3);",
             "a && hit(3);",
             "x || hit(3);",
             "a == b || hit(3);",
