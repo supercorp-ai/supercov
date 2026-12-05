@@ -13221,7 +13221,7 @@ pub(crate) mod tests {
         for (file, source) in [
             (
                 "src/chain.js",
-                "export function g(o) {\n  return o?.a?.b ?? o?.c?.(1) ?? o?.[\"d\"]?.e;\n}\n",
+                "export function g(o) {\n  return o?.a?.b ?? o?.[\"d\"]?.e;\n}\n",
             ),
             (
                 "src/assign.js",

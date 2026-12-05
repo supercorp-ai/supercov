@@ -624,7 +624,13 @@ impl<'a> Printer<'a, '_> {
             AstKind::AssignmentExpression(assignment) => {
                 lit(&mut out, "(");
                 out.extend(self.target(&assignment.left)?);
-                lit(&mut out, assignment.operator.as_str());
+                let operator = assignment.operator.as_str();
+                let left = self.node_of(assignment.left.address())?;
+                let right = self.node_of(assignment.right.address())?;
+                match self.operator_between(left, right, operator) {
+                    Some(piece) => out.push(piece),
+                    None => lit(&mut out, operator),
+                }
                 out.extend(self.expression(&assignment.right, false)?);
                 lit(&mut out, ")");
             }
@@ -976,6 +982,34 @@ impl<'a> Printer<'a, '_> {
             let start = after + skipped as u32;
             Piece::Source(start, start + text.len() as u32)
         })
+    }
+
+    /// The author's operator between two operands Supercov put back
+    /// together (`named &&= value` around a probe of the value): copied from
+    /// the source where the left operand is the author's and the operator
+    /// follows it there, before anything of the author's in the right one,
+    /// with the author's spaces on either side of it.
+    fn operator_between(&self, left: usize, right: usize, operator: &str) -> Option<Piece> {
+        let left = &self.nodes[left];
+        if !left.original {
+            return None;
+        }
+        let after = left.span.end;
+        let right_start = if self.nodes[right].original {
+            self.nodes[right].span.start
+        } else {
+            self.original_range(right)
+                .map_or(u32::MAX, |(start, _)| start)
+        };
+        let rest = self.source.get(after as usize..)?;
+        let trimmed = rest.trim_start();
+        if !trimmed.starts_with(operator) {
+            return None;
+        }
+        let tail = &trimmed[operator.len()..];
+        let spaced = tail.len() - tail.trim_start().len();
+        let end = after + (rest.len() - tail.len() + spaced) as u32;
+        (end <= right_start).then_some(Piece::Source(after, end))
     }
 
     /// The object of a member access: the author's, unless it binds as
