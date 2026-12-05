@@ -25,7 +25,7 @@ use std::sync::Arc;
 use oxc_allocator::{Address, Allocator, GetAddress, UnstableAddress};
 use oxc_ast::ast::*;
 use oxc_ast::{AstKind, AstType};
-use oxc_ast_visit::Visit;
+use oxc_ast_visit::{Visit, VisitMut, walk_mut};
 use oxc_codegen::{Codegen, CodegenOptions, CommentOptions, Context, Gen, GenExpr};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType, Span};
@@ -132,10 +132,16 @@ fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes)
             seen.entry(key(node)).or_default().push(index);
         }
     }
-    for (node_key, indices) in seen {
-        if indices.len() < 2 {
-            continue;
-        }
+    // Outermost first, in source order: a group's choice clears `original`
+    // on the copies it does not keep, which an inner group reads to find its
+    // own parent. In a map's order the same file was printed one way on one
+    // run and fell back to the code generator on the next.
+    let mut groups: Vec<(NodeKey, Vec<usize>)> = seen
+        .into_iter()
+        .filter(|(_, indices)| indices.len() > 1)
+        .collect();
+    groups.sort_by_key(|((_, start, end), indices)| (*start, std::cmp::Reverse(*end), indices[0]));
+    for (node_key, indices) in groups {
         let parent_key = originals.parents.get(&node_key);
         let under_own_parent = |index: &usize| {
             let mut ancestor = nodes[*index].parent;
@@ -147,13 +153,31 @@ fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes)
             }
             parent_key.is_none()
         };
-        let keep = indices
+        // Two of the author's nodes at one place, both directly under the
+        // author's own parent, are both the author's: a shorthand specifier's
+        // name is its local and its exported name (`export { extra }`).
+        let direct: Vec<usize> = indices
             .iter()
             .copied()
-            .find(under_own_parent)
-            .unwrap_or(indices[0]);
+            .filter(|index| {
+                nodes[*index]
+                    .parent
+                    .is_some_and(|at| nodes[at].original && Some(&key(&nodes[at])) == parent_key)
+            })
+            .collect();
+        let keep = if direct.len() > 1 {
+            direct
+        } else {
+            vec![
+                indices
+                    .iter()
+                    .copied()
+                    .find(under_own_parent)
+                    .unwrap_or(indices[0]),
+            ]
+        };
         for index in indices {
-            if index != keep {
+            if !keep.contains(&index) {
                 nodes[index].original = false;
             }
         }
@@ -171,6 +195,41 @@ pub(crate) enum Piece {
     /// Supercov's statements of their own: a probe, a temporary's
     /// declaration.
     Statement(String),
+}
+
+/// A space where Supercov's text meets the author's and the two would run
+/// into one token: a word into a word (`delete[1]` whose operand Supercov
+/// replaced: `delete __scOS16(…)`), `+` into `+`, `-` into `-`.
+fn separate_tokens(source: &str, pieces: Vec<Piece>) -> Vec<Piece> {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || !c.is_ascii();
+    let joins = |left: char, right: char| {
+        (word(left) && word(right))
+            || (left == '+' && right == '+')
+            || (left == '-' && right == '-')
+    };
+    let text = |piece: &Piece| -> String {
+        match piece {
+            Piece::Source(start, end) => source[*start as usize..*end as usize].to_string(),
+            Piece::Inserted(text) | Piece::Statement(text) => text.clone(),
+        }
+    };
+    let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
+    let mut last: Option<(char, bool)> = None;
+    for piece in pieces {
+        let piece_text = text(&piece);
+        let inserted = !matches!(piece, Piece::Source(..));
+        if let (Some((left, left_inserted)), Some(right)) = (last, piece_text.chars().next())
+            && (left_inserted || inserted)
+            && joins(left, right)
+        {
+            out.push(Piece::Inserted(" ".into()));
+        }
+        if let Some(c) = piece_text.chars().last() {
+            last = Some((c, inserted));
+        }
+        out.push(piece);
+    }
+    out
 }
 
 /// Why a file is printed by the code generator instead.
@@ -399,17 +458,50 @@ impl<'a> Printer<'a, '_> {
         let mut present = HashSet::new();
         self.nearest_originals(index, &mut present);
         let mut previous_unterminated: Option<u32> = None;
+        // Where the last of the author's children before this one ends: a
+        // type Supercov gave a binding or a call goes right after it.
+        let mut previous_end: Option<u32> = None;
         for (order, child) in node.children.iter().enumerate() {
             let child_node = &self.nodes[*child];
             let range = if child_node.original {
                 Some((child_node.span.start, child_node.span.end))
             } else {
-                self.original_range(*child)
+                // Supercov's node whose author's code is inside one of the
+                // author's siblings, which keeps it: a name a wrapper imports
+                // again (`import { sharedLoader as __original }` beside the
+                // author's `export { sharedLoader as loader, extra }`). Its
+                // copy of that text is Supercov's, and it goes in as a
+                // statement of its own.
+                self.original_range(*child).filter(|(start, end)| {
+                    !node.children.iter().any(|sibling| {
+                        sibling != child
+                            && self.nodes[*sibling].original
+                            && self.nodes[*sibling].span.start <= *start
+                            && *end <= self.nodes[*sibling].span.end
+                    })
+                })
             };
             let pieces = self.emit(*child)?;
-            if range.is_none()
-                && let Some(after) = previous_unterminated.take()
-            {
+            // Supercov's text first: a statement of Supercov's, or one it
+            // wrapped around the author's code (`(_optionalCall=0, …)`), which
+            // would read as a continuation of a statement without its `;`.
+            // Only between statements: a `for`'s declaration has no `;` of
+            // its own to be missing.
+            let statements = matches!(
+                node.kind,
+                AstKind::Program(_)
+                    | AstKind::BlockStatement(_)
+                    | AstKind::FunctionBody(_)
+                    | AstKind::StaticBlock(_)
+                    | AstKind::SwitchCase(_)
+            );
+            let opens_with_ours = range.is_none()
+                || (statements
+                    && matches!(
+                        pieces.first(),
+                        Some(Piece::Inserted(_) | Piece::Statement(_))
+                    ));
+            if opens_with_ours && let Some(after) = previous_unterminated.take() {
                 // The author's statement before ends where Supercov's begins.
                 edits.push(Edit {
                     start: after,
@@ -423,8 +515,27 @@ impl<'a> Printer<'a, '_> {
             } else if range.is_some() {
                 previous_unterminated = None;
             }
+            let follows_previous = matches!(
+                child_node.kind,
+                AstKind::TSTypeAnnotation(_) | AstKind::TSTypeParameterInstantiation(_)
+            );
+            if range.is_none()
+                && follows_previous
+                && let Some(after) = previous_end
+            {
+                // `retries = 2` typed by Supercov: `retries: number = …`,
+                // the annotation after the name, not before the default.
+                edits.push(Edit {
+                    start: after,
+                    end: after,
+                    order,
+                    pieces,
+                });
+                continue;
+            }
             match range {
                 Some((s, e)) => {
+                    previous_end = Some(e);
                     for (pending_order, pending_pieces) in pending.drain(..) {
                         edits.push(Edit {
                             start: s,
@@ -496,6 +607,16 @@ impl<'a> Printer<'a, '_> {
                 if self.is_inside_kept(index, removed) {
                     continue;
                 }
+                // One of several specifiers goes with its comma: the one after
+                // it, or the one before it where it was the last.
+                let removed = &if matches!(
+                    removed.0,
+                    AstType::ExportSpecifier | AstType::ImportSpecifier
+                ) {
+                    self.with_separator(*removed)
+                } else {
+                    *removed
+                };
                 let mut kept: Vec<(u32, u32)> = present
                     .iter()
                     .filter(|(_, s, e)| removed.1 <= *s && *e <= removed.2)
@@ -567,7 +688,32 @@ impl<'a> Printer<'a, '_> {
         if cursor < end {
             pieces.push(Piece::Source(cursor, end));
         }
-        Ok(pieces)
+        Ok(separate_tokens(self.source, pieces))
+    }
+
+    /// A list item's range with the comma that separates it from the next
+    /// item (and the space after that comma), or from the item before it.
+    fn with_separator(&self, (kind, start, end): NodeKey) -> NodeKey {
+        let bytes = self.source.as_bytes();
+        let mut after = end as usize;
+        while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+            after += 1;
+        }
+        if bytes.get(after) == Some(&b',') {
+            let mut through = after + 1;
+            while bytes.get(through).is_some_and(u8::is_ascii_whitespace) {
+                through += 1;
+            }
+            return (kind, start, through as u32);
+        }
+        let mut before = start as usize;
+        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        if before > 0 && bytes[before - 1] == b',' {
+            return (kind, before as u32 - 1, end);
+        }
+        (kind, start, end)
     }
 
     /// Whether an author's child missing from the nearest originals still
@@ -604,15 +750,21 @@ impl<'a> Printer<'a, '_> {
                     if position > 0 {
                         lit(&mut out, ",");
                     }
-                    out.extend(self.expression(expression, true)?);
+                    out.extend(self.expression(expression, false)?);
                 }
                 lit(&mut out, ")");
             }
             AstKind::AssignmentExpression(assignment) => {
                 lit(&mut out, "(");
                 out.extend(self.target(&assignment.left)?);
-                lit(&mut out, assignment.operator.as_str());
-                out.extend(self.expression(&assignment.right, true)?);
+                let operator = assignment.operator.as_str();
+                let left = self.node_of(assignment.left.address())?;
+                let right = self.node_of(assignment.right.address())?;
+                match self.operator_between(left, right, operator) {
+                    Some(piece) => out.push(piece),
+                    None => lit(&mut out, operator),
+                }
+                out.extend(self.expression(&assignment.right, false)?);
                 lit(&mut out, ")");
             }
             AstKind::LogicalExpression(logical) => {
@@ -647,9 +799,9 @@ impl<'a> Printer<'a, '_> {
                 lit(&mut out, "(");
                 out.extend(self.expression(&conditional.test, true)?);
                 lit(&mut out, "?");
-                out.extend(self.expression(&conditional.consequent, true)?);
+                out.extend(self.expression(&conditional.consequent, false)?);
                 lit(&mut out, ":");
-                out.extend(self.expression(&conditional.alternate, true)?);
+                out.extend(self.expression(&conditional.alternate, false)?);
                 lit(&mut out, ")");
             }
             AstKind::CallExpression(call) => {
@@ -664,7 +816,17 @@ impl<'a> Printer<'a, '_> {
                 // source has it: V8's range for an optional call's arguments
                 // starts there, and maps to the author's.
                 let open = if call.optional { "?.(" } else { "(" };
-                match self.own_text(index, call.callee.span().end, open) {
+                // After the author's callee, or the author's code inside a
+                // callee Supercov wrapped (`(_optionalCall = 1, a)?.(`).
+                let callee = self.node_of(call.callee.address())?;
+                let callee_end = if self.nodes[callee].original {
+                    Some(self.nodes[callee].span.end)
+                } else {
+                    self.original_range(callee).map(|(_, end)| end)
+                };
+                let own_open = callee_end.and_then(|after| self.own_text(index, after, open));
+                let opened_own = own_open.is_some();
+                match own_open {
                     Some(own) => out.push(own),
                     None => lit(&mut out, open),
                 }
@@ -675,17 +837,20 @@ impl<'a> Printer<'a, '_> {
                     match argument {
                         Argument::SpreadElement(spread) => {
                             lit(&mut out, "...");
-                            out.extend(self.expression(&spread.argument, true)?);
+                            out.extend(self.expression(&spread.argument, false)?);
                         }
-                        argument => out.extend(self.expression(argument.to_expression(), true)?),
+                        argument => out.extend(self.expression(argument.to_expression(), false)?),
                     }
                 }
-                // And its own `)`, where V8's range for its arguments ends.
-                let node = &self.nodes[index];
-                if node.original
-                    && self.source.as_bytes().get(node.span.end as usize - 1) == Some(&b')')
-                {
-                    out.push(Piece::Source(node.span.end - 1, node.span.end));
+                // And its own `)`, where V8's range for its arguments ends:
+                // the last of its text, copied where its `(` was, so the two
+                // stay a pair (`(_optionalCall=1, a)?.(…)` copies neither).
+                let end = node.span.end;
+                let own_close = opened_own
+                    && end > node.span.start
+                    && self.source.as_bytes().get(end as usize - 1) == Some(&b')');
+                if own_close {
+                    out.push(Piece::Source(end - 1, end));
                 } else {
                     lit(&mut out, ")");
                 }
@@ -701,9 +866,9 @@ impl<'a> Printer<'a, '_> {
                     match argument {
                         Argument::SpreadElement(spread) => {
                             lit(&mut out, "...");
-                            out.extend(self.expression(&spread.argument, true)?);
+                            out.extend(self.expression(&spread.argument, false)?);
                         }
-                        argument => out.extend(self.expression(argument.to_expression(), true)?),
+                        argument => out.extend(self.expression(argument.to_expression(), false)?),
                     }
                 }
                 lit(&mut out, ")");
@@ -717,10 +882,10 @@ impl<'a> Printer<'a, '_> {
                     match element {
                         ArrayExpressionElement::SpreadElement(spread) => {
                             lit(&mut out, "...");
-                            out.extend(self.expression(&spread.argument, true)?);
+                            out.extend(self.expression(&spread.argument, false)?);
                         }
                         ArrayExpressionElement::Elision(_) => {}
-                        element => out.extend(self.expression(element.to_expression(), true)?),
+                        element => out.extend(self.expression(element.to_expression(), false)?),
                     }
                 }
                 if matches!(
@@ -797,6 +962,28 @@ impl<'a> Printer<'a, '_> {
                 }
                 lit(&mut out, "}");
             }
+            // An arrow's expression body is the expression, not a block:
+            // `() => x` with a body Supercov made again still returns `x`.
+            AstKind::FunctionBody(body)
+                if node.parent.is_some_and(|parent| {
+                    matches!(self.nodes[parent].kind, AstKind::ArrowFunctionExpression(arrow) if arrow.expression)
+                }) =>
+            {
+                let Some(Statement::ExpressionStatement(statement)) = body.statements.first() else {
+                    return Err(Unsupported("an expression body without its expression".into()));
+                };
+                let object = matches!(
+                    statement.expression.without_parentheses(),
+                    Expression::ObjectExpression(_)
+                );
+                if object {
+                    lit(&mut out, "(");
+                }
+                out.extend(self.expression(&statement.expression, false)?);
+                if object {
+                    lit(&mut out, ")");
+                }
+            }
             AstKind::FunctionBody(body) => {
                 lit(&mut out, "{");
                 for statement in &body.statements {
@@ -835,12 +1022,12 @@ impl<'a> Printer<'a, '_> {
             }
             AstKind::StaticMemberExpression(member) => {
                 out.extend(self.member_object(&member.object)?);
-                lit(&mut out, ".");
+                lit(&mut out, if member.optional { "?." } else { "." });
                 lit(&mut out, member.property.name.as_str());
             }
             AstKind::ComputedMemberExpression(member) => {
                 out.extend(self.member_object(&member.object)?);
-                lit(&mut out, "[");
+                lit(&mut out, if member.optional { "?.[" } else { "[" });
                 out.extend(self.expression(&member.expression, false)?);
                 lit(&mut out, "]");
             }
@@ -880,7 +1067,7 @@ impl<'a> Printer<'a, '_> {
                         }
                         ObjectPropertyKind::SpreadProperty(spread) => {
                             lit(&mut out, "...");
-                            out.extend(self.expression(&spread.argument, true)?);
+                            out.extend(self.expression(&spread.argument, false)?);
                         }
                     }
                 }
@@ -917,7 +1104,7 @@ impl<'a> Printer<'a, '_> {
                     out.extend(self.expression(&property.value, false)?);
                 } else if !property.shorthand {
                     lit(&mut out, ":");
-                    out.extend(self.expression(&property.value, true)?);
+                    out.extend(self.expression(&property.value, false)?);
                 }
             }
             AstKind::ImportSpecifier(specifier) => {
@@ -929,6 +1116,87 @@ impl<'a> Printer<'a, '_> {
                 out.push(Piece::Source(imported.start, imported.end));
                 lit(&mut out, " as ");
                 out.extend(self.emit(self.node_of(specifier.local.unstable_address())?)?);
+            }
+            // An annotation Supercov made of the author's type: the type
+            // a default parameter is asserted to (`e = 'x' as E` → `e: E`).
+            AstKind::TSTypeAnnotation(annotation) => {
+                lit(&mut out, ":");
+                out.extend(self.emit(self.node_of(annotation.type_annotation.address())?)?);
+            }
+            // A type Supercov named again with the author's name (`E`).
+            AstKind::TSTypeReference(reference) => {
+                out.extend(self.emit(self.node_of(reference.type_name.address())?)?);
+                if let Some(arguments) = &reference.type_arguments {
+                    lit(
+                        &mut out,
+                        &printed(|p| arguments.print(p, Context::default())),
+                    );
+                }
+            }
+            // An import of Supercov's that names the author's binding: the
+            // original a request-phase wrapper exports under the author's name
+            // (`import { sharedLoader as __supercovOriginal } from './shared'`).
+            AstKind::ImportDeclaration(import) => {
+                if import.with_clause.is_some() || import.phase.is_some() {
+                    return Err(Unsupported("Supercov's import with attributes or a phase".into()));
+                }
+                lit(&mut out, "import ");
+                if import.import_kind.is_type() {
+                    lit(&mut out, "type ");
+                }
+                if let Some(specifiers) = &import.specifiers {
+                    let mut named = Vec::new();
+                    let mut first = true;
+                    for specifier in specifiers {
+                        match specifier {
+                            ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
+                                named.push(specifier);
+                            }
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(specifier) => {
+                                if !first {
+                                    lit(&mut out, ",");
+                                }
+                                out.extend(self.emit(self.node_of(specifier.local.unstable_address())?)?);
+                                first = false;
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(specifier) => {
+                                if !first {
+                                    lit(&mut out, ",");
+                                }
+                                lit(&mut out, "* as ");
+                                out.extend(self.emit(self.node_of(specifier.local.unstable_address())?)?);
+                                first = false;
+                            }
+                        }
+                    }
+                    if !named.is_empty() || first {
+                        if !first {
+                            lit(&mut out, ",");
+                        }
+                        lit(&mut out, "{");
+                        for (position, specifier) in named.into_iter().enumerate() {
+                            if position > 0 {
+                                lit(&mut out, ",");
+                            }
+                            out.extend(self.emit(self.node_of(specifier.unstable_address())?)?);
+                        }
+                        lit(&mut out, "}");
+                    }
+                    lit(&mut out, " from ");
+                }
+                // A module name is a string, never a template: the minifying
+                // printer would pick backticks for one of Supercov's.
+                let source = self.node_of(import.source.unstable_address())?;
+                if self.nodes[source].original {
+                    out.extend(self.emit(source)?);
+                } else {
+                    lit(
+                        &mut out,
+                        &serde_json::to_string(import.source.value.as_str())
+                            .expect("a string serializes"),
+                    );
+                }
+                lit(&mut out, ";");
             }
             AstKind::VariableDeclaration(declaration) => {
                 lit(&mut out, declaration.kind.as_str());
@@ -945,7 +1213,7 @@ impl<'a> Printer<'a, '_> {
                 out.extend(self.emit(self.node_of(declarator.id.address())?)?);
                 if let Some(init) = &declarator.init {
                     lit(&mut out, "=");
-                    out.extend(self.expression(init, true)?);
+                    out.extend(self.expression(init, false)?);
                 }
             }
             kind => {
@@ -971,6 +1239,34 @@ impl<'a> Printer<'a, '_> {
             let start = after + skipped as u32;
             Piece::Source(start, start + text.len() as u32)
         })
+    }
+
+    /// The author's operator between two operands Supercov put back
+    /// together (`named &&= value` around a probe of the value): copied from
+    /// the source where the left operand is the author's and the operator
+    /// follows it there, before anything of the author's in the right one,
+    /// with the author's spaces on either side of it.
+    fn operator_between(&self, left: usize, right: usize, operator: &str) -> Option<Piece> {
+        let left = &self.nodes[left];
+        if !left.original {
+            return None;
+        }
+        let after = left.span.end;
+        let right_start = if self.nodes[right].original {
+            self.nodes[right].span.start
+        } else {
+            self.original_range(right)
+                .map_or(u32::MAX, |(start, _)| start)
+        };
+        let rest = self.source.get(after as usize..)?;
+        let trimmed = rest.trim_start();
+        if !trimmed.starts_with(operator) {
+            return None;
+        }
+        let tail = &trimmed[operator.len()..];
+        let spaced = tail.len() - tail.trim_start().len();
+        let end = after + (rest.len() - tail.len() + spaced) as u32;
+        (end <= right_start).then_some(Piece::Source(after, end))
     }
 
     /// The object of a member access: the author's, unless it binds as
@@ -1012,6 +1308,7 @@ impl<'a> Printer<'a, '_> {
         let terminated_kind = matches!(
             node.kind,
             AstKind::ExpressionStatement(_)
+                | AstKind::Directive(_)
                 | AstKind::VariableDeclaration(_)
                 | AstKind::ReturnStatement(_)
                 | AstKind::ThrowStatement(_)
@@ -1033,6 +1330,10 @@ impl<'a> Printer<'a, '_> {
 
     /// An expression in a slot of Supercov's: the author's, when it is not
     /// one that binds tighter than any operator, keeps its meaning in parens.
+    /// A slot that takes any assignment expression (an argument, an element,
+    /// a sequence item, a right side) passes `operand: false`: parens there
+    /// were the author's to write, and around a function the printer keeps
+    /// them, as a hint that it is called at once.
     fn expression(
         &self,
         expression: &Expression<'a>,
@@ -1059,7 +1360,19 @@ impl<'a> Printer<'a, '_> {
                 | Expression::ArrayExpression(_)
                 | Expression::Super(_)
         );
-        if operand && self.nodes[index].original && !tight {
+        // A sequence is the one expression a slot for any assignment
+        // expression cannot hold without parens: its commas would read as
+        // the slot's own.
+        let sequence = matches!(expression, Expression::SequenceExpression(_));
+        // A function the author parenthesized, whose parens a transformer
+        // dropped (`(() => 3)?.()` taken into a probe's sequence): the
+        // printer writes them again, as the hint that it is called at once.
+        let invoked = match expression {
+            Expression::FunctionExpression(function) => function.pife,
+            Expression::ArrowFunctionExpression(arrow) => arrow.pife,
+            _ => false,
+        };
+        if (operand || sequence || invoked) && self.nodes[index].original && !tight {
             let mut wrapped = vec![Piece::Inserted("(".into())];
             wrapped.extend(pieces);
             wrapped.push(Piece::Inserted(")".into()));
@@ -1166,7 +1479,8 @@ impl<'a> Printer<'a, '_> {
             AstKind::ThisExpression(_) => "this".to_string(),
             AstKind::SpreadElement(node) => printed(|p| node.print(p, ctx)),
             AstKind::ObjectProperty(node) => printed(|p| node.print(p, ctx)),
-            AstKind::TSTypeAnnotation(node) => printed(|p| node.print(p, ctx)),
+            // The printer leaves an annotation's colon to its parent.
+            AstKind::TSTypeAnnotation(node) => format!(":{}", printed(|p| node.print(p, ctx))),
             AstKind::FormalParameters(node) => format!("({})", printed(|p| node.print(p, ctx))),
             AstKind::FunctionBody(node) => printed(|p| node.print(p, ctx)),
             AstKind::BindingIdentifier(node) => node.name.to_string(),
@@ -1348,15 +1662,45 @@ pub(crate) fn normalized(text: &str, source_type: SourceType) -> Option<String> 
         preserve_parens: false,
         ..ParseOptions::default()
     };
-    let parsed = Parser::new(&allocator, text, source_type)
+    let mut parsed = Parser::new(&allocator, text, source_type)
         .with_options(options)
         .parse();
     if !parsed.errors.is_empty() {
         return None;
     }
+    InfinityAsNumber {
+        ast: oxc_ast::AstBuilder::new(&allocator),
+    }
+    .visit_program(&mut parsed.program);
     Some(printed(|p| {
         parsed.program.print(p, Context::default());
     }))
+}
+
+/// The global `Infinity` read as the number. The code generator prints a
+/// literal too large for a double (`1e10000`) as `Infinity`; the copy keeps
+/// the author's literal, which the minifying printer writes `1/0`. The two
+/// are one program, unless the author shadowed `Infinity`, where the
+/// generator's is the one that changed it.
+struct InfinityAsNumber<'a> {
+    ast: oxc_ast::AstBuilder<'a>,
+}
+
+impl<'a> VisitMut<'a> for InfinityAsNumber<'a> {
+    fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+        if let Expression::Identifier(identifier) = expression
+            && identifier.name == "Infinity"
+        {
+            *expression = self.ast.expression_numeric_literal(
+                identifier.span,
+                f64::INFINITY,
+                None,
+                NumberBase::Decimal,
+            );
+            return;
+        }
+        walk_mut::walk_expression(self, expression);
+    }
 }
 
 /// The copy's source map: each piece of the author's text maps to itself at
@@ -1725,6 +2069,29 @@ mod tests {
 
     /// Two texts normalize alike exactly when they are the same program;
     /// text that does not parse normalizes to nothing.
+    /// A literal too large for a double is the number the generator prints
+    /// as `Infinity`: the copy that keeps the author's literal is the same
+    /// program. A different number is not.
+    #[test]
+    fn an_overflowing_literal_is_the_generators_infinity() {
+        let module = SourceType::mjs();
+        assert_eq!(
+            normalized("x = 10e10000; y = [-1e400]", module),
+            normalized("x = Infinity; y = [-Infinity]", module)
+        );
+        assert_ne!(
+            normalized("x = 1e300", module),
+            normalized("x = Infinity", module)
+        );
+        // Where the author shadows `Infinity`, the generator's identifier
+        // reads the parameter: its program is the changed one. The copy keeps
+        // the author's literal, and is accepted.
+        assert_eq!(
+            normalized("function f(Infinity) { return 1e10000 }", module),
+            normalized("function f(Infinity) { return Infinity }", module)
+        );
+    }
+
     #[test]
     fn normalizing_keeps_the_program_and_drops_its_layout() {
         let module = SourceType::mjs();
