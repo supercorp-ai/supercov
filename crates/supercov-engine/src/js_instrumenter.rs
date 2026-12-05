@@ -15780,19 +15780,16 @@ export function shapes(n: number): unknown {
                 output.code
             );
         }
+        // Each returns its JSX, as a program: the author's parentheses stay
+        // in the copy as written.
+        let program = reprinted_text(&output.code, "app/components/List.tsx");
         assert!(
-            output
-                .code
-                .contains("return <div aria-expanded={open}>a</div>"),
-            "{}",
-            output.code
+            program.contains("return <div aria-expanded={open}>a</div>"),
+            "{program}"
         );
         assert!(
-            output
-                .code
-                .contains("return <div aria-expanded={open}>b</div>"),
-            "{}",
-            output.code
+            program.contains("return <div aria-expanded={open}>b</div>"),
+            "{program}"
         );
         // The restored output must still parse to the same program shape.
         let allocator = Allocator::default();
@@ -16472,7 +16469,7 @@ export function shapes(n: number): unknown {
         // its operand maps where that expression starts.
         let body = output
             .code
-            .find("__supercovArithV2")
+            .find("return __supercovArithV2")
             .and_then(|call| output.code[call..].find("value").map(|value| call + value))
             .unwrap_or_else(|| panic!("{}", output.code));
         assert_eq!(mapped_at(&output, body), Some(Some((9, 25))));
@@ -17375,7 +17372,8 @@ export function shapes(n: number): unknown {
     /// What a classic script prints with `script` run after it, as written
     /// and as instrumented, which must be the same.
     fn printed_alike(source: &str, script: &str) -> String {
-        let instrumented = instrument_direct_candidate(source, "public/a.js").unwrap();
+        // The copy as written is what runs.
+        let instrumented = super::instrument_direct_candidate(source, "public/a.js").unwrap();
         let runtime = include_str!("../runtime-assets/javascript/runtime.mjs");
         let runtime = &runtime[..runtime.rfind("\nexport {").unwrap()];
         let run = |code: &str| {
@@ -17586,7 +17584,7 @@ export function shapes(n: number): unknown {
         );
         let printed = printed_alike(source, "");
         assert_eq!(printed, "function f() { return 1; }\ntrue\nfalse\n0");
-        let output = instrument_direct_candidate(source, "public/a.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "public/a.js").unwrap();
         for text in ["function g() { return 2; }", "function k() { return 4; }"] {
             assert!(output.code.contains(text), "{text}\n{}", output.code);
         }
