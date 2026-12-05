@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -30,16 +30,53 @@ const supercovBinary = resolve(
 if (!existsSync(supercovBinary))
   throw new Error(`Supercov binary not found at ${supercovBinary}: build it, or pass --rust-binary <path>`);
 
+// Every file the instrumenter was given, and why each one the reconciling
+// printer left to the code generator was (`SUPERCOV_RECONCILE_REPORT`): the
+// count the edit-in-place work drives to zero, measured on the whole suite.
+const instrumentedFiles = new Set();
+const generatorFallbacks = new Map();
+const fallbackLine = /^\[supercov\] (.+): printed by the code generator: (.*)$/;
+
 function instrumentSources(cases) {
   const transformed = spawnSync(supercovBinary, ["__instrument-js"], {
     input: JSON.stringify(cases),
     encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,
+    env: { ...process.env, SUPERCOV_RECONCILE_REPORT: "1" },
   });
   if (transformed.error) throw transformed.error;
   if (transformed.status !== 0)
     throw new Error(`Rust instrumenter failed: ${transformed.stderr.trim()}`);
+  for (const { file } of cases) instrumentedFiles.add(file);
+  for (const line of transformed.stderr.split("\n")) {
+    const fallback = fallbackLine.exec(line);
+    if (fallback) generatorFallbacks.set(fallback[1], fallback[2]);
+  }
   return JSON.parse(transformed.stdout);
+}
+
+// The fallbacks by reason, with spans and offsets made one: the reasons with
+// the most files first, an example file each.
+function reportGeneratorFallbacks() {
+  const byReason = new Map();
+  for (const [file, reason] of generatorFallbacks) {
+    const key = reason.replace(/\d+/g, "N").slice(0, 160);
+    const entry = byReason.get(key) ?? { count: 0, example: file };
+    entry.count += 1;
+    byReason.set(key, entry);
+  }
+  const lines = [
+    `[test262] printed by the code generator: ${generatorFallbacks.size} of ${instrumentedFiles.size} files`,
+    ...[...byReason]
+      .sort(([, left], [, right]) => right.count - left.count)
+      .map(([reason, { count, example }]) => `[test262]   ${count} ${reason} (e.g. ${example})`),
+  ];
+  for (const line of lines) console.log(line);
+  if (process.env.GITHUB_STEP_SUMMARY)
+    appendFileSync(
+      process.env.GITHUB_STEP_SUMMARY,
+      `### Printed by the code generator (${shardText})\n\n\`\`\`\n${lines.join("\n")}\n\`\`\`\n`,
+    );
 }
 
 const test262Root = resolve(
@@ -544,6 +581,7 @@ try {
   console.log(
     `[test262] transform failures=${transformationFailures.length}; semantic-equivalence failures=${semanticFailures.length}`,
   );
+  reportGeneratorFallbacks();
   for (const failure of [...transformationFailures, ...semanticFailures].slice(0, 100))
     console.error(`[test262] FAIL ${failure.file ?? failure.test}: ${failure.error}`);
 
