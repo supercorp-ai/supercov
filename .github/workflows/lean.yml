@@ -1,0 +1,85 @@
+name: Lean
+
+# The code-to-Lean work (crates/supercov-lean, lean/): builds the JsLean library, runs its
+# differential checks against Node (async and classes, regular expressions), and translates a
+# public TypeScript project (supergateway) end to end, reporting how much of it translates and
+# whether every generated module elaborates.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["lean/**", "claude/lean-**"]
+    paths:
+      - "crates/supercov-lean/**"
+      - "lean/**"
+      - ".github/workflows/lean.yml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lean-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  # The public project the translator is measured on, pinned so numbers compare across runs.
+  SUPERGATEWAY_SHA: 0e25afeeefe4000b2ef99a1b7aa38675464091f4
+
+jobs:
+  lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+            lean/RegexTests/.lake
+          key: lean-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml') }}
+          restore-keys: lean-
+      - name: Build the translator
+        run: cargo build -p supercov-lean --release && cargo build -p supercov-lean
+      - name: Build JsLean
+        working-directory: lean
+        run: lake build JsLean
+      - name: Async and classes against Node
+        working-directory: lean
+        run: Tests/run.sh
+      - name: Regular expressions against Node
+        working-directory: lean/RegexTests
+        run: lake build && node run.mjs --fuzz 3000
+      - name: Translate supergateway
+        run: |
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/supergateway"
+          git -C "$RUNNER_TEMP/supergateway" checkout --quiet "$SUPERGATEWAY_SHA"
+          sg="$RUNNER_TEMP/supergateway"
+          ./target/release/supercov-lean translate --out lean --root "$sg" $(find "$sg/src" -name '*.ts' | sort) > "$RUNNER_TEMP/translate.jsonl"
+          python3 - "$RUNNER_TEMP/translate.jsonl" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json, sys, collections
+          rows = [json.loads(l) for l in open(sys.argv[1])]
+          fns = [r for r in rows if 'fn' in r]; inits = [r for r in rows if 'init' in r]
+          ok = [r for r in fns if r['ok']]
+          print('### supergateway translation\n')
+          print(f"- functions: {len(ok)}/{len(fns)} ({100*len(ok)/max(1,len(fns)):.1f}%), lines {sum(r['lines'] for r in ok)}/{sum(r['lines'] for r in fns)}")
+          print(f"- module inits: {sum(r['init'] for r in inits)}/{len(inits)}")
+          print(f"- translate time: {sum(r['micros'] for r in inits)/1000:.0f} ms\n")
+          for k, n in collections.Counter(r['reason'] for r in fns if not r['ok']).most_common(10):
+              print(f"- {n} × {k}")
+          EOF
+      - name: Elaborate every generated module
+        working-directory: lean
+        run: lake build Generated

@@ -63,6 +63,19 @@ partial def ofV (j : Json) : StateT (Array (Nat × Val)) JS Val := do
       let src := (j.getObjValAs? String "source").toOption.getD ""
       let fl := (j.getObjValAs? String "flags").toOption.getD ""
       remember (← regexNew src fl)
+    | some "ext" => return .ext ((j.getObjValAs? String "name").toOption.getD "?")
+    | some "class" => do
+      -- An instance of a class the recording names (the module namespace for top-level calls):
+      -- its own data properties; the class itself is not rebuilt.
+      let a ← alloc { kind := .plain, props := #[] }
+      let v ← remember (.ref a)
+      if let .ok (.arr ps) := j.getObjVal? "props" then
+        for p in ps do
+          if let .arr #[.str k, x] := p then
+            let xv ← ofV x
+            let o ← load a
+            store a { o with props := o.props.push (Str.ofString k, xv) }
+      return v
     | some "fn" =>
       -- Untranslated functions carry the name their calls are recorded under.
       match (j.getObjValAs? String "callee").toOption with
@@ -119,22 +132,25 @@ def runWith (ext : Ext) (h : Heap) (m : JS α) : Except Abrupt α × Heap := ((m
 
 def noExt : Ext := fun _ _ _ h => (.error (.unsup "nested call"), h)
 
-/-- Recorded effect calls, answered in order: the k-th untranslated call must be the k-th recorded
-one (same callee); its recorded result (or throw) is returned. Anything else is outside the
-recording. -/
+/-- Recorded effect calls, answered per callee in order: the k-th untranslated call to `name` gets
+the recorded result (or throw) of the k-th recorded call to `name`. Calls the library computes
+itself (recorded too, as calls to globals) are simply never asked for. A call the recording has
+no k-th entry for is outside the recording. -/
 def replayExt (effects : Array Json) : Ext := fun name _this _args h =>
-  -- The position lives in the heap's side table: a cell at address 0 holds the counter.
-  let pos := match h.objs[0]? with
-    | some o => match o.kind, o.props[0]? with
-      | .cell, some (_, Val.num f) => f.toUInt64.toNat
-      | _, _ => 0
-    | none => 0
-  match effects[pos]? with
+  -- Object 0 of the heap counts the calls answered so far, per callee.
+  let counters := match h.objs[0]? with | some o => o.props | none => #[]
+  let key := Str.ofString name
+  let k := match counters.find? (·.1 == key) with
+    | some (_, Val.num f) => f.toUInt64.toNat
+    | _ => 0
+  let matching := effects.filter fun e => (Json.getObjValAs? e String "callee").toOption == some name
+  match matching[k]? with
   | none => (.error (.unsup s!"call to {name} not in the recording"), h)
   | some e =>
-    let callee := (Json.getObjValAs? e String "callee").toOption.getD ""
-    if callee != name then (.error (.unsup s!"call to {name}, recorded {callee}"), h) else
-    let h := { h with objs := h.objs.set! 0 { kind := .cell, props := #[(#[], .num (pos + 1).toFloat)] } }
+    let counters := match counters.findIdx? (·.1 == key) with
+      | some i => counters.set! i (key, .num (k + 1).toFloat)
+      | none => counters.push (key, .num 1)
+    let h := { h with objs := h.objs.set! 0 { kind := .cell, props := counters } }
     match Json.getObjVal? e "result", Json.getObjVal? e "throw" with
     | .ok r, _ =>
       match runWith noExt h ((ofV r).run #[]) with
@@ -148,6 +164,6 @@ def replayExt (effects : Array Json) : Ext := fun name _this _args h =>
 
 /-- Run `m` with a fresh heap whose first object is the replay counter. -/
 def runReplay (effects : Array Json) (m : JS α) : Except Abrupt α × Heap :=
-  runWith (replayExt effects) { objs := #[{ kind := .cell, props := #[(#[], .num 0)] }] } m
+  runWith (replayExt effects) { objs := #[{ kind := .cell, props := #[] }] } m
 
 end JsLean
