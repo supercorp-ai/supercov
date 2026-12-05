@@ -3697,20 +3697,17 @@ fn silent_left_out<'a>(
     passing: &[&RawTestResult],
 ) -> Option<BTreeSet<&'a str>> {
     let mut kept = passing.iter().peekable();
-    let mut left_out = BTreeSet::new();
-    for raw in results {
-        if kept.next_if(|kept| std::ptr::eq(**kept, raw)).is_some() {
-            continue;
-        }
-        if !(raw.phases.is_empty()
-            && raw.runtime.is_empty()
-            && raw.browser.is_empty()
-            && raw.server.is_empty())
-        {
-            return None;
-        }
-        left_out.insert(raw_test_id(raw));
-    }
+    let left_out = results
+        .iter()
+        .filter(|raw| kept.next_if(|kept| std::ptr::eq(**kept, *raw)).is_none())
+        .map(|raw| {
+            (raw.phases.is_empty()
+                && raw.runtime.is_empty()
+                && raw.browser.is_empty()
+                && raw.server.is_empty())
+            .then(|| raw_test_id(raw))
+        })
+        .collect::<Option<BTreeSet<_>>>()?;
     let passing_tests = passing
         .iter()
         .map(|raw| raw_test_id(raw))
