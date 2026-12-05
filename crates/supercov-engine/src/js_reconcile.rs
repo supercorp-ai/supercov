@@ -395,6 +395,9 @@ impl<'a> Printer<'a, '_> {
         let mut present = HashSet::new();
         self.nearest_originals(index, &mut present);
         let mut previous_unterminated: Option<u32> = None;
+        // Where the last of the author's children before this one ends: a
+        // type Supercov gave a binding or a call goes right after it.
+        let mut previous_end: Option<u32> = None;
         for (order, child) in node.children.iter().enumerate() {
             let child_node = &self.nodes[*child];
             let range = if child_node.original {
@@ -419,8 +422,27 @@ impl<'a> Printer<'a, '_> {
             } else if range.is_some() {
                 previous_unterminated = None;
             }
+            let follows_previous = matches!(
+                child_node.kind,
+                AstKind::TSTypeAnnotation(_) | AstKind::TSTypeParameterInstantiation(_)
+            );
+            if range.is_none()
+                && follows_previous
+                && let Some(after) = previous_end
+            {
+                // `retries = 2` typed by Supercov: `retries: number = …`,
+                // the annotation after the name, not before the default.
+                edits.push(Edit {
+                    start: after,
+                    end: after,
+                    order,
+                    pieces,
+                });
+                continue;
+            }
             match range {
                 Some((s, e)) => {
+                    previous_end = Some(e);
                     for (pending_order, pending_pieces) in pending.drain(..) {
                         edits.push(Edit {
                             start: s,

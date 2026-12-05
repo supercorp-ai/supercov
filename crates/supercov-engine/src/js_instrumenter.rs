@@ -13214,7 +13214,8 @@ pub(crate) mod tests {
     /// generator prints the program: an optional access Supercov spelled out
     /// keeps its `?.`, and an author's function in an argument slot gets no
     /// parens of Supercov's (the printer keeps them, as a hint that it is
-    /// called at once). A sequence in such a slot keeps its own.
+    /// called at once). A sequence in such a slot keeps its own, and a type
+    /// Supercov gives a defaulted parameter follows its name.
     #[test]
     fn supercovs_code_around_the_authors_expressions_is_the_generators_program() {
         for (file, source) in [
@@ -13225,6 +13226,10 @@ pub(crate) mod tests {
             (
                 "src/assign.js",
                 "export function f(named, x) {\n  named &&= function () { return x; };\n  named ||= (function () { return 1; });\n  named ??= [function () {}, () => x];\n  return named;\n}\n",
+            ),
+            (
+                "src/defaults.ts",
+                "export const run = async (fn: () => Promise<number>, retries = 2): Promise<number> => {\n  let last = 0;\n  while (retries-- > 0) last = await fn();\n  return last;\n};\nexport function pick(client: { id: number } | null, strict = false, label: string = \"x\") {\n  return strict && client ? client.id : label;\n}\n",
             ),
             (
                 "src/sequence.js",
