@@ -72,6 +72,9 @@ function reportGeneratorFallbacks() {
       .map(([reason, { count, example }]) => `[test262]   ${count} ${reason} (e.g. ${example})`),
   ];
   for (const line of lines) console.log(line);
+  // Every file, for the next fix to start from.
+  for (const [file, reason] of [...generatorFallbacks].sort())
+    console.log(`[test262] fallback ${file}: ${reason}`);
   if (process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(
       process.env.GITHUB_STEP_SUMMARY,

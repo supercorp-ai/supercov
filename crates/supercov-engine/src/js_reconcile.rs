@@ -25,7 +25,7 @@ use std::sync::Arc;
 use oxc_allocator::{Address, Allocator, GetAddress, UnstableAddress};
 use oxc_ast::ast::*;
 use oxc_ast::{AstKind, AstType};
-use oxc_ast_visit::Visit;
+use oxc_ast_visit::{Visit, VisitMut, walk_mut};
 use oxc_codegen::{Codegen, CodegenOptions, CommentOptions, Context, Gen, GenExpr};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType, Span};
@@ -1300,15 +1300,45 @@ pub(crate) fn normalized(text: &str, source_type: SourceType) -> Option<String> 
         preserve_parens: false,
         ..ParseOptions::default()
     };
-    let parsed = Parser::new(&allocator, text, source_type)
+    let mut parsed = Parser::new(&allocator, text, source_type)
         .with_options(options)
         .parse();
     if !parsed.errors.is_empty() {
         return None;
     }
+    InfinityAsNumber {
+        ast: oxc_ast::AstBuilder::new(&allocator),
+    }
+    .visit_program(&mut parsed.program);
     Some(printed(|p| {
         parsed.program.print(p, Context::default());
     }))
+}
+
+/// The global `Infinity` read as the number. The code generator prints a
+/// literal too large for a double (`1e10000`) as `Infinity`; the copy keeps
+/// the author's literal, which the minifying printer writes `1/0`. The two
+/// are one program, unless the author shadowed `Infinity`, where the
+/// generator's is the one that changed it.
+struct InfinityAsNumber<'a> {
+    ast: oxc_ast::AstBuilder<'a>,
+}
+
+impl<'a> VisitMut<'a> for InfinityAsNumber<'a> {
+    fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+        if let Expression::Identifier(identifier) = expression
+            && identifier.name == "Infinity"
+        {
+            *expression = self.ast.expression_numeric_literal(
+                identifier.span,
+                f64::INFINITY,
+                None,
+                NumberBase::Decimal,
+            );
+            return;
+        }
+        walk_mut::walk_expression(self, expression);
+    }
 }
 
 /// The copy's source map: each piece of the author's text maps to itself at
@@ -1545,6 +1575,22 @@ mod tests {
 
     /// Two texts normalize alike exactly when they are the same program;
     /// text that does not parse normalizes to nothing.
+    /// A literal too large for a double is the number the generator prints
+    /// as `Infinity`: the copy that keeps the author's literal is the same
+    /// program. A different number is not.
+    #[test]
+    fn an_overflowing_literal_is_the_generators_infinity() {
+        let module = SourceType::mjs();
+        assert_eq!(
+            normalized("x = 10e10000; y = [-1e400]", module),
+            normalized("x = Infinity; y = [-Infinity]", module)
+        );
+        assert_ne!(
+            normalized("x = 1e300", module),
+            normalized("x = Infinity", module)
+        );
+    }
+
     #[test]
     fn normalizing_keeps_the_program_and_drops_its_layout() {
         let module = SourceType::mjs();
