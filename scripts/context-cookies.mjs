@@ -28,6 +28,9 @@ export function answer(path) {
   if (path === '/api/after-clear') {
     return 'cleared';
   }
+  if (path === '/api/second') {
+    return 'second';
+  }
   return '<p>ok</p>';
 }
 
@@ -64,6 +67,25 @@ test('the cookies a test reads are its own', async ({ page, context }) => {
   await expect(page.locator('body')).toHaveText('cleared');
 });
 `,
+  // A page a serial describe shares: the second test's first navigation
+  // is the second test's, though the page's document loaded in the first.
+  'tests/shared.spec.js': `import { expect, test } from '@playwright/test';
+
+test.describe.serial('a page the tests share', () => {
+  let page;
+  test.beforeAll(async ({ browser }) => {
+    page = await browser.newPage();
+  });
+  test('the first loads it', async () => {
+    await page.goto('/');
+    await expect(page.locator('p')).toHaveText('ok');
+  });
+  test('the second navigates it', async () => {
+    await page.goto('/api/second');
+    await expect(page.locator('body')).toHaveText('second');
+  });
+});
+`,
 };
 
 const run = (command, args) => spawnSync(command, args, { cwd: root, encoding: 'utf8', env: { ...process.env, NO_COLOR: '1', CI: '1', SUPERCOV_SOURCE_ROOTS: '.' } });
@@ -86,7 +108,10 @@ try {
   assert.equal(line.status, 0, line.stdout + line.stderr);
   const tests = JSON.parse(line.stdout).data.tests.map((test) => test.name.split(' > ').at(-1));
   assert.ok(tests.includes('the cookies a test reads are its own'), `the request after clearCookies is the test's: ${line.stdout}`);
-  console.log('[context-cookies] a test reads, saves and clears only its own cookies, and what the app does after a clear is still the test\'s');
+  const second = run(binary, ['runs', runId, 'line', 'server.mjs:9', '--json']);
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  assert.deepEqual(JSON.parse(second.stdout).data.tests.map((test) => test.name.split(' > ').at(-1)), ['the second navigates it'], `a shared page's navigation is the test's that made it: ${second.stdout}`);
+  console.log('[context-cookies] a test reads, saves and clears only its own cookies, what the app does after a clear is still the test\'s, and a shared page\'s navigation is the test\'s that made it');
 } finally {
   if (!process.env.KEEP && root.startsWith(resolve(repository, 'target', 'context-cookies-'))) rmSync(root, { recursive: true, force: true });
 }
