@@ -1,11 +1,11 @@
-run run_dd97e58418ad668d
+run run_528e48fa9cee5280
 command: node --test test/label.test.js
 
 Coverage
   Lines      15.38% (2/13)
   Branches   10.00% (1/10)
   MC/DC      0.00% (0/5)
-Assertions   not assessed — npx supercov runs run_dd97e58418ad668d assertions assess
+Assertions   not assessed — npx supercov runs run_528e48fa9cee5280 assertions assess
 
 By test kind
   unit            1 test(s)  lines  15.38%  branches  10.00%  MC/DC   0.00%
@@ -27,9 +27,9 @@ Remaining
   Files with measurement limits     0
 
 Commands
-  npx supercov runs 'run_dd97e58418ad668d' files
-  npx supercov runs 'run_dd97e58418ad668d' gaps
-  npx supercov runs 'run_dd97e58418ad668d' kinds
-  npx supercov runs 'run_dd97e58418ad668d' runners
-  npx supercov runs 'run_dd97e58418ad668d' scope
-  npx supercov runs run_dd97e58418ad668d --help
+  npx supercov runs 'run_528e48fa9cee5280' files
+  npx supercov runs 'run_528e48fa9cee5280' gaps
+  npx supercov runs 'run_528e48fa9cee5280' kinds
+  npx supercov runs 'run_528e48fa9cee5280' runners
+  npx supercov runs 'run_528e48fa9cee5280' scope
+  npx supercov runs run_528e48fa9cee5280 --help
