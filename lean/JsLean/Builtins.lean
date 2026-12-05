@@ -128,12 +128,63 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
 
 /-! ## Calling -/
 
-/-- Call any callable value. -/
-def callVal (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
+/-- Values iterated by `for … of` and spread: arrays, strings, Map and Set. -/
+def iterate (v : Val) : JS (Array Val) := do
+  match v with
+  | .str s => return s.map (fun u => .str #[u])  -- code units; surrogate pairs not joined
+  | .ref a =>
+    let o ← load a
+    match o.kind with
+    | .array => return arrayElems o
+    | .set es => return es
+    | .map es => es.mapM fun (k, x) => newArray #[k, x]
+    | _ => typeError "not iterable"
+  | _ => typeError "not iterable"
+
+/-- Set a cell holding a flag; `true` when it was already set. -/
+def testAndSet (flag : Val) : JS Bool := do
+  if truthy (← cellGet flag) then return true
+  cellSet flag (.bool true)
+  return false
+
+/-- One element of `Promise.all` / `allSettled` settled: store it, and resolve the result when it
+was the last. `data`: values array, index, remaining-count cell, result promise, its flag, this
+element's already-called flag. -/
+def allElement (data : Array Val) (x : Val) : JS Val := do
+  match data with
+  | #[vals, .num i, remaining, .ref p, pflag, called] =>
+    if ← testAndSet called then return .undef
+    putProp vals (keyOfNat i.toUInt64.toNat) x
+    let n ← toNum (← cellGet remaining)
+    cellSet remaining (.num (n - 1))
+    if n - 1 == 0 then
+      if !(← testAndSet pflag) then resolvePromise p vals
+    return .undef
+  | _ => unsup "Promise.all element"
+
+/-- Built-in functions that call no user code. -/
+def callNative (name : String) (data args : Array Val) : JS Val := do
+  let x := arg args 0
+  match name, data with
+  | "resolve", #[.ref p, flag] => if !(← testAndSet flag) then resolvePromise p x
+                                   return .undef
+  | "reject", #[.ref p, flag] => if !(← testAndSet flag) then rejectPromise p x
+                                  return .undef
+  | "allResolve", _ => allElement data x
+  | "allSettledResolve", _ => allElement data (← newObject #[(Str.ofString "status", .str (Str.ofString "fulfilled")), (Str.ofString "value", x)])
+  | "allSettledReject", _ => allElement data (← newObject #[(Str.ofString "status", .str (Str.ofString "rejected")), (Str.ofString "reason", x)])
+  | "valueThunk", #[v] => return v
+  | "thrower", #[v] => throwVal v
+  | _, _ => unsup s!"built-in function {name}"
+
+/-- Call a closure, an import, or a built-in that calls no user code. -/
+def callVal0 (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   match f with
   | .ref a =>
     match (← load a).kind with
     | .closure fid cap => d fid this cap args
+    | .native name data => callNative name data args
+    | .classCtor .. => typeError "Class constructor cannot be invoked without 'new'"
     | _ => typeError "not a function"
   | .ext name =>
     if name.startsWith "global:" then
@@ -147,8 +198,106 @@ def callVal (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
     | .error e => throw e
   | _ => typeError "not a function"
 
+def newPromiseVal : JS Val := do return .ref (← newPromise)
+
+/-- `promise.then(onF, onR)` on a promise of this library. -/
+def promiseThen (p : Ref) (onF onR : Val) : JS Val := do
+  let q ← newPromise
+  let h := fun (f : Val) => do return if ← isCallable f then Handler.fn f else Handler.none
+  performThen p (← h onF) (← h onR) (some q)
+  return .ref q
+
+/-- `thenFinally` / `catchFinally` of `Promise.prototype.finally`: call `onFinally`, then pass the
+value (or reason) on once its result settles. -/
+def finallyStep (d : Dispatch) (onFinally v : Val) (isCatch : Bool) : JS Val := do
+  let r ← callVal0 d onFinally .undef #[]
+  let p ← promiseResolve r
+  let k ← alloc { kind := .native (if isCatch then "thrower" else "valueThunk") #[v], props := #[] }
+  promiseThen p (.ref k) .undef
+
+/-- The `Promise` statics; `none` for other names. -/
+def promiseGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
+  let a0 := arg args 0
+  -- Promise.all / allSettled / race over a library promise constructor (ECMA-262 §27.2.4).
+  let combinator (elem : Option String) : JS Val := do
+    let p ← newPromise
+    let (res, rej, flag) ← resolvingFunctionsF p
+    let items ← try (Except.ok <$> iterate a0) catch e => pure (Except.error e)
+    match items with
+    | .error (.throw e) =>
+      if !(← testAndSet flag) then rejectPromise p e
+      return .ref p
+    | .error other => throw other
+    | .ok items =>
+    match elem with
+    | none =>
+      for x in items do
+        performThen (← promiseResolve x) (.fn res) (.fn rej) none
+      return .ref p
+    | some en =>
+      let vals ← newArray (items.map fun _ => .undef)
+      let remaining ← cellNew (.num 1)
+      for h : i in [0:items.size] do
+        let q ← promiseResolve items[i]
+        let called ← cellNew (.bool false)
+        let data := #[vals, .num i.toFloat, remaining, .ref p, flag, called]
+        let onF ← alloc { kind := .native en data, props := #[] }
+        let onR ← if en == "allSettledResolve" then
+            pure (Val.ref (← alloc { kind := .native "allSettledReject" data, props := #[] }))
+          else pure rej
+        cellSet remaining (.num ((← toNum (← cellGet remaining)) + 1))
+        performThen q (.fn (.ref onF)) (.fn onR) none
+      let n ← toNum (← cellGet remaining)
+      cellSet remaining (.num (n - 1))
+      if n - 1 == 0 then
+        if !(← testAndSet flag) then resolvePromise p vals
+      return .ref p
+  match name with
+  | "Promise.resolve" => some do return .ref (← promiseResolve a0)
+  | "Promise.reject" => some do let p ← newPromise; rejectPromise p a0; return .ref p
+  | "Promise.all" => some (combinator (some "allResolve"))
+  | "Promise.allSettled" => some (combinator (some "allSettledResolve"))
+  | "Promise.race" => some (combinator none)
+  | _ => none
+
+/-- Call any callable value. -/
+def callVal (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
+  match f with
+  | .ref a =>
+    match (← load a).kind with
+    | .native "thenFinally" #[onFinally] => finallyStep d onFinally (arg args 0) false
+    | .native "catchFinally" #[onFinally] => finallyStep d onFinally (arg args 0) true
+    | _ => callVal0 d f this args
+  | .ext name =>
+    if name.startsWith "global:" then
+      if let some run := promiseGlobal? (name.drop 7).toString args then return ← run
+    callVal0 d f this args
+  | _ => callVal0 d f this args
+
 def newClosure (fid : Nat) (captured : Array Val) : JS Val :=
   return .ref (← alloc { kind := .closure fid captured, props := #[] })
+
+/-- `new Promise(executor)`. -/
+def newPromiseWith (d : Dispatch) (executor : Val) : JS Val := do
+  if !(← isCallable executor) then typeError "Promise resolver is not a function"
+  let p ← newPromise
+  let (res, rej) ← resolvingFunctions p
+  try discard (callVal d executor .undef #[res, rej]) catch
+    | .throw e => discard (callVal0 d rej .undef #[e])
+    | other => throw other
+  return .ref p
+
+/-! ## Properties through getters and setters -/
+
+def getPropD (d : Dispatch) (v : Val) (k : Key) : JS Val :=
+  getPropWith (fun g recv => callVal d g recv #[]) v k
+
+def getVD (d : Dispatch) (v k : Val) : JS Val := do getPropD d v (← toKey k)
+
+def putPropD (d : Dispatch) (v : Val) (k : Key) (x : Val) : JS Unit :=
+  putPropWith (fun s recv x => discard (callVal d s recv #[x])) v k x
+
+def putVD (d : Dispatch) (v k x : Val) : JS Unit := do putPropD d v (← toKey k) x
 
 /-! ## Strings -/
 
@@ -390,14 +539,32 @@ def callMethodBase (d : Dispatch) (recv : Val) (m : String) (args : Array Val) :
   match recv with
   | .str s => strMethod s m args
   | .ref a =>
-    let o ← load a
-    match o.props.find? (·.1 == Str.ofString m) with
-    | some (_, f) => callVal d f recv args
+    match ← lookupSlot a (Str.ofString m) with
+    | some (.data f) => callVal d f recv args
+    | some (.accessor g _) =>
+      if g matches .undef then typeError s!"{m} is not a function"
+      callVal d (← callVal d g recv #[]) recv args
     | none =>
+      let o ← load a
       match o.kind with
       | .array => arrMethod d a o m args
       | .map es => mapMethod a o es m args
       | .set es => setMethod a o es m args
+      | .promise .. =>
+        match m with
+        | "then" => promiseThen a (arg args 0) (arg args 1)
+        | "catch" => promiseThen a .undef (arg args 0)
+        | "finally" =>
+          let f := arg args 0
+          if !(← isCallable f) then promiseThen a f f else
+          let tf ← alloc { kind := .native "thenFinally" #[f], props := #[] }
+          let cf ← alloc { kind := .native "catchFinally" #[f], props := #[] }
+          promiseThen a (.ref tf) (.ref cf)
+        | _ => if protoNames.contains m then unsup s!"Object.prototype.{m}" else typeError s!"{m} is not a function"
+      | .closure .. | .native .. | .classCtor .. =>
+        match m with
+        | "call" => callVal d recv (arg args 0) (args.extract 1 args.size)
+        | _ => unsup s!"Function.prototype.{m}"
       | _ => if protoNames.contains m then unsup s!"Object.prototype.{m}" else typeError s!"{m} is not a function"
   | .ext n => callVal d (.ext (n ++ "." ++ m)) recv args
   | .undef | .null => typeError s!"cannot read {m}"
@@ -414,18 +581,16 @@ def builtinGet (v : Val) (k : String) : JS Val := do
     | _, _ => getProp v (Str.ofString k)
   | _ => getProp v (Str.ofString k)
 
-/-- Values iterated by `for … of` and spread: arrays, strings, Map and Set. -/
-def iterate (v : Val) : JS (Array Val) := do
+/-- `builtinGet` that calls getters. -/
+def builtinGetD (d : Dispatch) (v : Val) (k : String) : JS Val := do
   match v with
-  | .str s => return s.map (fun u => .str #[u])  -- code units; surrogate pairs not joined
   | .ref a =>
     let o ← load a
-    match o.kind with
-    | .array => return arrayElems o
-    | .set es => return es
-    | .map es => es.mapM fun (k, x) => newArray #[k, x]
-    | _ => typeError "not iterable"
-  | _ => typeError "not iterable"
+    match o.kind, k with
+    | .map es, "size" => return .num es.size.toFloat
+    | .set es, "size" => return .num es.size.toFloat
+    | _, _ => getPropD d v (Str.ofString k)
+  | _ => getPropD d v (Str.ofString k)
 
 /-- A global function call: the library's, or the caller's (`Ext`). -/
 def globalCall (d : Dispatch) (name : String) (args : Array Val) : JS Val :=
@@ -446,7 +611,26 @@ def newBuiltin (name : String) (args : Array Val) : JS Val := do
     for v in ← iterate (arg args 0) do
       if !(← containsVal es v) then es := es.push v
     return .ref (← alloc { kind := .set es, props := #[] })
-  | "Error" | "TypeError" | "RangeError" | "SyntaxError" => newError name (arg args 0)
+  | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" => newError name (arg args 0)
   | _ => unsup s!"new {name}"
+
+def newBuiltinNames : List String := ["Map", "Set", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError"]
+
+/-- `new c(...args)`: a translated class, a built-in the library implements, or an import or
+untranslated global (`new:<module>#<name>`, `new:global:<name>`, called through `Ext`). -/
+def construct (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
+  match c with
+  | .ext name =>
+    if name.startsWith "global:" then
+      let n := (name.drop 7).toString
+      if n == "Promise" then return ← newPromiseWith d (arg args 0)
+      if newBuiltinNames.contains n then return ← newBuiltin n args
+    callVal0 d (.ext ("new:" ++ name)) .undef args
+  | .ref a =>
+    match (← load a).kind with
+    | .classCtor fid cap _ _ => d fid c cap args
+    | .closure .. => unsup "new on a function that is not a class"
+    | _ => typeError "not a constructor"
+  | _ => typeError "not a constructor"
 
 end JsLean

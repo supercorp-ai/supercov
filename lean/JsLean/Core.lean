@@ -50,6 +50,39 @@ inductive Val where
 /-- Property keys. Symbols are not modelled. -/
 abbrev Key := Str
 
+/-- What a promise reaction does with the settled value. -/
+inductive Handler where
+  /-- `undefined` passed to `then`: the value or reason passes through to the derived promise. -/
+  | none
+  /-- A callable value (a translated closure, a built-in function, an import). -/
+  | fn (f : Val)
+  /-- Resume a suspended `async` function (see `Coro`). -/
+  | coro (id : Nat)
+  deriving Inhabited, Repr
+
+inductive PState where
+  | pending
+  | fulfilled (v : Val)
+  | rejected (v : Val)
+  deriving Inhabited, Repr
+
+/-- A `PromiseReaction` pair: what runs when the promise settles, and the derived promise its result
+settles (`none` for `await` and for reactions nothing can observe). -/
+structure Reaction where
+  target : Option Ref
+  onFul : Handler
+  onRej : Handler
+  deriving Inhabited, Repr
+
+/-- Jobs of the microtask queue. -/
+inductive Job where
+  /-- `PromiseReactionJob`. -/
+  | reaction (h : Handler) (arg : Val) (rejected : Bool) (target : Option Ref)
+  /-- `PromiseResolveThenableJob`: resolve promise `p` by calling `thenable.then`; `thenFn` is
+  `none` for a promise of this library (its built-in `then`). -/
+  | thenable (p : Ref) (thenable : Val) (thenFn : Option Val)
+  deriving Inhabited, Repr
+
 /-- What an object is, beyond its properties. -/
 inductive Kind where
   | plain
@@ -63,12 +96,35 @@ inductive Kind where
   | set (entries : Array Val)
   /-- A regular expression: its source and flags (`lastIndex` is an own property). -/
   | regex (source : String) (flags : String)
+  /-- A promise: its state and, while pending, its reactions in registration order. -/
+  | promise (st : PState) (reactions : Array Reaction)
+  /-- A built-in function object (promise resolving functions, `Promise.all` element functions, …),
+  by name, with the data it closes over. -/
+  | native (name : String) (data : Array Val)
+  /-- A class constructor: its `[[Construct]]` function id (called with `this` = new.target), its
+  captured cells, the `extends` value (`undef` for a base class), and the instance field
+  initialiser (a closure called with the new instance as `this`, or `undef`). -/
+  | classCtor (fid : Nat) (captured : Array Val) (parent : Val) (fields : Val)
+  deriving Inhabited, Repr
+
+/-- A non-enumerable own property: a data value (methods, `prototype`, `constructor`) or an
+accessor (getter and setter, `undef` when absent). -/
+inductive Slot where
+  | data (v : Val)
+  | accessor (get set : Val)
   deriving Inhabited, Repr
 
 structure Obj where
   kind : Kind
-  /-- Own properties in insertion order (array elements use their index keys). -/
+  /-- Own enumerable data properties in insertion order (array elements use their index keys). -/
   props : Array (Key × Val)
+  /-- `[[Prototype]]`: `none` is the built-in prototype for the object's kind (`Object.prototype`
+  for plain objects, `Error.prototype` for errors, …), whose members the library implements. -/
+  proto : Option Ref := none
+  /-- Own non-enumerable properties: class methods, accessors, `prototype`, `constructor`. -/
+  hidden : Array (Key × Slot) := #[]
+  /-- Private fields and methods, by the class constructor that declares the name and its name. -/
+  privs : Array (Ref × Key × Val) := #[]
   deriving Inhabited, Repr
 
 inductive Abrupt where
@@ -79,14 +135,71 @@ inductive Abrupt where
 
 structure Heap where
   objs : Array Obj := #[]
+  /-- The microtask queue (FIFO). -/
+  jobs : Array Job := #[]
+  /-- The next suspended `async` function's id. -/
+  nextCoro : Nat := 0
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
 abbrev Ext := String → Val → Array Val → Heap → Except Abrupt Val × Heap
 
+/-- A suspended `async` function: what runs when the promise it awaits settles (`.ok` value or
+`.error` reason). The heap refers to it by `id` (`Handler.coro`).
+
+Continuations cannot live in the heap (they take the heap as input), so they travel in the
+monad's output instead: `JS` is a writer of parked coroutines, which `runJobs` collects. The
+resume type is `JS Unit` unfolded. -/
+inductive Coro where
+  | mk (id : Nat) (resume : Except Val Val → Ext → Heap → (Except Abrupt Unit × Heap) × Array Coro)
+
+/-- The output side of `JS`: a value and the coroutines parked while computing it. -/
+def LogM (α : Type) : Type := α × Array Coro
+
+instance : Monad LogM where
+  pure a := (a, #[])
+  bind m f :=
+    let (a, l1) := m
+    let (b, l2) := f a
+    (b, if l1.isEmpty then l2 else if l2.isEmpty then l1 else l1 ++ l2)
+
+instance : MonadFinally LogM where
+  tryFinally' m f :=
+    let (a, l1) := m
+    let (b, l2) := f (some a)
+    ((a, b), l1 ++ l2)
+
 /-- Exceptions sit above the state, so heap changes made before a `throw` survive a `catch`, as in
-JavaScript. -/
-abbrev JS := ReaderT Ext (ExceptT Abrupt (StateM Heap))
+JavaScript; the coroutine log sits below both, so nothing parked is lost to a `throw`. -/
+def JS (α : Type) : Type := ReaderT Ext (ExceptT Abrupt (StateT Heap LogM)) α
+
+instance : Monad JS := inferInstanceAs (Monad (ReaderT Ext (ExceptT Abrupt (StateT Heap LogM))))
+instance : MonadExceptOf Abrupt JS :=
+  inferInstanceAs (MonadExceptOf Abrupt (ReaderT Ext (ExceptT Abrupt (StateT Heap LogM))))
+instance : MonadStateOf Heap JS :=
+  inferInstanceAs (MonadStateOf Heap (ReaderT Ext (ExceptT Abrupt (StateT Heap LogM))))
+instance : MonadReaderOf Ext JS :=
+  inferInstanceAs (MonadReaderOf Ext (ReaderT Ext (ExceptT Abrupt (StateT Heap LogM))))
+instance : MonadFinally JS :=
+  inferInstanceAs (MonadFinally (ReaderT Ext (ExceptT Abrupt (StateT Heap LogM))))
+instance : Inhabited (JS α) := ⟨fun _ h => ((.error default, h), #[])⟩
+
+/-- Run on an `Ext`, as `ExceptT Abrupt (StateM Heap)`: coroutines still parked at the end are
+dropped (`JsLean.runJobs` is the run that resumes them). -/
+def JS.run (m : JS α) (ext : Ext) : ExceptT Abrupt (StateM Heap) α := fun h => (m ext h).1
+
+/-- Park a suspended `async` function; returns its id. -/
+def park (resume : Except Val Val → JS Unit) : JS Nat := fun _ h =>
+  let id := h.nextCoro
+  ((.ok id, { h with nextCoro := id + 1 }), #[Coro.mk id resume])
+
+/-- Run `m`, taking the coroutines it parks out of the log. -/
+def capture (m : JS α) : JS (Except Abrupt α × Array Coro) := fun e h =>
+  let ((r, h'), log) := m e h
+  ((.ok (r, log), h'), #[])
+
+def Coro.id : Coro → Nat | .mk id _ => id
+def Coro.resume : Coro → Except Val Val → JS Unit | .mk _ k => k
 
 def unsup {α} (why : String) : JS α := throw (.unsup why)
 
@@ -184,7 +297,7 @@ def typeOf : Val → JS Val
   | .num _ => return .str (Str.ofString "number")
   | .str _ => return .str (Str.ofString "string")
   | .ref a => do match (← load a).kind with
-    | .closure .. => return .str (Str.ofString "function")
+    | .closure .. | .classCtor .. | .native .. => return .str (Str.ofString "function")
     | _ => return .str (Str.ofString "object")
   | .ext _ => unsup "typeof an import"
 
@@ -268,7 +381,29 @@ def arrayElems (o : Obj) : Array Val := o.props.filterMap fun (k, v) =>
 
 def strLen (s : Str) : Val := .num s.size.toFloat
 
-def getProp (v : Val) (k : Key) : JS Val := do
+/-- Members of `Function.prototype`, which the library does not implement. -/
+def fnProtoNames : List String := ["call", "apply", "bind", "name", "length", "toString", "caller", "arguments"]
+
+/-- An own property: enumerable data first, then non-enumerable slots. -/
+def ownSlot (o : Obj) (k : Key) : Option Slot :=
+  match o.props.find? (·.1 == k) with
+  | some (_, x) => some (.data x)
+  | none => (o.hidden.find? (·.1 == k)).map (·.2)
+
+/-- `k` along the prototype chain from object `a` (own first). The chain is acyclic by
+construction; the bound only keeps the definition total. -/
+def lookupSlot (a : Ref) (k : Key) : JS (Option Slot) := do
+  let mut cur := a
+  for _ in [0:(← get).objs.size + 1] do
+    let o ← load cur
+    if let some s := ownSlot o k then return some s
+    match o.proto with
+    | some p => cur := p
+    | none => return none
+  return none
+
+/-- `[[Get]]` with the getter call supplied (`getProp` has none; `getPropD` calls it). -/
+def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS Val := do
   match v with
   | .str s =>
     if k == Str.ofString "length" then return strLen s
@@ -276,10 +411,11 @@ def getProp (v : Val) (k : Key) : JS Val := do
     | .ok f => if f.floor == f && f ≥ 0 && f < s.size.toFloat then return .str #[s[f.toUInt64.toNat]!] else unsup "string property"
     | .error _ => unsup s!"string property {k.toString}"
   | .ref a =>
-    let o ← load a
-    match o.props.find? (·.1 == k) with
-    | some (_, x) => return x
+    match ← lookupSlot a k with
+    | some (.data x) => return x
+    | some (.accessor g _) => if g matches .undef then return .undef else callGetter g v
     | none =>
+      let o ← load a
       if k == Str.ofString "length" then
         match o.kind with
         | .array => return .num (arrayElems o).size.toFloat
@@ -288,24 +424,54 @@ def getProp (v : Val) (k : Key) : JS Val := do
       match o.kind with
       | .plain => return .undef
       | .array => if k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then return .undef else unsup s!"array property {k.toString}"
-      | .error _ => if k == Str.ofString "message" then return .str #[] else unsup s!"error property {k.toString}"
+      | .error n =>
+        if k == Str.ofString "message" then return .str #[]
+        else if k == Str.ofString "name" then return .str n
+        else unsup s!"error property {k.toString}"
+      | .closure .. | .native .. =>
+        if fnProtoNames.contains k.toString || k == Str.ofString "prototype" then unsup s!"function property {k.toString}"
+        else return .undef
+      | .classCtor _ _ parent _ =>
+        if fnProtoNames.contains k.toString then unsup s!"function property {k.toString}" else
+        match parent with
+        | .ext n => return .ext (n ++ "." ++ k.toString)
+        | _ => return .undef
       | _ => unsup s!"property {k.toString} of a built-in object"
   | .undef | .null => throw (.throw (.str (Str.ofString "TypeError")))
   | .ext n => return .ext (n ++ "." ++ k.toString)
   | _ => unsup s!"property {k.toString} of a primitive"
 
+def getProp (v : Val) (k : Key) : JS Val := getPropWith (fun _ _ => unsup "a getter called without dispatch") v k
+
 def getV (v k : Val) : JS Val := do getProp v (← toKey k)
 
-def putProp (v : Val) (k : Key) (x : Val) : JS Unit := do
+/-- `[[Set]]` with the setter call supplied: own data is overwritten, an accessor on the chain
+calls its setter, anything else adds an own enumerable property. -/
+def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Key) (x : Val) : JS Unit := do
   match v with
   | .ref a =>
     let o ← load a
-    if protoNames.contains k.toString then unsup "setting a prototype name"
     match o.props.findIdx? (·.1 == k) with
     | some i => store a { o with props := o.props.set! i (k, x) }
-    | none => store a { o with props := o.props.push (k, x) }
+    | none =>
+    match o.hidden.findIdx? (·.1 == k) with
+    | some i =>
+      match o.hidden[i]!.2 with
+      | .data _ => store a { o with hidden := o.hidden.set! i (k, .data x) }
+      | .accessor _ s => if s matches .undef then throw (.throw (.str (Str.ofString "TypeError"))) else callSetter s v x
+    | none =>
+      let inherited ← match o.proto with
+        | some p => lookupSlot p k
+        | none => pure none
+      match inherited with
+      | some (.accessor _ s) => if s matches .undef then throw (.throw (.str (Str.ofString "TypeError"))) else callSetter s v x
+      | _ =>
+        if protoNames.contains k.toString then unsup "setting a prototype name"
+        store a { o with props := o.props.push (k, x) }
   | .undef | .null => throw (.throw (.str (Str.ofString "TypeError")))
   | _ => unsup "setting a property of a primitive"
+
+def putProp (v : Val) (k : Key) (x : Val) : JS Unit := putPropWith (fun _ _ _ => unsup "a setter called without dispatch") v k x
 
 def putV (v k x : Val) : JS Unit := do putProp v (← toKey k) x
 
@@ -316,5 +482,89 @@ def newError (name : String) (msg : Val) : JS Val := do
   return .ref (← alloc { kind := .error (Str.ofString name), props := #[(Str.ofString "message", .str m)] })
 
 def throwVal {α} (v : Val) : JS α := throw (.throw v)
+
+/-! ## Promises: state, reactions, the job queue (ECMA-262 §27.2) -/
+
+def enqueue (j : Job) : JS Unit := modify fun h => { h with jobs := h.jobs.push j }
+
+def newPromise : JS Ref := alloc { kind := .promise .pending #[], props := #[] }
+
+def isPromise (a : Ref) : JS Bool := do return (← load a).kind matches .promise ..
+
+/-- FulfillPromise / RejectPromise: settle a pending promise and queue its reactions in order. -/
+def settle (p : Ref) (st : PState) : JS Unit := do
+  let o ← load p
+  match o.kind with
+  | .promise .pending rs =>
+    store p { o with kind := .promise st #[] }
+    for r in rs do
+      match st with
+      | .fulfilled v => enqueue (.reaction r.onFul v false r.target)
+      | .rejected v => enqueue (.reaction r.onRej v true r.target)
+      | .pending => pure ()
+  | .promise .. => pure ()
+  | _ => unsup "settling a non-promise"
+
+def rejectPromise (p : Ref) (v : Val) : JS Unit := settle p (.rejected v)
+
+/-- Whether `v` can be called (an import is taken to be a function). -/
+def isCallable : Val → JS Bool
+  | .ref a => do return match (← load a).kind with
+    | .closure .. | .native .. | .classCtor .. => true
+    | _ => false
+  | .ext _ => return true
+  | _ => return false
+
+/-- The steps of a promise resolve function after its already-resolved check. -/
+def resolvePromise (p : Ref) (x : Val) : JS Unit := do
+  match x with
+  | .ref a =>
+    if a == p then
+      rejectPromise p (← newError "TypeError" (.str (Str.ofString "Chaining cycle detected for promise")))
+      return
+    let o ← load a
+    let own := (ownSlot o (Str.ofString "then")).isSome
+    if (o.kind matches .promise ..) && !own && o.proto.isNone then
+      enqueue (.thenable p x none)
+      return
+    -- No built-in prototype of the model (Object, Array, Map, Set, Error, Function, RegExp)
+    -- has `then`, so only an own or inherited translated member makes a thenable.
+    match ← lookupSlot a (Str.ofString "then") with
+    | none => settle p (.fulfilled x)
+    | some (.data thn) => if ← isCallable thn then enqueue (.thenable p x (some thn)) else settle p (.fulfilled x)
+    | some (.accessor ..) => unsup "a `then` getter on a resolution value"
+  | .ext _ => unsup "resolving a promise with an import value (thenable or not is unknown)"
+  | _ => settle p (.fulfilled x)
+
+/-- PerformPromiseThen. -/
+def performThen (p : Ref) (onF onR : Handler) (target : Option Ref) : JS Unit := do
+  let o ← load p
+  match o.kind with
+  | .promise .pending rs => store p { o with kind := .promise .pending (rs.push ⟨target, onF, onR⟩) }
+  | .promise (.fulfilled v) _ => enqueue (.reaction onF v false target)
+  | .promise (.rejected v) _ => enqueue (.reaction onR v true target)
+  | _ => unsup "then on a non-promise"
+
+/-- PromiseResolve(%Promise%, v): a promise of this library as it is, anything else wrapped. -/
+def promiseResolve (v : Val) : JS Ref := do
+  if let .ref a := v then
+    let o ← load a
+    if (o.kind matches .promise ..) && o.proto.isNone && (ownSlot o (Str.ofString "constructor")).isNone then
+      return a
+  let p ← newPromise
+  resolvePromise p v
+  return p
+
+/-- CreateResolvingFunctions: `resolve` and `reject` sharing one already-resolved flag (a cell,
+also returned). -/
+def resolvingFunctionsF (p : Ref) : JS (Val × Val × Val) := do
+  let flag ← cellNew (.bool false)
+  let res ← alloc { kind := .native "resolve" #[.ref p, flag], props := #[] }
+  let rej ← alloc { kind := .native "reject" #[.ref p, flag], props := #[] }
+  return (.ref res, .ref rej, flag)
+
+def resolvingFunctions (p : Ref) : JS (Val × Val) := do
+  let (res, rej, _) ← resolvingFunctionsF p
+  return (res, rej)
 
 end JsLean

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Differential checks: each case in Tests/cases runs in Node and, translated, in Lean; the logs
+# (values and promise ordering) must be equal. A case whose first line is `// expect: <json>`
+# is compared with that instead of Node (TypeScript-only syntax Node cannot strip).
+# Usage (from lean/): Tests/run.sh [case…]   Needs target/debug/supercov-lean and a built JsLean.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+lean_dir=$(dirname "$here")
+bin="$lean_dir/../target/debug/supercov-lean"
+work=$(mktemp -d)
+trap 'rm -r "$work"' EXIT
+cases=("$@")
+if [ ${#cases[@]} -eq 0 ]; then cases=("$here"/cases/*); fi
+pass=0; fail=0
+for c in "${cases[@]}"; do
+  name=$(basename "$c"); stem=${name%.*}
+  first=$(head -1 "$c")
+  if [[ $first == "// expect: "* ]]; then want=${first#// expect: }
+  else want=$(node "$here/node-run.mjs" "$c" 2>&1); fi
+  mod="M_$(echo "$stem" | tr -c 'A-Za-z0-9\n' '_')"
+  "$bin" translate --out "$work/$stem" --root "$(dirname "$c")" "$c" > "$work/$stem.jsonl"
+  if grep -q '"ok":false\|"init":false' "$work/$stem.jsonl"; then
+    echo "FAIL $name: not translated: $(grep '"ok":false\|"init":false' "$work/$stem.jsonl" | head -3)"; fail=$((fail+1)); continue
+  fi
+  { cat "$work/$stem/Generated/$mod.lean"; sed "s/TESTMOD/$mod/g" "$here/Main.lean.in"; } > "$work/$stem.lean"
+  got=$(cd "$lean_dir" && lake env lean --run "$work/$stem.lean" 2>&1 | tail -1)
+  if [ "$got" == "$want" ]; then pass=$((pass+1)); echo "ok   $name"
+  else fail=$((fail+1)); echo "FAIL $name"; echo "  node: $want"; echo "  lean: $got"; fi
+done
+echo "$pass passed, $fail failed"
+[ $fail -eq 0 ]

@@ -1,4 +1,5 @@
 import JsLean.Values
+import JsLean.Promise
 /-!
 # The test-free check
 
@@ -51,16 +52,27 @@ def runCall (m : ModuleFns) (record : Json) : Outcome :=
         let xs ← args.mapM ofV
         return (t, xs)).run #[]
     let mod ← m.init fuelFor
-    let r ← match m.exports.lookup name with
-      | some (.inl fid) => m.dispatch fuelFor mod fid vals.1 #[] vals.2
-      | some (.inr slot) => do callVal (m.dispatch fuelFor mod) (← cellGet (mod[slot]!)) vals.1 vals.2
+    let d := m.dispatch fuelFor mod
+    -- Run the call and then the job queue, so async functions settle as they did when recorded.
+    let r ← runJobs d 100000 do
+      match m.exports.lookup name with
+      | some (.inl fid) => d fid vals.1 #[] vals.2
+      | some (.inr slot) => do callVal d (← cellGet (mod[slot]!)) vals.1 vals.2
       | none => unsup s!"no export {name}"
-    toV 32 r
+    -- A settled promise is recorded as its value (or its rejection, as a throw).
+    match r with
+    | .ref a =>
+      match (← load a).kind with
+      | .promise (.fulfilled v) _ => toV 32 v
+      | .promise (.rejected v) _ => throw (.throw v)
+      | .promise .pending _ => unsup "promise still pending after the job queue"
+      | _ => toV 32 r
+    | _ => toV 32 r
   match runReplay effects prog with
   | (.ok v, _) => .ret (normalize v)
   | (.error (.throw v), h) =>
     -- print the thrown value against the heap it was thrown in
-    match (((toV 32 v).run (fun _ _ _ h => (.error (.unsup "call while printing"), h))).run).run h with
+    match runWith noExt h (toV 32 v) with
     | (.ok j, _) => .thrw (normalize j)
     | (.error _, _) => .thrw (Json.str "<unprintable>")
   | (.error (.unsup w), _) => .outside w

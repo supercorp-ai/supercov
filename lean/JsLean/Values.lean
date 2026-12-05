@@ -108,40 +108,46 @@ partial def toV (depth : Nat) (v : Val) : JS Json := do
     | .regex s f => return Json.mkObj [("$", "regexp"), ("source", .str s), ("flags", .str f)]
     | .closure fid _ => return Json.mkObj [("$", "fn"), ("fid", .num fid)]
     | .cell => return Json.mkObj [("$", "cell")]
+    | .promise _ _ => return Json.mkObj [("$", "promise")]
+    | .native n _ => return Json.mkObj [("$", "fn"), ("native", .str n)]
+    | .classCtor fid _ _ _ => return Json.mkObj [("$", "fn"), ("class", .num fid)]
 
 /-! ## Answering untranslated calls from a recording -/
+
+/-- Run `m` against `h`, answering untranslated calls with `ext`. -/
+def runWith (ext : Ext) (h : Heap) (m : JS α) : Except Abrupt α × Heap := ((m.run ext).run).run h
+
+def noExt : Ext := fun _ _ _ h => (.error (.unsup "nested call"), h)
 
 /-- Recorded effect calls, answered in order: the k-th untranslated call must be the k-th recorded
 one (same callee); its recorded result (or throw) is returned. Anything else is outside the
 recording. -/
-structure Replay where
-  effects : Array Json
-  next : Nat := 0
-
 def replayExt (effects : Array Json) : Ext := fun name _this _args h =>
   -- The position lives in the heap's side table: a cell at address 0 holds the counter.
   let pos := match h.objs[0]? with
-    | some { kind := .cell, props := #[(_, .num f)] } => f.toUInt64.toNat
-    | _ => 0
+    | some o => match o.kind, o.props[0]? with
+      | .cell, some (_, Val.num f) => f.toUInt64.toNat
+      | _, _ => 0
+    | none => 0
   match effects[pos]? with
   | none => (.error (.unsup s!"call to {name} not in the recording"), h)
   | some e =>
-    let callee := (e.getObjValAs? String "callee").toOption.getD ""
+    let callee := (Json.getObjValAs? e String "callee").toOption.getD ""
     if callee != name then (.error (.unsup s!"call to {name}, recorded {callee}"), h) else
     let h := { h with objs := h.objs.set! 0 { kind := .cell, props := #[(#[], .num (pos + 1).toFloat)] } }
-    match e.getObjVal? "result", e.getObjVal? "throw" with
+    match Json.getObjVal? e "result", Json.getObjVal? e "throw" with
     | .ok r, _ =>
-      match (((ofV r).run #[]).run (fun _ _ _ h => (.error (.unsup "nested call"), h))).run h with
+      match runWith noExt h ((ofV r).run #[]) with
       | (.ok (v, _), h') => (.ok v, h')
       | (.error err, h') => (.error err, h')
     | _, .ok t =>
-      match (((ofV t).run #[]).run (fun _ _ _ h => (.error (.unsup "nested call"), h))).run h with
+      match runWith noExt h ((ofV t).run #[]) with
       | (.ok (v, _), h') => (.error (.throw v), h')
       | (.error err, h') => (.error err, h')
     | _, _ => (.error (.unsup "effect without a result"), h)
 
 /-- Run `m` with a fresh heap whose first object is the replay counter. -/
 def runReplay (effects : Array Json) (m : JS α) : Except Abrupt α × Heap :=
-  ((m.run (replayExt effects)).run).run { objs := #[{ kind := .cell, props := #[(#[], .num 0)] }] }
+  runWith (replayExt effects) { objs := #[{ kind := .cell, props := #[(#[], .num 0)] }] } m
 
 end JsLean
