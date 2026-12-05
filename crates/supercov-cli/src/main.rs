@@ -1681,6 +1681,8 @@ fn coverage_patch_command(arguments: &[String]) -> ExitCode {
     let mut max_annotations = 50_usize;
     let mut json = false;
     let mut filter = supercov_engine::coverage_report::TestFilter::default();
+    // The filter as given, for the files' detail to read under it too.
+    let mut filter_arguments = Vec::new();
     let mut selector: Option<&str> = None;
     // Dispatch put the word first or second, so there is a first argument.
     if arguments[0] != "patch" {
@@ -1730,11 +1732,13 @@ fn coverage_patch_command(arguments: &[String]) -> ExitCode {
                 }
             }
             other => {
+                let at = index - 1;
                 if let Some(taken) = test_filter_option(other, rest, &mut index, &mut filter) {
                     if let Err(error) = taken {
                         eprintln!("[supercov] {error}\n{PATCH_USAGE}");
                         return ExitCode::from(2);
                     }
+                    filter_arguments.extend_from_slice(&rest[at..index]);
                     continue;
                 }
                 eprintln!("[supercov] unknown option {other}\n{PATCH_USAGE}");
@@ -1782,7 +1786,7 @@ fn coverage_patch_command(arguments: &[String]) -> ExitCode {
                 eprintln!("[supercov] this run cannot pass a patch gate:");
                 // Each blocker is a reason.
                 reasons.iter().for_each(|reason| eprintln!("  {reason}"));
-                print!("{}", render_patch(&patch, &base, None, false));
+                print!("{}", render_patch(&patch, &[], &base, None, false));
             }
             return Ok(2);
         }
@@ -1810,6 +1814,7 @@ fn coverage_patch_command(arguments: &[String]) -> ExitCode {
         let changed = changed_lines_against(&root, &base, &view)?;
         let patch = supercov_engine::patch_view::build(&view, &changed);
         let passed = floor.is_none_or(|ppm| patch.is_empty() || patch.meets(ppm));
+        let needs = changed_line_needs(&root, &patch, &filter_arguments)?;
         if json {
             print!(
                 "{}",
@@ -1819,13 +1824,14 @@ fn coverage_patch_command(arguments: &[String]) -> ExitCode {
                         "result": if passed { "pass" } else { "fail" },
                         "base": base,
                         "patch": patch,
+                        "needs": needs,
                     }),
                     None,
                 )
                 .map_err(|error| format!("response exceeds {} bytes", error.max_bytes))?
             );
         } else {
-            print!("{}", render_patch(&patch, &base, floor, passed));
+            print!("{}", render_patch(&patch, &needs, &base, floor, passed));
         }
         if annotate {
             // A workflow reads a file's name from the top of the repository.
@@ -1890,8 +1896,103 @@ fn uncounted_note(view: &supercov_engine::run_view::RunView) -> String {
     )
 }
 
+/// A changed line a test has yet to run, or run all of: what `runs <id>
+/// file` says of it, for a reader (an agent, a pull request's comment) to
+/// write the test from.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangedLineNeed {
+    file: String,
+    line: usize,
+    /// `missing`: no test ran it; `part`: a test ran it, not all of it.
+    state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    /// On a line a test ran: what no test did there, a branch never taken,
+    /// a condition that never decided. A line no test ran needs only that.
+    needs: Vec<String>,
+}
+
+/// Each changed line with something left for a test, read from the files'
+/// detail as `runs <id> file` reads it, under the same test filter. A line
+/// whose only gap is outside measurement needs no test, so is left out. The
+/// source is the changed line as the checkout has it: what a gap quotes is
+/// the expression it sits on.
+fn changed_line_needs(
+    root: &Path,
+    patch: &supercov_engine::patch_view::PatchView,
+    filter_arguments: &[String],
+) -> Result<Vec<ChangedLineNeed>, String> {
+    let files = patch
+        .files
+        .iter()
+        .filter(|file| !file.executable.is_empty())
+        .collect::<Vec<_>>();
+    let names = files
+        .iter()
+        .map(|file| file.file.clone())
+        .collect::<Vec<_>>();
+    let details = gaps_export::file_details(root, &patch.run, &names, filter_arguments)?;
+    Ok(files
+        .into_iter()
+        .zip(details)
+        .flat_map(|(file, detail)| {
+            let text = fs::read_to_string(root.join(&file.file)).unwrap_or_default();
+            let lines = text.lines().collect::<Vec<_>>();
+            detail
+                .gap_lines
+                .into_iter()
+                .filter(|gap| file.executable.contains(&gap.line))
+                .map(|gap| ChangedLineNeed {
+                    file: file.file.clone(),
+                    line: gap.line,
+                    needs: if gap.state == "missing" {
+                        Vec::new()
+                    } else {
+                        human_query::file_gap_needs(&gap.state, &gap.obligations)
+                    },
+                    source: lines
+                        .get(gap.line - 1)
+                        .map(|line| line.trim().to_owned())
+                        .filter(|line| !line.is_empty())
+                        .or(gap.source),
+                    state: gap.state,
+                })
+                // A line that ran, and whose only gap is outside measurement,
+                // leaves nothing for a test to do.
+                .filter(|need| need.state == "missing" || !need.needs.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .collect())
+}
+
+fn render_needs(needs: &[ChangedLineNeed]) -> String {
+    let listed = needs
+        .iter()
+        .map(|need| {
+            let state = if need.state == "missing" {
+                "not run    "
+            } else {
+                "partly run "
+            };
+            let source = need.source.as_deref().unwrap_or("(source unavailable)");
+            let below = need
+                .needs
+                .iter()
+                .map(|each| format!("      {each}\n"))
+                .collect::<String>();
+            format!("  {}:{}  {state}  {source}\n{below}", need.file, need.line)
+        })
+        .collect::<String>();
+    if listed.is_empty() {
+        return listed;
+    }
+    format!("\nWhat a test still needs on the changed lines:\n{listed}")
+}
+
 fn render_patch(
     patch: &supercov_engine::patch_view::PatchView,
+    needs: &[ChangedLineNeed],
     base: &str,
     floor: Option<u64>,
     passed: bool,
@@ -1928,6 +2029,7 @@ fn render_patch(
             .iter()
             .for_each(|file| out.push_str(&format!("    {file}\n")));
     }
+    out.push_str(&render_needs(needs));
     match (floor, passed) {
         (Some(ppm), false) => out.push_str(&format!("\nFAIL: below {}\n", render_floor(ppm))),
         (Some(ppm), true) if patch.is_empty() => out.push_str(&format!(

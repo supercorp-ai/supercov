@@ -690,7 +690,7 @@ fn render_needed_obligation(obligation: &CoverageFileObligation) -> String {
     }
 }
 
-fn file_gap_needs<'a>(
+pub(crate) fn file_gap_needs<'a>(
     state: &str,
     obligations: impl IntoIterator<Item = &'a CoverageFileObligation>,
 ) -> Vec<String> {

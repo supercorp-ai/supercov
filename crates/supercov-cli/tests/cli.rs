@@ -371,6 +371,127 @@ fn a_failing_suite_keeps_its_exit_status_and_cannot_pass_a_gate() {
     assert_eq!(failed["ok"], true, "{failed}");
 }
 
+/// A patch says what a test still needs on each changed line, as `file`
+/// says it: a line no test ran, and a line a test ran without taking its
+/// other way, with the outcomes and conditions never seen. `--json` gives
+/// them as `needs`, under the same test filter as the rest.
+#[test]
+fn patch_says_what_a_test_still_needs_on_each_changed_line() {
+    let project = Project::cart("patch-needs");
+    project.edit(
+        "src/cart.js",
+        "  if (express || sum < 50) {\n    return express ? 15 : 5;",
+        "  if (express || sum < 40) {\n    return express ? 16 : 5;",
+    );
+    project.measure(&[]);
+    let text = project
+        .supercov(&["runs", "patch", "--base", "HEAD"])
+        .succeeds();
+    contains_all(
+        &text,
+        &[
+            "What a test still needs on the changed lines:",
+            "  src/cart.js:13  partly run   if (express || sum < 40) {\n      decision never true\n",
+            "  src/cart.js:14  not run      return express ? 16 : 5;\n",
+        ],
+    );
+    let json = project
+        .supercov(&[
+            "runs",
+            "patch",
+            "--base",
+            "HEAD",
+            "--json",
+            "--test-file",
+            "test/cart.test.js",
+        ])
+        .json();
+    let needs = json["data"]["needs"].as_array().unwrap();
+    assert_eq!(needs.len(), 2, "{json}");
+    assert_eq!(needs[0]["file"], "src/cart.js");
+    assert_eq!(needs[0]["line"], 13);
+    assert_eq!(needs[0]["state"], "part");
+    assert!(
+        needs[0]["needs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|need| need == "decision never true"),
+        "{json}"
+    );
+    assert_eq!(needs[1]["line"], 14);
+    assert_eq!(needs[1]["state"], "missing");
+    assert_eq!(needs[0]["source"], "if (express || sum < 40) {");
+    assert_eq!(needs[1]["source"], "return express ? 16 : 5;");
+    // A line no test ran needs only that: what is inside it follows.
+    assert_eq!(needs[1]["needs"], serde_json::json!([]), "{json}");
+
+    // A change every test runs all of leaves nothing to say.
+    project.git(&["checkout", "--", "src/cart.js"]);
+    project.edit("src/cart.js", "  let sum = 0;", "  let sum = 0 * 1;");
+    project.measure(&[]);
+    let covered = project
+        .supercov(&["runs", "patch", "--base", "HEAD"])
+        .succeeds();
+    assert!(!covered.contains("What a test still needs"), "{covered}");
+    let covered = project
+        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
+        .json();
+    assert_eq!(covered["data"]["needs"], serde_json::json!([]), "{covered}");
+}
+
+/// A line whose only gap is code outside measurement needs no test, so a
+/// patch through it lists nothing; and where the run cannot be read again
+/// for the files' detail, the patch is refused, saying so.
+#[test]
+fn a_patch_leaves_out_what_cannot_be_measured_and_refuses_unread_detail() {
+    let project = Project::empty("patch-limited");
+    project.write("package.json", r#"{ "name": "limited" }"#);
+    project.write(
+        "src/scoped.js",
+        "const scope = { value: 7 };\nfunction sloppy() {\n  with (scope) {\n    return value;\n  }\n}\nfunction sum(a, b) {\n  return a + b;\n}\nmodule.exports = { sloppy, sum };\n",
+    );
+    project.write(
+        "test/scoped.test.js",
+        "const test = require(\"node:test\");\nconst assert = require(\"node:assert/strict\");\nconst { sloppy, sum } = require(\"../src/scoped.js\");\ntest(\"sloppy reads the scope\", () => assert.equal(sloppy(), 7));\ntest(\"sum adds\", () => assert.equal(sum(1, 2), 3));\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("scoped");
+    project.edit("src/scoped.js", "  return a + b;", "  return b + a;");
+    // The line whose body is outside measurement changes too.
+    project.edit(
+        "src/scoped.js",
+        "  with (scope) {",
+        "  with (scope) { // the scope",
+    );
+    project.measure(&[]);
+    let patch = project
+        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
+        .json();
+    // Both changed lines ran; the one whose body is outside measurement
+    // leaves nothing for a test.
+    assert_eq!(patch["data"]["patch"]["covered"], 2, "{patch}");
+    assert_eq!(
+        patch["data"]["patch"]["files"][0]["executable"],
+        serde_json::json!([3, 8]),
+        "{patch}"
+    );
+    assert_eq!(patch["data"]["needs"], serde_json::json!([]), "{patch}");
+
+    // The runs are listed once for the patch and again for the detail.
+    let refused = project
+        .supercov_with(
+            &["runs", "patch", "--base", "HEAD"],
+            &[(
+                "SUPERCOV_TEST_FAULT",
+                "fs.read_dir#run-store.discover-runs@2",
+            )],
+        )
+        .exits(2);
+    assert!(refused.contains("[supercov]"), "{refused}");
+    assert!(!refused.contains("What a test still needs"), "{refused}");
+}
+
 #[test]
 fn patch_judges_only_the_lines_a_change_touches() {
     let project = Project::cart("patch");
