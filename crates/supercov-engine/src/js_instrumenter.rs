@@ -13210,6 +13210,37 @@ pub(crate) mod tests {
         }
     }
 
+    /// Supercov's code around the author's expressions is printed as the
+    /// generator prints the program: an optional access Supercov spelled out
+    /// keeps its `?.`, and an author's function in an argument slot gets no
+    /// parens of Supercov's (the printer keeps them, as a hint that it is
+    /// called at once). A sequence in such a slot keeps its own.
+    #[test]
+    fn supercovs_code_around_the_authors_expressions_is_the_generators_program() {
+        for (file, source) in [
+            (
+                "src/chain.js",
+                "export function g(o) {\n  return o?.a?.b ?? o?.c?.(1) ?? o?.[\"d\"]?.e;\n}\n",
+            ),
+            (
+                "src/assign.js",
+                "export function f(named, x) {\n  named &&= function () { return x; };\n  named ||= (function () { return 1; });\n  named ??= [function () {}, () => x];\n  return named;\n}\n",
+            ),
+            (
+                "src/sequence.js",
+                "export function s(a, b) {\n  a(), b();\n  for (let i = 0, j = 1; i < 2; i++, j++) a(i, j);\n  const v = (a(), b());\n  return v || (a(), b());\n}\n",
+            ),
+        ] {
+            let (output, pieces) = reconciled(source, file);
+            assert_eq!(
+                crate::js_reconcile::authored_text(source, &pieces),
+                source,
+                "{file}\n{}",
+                output.code
+            );
+        }
+    }
+
     /// Shapes the instrumenter has to place probes around: each
     /// instruments (output that does not parse is an error), and a test
     /// file's assertions are counted through every way of importing them.

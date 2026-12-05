@@ -595,7 +595,7 @@ impl<'a> Printer<'a, '_> {
                     if position > 0 {
                         lit(&mut out, ",");
                     }
-                    out.extend(self.expression(expression, true)?);
+                    out.extend(self.expression(expression, false)?);
                 }
                 lit(&mut out, ")");
             }
@@ -603,7 +603,7 @@ impl<'a> Printer<'a, '_> {
                 lit(&mut out, "(");
                 out.extend(self.target(&assignment.left)?);
                 lit(&mut out, assignment.operator.as_str());
-                out.extend(self.expression(&assignment.right, true)?);
+                out.extend(self.expression(&assignment.right, false)?);
                 lit(&mut out, ")");
             }
             AstKind::LogicalExpression(logical) => {
@@ -638,9 +638,9 @@ impl<'a> Printer<'a, '_> {
                 lit(&mut out, "(");
                 out.extend(self.expression(&conditional.test, true)?);
                 lit(&mut out, "?");
-                out.extend(self.expression(&conditional.consequent, true)?);
+                out.extend(self.expression(&conditional.consequent, false)?);
                 lit(&mut out, ":");
-                out.extend(self.expression(&conditional.alternate, true)?);
+                out.extend(self.expression(&conditional.alternate, false)?);
                 lit(&mut out, ")");
             }
             AstKind::CallExpression(call) => {
@@ -666,9 +666,9 @@ impl<'a> Printer<'a, '_> {
                     match argument {
                         Argument::SpreadElement(spread) => {
                             lit(&mut out, "...");
-                            out.extend(self.expression(&spread.argument, true)?);
+                            out.extend(self.expression(&spread.argument, false)?);
                         }
-                        argument => out.extend(self.expression(argument.to_expression(), true)?),
+                        argument => out.extend(self.expression(argument.to_expression(), false)?),
                     }
                 }
                 lit(&mut out, ")");
@@ -684,9 +684,9 @@ impl<'a> Printer<'a, '_> {
                     match argument {
                         Argument::SpreadElement(spread) => {
                             lit(&mut out, "...");
-                            out.extend(self.expression(&spread.argument, true)?);
+                            out.extend(self.expression(&spread.argument, false)?);
                         }
-                        argument => out.extend(self.expression(argument.to_expression(), true)?),
+                        argument => out.extend(self.expression(argument.to_expression(), false)?),
                     }
                 }
                 lit(&mut out, ")");
@@ -700,10 +700,10 @@ impl<'a> Printer<'a, '_> {
                     match element {
                         ArrayExpressionElement::SpreadElement(spread) => {
                             lit(&mut out, "...");
-                            out.extend(self.expression(&spread.argument, true)?);
+                            out.extend(self.expression(&spread.argument, false)?);
                         }
                         ArrayExpressionElement::Elision(_) => {}
-                        element => out.extend(self.expression(element.to_expression(), true)?),
+                        element => out.extend(self.expression(element.to_expression(), false)?),
                     }
                 }
                 if matches!(
@@ -818,12 +818,12 @@ impl<'a> Printer<'a, '_> {
             }
             AstKind::StaticMemberExpression(member) => {
                 out.extend(self.member_object(&member.object)?);
-                lit(&mut out, ".");
+                lit(&mut out, if member.optional { "?." } else { "." });
                 lit(&mut out, member.property.name.as_str());
             }
             AstKind::ComputedMemberExpression(member) => {
                 out.extend(self.member_object(&member.object)?);
-                lit(&mut out, "[");
+                lit(&mut out, if member.optional { "?.[" } else { "[" });
                 out.extend(self.expression(&member.expression, false)?);
                 lit(&mut out, "]");
             }
@@ -863,7 +863,7 @@ impl<'a> Printer<'a, '_> {
                         }
                         ObjectPropertyKind::SpreadProperty(spread) => {
                             lit(&mut out, "...");
-                            out.extend(self.expression(&spread.argument, true)?);
+                            out.extend(self.expression(&spread.argument, false)?);
                         }
                     }
                 }
@@ -900,7 +900,7 @@ impl<'a> Printer<'a, '_> {
                     out.extend(self.expression(&property.value, false)?);
                 } else if !property.shorthand {
                     lit(&mut out, ":");
-                    out.extend(self.expression(&property.value, true)?);
+                    out.extend(self.expression(&property.value, false)?);
                 }
             }
             AstKind::ImportSpecifier(specifier) => {
@@ -928,7 +928,7 @@ impl<'a> Printer<'a, '_> {
                 out.extend(self.emit(self.node_of(declarator.id.address())?)?);
                 if let Some(init) = &declarator.init {
                     lit(&mut out, "=");
-                    out.extend(self.expression(init, true)?);
+                    out.extend(self.expression(init, false)?);
                 }
             }
             kind => {
@@ -1000,6 +1000,10 @@ impl<'a> Printer<'a, '_> {
 
     /// An expression in a slot of Supercov's: the author's, when it is not
     /// one that binds tighter than any operator, keeps its meaning in parens.
+    /// A slot that takes any assignment expression (an argument, an element,
+    /// a sequence item, a right side) passes `operand: false`: parens there
+    /// were the author's to write, and around a function the printer keeps
+    /// them, as a hint that it is called at once.
     fn expression(
         &self,
         expression: &Expression<'a>,
@@ -1026,7 +1030,11 @@ impl<'a> Printer<'a, '_> {
                 | Expression::ArrayExpression(_)
                 | Expression::Super(_)
         );
-        if operand && self.nodes[index].original && !tight {
+        // A sequence is the one expression a slot for any assignment
+        // expression cannot hold without parens: its commas would read as
+        // the slot's own.
+        let sequence = matches!(expression, Expression::SequenceExpression(_));
+        if (operand || sequence) && self.nodes[index].original && !tight {
             let mut wrapped = vec![Piece::Inserted("(".into())];
             wrapped.extend(pieces);
             wrapped.push(Piece::Inserted(")".into()));
@@ -1133,7 +1141,8 @@ impl<'a> Printer<'a, '_> {
             AstKind::ThisExpression(_) => "this".to_string(),
             AstKind::SpreadElement(node) => printed(|p| node.print(p, ctx)),
             AstKind::ObjectProperty(node) => printed(|p| node.print(p, ctx)),
-            AstKind::TSTypeAnnotation(node) => printed(|p| node.print(p, ctx)),
+            // The printer leaves an annotation's colon to its parent.
+            AstKind::TSTypeAnnotation(node) => format!(":{}", printed(|p| node.print(p, ctx))),
             AstKind::FormalParameters(node) => format!("({})", printed(|p| node.print(p, ctx))),
             AstKind::FunctionBody(node) => printed(|p| node.print(p, ctx)),
             AstKind::BindingIdentifier(node) => node.name.to_string(),
