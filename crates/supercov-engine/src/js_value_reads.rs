@@ -516,7 +516,7 @@ pub(crate) fn analyze(
 /// every other pass: whatever they placed inside it stays inside it.
 pub(crate) struct ReadTransformer<'a, 'n> {
     pub ast: AstBuilder<'a>,
-    /// The file's probe binding (`__supercovFile`).
+    /// The file's probe binding (`__scF`).
     pub file: String,
     /// The helper's local name, named where a literal or an await is.
     pub helper: &'n mut dyn FnMut(&'static str) -> String,
@@ -614,7 +614,7 @@ pub(crate) fn awaits_at_top_level(program: &Program<'_>) -> bool {
 /// `for await` body.
 pub(crate) struct ResumeTransformer<'a, 'n> {
     pub ast: AstBuilder<'a>,
-    /// The file's probe binding (`__supercovFile`).
+    /// The file's probe binding (`__scF`).
     pub file: String,
     pub helper: &'n mut dyn FnMut(&'static str) -> String,
 }
@@ -1105,8 +1105,7 @@ mod tests {
         let source = "const config = await load();\nfor await (const part of parts()) use(part);\nfor (const part of parts()) use(part);\nexport async function later() {\n  return await load();\n}\nconst arrow = async () => await load();\nclass Later {\n  async m() {\n    await load();\n  }\n}\n";
         let output = instrumented(source, "src/top.ts", true);
         assert!(
-            output.code.contains("ResumeV2")
-                && output.code.contains("(__supercovFile7, await load())"),
+            output.code.contains("ResumeV2") && output.code.contains("(__scF7, await load())"),
             "{}",
             output.code
         );
