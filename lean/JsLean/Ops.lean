@@ -1,4 +1,4 @@
-import JsLean.Builtins
+import JsLean.Methods
 /-! # The operator and helper names the translator emits -/
 namespace JsLean
 

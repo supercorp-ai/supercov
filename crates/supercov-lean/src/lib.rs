@@ -661,7 +661,11 @@ impl<'s> Ctx<'s> {
                 }
             }
             Expression::AwaitExpression(_) => return refuse("await"),
-            Expression::RegExpLiteral(_) => return refuse("regex literal"),
+            Expression::RegExpLiteral(r) => format!(
+                "(regexNew {} {})",
+                lean_str(r.regex.pattern.text.as_str()),
+                lean_str(&r.regex.flags.to_string())
+            ),
             Expression::ClassExpression(_) => return refuse("class"),
             Expression::UpdateExpression(_) => return refuse("++/-- inside an expression"),
             Expression::TaggedTemplateExpression(_) => return refuse("tagged template"),

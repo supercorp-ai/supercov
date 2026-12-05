@@ -61,6 +61,8 @@ inductive Kind where
   | cell
   | map (entries : Array (Val × Val))
   | set (entries : Array Val)
+  /-- A regular expression: its source and flags (`lastIndex` is an own property). -/
+  | regex (source : String) (flags : String)
   deriving Inhabited, Repr
 
 structure Obj where

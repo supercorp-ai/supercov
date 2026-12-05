@@ -385,8 +385,8 @@ def setMethod (a : Ref) (o : Obj) (es : Array Val) (m : String) (args : Array Va
   | "values" | "keys" => newArray es
   | _ => unsup s!"Set.prototype.{m}"
 
-/-- `recv.m(...args)`. -/
-def callMethod (d : Dispatch) (recv : Val) (m : String) (args : Array Val) : JS Val := do
+/-- `recv.m(...args)` for everything except regular expressions (see `JsLean.Methods`). -/
+def callMethodBase (d : Dispatch) (recv : Val) (m : String) (args : Array Val) : JS Val := do
   match recv with
   | .str s => strMethod s m args
   | .ref a =>
