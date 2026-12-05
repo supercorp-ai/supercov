@@ -1603,19 +1603,43 @@ fn generate_output(
             Err(unsupported) => Err(unsupported.0.clone()),
         });
     });
+    let report = std::env::var_os("SUPERCOV_RECONCILE_REPORT_FILE");
     match reconciled {
         Ok(reconciled) => {
+            record_reconcile_outcome(report.as_deref(), file, None);
             let map = crate::js_reconcile::identity_map(source, &reconciled.pieces, file);
             let map = serde_json::from_str(&map.to_json_string()).expect("a source map serializes");
             Ok((reconciled.code, Some(map)))
         }
         Err(crate::js_reconcile::Unsupported(reason)) => {
+            record_reconcile_outcome(report.as_deref(), file, Some(&reason));
             if std::env::var_os("SUPERCOV_RECONCILE_REPORT").is_some() {
                 eprintln!("[supercov] {file}: printed by the code generator: {reason}");
             }
             Ok((generated, map))
         }
     }
+}
+
+/// One line per instrumented file, where `SUPERCOV_RECONCILE_REPORT_FILE`
+/// names a file: `reconciled\t<file>`, or `generator\t<file>\t<reason>` for a
+/// copy the code generator printed. CI sums them over every process a job
+/// runs (`scripts/reconcile-report.mjs`); a line is one append, so processes
+/// writing at once do not interleave. Nothing is recorded where it cannot be.
+fn record_reconcile_outcome(report: Option<&std::ffi::OsStr>, file: &str, reason: Option<&str>) {
+    let Some(report) = report else {
+        return;
+    };
+    let clean = |text: &str| text.replace(['\t', '\n'], " ");
+    let line = match reason {
+        Some(reason) => format!("generator\t{}\t{}\n", clean(file), clean(reason)),
+        None => format!("reconciled\t{}\n", clean(file)),
+    };
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(report)
+        .and_then(|mut out| std::io::Write::write_all(&mut out, line.as_bytes()));
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18463,6 +18487,40 @@ export function shapes(n: number): unknown {
         assert!(strong_mode(strong_mode_code(Some(true)), || None));
         assert!(strong_mode(strong_mode_code(None), on));
         assert!(!strong_mode(strong_mode_code(None), || None));
+    }
+
+    /// Each instrumented file is one line of the reconcile report, a
+    /// reason's tabs and newlines made spaces; with no report named, or one
+    /// that cannot be opened, nothing is written and nothing fails.
+    #[test]
+    fn the_reconcile_report_has_a_line_per_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "supercov-reconcile-report-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let report = directory.join("report.tsv");
+        record_reconcile_outcome(Some(report.as_os_str()), "src/a.js", None);
+        record_reconcile_outcome(
+            Some(report.as_os_str()),
+            "src/b.ts",
+            Some("a\treason\nsplit"),
+        );
+        record_reconcile_outcome(None, "src/c.js", None);
+        record_reconcile_outcome(
+            Some(directory.join("missing/report.tsv").as_os_str()),
+            "src/d.js",
+            None,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&report).unwrap(),
+            "reconciled\tsrc/a.js\ngenerator\tsrc/b.ts\ta reason split\n"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// `SUPERCOV_STRONG_FILES` names a JSON list of paths; a missing file
