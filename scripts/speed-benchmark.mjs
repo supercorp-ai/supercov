@@ -273,11 +273,33 @@ export default {
       project,
       description: 'the Vite build once',
       outputs: ['excalidraw-app/build'],
-      suites: [
-        { name: 'unit', command: ['npx', 'vitest', 'run'], mayFail: true },
-        // A build runs no test: Supercov publishes no run of its own for it.
-        { name: 'build', command: ['npx', '-y', 'yarn@1.22.22', '--cwd', 'excalidraw-app', 'build:app:docker'], build: true },
-      ],
+      suites: process.env.SPEED_TSC === '1'
+        ? [{
+          // Diagnostic: the type check the build's checker starts (`tsc
+          // --noEmit` from excalidraw-app), alone, with tsc's own
+          // instructions counted apart. A variant named *-nocache,
+          // *-nodirect, *-bare or *-nopreload runs it with Supercov's compile
+          // cache, eager runtime import, both, or its whole preload taken out.
+          name: 'tsc',
+          build: true,
+          mayFail: true,
+          command: ['sh', '-c', [
+            'case "$SPEED_VARIANT" in',
+            '  *-nocache) unset SUPERCOV_COMPILE_CACHE ;;',
+            '  *-nodirect) unset SUPERCOV_DIRECT_INSTRUMENTATION ;;',
+            '  *-bare) unset SUPERCOV_COMPILE_CACHE SUPERCOV_DIRECT_INSTRUMENTATION ;;',
+            '  *-nopreload) unset NODE_OPTIONS ;;',
+            'esac',
+            'cd excalidraw-app',
+            'if [ -n "$SPEED_PERF" ] && "$SPEED_PERF" stat -e instructions:u -x , -o /dev/null -- true 2>/dev/null; then exec "$SPEED_PERF" stat -e instructions:u -x , -o "$SPEED_OUTPUT_DIR/tsc-$SPEED_LABEL.csv" -- ../node_modules/.bin/tsc --noEmit --extendedDiagnostics --listFiles; fi',
+            'exec ../node_modules/.bin/tsc --noEmit --extendedDiagnostics --listFiles',
+          ].join('\n')],
+        }]
+        : [
+          { name: 'unit', command: ['npx', 'vitest', 'run'], mayFail: true },
+          // A build runs no test: Supercov publishes no run of its own for it.
+          { name: 'build', command: ['npx', '-y', 'yarn@1.22.22', '--cwd', 'excalidraw-app', 'build:app:docker'], build: true },
+        ],
       reset() {},
     };
   },
@@ -381,7 +403,7 @@ function suiteRun(round, variant, suite, binary) {
   const transformCache = join(output, 'transform-cache');
   rmSync(transformCache, { recursive: true, force: true });
   // Supercov's copy is kept, for the traces of the tests that failed in it.
-  const env = { PLAYWRIGHT_JSON_OUTPUT_NAME: report, SUPERCOV_KEEP_WORKSPACE: '1', PWTEST_CACHE_DIR: transformCache };
+  const env = { PLAYWRIGHT_JSON_OUTPUT_NAME: report, SUPERCOV_KEEP_WORKSPACE: '1', PWTEST_CACHE_DIR: transformCache, SPEED_VARIANT: variant, SPEED_LABEL: `${round}-${variant}-${suite.name}`, SPEED_OUTPUT_DIR: output };
   const [plainCommand, ...plainArgs] = binary
     ? [binary, '--', ...suite.command]
     : suite.command;

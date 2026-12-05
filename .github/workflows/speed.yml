@@ -65,51 +65,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - app: bulletproof
-            label: bulletproof
-            node: 22
-            rounds: 3
-            diagnose: 1
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
-          # 170 Playwright tests on one worker, base against new on one runner
-          # (a Supercov without f8f3d872 could not build it, so it measured
-          # new alone until every base had it). Three rounds for the ratio,
-          # and the diagnostic pass on another runner beside it.
-          - app: rallly
-            label: rallly
-            node: 24
-            rounds: 3
-            diagnose: 0
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
-          # The same on a second runner: runners differ, and the ratio with
-          # them, by more than a change of a few seconds moves it.
-          - app: rallly
-            label: rallly-second
-            node: 24
-            rounds: 3
-            diagnose: 0
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
-          # A large Vite app: its Vitest suite and its production build.
-          # Without the profiler: profiled, its unit suite starved the runner
-          # until GitHub stopped it, 280 s into the first round, on three runs
-          # of 2026-12-04. Bulletproof and Rallly still profile.
-          # Without answers: comparing them listed every mutant, file and
-          # record of the run, which outgrew the runner's 16 GB on a run this
-          # large (killed, exit 143, on every run of 2026-12-04). Bulletproof
-          # and Rallly compare theirs.
+          # Diagnostic (diag/tsc-in-build): the type check Excalidraw's build
+          # starts, alone, with Supercov's pieces taken out one at a time.
           - app: excalidraw
-            label: excalidraw
+            label: excalidraw-tsc
             node: 22
-            rounds: 3
+            rounds: 2
             diagnose: 0
             answers: 0
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
-          - app: rallly
-            label: rallly-diagnose
-            node: 24
-            rounds: 1
-            diagnose: 1
-            binaries: new=binaries/supercov-new/supercov
+            tsc: 1
+            binaries: new=binaries/supercov-new/supercov,new-nopreload=binaries/supercov-new/supercov
     # Rallly's tests reach Postgres and Mailpit where its .env.test says.
     services:
       postgres:
@@ -184,6 +149,7 @@ jobs:
           SPEED_OUTPUT: ${{ runner.temp }}/speed
           SPEED_DIAGNOSE: ${{ matrix.diagnose }}
           SPEED_ANSWERS: ${{ matrix.answers }}
+          SPEED_TSC: ${{ matrix.tsc }}
         run: node scripts/speed-benchmark.mjs
       - if: always()
         uses: actions/upload-artifact@v4
@@ -191,6 +157,7 @@ jobs:
           name: speed-${{ matrix.label }}
           path: |
             ${{ runner.temp }}/speed/samples.jsonl
+            ${{ runner.temp }}/speed/tsc-*.csv
             ${{ runner.temp }}/speed/summary.md
             ${{ runner.temp }}/speed/report-*.json
             ${{ runner.temp }}/speed/bundles.txt
