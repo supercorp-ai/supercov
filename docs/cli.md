@@ -683,7 +683,6 @@ outcomes, conditions and functions no test reached there:
 What a test still needs on the changed lines:
   src/cart.js:13  partly run   if (express || sum < 40) {
       decision never true
-      `express` was never true; needs `express` true, decision true
   src/cart.js:14  not run      return express ? 16 : 5;
 ```
 
