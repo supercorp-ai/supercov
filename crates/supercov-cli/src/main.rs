@@ -2693,6 +2693,9 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
         strong: None,
     };
     let mut diagnostics = supercov_engine::fault::diagnostics();
+    // The command exits once its run is published: what the run is done with
+    // is freed by the exit.
+    supercov_engine::threads::ends_after_this();
     let result = supercov_engine::javascript_run::run_direct_javascript(&request, &mut diagnostics);
     finish_trash_sweep(&root);
     match result {

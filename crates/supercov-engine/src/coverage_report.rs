@@ -4155,7 +4155,7 @@ fn finish_archive_analysis(
     // Every test's records, gigabytes of small allocations on a large run:
     // the views hold what they need, and freeing the rest is nobody's wait.
     // It took 2 to 5 s of a 1,100-test run's re-index.
-    std::thread::spawn(move || drop(normalized));
+    crate::threads::release(normalized);
     report
 }
 

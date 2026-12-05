@@ -36,6 +36,8 @@ fn main() {
         .join(".supercov/work")
         .join(&metadata.id)
         .join("evidence.raw.gz");
+    // As `supercov run` does: the process exits once the run is published.
+    supercov_engine::threads::ends_after_this();
     for _ in 0..times {
         let _ = std::fs::remove_dir_all(&destination);
         let _ = std::fs::remove_dir_all(root.join(".supercov/work"));

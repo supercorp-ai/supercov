@@ -1,4 +1,31 @@
-//! What a joined thread hands back when it panicked.
+//! What a joined thread hands back when it panicked, and work spread over
+//! the machine's cores or left to another thread.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set once a process will end after the work in hand: what it releases
+/// then is left to the exit, which frees all of it at once.
+static ENDS_AFTER: AtomicBool = AtomicBool::new(false);
+
+/// This process ends after the work in hand (a `supercov run` that exits once
+/// its run is published): what [`release`] is given from now on is not freed
+/// one allocation at a time, beside the work, but by the exit.
+pub fn ends_after_this() {
+    ENDS_AFTER.store(true, Ordering::Relaxed);
+}
+
+/// `value`, gigabytes of small allocations on a large run, freed on a thread
+/// of its own, so that freeing it is nobody's wait -- or, in a process that
+/// ends after the work in hand ([`ends_after_this`]), not freed at all: the
+/// exit frees it, and freeing it beside publication was seconds of a core a
+/// large run's publication shared.
+pub(crate) fn release<T: Send + 'static>(value: T) {
+    if ENDS_AFTER.load(Ordering::Relaxed) {
+        std::mem::forget(value);
+    } else {
+        std::thread::spawn(move || drop(value));
+    }
+}
 
 /// A joined thread's panic, raised again in the thread that joined it, as
 /// it was: `handle.join().unwrap_or_else(threads::rethrow)`.

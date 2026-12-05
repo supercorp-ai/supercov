@@ -1725,7 +1725,7 @@ fn run_javascript(
         let raw = crate::evidence_archive::write_canonical_archive(&entries, &archive_path);
         (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
     });
-    std::thread::spawn(move || drop(entries));
+    crate::threads::release(entries);
     let raw = raw.map_err(|error| error.to_string())?;
     // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-3
     remove_stored_tree_deferred(&root, &workspace.join(".supercov/evidence"))

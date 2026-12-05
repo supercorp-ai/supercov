@@ -1215,7 +1215,7 @@ pub(crate) fn publish_run_with_fault(
     // gigabytes of small allocations on a large run, and freeing them is
     // nobody's wait.
     if let Some(report) = analysed {
-        std::thread::spawn(move || drop(report));
+        crate::threads::release(report);
     }
     if let Err(reason) = prepared {
         let _ = remove_stored_tree_deferred(root, &staging);
