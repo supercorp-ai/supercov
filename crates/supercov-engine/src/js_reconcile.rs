@@ -1410,7 +1410,27 @@ pub(crate) fn reconcile(
     if (span.end as usize) < source.len() {
         pieces.push(Piece::Source(span.end, source.len() as u32));
     }
-    let pieces = merge(pieces);
+    let mut pieces = merge(pieces);
+    // A statement of Supercov's that would begin a line begins one column in:
+    // the space before it carries the mapping a tool needs to tell where it
+    // starts (see `identity_map`).
+    let mut line_start = true;
+    for piece in &mut pieces {
+        match piece {
+            Piece::Source(start, end) => {
+                if start < end {
+                    line_start = source[..*end as usize].ends_with('\n');
+                }
+            }
+            Piece::Inserted(text) => line_start &= text.is_empty(),
+            Piece::Statement(text) => {
+                if line_start {
+                    text.insert(0, ' ');
+                }
+                line_start = false;
+            }
+        }
+    }
     let mut code = String::new();
     for piece in &pieces {
         match piece {
@@ -1536,18 +1556,48 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
     for (index, piece) in pieces.iter().enumerate() {
         match piece {
             Piece::Inserted(text) => {
-                let opens = !text.trim_end().ends_with([';', ')', ']', '}']);
+                let units: Vec<char> = text.chars().collect();
+                let closing = units
+                    .iter()
+                    .take_while(|unit| matches!(unit, ')' | ']' | '}' | ';' | ',' | ' '))
+                    .count();
+                let tail = units
+                    .iter()
+                    .rposition(|unit| *unit == ';')
+                    .map_or(closing, |at| (at + 1).max(closing));
+                let statements = units[closing..]
+                    .iter()
+                    .position(|unit| matches!(unit, ';' | '{' | '}'))
+                    .map_or(units.len(), |at| closing + at + 1);
+                let wrapper = text[units[..tail]
+                    .iter()
+                    .map(|unit| unit.len_utf8())
+                    .sum::<usize>()..]
+                    .starts_with("try");
+                let opens = !text.trim_end().ends_with([';', ')', ']', '}']) && !wrapper;
                 let next = pieces[index + 1..]
                     .iter()
                     .find_map(|piece| match piece {
-                        Piece::Source(start, _) => Some(source_lines.position(source, *start)),
+                        Piece::Source(start, _) => Some(*start),
                         _ => None,
                     })
-                    .filter(|_| opens);
-                let mut opened = false;
-                for unit in text.chars() {
-                    if !opened && !matches!(unit, ')' | ']' | '}' | ';' | ',' | ' ') {
-                        opened = true;
+                    .filter(|start| {
+                        opens
+                            && !source[*start as usize..]
+                                .starts_with(|unit: char| unit.is_whitespace())
+                    })
+                    .map(|start| source_lines.position(source, start));
+                let mut previous_word = false;
+                for (at, unit) in units.iter().enumerate() {
+                    let word = unit.is_alphanumeric() || *unit == '_' || *unit == '$';
+                    let begins =
+                        at == statements || at > 0 && matches!(units[at - 1], ';' | '{' | '}');
+                    if at >= statements && at < tail && begins && !unit.is_whitespace() {
+                        open_statement(&mut tokens, line, column, last);
+                    } else if at >= statements && at < tail && (!word || !previous_word) {
+                        tokens.push(supercovs_token(line, column, *unit, last));
+                    }
+                    if at == tail {
                         if let Some((source_line, source_column)) = next {
                             tokens.push(oxc_sourcemap::Token::new(
                                 line,
@@ -1557,14 +1607,18 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                                 Some(0),
                                 None,
                             ));
+                        } else if tail > closing || wrapper {
+                            open_statement(&mut tokens, line, column, last);
                         }
                     }
+                    previous_word = word;
                     column += unit.len_utf16() as u32;
                 }
             }
             Piece::Statement(text) => {
                 let mut previous_word = false;
                 let count = text.chars().count();
+                let leading = text.chars().take_while(|unit| *unit == ' ').count();
                 for (at, unit) in text.chars().enumerate() {
                     let word = unit.is_alphanumeric() || unit == '_' || unit == '$';
                     if at + 1 == count {
@@ -1580,8 +1634,10 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                         } else {
                             tokens.push(oxc_sourcemap::Token::new(line, column, 0, 0, None, None));
                         }
-                    } else if !word || !previous_word {
-                        tokens.push(oxc_sourcemap::Token::new(line, column, 0, 0, None, None));
+                    } else if at == leading && !after_no_expression(unit) {
+                        open_statement(&mut tokens, line, column, last);
+                    } else if at == leading || at > leading && (!word || !previous_word) {
+                        tokens.push(supercovs_token(line, column, unit, last));
                     }
                     previous_word = word;
                     column += unit.len_utf16() as u32;
@@ -1595,7 +1651,9 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                     let word = unit.is_alphanumeric() || unit == '_' || unit == '$';
                     if offset == 0 || !word || !previous_word {
                         let (source_line, source_column) = source_lines.position(source, at);
-                        last = Some((source_line, source_column));
+                        if unit != '\n' {
+                            last = Some((source_line, source_column));
+                        }
                         tokens.push(oxc_sourcemap::Token::new(
                             line,
                             column,
@@ -1615,6 +1673,28 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
             }
         }
     }
+    // The copy's last mapping is where the program ends: a tool reading past
+    // the last line (Node's coverage and c8 at the file's end, through the
+    // line the frontend maps below the code) reads the program's last
+    // character there, not its final line break, which a tool that maps the
+    // copy through its own map (Vite) would take for one more column of the
+    // last line.
+    let end = source.trim_end().len();
+    if end > 0
+        && end < source.len()
+        && let Some(final_break) = tokens.last().copied()
+        && final_break.get_source_id().is_some()
+    {
+        let (source_line, source_column) = source_lines.position(source, end as u32 - 1);
+        tokens.push(oxc_sourcemap::Token::new(
+            final_break.get_dst_line(),
+            final_break.get_dst_col() + 1,
+            source_line,
+            source_column,
+            Some(0),
+            None,
+        ));
+    }
     oxc_sourcemap::SourceMap::new(
         None,
         Vec::<Arc<str>>::new(),
@@ -1624,6 +1704,87 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
         tokens.into_boxed_slice(),
         None,
     )
+}
+
+/// A token of Supercov's statement: unmapped where an expression or a
+/// statement can begin (a word, a quote, a prefix operator), so that no tool
+/// counts one of Supercov's as the author's; mapped where the author's text
+/// before it is where none can (`;`, `)`, `{`, `||`, `.`…), so that the
+/// unmapped token after it stays apart when a tool composes this map with its
+/// own (see `open_statement`), and a range that ends there reads as the
+/// author's, as the code generator's copy had it.
+fn supercovs_token(
+    line: u32,
+    column: u32,
+    unit: char,
+    last: Option<(u32, u32)>,
+) -> oxc_sourcemap::Token {
+    let (source_line, source_column) = last.unwrap_or((0, 0));
+    if after_no_expression(unit) {
+        oxc_sourcemap::Token::new(line, column, source_line, source_column, Some(0), None)
+    } else {
+        oxc_sourcemap::Token::new(line, column, 0, 0, None, None)
+    }
+}
+
+/// Punctuation no expression or statement begins with.
+fn after_no_expression(unit: char) -> bool {
+    matches!(
+        unit,
+        ';' | ','
+            | ')'
+            | ']'
+            | '}'
+            | '('
+            | '['
+            | '{'
+            | '='
+            | '|'
+            | '&'
+            | '?'
+            | ':'
+            | '.'
+            | '*'
+            | '%'
+            | '^'
+            | '>'
+    )
+}
+
+/// An unmapped token where a statement of Supercov's begins, after a mapped
+/// one on the character before it. A tool that composes its own map with this
+/// one (Vite) drops an unmapped token that follows another or begins a line;
+/// with nothing unmapped at the statement's start, a look to the right would
+/// find the author's next token and count Supercov's statement as the
+/// author's. The character before maps where the author's text before it does.
+fn open_statement(
+    tokens: &mut Vec<oxc_sourcemap::Token>,
+    line: u32,
+    column: u32,
+    last: Option<(u32, u32)>,
+) {
+    let (source_line, source_column) = last.unwrap_or((0, 0));
+    let mapped = oxc_sourcemap::Token::new(
+        line,
+        column.saturating_sub(1),
+        source_line,
+        source_column,
+        Some(0),
+        None,
+    );
+    match tokens.last_mut() {
+        Some(token)
+            if token.get_dst_line() == line
+                && token.get_dst_col() + 1 == column
+                && token.get_source_id().is_none() =>
+        {
+            *token = mapped;
+        }
+        Some(token) if token.get_dst_line() == line && token.get_source_id().is_some() => {}
+        _ if column > 0 => tokens.push(mapped),
+        _ => {}
+    }
+    tokens.push(oxc_sourcemap::Token::new(line, column, 0, 0, None, None));
 }
 
 /// Where each line of the source starts, for a byte offset's line and its
@@ -1653,9 +1814,11 @@ mod tests {
 
     /// Each token of the author's text maps to its own place, wherever
     /// Supercov's insertions moved it on its line; a line's end maps to the
-    /// source line's end. Each token of Supercov's statement maps to nothing,
-    /// but its last, which reads as the author's text before it; Supercov's
-    /// text that opens around the author's maps to where the author's begins.
+    /// source line's end. Supercov's statement maps to nothing where an
+    /// expression can begin and to the author's last character before it
+    /// elsewhere; Supercov's text that opens around the author's maps to where
+    /// the author's begins; one column past the final line break maps to the
+    /// program's last character.
     #[test]
     fn the_authors_text_maps_to_itself_and_what_was_inserted_to_nothing() {
         let source = "let a = 1\nfoo(a);\n";
@@ -1686,9 +1849,9 @@ mod tests {
             (0, 8, Some((0, 8))),
             (0, 9, Some((0, 9))),
             (1, 0, None),
-            (1, 1, None),
-            (1, 2, None),
-            (1, 3, Some((0, 9))),
+            (1, 1, Some((0, 8))),
+            (1, 2, Some((0, 8))),
+            (1, 3, Some((0, 8))),
             (1, 4, Some((1, 0))),
             (1, 7, Some((1, 3))),
             (1, 8, Some((1, 3))),
@@ -1696,6 +1859,7 @@ mod tests {
             (1, 10, Some((1, 5))),
             (1, 11, Some((1, 6))),
             (1, 12, Some((1, 7))),
+            (1, 13, Some((1, 6))),
         ] {
             assert!(tokens.contains(&expected), "{expected:?} in {tokens:?}");
         }
