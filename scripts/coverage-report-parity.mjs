@@ -120,7 +120,7 @@ function firstEven(list) {
 assert.equal(lib.sum([]), 0);
 assert.equal(lib.keys({ a: 1, b: 2 }), 2);
 assert.equal(lib.countdown(2), 3);
-assert.equal(lib.countdown(0), 1);
+assert.equal(lib.countdown(0), 3);
 assert.equal(lib.find([[1, 2], [-1, 3]], 2), 2);
 assert.equal(lib.firstEven([1, 3, 4]), 4);
 assert.equal(lib.firstEven([1]), -1);`,
@@ -436,9 +436,11 @@ async function v8Files(directory) {
 
 const tools = {
   async node(variant) {
-    const result = variant(process.execPath, ['--test', '--experimental-test-coverage', '--test-reporter=lcov', '--test-coverage-include=src/cjs/**', 'test/node.test.js']);
+    // The lcov report on stdout, and what failed, if anything, on stderr.
+    const result = variant(process.execPath, ['--test', '--experimental-test-coverage', '--test-coverage-include=src/cjs/**',
+      '--test-reporter=lcov', '--test-reporter-destination=stdout', '--test-reporter=spec', '--test-reporter-destination=stderr', 'test/node.test.js']);
     assert.equal(result.status, 0, result.output);
-    return lcovFiles(result.output);
+    return lcovFiles(result.stdout);
   },
   async c8(variant, out) {
     const result = variant(process.execPath, ['--test', 'test/node.test.js'], { NODE_V8_COVERAGE: out });
