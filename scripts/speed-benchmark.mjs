@@ -22,6 +22,10 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+process.env.SUPERCOV_DIAG_SKIP_CARRIED = '1';
+
+// Diagnostic branch only: instrumented copies carry no coverage probes.
+process.env.SUPERCOV_DIAG_NO_PROBES = '1';
 
 const binaries = (process.env.SUPERCOV_BINARIES ?? '')
   .split(',')
