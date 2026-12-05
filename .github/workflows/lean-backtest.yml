@@ -14,6 +14,10 @@ on:
       window:
         description: first-parent commits in the window
         default: "60"
+  # A run without touching the default branch (where a manually dispatched workflow must live):
+  # push any commit of this work to a `lean-backtest/…` branch; the window takes its defaults.
+  push:
+    branches: ["lean-backtest/**"]
 
 permissions:
   contents: read
@@ -33,8 +37,8 @@ jobs:
         run: |
           git clone --quiet https://github.com/supercorp-ai/supergateway.git sg
           cd sg
-          head=$(git rev-parse "${{ inputs.head }}")
-          mapfile -t chain < <(git rev-list --first-parent --max-count="${{ inputs.window }}" "$head" | tac)
+          head=$(git rev-parse "${{ inputs.head || 'main' }}")
+          mapfile -t chain < <(git rev-list --first-parent --max-count="${{ inputs.window || '60' }}" "$head" | tac)
           base=${chain[0]}
           echo "base=$base" >> "$GITHUB_OUTPUT"
           json="["
