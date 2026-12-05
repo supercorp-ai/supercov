@@ -205,11 +205,22 @@ pub(crate) struct Plan {
     calls: HashMap<SpanKey, String>,
     /// Each read of `process.env`, by the member's span.
     reads: HashMap<SpanKey, String>,
+    /// Each import or global read as a value (`arr.map(readFileSync)`,
+    /// `const log = console.log`): the name its calls are recorded under,
+    /// which a function so read carries wherever it goes.
+    values: HashMap<SpanKey, String>,
+    /// Each call through a binding of the code's own that may hold such a
+    /// function (`f(x)` with `f` a parameter or variable).
+    dynamic: HashSet<SpanKey>,
 }
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        self.functions.is_empty() && self.calls.is_empty() && self.reads.is_empty()
+        self.functions.is_empty()
+            && self.calls.is_empty()
+            && self.reads.is_empty()
+            && self.values.is_empty()
+            && self.dynamic.is_empty()
     }
 }
 
@@ -324,6 +335,11 @@ struct Planner<'s> {
     /// Expressions that are no read of `process.env`'s member though they
     /// look it: a `delete` operand, a callee.
     not_reads: HashSet<SpanKey>,
+    /// Expressions that are no value of their own: a callee, a member's
+    /// object, a `typeof` or `delete` operand, a tag, a shorthand property.
+    not_values: HashSet<SpanKey>,
+    /// Bindings that hold a function or class the code defines.
+    local_functions: HashSet<SymbolId>,
     plan: Plan,
 }
 
@@ -799,6 +815,20 @@ impl<'a> Visit<'a> for Planner<'_> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         self.not_reads.insert(key(call.callee.span()));
+        self.not_values.insert(key(call.callee.span()));
+        self.not_values.insert(key(peeled(&call.callee).span()));
+        if self.function_depth > 0
+            && !call.optional
+            && let Expression::Identifier(callee) = peeled(&call.callee)
+            && let Some(symbol) = symbol_of(callee, self.scoping)
+            && !self.imports.contains_key(&symbol)
+            && !self.local_functions.contains(&symbol)
+        {
+            let flags = self.scoping.symbol_flags(symbol);
+            if !flags.is_function() && !flags.is_class() {
+                self.plan.dynamic.insert(key(call.span));
+            }
+        }
         if self.function_depth > 0
             && !call.optional
             && let Some(name) = self.callee_name(&call.callee, false)
@@ -809,6 +839,8 @@ impl<'a> Visit<'a> for Planner<'_> {
     }
 
     fn visit_new_expression(&mut self, call: &NewExpression<'a>) {
+        self.not_values.insert(key(call.callee.span()));
+        self.not_values.insert(key(peeled(&call.callee).span()));
         if self.function_depth > 0
             && let Some(name) = self.callee_name(&call.callee, true)
         {
@@ -821,18 +853,102 @@ impl<'a> Visit<'a> for Planner<'_> {
         if unary.operator == UnaryOperator::Delete {
             self.not_reads.insert(key(unary.argument.span()));
         }
+        // `typeof undeclared` is no error, and a read of it would be.
+        if matches!(
+            unary.operator,
+            UnaryOperator::Delete | UnaryOperator::Typeof
+        ) {
+            self.not_values.insert(key(unary.argument.span()));
+            self.not_values.insert(key(peeled(&unary.argument).span()));
+        }
         walk::walk_unary_expression(self, unary);
     }
 
+    fn visit_static_member_expression(
+        &mut self,
+        member: &oxc_ast::ast::StaticMemberExpression<'a>,
+    ) {
+        self.not_values.insert(key(member.object.span()));
+        walk::walk_static_member_expression(self, member);
+    }
+
+    fn visit_computed_member_expression(
+        &mut self,
+        member: &oxc_ast::ast::ComputedMemberExpression<'a>,
+    ) {
+        self.not_values.insert(key(member.object.span()));
+        walk::walk_computed_member_expression(self, member);
+    }
+
+    fn visit_private_field_expression(
+        &mut self,
+        member: &oxc_ast::ast::PrivateFieldExpression<'a>,
+    ) {
+        self.not_values.insert(key(member.object.span()));
+        walk::walk_private_field_expression(self, member);
+    }
+
+    fn visit_tagged_template_expression(
+        &mut self,
+        tagged: &oxc_ast::ast::TaggedTemplateExpression<'a>,
+    ) {
+        self.not_values.insert(key(tagged.tag.span()));
+        walk::walk_tagged_template_expression(self, tagged);
+    }
+
+    fn visit_object_property(&mut self, property: &oxc_ast::ast::ObjectProperty<'a>) {
+        if property.shorthand {
+            self.not_values.insert(key(property.value.span()));
+        }
+        walk::walk_object_property(self, property);
+    }
+
     fn visit_expression(&mut self, expression: &Expression<'a>) {
+        let span = key(expression.span());
         if self.function_depth > 0
-            && !self.not_reads.contains(&key(expression.span()))
+            && !self.not_reads.contains(&span)
             && let Some(name) = self.env_read(expression)
         {
-            self.plan.reads.insert(key(expression.span()), name);
+            self.plan.reads.insert(span, name);
+        } else if self.function_depth > 0
+            && !self.not_values.contains(&span)
+            && matches!(
+                expression,
+                Expression::Identifier(_) | Expression::StaticMemberExpression(_)
+            )
+            && let Some(name) = self.callee_name(expression, false)
+        {
+            self.plan.values.insert(span, name);
         }
         walk::walk_expression(self, expression);
     }
+}
+
+/// Every binding a function, arrow or class is assigned to where it is
+/// declared: a call through one is a call of the code's own.
+fn local_functions(program: &Program<'_>) -> HashSet<SymbolId> {
+    #[derive(Default)]
+    struct Bound(HashSet<SymbolId>);
+    impl<'a> Visit<'a> for Bound {
+        fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+            if let (Some(id), Some(init)) =
+                (declarator.id.get_binding_identifier(), &declarator.init)
+                && matches!(
+                    peeled(init),
+                    Expression::FunctionExpression(_)
+                        | Expression::ArrowFunctionExpression(_)
+                        | Expression::ClassExpression(_)
+                )
+                && let Some(symbol) = id.symbol_id.get()
+            {
+                self.0.insert(symbol);
+            }
+            walk::walk_variable_declarator(self, declarator);
+        }
+    }
+    let mut bound = Bound::default();
+    bound.visit_program(program);
+    bound.0
 }
 
 /// The plan for one file, made on the program as written.
@@ -853,6 +969,8 @@ pub(crate) fn plan(program: &Program<'_>, source: &str) -> Plan {
         function_depth: 0,
         derived: Vec::new(),
         not_reads: HashSet::default(),
+        not_values: HashSet::default(),
+        local_functions: local_functions(program),
         plan: Plan::default(),
     };
     planner.collect_module(program);
@@ -869,6 +987,8 @@ pub(crate) struct Names {
     pub method: String,
     pub construct: String,
     pub read: String,
+    pub value: String,
+    pub dynamic: String,
 }
 
 /// The site table a file registers: each function's name, line, export and
@@ -897,6 +1017,8 @@ pub(crate) struct Used {
     pub method: bool,
     pub construct: bool,
     pub read: bool,
+    pub value: bool,
+    pub dynamic: bool,
 }
 
 pub(crate) struct Applier<'a, 'p> {
@@ -953,6 +1075,45 @@ impl<'a> Applier<'a, '_> {
     /// `name(callee, ...arguments)` for an import or global's call.
     fn effect(&mut self, expression: &mut Expression<'a>) {
         let span = key(expression.span());
+        // An import or global read as a value: the same value, named.
+        if let Some(name) = self.plan.values.get(&span)
+            && matches!(
+                expression,
+                Expression::Identifier(_) | Expression::StaticMemberExpression(_)
+            )
+            && dotted(expression).is_some()
+        {
+            self.used.value = true;
+            let name = self.string(name);
+            let value = expression.take_in(self.ast.allocator);
+            *expression = self.call(
+                self.identifier(&self.names.value),
+                vec![Argument::from(name), Argument::from(value)],
+            );
+            return;
+        }
+        // A call through a binding of the code's own: recorded where what it
+        // holds is a function an import or global gave.
+        if self.plan.dynamic.contains(&span)
+            && let Expression::CallExpression(call) = expression
+            && !call.optional
+            && matches!(peeled(&call.callee), Expression::Identifier(_))
+        {
+            self.used.dynamic = true;
+            let arguments = call.arguments.take_in(self.ast.allocator);
+            let callee = call.callee.take_in(self.ast.allocator);
+            let mut all = self.ast.vec_with_capacity(arguments.len() + 1);
+            all.push(Argument::from(callee));
+            all.extend(arguments);
+            *expression = self.ast.expression_call(
+                Span::default(),
+                self.identifier(&self.names.dynamic),
+                NONE,
+                all,
+                false,
+            );
+            return;
+        }
         match expression {
             Expression::CallExpression(call)
                 if !call.optional && dotted(&call.callee).is_some() =>

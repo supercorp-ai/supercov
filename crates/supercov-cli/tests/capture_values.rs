@@ -77,6 +77,14 @@ export const area = ({ w, h = 1 }) => w * h;
 export function readConfig() {
   return readFileSync(new URL("../config.txt", import.meta.url), "utf8").trim();
 }
+
+export function reader() {
+  return readFileSync;
+}
+
+export function viaArgument(read, path) {
+  return read(path, "utf8");
+}
 "#;
 
 const CLI: &str = r#"import { apiKeysOf } from "./lib.js";
@@ -114,6 +122,11 @@ test("throws", () => {
 test("shapes", () => {
   assert.equal(lib.shapes().map.get("k"), 1);
   assert.equal(lib.readConfig(), "configured");
+});
+
+test("functions an import gave", () => {
+  const path = fileURLToPath(new URL("../config.txt", import.meta.url));
+  assert.equal(lib.viaArgument(lib.reader(), path), "configured\n");
 });
 
 test("nothing of the program runs", () => {
@@ -334,6 +347,16 @@ fn calls_are_recorded_with_their_values_and_effects() {
     assert_eq!(config["effects"][0]["callee"], "global:URL");
     assert_eq!(config["effects"][0]["new"], true);
     assert_eq!(config["effects"][1]["callee"], "node:fs#readFileSync");
+    // A function an import gave is named as its calls are, as a value and
+    // when the code calls it through a parameter.
+    let named = json!("node:fs#readFileSync");
+    assert_eq!(one(&all, "reader")["result"]["callee"], named);
+    let through = one(&all, "viaArgument");
+    assert_eq!(through["args"][0]["callee"], named);
+    assert_eq!(through["effects"][0]["callee"], named);
+    assert_eq!(through["effects"][0]["args"][1], "utf8");
+    assert_eq!(through["effects"][0]["result"], "configured\n");
+    assert_eq!(through["result"], "configured\n");
     // A getter, `toJSON` and a proxy are marked, never run.
     let touched = all
         .iter()

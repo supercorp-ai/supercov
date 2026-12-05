@@ -6585,6 +6585,8 @@ fn instrument_candidate_with_binding(
                 method: names.allocate("__scVM"),
                 construct: names.allocate("__scVN"),
                 read: names.allocate("__scVR"),
+                value: names.allocate("__scVV"),
+                dynamic: names.allocate("__scVD"),
             },
             names.allocate("__scVL"),
         )
@@ -6796,6 +6798,8 @@ fn instrument_candidate_with_binding(
             ("captureMethod", &names.method, used.method),
             ("captureNew", &names.construct, used.construct),
             ("captureRead", &names.read, used.read),
+            ("captureValueOf", &names.value, used.value),
+            ("captureDynamic", &names.dynamic, used.dynamic),
         ] {
             if wanted {
                 runtime_imports.push((export, local));

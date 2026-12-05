@@ -3958,6 +3958,9 @@ function captureShared() {
     current: null,
     config: captureConfiguration(),
     functionIds: /* @__PURE__ */ new WeakMap(),
+    // Functions an import or a global gave, by the name their calls are
+    // recorded under: so named wherever they are passed or called.
+    callees: /* @__PURE__ */ new WeakMap(),
     nextFunctionId: 1,
     effectPromises: /* @__PURE__ */ new WeakMap(),
     files: /* @__PURE__ */ new Map(),
@@ -4124,7 +4127,8 @@ function captureWrite(context, value, depth) {
       id = context.shared.nextFunctionId++;
       captureBuiltins.apply(captureBuiltins.weakMapSet, context.shared.functionIds, [value, id]);
     }
-    out.push('{"$":"fn","name":', captureBuiltins.stringify(captureOwnName(value)), ',"id":', String(id), "}");
+    const callee = captureBuiltins.apply(captureBuiltins.weakMapGet, context.shared.callees, [value]);
+    out.push('{"$":"fn","name":', captureBuiltins.stringify(captureOwnName(value)), ',"id":', String(id), callee === void 0 ? "}" : ',"callee":' + captureBuiltins.stringify(callee) + "}");
     return;
   }
   const types = captureUtilTypes();
@@ -4556,8 +4560,14 @@ function captureActive(shared) {
   }
   return frames;
 }
+function captureNameCallee(shared, name, callee) {
+  if (typeof callee === "function" && captureBuiltins.apply(captureBuiltins.weakMapGet, shared.callees, [callee]) === void 0)
+    captureBuiltins.apply(captureBuiltins.weakMapSet, shared.callees, [callee, name]);
+}
 function captureEffect(name, receiver, callee, args, construct, read) {
   const shared = runtimeGlobal.__SUPERCOV_CAPTURE__;
+  if (shared && !read)
+    captureNameCallee(shared, name, callee);
   const frames = shared && !shared.stopped && shared.current ? captureActive(shared) : [];
   if (frames.length === 0) {
     if (read)
@@ -4623,6 +4633,23 @@ function captureMethod(name, receiver, key) {
 function captureNew(name, callee, ...args) {
   return captureEffect(name, void 0, callee, args, true, false);
 }
+// An import or global read as a value: the value, a function among them
+// named for what it is, so a call of it through a variable is recorded under
+// that name and a record of it as a value carries it.
+function captureValueOf(name, value) {
+  if (typeof value === "function")
+    captureNameCallee(runtimeGlobal.__SUPERCOV_CAPTURE__ || captureShared(), name, value);
+  return value;
+}
+// `f(...)` with `f` a parameter or variable of the code's own: recorded
+// where `f` holds a function an import or a global gave.
+function captureDynamic(callee, ...args) {
+  const shared = runtimeGlobal.__SUPERCOV_CAPTURE__;
+  const name = shared && typeof callee === "function" ? captureBuiltins.apply(captureBuiltins.weakMapGet, shared.callees, [callee]) : void 0;
+  if (name === void 0)
+    return callee(...args);
+  return captureEffect(name, void 0, callee, args, false, false);
+}
 // `process.env.X` and `process.env[x]`: the value read, recorded.
 function captureRead(name, receiver, key) {
   return captureEffect(name, receiver, void 0, [key], false, true);
@@ -4676,6 +4703,8 @@ const directRuntimeApi = {
   captureMethod,
   captureNew,
   captureRead,
+  captureValueOf,
+  captureDynamic,
   activateCoverageScope,
   beginBufferedServerEvidence,
   bindCoverageContext,
@@ -4765,6 +4794,8 @@ export {
   captureMethod,
   captureNew,
   captureRead,
+  captureValueOf,
+  captureDynamic,
   activateCoverageScope,
   beginBufferedServerEvidence,
   bindCoverageContext,
