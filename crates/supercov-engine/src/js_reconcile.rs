@@ -651,7 +651,14 @@ impl<'a> Printer<'a, '_> {
                         &printed(|p| arguments.print(p, Context::default())),
                     );
                 }
-                lit(&mut out, if call.optional { "?.(" } else { "(" });
+                // An author's call keeps its own `(` (or `?.(`) where its
+                // source has it: V8's range for an optional call's arguments
+                // starts there, and maps to the author's.
+                let open = if call.optional { "?.(" } else { "(" };
+                match self.own_text(index, call.callee.span().end, open) {
+                    Some(own) => out.push(own),
+                    None => lit(&mut out, open),
+                }
                 for (position, argument) in call.arguments.iter().enumerate() {
                     if position > 0 {
                         lit(&mut out, ",");
@@ -932,6 +939,21 @@ impl<'a> Printer<'a, '_> {
             }
         }
         Ok(out)
+    }
+
+    /// Punctuation of an author's node that Supercov prints again, copied
+    /// from the source where it follows `after` there, whitespace aside.
+    fn own_text(&self, index: usize, after: u32, text: &str) -> Option<Piece> {
+        let node = &self.nodes[index];
+        if !node.original || after < node.span.start || after > node.span.end {
+            return None;
+        }
+        let rest = &self.source[after as usize..node.span.end as usize];
+        let skipped = rest.len() - rest.trim_start().len();
+        rest.trim_start().starts_with(text).then(|| {
+            let start = after + skipped as u32;
+            Piece::Source(start, start + text.len() as u32)
+        })
     }
 
     /// The object of a member access: the author's, unless it binds as
@@ -1323,7 +1345,8 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                     }
                     let closes = matches!(unit, ')' | ']' | '}' | ';');
                     if closing != Some(closes) {
-                        tokens.push(match authored_end.filter(|_| closes) {
+                        let closes_at = authored_end;
+                        tokens.push(match closes_at.filter(|_| closes) {
                             Some((source_line, source_column)) => oxc_sourcemap::Token::new(
                                 line,
                                 column,
