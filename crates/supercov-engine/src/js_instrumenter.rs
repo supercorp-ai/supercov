@@ -13234,6 +13234,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// A route re-export whose handler a request-phase wrapper exports
+    /// instead loses that one specifier and its comma, in either order, and
+    /// keeps the other as the author wrote it (a shorthand specifier is its
+    /// local and its exported name at one place, both the author's).
+    #[test]
+    fn a_route_reexport_loses_the_wrapped_specifier_and_its_comma() {
+        for source in [
+            "export { sharedLoader as loader, extra } from './shared.ts';\n",
+            "export { extra, sharedLoader as loader } from './shared.ts';\n",
+        ] {
+            let (output, _) = reconciled(source, "app/routes/reexport.ts");
+            assert!(
+                output.code.contains("export { extra } from './shared.ts';"),
+                "{source}\n{}",
+                output.code
+            );
+            assert!(
+                output.code.contains("__supercovloaderCoverageOriginal"),
+                "{source}\n{}",
+                output.code
+            );
+        }
+    }
+
     /// Supercov's code around the author's expressions is printed as the
     /// generator prints the program: an optional access Supercov spelled out
     /// keeps its `?.`, and an author's function in an argument slot gets no

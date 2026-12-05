@@ -153,13 +153,31 @@ fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes)
             }
             parent_key.is_none()
         };
-        let keep = indices
+        // Two of the author's nodes at one place, both directly under the
+        // author's own parent, are both the author's: a shorthand specifier's
+        // name is its local and its exported name (`export { extra }`).
+        let direct: Vec<usize> = indices
             .iter()
             .copied()
-            .find(under_own_parent)
-            .unwrap_or(indices[0]);
+            .filter(|index| {
+                nodes[*index]
+                    .parent
+                    .is_some_and(|at| nodes[at].original && Some(&key(&nodes[at])) == parent_key)
+            })
+            .collect();
+        let keep = if direct.len() > 1 {
+            direct
+        } else {
+            vec![
+                indices
+                    .iter()
+                    .copied()
+                    .find(under_own_parent)
+                    .unwrap_or(indices[0]),
+            ]
+        };
         for index in indices {
-            if index != keep {
+            if !keep.contains(&index) {
                 nodes[index].original = false;
             }
         }
@@ -589,6 +607,16 @@ impl<'a> Printer<'a, '_> {
                 if self.is_inside_kept(index, removed) {
                     continue;
                 }
+                // One of several specifiers goes with its comma: the one after
+                // it, or the one before it where it was the last.
+                let removed = &if matches!(
+                    removed.0,
+                    AstType::ExportSpecifier | AstType::ImportSpecifier
+                ) {
+                    self.with_separator(*removed)
+                } else {
+                    *removed
+                };
                 let mut kept: Vec<(u32, u32)> = present
                     .iter()
                     .filter(|(_, s, e)| removed.1 <= *s && *e <= removed.2)
@@ -661,6 +689,31 @@ impl<'a> Printer<'a, '_> {
             pieces.push(Piece::Source(cursor, end));
         }
         Ok(separate_tokens(self.source, pieces))
+    }
+
+    /// A list item's range with the comma that separates it from the next
+    /// item (and the space after that comma), or from the item before it.
+    fn with_separator(&self, (kind, start, end): NodeKey) -> NodeKey {
+        let bytes = self.source.as_bytes();
+        let mut after = end as usize;
+        while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+            after += 1;
+        }
+        if bytes.get(after) == Some(&b',') {
+            let mut through = after + 1;
+            while bytes.get(through).is_some_and(u8::is_ascii_whitespace) {
+                through += 1;
+            }
+            return (kind, start, through as u32);
+        }
+        let mut before = start as usize;
+        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        if before > 0 && bytes[before - 1] == b',' {
+            return (kind, before as u32 - 1, end);
+        }
+        (kind, start, end)
     }
 
     /// Whether an author's child missing from the nearest originals still
