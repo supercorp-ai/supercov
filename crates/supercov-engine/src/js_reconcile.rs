@@ -40,6 +40,7 @@ type NodeKey = (AstType, u32, u32);
 pub(crate) struct OriginalNodes {
     keys: HashSet<NodeKey>,
     children: HashMap<NodeKey, Vec<NodeKey>>,
+    parents: HashMap<NodeKey, NodeKey>,
 }
 
 struct Recorder<'r> {
@@ -54,6 +55,7 @@ impl<'a> Visit<'a> for Recorder<'_> {
         self.nodes.keys.insert(key);
         if let Some(parent) = self.stack.last() {
             self.nodes.children.entry(*parent).or_default().push(key);
+            self.nodes.parents.entry(key).or_insert(*parent);
         }
         self.stack.push(key);
     }
@@ -83,13 +85,13 @@ struct TreeNode<'a> {
     /// the second a copy of the author's text, which is Supercov's.
     original: bool,
     children: Vec<usize>,
+    parent: Option<usize>,
 }
 
 struct TreeBuilder<'a, 'o> {
     originals: &'o OriginalNodes,
     nodes: Vec<TreeNode<'a>>,
     stack: Vec<usize>,
-    claimed: HashSet<NodeKey>,
     by_address: HashMap<Address, usize>,
 }
 
@@ -97,13 +99,14 @@ impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
     fn enter_node(&mut self, kind: AstKind<'a>) {
         let span = kind.span();
         let key = (kind.ty(), span.start, span.end);
-        let original = self.originals.keys.contains(&key) && self.claimed.insert(key);
+        let original = self.originals.keys.contains(&key);
         let index = self.nodes.len();
         self.nodes.push(TreeNode {
             kind,
             span,
             original,
             children: Vec::new(),
+            parent: self.stack.last().copied(),
         });
         if let Some(parent) = self.stack.last() {
             self.nodes[*parent].children.push(index);
@@ -114,6 +117,46 @@ impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
 
     fn leave_node(&mut self, _kind: AstKind<'a>) {
         self.stack.pop();
+    }
+}
+
+/// An author's node a transformer copied (a compound assignment's target,
+/// read again by its probe) is met more than once; the one still under the
+/// author's own parent is the author's, any other a copy of its text, which is
+/// Supercov's. Without such a parent, the first met.
+fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes) {
+    let key = |node: &TreeNode<'_>| (node.kind.ty(), node.span.start, node.span.end);
+    let mut seen: HashMap<NodeKey, Vec<usize>> = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if node.original {
+            seen.entry(key(node)).or_default().push(index);
+        }
+    }
+    for (node_key, indices) in seen {
+        if indices.len() < 2 {
+            continue;
+        }
+        let parent_key = originals.parents.get(&node_key);
+        let under_own_parent = |index: &usize| {
+            let mut ancestor = nodes[*index].parent;
+            while let Some(at) = ancestor {
+                if nodes[at].original {
+                    return Some(&key(&nodes[at])) == parent_key;
+                }
+                ancestor = nodes[at].parent;
+            }
+            parent_key.is_none()
+        };
+        let keep = indices
+            .iter()
+            .copied()
+            .find(under_own_parent)
+            .unwrap_or(indices[0]);
+        for index in indices {
+            if index != keep {
+                nodes[index].original = false;
+            }
+        }
     }
 }
 
@@ -208,11 +251,139 @@ impl<'a> Printer<'a, '_> {
     }
 
     /// An author's node whose own text no longer says what it is: an arrow
-    /// whose expression body a probe turned into a block.
+    /// whose expression body a probe turned into a block, a list (arguments,
+    /// elements) Supercov added an item to or took one from, which its text
+    /// has no place or comma for, a chain whose inside Supercov rewrote.
     fn shape_changed(&self, index: usize) -> bool {
         let node = &self.nodes[index];
-        matches!(node.kind, AstKind::FunctionBody(_))
-            && !self.source[node.span.start as usize..].starts_with('{')
+        let changed = match node.kind {
+            // An arrow's expression body a probe turned into a block.
+            AstKind::FunctionBody(_) => {
+                node.parent.is_some_and(|parent| matches!(self.nodes[parent].kind, AstKind::ArrowFunctionExpression(arrow) if !arrow.expression))
+                    && !self.source[node.span.start as usize..].starts_with('{')
+            }
+            AstKind::ImportSpecifier(_) => node.children.iter().any(|child| !self.nodes[*child].original),
+            AstKind::CallExpression(_) | AstKind::NewExpression(_) | AstKind::ArrayExpression(_) => {
+                let key = (node.kind.ty(), node.span.start, node.span.end);
+                let mut present = HashSet::new();
+                self.nearest_originals(index, &mut present);
+                let removed = self
+                    .originals
+                    .children
+                    .get(&key)
+                    .is_some_and(|children| children.iter().any(|child| !present.contains(child)));
+                removed
+                    || node
+                        .children
+                        .iter()
+                        .any(|child| !self.nodes[*child].original && self.original_range(*child).is_none())
+            }
+            AstKind::ChainExpression(_) => {
+                node.children.iter().any(|child| !self.nodes[*child].original)
+            }
+            // A template whose text Supercov changed; an expression in it is
+            // spliced in at its own span.
+            AstKind::TemplateLiteral(_) => node.children.iter().any(|child| {
+                matches!(self.nodes[*child].kind, AstKind::TemplateElement(_)) && !self.nodes[*child].original
+            }),
+            _ => false,
+        };
+        changed
+            || self.optional_flag_changed(index)
+            || self.own_token_changed(index)
+            || node.children.iter().any(|child| {
+                // Supercov moved an author's node out from under its parent
+                // (a method probe takes the call's arguments with its receiver).
+                !self.nodes[*child].original
+                    && self
+                        .original_range(*child)
+                        .is_some_and(|(start, end)| start < node.span.start || end > node.span.end)
+            })
+    }
+
+    /// An operator or a literal a mutant changed in place: the node is the
+    /// author's, its own token no longer what the author wrote.
+    fn own_token_changed(&self, index: usize) -> bool {
+        let node = &self.nodes[index];
+        let text = |span: Span| &self.source[span.start as usize..span.end as usize];
+        // The text between two of the author's operands; an operand of
+        // Supercov's is spliced in by an edit, and the operator is not judged.
+        let between = |from: Span, to: Span| {
+            if from.end > to.start || from.is_empty() || to.is_empty() {
+                return None;
+            }
+            Some(
+                self.source[from.end as usize..to.start as usize]
+                    .chars()
+                    .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
+                    .collect::<String>(),
+            )
+        };
+        let differs =
+            |text: Option<String>, operator: &str| text.is_some_and(|text| text != operator);
+        match node.kind {
+            AstKind::BinaryExpression(binary) => differs(
+                between(binary.left.span(), binary.right.span()),
+                binary.operator.as_str(),
+            ),
+            AstKind::LogicalExpression(logical) => differs(
+                between(logical.left.span(), logical.right.span()),
+                logical.operator.as_str(),
+            ),
+            AstKind::AssignmentExpression(assignment) => differs(
+                between(assignment.left.span(), assignment.right.span()),
+                assignment.operator.as_str(),
+            ),
+            AstKind::UnaryExpression(unary) => {
+                !text(node.span).starts_with(unary.operator.as_str())
+            }
+            AstKind::UpdateExpression(update) => {
+                !text(node.span).contains(update.operator.as_str())
+            }
+            AstKind::StringLiteral(literal) => literal
+                .raw
+                .is_none_or(|raw| raw.as_str() != text(node.span)),
+            AstKind::NumericLiteral(literal) => literal
+                .raw
+                .is_none_or(|raw| raw.as_str() != text(node.span)),
+            AstKind::BigIntLiteral(literal) => literal
+                .raw
+                .is_none_or(|raw| raw.as_str() != text(node.span)),
+            AstKind::BooleanLiteral(literal) => {
+                text(node.span) != if literal.value { "true" } else { "false" }
+            }
+            AstKind::RegExpLiteral(literal) => literal
+                .raw
+                .is_none_or(|raw| raw.as_str() != text(node.span)),
+            _ => false,
+        }
+    }
+
+    /// A member access or call whose `?.` its text has and its node no longer
+    /// does, or the other way: an optional chain Supercov spelled out.
+    fn optional_flag_changed(&self, index: usize) -> bool {
+        let node = &self.nodes[index];
+        let between = |from: u32, to: u32| {
+            self.source
+                .get(from as usize..to as usize)
+                .is_some_and(|text| text.contains("?."))
+        };
+        match node.kind {
+            AstKind::StaticMemberExpression(member) => {
+                member.optional != between(member.object.span().end, member.property.span.start)
+            }
+            AstKind::ComputedMemberExpression(member) => {
+                member.optional != between(member.object.span().end, member.expression.span().start)
+            }
+            AstKind::CallExpression(call) => {
+                let to = call
+                    .arguments
+                    .first()
+                    .map_or(node.span.end, |argument| argument.span().start);
+                call.optional != between(call.callee.span().end, to)
+            }
+            _ => false,
+        }
     }
 
     /// The author's node, its text copied with its changed children spliced in.
@@ -269,12 +440,33 @@ impl<'a> Printer<'a, '_> {
                         });
                     }
                 }
-                None => pending.push((order, pieces)),
+                None => {
+                    // A `finally` Supercov added to the author's `try`.
+                    let finalizer = matches!(node.kind, AstKind::TryStatement(statement)
+                        if statement.finalizer.as_ref().is_some_and(|block| block.unstable_address() == child_node.kind.address()));
+                    let pieces = if finalizer {
+                        let mut keyword = vec![Piece::Inserted("finally".into())];
+                        keyword.extend(pieces);
+                        keyword
+                    } else {
+                        pieces
+                    };
+                    pending.push((order, pieces));
+                }
             }
         }
         if !pending.is_empty() {
             // After the last of the author's children: before a block's `}`.
-            let tail = if end > start && self.source.as_bytes().get(end as usize - 1) == Some(&b'}')
+            let block_like = matches!(
+                node.kind,
+                AstKind::BlockStatement(_)
+                    | AstKind::FunctionBody(_)
+                    | AstKind::StaticBlock(_)
+                    | AstKind::ClassBody(_)
+            );
+            let tail = if block_like
+                && end > start
+                && self.source.as_bytes().get(end as usize - 1) == Some(&b'}')
             {
                 end - 1
             } else {
@@ -453,6 +645,30 @@ impl<'a> Printer<'a, '_> {
             }
             AstKind::CallExpression(call) => {
                 out.extend(self.expression(&call.callee, true)?);
+                if let Some(arguments) = &call.type_arguments {
+                    lit(
+                        &mut out,
+                        &printed(|p| arguments.print(p, Context::default())),
+                    );
+                }
+                lit(&mut out, if call.optional { "?.(" } else { "(" });
+                for (position, argument) in call.arguments.iter().enumerate() {
+                    if position > 0 {
+                        lit(&mut out, ",");
+                    }
+                    match argument {
+                        Argument::SpreadElement(spread) => {
+                            lit(&mut out, "...");
+                            out.extend(self.expression(&spread.argument, true)?);
+                        }
+                        argument => out.extend(self.expression(argument.to_expression(), true)?),
+                    }
+                }
+                lit(&mut out, ")");
+            }
+            AstKind::NewExpression(call) => {
+                lit(&mut out, "new ");
+                out.extend(self.expression(&call.callee, true)?);
                 lit(&mut out, "(");
                 for (position, argument) in call.arguments.iter().enumerate() {
                     if position > 0 {
@@ -467,6 +683,88 @@ impl<'a> Printer<'a, '_> {
                     }
                 }
                 lit(&mut out, ")");
+            }
+            AstKind::ArrayExpression(array) => {
+                lit(&mut out, "[");
+                for (position, element) in array.elements.iter().enumerate() {
+                    if position > 0 {
+                        lit(&mut out, ",");
+                    }
+                    match element {
+                        ArrayExpressionElement::SpreadElement(spread) => {
+                            lit(&mut out, "...");
+                            out.extend(self.expression(&spread.argument, true)?);
+                        }
+                        ArrayExpressionElement::Elision(_) => {}
+                        element => out.extend(self.expression(element.to_expression(), true)?),
+                    }
+                }
+                if matches!(
+                    array.elements.last(),
+                    Some(ArrayExpressionElement::Elision(_))
+                ) {
+                    lit(&mut out, ",");
+                }
+                lit(&mut out, "]");
+            }
+            AstKind::ChainExpression(chain) => {
+                out.extend(self.emit(self.node_of(chain.expression.address())?)?);
+            }
+            AstKind::ArrowFunctionExpression(arrow) => {
+                lit(&mut out, "(");
+                if arrow.r#async {
+                    lit(&mut out, "async ");
+                }
+                out.extend(self.emit(self.node_of(arrow.params.unstable_address())?)?);
+                lit(&mut out, "=>");
+                if arrow.expression
+                    && let Some(Statement::ExpressionStatement(statement)) =
+                        arrow.body.statements.first()
+                {
+                    let body = self.expression(&statement.expression, false)?;
+                    let object = matches!(
+                        statement.expression.without_parentheses(),
+                        Expression::ObjectExpression(_)
+                    );
+                    if object {
+                        lit(&mut out, "(");
+                    }
+                    out.extend(body);
+                    if object {
+                        lit(&mut out, ")");
+                    }
+                } else {
+                    out.extend(self.emit(self.node_of(arrow.body.unstable_address())?)?);
+                }
+                lit(&mut out, ")");
+            }
+            AstKind::FormalParameters(parameters) => {
+                lit(&mut out, "(");
+                for (position, item) in parameters.items.iter().enumerate() {
+                    if position > 0 {
+                        lit(&mut out, ",");
+                    }
+                    out.extend(self.emit(self.node_of(item.unstable_address())?)?);
+                }
+                if let Some(rest) = &parameters.rest {
+                    if !parameters.items.is_empty() {
+                        lit(&mut out, ",");
+                    }
+                    out.extend(self.emit(self.node_of(rest.unstable_address())?)?);
+                }
+                lit(&mut out, ")");
+            }
+            AstKind::TemplateLiteral(template) => {
+                lit(&mut out, "`");
+                for (position, quasi) in template.quasis.iter().enumerate() {
+                    lit(&mut out, quasi.value.raw.as_str());
+                    if let Some(expression) = template.expressions.get(position) {
+                        lit(&mut out, "${");
+                        out.extend(self.expression(expression, false)?);
+                        lit(&mut out, "}");
+                    }
+                }
+                lit(&mut out, "`");
             }
             AstKind::BlockStatement(block) => {
                 lit(&mut out, "{");
@@ -511,6 +809,103 @@ impl<'a> Printer<'a, '_> {
                     out.extend(self.emit(self.node_of(finalizer.address())?)?);
                 }
             }
+            AstKind::StaticMemberExpression(member) => {
+                out.extend(self.member_object(&member.object)?);
+                lit(&mut out, ".");
+                lit(&mut out, member.property.name.as_str());
+            }
+            AstKind::ComputedMemberExpression(member) => {
+                out.extend(self.member_object(&member.object)?);
+                lit(&mut out, "[");
+                out.extend(self.expression(&member.expression, false)?);
+                lit(&mut out, "]");
+            }
+            AstKind::TSAsExpression(cast) => {
+                lit(&mut out, "(");
+                out.extend(self.expression(&cast.expression, true)?);
+                lit(&mut out, " as ");
+                lit(
+                    &mut out,
+                    &printed(|p| cast.type_annotation.print(p, Context::default())),
+                );
+                lit(&mut out, ")");
+            }
+            AstKind::TSSatisfiesExpression(cast) => {
+                lit(&mut out, "(");
+                out.extend(self.expression(&cast.expression, true)?);
+                lit(&mut out, " satisfies ");
+                lit(
+                    &mut out,
+                    &printed(|p| cast.type_annotation.print(p, Context::default())),
+                );
+                lit(&mut out, ")");
+            }
+            AstKind::TSNonNullExpression(assertion) => {
+                out.extend(self.member_object(&assertion.expression)?);
+                lit(&mut out, "!");
+            }
+            AstKind::ObjectExpression(object) => {
+                lit(&mut out, "({");
+                for (position, property) in object.properties.iter().enumerate() {
+                    if position > 0 {
+                        lit(&mut out, ",");
+                    }
+                    match property {
+                        ObjectPropertyKind::ObjectProperty(property) => {
+                            out.extend(self.emit(self.node_of(property.unstable_address())?)?);
+                        }
+                        ObjectPropertyKind::SpreadProperty(spread) => {
+                            lit(&mut out, "...");
+                            out.extend(self.expression(&spread.argument, true)?);
+                        }
+                    }
+                }
+                lit(&mut out, "})");
+            }
+            AstKind::ObjectProperty(property) => {
+                match property.kind {
+                    PropertyKind::Get => lit(&mut out, "get "),
+                    PropertyKind::Set => lit(&mut out, "set "),
+                    PropertyKind::Init => {}
+                }
+                if property.computed {
+                    lit(&mut out, "[");
+                }
+                match &property.key {
+                    // A key is never a template: the minifying printer would
+                    // pick backticks for a string of Supercov's.
+                    PropertyKey::StringLiteral(key)
+                        if !self.nodes[self.node_of(property.key.address())?].original =>
+                    {
+                        lit(
+                            &mut out,
+                            &serde_json::to_string(key.value.as_str())
+                                .expect("a string serializes"),
+                        );
+                    }
+                    key => out.extend(self.emit(self.node_of(key.address())?)?),
+                }
+                if property.computed {
+                    lit(&mut out, "]");
+                }
+                if property.method || property.kind != PropertyKind::Init {
+                    // The function's own text starts at its parameters.
+                    out.extend(self.expression(&property.value, false)?);
+                } else if !property.shorthand {
+                    lit(&mut out, ":");
+                    out.extend(self.expression(&property.value, true)?);
+                }
+            }
+            AstKind::ImportSpecifier(specifier) => {
+                if specifier.import_kind.is_type() {
+                    lit(&mut out, "type ");
+                }
+                // The imported name as the author wrote it.
+                let imported = specifier.imported.span();
+                out.push(Piece::Source(imported.start, imported.end));
+                lit(&mut out, " as ");
+                out.extend(self.emit(self.node_of(specifier.local.unstable_address())?)?);
+            }
             AstKind::VariableDeclaration(declaration) => {
                 lit(&mut out, declaration.kind.as_str());
                 lit(&mut out, " ");
@@ -537,6 +932,12 @@ impl<'a> Printer<'a, '_> {
             }
         }
         Ok(out)
+    }
+
+    /// The object of a member access: the author's, unless it binds as
+    /// tightly as a member access, in parens.
+    fn member_object(&self, object: &Expression<'a>) -> Result<Vec<Piece>, Unsupported> {
+        self.expression(object, true)
     }
 
     fn statement(&self, statement: &Statement<'a>) -> Result<Vec<Piece>, Unsupported> {
@@ -632,6 +1033,16 @@ impl<'a> Printer<'a, '_> {
                 printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
             }
             AstKind::IdentifierReference(node) => node.name.to_string(),
+            AstKind::RegExpLiteral(node) => printed(|p| node.print(p, ctx)),
+            AstKind::BigIntLiteral(node) => {
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            }
+            AstKind::UpdateExpression(node) => {
+                format!(
+                    "({})",
+                    printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+                )
+            }
             AstKind::NumericLiteral(node) => {
                 printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
             }
@@ -668,6 +1079,41 @@ impl<'a> Printer<'a, '_> {
             }
             AstKind::IdentifierName(node) => node.name.to_string(),
             AstKind::EmptyStatement(_) => ";".to_string(),
+            AstKind::ArrayExpression(node) => printed(|p| node.print(p, ctx)),
+            AstKind::ObjectExpression(node) => {
+                format!(
+                    "({})",
+                    printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+                )
+            }
+            AstKind::ArrowFunctionExpression(node) => {
+                format!(
+                    "({})",
+                    printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+                )
+            }
+            AstKind::NewExpression(node) => {
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            }
+            AstKind::ParenthesizedExpression(node) => format!(
+                "({})",
+                printed(|p| node.expression.print_expr(p, Precedence::Lowest, ctx))
+            ),
+            AstKind::TSAsExpression(node) => {
+                format!(
+                    "({})",
+                    printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+                )
+            }
+            AstKind::NullLiteral(node) => printed(|p| node.print(p, ctx)),
+            AstKind::BooleanLiteral(node) => printed(|p| node.print(p, ctx)),
+            AstKind::TemplateLiteral(node) => printed(|p| node.print(p, ctx)),
+            AstKind::ThisExpression(_) => "this".to_string(),
+            AstKind::SpreadElement(node) => printed(|p| node.print(p, ctx)),
+            AstKind::ObjectProperty(node) => printed(|p| node.print(p, ctx)),
+            AstKind::TSTypeAnnotation(node) => printed(|p| node.print(p, ctx)),
+            AstKind::FormalParameters(node) => format!("({})", printed(|p| node.print(p, ctx))),
+            AstKind::FunctionBody(node) => printed(|p| node.print(p, ctx)),
             AstKind::BindingIdentifier(node) => node.name.to_string(),
             kind => {
                 return Err(Unsupported(format!(
@@ -677,12 +1123,22 @@ impl<'a> Printer<'a, '_> {
             }
         };
         let mut text = text.trim_end_matches('\n').to_string();
-        // The minifying printer leaves a statement's `;` to the next one.
+        // The minifying printer leaves a statement's `;` to the next one,
+        // the last statement of an `if` or a loop included.
         let statement = matches!(
             kind,
             AstKind::ExpressionStatement(_)
                 | AstKind::VariableDeclaration(_)
                 | AstKind::ReturnStatement(_)
+                | AstKind::ThrowStatement(_)
+                | AstKind::BreakStatement(_)
+                | AstKind::ContinueStatement(_)
+                | AstKind::IfStatement(_)
+                | AstKind::LabeledStatement(_)
+                | AstKind::WhileStatement(_)
+                | AstKind::ForStatement(_)
+                | AstKind::ForInStatement(_)
+                | AstKind::ForOfStatement(_)
                 | AstKind::ImportDeclaration(_)
                 | AstKind::ExportNamedDeclaration(_)
                 | AstKind::ExportDefaultDeclaration(_)
@@ -710,10 +1166,10 @@ pub(crate) fn reconcile(
         originals,
         nodes: Vec::new(),
         stack: Vec::new(),
-        claimed: HashSet::new(),
         by_address: HashMap::new(),
     };
     builder.visit_program(program);
+    keep_one_original_each(&mut builder.nodes, originals);
     let printer = Printer {
         source,
         originals,

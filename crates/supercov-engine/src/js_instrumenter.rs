@@ -13070,15 +13070,53 @@ pub(crate) fn stable_id(source: &str, file: &str, kind: &str, span: Span, suffix
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     thread_local! {
-        /// Unit tests read a transformation's shape through the code
-        /// generator's layout; the copy as the author's text with Supercov's
-        /// code inserted (`js_reconcile`) is read by the tests that turn this
-        /// off.
-        pub(super) static GENERATOR_VIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        /// This module's tests read a transformation's shape through the code
+        /// generator's layout (the wrappers below); every other test reads
+        /// the copy as it is written, the author's text with Supercov's code
+        /// inserted (`js_reconcile`).
+        pub(super) static GENERATOR_VIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The copy as the code generator prints it, for tests that read a
+    /// transformation's shape in the generator's layout.
+    pub(crate) fn through_generator<R>(instrument: impl FnOnce() -> R) -> R {
+        GENERATOR_VIEW.with(|view| view.set(true));
+        let result = instrument();
+        GENERATOR_VIEW.with(|view| view.set(false));
+        result
+    }
+
+    fn instrument_direct_candidate(
+        source: &str,
+        file: &str,
+    ) -> Result<CandidateOutput, CandidateError> {
+        through_generator(|| super::instrument_direct_candidate(source, file))
+    }
+
+    fn instrument_candidate(source: &str, file: &str) -> Result<CandidateOutput, CandidateError> {
+        through_generator(|| super::instrument_candidate(source, file))
+    }
+
+    fn instrument_candidate_with_binding(
+        source: &str,
+        file: &str,
+        runtime_binding: RuntimeBinding,
+        capability_wrapper: Option<&str>,
+        elide_type_imports: bool,
+    ) -> Result<CandidateOutput, CandidateError> {
+        through_generator(|| {
+            super::instrument_candidate_with_binding(
+                source,
+                file,
+                runtime_binding,
+                capability_wrapper,
+                elide_type_imports,
+            )
+        })
     }
 
     thread_local! {
@@ -13090,9 +13128,7 @@ mod tests {
     /// `instrument_candidate`'s copy as written to the workspace, and what it
     /// is made of: the author's text and Supercov's.
     fn reconciled(source: &str, file: &str) -> (CandidateOutput, Vec<crate::js_reconcile::Piece>) {
-        GENERATOR_VIEW.with(|view| view.set(false));
-        let output = instrument_candidate(source, file);
-        GENERATOR_VIEW.with(|view| view.set(true));
+        let output = super::instrument_candidate(source, file);
         let pieces = LAST_RECONCILED
             .with(|last| last.borrow_mut().take())
             .expect("the copy was printed")
