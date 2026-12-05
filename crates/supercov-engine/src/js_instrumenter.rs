@@ -10287,22 +10287,26 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         }
     }
 
-    fn outcome(&self, applied: &AppliedDecision, outcome: bool) -> Expression<'a> {
+    /// `end(…)` alone: in a branch of a conditional expression, where the
+    /// record follows the `void` mapped to the branch's start on its line, a
+    /// check's `||` would map there too, and istanbul counted it as a branch
+    /// of the user's. A statement's record starts its own line, unmapped.
+    fn outcome_call(&self, applied: &AppliedDecision, outcome: bool) -> Expression<'a> {
         // Where the outcome says which conditions were evaluated and what
         // each was, the vector is that number: what the temporaries would sum
         // to at every evaluation that reaches this call.
-        let Some(vector) = applied.forced[usize::from(outcome)] else {
-            return self.end_call(
-                applied.index,
-                self.encoded(applied),
-                outcome.then(|| self.number(1)),
-            );
+        let vector = match applied.forced[usize::from(outcome)] {
+            Some(vector) => self.number(vector),
+            None => self.encoded(applied),
         };
-        let call = self.end_call(
-            applied.index,
-            self.number(vector),
-            outcome.then(|| self.number(1)),
-        );
+        self.end_call(applied.index, vector, outcome.then(|| self.number(1)))
+    }
+
+    fn outcome(&self, applied: &AppliedDecision, outcome: bool) -> Expression<'a> {
+        let call = self.outcome_call(applied, outcome);
+        let Some(vector) = applied.forced[usize::from(outcome)] else {
+            return call;
+        };
         // `hits[slot] === clock.e || end(…)`: every repeat of the outcome
         // in the same context ends at the check, with nothing to inline.
         // The end's own check read the file's vectors for the decision first.
@@ -10771,7 +10775,7 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
             let record = self.ast.expression_unary(
                 Span::new(start, start + 1),
                 UnaryOperator::Void,
-                self.outcome(&applied, outcome),
+                self.outcome_call(&applied, outcome),
             );
             *branch = self
                 .ast
@@ -15610,7 +15614,7 @@ export function shapes(n: number): unknown {
     fn without_outcome_checks(code: &str) -> String {
         let mut code = code.to_owned();
         while let Some(at) = code.find(" || END(") {
-            let check = code[..at].rfind(|c: char| c == ' ').unwrap();
+            let check = code[..at].rfind(' ').unwrap();
             // `hits[slot] === clock.e`: the check's last two tokens.
             let start = code[..check - " ===".len()]
                 .rfind(['(', ' ', '\t', '\n'])
@@ -15702,10 +15706,11 @@ export function shapes(n: number): unknown {
         // points, `2 * 3^width` slots each, skipping the wide one.
         let output = without_probes(
             concat!(
-                "export function f(a, b, c, d, e, g, h, i) {\n",
+                "export function f(a, b, c, d, e, g, h, i, x) {\n",
                 "  if (a) return 1;\n",
                 "  if (a && b && c && d && e && g && h) return 2;\n",
-                "  return i || b ? 3 : 4;\n",
+                "  if (i || b) return 3;\n",
+                "  return x ? 4 : 5;\n",
                 "}\n",
             ),
             "src/f.mjs",
@@ -15727,9 +15732,7 @@ export function shapes(n: number): unknown {
                     call[call.find('(').unwrap()..=call.find(')').unwrap()].to_owned(),
                 )
             })
-            .filter(|(_, call)| {
-                call.starts_with("(0,") || call.starts_with("(2,") || call.starts_with("(1,")
-            })
+            .filter(|(_, call)| call.contains(','))
             .collect::<Vec<_>>();
         // `a`: true is vector 2, false 1, at the first decision's slots.
         assert!(
@@ -15746,6 +15749,13 @@ export function shapes(n: number): unknown {
             "{checks:?}"
         );
         assert!(output.code.contains(", 2186, 1)"), "{}", output.code);
+        // A conditional expression's outcomes call the end alone, after the
+        // `void` mapped to the branch: a coverage tool counted a check there.
+        assert!(
+            !checks.iter().any(|(_, call)| call.starts_with("(3,")),
+            "{checks:?}"
+        );
+        assert!(output.code.contains("(3, 2, 1)") && output.code.contains("(3, 1)"));
         // `i || b` after the first decision's six slots, the wide one none.
         assert!(
             checks.iter().any(|(slot, call)| call.starts_with("(2,")
