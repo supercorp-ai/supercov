@@ -636,6 +636,8 @@ class CoveragePhaseController {
         return internally(context, () => this.registerContextNow(context, adopted));
     }
     async registerContextNow(context, adopted) {
+        if (!contextFirstAttempt.has(context))
+            contextFirstAttempt.set(context, this.scope.attemptId);
         if (timingBuckets) {
             const copies = (contextScriptCopies.get(context) ?? 0) + 1;
             contextScriptCopies.set(context, copies);
@@ -1161,7 +1163,23 @@ class CoveragePhaseController {
         const covered = (page) => this.adoptedContexts.has(page.context())
             ? []
             : this.appHosts.map((url) => new URL(url).hostname);
-        await timed("activate.frameEvaluate", () => Promise.all([...pages].filter((page) => !page.isClosed?.()).flatMap((page) => page.frames().map((frame) => [frame, covered(page)])).map(([frame, coveredHosts]) => frame
+        const carried = (page) => contextFirstAttempt.has(page.context()) && contextFirstAttempt.get(page.context()) !== this.scope.attemptId;
+        if (timingBuckets) {
+            for (const page of [...pages].filter((page) => !page.isClosed?.())) {
+                const frames = page.frames();
+                const kind = carried(page) ? "carried" : "own";
+                timingCount(`diag.pages.${kind}`);
+                timingCount(`diag.frames.${kind}`, frames.length);
+                if (frames.length > 1)
+                    timingCount(`diag.multiFramePages.${kind}`);
+                for (const frame of frames) {
+                    const url = frame.url();
+                    const cls = url === "" || url.startsWith("about:") ? "blank" : url.startsWith("http://localhost") || url.startsWith("http://127.0.0.1") ? "app" : url.split(":")[0];
+                    timingCount(`diag.frameUrl.${kind}.${frame === page.mainFrame() ? "main" : "sub"}.${cls}`);
+                }
+            }
+        }
+        await timed("activate.frameEvaluate", () => Promise.all([...pages].filter((page) => !page.isClosed?.()).flatMap((page) => page.frames().map((frame) => [frame, covered(page), page])).map(([frame, coveredHosts, page]) => DIAG_NOOP_CARRIED && carried(page) ? frame.evaluate(() => 0).catch(() => undefined) : frame
             .evaluate(({ id, attemptId, storageKey, scopeCookie, scopeValue, phaseCookie, scopeSiteCookie, phaseSiteCookie, coveredHosts }) => {
             globalThis.__SUPERCOV_PHASE_ID__ = id;
             const coverageGlobal = globalThis;
@@ -1362,6 +1380,9 @@ function announceAttempt({ attemptId, scopeHeader, scopeValue, scopeCookie, scop
 // While timing: how many tests' scripts each context has run (a context
 // that outlives its test is registered by every later test).
 const contextScriptCopies = new WeakMap();
+// Diagnostic only (Speed sets it): which attempt first registered a context.
+const DIAG_NOOP_CARRIED = typeof process !== "undefined" && process.env?.SUPERCOV_DIAG_NOOP_CARRIED === "1";
+const contextFirstAttempt = new WeakMap();
 /** Whether a context's browser is Chromium; false when it cannot be told. */
 function isChromium(context) {
     try {
