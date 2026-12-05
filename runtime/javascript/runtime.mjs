@@ -2601,7 +2601,7 @@ function registerProbeV2(definition) {
   const clock = file.clock;
   file.hit = (index) => {
     if (hitEpochs[index] !== clock.e)
-      recordCoverageHitV2(file, index);
+      recordCoverageHitV2Apart(file, index);
   };
   // What a decision's outcome calls: this file's end, by decision alone, with
   // its vector and the outcome, which a false one leaves out (`end(3, 1)`,
@@ -2663,6 +2663,13 @@ function coverageHitV2(file, index) {
     return;
   recordCoverageHitV2(file, index);
 }
+// The record a file's hit makes, called through a Proxy, which V8's
+// optimizing compiler never inlines. Hot itself, the hit was compiled with the
+// record inlined into it, and V8 then weighed inlining the hit at that
+// compiled size (42 bytes of bytecode, 803 inlined): over its limit, so no
+// hot caller inlined it. In Excalidraw's woff2 glue that left 600 million
+// hits as calls, 2 s of one worker's time.
+var recordCoverageHitV2Apart = typeof Proxy === "function" ? new Proxy(recordCoverageHitV2, {}) : recordCoverageHitV2;
 function recordCoverageHitV2(file, index) {
   const id = probePointName(file, index);
   if (!id)
