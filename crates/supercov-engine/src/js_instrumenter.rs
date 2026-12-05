@@ -6244,6 +6244,9 @@ fn instrument_candidate_with_binding(
         mcdc_condition: mcdc_condition.clone(),
         mcdc_end: mcdc_end.clone(),
         probe_end_v2: probe_end_v2.clone(),
+        probe_hits_v2: probe_hits_v2.clone(),
+        probe_clock_v2: probe_clock_v2.clone(),
+        decision_slots: decision_slots(extra.next(), &collector.decisions),
         names,
         scope_declarations: Vec::new(),
         decision_index: 0,
@@ -7143,6 +7146,24 @@ fn numeric<'a>(ast: AstBuilder<'a>, value: usize) -> Expression<'a> {
 struct ExtraPoints {
     base: usize,
     ids: Vec<String>,
+}
+
+/// Where each decision's vectors start in the file's epochs: after its
+/// points, in decision order, `2 * 3^width` slots for each decision of at
+/// most six conditions, as the runtime's registration lays them out.
+fn decision_slots(points: usize, decisions: &[CandidateDecision]) -> Vec<Option<usize>> {
+    let mut next = points;
+    decisions
+        .iter()
+        .map(|decision| {
+            let width = decision.conditions.len() as u32;
+            (width <= 6).then(|| {
+                let first = next;
+                next += 2 * 3usize.pow(width);
+                first
+            })
+        })
+        .collect()
 }
 
 impl ExtraPoints {
@@ -9848,6 +9869,13 @@ struct ControlProbeV2Transformer<'a, 's> {
     /// The file's own decision end, bound to it: `end(decision, vector)`
     /// records the false outcome, `end(decision, vector, 1)` the true one.
     probe_end_v2: String,
+    /// The file's epochs and clock: an outcome whose vector is known here
+    /// checks its slot itself, as a statement probe in a loop does.
+    probe_hits_v2: String,
+    probe_clock_v2: String,
+    /// Where each decision's vectors start in the file's epochs, after its
+    /// points, for one narrow enough for the runtime to keep them there.
+    decision_slots: Vec<Option<usize>>,
     names: CandidateNames<'s>,
     scope_declarations: Vec<Vec<String>>,
     decision_index: usize,
@@ -10263,11 +10291,44 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         // Where the outcome says which conditions were evaluated and what
         // each was, the vector is that number: what the temporaries would sum
         // to at every evaluation that reaches this call.
-        let vector = match applied.forced[usize::from(outcome)] {
-            Some(vector) => self.number(vector),
-            None => self.encoded(applied),
+        let Some(vector) = applied.forced[usize::from(outcome)] else {
+            return self.end_call(
+                applied.index,
+                self.encoded(applied),
+                outcome.then(|| self.number(1)),
+            );
         };
-        self.end_call(applied.index, vector, outcome.then(|| self.number(1)))
+        let call = self.end_call(
+            applied.index,
+            self.number(vector),
+            outcome.then(|| self.number(1)),
+        );
+        // `hits[slot] === clock.e || end(…)`: every repeat of the outcome
+        // in the same context ends at the check, with nothing to inline.
+        // The end's own check read the file's vectors for the decision first.
+        let Some(first) = self.decision_slots[applied.index] else {
+            return call;
+        };
+        let slot = first as u64 + 2 * vector + u64::from(outcome);
+        let span = Span::default();
+        let seen = self.ast.expression_binary(
+            span,
+            Expression::from(self.ast.member_expression_computed(
+                span,
+                self.identifier(&self.probe_hits_v2),
+                self.number(slot),
+                false,
+            )),
+            BinaryOperator::StrictEquality,
+            Expression::from(self.ast.member_expression_static(
+                span,
+                self.identifier(&self.probe_clock_v2),
+                self.ast.identifier_name(span, "e"),
+                false,
+            )),
+        );
+        self.ast
+            .expression_logical(span, seen, LogicalOperator::Or, call)
     }
 
     /// `end(decision, vector)` for a false outcome, `end(decision, vector,
@@ -15543,6 +15604,47 @@ export function shapes(n: number): unknown {
         output.unwrap()
     }
 
+    /// `code` with each outcome's own check, `hits[slot] === clock.e ||
+    /// END(…)` (and the parentheses a `&&` puts around it), left `END(…)`:
+    /// the shapes are of what records a decision, which the check only skips.
+    fn without_outcome_checks(code: &str) -> String {
+        let mut code = code.to_owned();
+        while let Some(at) = code.find(" || END(") {
+            let check = code[..at].rfind(|c: char| c == ' ').unwrap();
+            // `hits[slot] === clock.e`: the check's last two tokens.
+            let start = code[..check - " ===".len()]
+                .rfind(['(', ' ', '\t', '\n'])
+                .unwrap()
+                + 1;
+            assert!(code[start..at].contains("] === ") && code[start..at].ends_with(".e"));
+            let call = at + " || ".len();
+            let mut depth = 0;
+            let end = call
+                + code[call..]
+                    .char_indices()
+                    .find(|(_, c)| {
+                        depth += match c {
+                            '(' => 1,
+                            ')' => -1,
+                            _ => 0,
+                        };
+                        *c == ')' && depth == 0
+                    })
+                    .unwrap()
+                    .0
+                + 1;
+            let wrapped = code[..start].ends_with('(') && code[end..].starts_with(')');
+            let inner = code[call..end].to_owned();
+            let (from, to) = if wrapped {
+                (start - 1, end + 1)
+            } else {
+                (start, end)
+            };
+            code.replace_range(from..to, &inner);
+        }
+        code
+    }
+
     fn decision_shape(source: &str, file: &str) -> String {
         let output = without_probes(source, file);
         // The file's own end, `__supercovEnd<n>`, bound beside its hit.
@@ -15555,7 +15657,7 @@ export function shapes(n: number): unknown {
             .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
             .unwrap();
         let call = format!("{}(", &output.code[bound..bound + length]);
-        let code = output.code.replace(&call, "END(");
+        let code = without_outcome_checks(&output.code.replace(&call, "END("));
         let mut names: Vec<&str> = Vec::new();
         let mut shaped = String::new();
         let mut rest = code.as_str();
@@ -15591,6 +15693,66 @@ export function shapes(n: number): unknown {
         }
         shaped.push_str(rest);
         shaped
+    }
+
+    #[test]
+    fn an_outcome_of_a_known_vector_checks_its_own_slot() {
+        // Three decisions: one condition, seven (too wide for the file's
+        // epochs, kept in a Map), two. The narrow ones' vectors follow the
+        // points, `2 * 3^width` slots each, skipping the wide one.
+        let output = without_probes(
+            concat!(
+                "export function f(a, b, c, d, e, g, h, i) {\n",
+                "  if (a) return 1;\n",
+                "  if (a && b && c && d && e && g && h) return 2;\n",
+                "  return i || b ? 3 : 4;\n",
+                "}\n",
+            ),
+            "src/f.mjs",
+        );
+        let registration = &output.code[output.code.find("points: ").unwrap() + "points: ".len()..];
+        let points = registration[..registration.find(',').unwrap()]
+            .parse::<usize>()
+            .unwrap();
+        let checks = output
+            .code
+            .match_indices("] === __supercovClock")
+            .map(|(at, _)| {
+                let open = output.code[..at].rfind('[').unwrap();
+                let slot = output.code[open + 1..at].parse::<usize>().unwrap();
+                let call = &output.code[at..];
+                let call = &call[call.find("|| ").unwrap() + 3..];
+                (
+                    slot,
+                    call[call.find('(').unwrap()..=call.find(')').unwrap()].to_owned(),
+                )
+            })
+            .filter(|(_, call)| {
+                call.starts_with("(0,") || call.starts_with("(2,") || call.starts_with("(1,")
+            })
+            .collect::<Vec<_>>();
+        // `a`: true is vector 2, false 1, at the first decision's slots.
+        assert!(
+            checks.contains(&(points + 2 * 2 + 1, "(0, 2, 1)".to_owned())),
+            "{checks:?}"
+        );
+        assert!(
+            checks.contains(&(points + 2, "(0, 1)".to_owned())),
+            "{checks:?}"
+        );
+        // The seven-condition decision records through the end alone.
+        assert!(
+            !checks.iter().any(|(_, call)| call.starts_with("(1,")),
+            "{checks:?}"
+        );
+        assert!(output.code.contains(", 2186, 1)"), "{}", output.code);
+        // `i || b` after the first decision's six slots, the wide one none.
+        assert!(
+            checks.iter().any(|(slot, call)| call.starts_with("(2,")
+                && *slot >= points + 6
+                && *slot < points + 6 + 18),
+            "{checks:?}"
+        );
     }
 
     #[test]

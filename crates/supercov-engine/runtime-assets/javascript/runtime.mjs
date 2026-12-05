@@ -389,11 +389,10 @@ function activateProbeV2Key(key, force = false) {
         const file = typeof held.deref === "function" ? held.deref() : held;
         if (file === void 0)
           continue;
+        // The narrow decisions' vectors with the points.
         file.hitEpochs.fill(0);
         for (const vectors of file.decisionEpochs) {
-          if (vectors.size === void 0)
-            vectors.fill(0);
-          else
+          if (vectors.size !== void 0)
             vectors.clear();
         }
       }
@@ -2555,6 +2554,16 @@ function probeDecisionName(file, place) {
 function registerProbeV2(definition) {
   var _a8, _b;
   const pointCount = definition.points;
+  // A narrow decision's vectors live in the file's epochs after its points,
+  // in decision order, so a probe that knows its vector checks the slot the
+  // way a statement probe does (`hits[slot] === clock.e || end(...)`).
+  let decisionSlots = 0;
+  for (const width of definition.decisionWidths) {
+    if (width <= 6)
+      decisionSlots += 2 * 3 ** width;
+  }
+  const epochs = new Uint32Array(pointCount + decisionSlots);
+  let nextSlot = pointCount;
   const file = {
     key: definition.key,
     pointCount,
@@ -2564,12 +2573,12 @@ function registerProbeV2(definition) {
     decisionAliases: probeAliases(definition.decisionAliases),
     decisionWidths: definition.decisionWidths,
     clock: state.probeV2Clock,
-    hitEpochs: new Uint32Array(pointCount),
+    hitEpochs: epochs,
     // A narrow decision's vectors in an array, a wide one's in a Map, told
     // apart by `size`, which only the Map has: `instanceof Uint32Array` read
     // the global on every evaluation, and under Vitest's jsdom environment
     // each read is a getter call, most of a canvas app's measured unit time.
-    decisionEpochs: definition.decisionWidths.map((width) => width <= 6 ? new Uint32Array(2 * 3 ** width) : /* @__PURE__ */ new Map()),
+    decisionEpochs: definition.decisionWidths.map((width) => width <= 6 ? epochs.subarray(nextSlot, nextSlot += 2 * 3 ** width) : /* @__PURE__ */ new Map()),
     pendingDefaults: new Uint32Array(definition.defaultCount || 0),
     // A selection's outcomes -- short falsy, short truthy, right falsy, right
     // truthy -- are four consecutive points per site from the first index.
