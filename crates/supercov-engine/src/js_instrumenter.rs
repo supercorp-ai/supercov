@@ -13215,7 +13215,10 @@ pub(crate) mod tests {
     /// keeps its `?.`, and an author's function in an argument slot gets no
     /// parens of Supercov's (the printer keeps them, as a hint that it is
     /// called at once). A sequence in such a slot keeps its own, and a type
-    /// Supercov gives a defaulted parameter follows its name.
+    /// Supercov gives a defaulted parameter follows its name. An arrow's
+    /// expression body stays an expression, a directive and a statement the
+    /// author left to automatic semicolons end before Supercov's text, and
+    /// Supercov's text never runs into the author's word before it.
     #[test]
     fn supercovs_code_around_the_authors_expressions_is_the_generators_program() {
         for (file, source) in [
@@ -13226,6 +13229,26 @@ pub(crate) mod tests {
             (
                 "src/assign.js",
                 "export function f(named, x) {\n  named &&= function () { return x; };\n  named ||= (function () { return 1; });\n  named ??= [function () {}, () => x];\n  return named;\n}\n",
+            ),
+            (
+                "src/with.cjs",
+                "function f(a) {\n  with (a) {\n    return () => x;\n  }\n}\nmodule.exports = f;\n",
+            ),
+            (
+                "src/invoked.js",
+                "export const r = (() => 3)?.();\nexport const s = (function () { return 4; })?.();\n",
+            ),
+            (
+                "src/directive.js",
+                "export function d() {\n  'use something'\n}\nexport const e = function () { \"x\" };\n",
+            ),
+            (
+                "src/asi.js",
+                "export function t(o) {\n  let a = () => a\n  a?.()?.length\n  return a\n}\n",
+            ),
+            (
+                "src/delete.js",
+                "export function del(o) {\n  return delete[1]?.r;\n}\n",
             ),
             (
                 "src/defaults.ts",

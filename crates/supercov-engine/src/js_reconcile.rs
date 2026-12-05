@@ -169,6 +169,41 @@ pub(crate) enum Piece {
     Inserted(String),
 }
 
+/// A space where Supercov's text meets the author's and the two would run
+/// into one token: a word into a word (`delete[1]` whose operand Supercov
+/// replaced: `delete __scOS16(…)`), `+` into `+`, `-` into `-`.
+fn separate_tokens(source: &str, pieces: Vec<Piece>) -> Vec<Piece> {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || !c.is_ascii();
+    let joins = |left: char, right: char| {
+        (word(left) && word(right))
+            || (left == '+' && right == '+')
+            || (left == '-' && right == '-')
+    };
+    let text = |piece: &Piece| -> String {
+        match piece {
+            Piece::Source(start, end) => source[*start as usize..*end as usize].to_string(),
+            Piece::Inserted(text) => text.clone(),
+        }
+    };
+    let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
+    let mut last: Option<(char, bool)> = None;
+    for piece in pieces {
+        let piece_text = text(&piece);
+        let inserted = matches!(piece, Piece::Inserted(_));
+        if let (Some((left, left_inserted)), Some(right)) = (last, piece_text.chars().next())
+            && (left_inserted || inserted)
+            && joins(left, right)
+        {
+            out.push(Piece::Inserted(" ".into()));
+        }
+        if let Some(c) = piece_text.chars().last() {
+            last = Some((c, inserted));
+        }
+        out.push(piece);
+    }
+    out
+}
+
 /// Why a file is printed by the code generator instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unsupported(pub String);
@@ -406,9 +441,22 @@ impl<'a> Printer<'a, '_> {
                 self.original_range(*child)
             };
             let pieces = self.emit(*child)?;
-            if range.is_none()
-                && let Some(after) = previous_unterminated.take()
-            {
+            // Supercov's text first: a statement of Supercov's, or one it
+            // wrapped around the author's code (`(_optionalCall=0, …)`), which
+            // would read as a continuation of a statement without its `;`.
+            // Only between statements: a `for`'s declaration has no `;` of
+            // its own to be missing.
+            let statements = matches!(
+                node.kind,
+                AstKind::Program(_)
+                    | AstKind::BlockStatement(_)
+                    | AstKind::FunctionBody(_)
+                    | AstKind::StaticBlock(_)
+                    | AstKind::SwitchCase(_)
+            );
+            let opens_with_ours = range.is_none()
+                || (statements && matches!(pieces.first(), Some(Piece::Inserted(_))));
+            if opens_with_ours && let Some(after) = previous_unterminated.take() {
                 // The author's statement before ends where Supercov's begins.
                 edits.push(Edit {
                     start: after,
@@ -585,7 +633,7 @@ impl<'a> Printer<'a, '_> {
         if cursor < end {
             pieces.push(Piece::Source(cursor, end));
         }
-        Ok(pieces)
+        Ok(separate_tokens(self.source, pieces))
     }
 
     /// Whether an author's child missing from the nearest originals still
@@ -683,7 +731,17 @@ impl<'a> Printer<'a, '_> {
                 // source has it: V8's range for an optional call's arguments
                 // starts there, and maps to the author's.
                 let open = if call.optional { "?.(" } else { "(" };
-                match self.own_text(index, call.callee.span().end, open) {
+                // After the author's callee, or the author's code inside a
+                // callee Supercov wrapped (`(_optionalCall = 1, a)?.(`).
+                let callee = self.node_of(call.callee.address())?;
+                let callee_end = if self.nodes[callee].original {
+                    Some(self.nodes[callee].span.end)
+                } else {
+                    self.original_range(callee).map(|(_, end)| end)
+                };
+                let own_open = callee_end.and_then(|after| self.own_text(index, after, open));
+                let opened_own = own_open.is_some();
+                match own_open {
                     Some(own) => out.push(own),
                     None => lit(&mut out, open),
                 }
@@ -699,7 +757,16 @@ impl<'a> Printer<'a, '_> {
                         argument => out.extend(self.expression(argument.to_expression(), false)?),
                     }
                 }
-                lit(&mut out, ")");
+                // And its own `)`, the last of its text, where its `(` is.
+                let end = node.span.end;
+                let own_close = opened_own
+                    && end > node.span.start
+                    && self.source.as_bytes().get(end as usize - 1) == Some(&b')');
+                if own_close {
+                    out.push(Piece::Source(end - 1, end));
+                } else {
+                    lit(&mut out, ")");
+                }
             }
             AstKind::NewExpression(call) => {
                 lit(&mut out, "new ");
@@ -807,6 +874,28 @@ impl<'a> Printer<'a, '_> {
                     out.extend(self.statement(statement)?);
                 }
                 lit(&mut out, "}");
+            }
+            // An arrow's expression body is the expression, not a block:
+            // `() => x` with a body Supercov made again still returns `x`.
+            AstKind::FunctionBody(body)
+                if node.parent.is_some_and(|parent| {
+                    matches!(self.nodes[parent].kind, AstKind::ArrowFunctionExpression(arrow) if arrow.expression)
+                }) =>
+            {
+                let Some(Statement::ExpressionStatement(statement)) = body.statements.first() else {
+                    return Err(Unsupported("an expression body without its expression".into()));
+                };
+                let object = matches!(
+                    statement.expression.without_parentheses(),
+                    Expression::ObjectExpression(_)
+                );
+                if object {
+                    lit(&mut out, "(");
+                }
+                out.extend(self.expression(&statement.expression, false)?);
+                if object {
+                    lit(&mut out, ")");
+                }
             }
             AstKind::FunctionBody(body) => {
                 lit(&mut out, "{");
@@ -1035,6 +1124,7 @@ impl<'a> Printer<'a, '_> {
         let terminated_kind = matches!(
             node.kind,
             AstKind::ExpressionStatement(_)
+                | AstKind::Directive(_)
                 | AstKind::VariableDeclaration(_)
                 | AstKind::ReturnStatement(_)
                 | AstKind::ThrowStatement(_)
@@ -1090,7 +1180,15 @@ impl<'a> Printer<'a, '_> {
         // expression cannot hold without parens: its commas would read as
         // the slot's own.
         let sequence = matches!(expression, Expression::SequenceExpression(_));
-        if (operand || sequence) && self.nodes[index].original && !tight {
+        // A function the author parenthesized, whose parens a transformer
+        // dropped (`(() => 3)?.()` taken into a probe's sequence): the
+        // printer writes them again, as the hint that it is called at once.
+        let invoked = match expression {
+            Expression::FunctionExpression(function) => function.pife,
+            Expression::ArrowFunctionExpression(arrow) => arrow.pife,
+            _ => false,
+        };
+        if (operand || sequence || invoked) && self.nodes[index].original && !tight {
             let mut wrapped = vec![Piece::Inserted("(".into())];
             wrapped.extend(pieces);
             wrapped.push(Piece::Inserted(")".into()));
