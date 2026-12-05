@@ -17043,12 +17043,12 @@ fn a_rust_run_that_cannot_put_its_wrangler_in_place_says_so() {
 fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
     for (fault, said) in [
         ("fs.create_dir_all@17", "injected fault at fs"),
-        ("fs.write@6", "rust-worker-0"),
+        ("fs.write@7", "rust-worker-0"),
         ("fs.create_dir_all@18", "injected fault at fs"),
-        ("fs.write@7", "injected fault at fs"),
         ("fs.write@8", "injected fault at fs"),
+        ("fs.write@9", "injected fault at fs"),
         ("fs.read_to_string@21", "wrangler.toml"),
-        ("fs.write@9", "wrangler.toml"),
+        ("fs.write@10", "wrangler.toml"),
         // The Worker crate's inputs captured and digested, and the crate
         // prepared for its build.
         ("fs.canonicalize@12", "injected fault at fs"),
@@ -17099,7 +17099,7 @@ fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
     project.commit("worker");
     let ran = project.supercov_with(
         &["--", "node", "--test"],
-        &[("SUPERCOV_TEST_FAULT", "fs.write@9")],
+        &[("SUPERCOV_TEST_FAULT", "fs.write@10")],
     );
     let stderr = ran.stderr();
     assert_eq!(ran.code(), 1, "{stderr}");
@@ -18123,30 +18123,33 @@ fn tests_affected_names_the_record_it_cannot_read() {
     );
 }
 
-/// The workspace gets a git repository of its own, cloned from the
-/// project's: its HEAD, branch or detached commit, remotes and their
-/// branches, and an index. Each step of that failing leaves the workspace
+/// The workspace gets a git repository of its own that borrows the
+/// project's objects: its branches and tags, its HEAD, branch or detached
+/// commit, remotes and their branches, and an index. Each step of that failing leaves the workspace
 /// without one and the run goes on; asked to, it says which step failed.
 #[test]
 fn a_workspace_whose_git_repository_cannot_be_made_runs_without_one() {
     let on_branch = [
-        ("git@1", "git clone --quiet --shared --bare"),
-        ("git@2", "git config core.bare false"),
-        ("git@4", "git symbolic-ref HEAD refs/heads/"),
-        ("git@5", "git remote remove origin"),
-        ("git@6", "git remote: injected fault at git"),
-        ("git@7", "git config --get remote.origin.url"),
-        ("git@8", "git remote add origin https://example.com/w.git"),
-        ("git@9", "git fetch --quiet --no-tags"),
-        ("git@10", "git read-tree HEAD"),
+        ("git@1", "git init --quiet --bare"),
+        ("git@2", "git rev-parse --git-common-dir"),
+        ("git@3", "git fetch --quiet --no-tags"),
+        ("git@4", "git config core.bare false"),
+        ("git@6", "git symbolic-ref HEAD refs/heads/"),
+        ("git@7", "git remote: injected fault at git"),
+        ("git@8", "git config --get remote.origin.url"),
+        ("git@9", "git remote add origin https://example.com/w.git"),
+        ("git@10", "git fetch --quiet --no-tags"),
+        ("git@11", "git read-tree HEAD"),
         ("fs.create_dir_all@8", "injected fault at fs"),
+        // The objects borrowed, then Supercov's directories excluded.
         ("fs.write@3", "injected fault at fs"),
+        ("fs.write@4", "injected fault at fs"),
     ];
     let detached = [
-        ("git@4", "git rev-parse HEAD"),
-        ("git@5", "git update-ref --no-deref HEAD"),
+        ("git@6", "git rev-parse HEAD"),
+        ("git@7", "git update-ref --no-deref HEAD"),
         // HEAD set, the next step failing.
-        ("git@6", "git remote remove origin"),
+        ("git@8", "git remote: injected fault at git"),
     ];
     for (detach, cases) in [(false, &on_branch[..]), (true, &detached[..])] {
         for (fault, said) in cases {
@@ -18184,7 +18187,7 @@ fn a_run_that_cannot_bring_back_what_its_tests_wrote_says_so() {
         ("fs.read_dir@55", "/out"),
         ("fs.read#workspace.naming-the-project.read", "workspaces"),
         ("fs.create_dir_all@18", "/out: injected fault at fs"),
-        ("fs.write@5", "out/note.txt"),
+        ("fs.write@6", "out/note.txt"),
         ("fs.copy@6", "out/data.bin"),
     ] {
         let project = Project::cart("outputs-back");
