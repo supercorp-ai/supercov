@@ -13,8 +13,8 @@ const server = createServer(async (request, response) => {
     const cookie = cookies(request);
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({
-      scope: request.headers["x-supercov-scope"] ?? cookie.__supercov_scope ?? null,
-      phase: request.headers["x-supercov-phase"] ?? cookie.__supercov_phase ?? null,
+      scope: request.headers["x-supercov-scope"] ?? cookie.__supercov_scope ?? cookie.__supercov_scope_site ?? null,
+      phase: request.headers["x-supercov-phase"] ?? cookie.__supercov_phase ?? cookie.__supercov_phase_site ?? null,
     }));
     return;
   }
@@ -57,8 +57,8 @@ server.on("upgrade", (request, socket, head) => {
 webSockets.on("connection", (webSocket, request) => {
   const cookie = cookies(request);
   webSocket.send(JSON.stringify({
-    scope: request.headers["x-supercov-scope"] ?? cookie.__supercov_scope ?? null,
-    phase: request.headers["x-supercov-phase"] ?? cookie.__supercov_phase ?? null,
+    scope: request.headers["x-supercov-scope"] ?? cookie.__supercov_scope ?? cookie.__supercov_scope_site ?? null,
+    phase: request.headers["x-supercov-phase"] ?? cookie.__supercov_phase ?? cookie.__supercov_phase_site ?? null,
   }));
 });
 

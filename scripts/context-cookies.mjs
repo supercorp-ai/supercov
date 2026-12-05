@@ -35,7 +35,7 @@ createServer((request, response) => {
   const path = new URL(request.url, 'http://x').pathname;
   if (path === '/api/after-clear') {
     // Whether the request still carried a test's scope, for the gate.
-    appendFileSync('after-clear.log', /__supercov_scope=/.test(request.headers.cookie ?? '') ? 'scoped\\n' : 'unscoped\\n');
+    appendFileSync('after-clear.log', /__supercov_scope(?:_site)?=/.test(request.headers.cookie ?? '') ? 'scoped\\n' : 'unscoped\\n');
   }
   response.end(answer(path));
 }).listen(${port});

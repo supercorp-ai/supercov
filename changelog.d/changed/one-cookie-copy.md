@@ -1,0 +1,1 @@
+- Playwright under Chromium: each action gives an app host on https or localhost one copy of Supercov's scope and phase cookies, the Secure site copy, instead of that and a Lax copy with the same values. Servers read either. Fewer cookie writes per action for every open browser context.
