@@ -1,0 +1,988 @@
+//! The instrumented copy as the author's text with Supercov's code inserted.
+//!
+//! The instrumenter transforms an AST and, until this module, printed it again
+//! with oxc's code generator: every byte of the copy was the printer's, and a
+//! project's own coverage tools read the author's positions back through a
+//! source map that knew where nodes started but rarely where they ended. Jest,
+//! Vitest and c8 reported statements, branches and functions a column off, or
+//! with no end, on code without a single probe nearby.
+//!
+//! Here the transformed AST is printed against the source instead. A node the
+//! parser made from the author's text (its kind and span recorded before any
+//! transformer ran) is copied from the source byte for byte, its changed
+//! children spliced in at their own spans. A node Supercov made is printed on
+//! one line, so no line moves, with the author's nodes inside it copied in
+//! place. Every character the author wrote keeps its own position in the map;
+//! what Supercov inserted maps to nothing.
+//!
+//! A shape this printer does not know is not guessed at: `reconcile` says so,
+//! and the file is printed as before. Every result is also checked: the copy is
+//! parsed again and must be the program the code generator prints.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use oxc_allocator::{Address, Allocator, GetAddress, UnstableAddress};
+use oxc_ast::ast::*;
+use oxc_ast::{AstKind, AstType};
+use oxc_ast_visit::Visit;
+use oxc_codegen::{Codegen, CodegenOptions, CommentOptions, Context, Gen, GenExpr};
+use oxc_parser::{ParseOptions, Parser};
+use oxc_span::{GetSpan, SourceType, Span};
+use oxc_syntax::precedence::Precedence;
+
+/// A node as the parser made it from the author's text: its kind and span.
+type NodeKey = (AstType, u32, u32);
+
+/// Every node of the source before any transformer ran, with the nodes
+/// directly under each: what is the author's, and what a transformer removed.
+#[derive(Default)]
+pub(crate) struct OriginalNodes {
+    keys: HashSet<NodeKey>,
+    children: HashMap<NodeKey, Vec<NodeKey>>,
+}
+
+struct Recorder<'r> {
+    nodes: &'r mut OriginalNodes,
+    stack: Vec<NodeKey>,
+}
+
+impl<'a> Visit<'a> for Recorder<'_> {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        let span = kind.span();
+        let key = (kind.ty(), span.start, span.end);
+        self.nodes.keys.insert(key);
+        if let Some(parent) = self.stack.last() {
+            self.nodes.children.entry(*parent).or_default().push(key);
+        }
+        self.stack.push(key);
+    }
+
+    fn leave_node(&mut self, _kind: AstKind<'a>) {
+        self.stack.pop();
+    }
+}
+
+/// What the parser made of the source, recorded before the transformers run.
+pub(crate) fn record_original(program: &Program<'_>) -> OriginalNodes {
+    let mut nodes = OriginalNodes::default();
+    Recorder {
+        nodes: &mut nodes,
+        stack: Vec::new(),
+    }
+    .visit_program(program);
+    nodes
+}
+
+/// A node of the transformed AST.
+struct TreeNode<'a> {
+    kind: AstKind<'a>,
+    span: Span,
+    /// The author's node, the first time it is met: a transformer that copied
+    /// one (a compound assignment's target, read again by its probe) makes
+    /// the second a copy of the author's text, which is Supercov's.
+    original: bool,
+    children: Vec<usize>,
+}
+
+struct TreeBuilder<'a, 'o> {
+    originals: &'o OriginalNodes,
+    nodes: Vec<TreeNode<'a>>,
+    stack: Vec<usize>,
+    claimed: HashSet<NodeKey>,
+    by_address: HashMap<Address, usize>,
+}
+
+impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        let span = kind.span();
+        let key = (kind.ty(), span.start, span.end);
+        let original = self.originals.keys.contains(&key) && self.claimed.insert(key);
+        let index = self.nodes.len();
+        self.nodes.push(TreeNode {
+            kind,
+            span,
+            original,
+            children: Vec::new(),
+        });
+        if let Some(parent) = self.stack.last() {
+            self.nodes[*parent].children.push(index);
+        }
+        self.by_address.insert(kind.address(), index);
+        self.stack.push(index);
+    }
+
+    fn leave_node(&mut self, _kind: AstKind<'a>) {
+        self.stack.pop();
+    }
+}
+
+/// What the copy is made of, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Piece {
+    /// The author's text at this range of the source.
+    Source(u32, u32),
+    /// Supercov's text.
+    Inserted(String),
+}
+
+/// Why a file is printed by the code generator instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unsupported(pub String);
+
+struct Printer<'a, 'o> {
+    source: &'a str,
+    originals: &'o OriginalNodes,
+    nodes: Vec<TreeNode<'a>>,
+    by_address: HashMap<Address, usize>,
+}
+
+/// An edit to an author's node, at a range of its text.
+struct Edit {
+    start: u32,
+    end: u32,
+    order: usize,
+    pieces: Vec<Piece>,
+}
+
+fn printed(print: impl FnOnce(&mut Codegen)) -> String {
+    let options = CodegenOptions {
+        minify: true,
+        comments: CommentOptions::disabled(),
+        ..CodegenOptions::default()
+    };
+    let mut codegen = Codegen::new().with_options(options);
+    print(&mut codegen);
+    codegen.into_source_text()
+}
+
+impl<'a> Printer<'a, '_> {
+    fn node_of(&self, address: Address) -> Result<usize, Unsupported> {
+        self.by_address
+            .get(&address)
+            .copied()
+            .ok_or_else(|| Unsupported("a node the walk did not visit".into()))
+    }
+
+    /// Whether any of the author's nodes is under this one.
+    fn holds_original(&self, index: usize) -> bool {
+        self.nodes[index]
+            .children
+            .iter()
+            .any(|child| self.nodes[*child].original || self.holds_original(*child))
+    }
+
+    /// The author's nodes nearest under this one, and the range they span.
+    fn original_range(&self, index: usize) -> Option<(u32, u32)> {
+        let mut range: Option<(u32, u32)> = None;
+        for child in &self.nodes[index].children {
+            let found = if self.nodes[*child].original {
+                Some((self.nodes[*child].span.start, self.nodes[*child].span.end))
+            } else {
+                self.original_range(*child)
+            };
+            if let Some((start, end)) = found {
+                range = Some(range.map_or((start, end), |(s, e)| (s.min(start), e.max(end))));
+            }
+        }
+        range
+    }
+
+    fn nearest_originals(&self, index: usize, into: &mut HashSet<NodeKey>) {
+        for child in &self.nodes[index].children {
+            let node = &self.nodes[*child];
+            if node.original {
+                into.insert((node.kind.ty(), node.span.start, node.span.end));
+            } else {
+                self.nearest_originals(*child, into);
+            }
+        }
+    }
+
+    fn emit(&self, index: usize) -> Result<Vec<Piece>, Unsupported> {
+        if self.nodes[index].original && !self.shape_changed(index) {
+            self.copy(index)
+        } else {
+            self.generate(index)
+        }
+    }
+
+    /// An author's node whose own text no longer says what it is: an arrow
+    /// whose expression body a probe turned into a block.
+    fn shape_changed(&self, index: usize) -> bool {
+        let node = &self.nodes[index];
+        matches!(node.kind, AstKind::FunctionBody(_))
+            && !self.source[node.span.start as usize..].starts_with('{')
+    }
+
+    /// The author's node, its text copied with its changed children spliced in.
+    fn copy(&self, index: usize) -> Result<Vec<Piece>, Unsupported> {
+        let node = &self.nodes[index];
+        let (start, end) = (node.span.start, node.span.end);
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut pending: Vec<(usize, Vec<Piece>)> = Vec::new();
+        let mut present = HashSet::new();
+        self.nearest_originals(index, &mut present);
+        let mut previous_unterminated: Option<u32> = None;
+        for (order, child) in node.children.iter().enumerate() {
+            let child_node = &self.nodes[*child];
+            let range = if child_node.original {
+                Some((child_node.span.start, child_node.span.end))
+            } else {
+                self.original_range(*child)
+            };
+            let pieces = self.emit(*child)?;
+            if range.is_none()
+                && let Some(after) = previous_unterminated.take()
+            {
+                // The author's statement before ends where Supercov's begins.
+                edits.push(Edit {
+                    start: after,
+                    end: after,
+                    order,
+                    pieces: vec![Piece::Inserted(";".into())],
+                });
+            }
+            if child_node.original && self.unterminated(*child) {
+                previous_unterminated = Some(child_node.span.end);
+            } else if range.is_some() {
+                previous_unterminated = None;
+            }
+            match range {
+                Some((s, e)) => {
+                    for (pending_order, pending_pieces) in pending.drain(..) {
+                        edits.push(Edit {
+                            start: s,
+                            end: s,
+                            order: pending_order,
+                            pieces: pending_pieces,
+                        });
+                    }
+                    let unchanged =
+                        pieces == [Piece::Source(s, e)] || (s == e && pieces.is_empty());
+                    if !unchanged {
+                        edits.push(Edit {
+                            start: s,
+                            end: e,
+                            order,
+                            pieces,
+                        });
+                    }
+                }
+                None => pending.push((order, pieces)),
+            }
+        }
+        if !pending.is_empty() {
+            // After the last of the author's children: before a block's `}`.
+            let tail = if end > start && self.source.as_bytes().get(end as usize - 1) == Some(&b'}')
+            {
+                end - 1
+            } else {
+                end
+            };
+            for (pending_order, pending_pieces) in pending.drain(..) {
+                edits.push(Edit {
+                    start: tail,
+                    end: tail,
+                    order: pending_order,
+                    pieces: pending_pieces,
+                });
+            }
+        }
+        let key = (node.kind.ty(), start, end);
+        if let Some(children) = self.originals.children.get(&key) {
+            for removed in children.iter().filter(|child| !present.contains(child)) {
+                // An author's child the transformers did not keep is gone
+                // from the program (a type-only import, the `export` around a
+                // handler that is now exported by a wrapper), all but what is
+                // still there of it: its own nodes kept, or what an edit puts
+                // in their place.
+                if self.is_inside_kept(index, removed) {
+                    continue;
+                }
+                let mut kept: Vec<(u32, u32)> = present
+                    .iter()
+                    .filter(|(_, s, e)| removed.1 <= *s && *e <= removed.2)
+                    .map(|(_, s, e)| (*s, *e))
+                    .chain(
+                        edits
+                            .iter()
+                            .filter(|edit| {
+                                edit.end > edit.start
+                                    && removed.1 <= edit.start
+                                    && edit.end <= removed.2
+                            })
+                            .map(|edit| (edit.start, edit.end)),
+                    )
+                    .collect();
+                kept.sort_unstable();
+                let mut from = removed.1;
+                for (s, e) in kept {
+                    if s > from {
+                        edits.push(Edit {
+                            start: from,
+                            end: s,
+                            order: usize::MAX,
+                            pieces: Vec::new(),
+                        });
+                    }
+                    from = from.max(e);
+                }
+                if from < removed.2 {
+                    edits.push(Edit {
+                        start: from,
+                        end: removed.2,
+                        order: usize::MAX,
+                        pieces: Vec::new(),
+                    });
+                }
+            }
+        }
+        edits.sort_by_key(|edit| (edit.start, edit.end > edit.start, edit.order));
+        let mut pieces = Vec::new();
+        let mut cursor = start;
+        for edit in edits {
+            if edit.start < cursor || edit.end > end {
+                let children = node
+                    .children
+                    .iter()
+                    .map(|child| {
+                        format!(
+                            "{:?}{:?}{}",
+                            self.nodes[*child].kind.ty(),
+                            self.nodes[*child].span,
+                            self.nodes[*child].original
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                return Err(Unsupported(format!(
+                    "overlapping edits in {:?} at {}..{} (from {cursor}, to {end}) {children:?}",
+                    node.kind.ty(),
+                    edit.start,
+                    edit.end
+                )));
+            }
+            if edit.start > cursor {
+                pieces.push(Piece::Source(cursor, edit.start));
+            }
+            pieces.extend(edit.pieces);
+            cursor = edit.end;
+        }
+        if cursor < end {
+            pieces.push(Piece::Source(cursor, end));
+        }
+        Ok(pieces)
+    }
+
+    /// Whether an author's child missing from the nearest originals still
+    /// lies inside one of them (it is then that node's business).
+    fn is_inside_kept(&self, index: usize, removed: &NodeKey) -> bool {
+        let mut present = HashSet::new();
+        self.nearest_originals(index, &mut present);
+        present.iter().any(|(_, start, end)| {
+            *start <= removed.1 && removed.2 <= *end && (start, end) != (&removed.1, &removed.2)
+        })
+    }
+
+    /// Supercov's node: printed on one line, the author's nodes in it copied.
+    fn generate(&self, index: usize) -> Result<Vec<Piece>, Unsupported> {
+        let node = &self.nodes[index];
+        if !self.holds_original(index) {
+            return Ok(vec![Piece::Inserted(self.print_pure(node.kind)?)]);
+        }
+        let mut out = Vec::new();
+        let lit = |out: &mut Vec<Piece>, text: &str| out.push(Piece::Inserted(text.to_string()));
+        match node.kind {
+            AstKind::ExpressionStatement(statement) => {
+                out.extend(self.expression(&statement.expression, false)?);
+                lit(&mut out, ";");
+            }
+            AstKind::SequenceExpression(sequence) => {
+                lit(&mut out, "(");
+                for (position, expression) in sequence.expressions.iter().enumerate() {
+                    if position > 0 {
+                        lit(&mut out, ",");
+                    }
+                    out.extend(self.expression(expression, true)?);
+                }
+                lit(&mut out, ")");
+            }
+            AstKind::AssignmentExpression(assignment) => {
+                lit(&mut out, "(");
+                out.extend(self.target(&assignment.left)?);
+                lit(&mut out, assignment.operator.as_str());
+                out.extend(self.expression(&assignment.right, true)?);
+                lit(&mut out, ")");
+            }
+            AstKind::LogicalExpression(logical) => {
+                lit(&mut out, "(");
+                out.extend(self.expression(&logical.left, true)?);
+                lit(&mut out, logical.operator.as_str());
+                out.extend(self.expression(&logical.right, true)?);
+                lit(&mut out, ")");
+            }
+            AstKind::BinaryExpression(binary) => {
+                lit(&mut out, "(");
+                out.extend(self.expression(&binary.left, true)?);
+                lit(&mut out, &format!(" {} ", binary.operator.as_str()));
+                out.extend(self.expression(&binary.right, true)?);
+                lit(&mut out, ")");
+            }
+            AstKind::UnaryExpression(unary) => {
+                lit(&mut out, "(");
+                lit(&mut out, unary.operator.as_str());
+                if unary.operator.is_keyword() {
+                    lit(&mut out, " ");
+                }
+                out.extend(self.expression(&unary.argument, true)?);
+                lit(&mut out, ")");
+            }
+            AstKind::ParenthesizedExpression(parenthesized) => {
+                lit(&mut out, "(");
+                out.extend(self.expression(&parenthesized.expression, false)?);
+                lit(&mut out, ")");
+            }
+            AstKind::ConditionalExpression(conditional) => {
+                lit(&mut out, "(");
+                out.extend(self.expression(&conditional.test, true)?);
+                lit(&mut out, "?");
+                out.extend(self.expression(&conditional.consequent, true)?);
+                lit(&mut out, ":");
+                out.extend(self.expression(&conditional.alternate, true)?);
+                lit(&mut out, ")");
+            }
+            AstKind::CallExpression(call) => {
+                out.extend(self.expression(&call.callee, true)?);
+                lit(&mut out, "(");
+                for (position, argument) in call.arguments.iter().enumerate() {
+                    if position > 0 {
+                        lit(&mut out, ",");
+                    }
+                    match argument {
+                        Argument::SpreadElement(spread) => {
+                            lit(&mut out, "...");
+                            out.extend(self.expression(&spread.argument, true)?);
+                        }
+                        argument => out.extend(self.expression(argument.to_expression(), true)?),
+                    }
+                }
+                lit(&mut out, ")");
+            }
+            AstKind::BlockStatement(block) => {
+                lit(&mut out, "{");
+                for statement in &block.body {
+                    out.extend(self.statement(statement)?);
+                }
+                lit(&mut out, "}");
+            }
+            AstKind::FunctionBody(body) => {
+                lit(&mut out, "{");
+                for statement in &body.statements {
+                    out.extend(self.statement(statement)?);
+                }
+                lit(&mut out, "}");
+            }
+            AstKind::ReturnStatement(statement) => {
+                lit(&mut out, "return");
+                if let Some(argument) = &statement.argument {
+                    lit(&mut out, " ");
+                    out.extend(self.expression(argument, false)?);
+                }
+                lit(&mut out, ";");
+            }
+            AstKind::IfStatement(statement) => {
+                lit(&mut out, "if(");
+                out.extend(self.expression(&statement.test, false)?);
+                lit(&mut out, ")");
+                out.extend(self.statement(&statement.consequent)?);
+                if let Some(alternate) = &statement.alternate {
+                    lit(&mut out, "else ");
+                    out.extend(self.statement(alternate)?);
+                }
+            }
+            AstKind::TryStatement(statement) => {
+                lit(&mut out, "try");
+                out.extend(self.emit(self.node_of(statement.block.address())?)?);
+                if let Some(handler) = &statement.handler {
+                    out.extend(self.emit(self.node_of(handler.address())?)?);
+                }
+                if let Some(finalizer) = &statement.finalizer {
+                    lit(&mut out, "finally");
+                    out.extend(self.emit(self.node_of(finalizer.address())?)?);
+                }
+            }
+            AstKind::VariableDeclaration(declaration) => {
+                lit(&mut out, declaration.kind.as_str());
+                lit(&mut out, " ");
+                for (position, declarator) in declaration.declarations.iter().enumerate() {
+                    if position > 0 {
+                        lit(&mut out, ",");
+                    }
+                    out.extend(self.emit(self.node_of(declarator.unstable_address())?)?);
+                }
+                lit(&mut out, ";");
+            }
+            AstKind::VariableDeclarator(declarator) => {
+                out.extend(self.emit(self.node_of(declarator.id.address())?)?);
+                if let Some(init) = &declarator.init {
+                    lit(&mut out, "=");
+                    out.extend(self.expression(init, true)?);
+                }
+            }
+            kind => {
+                return Err(Unsupported(format!(
+                    "Supercov's {:?} around the author's code",
+                    kind.ty()
+                )));
+            }
+        }
+        Ok(out)
+    }
+
+    fn statement(&self, statement: &Statement<'a>) -> Result<Vec<Piece>, Unsupported> {
+        let index = self.node_of(statement.address())?;
+        let mut pieces = self.emit(index)?;
+        // An author's statement that relied on automatic semicolon insertion
+        // ends here: whatever Supercov puts after it is a statement of its own.
+        if self.nodes[index].original && self.unterminated(index) {
+            pieces.push(Piece::Inserted(";".into()));
+        }
+        Ok(pieces)
+    }
+
+    /// An author's statement whose grammar ends in `;` and whose text has none.
+    fn unterminated(&self, index: usize) -> bool {
+        let node = &self.nodes[index];
+        let terminated_kind = matches!(
+            node.kind,
+            AstKind::ExpressionStatement(_)
+                | AstKind::VariableDeclaration(_)
+                | AstKind::ReturnStatement(_)
+                | AstKind::ThrowStatement(_)
+                | AstKind::BreakStatement(_)
+                | AstKind::ContinueStatement(_)
+                | AstKind::DebuggerStatement(_)
+                | AstKind::DoWhileStatement(_)
+                | AstKind::ImportDeclaration(_)
+                | AstKind::ExportAllDeclaration(_)
+        ) || matches!(node.kind, AstKind::ExportNamedDeclaration(export) if export.declaration.is_none())
+            || matches!(node.kind, AstKind::ExportDefaultDeclaration(export) if export.declaration.is_expression());
+        terminated_kind
+            && !self.source[node.span.start as usize..node.span.end as usize].ends_with(';')
+    }
+
+    fn target(&self, target: &AssignmentTarget<'a>) -> Result<Vec<Piece>, Unsupported> {
+        self.emit(self.node_of(target.address())?)
+    }
+
+    /// An expression in a slot of Supercov's: the author's, when it is not
+    /// one that binds tighter than any operator, keeps its meaning in parens.
+    fn expression(
+        &self,
+        expression: &Expression<'a>,
+        operand: bool,
+    ) -> Result<Vec<Piece>, Unsupported> {
+        let index = self.node_of(expression.address())?;
+        let pieces = self.emit(index)?;
+        let tight = matches!(
+            expression,
+            Expression::Identifier(_)
+                | Expression::BooleanLiteral(_)
+                | Expression::NullLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BigIntLiteral(_)
+                | Expression::StringLiteral(_)
+                | Expression::RegExpLiteral(_)
+                | Expression::TemplateLiteral(_)
+                | Expression::ThisExpression(_)
+                | Expression::ParenthesizedExpression(_)
+                | Expression::CallExpression(_)
+                | Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::PrivateFieldExpression(_)
+                | Expression::ArrayExpression(_)
+                | Expression::Super(_)
+        );
+        if operand && self.nodes[index].original && !tight {
+            let mut wrapped = vec![Piece::Inserted("(".into())];
+            wrapped.extend(pieces);
+            wrapped.push(Piece::Inserted(")".into()));
+            return Ok(wrapped);
+        }
+        Ok(pieces)
+    }
+
+    /// A node of Supercov's with nothing of the author's in it.
+    fn print_pure(&self, kind: AstKind<'a>) -> Result<String, Unsupported> {
+        let ctx = Context::default();
+        let text = match kind {
+            AstKind::ExpressionStatement(node) => printed(|p| node.print(p, ctx)),
+            AstKind::VariableDeclaration(node) => printed(|p| {
+                node.print(p, ctx);
+                p.print_str(";");
+            }),
+            AstKind::IfStatement(node) => printed(|p| node.print(p, ctx)),
+            AstKind::BlockStatement(node) => printed(|p| node.print(p, ctx)),
+            AstKind::ReturnStatement(node) => printed(|p| node.print(p, ctx)),
+            AstKind::TryStatement(node) => printed(|p| node.print(p, ctx)),
+            AstKind::ImportDeclaration(node) => printed(|p| node.print(p, ctx)),
+            AstKind::ExportNamedDeclaration(node) => printed(|p| node.print(p, ctx)),
+            AstKind::ExportDefaultDeclaration(node) => printed(|p| node.print(p, ctx)),
+            AstKind::CallExpression(node) => {
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            }
+            AstKind::IdentifierReference(node) => node.name.to_string(),
+            AstKind::NumericLiteral(node) => {
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            }
+            AstKind::StringLiteral(node) => printed(|p| node.print(p, ctx)),
+            AstKind::SequenceExpression(node) => format!(
+                "({})",
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            ),
+            AstKind::AssignmentExpression(node) => format!(
+                "({})",
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            ),
+            AstKind::LogicalExpression(node) => format!(
+                "({})",
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            ),
+            AstKind::BinaryExpression(node) => format!(
+                "({})",
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            ),
+            AstKind::UnaryExpression(node) => format!(
+                "({})",
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            ),
+            AstKind::ConditionalExpression(node) => format!(
+                "({})",
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            ),
+            AstKind::StaticMemberExpression(node) => {
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            }
+            AstKind::ComputedMemberExpression(node) => {
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            }
+            AstKind::IdentifierName(node) => node.name.to_string(),
+            AstKind::EmptyStatement(_) => ";".to_string(),
+            AstKind::BindingIdentifier(node) => node.name.to_string(),
+            kind => {
+                return Err(Unsupported(format!(
+                    "Supercov's {:?} on its own",
+                    kind.ty()
+                )));
+            }
+        };
+        let mut text = text.trim_end_matches('\n').to_string();
+        // The minifying printer leaves a statement's `;` to the next one.
+        let statement = matches!(
+            kind,
+            AstKind::ExpressionStatement(_)
+                | AstKind::VariableDeclaration(_)
+                | AstKind::ReturnStatement(_)
+                | AstKind::ImportDeclaration(_)
+                | AstKind::ExportNamedDeclaration(_)
+                | AstKind::ExportDefaultDeclaration(_)
+        );
+        if statement && !text.ends_with(';') && !text.ends_with('}') {
+            text.push(';');
+        }
+        Ok(text)
+    }
+}
+
+/// The copy, and what it is made of.
+pub(crate) struct Reconciled {
+    pub code: String,
+    pub pieces: Vec<Piece>,
+}
+
+/// The transformed program as the author's text with Supercov's inserted.
+pub(crate) fn reconcile(
+    program: &Program<'_>,
+    source: &str,
+    originals: &OriginalNodes,
+) -> Result<Reconciled, Unsupported> {
+    let mut builder = TreeBuilder {
+        originals,
+        nodes: Vec::new(),
+        stack: Vec::new(),
+        claimed: HashSet::new(),
+        by_address: HashMap::new(),
+    };
+    builder.visit_program(program);
+    let printer = Printer {
+        source,
+        originals,
+        nodes: builder.nodes,
+        by_address: builder.by_address,
+    };
+    let root = 0;
+    if !printer
+        .nodes
+        .first()
+        .is_some_and(|node| matches!(node.kind, AstKind::Program(_)) && node.original)
+    {
+        return Err(Unsupported("the program is not the author's".into()));
+    }
+    let mut pieces = Vec::new();
+    // Before the program's own span: nothing; after it: trailing trivia.
+    let span = printer.nodes[root].span;
+    if span.start > 0 {
+        pieces.push(Piece::Source(0, span.start));
+    }
+    pieces.extend(printer.emit(root)?);
+    if (span.end as usize) < source.len() {
+        pieces.push(Piece::Source(span.end, source.len() as u32));
+    }
+    let pieces = merge(pieces);
+    let mut code = String::new();
+    for piece in &pieces {
+        match piece {
+            Piece::Source(start, end) => code.push_str(&source[*start as usize..*end as usize]),
+            Piece::Inserted(text) => {
+                if text.contains('\n') {
+                    return Err(Unsupported("an insertion spanning lines".into()));
+                }
+                code.push_str(text);
+            }
+        }
+    }
+    Ok(Reconciled { code, pieces })
+}
+
+/// Adjacent pieces of one kind as one.
+fn merge(pieces: Vec<Piece>) -> Vec<Piece> {
+    let mut merged: Vec<Piece> = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        match (merged.last_mut(), piece) {
+            (Some(Piece::Source(_, end)), Piece::Source(start, next_end)) if *end == start => {
+                *end = next_end
+            }
+            (Some(Piece::Inserted(text)), Piece::Inserted(next)) => text.push_str(&next),
+            (_, piece) => merged.push(piece),
+        }
+    }
+    merged
+}
+
+/// The author's text the copy holds, in order: exactly the source when nothing
+/// of it was left out.
+#[cfg(test)]
+pub(crate) fn authored_text(source: &str, pieces: &[Piece]) -> String {
+    pieces
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::Source(start, end) => Some(&source[*start as usize..*end as usize]),
+            Piece::Inserted(_) => None,
+        })
+        .collect()
+}
+
+/// The program a text is, printed so that two texts print the same exactly
+/// when they are the same program: no comments, no parentheses the parser
+/// kept, no layout.
+pub(crate) fn normalized(text: &str, source_type: SourceType) -> Option<String> {
+    let allocator = Allocator::default();
+    let options = ParseOptions {
+        preserve_parens: false,
+        ..ParseOptions::default()
+    };
+    let parsed = Parser::new(&allocator, text, source_type)
+        .with_options(options)
+        .parse();
+    if !parsed.errors.is_empty() {
+        return None;
+    }
+    Some(printed(|p| {
+        parsed.program.print(p, Context::default());
+    }))
+}
+
+/// The copy's source map: each piece of the author's text maps to itself at
+/// every token boundary and line end; what Supercov inserted maps to nothing.
+pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_sourcemap::SourceMap {
+    let source_lines = LineIndex::new(source);
+    let mut tokens = Vec::new();
+    let (mut line, mut column) = (0u32, 0u32);
+    let advance = |text: &str, line: &mut u32, column: &mut u32| {
+        for unit in text.chars() {
+            if unit == '\n' {
+                *line += 1;
+                *column = 0;
+            } else {
+                *column += unit.len_utf16() as u32;
+            }
+        }
+    };
+    for piece in pieces {
+        match piece {
+            Piece::Inserted(text) => {
+                tokens.push(oxc_sourcemap::Token::new(line, column, 0, 0, None, None));
+                advance(text, &mut line, &mut column);
+            }
+            Piece::Source(start, end) => {
+                let text = &source[*start as usize..*end as usize];
+                let mut previous_word = false;
+                for (offset, unit) in text.char_indices() {
+                    let at = *start + offset as u32;
+                    let word = unit.is_alphanumeric() || unit == '_' || unit == '$';
+                    let boundary = offset == 0 || !word || !previous_word;
+                    if boundary && !unit.is_whitespace() || unit == '\n' {
+                        let (source_line, source_column) = source_lines.position(source, at);
+                        tokens.push(oxc_sourcemap::Token::new(
+                            line,
+                            column,
+                            source_line,
+                            source_column,
+                            Some(0),
+                            None,
+                        ));
+                    }
+                    previous_word = word;
+                    advance(
+                        &text[offset..offset + unit.len_utf8()],
+                        &mut line,
+                        &mut column,
+                    );
+                }
+            }
+        }
+    }
+    oxc_sourcemap::SourceMap::new(
+        None,
+        Vec::<Arc<str>>::new(),
+        None,
+        vec![Arc::from(file)],
+        vec![Some(Arc::from(source))],
+        tokens.into_boxed_slice(),
+        None,
+    )
+}
+
+/// Where each line of the source starts, for a byte offset's line and its
+/// column in UTF-16 units, as source maps count them.
+struct LineIndex {
+    starts: Vec<u32>,
+}
+
+impl LineIndex {
+    fn new(source: &str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(source.match_indices('\n').map(|(at, _)| at as u32 + 1));
+        Self { starts }
+    }
+
+    fn position(&self, source: &str, at: u32) -> (u32, u32) {
+        let line = self.starts.partition_point(|start| *start <= at) - 1;
+        let start = self.starts[line] as usize;
+        let column = source[start..at as usize].encode_utf16().count() as u32;
+        (line as u32, column)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each token of the author's text maps to its own place, wherever
+    /// Supercov's insertions moved it on its line; what was inserted maps to
+    /// nothing; a line's end maps to the source line's end.
+    #[test]
+    fn the_authors_text_maps_to_itself_and_what_was_inserted_to_nothing() {
+        let source = "let a = 1\nfoo(a);\n";
+        let pieces = [
+            Piece::Source(0, 10),
+            Piece::Inserted("X();".into()),
+            Piece::Source(10, 18),
+        ];
+        let map = identity_map(source, &pieces, "src/a.js");
+        let tokens = map
+            .get_tokens()
+            .map(|token| {
+                (
+                    token.get_dst_line(),
+                    token.get_dst_col(),
+                    token
+                        .get_source_id()
+                        .map(|_| (token.get_src_line(), token.get_src_col())),
+                )
+            })
+            .collect::<Vec<_>>();
+        for expected in [
+            (0, 0, Some((0, 0))),
+            (0, 4, Some((0, 4))),
+            (0, 6, Some((0, 6))),
+            (0, 8, Some((0, 8))),
+            (0, 9, Some((0, 9))),
+            (1, 0, None),
+            (1, 4, Some((1, 0))),
+            (1, 7, Some((1, 3))),
+            (1, 8, Some((1, 4))),
+            (1, 9, Some((1, 5))),
+            (1, 10, Some((1, 6))),
+            (1, 11, Some((1, 7))),
+        ] {
+            assert!(tokens.contains(&expected), "{expected:?} in {tokens:?}");
+        }
+        assert_eq!(
+            map.get_sources().collect::<Vec<_>>(),
+            [&Arc::from("src/a.js")]
+        );
+        assert_eq!(
+            map.get_source_contents().collect::<Vec<_>>(),
+            [Some(&Arc::from(source))]
+        );
+    }
+
+    /// Non-ASCII text counts columns in UTF-16 units, as source maps do.
+    #[test]
+    fn columns_are_counted_in_utf16_units() {
+        let source = "const s = '\u{1F600}'; f()\n";
+        let pieces = [Piece::Source(0, source.len() as u32)];
+        let map = identity_map(source, &pieces, "src/e.js");
+        let f = source.find(" f()").unwrap() as u32 + 1;
+        assert_eq!(LineIndex::new(source).position(source, f), (0, 16));
+        assert!(
+            map.get_tokens()
+                .any(|token| token.get_dst_col() == 16 && token.get_src_col() == 16)
+        );
+    }
+
+    #[test]
+    fn adjacent_pieces_of_one_kind_merge() {
+        assert_eq!(
+            merge(vec![
+                Piece::Source(0, 2),
+                Piece::Source(2, 5),
+                Piece::Inserted("a".into()),
+                Piece::Inserted("b".into()),
+                Piece::Source(7, 9),
+            ]),
+            [
+                Piece::Source(0, 5),
+                Piece::Inserted("ab".into()),
+                Piece::Source(7, 9)
+            ]
+        );
+    }
+
+    /// Two texts normalize alike exactly when they are the same program;
+    /// text that does not parse normalizes to nothing.
+    #[test]
+    fn normalizing_keeps_the_program_and_drops_its_layout() {
+        let module = SourceType::mjs();
+        assert_eq!(
+            normalized("a = (1)\n// c\nf(a)", module),
+            normalized("a=1;f(a);", module)
+        );
+        assert_ne!(
+            normalized("a = 1; f(a)", module),
+            normalized("a = 1; g(a)", module)
+        );
+        assert_eq!(normalized("a = (", module), None);
+    }
+}
