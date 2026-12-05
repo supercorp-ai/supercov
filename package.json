@@ -1,7 +1,7 @@
 {
   "name": "supercov",
   "version": "4.33.0",
-  "description": "Coverage, security and code quality for coding agents",
+  "description": "Code coverage and test coverage for coding agents: line, branch and MC/DC per test, plus security and code quality",
   "keywords": [
     "coverage",
     "code-coverage",

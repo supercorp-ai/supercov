@@ -1,0 +1,1 @@
+- The npm package's description now says "code coverage" and "test coverage", the phrases npm search matches: it ranked 173rd for "coverage" and outside the first 250 for "code coverage" and "test coverage".
