@@ -2,7 +2,6 @@
 description: Rank the repository's files by code smells, or check what a change introduced, with Supercov.
 argument-hint: "[patch] [path] [--base ref]"
 disable-model-invocation: true
-allowed-tools: Bash(npx supercov quality:*) Bash(npx supercov docs:*)
 ---
 
 Run `npx supercov quality $ARGUMENTS`. With no arguments it ranks every source file by named code smells; `patch` reports what a change introduced. Start with the weakest file and say which smells fired.
