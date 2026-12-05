@@ -13275,6 +13275,10 @@ pub(crate) mod tests {
                 "export function del(o) {\n  return delete[1]?.r;\n}\n",
             ),
             (
+                "src/label.ts",
+                "export function decode<E extends 'utf8' | 'hex' = 'utf8'>(text: string, encoding = 'utf8' as E): string {\n  return encoding === 'hex' ? text.toUpperCase() : text;\n}\n",
+            ),
+            (
                 "src/defaults.ts",
                 "export const run = async (fn: () => Promise<number>, retries = 2): Promise<number> => {\n  let last = 0;\n  while (retries-- > 0) last = await fn();\n  return last;\n};\nexport function pick(client: { id: number } | null, strict = false, label: string = \"x\") {\n  return strict && client ? client.id : label;\n}\n",
             ),

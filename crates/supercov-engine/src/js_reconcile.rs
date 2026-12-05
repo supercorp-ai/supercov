@@ -132,10 +132,16 @@ fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes)
             seen.entry(key(node)).or_default().push(index);
         }
     }
-    for (node_key, indices) in seen {
-        if indices.len() < 2 {
-            continue;
-        }
+    // Outermost first, in source order: a group's choice clears `original`
+    // on the copies it does not keep, which an inner group reads to find its
+    // own parent. In a map's order the same file was printed one way on one
+    // run and fell back to the code generator on the next.
+    let mut groups: Vec<(NodeKey, Vec<usize>)> = seen
+        .into_iter()
+        .filter(|(_, indices)| indices.len() > 1)
+        .collect();
+    groups.sort_by_key(|((_, start, end), indices)| (*start, std::cmp::Reverse(*end), indices[0]));
+    for (node_key, indices) in groups {
         let parent_key = originals.parents.get(&node_key);
         let under_own_parent = |index: &usize| {
             let mut ancestor = nodes[*index].parent;
@@ -442,7 +448,20 @@ impl<'a> Printer<'a, '_> {
             let range = if child_node.original {
                 Some((child_node.span.start, child_node.span.end))
             } else {
-                self.original_range(*child)
+                // Supercov's node whose author's code is inside one of the
+                // author's siblings, which keeps it: a name a wrapper imports
+                // again (`import { sharedLoader as __original }` beside the
+                // author's `export { sharedLoader as loader, extra }`). Its
+                // copy of that text is Supercov's, and it goes in as a
+                // statement of its own.
+                self.original_range(*child).filter(|(start, end)| {
+                    !node.children.iter().any(|sibling| {
+                        sibling != child
+                            && self.nodes[*sibling].original
+                            && self.nodes[*sibling].span.start <= *start
+                            && *end <= self.nodes[*sibling].span.end
+                    })
+                })
             };
             let pieces = self.emit(*child)?;
             // Supercov's text first: a statement of Supercov's, or one it
@@ -1044,6 +1063,87 @@ impl<'a> Printer<'a, '_> {
                 out.push(Piece::Source(imported.start, imported.end));
                 lit(&mut out, " as ");
                 out.extend(self.emit(self.node_of(specifier.local.unstable_address())?)?);
+            }
+            // An annotation Supercov made of the author's type: the type
+            // a default parameter is asserted to (`e = 'x' as E` → `e: E`).
+            AstKind::TSTypeAnnotation(annotation) => {
+                lit(&mut out, ":");
+                out.extend(self.emit(self.node_of(annotation.type_annotation.address())?)?);
+            }
+            // A type Supercov named again with the author's name (`E`).
+            AstKind::TSTypeReference(reference) => {
+                out.extend(self.emit(self.node_of(reference.type_name.address())?)?);
+                if let Some(arguments) = &reference.type_arguments {
+                    lit(
+                        &mut out,
+                        &printed(|p| arguments.print(p, Context::default())),
+                    );
+                }
+            }
+            // An import of Supercov's that names the author's binding: the
+            // original a request-phase wrapper exports under the author's name
+            // (`import { sharedLoader as __supercovOriginal } from './shared'`).
+            AstKind::ImportDeclaration(import) => {
+                if import.with_clause.is_some() || import.phase.is_some() {
+                    return Err(Unsupported("Supercov's import with attributes or a phase".into()));
+                }
+                lit(&mut out, "import ");
+                if import.import_kind.is_type() {
+                    lit(&mut out, "type ");
+                }
+                if let Some(specifiers) = &import.specifiers {
+                    let mut named = Vec::new();
+                    let mut first = true;
+                    for specifier in specifiers {
+                        match specifier {
+                            ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
+                                named.push(specifier);
+                            }
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(specifier) => {
+                                if !first {
+                                    lit(&mut out, ",");
+                                }
+                                out.extend(self.emit(self.node_of(specifier.local.unstable_address())?)?);
+                                first = false;
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(specifier) => {
+                                if !first {
+                                    lit(&mut out, ",");
+                                }
+                                lit(&mut out, "* as ");
+                                out.extend(self.emit(self.node_of(specifier.local.unstable_address())?)?);
+                                first = false;
+                            }
+                        }
+                    }
+                    if !named.is_empty() || first {
+                        if !first {
+                            lit(&mut out, ",");
+                        }
+                        lit(&mut out, "{");
+                        for (position, specifier) in named.into_iter().enumerate() {
+                            if position > 0 {
+                                lit(&mut out, ",");
+                            }
+                            out.extend(self.emit(self.node_of(specifier.unstable_address())?)?);
+                        }
+                        lit(&mut out, "}");
+                    }
+                    lit(&mut out, " from ");
+                }
+                // A module name is a string, never a template: the minifying
+                // printer would pick backticks for one of Supercov's.
+                let source = self.node_of(import.source.unstable_address())?;
+                if self.nodes[source].original {
+                    out.extend(self.emit(source)?);
+                } else {
+                    lit(
+                        &mut out,
+                        &serde_json::to_string(import.source.value.as_str())
+                            .expect("a string serializes"),
+                    );
+                }
+                lit(&mut out, ";");
             }
             AstKind::VariableDeclaration(declaration) => {
                 lit(&mut out, declaration.kind.as_str());
