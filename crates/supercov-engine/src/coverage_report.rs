@@ -4258,9 +4258,24 @@ pub fn analyze_coverage_entries(
     entries: &[EvidenceArchiveEntry],
     parsed: Option<ParsedResults>,
 ) -> Result<CoverageReport, ReportError> {
+    // A record the frontend parsed already is taken from what it parsed, by
+    // its entry's path: its bytes are not read again, nor copied -- all of
+    // them were, 778 MB of Excalidraw's run, to be dropped unread.
+    let handed = parsed.is_some();
     let (_, normalized, transport, (), mutation) =
-        archive_request_from(request, parsed, false, |mut visit| {
-            entries.iter().cloned().try_for_each(&mut visit)
+        archive_request_from(request, parsed, false, |visit| {
+            entries.iter().try_for_each(|entry| {
+                visit(
+                    if handed && (is_mcdc_result(&entry.path) || is_mcdc_journal(&entry.path)) {
+                        EvidenceArchiveEntry {
+                            path: entry.path.clone(),
+                            contents: Vec::new(),
+                        }
+                    } else {
+                        entry.clone()
+                    },
+                )
+            })
         })
         .map(|(frontend, normalized, transport, digest, mutation, _)| {
             (frontend, normalized, transport, digest, mutation)
@@ -4556,9 +4571,19 @@ fn archive_request_from<D>(
             frontend.language, coverage_model.language
         )));
     }
-    resolve_probe_places(&mut raw_results, &manifest.probe_tables);
+    // Phases renamed apart first: resolving names probes, not phases. Then
+    // each record's probes are named and its leaked phases released in one
+    // walk over its evidence, where two walks each read every event and
+    // record of a large run again.
     separate_repeated_executions(&mut raw_results);
-    release_leaked_phases(&mut raw_results);
+    let places = ProbePlaces::of(&manifest.probe_tables);
+    let declared = declared_phases(&raw_results);
+    for_each_record(&mut raw_results, |raw| {
+        if let Some(places) = &places {
+            places.resolve(raw);
+        }
+        release_record_leaked_phases(raw, &declared);
+    });
     // After server work was credited to its tests by time, so a picked test
     // keeps what its requests did.
     if let Some(filter) = request
@@ -4620,35 +4645,19 @@ fn archive_request_from<D>(
 /// nothing after this reads a place. A name of no table this run has is
 /// left as it is: an id the manifest does not know, as a module from an
 /// earlier run would have given.
+#[cfg(test)]
 fn resolve_probe_places(
     raw_results: &mut [RawTestResult],
     tables: &BTreeMap<String, ProbeTableIds>,
 ) {
-    if tables.is_empty() {
-        return;
+    if let Some(places) = ProbePlaces::of(tables) {
+        for_each_record(raw_results, |raw| places.resolve(raw));
     }
-    let places = ProbePlaces {
-        tables: tables
-            .iter()
-            .map(|(key, table)| (key.as_str(), table))
-            .collect(),
-        followers: tables
-            .iter()
-            .filter(|(_, table)| !table.follows.is_empty())
-            .map(|(key, table)| {
-                let mut followers = rustc_hash::FxHashMap::<usize, Vec<&str>>::default();
-                // Kept for its follows, so it has one at least.
-                table.follows.iter().for_each(|[place, leader]| {
-                    if let Some(id) = table.points.get(*place) {
-                        followers.entry(*leader).or_default().push(id);
-                    }
-                });
-                (key.as_str(), followers)
-            })
-            .collect(),
-    };
-    // Each result is its own, and the tables are only read: on every core,
-    // a chunk of results at a time, the next chunk to whichever is free.
+}
+
+/// `work` on each record, on every core: each record is its own, a chunk of
+/// records at a time, the next chunk to whichever worker is free.
+fn for_each_record(raw_results: &mut [RawTestResult], work: impl Fn(&mut RawTestResult) + Sync) {
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(raw_results.len().max(1));
@@ -4662,7 +4671,7 @@ fn resolve_probe_places(
                     else {
                         return;
                     };
-                    chunk.iter_mut().for_each(|raw| places.resolve(raw));
+                    chunk.iter_mut().for_each(&work);
                 }
             });
         });
@@ -4678,6 +4687,30 @@ struct ProbePlaces<'a> {
 }
 
 impl<'a> ProbePlaces<'a> {
+    /// The places of a run's probe tables, when it has any.
+    fn of(tables: &'a BTreeMap<String, ProbeTableIds>) -> Option<Self> {
+        (!tables.is_empty()).then(|| Self {
+            tables: tables
+                .iter()
+                .map(|(key, table)| (key.as_str(), table))
+                .collect(),
+            followers: tables
+                .iter()
+                .filter(|(_, table)| !table.follows.is_empty())
+                .map(|(key, table)| {
+                    let mut followers = rustc_hash::FxHashMap::<usize, Vec<&str>>::default();
+                    // Kept for its follows, so it has one at least.
+                    table.follows.iter().for_each(|[place, leader]| {
+                        if let Some(id) = table.points.get(*place) {
+                            followers.entry(*leader).or_default().push(id);
+                        }
+                    });
+                    (key.as_str(), followers)
+                })
+                .collect(),
+        })
+    }
+
     /// Every place `raw` names, named by its id.
     fn resolve(&self, raw: &mut RawTestResult) {
         let places = self;
@@ -4798,6 +4831,10 @@ impl<'a> ProbePlaces<'a> {
             return;
         }
         let mut merged: Vec<LogicalSnapshot> = Vec::with_capacity(logicals.len());
+        // Where each branch's entry is in `merged`: looked up by id, where
+        // each outcome searched every entry before it, seconds of a large
+        // Vitest run's evidence step.
+        let mut entries = rustc_hash::FxHashMap::<String, usize>::default();
         // One of them resolves, so there is one at least.
         logicals.drain(..).for_each(|mut logical| {
             if let Some(resolved) = self.id(&logical.id, 'p') {
@@ -4809,15 +4846,19 @@ impl<'a> ProbePlaces<'a> {
                 };
                 logical.id = branch.to_owned();
             }
-            match merged.iter_mut().find(|existing| existing.id == logical.id) {
-                Some(existing) => {
+            match entries.get(&logical.id) {
+                Some(&entry) => {
+                    let existing = &mut merged[entry];
                     for vector in logical.vectors {
                         if !existing.vectors.contains(&vector) {
                             existing.vectors.push(vector);
                         }
                     }
                 }
-                None => merged.push(logical),
+                None => {
+                    entries.insert(logical.id.clone(), merged.len());
+                    merged.push(logical);
+                }
             }
         });
         *logicals = merged;
@@ -4886,35 +4927,20 @@ fn separate_repeated_executions(raw_results: &mut [RawTestResult]) {
 /// reference"). A phase another record of the same run declares is not
 /// corruption: the event keeps its hit in the record that holds it and loses
 /// the phase it cannot belong to. A phase no record declares is still refused.
+#[cfg(test)]
 fn release_leaked_phases(raw_results: &mut [RawTestResult]) {
-    let declared = raw_results
+    let declared = declared_phases(raw_results);
+    for_each_record(raw_results, |raw| {
+        release_record_leaked_phases(raw, &declared)
+    });
+}
+
+/// Every phase the run's records declare.
+fn declared_phases(raw_results: &[RawTestResult]) -> BTreeSet<String> {
+    raw_results
         .iter()
         .flat_map(|raw| raw.phases.iter().map(|phase| phase.id.clone()))
-        .collect::<BTreeSet<_>>();
-    // Each record is its own, and what the run declares is only read: on
-    // every core, a chunk of records at a time, as `resolve_probe_places`
-    // does. A merged run of shards that each measured the whole suite holds
-    // every event of each.
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(raw_results.len().max(1));
-    let chunks = std::sync::Mutex::new(raw_results.chunks_mut(64));
-    // One worker at least, as `threads` is.
-    std::thread::scope(|scope| {
-        (0..threads).for_each(|_| {
-            scope.spawn(|| {
-                loop {
-                    let Some(chunk) = chunks.lock().expect("no worker panics holding it").next()
-                    else {
-                        return;
-                    };
-                    chunk
-                        .iter_mut()
-                        .for_each(|raw| release_record_leaked_phases(raw, &declared));
-                }
-            });
-        });
-    });
+        .collect()
 }
 
 /// `release_leaked_phases` of one record, given every phase the run
