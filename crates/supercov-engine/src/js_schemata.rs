@@ -2304,10 +2304,11 @@ mod tests {
                 .collect::<Vec<_>>();
             assert!(unplaced.is_empty(), "{name}: {unplaced:#?}");
             assert!(output.points.is_empty() && output.decisions.is_empty());
+            // The file's name, in whichever quotes the copy was written with.
             assert!(
-                output
+                ['"', '\'', '`'].iter().any(|quote| output
                     .code
-                    .contains(&format!("__supercovStrongSlot1(\"{name}\")")),
+                    .contains(&format!("__supercovStrongSlot1({quote}{name}{quote})"))),
                 "{name}"
             );
             for index in 0..golden.len() {
