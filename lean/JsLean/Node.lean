@@ -1,0 +1,638 @@
+import JsLean.Node.Num
+import JsLean.Node.Text
+import JsLean.Node.Hash
+import JsLean.Node.Url
+import JsLean.Node.Net
+/-!
+# Node platform models
+
+Node built-ins that translated code calls, modelled so they need no recording:
+
+* `URL`, `URLSearchParams` (WHATWG URL Standard; IDNA hosts `unsup`)
+* `node:net` `isIP`, `isIPv4`, `isIPv6`, `BlockList`
+* `node:crypto` `createHash` (`sha256`, `sha1`, `md5`) and `timingSafeEqual`
+* `Buffer` (`from`, `alloc`, `concat`, `isBuffer`, `byteLength`, `toString`, `equals`, indexing),
+  `TextEncoder`, `TextDecoder` (UTF-8)
+* `JSON.parse`, `encodeURI(Component)`, `decodeURI(Component)`, `parseInt`, `parseFloat`,
+  `Number.prototype.toString(radix)` and `Number::toString` for every number
+
+Effects (`randomUUID`, `randomBytes`, clocks) return `none`, so they come from recordings.
+
+Entry points:
+* `platformCall? name this args`: a call by the name the translator emits (`global:URL`,
+  `new:global:URL`, `node:net#isIP`, `new:node:net#BlockList`, `global:JSON.parse`, …);
+  `none` when not modelled.
+* `platformGet? a o k` and `platformMethod? a o m args`: property reads and method calls on the
+  objects this module creates. They are `Kind.native "host:<Class>" data`; `isHost` tells them apart
+  from built-in functions.
+* `numberMethod? x m args` (`toString`) and `numberToStr` (`Number::toString`).
+-/
+namespace JsLean.Node
+
+/-! ## Objects -/
+
+def isHost (o : Obj) : Option (String × Array Val) :=
+  match o.kind with
+  | .native n d => if n.startsWith "host:" then some ((n.drop 5).toString, d) else none
+  | _ => none
+
+def hostNew (cls : String) (data : Array Val) : JS Val :=
+  return .ref (← alloc { kind := .native ("host:" ++ cls) data, props := #[] })
+
+def hostSet (a : Ref) (data : Array Val) : JS Unit := do
+  let o ← load a
+  match o.kind with
+  | .native n _ => store a { o with kind := .native n data }
+  | _ => pure ()
+
+/-- A Node error: name, message and `code`. -/
+def nodeError {α} (name code msg : String) : JS α := do
+  let e ← newError name (.str (S msg))
+  if !code.isEmpty then putProp e (S "code") (.str (S code))
+  throwVal e
+
+def argType {α} (what : String) : JS α := nodeError "TypeError" "ERR_INVALID_ARG_TYPE" s!"The \"{what}\" argument has an invalid type"
+
+def bytesOfStr (s : Str) : Bytes := s.map (·.toNat.toUInt8)
+def strOfBytes (b : Bytes) : Str := b.map (·.toUInt16)
+
+def newBuffer (b : Bytes) : JS Val := hostNew "Buffer" #[.str (strOfBytes b)]
+def newU8 (b : Bytes) : JS Val := hostNew "Uint8Array" #[.str (strOfBytes b)]
+
+/-- The bytes of a `Buffer` or `Uint8Array` this module made. -/
+def bytesOf? (v : Val) : JS (Option Bytes) := do
+  match v with
+  | .ref a =>
+    match isHost (← load a) with
+    | some ("Buffer", #[.str s]) | some ("Uint8Array", #[.str s]) => return some (bytesOfStr s)
+    | _ => return none
+  | _ => return none
+
+def isBytesObj (v : Val) : JS Bool := do return (← bytesOf? v).isSome
+
+/-! ## Numbers -/
+
+def numberToStr (f : Float) : Str := S (numberToString f)
+
+def numberMethod? (x : Float) (m : String) (args : Array Val) : Option (JS Val) :=
+  match m with
+  | "toString" => some do
+    let r ← match arg args 0 with
+      | .undef => pure 10
+      | v => do pure (toIntegerOrInf (← toNum v))
+    if r < 2 || r > 36 then nodeError "RangeError" "" "toString() radix must be between 2 and 36"
+    if r == 10 then return .str (numberToStr x)
+    if x.isNaN || x.isInf then return .str (numberToStr x)
+    return .str (S (toRadixString x r.toUInt64.toNat))
+  | _ => none
+
+/-- ToString with every number exact. -/
+def toStrN (v : Val) : JS Str := do
+  match v with
+  | .num f => return numberToStr f
+  | .ref a =>
+    match isHost (← load a) with
+    | some ("URL", d) => match d[0]? with | some (Val.str h) => return h | _ => unsup "URL"
+    | some ("URLSearchParams", _) => unsup "ToString of URLSearchParams"
+    | _ => toStr v
+  | _ => toStr v
+
+def toNumN (v : Val) : JS Float := do
+  match v with
+  | .str s => return stringToNumber s
+  | _ => toNum v
+
+/-! ## URL -/
+
+/-- `URL` data: href, then the record's parts. -/
+def urlData (u : UrlRec) (params : Val) : Array Val :=
+  let o := fun (x : Option Str) => match x with | some s => Val.str s | none => Val.null
+  #[.str u.href, .str u.scheme, .str u.username, .str u.password, o u.host,
+    (match u.port with | some n => .num n.toFloat | none => .null),
+    o u.opq, .str (u.path.foldl (fun acc seg => acc ++ seg.push 0xFFFF) #[]),
+    o u.query, o u.fragment, params]
+
+/-- Path segments are stored joined by U+FFFF (never raw in a segment: it is percent-encoded). -/
+def splitSegs (s : Str) : Array Str := Id.run do
+  let mut out : Array Str := #[]
+  let mut cur : Str := #[]
+  for u in s do
+    if u == 0xFFFF then out := out.push cur; cur := #[] else cur := cur.push u
+  return out
+
+def urlOfData (d : Array Val) : UrlRec :=
+  let s := fun (i : Nat) => match d[i]? with | some (Val.str x) => x | _ => #[]
+  let o := fun (i : Nat) => match d[i]? with | some (Val.str x) => some x | _ => none
+  { scheme := s 1, username := s 2, password := s 3, host := o 4,
+    port := (match d[5]? with | some (Val.num f) => some f.toUInt64.toNat | _ => none),
+    opq := o 6, path := splitSegs (s 7), query := o 8, fragment := o 9 }
+
+def parseUrl (input : Str) (base : Option Str) : JS (Option UrlRec) := do
+  let b ← match base with
+    | none => pure none
+    | some bs => match basicParse bs none with
+      | .ok r => pure (some (some r))
+      | .error .fail => pure (some none)
+      | .error (.unsup w) => unsup w
+  match b with
+  | some none => return none
+  | _ =>
+  match basicParse input b.join with
+  | .ok r => return some r
+  | .error .fail => return none
+  | .error (.unsup w) => unsup w
+
+def paramsData (url : Val) (ps : Array (Str × Str)) : Array Val :=
+  ps.foldl (fun acc (n, v) => (acc.push (.str n)).push (.str v)) #[url]
+
+def pairsOf (d : Array Val) : Array (Str × Str) := Id.run do
+  let mut out := #[]
+  for k in [0:(d.size - 1) / 2] do
+    match d[1 + 2*k]!, d[2 + 2*k]! with
+    | .str n, .str v => out := out.push (n, v)
+    | _, _ => pure ()
+  return out
+
+def newUrl (u : UrlRec) : JS Val := do
+  let ua ← alloc { kind := .native "host:URL" #[], props := #[] }
+  let ps ← hostNew "URLSearchParams" (paramsData (.ref ua) (formParse (u.query.getD #[])))
+  hostSet ua (urlData u ps)
+  return .ref ua
+
+def urlArg (v : Val) : JS Str := toStrN v
+
+def invalidUrl {α} (input : Str) : JS α :=
+  nodeError "TypeError" "ERR_INVALID_URL" s!"Invalid URL: {input.toString}"
+
+def urlConstruct (args : Array Val) : JS Val := do
+  let input ← urlArg (arg args 0)
+  let base ← match arg args 1 with
+    | .undef => pure none
+    | v => some <$> urlArg v
+  match ← parseUrl input base with
+  | some u => newUrl u
+  | none => invalidUrl input
+
+/-- After a `searchParams` change: the URL's query from the list (`none` when it is empty). -/
+def paramsUpdate (pa : Ref) (ps : Array (Str × Str)) : JS Unit := do
+  let o ← load pa
+  let some (_, d) := isHost o | return
+  let url := d[0]!
+  hostSet pa (paramsData url ps)
+  if let .ref ua := url then
+    let uo ← load ua
+    if let some (_, ud) := isHost uo then
+      let u := urlOfData ud
+      let q := formSerialize ps
+      let u := { u with query := if q.isEmpty then none else some q }
+      hostSet ua (urlData u (ud[10]!))
+
+def urlGet (d : Array Val) (k : String) : Option (JS Val) :=
+  let u := urlOfData d
+  let str := fun (s : Str) => some (pure (Val.str s))
+  match k with
+  | "href" => str u.href
+  | "origin" => str u.origin
+  | "protocol" => str (u.scheme.push 58)
+  | "username" => str u.username
+  | "password" => str u.password
+  | "host" => str u.hostStr
+  | "hostname" => str (u.host.getD #[])
+  | "port" => str (match u.port with | some n => S (toString n) | none => #[])
+  | "pathname" => str u.pathname
+  | "search" => str (match u.query with | some q => if q.isEmpty then #[] else q.push 0 |>.pop |> (#[63] ++ ·) | none => #[])
+  | "hash" => str (match u.fragment with | some f => if f.isEmpty then #[] else #[35] ++ f | none => #[])
+  | "searchParams" => some (pure d[10]!)
+  | _ => none
+
+/-! ## The dispatch -/
+
+/-- `(module, path, isNew)` from a translator name: `global:URL`, `new:global:URL`,
+`node:net#isIP`, `net#default.isIP`, … (`module` is `global` for globals). -/
+def splitName (name : String) : String × String × Bool :=
+  let (isNew, rest) := if name.startsWith "new:" then (true, (name.drop 4).toString) else (false, name)
+  if rest.startsWith "global:" then ("global", (rest.drop 7).toString, isNew)
+  else
+    match rest.splitOn "#" with
+    | [m, p] =>
+      let m := if m.startsWith "node:" then (m.drop 5).toString else m
+      let p := if p.startsWith "default." then (p.drop 8).toString else p
+      (m, p, isNew)
+    | _ => ("", rest, isNew)
+
+def strArg (v : Val) (what : String) : JS Str := do
+  match v with
+  | .str s => return s
+  | _ => argType what
+
+def familyOf (v : Val) : JS (Option Nat) := do
+  match v with
+  | .undef => return some 4
+  | .str s =>
+    match s.toString.toLower with
+    | "ipv4" => return some 4
+    | "ipv6" => return some 6
+    | _ => return none
+  | _ => argType "family"
+
+def invalidAddr {α} (s : Str) : JS α := nodeError "Error" "ERR_INVALID_ADDRESS" s!"Invalid socket address: {s.toString}"
+
+def blockListMethod (a : Ref) (d : Array Val) (m : String) (args : Array Val) : Option (JS Val) :=
+  let rules := rulesOfVals d
+  let add := fun (r : Rule) => do hostSet a (d ++ r.toVals); return Val.undef
+  let addrArg := fun (av fv : Val) => do
+    let s ← strArg av "address"
+    let some fam ← familyOf fv | nodeError "TypeError" "ERR_INVALID_ARG_VALUE" "The argument 'family' is invalid"
+    match parseAddr s fam with
+    | some x => pure x
+    | none => invalidAddr s
+  match m with
+  | "addAddress" => some do add (.addr (← addrArg (arg args 0) (arg args 1)))
+  | "addRange" => some do
+    let s ← addrArg (arg args 0) (arg args 2)
+    let e ← addrArg (arg args 1) (arg args 2)
+    if bytesCmp s.bytes e.bytes == .gt then nodeError "TypeError" "ERR_INVALID_ARG_VALUE" "The argument 'start' must be <= 'end'"
+    add (.range s e)
+  | "addSubnet" => some do
+    let net ← addrArg (arg args 0) (arg args 2)
+    let p ← match arg args 1 with
+      | .num f => pure f
+      | _ => argType "prefix"
+    let lim := if net.fam == 4 then 32.0 else 128.0
+    if p.floor != p || p < 0 || p > lim then nodeError "RangeError" "ERR_OUT_OF_RANGE" "The value of \"prefix\" is out of range."
+    add (.subnet net p.toUInt64.toNat)
+  | "check" => some do
+    let s ← strArg (arg args 0) "address"
+    -- `ipv4` (any case) is IPv4; any other family string is IPv6
+    let fam ← match arg args 1 with
+      | .undef => pure 4
+      | .str f => pure (if f.toString.toLower == "ipv4" then 4 else 6)
+      | _ => argType "family"
+    match parseAddr s fam with
+    | none => return .bool false
+    | some x => return .bool (rules.any (·.check x))
+  | _ => none
+
+def hashMethod (self : Val) (a : Ref) (d : Array Val) (m : String) (args : Array Val) : Option (JS Val) :=
+  match d with
+  | #[.str algo, .str acc, .bool done] =>
+    match m with
+    | "update" => some do
+      if done then nodeError "Error" "ERR_CRYPTO_HASH_FINALIZED" "Digest already called"
+      let more ← match arg args 0 with
+        | .str s =>
+          let enc ← match arg args 1 with
+            | .undef => pure "utf8"
+            | .str e => match normEncoding e.toString with
+              | some e => pure e
+              | none => unsup "an unknown input encoding"
+            | _ => unsup "an input encoding that is not a string"
+          pure (encodeStr s enc)
+        | v => do
+          match ← bytesOf? v with
+          | some b => pure b
+          | none => argType "data"
+      hostSet a #[.str algo, .str (acc ++ strOfBytes more), .bool false]
+      return self
+    | "digest" => some do
+      if done then nodeError "Error" "ERR_CRYPTO_HASH_FINALIZED" "Digest already called"
+      let some h := hashBytes algo.toString (bytesOfStr acc) | unsup "hash algorithm"
+      hostSet a #[.str algo, .str acc, .bool true]
+      match arg args 0 with
+      | .undef => newBuffer h
+      | .str e =>
+        match normEncoding e.toString with
+        | some "utf16le" | none => unsup "a digest encoding"
+        | some e => return .str (decodeBytes h e)
+      | _ => newBuffer h
+    | _ => none
+  | _ => none
+
+def bufferToString (b : Bytes) (args : Array Val) : JS Val := do
+  let enc ← match arg args 0 with
+    | .undef => pure "utf8"
+    | v => do
+      let e ← toStrN v
+      match normEncoding e.toString with
+      | some e => pure e
+      | none => nodeError "TypeError" "ERR_UNKNOWN_ENCODING" s!"Unknown encoding: {e.toString}"
+  let len := b.size.toFloat
+  let st ← match arg args 1 with
+    | .undef => pure 0.0
+    | v => do
+      let f ← toNumN v
+      pure (if f < 0 then 0 else if f.isNaN then 0 else f.floor)
+  if st ≥ len && len > 0 then return .str #[]
+  let en ← match arg args 2 with
+    | .undef => pure len
+    | v => do
+      let f ← toNumN v
+      pure (if f > len then len else if f.isNaN then 0 else (if f < 0 then -((-f).floor) else f.floor))
+  if en ≤ st then return .str #[]
+  return .str (decodeBytes (b.extract st.toUInt64.toNat en.toUInt64.toNat) enc)
+
+def bytesMethod (cls : String) (b : Bytes) (m : String) (args : Array Val) : Option (JS Val) :=
+  match m with
+  | "toString" => if cls == "Buffer" then some (bufferToString b args) else none
+  | "equals" => if cls != "Buffer" then none else some do
+    match ← bytesOf? (arg args 0) with
+    | some c => return .bool (b == c)
+    | none => argType "otherBuffer"
+  | "toJSON" => if cls != "Buffer" then none else some do
+    newObject #[(S "type", .str (S "Buffer")), (S "data", ← newArray (b.map fun x => .num x.toNat.toFloat))]
+  | _ => none
+
+def paramsMethod (a : Ref) (d : Array Val) (m : String) (args : Array Val) : Option (JS Val) :=
+  let ps := pairsOf d
+  let s := fun (i : Nat) => toStrN (arg args i)
+  match m with
+  | "get" => some do
+    let n ← s 0
+    return match ps.find? (·.1 == n) with | some (_, v) => .str v | none => .null
+  | "getAll" => some do let n ← s 0; newArray ((ps.filter (·.1 == n)).map (.str ·.2))
+  | "has" => some do
+    let n ← s 0
+    if (arg args 1) matches .undef then return .bool (ps.any (·.1 == n))
+    let v ← s 1
+    return .bool (ps.any fun (x, y) => x == n && y == v)
+  | "append" => some do paramsUpdate a (ps.push (← s 0, ← s 1)); return .undef
+  | "set" => some do
+    let n ← s 0
+    let v ← s 1
+    let out := match ps.findIdx? (·.1 == n) with
+      | some i => Id.run do
+        let mut r : Array (Str × Str) := #[]
+        for h : j in [0:ps.size] do
+          if j == i then r := r.push (n, v)
+          else if ps[j].1 != n then r := r.push ps[j]
+        return r
+      | none => ps.push (n, v)
+    paramsUpdate a out; return .undef
+  | "delete" => some do
+    let n ← s 0
+    let out ← if (arg args 1) matches .undef then pure (ps.filter (·.1 != n))
+      else do let v ← s 1; pure (ps.filter fun (x, y) => !(x == n && y == v))
+    paramsUpdate a out; return .undef
+  | "sort" => some do
+    -- stable sort by code units of the name
+    let idx := (List.range ps.size).toArray.qsort fun i j => lexLt ps[i]!.1 ps[j]!.1 || (ps[i]!.1 == ps[j]!.1 && i < j)
+    paramsUpdate a (idx.map (ps[·]!)); return .undef
+  | "toString" => some (return .str (formSerialize ps))
+  | "keys" => some (newArray (ps.map (.str ·.1)))
+  | "values" => some (newArray (ps.map (.str ·.2)))
+  | "entries" => some do newArray (← ps.mapM fun (n, v) => newArray #[.str n, .str v])
+  | _ => none
+
+/-- A method call on an object of this module. -/
+def platformMethod? (a : Ref) (o : Obj) (m : String) (args : Array Val) : Option (JS Val) :=
+  match isHost o with
+  | none => none
+  | some (cls, d) =>
+    match cls with
+    | "URL" => match m with
+      | "toString" | "toJSON" => some (pure d[0]!)
+      | _ => none
+    | "URLSearchParams" => paramsMethod a d m args
+    | "Buffer" | "Uint8Array" => match d with
+      | #[.str s] => bytesMethod cls (bytesOfStr s) m args
+      | _ => none
+    | "Hash" => hashMethod (.ref a) a d m args
+    | "BlockList" => blockListMethod a d m args
+    | "TextEncoder" => match m with
+      | "encode" => some do
+        let s ← match arg args 0 with | .undef => pure #[] | v => toStrN v
+        newU8 (utf8Encode s)
+      | _ => none
+    | "TextDecoder" => match m, d with
+      | "decode", #[.bool fatal, .bool ignoreBOM] => some do
+        if args.size > 1 && !(arg args 1 matches .undef) then unsup "TextDecoder.decode options"
+        let b ← match arg args 0 with
+          | .undef => pure #[]
+          | v => do match ← bytesOf? v with
+            | some b => pure b
+            | none => unsup "decoding a value that is not a Buffer or Uint8Array"
+        let b := if !ignoreBOM && b.size ≥ 3 && b[0]! == 0xEF && b[1]! == 0xBB && b[2]! == 0xBF then b.extract 3 b.size else b
+        match utf8Decode b fatal with
+        | some s => return .str s
+        | none => nodeError "TypeError" "ERR_ENCODING_INVALID_ENCODED_DATA" "The encoded data was not valid for encoding utf-8"
+      | _, _ => none
+    | _ => none
+
+/-- A property read on an object of this module (`none`: not a modelled property). -/
+def platformGet? (_a : Ref) (o : Obj) (k : Key) : Option (JS Val) :=
+  match isHost o with
+  | none => none
+  | some (cls, d) =>
+    let ks := k.toString
+    match cls with
+    | "URL" => urlGet d ks
+    | "URLSearchParams" => if ks == "size" then some (pure (.num (pairsOf d).size.toFloat)) else none
+    | "Buffer" | "Uint8Array" => match d with
+      | #[.str s] =>
+        if ks == "length" || ks == "byteLength" then some (pure (.num s.size.toFloat))
+        else match arrayIndexKey k with
+          | some i => some (pure (match s[i]? with | some x => .num x.toNat.toFloat | none => .undef))
+          | none => none
+      | _ => none
+    | "BlockList" => if ks == "rules" then some do
+        -- Node lists address rules first (from a hash set, so in no fixed order), then subnets and
+        -- ranges, newest first
+        let rs := (rulesOfVals d).reverse
+        let addrs := rs.filter (· matches .addr _)
+        let distinct := addrs.foldl (fun (acc : Array String) r => if acc.contains r.str then acc else acc.push r.str) #[]
+        if distinct.size > 1 then unsup "listing two or more BlockList address rules (Node keeps them in a hash set)"
+        let subnets := rs.filter (· matches .subnet ..)
+        let ranges := rs.filter (· matches .range ..)
+        newArray ((distinct.map fun x => Val.str (S x)) ++ (subnets ++ ranges).map fun r => .str (S r.str))
+      else none
+    | "TextEncoder" => if ks == "encoding" then some (pure (.str (S "utf-8"))) else none
+    | "TextDecoder" => match ks, d with
+      | "encoding", _ => some (pure (.str (S "utf-8")))
+      | "fatal", #[f, _] => some (pure f)
+      | "ignoreBOM", #[_, i] => some (pure i)
+      | _, _ => none
+    | _ => none
+
+def bufferFrom (args : Array Val) : JS Val := do
+  match arg args 0 with
+  | .str s =>
+    let enc ← match arg args 1 with
+      | .undef => pure "utf8"
+      | v => do
+        let e ← toStrN v
+        match normEncoding e.toString with
+        | some e => pure e
+        | none => nodeError "TypeError" "ERR_UNKNOWN_ENCODING" s!"Unknown encoding: {e.toString}"
+    newBuffer (encodeStr s enc)
+  | .ref a =>
+    if let some b ← bytesOf? (.ref a) then return ← newBuffer b
+    let o ← load a
+    if o.kind matches .array then
+      let xs ← (arrayElems o).mapM fun v => do
+        let f ← toNumN v
+        pure ((toInt32 f % 256 + 256) % 256).toNat.toUInt8
+      return ← newBuffer xs
+    unsup "Buffer.from of this object"
+  | _ => argType "first"
+
+def bufferStatic (p : String) (args : Array Val) : Option (JS Val) :=
+  match p with
+  | "from" => some (bufferFrom args)
+  | "alloc" => some do
+    if !(arg args 1 matches .undef) then unsup "Buffer.alloc with a fill"
+    match arg args 0 with
+    | .num f =>
+      if f.isNaN || f < 0 || f.floor != f || f > 9007199254740991 then nodeError "RangeError" "ERR_OUT_OF_RANGE" "The value of \"size\" is out of range."
+      if f > 100000000 then unsup "a large Buffer"
+      newBuffer (Array.replicate f.toUInt64.toNat 0)
+    | _ => argType "size"
+  | "isBuffer" => some do
+    match arg args 0 with
+    | .ref a => return .bool (match isHost (← load a) with | some ("Buffer", _) => true | _ => false)
+    | _ => return .bool false
+  | "byteLength" => some do
+    match arg args 0 with
+    | .str s =>
+      let enc ← match arg args 1 with
+        | .undef => pure "utf8"
+        | v => do pure ((normEncoding (← toStrN v).toString).getD "utf8")
+      let n := match enc with
+        | "latin1" | "ascii" => s.size
+        | "utf16le" => 2 * s.size
+        | "hex" => s.size / 2
+        | "base64" | "base64url" =>
+          let b0 := s.size
+          let b1 := if b0 > 0 && s[b0 - 1]! == 61 then b0 - 1 else b0
+          let b2 := if b1 > 1 && s[b1 - 1]! == 61 then b1 - 1 else b1
+          b2 * 3 / 4
+        | _ => (utf8Encode s).size
+      return .num n.toFloat
+    | v => do
+      match ← bytesOf? v with
+      | some b => return .num b.size.toFloat
+      | none => argType "string"
+  | "concat" => some do
+    let .ref la := arg args 0 | argType "list"
+    let lo ← load la
+    if !(lo.kind matches .array) then argType "list"
+    let mut out : Bytes := #[]
+    for v in arrayElems lo do
+      match ← bytesOf? v with
+      | some b => out := out ++ b
+      | none => argType "list[0]"
+    match arg args 1 with
+    | .undef => newBuffer out
+    | .num f =>
+      if f.isNaN || f < 0 || f.floor != f then nodeError "RangeError" "ERR_OUT_OF_RANGE" "The value of \"length\" is out of range."
+      let n := f.toUInt64.toNat
+      newBuffer (if n ≤ out.size then out.extract 0 n else out ++ Array.replicate (n - out.size) 0)
+    | _ => argType "length"
+  | _ => none
+
+/-- A call by the name the translator emits; `none` when not modelled. -/
+def platformCall? (name : String) (_this : Val) (args : Array Val) : Option (JS Val) :=
+  let (m, p, isNew) := splitName name
+  let s0 := fun (f : Str → JS Val) => some (do f (← toStrN (arg args 0)))
+  match m, p, isNew with
+  -- URL
+  | "global", "URL", true | "url", "URL", true => some (urlConstruct args)
+  | "global", "URL", false | "url", "URL", false =>
+    some (nodeError "TypeError" "" "Class constructor URL cannot be invoked without 'new'")
+  | "global", "URL.canParse", false | "url", "URL.canParse", false => some do
+    let input ← urlArg (arg args 0)
+    let base ← match arg args 1 with | .undef => pure none | v => some <$> urlArg v
+    return .bool (← parseUrl input base).isSome
+  | "global", "URL.parse", false | "url", "URL.parse", false => some do
+    let input ← urlArg (arg args 0)
+    let base ← match arg args 1 with | .undef => pure none | v => some <$> urlArg v
+    match ← parseUrl input base with
+    | some u => newUrl u
+    | none => return .null
+  | "global", "URLSearchParams", true | "url", "URLSearchParams", true => some do
+    let ps ← match arg args 0 with
+      | .undef | .null => pure #[]
+      | .str s => pure (formParse (if s[0]? == some 63 then s.extract 1 s.size else s))
+      | .ref a => do
+        let o ← load a
+        match o.kind with
+        | .array => (arrayElems o).mapM fun e => do
+            let .ref ea := e | argType "init"
+            let eo ← load ea
+            if !(eo.kind matches .array) then argType "init"
+            let xs := arrayElems eo
+            if xs.size != 2 then nodeError "TypeError" "ERR_INVALID_TUPLE" "Each query pair must be an iterable [name, value] tuple"
+            pure (← toStrN xs[0]!, ← toStrN xs[1]!)
+        | .plain => o.props.mapM fun (k, v) => do pure (k, ← toStrN v)
+        | _ => unsup "URLSearchParams from this object"
+      | v => do pure (formParse (← toStrN v))
+    hostNew "URLSearchParams" (paramsData .undef ps)
+  -- JSON, URI, numbers
+  | "global", "JSON.parse", false => some do
+    if !(arg args 1 matches .undef) then unsup "JSON.parse with a reviver"
+    jsonParseText (← toStrN (arg args 0))
+  | "global", "encodeURIComponent", false => s0 fun s => do return .str (← uriEncode s "")
+  | "global", "encodeURI", false => s0 fun s => do return .str (← uriEncode s (uriReserved ++ "#"))
+  | "global", "decodeURIComponent", false => s0 fun s => do return .str (← uriDecode s "")
+  | "global", "decodeURI", false => s0 fun s => do return .str (← uriDecode s (uriReserved ++ "#"))
+  | "global", "parseFloat", false | "global", "Number.parseFloat", false => s0 fun s => return .num (parseFloatStr s)
+  | "global", "parseInt", false | "global", "Number.parseInt", false => some do
+    let s ← toStrN (arg args 0)
+    let r ← toNumN (arg args 1)
+    match parseIntStr s (toInt32 r) with
+    | some v => return .num v
+    | none => unsup "parseInt beyond 2^53 in a radix other than 2, 4, 8, 10, 16, 32 (V8's result depends on the CPU)"
+  | "global", "Number", false => some do
+    if args.isEmpty then return .num 0
+    return .num (← toNumN (arg args 0))
+  | "global", "String", false => some do
+    if args.isEmpty then return .str #[]
+    return .str (← toStrN (arg args 0))
+  -- Buffer, TextEncoder, TextDecoder
+  | "global", p, false | "buffer", p, false =>
+    if p.startsWith "Buffer." then bufferStatic (p.drop 7).toString args else none
+  | "global", "TextEncoder", true | "util", "TextEncoder", true => some (hostNew "TextEncoder" #[])
+  | "global", "TextDecoder", true | "util", "TextDecoder", true => some do
+    match arg args 0 with
+    | .undef => pure ()
+    | v => do
+      let isAsciiWs := fun (c : Char) => c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\x0c'
+      let l := String.ofList (((← toStrN v).toString.toList.dropWhile isAsciiWs).reverse.dropWhile isAsciiWs).reverse |>.toLower
+      if !(l == "utf-8" || l == "utf8" || l == "unicode-1-1-utf-8") then unsup s!"TextDecoder for {l}"
+    let (fatal, ignoreBOM) ← match arg args 1 with
+      | .undef => pure (false, false)
+      | .ref a => do
+        let f ← getProp (.ref a) (S "fatal")
+        let i ← getProp (.ref a) (S "ignoreBOM")
+        pure (truthy f, truthy i)
+      | _ => unsup "TextDecoder options"
+    hostNew "TextDecoder" #[.bool fatal, .bool ignoreBOM]
+  -- node:crypto
+  | "crypto", "createHash", false => some do
+    let algo ← strArg (arg args 0) "algorithm"
+    if !(arg args 1 matches .undef) then unsup "createHash options"
+    match hashBytes algo.toString #[] with
+    | some _ => hostNew "Hash" #[.str (S algo.toString.toLower), .str #[], .bool false]
+    | none => unsup s!"hash algorithm {algo.toString}"
+  | "crypto", "timingSafeEqual", false => some do
+    let some a ← bytesOf? (arg args 0) | argType "buf1"
+    let some b ← bytesOf? (arg args 1) | argType "buf2"
+    if a.size != b.size then nodeError "RangeError" "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH" "Input buffers must have the same byte length"
+    return .bool (a == b)
+  -- node:net
+  | "net", "isIP", false => some do
+    let s ← toStrN (arg args 0)
+    if ← isIPv4Str s then return .num 4
+    if ← isIPv6Str s then return .num 6
+    return .num 0
+  | "net", "isIPv4", false => some do return .bool (← isIPv4Str (← toStrN (arg args 0)))
+  | "net", "isIPv6", false => some do return .bool (← isIPv6Str (← toStrN (arg args 0)))
+  | "net", "BlockList", true => some do
+    if !(arg args 0 matches .undef) then unsup "BlockList from a handle"
+    hostNew "BlockList" #[]
+  | "net", "BlockList.isBlockList", false => some do
+    match arg args 0 with
+    | .ref a => return .bool (match isHost (← load a) with | some ("BlockList", _) => true | _ => false)
+    | _ => return .bool false
+  | _, _, _ => none
+
+end JsLean.Node

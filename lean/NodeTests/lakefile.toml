@@ -1,0 +1,10 @@
+name = "nodetests"
+defaultTargets = ["node-diff"]
+
+[[require]]
+name = "jslean"
+path = ".."
+
+[[lean_exe]]
+name = "node-diff"
+root = "NodeDiff"
