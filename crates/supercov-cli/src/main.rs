@@ -81,6 +81,7 @@ Score the source with Jev:
   supercov security patch              what a change introduced, security only
 
 Measure your full test command:
+  npx supercov -- npm test
   npx supercov test                    find the project's test command and measure it
   supercov -- <test command>           measure the complete command you give
   supercov --exact-attribution -- ...  credit every test, running yours in order
