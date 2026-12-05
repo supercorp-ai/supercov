@@ -356,14 +356,15 @@ def getSubstitution (matched str : Str) (position : Nat) (captures : Array Val)
     else out := out.push c; i := i + 1
   return out
 
-def isCallable : Val → JS Bool
-  | .ref a => do return ((← load a).kind matches .closure ..)
+/-- Whether a replacement value is a function (closures, built-ins, classes). A value from
+untranslated code may or may not be one, so it stays outside the model. -/
+def isReplacer : Val → JS Bool
   | .ext _ => unsup "a replacement value from untranslated code"
-  | _ => return false
+  | v => isCallable v
 
 /-- RegExp.prototype[@@replace]. -/
 def regexReplace (d : Dispatch) (a : Ref) (pat : Pattern) (fl : RxFlags) (s : Str) (rv : Val) : JS Val := do
-  let functional ← isCallable rv
+  let functional ← isReplacer rv
   let tmpl ← if functional then pure #[] else toStr rv
   let p ← prepareJS pat fl s
   if fl.g then putProp (.ref a) lastIndexKey (.num 0)
