@@ -471,6 +471,32 @@ for (let round = 1; round <= rounds; round += 1) {
   }
 }
 
+// DIAG (probe sites): each suite once more per variant under `perf record`,
+// sampling retired user instructions with Node's JIT symbol map, so the
+// instructions land on JavaScript functions and their files: plain, the new
+// binary, and the new binary with no coverage probes.
+if (process.env.SPEED_PROBE_SITES === '1' && perfStat?.event === 'instructions:u') {
+  const newest = binaries.at(-1);
+  const variants = [
+    { name: 'plain' },
+    { name: newest.name, path: newest.path, env: {} },
+    { name: 'noprobes', path: newest.path, env: { SUPERCOV_DIAG_NO_PROBES: '1' } },
+  ];
+  mkdirSync(join(output, 'sites'), { recursive: true });
+  for (const { name, path, env } of variants) {
+    for (const suite of suites) {
+      rmSync(join(project, '.supercov'), { recursive: true, force: true });
+      for (const built of outputs) rmSync(join(project, built), { recursive: true, force: true });
+      const data = join(output, `perf-${name}-${suite.name}.data`);
+      const measured = path ? [path, '--', ...suite.command] : suite.command;
+      run(project, perfStat.perf, ['record', '-q', '-e', 'instructions:u', '-c', '1000000', '-o', data, '--', ...measured], `sites-${name}-${suite.name}`, { SUPERCOV_KEEP_WORKSPACE: '1', NODE_OPTIONS: '--perf-basic-prof', ...(env ?? {}) }, true);
+      const report = run(project, perfStat.perf, ['report', '-i', data, '--sort', 'comm,dso,sym', '-F', 'sample,comm,dso,sym', '--stdio', '-q'], `sites-report-${name}-${suite.name}`, {}, true).stdout;
+      writeFileSync(join(output, 'sites', `${name}-${suite.name}.txt`), report);
+      rmSync(data, { force: true });
+    }
+  }
+}
+
 // One more measured pass, counted in no median, with Supercov's timing on:
 // where each run's setup went, and every browser round-trip of each test.
 if (process.env.SPEED_DIAGNOSE === '1') {

@@ -6159,14 +6159,20 @@ fn instrument_candidate_with_binding(
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         loop_depth: 0,
     };
-    statement_transformer.visit_program(&mut parsed.program);
+    // Diagnostic only (Speed): no coverage probes, to bound their run-time cost.
+    let diag_no_probes = std::env::var_os("SUPERCOV_DIAG_NO_PROBES").is_some();
+    if !diag_no_probes {
+        statement_transformer.visit_program(&mut parsed.program);
+    }
     let mut function_transformer = FunctionProbeTransformer {
         ast,
         coverage_hit_v2: probe_hit_at_v2.clone(),
         targets: function_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    function_transformer.visit_program(&mut parsed.program);
+    if !diag_no_probes {
+        function_transformer.visit_program(&mut parsed.program);
+    }
     let mut rendered_transformer = RenderedExpressionTransformer {
         ast,
         rendered_value_v2: rendered_value_v2.clone(),
@@ -6174,7 +6180,9 @@ fn instrument_candidate_with_binding(
         targets: rendered_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    rendered_transformer.visit_program(&mut parsed.program);
+    if !diag_no_probes {
+        rendered_transformer.visit_program(&mut parsed.program);
+    }
     // Made first so a member right after an optional call can read the
     // call's frame; it rewrites the program after the members.
     let mut call_transformer = OptionalCallTransformer::new(
@@ -6206,8 +6214,12 @@ fn instrument_candidate_with_binding(
         call_frames,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    optional_transformer.visit_program(&mut parsed.program);
-    call_transformer.visit_program(&mut parsed.program);
+    if !diag_no_probes {
+        optional_transformer.visit_program(&mut parsed.program);
+    }
+    if !diag_no_probes {
+        call_transformer.visit_program(&mut parsed.program);
+    }
     let mut default_transformer = DefaultTransformer {
         ast,
         default_selected_v2: default_selected_v2.clone(),
@@ -6223,7 +6235,9 @@ fn instrument_candidate_with_binding(
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         typescript,
     };
-    default_transformer.visit_program(&mut parsed.program);
+    if !diag_no_probes {
+        default_transformer.visit_program(&mut parsed.program);
+    }
     let mut extended_transformer = ExtendedTransformer {
         ast,
         coverage_hit_v2: probe_hit_at_v2.clone(),
@@ -6234,7 +6248,9 @@ fn instrument_candidate_with_binding(
         scope_declarations: Vec::new(),
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    extended_transformer.visit_program(&mut parsed.program);
+    if !diag_no_probes {
+        extended_transformer.visit_program(&mut parsed.program);
+    }
     let mut transformer = ControlProbeV2Transformer {
         ast,
         decisions: &collector.decisions,
@@ -6253,7 +6269,9 @@ fn instrument_candidate_with_binding(
         label_body: false,
         inline_names: None,
     };
-    transformer.visit_program(&mut parsed.program);
+    if !diag_no_probes {
+        transformer.visit_program(&mut parsed.program);
+    }
     let mut logical_transformer = LogicalValueTransformer {
         ast,
         select_short_v2: select_short_v2.clone(),
@@ -6277,7 +6295,9 @@ fn instrument_candidate_with_binding(
         assignment_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    logical_transformer.visit_program(&mut parsed.program);
+    if !diag_no_probes {
+        logical_transformer.visit_program(&mut parsed.program);
+    }
     let mut switch_transformer = SwitchTransformer {
         ast,
         coverage_hit: coverage_hit.clone(),
@@ -6285,7 +6305,9 @@ fn instrument_candidate_with_binding(
         names: name_base.fresh(),
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    switch_transformer.visit_program(&mut parsed.program);
+    if !diag_no_probes {
+        switch_transformer.visit_program(&mut parsed.program);
+    }
     // The probes (with SUPERCOV_MUTANTS=1): each relational comparison of
     // the source records whether its operands were less, equal, greater or
     // unordered, and the infection probes whether Stryker's replacement
