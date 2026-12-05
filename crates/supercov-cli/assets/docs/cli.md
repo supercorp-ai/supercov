@@ -12,7 +12,8 @@ npx supercov --help
 
 | Goal | Command |
 | --- | --- |
-| Measure a suite | `npx supercov -- <test command>` |
+| Measure the project's tests | `npx supercov test` |
+| Measure a suite you name | `npx supercov -- <test command>` |
 | List recent runs | `npx supercov runs` |
 | Read the newest run | `npx supercov runs latest` |
 | Find useful gaps | `npx supercov runs latest gaps` |
@@ -123,6 +124,36 @@ npx supercov -- cargo nextest run
 
 Use the complete command you rely on before merging or deploying. A coverage run
 preserves the wrapped command's exit status, so it can remain a CI gate.
+
+### Let Supercov find the command
+
+```sh supercov
+npx supercov test
+npx supercov test --plan               # print the command, measure nothing
+npx supercov test -- --runInBand       # words after -- go to the tests
+```
+
+`supercov test` reads the test command from the files in the current
+directory and says which it chose and why:
+
+| Found | Measures |
+| --- | --- |
+| A `test` script in `package.json` | `npm test`, `pnpm test`, `yarn test` or `bun run test`, as the `packageManager` field or the lockfile says |
+| `Cargo.toml` | `cargo test`; `cargo test --workspace` for a package that is also a workspace without `default-members` |
+| `go.mod` | `go test ./...` |
+| `pom.xml` | `./mvnw test`, or `mvn test` without the wrapper |
+| `build.gradle`, `settings.gradle` (or `.kts`) | `./gradlew test`, or `gradle test` without the wrapper |
+| pytest's settings (`pytest.ini`, `conftest.py`, `[tool.pytest...]`, `[tool:pytest]`, tox's `[pytest]`) or pytest in a requirement | `pytest`; `uv run pytest` with `uv.lock`, `poetry run pytest` with `poetry.lock` |
+| `test*.py` files or a `test` package, no pytest | `python -m unittest` |
+| A Gemfile, gemspec or Rakefile, with `spec/` or `.rspec` | `bundle exec rspec`, or `rspec` without a Gemfile |
+| ... with `test/` | `bin/rails test`, or `bundle exec rake test` |
+
+npm's own placeholder script (`echo "Error: no test specified"`) is not a
+suite. Where two languages each name a command, or a language's files leave its
+runner open (Maven and Gradle, `spec/` and `test/`, a Django `manage.py`
+without pytest), it measures nothing and lists what it found: give the command
+with `supercov -- <test command>`. `--exact-attribution` goes before it:
+`supercov --exact-attribution test`.
 
 Some launchers drop the `--` before Supercov sees it: Bun when it runs the
 script (`[run] bun = true`, `bun --bun run`, `bun run supercov`), Yarn 1's
