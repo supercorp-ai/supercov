@@ -1567,6 +1567,53 @@ fn generate_candidate(
     Ok((code, map))
 }
 
+/// The instrumented copy: the author's text with Supercov's code inserted
+/// (`js_reconcile`), where that is the program the code generator prints;
+/// the generator's output otherwise, saying why where
+/// `SUPERCOV_RECONCILE_REPORT` asks.
+fn generate_output(
+    program: &Program<'_>,
+    file: &str,
+    source: &str,
+    originals: &crate::js_reconcile::OriginalNodes,
+    source_sensitive_functions: &HashSet<SpanKey>,
+) -> Result<(String, Option<serde_json::Value>), CandidateError> {
+    let (generated, map) = generate_candidate(program, file, source_sensitive_functions)?;
+    let reconciled =
+        crate::js_reconcile::reconcile(program, source, originals).and_then(|reconciled| {
+            let ours = crate::js_reconcile::normalized(&reconciled.code, program.source_type);
+            let theirs = crate::js_reconcile::normalized(&generated, program.source_type);
+            let same = ours.is_some() && ours == theirs;
+            if same {
+                Ok(reconciled)
+            } else {
+                Err(crate::js_reconcile::Unsupported(
+                    "not the program the generator prints".into(),
+                ))
+            }
+        });
+    #[cfg(test)]
+    tests::LAST_RECONCILED.with(|last| {
+        *last.borrow_mut() = Some(match &reconciled {
+            Ok(reconciled) => Ok(reconciled.pieces.clone()),
+            Err(unsupported) => Err(unsupported.0.clone()),
+        });
+    });
+    match reconciled {
+        Ok(reconciled) => {
+            let map = crate::js_reconcile::identity_map(source, &reconciled.pieces, file);
+            let map = serde_json::from_str(&map.to_json_string()).expect("a source map serializes");
+            Ok((reconciled.code, Some(map)))
+        }
+        Err(crate::js_reconcile::Unsupported(reason)) => {
+            if std::env::var_os("SUPERCOV_RECONCILE_REPORT").is_some() {
+                eprintln!("[supercov] {file}: printed by the code generator: {reason}");
+            }
+            Ok((generated, map))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateRuntime {
@@ -6002,11 +6049,15 @@ fn instrument_candidate_with_binding(
         ));
     }
 
+    // What the parser made of the author's text, before any transformer:
+    // the copy keeps it byte for byte.
+    let originals = crate::js_reconcile::record_original(&parsed.program);
     if strong_enabled() {
         return instrument_strong(
             &allocator,
             &mut parsed.program,
             source,
+            &originals,
             file,
             runtime_binding,
             capability_wrapper,
@@ -6782,8 +6833,13 @@ fn instrument_candidate_with_binding(
         &mcdc_begin,
         &asserted_targets.referenced,
     );
-    let (code, map) =
-        generate_candidate(&parsed.program, file, &safety.source_sensitive_functions)?;
+    let (code, map) = generate_output(
+        &parsed.program,
+        file,
+        source,
+        &originals,
+        &safety.source_sensitive_functions,
+    )?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -6868,6 +6924,7 @@ fn instrument_strong<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source: &'a str,
+    originals: &crate::js_reconcile::OriginalNodes,
     file: &str,
     runtime_binding: RuntimeBinding,
     capability_wrapper: Option<&str>,
@@ -7015,7 +7072,13 @@ fn instrument_strong<'a>(
         transform_capability_imports(allocator, program, source, wrapper);
     }
     mark_generated_statements(ast, program);
-    let (code, map) = generate_candidate(program, file, &safety.source_sensitive_functions)?;
+    let (code, map) = generate_output(
+        program,
+        file,
+        source,
+        originals,
+        &safety.source_sensitive_functions,
+    )?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -13003,8 +13066,186 @@ pub(crate) fn stable_id(source: &str, file: &str, kind: &str, span: Span, suffix
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The copy as written, parsed and printed again by the code generator:
+    /// what a test reads of a transformation's shape (the probes placed, the
+    /// forms that keep types), whatever layout the copy was written in, the
+    /// author's text with Supercov's code inserted or the generator's own.
+    /// Its source map belongs to the text as written and is left out: a test
+    /// that reads the map reads the copy as written.
+    pub(crate) fn reprinted(
+        output: Result<CandidateOutput, CandidateError>,
+        file: &str,
+    ) -> Result<CandidateOutput, CandidateError> {
+        output.map(|mut output| {
+            output.code = reprinted_text(&output.code, file);
+            output.map = None;
+            output
+        })
+    }
+
+    /// `code`, which parses as `file`, printed again by the code generator.
+    pub(crate) fn reprinted_text(code: &str, file: &str) -> String {
+        let allocator = Allocator::default();
+        let source_type =
+            project_source_type(Path::new(file)).unwrap_or_else(|_| SourceType::mjs());
+        let parsed = Parser::new(&allocator, code, source_type).parse();
+        assert!(
+            parsed.errors.is_empty(),
+            "the copy parses: {:?}\n{code}",
+            parsed.errors
+        );
+        let mut program = parsed.program;
+        PlainStrings {
+            ast: AstBuilder::new(&allocator),
+        }
+        .visit_program(&mut program);
+        Codegen::new().build(&program).code
+    }
+
+    /// A template with no substitution, untagged, printed as the string it
+    /// is: one way the copy may write a string Supercov made.
+    struct PlainStrings<'a> {
+        ast: AstBuilder<'a>,
+    }
+
+    impl<'a> VisitMut<'a> for PlainStrings<'a> {
+        fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+            if let Expression::TemplateLiteral(template) = expression
+                && template.expressions.is_empty()
+                && let Some(cooked) = template.quasis.first().and_then(|quasi| quasi.value.cooked)
+            {
+                *expression = self
+                    .ast
+                    .expression_string_literal(template.span, cooked, None);
+                return;
+            }
+            walk_mut::walk_expression(self, expression);
+        }
+    }
+
+    fn instrument_direct_candidate(
+        source: &str,
+        file: &str,
+    ) -> Result<CandidateOutput, CandidateError> {
+        reprinted(super::instrument_direct_candidate(source, file), file)
+    }
+
+    fn instrument_candidate(source: &str, file: &str) -> Result<CandidateOutput, CandidateError> {
+        reprinted(super::instrument_candidate(source, file), file)
+    }
+
+    fn instrument_candidate_with_binding(
+        source: &str,
+        file: &str,
+        runtime_binding: RuntimeBinding,
+        capability_wrapper: Option<&str>,
+        elide_type_imports: bool,
+    ) -> Result<CandidateOutput, CandidateError> {
+        reprinted(
+            super::instrument_candidate_with_binding(
+                source,
+                file,
+                runtime_binding,
+                capability_wrapper,
+                elide_type_imports,
+            ),
+            file,
+        )
+    }
+
+    thread_local! {
+        /// What the last copy was made of, or why the code generator printed it.
+        pub(super) static LAST_RECONCILED: std::cell::RefCell<Option<Result<Vec<crate::js_reconcile::Piece>, String>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// `instrument_candidate`'s copy as written to the workspace, and what it
+    /// is made of: the author's text and Supercov's.
+    fn reconciled(source: &str, file: &str) -> (CandidateOutput, Vec<crate::js_reconcile::Piece>) {
+        let output = super::instrument_candidate(source, file);
+        let pieces = LAST_RECONCILED
+            .with(|last| last.borrow_mut().take())
+            .expect("the copy was printed")
+            .unwrap_or_else(|reason| panic!("{file}: printed by the code generator: {reason}"));
+        (output.unwrap(), pieces)
+    }
+
+    /// Every shape of code comes out as the author's text, byte for byte, with
+    /// Supercov's code inserted: what is left once the insertions are taken
+    /// out is the source. Supercov's code is on the lines it was inserted at.
+    #[test]
+    fn the_copy_is_the_authors_text_with_supercovs_code_inserted() {
+        let fixtures = [
+            (
+                "src/early.js",
+                "function guard(x) {\n  if (!x) return 'none';\n  const parts = [x];\n  return parts.join(',');\n}\nfunction chain(n) {\n  if (n < 0) {\n    return 'negative';\n  } else if (n === 0) {\n    return 'zero';\n  }\n  return n > 1 ? 'big' : 'small';\n}\nmodule.exports = { guard, chain };\n",
+            ),
+            (
+                "src/loops.js",
+                "export function sum(list) {\n  let total = 0;\n  for (let i = 0; i < list.length; i++) {\n    if (list[i] < 0) continue;\n    total += list[i];\n  }\n  outer: for (const row of list) {\n    for (const cell of row) if (cell) break outer;\n  }\n  do { total += 1 } while (total < 3)\n  for (const key in list) total += key.length\n  return total\n}\n",
+            ),
+            (
+                // Statements that rely on automatic semicolon insertion, and
+                // one that starts with a bracket.
+                "src/asi.js",
+                "let a = 1\nlet b = a\n;[1, 2].forEach((x) => console.log(x))\nconst c = (a + b)\nfunction h() { return a }\nif (a) b = 2\nexport { a, b, c, h }\n",
+            ),
+            (
+                "src/functions.js",
+                "export const one = () => 1\nexport const pair = (x) => ({ x, y: x ? x : 0 })\nexport const block = (x) => { const y = x || 0; return y }\nexport function defaults(a = 1, { b = 2 } = {}, ...rest) { return a + b + rest.length }\nexport const object = { method(a) { return a ? 'yes' : 'no' }, get v() { return 1 } }\nexport class Shape { static count = 0; #s = 1; constructor(w) { this.w = w ?? 1 } get area() { return this.w * this.#s } }\n",
+            ),
+            (
+                "src/text.js",
+                "export const t = (x) => `a ${x ? 'y' : 'n'} b ${x && x.y} c`;\nexport const tagged = (x) => String.raw`${x || 'none'}`;\n",
+            ),
+            (
+                "src/view.jsx",
+                "export function View({ items, title }) {\n  return (\n    <section>\n      {title && <h1>{title}</h1>}\n      {items.length ? items.map((i) => <li key={i}>{i}</li>) : <p>none</p>}\n    </section>\n  );\n}\n",
+            ),
+            (
+                "src/comments.js",
+                "// leading\nexport function f(a /* first */, b) {\n  // inside\n  if (a /* test */ && b) return 1; // after\n  /* before */ return 2;\n}\n/** trailing */\n",
+            ),
+            (
+                "src/typed.ts",
+                "import type { Options } from './options';\nexport interface Box<T> { value: T }\nexport enum Kind { A, B }\nexport function open<T>(box: Box<T> | null, options?: Options): T | undefined {\n  if (!box) return undefined;\n  const value = box.value as T;\n  return options ? value : (value satisfies T);\n}\n",
+            ),
+            (
+                "app/api/items/route.ts",
+                "export async function GET(request: Request) {\n  if (!request) return new Response('no');\n  return Response.json({ ok: true });\n}\n",
+            ),
+        ];
+        for (file, source) in fixtures {
+            let (output, pieces) = reconciled(source, file);
+            // A route handler is exported by a wrapper of Supercov's under its
+            // own name: the author's `export` and the name are all of the
+            // author's text the copy leaves out.
+            let expected = if file.ends_with("route.ts") {
+                source.replacen("export async function GET", "async function ", 1)
+            } else {
+                source.to_string()
+            };
+            assert_eq!(
+                crate::js_reconcile::authored_text(source, &pieces),
+                expected,
+                "{file}\n{}",
+                output.code
+            );
+            for piece in &pieces {
+                if let crate::js_reconcile::Piece::Inserted(text) = piece {
+                    assert!(!text.contains('\n'), "{file}: {text}");
+                }
+            }
+            assert!(
+                output.code.matches('\n').count() >= source.matches('\n').count(),
+                "{file}\n{}",
+                output.code
+            );
+        }
+    }
 
     /// Shapes the instrumenter has to place probes around: each
     /// instruments (output that does not parse is an error), and a test
@@ -13705,7 +13946,7 @@ export const r = v && w && q;
         // `box.method.toString()` names no binding; any method of that name in
         // the file is taken as the one read, and others keep their probes.
         let source = "export const box = { method(v) { return v  * 2; } };\nexport class Shape { area(w) { return w  * w; } static make = () =>  new Shape(); }\nexport const other = { untouched(v) { return v  + 1; } };\nexport const texts = [box.method.toString(), String(Shape.prototype.area), Shape.make.toString()];\n";
-        let output = instrument_direct_candidate(source, "src/methods.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/methods.js").unwrap();
         for text in [
             "method(v) { return v  * 2; }",
             "area(w) { return w  * w; }",
@@ -13725,7 +13966,7 @@ export const r = v && w && q;
         // Left without probes, it was still printed again: `f.toString()`
         // read `function f() {\n\treturn 1;\n}` under measurement.
         let source = "export function* g() { yield 1; }\nexport const add = (a,  b) =>   a + b;\nexport async function later(x) {\n  // kept\n  if (x) {\n      return x;\n  }\n  return 0;\n}\nexport function counted(n) { return n > 1 ? 'many' : 'one'; }\nexport const shown = () => [g.toString(), String(add), `${later}`];\n";
-        let output = instrument_direct_candidate(source, "src/text.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/text.js").unwrap();
         for text in [
             "function* g() { yield 1; }",
             "(a,  b) =>   a + b",
@@ -13743,7 +13984,7 @@ export const r = v && w && q;
         );
         // Typed source keeps its types as written.
         let typed = "export function twice(value: number): number { return value  * 2; }\nexport const text = twice.toString();\n";
-        let output = instrument_direct_candidate(typed, "src/typed.ts").unwrap();
+        let output = super::instrument_direct_candidate(typed, "src/typed.ts").unwrap();
         assert!(
             output
                 .code
@@ -13758,7 +13999,7 @@ export const r = v && w && q;
     #[test]
     fn a_read_function_keeps_its_nested_functions_as_written() {
         let source = "export function outer(a) {\n  function inner(b) {  return b  * 2; }\n  const arrow = (c) =>  c + 1;\n  return inner(a) + arrow(a);\n}\nexport const text = outer.toString();\n";
-        let output = instrument_direct_candidate(source, "src/outer.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/outer.js").unwrap();
         assert!(
             output
                 .code
@@ -13768,7 +14009,7 @@ export const r = v && w && q;
             output.code
         );
         let plain =
-            instrument_direct_candidate("export function f(a) {  return a; }\n", "src/f.js")
+            super::instrument_direct_candidate("export function f(a) {  return a; }\n", "src/f.js")
                 .unwrap();
         assert!(!plain.code.contains("{  return a; }"), "{}", plain.code);
     }
@@ -13838,7 +14079,7 @@ export const r = v && w && q;
             "export const box = { m1() {  return 1; }, m2() {  return 2; }, m3() {  return 3; }, m4() {  return 4; }, m5() {  return 5; }, m6() {  return 6; } };\n",
             "export const texts = [String(f1 as any), String(f2 satisfies Function), String(<any>f3), String(f4!), (box.m1 as any).toString(), box.m2!.toString(), (c ? box.m3 : box.m4).toString(), (box.m5 || box.m6).toString()];\n",
         );
-        let output = instrument_direct_candidate(source, "src/reads.ts").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/reads.ts").unwrap();
         for text in [
             "f1() {  return 1; }",
             "f2() {  return 2; }",
@@ -13862,7 +14103,7 @@ export const r = v && w && q;
             "export class C { [function c() {  return 3; }] = 1; }\n",
             "export class D { accessor [function d() {  return 4; }] = 1; }\n",
         );
-        let output = instrument_direct_candidate(source, "src/keys.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/keys.js").unwrap();
         for text in [
             "a() {  return 1; }",
             "b() {  return 2; }",
@@ -13956,8 +14197,8 @@ export const r = v && w && q;
             let reparsed = Parser::new(&allocator, &output.code, source_type).parse();
             assert!(reparsed.errors.is_empty(), "{file}:\n{}", output.code);
         }
-        // A function read through a wrapper keeps its text.
-        let output = instrument_direct_candidate(
+        // A function read through a wrapper keeps its text, as written.
+        let output = super::instrument_direct_candidate(
             "declare const c: boolean;\nexport const texts = [String((() =>  1) as any), String(c ? () =>  2 : 0), String((() =>  3) || 0), String(0 || (() =>  4))];\n",
             "src/observed.ts",
         )
@@ -15278,7 +15519,7 @@ export function shapes(n: number): unknown {
     fn preserves_comment_payloads_byte_for_byte() {
         let comment = "/*---\ndescription: >\n  nested indentation is data\ninfo: |\n  first\n    second\n---*/";
         let source = format!("{comment}\nfunction run() {{ return 1; }}\n");
-        let output = instrument_candidate(&source, "app/comments.js").unwrap();
+        let output = super::instrument_candidate(&source, "app/comments.js").unwrap();
         assert!(output.code.contains(comment), "{}", output.code);
     }
 
@@ -15325,7 +15566,7 @@ export function shapes(n: number): unknown {
             // A run of comments, as the reported file had.
             "// one </script>\n// two </script>\n// three\nexport const x = 1;\n",
         ] {
-            let output = instrument_candidate(source, "src/probe.ts")
+            let output = super::instrument_candidate(source, "src/probe.ts")
                 .unwrap_or_else(|error| panic!("{source:?}: {error:?}"));
             let original = source.lines().next().expect("a comment");
             assert!(
@@ -15337,7 +15578,7 @@ export function shapes(n: number): unknown {
         // The escape is the generator's, not the author's: a backslash the
         // author wrote survives as written rather than being collapsed.
         let written = "// author wrote <\\/script>\nexport const x = 1;\n";
-        let output = instrument_candidate(written, "src/probe.ts").expect("instruments");
+        let output = super::instrument_candidate(written, "src/probe.ts").expect("instruments");
         assert!(
             output.code.contains("// author wrote <\\/script>"),
             "{:?}",
@@ -15462,7 +15703,7 @@ export function shapes(n: number): unknown {
             "// second\n",
             "export type T = number;\n",
         );
-        let output = instrument_candidate(source, "src/annotated.ts").unwrap();
+        let output = super::instrument_candidate(source, "src/annotated.ts").unwrap();
         for comment in [
             "// first",
             "// @__NO_SIDE_EFFECTS__",
@@ -15513,7 +15754,7 @@ export function shapes(n: number): unknown {
             "  return ( /* inline block */ x + 2 )\n",
             "}\n",
         );
-        let output = instrument_direct_candidate(source, "app/components/List.tsx").unwrap();
+        let output = super::instrument_direct_candidate(source, "app/components/List.tsx").unwrap();
         for keyword in ["return ", "throw "] {
             for (index, _) in output.code.match_indices(keyword) {
                 let rest = output.code[index + keyword.len()..].trim_start_matches([' ', '\t']);
@@ -15539,19 +15780,16 @@ export function shapes(n: number): unknown {
                 output.code
             );
         }
+        // Each returns its JSX, as a program: the author's parentheses stay
+        // in the copy as written.
+        let program = reprinted_text(&output.code, "app/components/List.tsx");
         assert!(
-            output
-                .code
-                .contains("return <div aria-expanded={open}>a</div>"),
-            "{}",
-            output.code
+            program.contains("return <div aria-expanded={open}>a</div>"),
+            "{program}"
         );
         assert!(
-            output
-                .code
-                .contains("return <div aria-expanded={open}>b</div>"),
-            "{}",
-            output.code
+            program.contains("return <div aria-expanded={open}>b</div>"),
+            "{program}"
         );
         // The restored output must still parse to the same program shape.
         let allocator = Allocator::default();
@@ -16167,12 +16405,11 @@ export function shapes(n: number): unknown {
         assert!(reexported.excluded_statements.is_empty());
     }
 
-    /// A line's first mapping: `None` for no segment, `Some(None)` for an
+    /// Where the copy's map sends the byte `at` of its code: the last segment
+    /// on that line at or before it (what a tool that looks a position up on
+    /// its own line finds). `None` for no segment, `Some(None)` for an
     /// unmapped one, else the source line and column it names.
-    type FirstMapping = Option<Option<(u32, u32)>>;
-
-    /// The instrumented copy's lines with their first mapping.
-    fn first_mappings(output: &CandidateOutput) -> Vec<(String, FirstMapping)> {
+    fn mapped_at(output: &CandidateOutput, at: usize) -> Option<Option<(u32, u32)>> {
         let map = oxc_sourcemap::SourceMap::from_json_string(
             &output
                 .map
@@ -16181,23 +16418,19 @@ export function shapes(n: number): unknown {
                 .to_string(),
         )
         .unwrap();
-        let tokens = map.get_tokens().collect::<Vec<_>>();
-        output
-            .code
-            .split('\n')
-            .enumerate()
-            .map(|(line, text)| {
-                let first = tokens
-                    .iter()
-                    .find(|token| token.get_dst_line() == line as u32)
-                    .map(|token| {
-                        token
-                            .get_source_id()
-                            .map(|_| (token.get_src_line(), token.get_src_col()))
-                    });
-                (text.trim().to_string(), first)
+        let before = &output.code[..at];
+        let line = before.matches('\n').count() as u32;
+        let column = before[before.rfind('\n').map_or(0, |start| start + 1)..]
+            .encode_utf16()
+            .count() as u32;
+        map.get_tokens()
+            .filter(|token| token.get_dst_line() == line && token.get_dst_col() <= column)
+            .max_by_key(|token| token.get_dst_col())
+            .map(|token| {
+                token
+                    .get_source_id()
+                    .map(|_| (token.get_src_line(), token.get_src_col()))
             })
-            .collect()
     }
 
     #[test]
@@ -16205,45 +16438,52 @@ export function shapes(n: number): unknown {
         // The probes are placed in a run that lists its mutants.
         MUTANTS_FOR_TEST.with(|flag| flag.set(Some(true)));
         let source = "function f(list) {\n  let total = 0;\n  for (const item of list) {\n    if (item > 1) total += item;\n    else if (item === 0) continue;\n    else total -= 1;\n  }\n  return total;\n}\nconst twice = (value) => value * 2;\n";
-        let output = instrument_candidate(source, "app/f.js").unwrap();
-        let lines = first_mappings(&output);
+        // The copy as written, with the map that belongs to it.
+        let output = super::instrument_candidate(source, "app/f.js").unwrap();
         let runtime = output.runtime.as_ref().unwrap();
-        for (text, first) in &lines {
-            // A probe maps to nothing: a coverage tool reading the copy
-            // through its map counts no branch of the user's for its `||`.
-            if text.contains(&format!("{}.e ", runtime.probe_clock_v2))
-                && let Some(first) = first
-            {
-                assert_eq!(*first, None, "{text}");
-            }
+        // A probe maps to nothing: a coverage tool reading the copy through
+        // its map counts no branch of the user's for its `||`.
+        let check = format!("{}.e", runtime.probe_clock_v2);
+        let probes = output.code.match_indices(&check).collect::<Vec<_>>();
+        assert!(!probes.is_empty(), "{}", output.code);
+        for (at, _) in probes {
+            assert!(
+                matches!(mapped_at(&output, at), None | Some(None)),
+                "{}",
+                &output.code[at..]
+            );
         }
         let at = |needle: &str| {
-            lines
-                .iter()
-                .find(|(text, _)| text.starts_with(needle))
-                .unwrap_or_else(|| panic!("{needle} in {}", output.code))
-                .1
+            let at = output
+                .code
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {}", output.code));
+            mapped_at(&output, at)
         };
-        // Each statement after a block Supercov added maps at its own start,
-        // where the block's brace used to take that mapping from it.
+        // Each statement after code Supercov added maps at its own start.
         assert_eq!(at("for (const item of list)"), Some(Some((2, 2))));
         assert_eq!(at("continue;"), Some(Some((4, 25))));
         // The infection probes' calls keep the spans of what they wrap.
-        assert_eq!(at("total -= __supercovAssignV2"), Some(Some((5, 9))));
-        // The arrow's body, made a block, returns what the expression it was
-        // evaluated: the line maps where that expression starts.
-        assert_eq!(at("return __supercovArithV2"), Some(Some((9, 25))));
-        // Every line of the program starting with a closing brace maps where
-        // it starts, so a tool that looks a position up on its own line finds
-        // a mapping.
-        let program = lines
-            .iter()
-            .position(|(text, _)| text.starts_with("function f("))
-            .unwrap();
-        for (text, first) in &lines[program..] {
-            if text.starts_with('}') {
-                assert!(first.is_some(), "{text} in {}", output.code);
+        assert_eq!(at("total -= "), Some(Some((5, 9))));
+        // The arrow's body, recorded by its probe, is the expression it was:
+        // its operand maps where that expression starts.
+        let body = output
+            .code
+            .find("return __supercovArithV2")
+            .and_then(|call| output.code[call..].find("value").map(|value| call + value))
+            .unwrap_or_else(|| panic!("{}", output.code));
+        assert_eq!(mapped_at(&output, body), Some(Some((9, 25))));
+        // Every line of the program starting with a closing brace has a
+        // mapping, so a tool that looks a position up on its own line finds
+        // one.
+        let program = output.code.find("function f(").unwrap();
+        let mut line_start = program;
+        for line in output.code[program..].split_inclusive('\n') {
+            if line.trim_start().starts_with('}') {
+                let brace = line_start + line.find('}').unwrap();
+                assert!(mapped_at(&output, brace).is_some(), "{line}");
             }
+            line_start += line.len();
         }
     }
 
@@ -17132,7 +17372,8 @@ export function shapes(n: number): unknown {
     /// What a classic script prints with `script` run after it, as written
     /// and as instrumented, which must be the same.
     fn printed_alike(source: &str, script: &str) -> String {
-        let instrumented = instrument_direct_candidate(source, "public/a.js").unwrap();
+        // The copy as written is what runs.
+        let instrumented = super::instrument_direct_candidate(source, "public/a.js").unwrap();
         let runtime = include_str!("../runtime-assets/javascript/runtime.mjs");
         let runtime = &runtime[..runtime.rfind("\nexport {").unwrap()];
         let run = |code: &str| {
@@ -17343,7 +17584,7 @@ export function shapes(n: number): unknown {
         );
         let printed = printed_alike(source, "");
         assert_eq!(printed, "function f() { return 1; }\ntrue\nfalse\n0");
-        let output = instrument_direct_candidate(source, "public/a.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "public/a.js").unwrap();
         for text in ["function g() { return 2; }", "function k() { return 4; }"] {
             assert!(output.code.contains(text), "{text}\n{}", output.code);
         }
@@ -17668,9 +17909,9 @@ export function shapes(n: number): unknown {
         // The printer drops a comment that opens a template's substitution;
         // put back right after `${`, it gets a space of its own.
         let source = "export const s = `\n  ${/* inside */ value}`;\n";
-        let output = instrument_direct_candidate(source, "src/a.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/a.js").unwrap();
         assert!(
-            output.code.contains("${ /* inside */ value}"),
+            output.code.contains("${/* inside */ value}"),
             "{}",
             output.code
         );
@@ -17884,7 +18125,7 @@ export function shapes(n: number): unknown {
     fn a_rendered_function_whose_source_is_read_stays_as_written() {
         let function = "function g() { return String(g); }";
         let source = format!("export const C = () => <A>{{{function}}}</A>;\n");
-        let output = instrument_direct_candidate(&source, "app/c.jsx").unwrap();
+        let output = super::instrument_direct_candidate(&source, "app/c.jsx").unwrap();
         assert!(output.code.contains(function), "{}", output.code);
     }
 
