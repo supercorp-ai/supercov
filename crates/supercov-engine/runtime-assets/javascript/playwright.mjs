@@ -636,6 +636,8 @@ class CoveragePhaseController {
         return internally(context, () => this.registerContextNow(context, adopted));
     }
     async registerContextNow(context, adopted) {
+        if (!contextFirstAttempt.has(context))
+            contextFirstAttempt.set(context, this.scope.attemptId);
         if (timingBuckets) {
             const copies = (contextScriptCopies.get(context) ?? 0) + 1;
             contextScriptCopies.set(context, copies);
@@ -1115,11 +1117,12 @@ class CoveragePhaseController {
         return internally(this.anyOwner(), () => this.activateInBrowserNow(phaseId, documentPhaseId));
     }
     async activateInBrowserNow(phaseId, documentPhaseId) {
+        const own = (context) => !DIAG_SKIP_CARRIED || contextFirstAttempt.get(context) === this.scope.attemptId;
         await Promise.all([
             timed("activate.contextHeaders", () => Promise.all([...this.contexts]
-                .filter((context) => !this.adoptedContexts.has(context) && !this.closedContexts.has(context))
+                .filter((context) => !this.adoptedContexts.has(context) && !this.closedContexts.has(context) && own(context))
                 .map((context) => this.updateContextHeaders(context, phaseId, documentPhaseId)))),
-            this.activateFrames(phaseId),
+            this.activateFrames(phaseId, DIAG_SKIP_CARRIED ? [...this.pages].filter((page) => own(page.context())) : this.pages),
             this.activateWorkers(phaseId),
             // A context whose headers are not known gets no cookies, so its
             // pages' new documents learn the phase from a script replaced here.
@@ -1350,6 +1353,9 @@ function announceAttempt({ attemptId, scopeHeader, scopeValue, scopeCookie, scop
 // While timing: how many tests' scripts each context has run (a context
 // that outlives its test is registered by every later test).
 const contextScriptCopies = new WeakMap();
+// Diagnostic only (Speed sets it): which attempt first registered a context.
+const DIAG_SKIP_CARRIED = typeof process !== "undefined" && process.env?.SUPERCOV_DIAG_SKIP_CARRIED === "1";
+const contextFirstAttempt = new WeakMap();
 // The disposable of the script each context's newest registration added.
 const contextInitScripts = new WeakMap();
 const LEAVING_BINDING = "__supercovLeaving";
