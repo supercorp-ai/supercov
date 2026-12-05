@@ -2117,15 +2117,33 @@ pub fn mirror_git_repository(root: &Path, workspace: &Path) -> Result<(), String
         }
         let source = root.to_string_lossy();
         let destination = target.to_string_lossy();
+        // The repository `clone --shared --bare` makes from a full one: the
+        // project's objects borrowed, its branches and tags fetched, which
+        // finds every object there and copies none. From a shallow one -- a
+        // CI checkout -- clone borrows nothing and packed every object again:
+        // 34 MB and 0.3 s of git each run in Excalidraw's. Its shallow
+        // boundary is kept, as the clone kept it.
+        git(workspace, &["init", "--quiet", "--bare", &destination])?;
+        let common = root.join(git(root, &["rev-parse", "--git-common-dir"])?);
+        // fault-site: workspace.mirror-git-repository.alternates
+        fs::write(
+            target.join("objects/info/alternates"),
+            format!("{}\n", common.join("objects").display()),
+        )
+        .map_err(|error| error.to_string())?;
+        if let Ok(shallow) = fs::read(common.join("shallow")) {
+            // fault-site: workspace.mirror-git-repository.shallow
+            fs::write(target.join("shallow"), shallow).map_err(|error| error.to_string())?;
+        }
         git(
             workspace,
             &[
-                "clone",
+                "fetch",
                 "--quiet",
-                "--shared",
-                "--bare",
+                "--no-tags",
                 &source,
-                &destination,
+                "+refs/heads/*:refs/heads/*",
+                "+refs/tags/*:refs/tags/*",
             ],
         )?;
         git(workspace, &["config", "core.bare", "false"])?;
@@ -2136,7 +2154,6 @@ pub fn mirror_git_repository(root: &Path, workspace: &Path) -> Result<(), String
                 git(workspace, &["update-ref", "--no-deref", "HEAD", &commit])?
             }
         };
-        git(workspace, &["remote", "remove", "origin"])?;
         let remotes = git(root, &["remote"])?;
         for name in remotes.lines().filter(|name| !name.is_empty()) {
             // As configured: get-url applies the user's insteadOf rewrites,
@@ -5390,6 +5407,73 @@ mod tests {
         assert_eq!(sync.skipped_instrumented, [PathBuf::from("Cargo.lock")]);
         assert_eq!(sync.synced_paths, [PathBuf::from("tools/package.json")]);
         assert!(!root.join("Cargo.lock").exists());
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// A shallow project, as a CI checkout is, has its repository mirrored as
+    /// a full one's is: its objects borrowed, none copied, and its shallow
+    /// boundary kept. A mirror that cannot write either leaves none.
+    #[test]
+    fn a_shallow_project_s_objects_are_borrowed_and_its_boundary_kept() {
+        let (root, workspace) = writeback_fixture("git-shallow");
+        let git = |directory: &Path, arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(directory)
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {arguments:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let full = root.parent().unwrap().join("full");
+        fs::create_dir_all(full.join("src")).unwrap();
+        git(&full, &["init", "--quiet"]);
+        git(&full, &["config", "user.email", "test@example.com"]);
+        git(&full, &["config", "user.name", "Test"]);
+        for text in ["first\n", "second\n"] {
+            fs::write(full.join("src/app.ts"), text).unwrap();
+            git(&full, &["add", "src/app.ts"]);
+            git(&full, &["commit", "--quiet", "-m", text.trim()]);
+        }
+        git(&full, &["tag", "v1"]);
+        fs::remove_dir_all(&root).unwrap();
+        let url = format!("file://{}", full.display());
+        git(
+            full.parent().unwrap(),
+            &["clone", "--quiet", "--depth", "1", &url, "project"],
+        );
+
+        mirror_git_repository(&root, &workspace).unwrap();
+        let mirrored = workspace.join(".git");
+        assert_eq!(
+            git(&workspace, &["rev-parse", "HEAD"]),
+            git(&root, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(git(&workspace, &["rev-list", "--count", "HEAD"]), "1");
+        assert_eq!(git(&workspace, &["show", "HEAD:src/app.ts"]), "second");
+        assert_eq!(
+            fs::read(mirrored.join("shallow")).unwrap(),
+            fs::read(root.join(".git/shallow")).unwrap()
+        );
+        assert_eq!(
+            fs::read_dir(mirrored.join("objects/pack")).unwrap().count(),
+            0
+        );
+        assert!(
+            fs::read_to_string(mirrored.join("objects/info/alternates"))
+                .unwrap()
+                .contains(".git/objects")
+        );
+
+        for site in [
+            "fs.write#workspace.mirror-git-repository.alternates",
+            "fs.write#workspace.mirror-git-repository.shallow",
+        ] {
+            let failed = crate::fault::during(site, || mirror_git_repository(&root, &workspace));
+            assert!(failed.is_err(), "{site}");
+            assert!(!mirrored.exists(), "{site}");
+        }
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
