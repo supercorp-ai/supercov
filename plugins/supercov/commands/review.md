@@ -2,7 +2,6 @@
 description: Check a branch or uncommitted change for security and quality problems it introduced, with Supercov.
 argument-hint: "[--base ref]"
 disable-model-invocation: true
-allowed-tools: Bash(npx supercov security:*) Bash(npx supercov quality:*) Bash(npx supercov runs:*)
 ---
 
 Run `npx supercov security patch $ARGUMENTS` and `npx supercov quality patch $ARGUMENTS`. Without a range they review uncommitted work, or the whole branch when the tree is clean. If `npx supercov runs latest` shows a coverage run, add `--run latest` to the security check to show which flagged files no test runs.
