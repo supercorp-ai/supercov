@@ -2702,6 +2702,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "supercov-lean-py"
+version = "4.33.0"
+dependencies = [
+ "ruff_python_ast",
+ "ruff_python_parser",
+ "ruff_text_size",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"

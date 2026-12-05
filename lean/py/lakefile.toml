@@ -1,0 +1,17 @@
+name = "pylean"
+defaultTargets = ["PyLean"]
+
+[[lean_lib]]
+name = "PyLean"
+
+[[lean_lib]]
+name = "Generated"
+globs = ["Generated.+"]
+
+[[lean_lib]]
+name = "Conform"
+globs = ["Conform.+"]
+
+[[lean_exe]]
+name = "conform-h11"
+root = "Conform.H11"

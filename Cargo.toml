@@ -4,6 +4,7 @@ members = [
   "crates/supercov-contracts",
   "crates/supercov-engine",
   "crates/supercov-lean",
+  "crates/supercov-lean-py",
 ]
 resolver = "3"
 

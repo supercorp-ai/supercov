@@ -1,0 +1,14 @@
+[package]
+name = "supercov-lean-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Mechanical translation of Python into Lean 4, for Supercov's code-to-Lean sync"
+publish = false
+
+[dependencies]
+ruff_python_ast.workspace = true
+ruff_python_parser.workspace = true
+ruff_text_size.workspace = true
