@@ -1403,8 +1403,6 @@ dependencies = [
 [[package]]
 name = "oxc_codegen"
 version = "0.133.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f4d0ed54011c9647ec07e0445cbbc5113c0000b2994ac738321ea41a3a85644"
 dependencies = [
  "bitflags",
  "cow-utils",

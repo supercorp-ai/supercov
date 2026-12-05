@@ -4,6 +4,10 @@ members = [
   "crates/supercov-contracts",
   "crates/supercov-engine",
 ]
+# oxc's code generator with a mapping at the end of every node it prints
+# (vendor/oxc_codegen/PATCH.md): kept out of the workspace, so its lints,
+# formatting and tests stay upstream's.
+exclude = ["vendor/oxc_codegen"]
 resolver = "3"
 
 [workspace.package]
@@ -94,3 +98,6 @@ opt-level = 3
 
 [profile.dev.package.block-buffer]
 opt-level = 3
+
+[patch.crates-io]
+oxc_codegen = { path = "vendor/oxc_codegen" }
