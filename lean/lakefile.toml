@@ -1,0 +1,12 @@
+name = "jslean"
+defaultTargets = ["JsLean"]
+
+[[lean_lib]]
+name = "JsLean"
+
+[[lean_lib]]
+name = "Generated"
+
+[[lean_exe]]
+name = "conform-apikey"
+root = "Conform.ApiKey"

@@ -3,6 +3,7 @@ members = [
   "crates/supercov-cli",
   "crates/supercov-contracts",
   "crates/supercov-engine",
+  "crates/supercov-lean",
 ]
 resolver = "3"
 
