@@ -1567,6 +1567,57 @@ fn generate_candidate(
     Ok((code, map))
 }
 
+/// The instrumented copy: the author's text with Supercov's code inserted
+/// (`js_reconcile`), where that is the program the code generator prints;
+/// the generator's output otherwise, saying why where
+/// `SUPERCOV_RECONCILE_REPORT` asks.
+fn generate_output(
+    program: &Program<'_>,
+    file: &str,
+    source: &str,
+    originals: &crate::js_reconcile::OriginalNodes,
+    source_sensitive_functions: &HashSet<SpanKey>,
+) -> Result<(String, Option<serde_json::Value>), CandidateError> {
+    let (generated, map) = generate_candidate(program, file, source_sensitive_functions)?;
+    #[cfg(test)]
+    if tests::GENERATOR_VIEW.with(std::cell::Cell::get) {
+        return Ok((generated, map));
+    }
+    let reconciled =
+        crate::js_reconcile::reconcile(program, source, originals).and_then(|reconciled| {
+            let ours = crate::js_reconcile::normalized(&reconciled.code, program.source_type);
+            let theirs = crate::js_reconcile::normalized(&generated, program.source_type);
+            let same = ours.is_some() && ours == theirs;
+            if same {
+                Ok(reconciled)
+            } else {
+                Err(crate::js_reconcile::Unsupported(
+                    "not the program the generator prints".into(),
+                ))
+            }
+        });
+    #[cfg(test)]
+    tests::LAST_RECONCILED.with(|last| {
+        *last.borrow_mut() = Some(match &reconciled {
+            Ok(reconciled) => Ok(reconciled.pieces.clone()),
+            Err(unsupported) => Err(unsupported.0.clone()),
+        });
+    });
+    match reconciled {
+        Ok(reconciled) => {
+            let map = crate::js_reconcile::identity_map(source, &reconciled.pieces, file);
+            let map = serde_json::from_str(&map.to_json_string()).expect("a source map serializes");
+            Ok((reconciled.code, Some(map)))
+        }
+        Err(crate::js_reconcile::Unsupported(reason)) => {
+            if std::env::var_os("SUPERCOV_RECONCILE_REPORT").is_some() {
+                eprintln!("[supercov] {file}: printed by the code generator: {reason}");
+            }
+            Ok((generated, map))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateRuntime {
@@ -6002,11 +6053,15 @@ fn instrument_candidate_with_binding(
         ));
     }
 
+    // What the parser made of the author's text, before any transformer:
+    // the copy keeps it byte for byte.
+    let originals = crate::js_reconcile::record_original(&parsed.program);
     if strong_enabled() {
         return instrument_strong(
             &allocator,
             &mut parsed.program,
             source,
+            &originals,
             file,
             runtime_binding,
             capability_wrapper,
@@ -6782,8 +6837,13 @@ fn instrument_candidate_with_binding(
         &mcdc_begin,
         &asserted_targets.referenced,
     );
-    let (code, map) =
-        generate_candidate(&parsed.program, file, &safety.source_sensitive_functions)?;
+    let (code, map) = generate_output(
+        &parsed.program,
+        file,
+        source,
+        &originals,
+        &safety.source_sensitive_functions,
+    )?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -6868,6 +6928,7 @@ fn instrument_strong<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source: &'a str,
+    originals: &crate::js_reconcile::OriginalNodes,
     file: &str,
     runtime_binding: RuntimeBinding,
     capability_wrapper: Option<&str>,
@@ -7015,7 +7076,13 @@ fn instrument_strong<'a>(
         transform_capability_imports(allocator, program, source, wrapper);
     }
     mark_generated_statements(ast, program);
-    let (code, map) = generate_candidate(program, file, &safety.source_sensitive_functions)?;
+    let (code, map) = generate_output(
+        program,
+        file,
+        source,
+        originals,
+        &safety.source_sensitive_functions,
+    )?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -13003,8 +13070,145 @@ pub(crate) fn stable_id(source: &str, file: &str, kind: &str, span: Span, suffix
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// This module's tests read a transformation's shape through the code
+        /// generator's layout (the wrappers below); every other test reads
+        /// the copy as it is written, the author's text with Supercov's code
+        /// inserted (`js_reconcile`).
+        pub(super) static GENERATOR_VIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The copy as the code generator prints it, for tests that read a
+    /// transformation's shape in the generator's layout.
+    pub(crate) fn through_generator<R>(instrument: impl FnOnce() -> R) -> R {
+        GENERATOR_VIEW.with(|view| view.set(true));
+        let result = instrument();
+        GENERATOR_VIEW.with(|view| view.set(false));
+        result
+    }
+
+    fn instrument_direct_candidate(
+        source: &str,
+        file: &str,
+    ) -> Result<CandidateOutput, CandidateError> {
+        through_generator(|| super::instrument_direct_candidate(source, file))
+    }
+
+    fn instrument_candidate(source: &str, file: &str) -> Result<CandidateOutput, CandidateError> {
+        through_generator(|| super::instrument_candidate(source, file))
+    }
+
+    fn instrument_candidate_with_binding(
+        source: &str,
+        file: &str,
+        runtime_binding: RuntimeBinding,
+        capability_wrapper: Option<&str>,
+        elide_type_imports: bool,
+    ) -> Result<CandidateOutput, CandidateError> {
+        through_generator(|| {
+            super::instrument_candidate_with_binding(
+                source,
+                file,
+                runtime_binding,
+                capability_wrapper,
+                elide_type_imports,
+            )
+        })
+    }
+
+    thread_local! {
+        /// What the last copy was made of, or why the code generator printed it.
+        pub(super) static LAST_RECONCILED: std::cell::RefCell<Option<Result<Vec<crate::js_reconcile::Piece>, String>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// `instrument_candidate`'s copy as written to the workspace, and what it
+    /// is made of: the author's text and Supercov's.
+    fn reconciled(source: &str, file: &str) -> (CandidateOutput, Vec<crate::js_reconcile::Piece>) {
+        let output = super::instrument_candidate(source, file);
+        let pieces = LAST_RECONCILED
+            .with(|last| last.borrow_mut().take())
+            .expect("the copy was printed")
+            .unwrap_or_else(|reason| panic!("{file}: printed by the code generator: {reason}"));
+        (output.unwrap(), pieces)
+    }
+
+    /// Every shape of code comes out as the author's text, byte for byte, with
+    /// Supercov's code inserted: what is left once the insertions are taken
+    /// out is the source. Supercov's code is on the lines it was inserted at.
+    #[test]
+    fn the_copy_is_the_authors_text_with_supercovs_code_inserted() {
+        let fixtures = [
+            (
+                "src/early.js",
+                "function guard(x) {\n  if (!x) return 'none';\n  const parts = [x];\n  return parts.join(',');\n}\nfunction chain(n) {\n  if (n < 0) {\n    return 'negative';\n  } else if (n === 0) {\n    return 'zero';\n  }\n  return n > 1 ? 'big' : 'small';\n}\nmodule.exports = { guard, chain };\n",
+            ),
+            (
+                "src/loops.js",
+                "export function sum(list) {\n  let total = 0;\n  for (let i = 0; i < list.length; i++) {\n    if (list[i] < 0) continue;\n    total += list[i];\n  }\n  outer: for (const row of list) {\n    for (const cell of row) if (cell) break outer;\n  }\n  do { total += 1 } while (total < 3)\n  for (const key in list) total += key.length\n  return total\n}\n",
+            ),
+            (
+                // Statements that rely on automatic semicolon insertion, and
+                // one that starts with a bracket.
+                "src/asi.js",
+                "let a = 1\nlet b = a\n;[1, 2].forEach((x) => console.log(x))\nconst c = (a + b)\nfunction h() { return a }\nif (a) b = 2\nexport { a, b, c, h }\n",
+            ),
+            (
+                "src/functions.js",
+                "export const one = () => 1\nexport const pair = (x) => ({ x, y: x ? x : 0 })\nexport const block = (x) => { const y = x || 0; return y }\nexport function defaults(a = 1, { b = 2 } = {}, ...rest) { return a + b + rest.length }\nexport const object = { method(a) { return a ? 'yes' : 'no' }, get v() { return 1 } }\nexport class Shape { static count = 0; #s = 1; constructor(w) { this.w = w ?? 1 } get area() { return this.w * this.#s } }\n",
+            ),
+            (
+                "src/text.js",
+                "export const t = (x) => `a ${x ? 'y' : 'n'} b ${x && x.y} c`;\nexport const tagged = (x) => String.raw`${x || 'none'}`;\n",
+            ),
+            (
+                "src/view.jsx",
+                "export function View({ items, title }) {\n  return (\n    <section>\n      {title && <h1>{title}</h1>}\n      {items.length ? items.map((i) => <li key={i}>{i}</li>) : <p>none</p>}\n    </section>\n  );\n}\n",
+            ),
+            (
+                "src/comments.js",
+                "// leading\nexport function f(a /* first */, b) {\n  // inside\n  if (a /* test */ && b) return 1; // after\n  /* before */ return 2;\n}\n/** trailing */\n",
+            ),
+            (
+                "src/typed.ts",
+                "import type { Options } from './options';\nexport interface Box<T> { value: T }\nexport enum Kind { A, B }\nexport function open<T>(box: Box<T> | null, options?: Options): T | undefined {\n  if (!box) return undefined;\n  const value = box.value as T;\n  return options ? value : (value satisfies T);\n}\n",
+            ),
+            (
+                "app/api/items/route.ts",
+                "export async function GET(request: Request) {\n  if (!request) return new Response('no');\n  return Response.json({ ok: true });\n}\n",
+            ),
+        ];
+        for (file, source) in fixtures {
+            let (output, pieces) = reconciled(source, file);
+            // A route handler is exported by a wrapper of Supercov's under its
+            // own name: the author's `export` and the name are all of the
+            // author's text the copy leaves out.
+            let expected = if file.ends_with("route.ts") {
+                source.replacen("export async function GET", "async function ", 1)
+            } else {
+                source.to_string()
+            };
+            assert_eq!(
+                crate::js_reconcile::authored_text(source, &pieces),
+                expected,
+                "{file}\n{}",
+                output.code
+            );
+            for piece in &pieces {
+                if let crate::js_reconcile::Piece::Inserted(text) = piece {
+                    assert!(!text.contains('\n'), "{file}: {text}");
+                }
+            }
+            assert!(
+                output.code.matches('\n').count() >= source.matches('\n').count(),
+                "{file}\n{}",
+                output.code
+            );
+        }
+    }
 
     /// Shapes the instrumenter has to place probes around: each
     /// instruments (output that does not parse is an error), and a test

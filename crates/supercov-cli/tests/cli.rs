@@ -5771,8 +5771,10 @@ fn bun_bootstraps_sources_with_nested_frontend_aliases_and_preloads() {
             {
                 let code = kept_workspace_source(&project, &file);
                 let loader = code.find("new Function(\"s\", \"p\"").unwrap_or_else(|| panic!("{file} has no source bootstrap (browser={browser_config}, explicit roots={explicit_roots})"));
+                // Spaced as the code generator printed it, or not, as the
+                // copy of the author's text inserts it.
                 let helper = code
-                    .find(" = globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin")
+                    .find("globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin")
                     .unwrap();
                 assert!(
                     loader < helper,
