@@ -1,0 +1,109 @@
+name: Capture values
+
+# What `--capture-values` costs on a real suite, and what it records:
+# supergateway's tests (its own coverage gate's command) without Supercov,
+# under Supercov, and under Supercov with values captured, taking turns on one
+# runner. Add the `capture-values` label to a pull request; each push to a
+# labelled pull request measures again. The records are kept as an artifact.
+
+on:
+  pull_request:
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: capture-values-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+
+jobs:
+  supergateway:
+    if: contains(github.event.pull_request.labels.*.name, 'capture-values')
+    name: supergateway
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: capture-values
+      - run: cargo build --profile measure -p supercov
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Check out supergateway
+        run: |
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/supergateway"
+          git -C "$RUNNER_TEMP/supergateway" log --oneline -1
+      - name: Install supergateway
+        working-directory: ${{ runner.temp }}/supergateway
+        run: |
+          for attempt in 1 2 3; do npm ci --no-audit --no-fund && break; sleep 20; done
+      - name: Measure
+        working-directory: ${{ runner.temp }}/supergateway
+        env:
+          TS_NODE_TRANSPILE_ONLY: "true"
+          SUPERCOV: ${{ github.workspace }}/target/measure/supercov
+          SUITE: npm run build && node --import tsx --test --test-concurrency=1 --experimental-test-module-mocks 'tests/**/*.test.ts'
+        run: |
+          set -u
+          printf '.supercov\n' >> .git/info/exclude
+          # Each mode's wall time; a failing suite is reported, not fatal here.
+          seconds() { local start=$SECONDS; if "$@" > "$RUNNER_TEMP/$label.log" 2>&1; then status=0; else status=$?; fi; elapsed=$((SECONDS - start)); }
+          row() { echo "| $1 | $2 | ${3} s |" >> "$GITHUB_STEP_SUMMARY"; }
+          {
+            echo "## supergateway: --capture-values"
+            echo
+            echo "| Round | Mode | Wall time |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          for round in 1 2; do
+            label="plain-$round"; seconds sh -c "$SUITE"; row "$round" "tests alone (exit $status)" "$elapsed"; [ "$status" = 0 ] || failed=1
+            label="measured-$round"; seconds "$SUPERCOV" -- sh -c "$SUITE"; row "$round" "supercov (exit $status)" "$elapsed"; [ "$status" = 0 ] || failed=1
+            label="captured-$round"; seconds "$SUPERCOV" --capture-values -- sh -c "$SUITE"; row "$round" "supercov --capture-values (exit $status)" "$elapsed"; [ "$status" = 0 ] || failed=1
+          done
+          mkdir -p "$RUNNER_TEMP/values"
+          "$SUPERCOV" runs latest values > "$RUNNER_TEMP/values/supergateway.jsonl"
+          "$SUPERCOV" runs latest > "$RUNNER_TEMP/values/summary.txt" 2>&1 || true
+          node - "$RUNNER_TEMP/values/supergateway.jsonl" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          const fs = require("node:fs");
+          const zlib = require("node:zlib");
+          const text = fs.readFileSync(process.argv[2], "utf8");
+          const lines = text.split("\n").filter(Boolean);
+          const records = lines.map((line) => JSON.parse(line));
+          const functions = new Map();
+          let effects = 0, unattributed = 0, throws = 0, redacted = 0, cut = 0;
+          for (const record of records) {
+            const key = `${record.file}:${record.fn}`;
+            functions.set(key, (functions.get(key) || 0) + 1);
+            effects += record.effects.length;
+            if (record.test === null) unattributed += 1;
+            if ("throw" in record) throws += 1;
+          }
+          redacted = (text.match(/"\$":"redacted"/g) || []).length;
+          cut = (text.match(/"\$":"cut"/g) || []).length;
+          const top = [...functions].sort((a, b) => b[1] - a[1]).slice(0, 15);
+          console.log("\n### Records\n");
+          console.log(`- ${records.length} records of ${functions.size} functions, ${new Set(records.map((r) => r.test)).size} tests`);
+          console.log(`- ${(Buffer.byteLength(text) / 1048576).toFixed(1)} MiB as JSON lines, ${(zlib.gzipSync(text).length / 1048576).toFixed(2)} MiB gzipped`);
+          console.log(`- ${effects} effects; ${throws} throws; ${unattributed} records with no test; ${redacted} redacted values; ${cut} cut values`);
+          console.log("\n| Function | Records |\n| --- | --- |");
+          for (const [name, count] of top) console.log(`| ${name} | ${count} |`);
+          EOF
+          ls -l .supercov/runs/*/evidence.raw.gz 2>/dev/null | awk '{print $5, $9}' | sed 's/^/evidence bytes: /' >> "$GITHUB_STEP_SUMMARY" || true
+          for log in "$RUNNER_TEMP"/*.log; do echo "== $log"; tail -n 15 "$log"; done
+          exit "$failed"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: capture-values-supergateway
+          path: |
+            ${{ runner.temp }}/values
+            ${{ runner.temp }}/*.log
+          retention-days: 5

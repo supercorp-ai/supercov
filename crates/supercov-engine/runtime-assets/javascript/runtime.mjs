@@ -179,6 +179,7 @@ for (const name of [
   "__SUPERCOV_BROWSER_FETCH_PATCHED__",
   "__SUPERCOV_BUFFER_EXIT_INSTALLED__",
   "__SUPERCOV_BUFFER_FLUSHERS__",
+  "__SUPERCOV_CAPTURE__",
   "__SUPERCOV_CHILD_PATCHED__",
   "__SUPERCOV_COLUMNS_SNAPSHOT__",
   "__SUPERCOV_COMPACT_SNAPSHOT__",
@@ -3849,7 +3850,861 @@ function mcdcEnd(frame, value) {
   }
   return value;
 }
+// Value capture (`supercov --capture-values`): for each call of a measured
+// first-party function, the arguments and `this` at entry, the result (or the
+// thrown value) at exit -- an async function's once it settles -- and the
+// calls it made to code outside the measured sources, in order. Only files
+// instrumented with capture on call these helpers. Nothing here runs user
+// code: values are read through property descriptors, never through getters,
+// `toJSON`, iterators a program can replace, or proxies (which are marked,
+// not read). A record is one JSON line in the run's server evidence,
+// `values/<writer>.values`, which publication archives with the rest.
+var captureBuiltins = {
+  apply: Reflect.apply,
+  construct: Reflect.construct,
+  ownKeys: Reflect.ownKeys,
+  descriptor: Object.getOwnPropertyDescriptor,
+  prototypeOf: Object.getPrototypeOf,
+  isArray: Array.isArray,
+  stringify: JSON.stringify,
+  objectIs: Object.is,
+  isFinite: Number.isFinite,
+  mapEntries: Map.prototype.entries,
+  setValues: Set.prototype.values,
+  dateTime: Date.prototype.getTime,
+  errorIsPrototypeOf: Object.prototype.isPrototypeOf,
+  errorPrototype: Error.prototype,
+  objectPrototype: Object.prototype,
+  promiseThen: Promise.prototype.then,
+  regexpSource: Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get,
+  regexpFlags: Object.getOwnPropertyDescriptor(RegExp.prototype, "flags").get,
+  weakMapGet: WeakMap.prototype.get,
+  weakMapSet: WeakMap.prototype.set,
+  mapGet: Map.prototype.get,
+  mapSet: Map.prototype.set,
+  setHas: Set.prototype.has,
+  setAdd: Set.prototype.add,
+  stringIndexOf: String.prototype.indexOf,
+  regexpTest: RegExp.prototype.test,
+  // Taken before any test can fake them: a suite's fake timers must not
+  // see, or run, the writer's flush.
+  setTimeout: typeof setTimeout === "function" ? setTimeout : void 0,
+  now: Date.now
+};
+var captureTypes;
+function captureUtilTypes() {
+  if (captureTypes !== void 0)
+    return captureTypes;
+  captureTypes = null;
+  try {
+    const getBuiltinModule = typeof process !== "undefined" ? process.getBuiltinModule : void 0;
+    const util = getBuiltinModule == null ? void 0 : getBuiltinModule("node:util");
+    if (util && util.types)
+      captureTypes = util.types;
+  } catch (e) {
+  }
+  return captureTypes;
+}
+// Strings in these shapes are credentials wherever they appear: provider API
+// keys (a digit among them, so a long snake_case name is not one), bearer and
+// basic authorization values, GitHub, Slack, AWS, Google and npm tokens,
+// JWTs, private keys, credentials in a URL or its query.
+var CAPTURE_CREDENTIAL = /(?:\b(?:sk|rk|pk)[-_](?:(?:live|test|proj|ant|svcacct|admin|api)[-_])?(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{16,}|\b[Bb]earer\s+[A-Za-z0-9._~+/=-]{8,}|\b[Bb]asic\s+[A-Za-z0-9+/=]{12,}|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bxox[abposr]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bnpm_[A-Za-z0-9]{36}\b|[?&](?:[Aa]pi[_-]?[Kk]ey|[Aa]ccess[_-]?[Tt]oken|[Aa]uth[_-]?[Tt]oken|[Tt]oken|[Ss]ecret|[Pp]assword|[Kk]ey)=[^&\s#]{6,}|:\/\/[^/\s:@]+:[^/\s@]+@)/;
+// An environment variable whose name says it holds a secret: its value is
+// never written, wherever it turns up.
+var CAPTURE_SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH|PRIVATE|SESSION|COOKIE|SIGNATURE|SALT/i;
+function captureNumber(env, name, fallback) {
+  const value = Number(env[name]);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+function captureConfiguration() {
+  const env = typeof process !== "undefined" && process.env ? process.env : {};
+  const secrets = [];
+  const named = {};
+  try {
+    for (const name of String(env.SUPERCOV_CAPTURE_SECRETS || "").split(",")) {
+      if (name.trim())
+        named[name.trim()] = true;
+    }
+    for (const name of Object.keys(env)) {
+      if (name === "PWD" || name === "OLDPWD" || name.indexOf("SUPERCOV_") === 0)
+        continue;
+      const value = env[name];
+      if (typeof value === "string" && value.length >= 8 && (named[name] || CAPTURE_SECRET_NAME.test(name)))
+        secrets.push(value);
+    }
+  } catch (e) {
+  }
+  return {
+    // The first distinct calls kept per function per test, and the calls
+    // looked at before a function that repeats itself is left alone.
+    calls: captureNumber(env, "SUPERCOV_CAPTURE_CALLS", 20),
+    attempts: captureNumber(env, "SUPERCOV_CAPTURE_ATTEMPTS", 1e3),
+    depth: captureNumber(env, "SUPERCOV_CAPTURE_DEPTH", 8),
+    nodes: captureNumber(env, "SUPERCOV_CAPTURE_NODES", 2e3),
+    string: captureNumber(env, "SUPERCOV_CAPTURE_STRING", 8192),
+    bytes: captureNumber(env, "SUPERCOV_CAPTURE_BYTES", 65536),
+    effects: captureNumber(env, "SUPERCOV_CAPTURE_EFFECTS", 256),
+    total: captureNumber(env, "SUPERCOV_CAPTURE_TOTAL", 256 * 1024 * 1024),
+    secrets,
+    secretNames: named
+  };
+}
+function captureShared() {
+  let shared = runtimeGlobal.__SUPERCOV_CAPTURE__;
+  if (shared)
+    return shared;
+  shared = {
+    current: null,
+    config: captureConfiguration(),
+    functionIds: /* @__PURE__ */ new WeakMap(),
+    // Functions an import or a global gave, by the name their calls are
+    // recorded under: so named wherever they are passed or called.
+    callees: /* @__PURE__ */ new WeakMap(),
+    nextFunctionId: 1,
+    effectPromises: /* @__PURE__ */ new WeakMap(),
+    files: /* @__PURE__ */ new Map(),
+    lines: [],
+    pendingBytes: 0,
+    writtenBytes: 0,
+    writer: void 0,
+    sequence: 0,
+    stopped: false,
+    flushScheduled: false
+  };
+  runtimeGlobal.__SUPERCOV_CAPTURE__ = shared;
+  flushOnTermination(() => captureFlush(shared));
+  return shared;
+}
+function captureSecret(shared, text) {
+  if (text.length < 8)
+    return false;
+  const secrets = shared.config.secrets;
+  for (let index = 0; index < secrets.length; index += 1) {
+    if (captureBuiltins.apply(captureBuiltins.stringIndexOf, text, [secrets[index]]) !== -1)
+      return true;
+  }
+  return captureBuiltins.apply(captureBuiltins.regexpTest, CAPTURE_CREDENTIAL, [text]);
+}
+// One snapshot: a moment's values written as JSON fragments. An object met
+// twice is given an id where it was first written (its placeholder filled
+// in), and is a reference after.
+function captureContext(shared, ids) {
+  return { shared, ids, out: [], seen: /* @__PURE__ */ new Map(), nodes: 0 };
+}
+function captureOwnName(value) {
+  try {
+    const name = captureBuiltins.descriptor(value, "name");
+    if (name && "value" in name && typeof name.value === "string")
+      return name.value;
+  } catch (e) {
+  }
+  return "";
+}
+// Whether an object can be read through its descriptors without running
+// code of the program's: never a proxy, and nothing at all where Node cannot
+// tell one.
+function captureReadable(object) {
+  const types = captureUtilTypes();
+  return types !== null && !types.isProxy(object);
+}
+function captureConstructorName(prototype) {
+  let current = prototype;
+  for (let depth = 0; current && depth < 32; depth += 1) {
+    if (!captureReadable(current))
+      return "";
+    try {
+      const constructor = captureBuiltins.descriptor(current, "constructor");
+      if (constructor && "value" in constructor && typeof constructor.value === "function")
+        return captureOwnName(constructor.value);
+      current = captureBuiltins.prototypeOf(current);
+    } catch (e) {
+      return "";
+    }
+  }
+  return "";
+}
+function captureDataValue(object, key) {
+  const descriptor = captureBuiltins.descriptor(object, key);
+  if (descriptor === void 0)
+    return { absent: true };
+  if (!("value" in descriptor))
+    return { accessor: true };
+  return { value: descriptor.value };
+}
+function capturePlainPrototype(prototype) {
+  if (prototype === null || prototype === captureBuiltins.objectPrototype)
+    return true;
+  // Another realm's Object.prototype (a vm context, a Jest environment).
+  try {
+    return captureBuiltins.prototypeOf(prototype) === null && captureConstructorName(prototype) === "Object";
+  } catch (e) {
+    return false;
+  }
+}
+function captureBase64(bytes) {
+  try {
+    if (capturedBuffer)
+      return capturedBuffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  } catch (e) {
+  }
+  return "";
+}
+function captureWriteProps(context, object, depth, skip) {
+  const out = context.out;
+  out.push('"props":[');
+  let first = true;
+  const keys = captureBuiltins.ownKeys(object);
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index];
+    if (typeof key !== "string" || skip && skip[key])
+      continue;
+    let descriptor;
+    try {
+      descriptor = captureBuiltins.descriptor(object, key);
+    } catch (e) {
+      descriptor = { get: true, enumerable: true };
+    }
+    if (!descriptor || !descriptor.enumerable)
+      continue;
+    if (!first)
+      out.push(",");
+    first = false;
+    out.push("[", captureBuiltins.stringify(key), ",");
+    if ("value" in descriptor)
+      captureWrite(context, descriptor.value, depth + 1);
+    else
+      out.push('{"$":"accessor"}');
+    out.push("]");
+  }
+  out.push("]");
+}
+function captureWrite(context, value, depth) {
+  const out = context.out;
+  const config = context.shared.config;
+  context.nodes += 1;
+  switch (typeof value) {
+    case "undefined":
+      out.push('{"$":"undefined"}');
+      return;
+    case "boolean":
+      out.push(value ? "true" : "false");
+      return;
+    case "number":
+      if (captureBuiltins.isFinite(value))
+        out.push(captureBuiltins.objectIs(value, -0) ? '{"$":"num","v":"-0"}' : String(value));
+      else
+        out.push(value !== value ? '{"$":"num","v":"NaN"}' : value > 0 ? '{"$":"num","v":"Infinity"}' : '{"$":"num","v":"-Infinity"}');
+      return;
+    case "bigint":
+      out.push('{"$":"bigint","v":"', String(value), '"}');
+      return;
+    case "string":
+      if (value.length > config.string)
+        out.push('{"$":"cut"}');
+      else if (captureSecret(context.shared, value))
+        out.push('{"$":"redacted"}');
+      else
+        out.push(captureBuiltins.stringify(value));
+      return;
+    case "symbol":
+      out.push('{"$":"symbol"}');
+      return;
+    default:
+      break;
+  }
+  if (value === null) {
+    out.push("null");
+    return;
+  }
+  if (depth > config.depth || context.nodes > config.nodes) {
+    out.push('{"$":"cut"}');
+    return;
+  }
+  if (typeof value === "function") {
+    let id = captureBuiltins.apply(captureBuiltins.weakMapGet, context.shared.functionIds, [value]);
+    if (id === void 0) {
+      id = context.shared.nextFunctionId++;
+      captureBuiltins.apply(captureBuiltins.weakMapSet, context.shared.functionIds, [value, id]);
+    }
+    const callee = captureBuiltins.apply(captureBuiltins.weakMapGet, context.shared.callees, [value]);
+    out.push('{"$":"fn","name":', captureBuiltins.stringify(captureOwnName(value)), ',"id":', String(id), callee === void 0 ? "}" : ',"callee":' + captureBuiltins.stringify(callee) + "}");
+    return;
+  }
+  const types = captureUtilTypes();
+  if (types === null) {
+    out.push('{"$":"cut"}');
+    return;
+  }
+  if (types.isProxy(value)) {
+    out.push('{"$":"proxy"}');
+    return;
+  }
+  if (value === runtimeGlobal) {
+    out.push('{"$":"ext","name":"globalThis"}');
+    return;
+  }
+  const seen = captureBuiltins.apply(captureBuiltins.mapGet, context.seen, [value]);
+  if (seen !== void 0) {
+    if (seen.id === void 0) {
+      seen.id = context.ids.next++;
+      out[seen.slot] = seen.array ? '{"$":"array","id":' + seen.id + ',"items":' : ',"id":' + seen.id;
+      if (seen.array)
+        out[seen.close] = "}";
+    }
+    out.push('{"$":"ref","id":', String(seen.id), "}");
+    return;
+  }
+  if (captureBuiltins.isArray(value)) {
+    const entry = { slot: out.length, close: 0, array: true, id: void 0 };
+    out.push("");
+    captureBuiltins.apply(captureBuiltins.mapSet, context.seen, [value, entry]);
+    out.push("[");
+    const length = captureDataValue(value, "length").value >>> 0;
+    for (let index = 0; index < length; index += 1) {
+      if (index > 0)
+        out.push(",");
+      if (context.nodes > config.nodes) {
+        out.push('{"$":"cut"}');
+        break;
+      }
+      let element;
+      try {
+        element = captureDataValue(value, String(index));
+      } catch (e) {
+        element = { accessor: true };
+      }
+      if (element.absent) {
+        context.nodes += 1;
+        out.push('{"$":"hole"}');
+      } else if (element.accessor) {
+        context.nodes += 1;
+        out.push('{"$":"accessor"}');
+      } else {
+        captureWrite(context, element.value, depth + 1);
+      }
+    }
+    out.push("]");
+    entry.close = out.length;
+    out.push("");
+    return;
+  }
+  if (types && (types.isTypedArray(value) || types.isDataView(value) || types.isArrayBuffer(value) || types.isSharedArrayBuffer(value))) {
+    const bytes = types.isArrayBuffer(value) || types.isSharedArrayBuffer(value) ? new Uint8Array(value) : value;
+    if (bytes.byteLength > config.bytes)
+      out.push('{"$":"cut"}');
+    else
+      out.push('{"$":"bytes","b64":"', captureBase64(bytes), '"}');
+    return;
+  }
+  if (types && types.isDate(value)) {
+    const time = captureBuiltins.apply(captureBuiltins.dateTime, value, []);
+    out.push('{"$":"date","v":', time === time ? String(time) : "null", "}");
+    return;
+  }
+  if (types && types.isRegExp(value)) {
+    out.push('{"$":"regexp","source":', captureBuiltins.stringify(captureBuiltins.apply(captureBuiltins.regexpSource, value, [])), ',"flags":', captureBuiltins.stringify(captureRegExpFlags(value)), "}");
+    return;
+  }
+  if (types && (types.isPromise(value) || types.isWeakMap(value) || types.isWeakSet(value) || types.isModuleNamespaceObject(value) || types.isBoxedPrimitive(value) || types.isGeneratorObject(value) || types.isMapIterator(value) || types.isSetIterator(value))) {
+    if (types.isPromise(value))
+      out.push('{"$":"promise"}');
+    else
+      out.push('{"$":"class","name":', captureBuiltins.stringify(types.isModuleNamespaceObject(value) ? "Module" : captureConstructorName(captureBuiltins.prototypeOf(value))), ',"props":[]}');
+    return;
+  }
+  const entry = { slot: 0, close: 0, array: false, id: void 0 };
+  if (types && types.isMap(value)) {
+    out.push('{"$":"map"');
+    entry.slot = out.length;
+    out.push("", ',"entries":[');
+    captureBuiltins.apply(captureBuiltins.mapSet, context.seen, [value, entry]);
+    const iterator = captureBuiltins.apply(captureBuiltins.mapEntries, value, []);
+    let first = true;
+    for (let step = iterator.next(); !step.done; step = iterator.next()) {
+      if (!first)
+        out.push(",");
+      first = false;
+      if (context.nodes > config.nodes) {
+        out.push('{"$":"cut"}');
+        break;
+      }
+      out.push("[");
+      captureWrite(context, step.value[0], depth + 1);
+      out.push(",");
+      captureWrite(context, step.value[1], depth + 1);
+      out.push("]");
+    }
+    out.push("]}");
+    return;
+  }
+  if (types && types.isSet(value)) {
+    out.push('{"$":"set"');
+    entry.slot = out.length;
+    out.push("", ',"items":[');
+    captureBuiltins.apply(captureBuiltins.mapSet, context.seen, [value, entry]);
+    const iterator = captureBuiltins.apply(captureBuiltins.setValues, value, []);
+    let first = true;
+    for (let step = iterator.next(); !step.done; step = iterator.next()) {
+      if (!first)
+        out.push(",");
+      first = false;
+      if (context.nodes > config.nodes) {
+        out.push('{"$":"cut"}');
+        break;
+      }
+      captureWrite(context, step.value, depth + 1);
+    }
+    out.push("]}");
+    return;
+  }
+  const prototype = captureBuiltins.prototypeOf(value);
+  const isError = types ? types.isNativeError(value) || captureBuiltins.apply(captureBuiltins.errorIsPrototypeOf, captureBuiltins.errorPrototype, [value]) : captureBuiltins.apply(captureBuiltins.errorIsPrototypeOf, captureBuiltins.errorPrototype, [value]);
+  if (isError) {
+    let name = "Error";
+    let current = value;
+    for (let level = 0; current && level < 32 && captureReadable(current); level += 1) {
+      const found = captureBuiltins.descriptor(current, "name");
+      if (found) {
+        if ("value" in found && typeof found.value === "string")
+          name = found.value;
+        break;
+      }
+      current = captureBuiltins.prototypeOf(current);
+    }
+    const message = captureDataValue(value, "message");
+    out.push('{"$":"error"');
+    entry.slot = out.length;
+    out.push("", ',"name":');
+    captureBuiltins.apply(captureBuiltins.mapSet, context.seen, [value, entry]);
+    captureWrite(context, name, depth + 1);
+    out.push(',"message":');
+    captureWrite(context, message.absent || message.accessor ? "" : message.value, depth + 1);
+    out.push(",");
+    captureWriteProps(context, value, depth, { message: true, stack: true, name: true });
+    out.push("}");
+    return;
+  }
+  const plain = capturePlainPrototype(prototype);
+  if (plain) {
+    out.push('{"$":"object"');
+  } else {
+    out.push('{"$":"class","name":', captureBuiltins.stringify(captureConstructorName(prototype)));
+  }
+  entry.slot = out.length;
+  out.push("", ",");
+  captureBuiltins.apply(captureBuiltins.mapSet, context.seen, [value, entry]);
+  captureWriteProps(context, value, depth, null);
+  out.push("}");
+}
+var captureFlagGetters = (function() {
+  const getters = [];
+  for (const [name, flag] of [["hasIndices", "d"], ["global", "g"], ["ignoreCase", "i"], ["multiline", "m"], ["dotAll", "s"], ["unicode", "u"], ["unicodeSets", "v"], ["sticky", "y"]]) {
+    const descriptor = Object.getOwnPropertyDescriptor(RegExp.prototype, name);
+    if (descriptor && descriptor.get)
+      getters.push([descriptor.get, flag]);
+  }
+  return getters;
+})();
+function captureRegExpFlags(value) {
+  let flags = "";
+  for (let index = 0; index < captureFlagGetters.length; index += 1) {
+    if (captureBuiltins.apply(captureFlagGetters[index][0], value, []))
+      flags += captureFlagGetters[index][1];
+  }
+  return flags;
+}
+// One value, written whole, or a mark that it could not be.
+function captureValue(shared, ids, value) {
+  const context = captureContext(shared, ids);
+  try {
+    captureWrite(context, value, 0);
+    return context.out.join("");
+  } catch (e) {
+    return '{"$":"cut"}';
+  }
+}
+// `this` and the arguments, as one snapshot: an object they share is one.
+function captureHead(shared, ids, thisValue, args) {
+  const context = captureContext(shared, ids);
+  try {
+    context.out.push('"this":');
+    captureWrite(context, thisValue, 0);
+    context.out.push(',"args":[');
+    const length = args.length;
+    for (let index = 0; index < length; index += 1) {
+      if (index > 0)
+        context.out.push(",");
+      captureWrite(context, args[index], 1);
+    }
+    context.out.push("]");
+    return context.out.join("");
+  } catch (e) {
+    return '"this":{"$":"cut"},"args":[{"$":"cut"}]';
+  }
+}
+function captureTest() {
+  try {
+    const scope = currentRequestContext().scope;
+    return scope && typeof scope.testId === "string" ? scope.testId : null;
+  } catch (e) {
+    return null;
+  }
+}
+// A file's functions, as the instrumenter numbered them: each its name, the
+// line it starts on, the name it is exported as, and whether it is async.
+function captureFile(file, sites) {
+  const shared = captureShared();
+  const known = captureBuiltins.apply(captureBuiltins.mapGet, shared.files, [file]);
+  const registered = { file, sites: [] };
+  for (let index = 0; index < sites.length; index += 1) {
+    const site = sites[index];
+    const prefix = '{"v":1,"file":' + captureBuiltins.stringify(file) + ',"fn":' + captureBuiltins.stringify(site[0]) + ',"line":' + site[1] + ',"export":' + captureBuiltins.stringify(site[2]) + ',"test":';
+    const previous = known && known.sites[index];
+    registered.sites.push({ prefix, async: site[3] === 1, tests: previous && previous.prefix === prefix ? previous.tests : /* @__PURE__ */ new Map() });
+  }
+  captureBuiltins.apply(captureBuiltins.mapSet, shared.files, [file, registered]);
+  return registered;
+}
+var captureInert = {
+  r(value) {
+    return value;
+  },
+  t() {
+  },
+  x() {
+  },
+  su(value) {
+    return value;
+  },
+  re(value) {
+    return value;
+  },
+  rj() {
+  }
+};
+function CaptureFrame(shared, site, test, bucket, head) {
+  this.shared = shared;
+  this.site = site;
+  this.test = test;
+  this.bucket = bucket;
+  this.head = head;
+  this.ids = { next: 1 };
+  this.effects = [];
+  this.effectsCut = false;
+  this.inEffect = 0;
+  this.ended = false;
+  this.outcome = 0;
+  this.value = void 0;
+  this.pending = false;
+  this.awaiting = void 0;
+  this.saved = shared.current;
+  this.parent = shared.current;
+  this.at = test === null ? captureBuiltins.now() : 0;
+}
+CaptureFrame.prototype.r = function(value) {
+  this.outcome = 1;
+  this.value = value;
+  return value;
+};
+CaptureFrame.prototype.t = function(error) {
+  this.outcome = 2;
+  this.value = error;
+  // Thrown by an awaited call outside the code: that call rejected with it.
+  const awaited = this.awaiting;
+  this.awaiting = void 0;
+  if (awaited !== void 0 && awaited !== null && (typeof awaited === "object" || typeof awaited === "function")) {
+    const effect = captureBuiltins.apply(captureBuiltins.weakMapGet, this.shared.effectPromises, [awaited]);
+    if (effect !== void 0 && effect.settled === void 0)
+      effect.settled = '"throw":' + captureValue(this.shared, effect.ids, error);
+  }
+};
+CaptureFrame.prototype.su = function(value) {
+  if (this.shared.current === this)
+    this.shared.current = this.saved;
+  this.awaiting = value;
+  return value;
+};
+CaptureFrame.prototype.re = function(value) {
+  if (this.shared.current !== this) {
+    this.saved = this.shared.current;
+    this.shared.current = this;
+  }
+  const awaited = this.awaiting;
+  this.awaiting = void 0;
+  if (awaited !== null && (typeof awaited === "object" || typeof awaited === "function")) {
+    const effect = captureBuiltins.apply(captureBuiltins.weakMapGet, this.shared.effectPromises, [awaited]);
+    if (effect !== void 0 && effect.settled === void 0)
+      effect.settled = '"result":' + captureValue(this.shared, effect.ids, value);
+  }
+  return value;
+};
+CaptureFrame.prototype.rj = function(error) {
+  const awaited = this.awaiting;
+  this.awaiting = void 0;
+  this.re(void 0);
+  if (awaited !== null && (typeof awaited === "object" || typeof awaited === "function")) {
+    const effect = captureBuiltins.apply(captureBuiltins.weakMapGet, this.shared.effectPromises, [awaited]);
+    if (effect !== void 0 && effect.settled === void 0)
+      effect.settled = '"throw":' + captureValue(this.shared, effect.ids, error);
+  }
+};
+CaptureFrame.prototype.x = function(fallback) {
+  const shared = this.shared;
+  if (shared.current === this)
+    shared.current = this.saved;
+  this.ended = true;
+  if (this.outcome === 0) {
+    this.outcome = 1;
+    this.value = fallback;
+  }
+  const value = this.value;
+  const types = this.site.async && this.outcome === 1 ? captureUtilTypes() : null;
+  if (types && types.isPromise(value)) {
+    // The async function's promise adopts this one, which handles it: a
+    // reaction of ours changes nothing the program can see.
+    const frame = this;
+    try {
+      captureBuiltins.apply(captureBuiltins.promiseThen, value, [function(settled) {
+        frame.value = settled;
+        captureCommit(frame);
+      }, function(reason) {
+        frame.outcome = 2;
+        frame.value = reason;
+        captureCommit(frame);
+      }]);
+      return;
+    } catch (e) {
+    }
+  }
+  captureCommit(this);
+};
+function captureHash(text) {
+  let first = 2166136261;
+  let second = 5381;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    first = Math.imul(first ^ code, 16777619);
+    second = Math.imul(second, 33) ^ code;
+  }
+  return (first >>> 0).toString(36) + ":" + (second >>> 0).toString(36) + ":" + text.length;
+}
+function captureEffectText(effect) {
+  return "{" + effect.head + "," + (effect.settled || effect.out || '"result":{"$":"cut"}') + (effect.read ? ',"read":true' : "") + "}";
+}
+function captureCommit(frame) {
+  const shared = frame.shared;
+  if (shared.stopped)
+    return;
+  try {
+    const outcome = (frame.outcome === 2 ? '"throw":' : '"result":') + captureValue(shared, frame.ids, frame.value);
+    const effects = [];
+    for (let index = 0; index < frame.effects.length; index += 1)
+      effects.push(captureEffectText(frame.effects[index]));
+    if (frame.effectsCut)
+      effects.push('{"callee":"$cut"}');
+    const body = frame.head + "," + outcome + ',"effects":[' + effects.join(",") + "]";
+    const bucket = frame.bucket;
+    const hash = captureHash(body);
+    if (captureBuiltins.apply(captureBuiltins.setHas, bucket.seen, [hash]) || bucket.seen.size >= shared.config.calls)
+      return;
+    captureBuiltins.apply(captureBuiltins.setAdd, bucket.seen, [hash]);
+    const line = frame.site.prefix + captureBuiltins.stringify(frame.test) + (frame.test === null ? ',"at":' + frame.at : "") + "," + body + "}\n";
+    captureAppend(shared, line);
+  } catch (e) {
+  }
+}
+function captureBucket(site, test) {
+  const key = test === null ? "\0" : test;
+  let bucket = captureBuiltins.apply(captureBuiltins.mapGet, site.tests, [key]);
+  if (bucket === void 0) {
+    bucket = { seen: /* @__PURE__ */ new Set(), attempts: 0 };
+    captureBuiltins.apply(captureBuiltins.mapSet, site.tests, [key, bucket]);
+  }
+  return bucket;
+}
+// A call of a measured function begins: its frame, or an inert one where the
+// function has had its calls in this test, or capture has stopped.
+function captureEnter(file, index, thisValue, args) {
+  const shared = runtimeGlobal.__SUPERCOV_CAPTURE__ || captureShared();
+  if (shared.stopped)
+    return captureInert;
+  try {
+    const site = file.sites[index];
+    const test = captureTest();
+    const bucket = captureBucket(site, test);
+    if (bucket.seen.size >= shared.config.calls || bucket.attempts >= shared.config.attempts)
+      return captureInert;
+    bucket.attempts += 1;
+    const ids = { next: 1 };
+    const frame = new CaptureFrame(shared, site, test, bucket, captureHead(shared, ids, thisValue, args));
+    frame.ids = ids;
+    shared.current = frame;
+    return frame;
+  } catch (e) {
+    return captureInert;
+  }
+}
+// The frames a call outside the measured code is part of: the running one
+// and each it was called from, until one waiting on a call outside itself
+// (what that call does is its answer, not more of its calls).
+function captureActive(shared) {
+  const frames = [];
+  let frame = shared.current;
+  for (let depth = 0; frame && depth < 64; depth += 1) {
+    if (frame.inEffect > 0)
+      break;
+    if (!frame.ended)
+      frames.push(frame);
+    frame = frame.parent;
+  }
+  return frames;
+}
+function captureNameCallee(shared, name, callee) {
+  if (typeof callee === "function" && captureBuiltins.apply(captureBuiltins.weakMapGet, shared.callees, [callee]) === void 0)
+    captureBuiltins.apply(captureBuiltins.weakMapSet, shared.callees, [callee, name]);
+}
+function captureEffect(name, receiver, callee, args, construct, read) {
+  const shared = runtimeGlobal.__SUPERCOV_CAPTURE__;
+  if (shared && !read)
+    captureNameCallee(shared, name, callee);
+  const frames = shared && !shared.stopped && shared.current ? captureActive(shared) : [];
+  if (frames.length === 0) {
+    if (read)
+      return receiver[args[0]];
+    return construct ? captureBuiltins.construct(callee, args) : captureBuiltins.apply(callee, receiver, args);
+  }
+  const ids = { next: 1 };
+  const effect = { head: "", out: "", settled: void 0, ids, read, construct };
+  const hash = name.indexOf("#");
+  const dot = name.lastIndexOf(".");
+  const thisText = construct || read || receiver === void 0 ? '{"$":"undefined"}' : '{"$":"ext","name":' + captureBuiltins.stringify(dot > hash ? name.slice(0, dot) : name) + "}";
+  try {
+    effect.head = '"callee":' + captureBuiltins.stringify(name) + "," + captureHead(shared, ids, void 0, args).replace('"this":{"$":"undefined"}', '"this":' + thisText);
+  } catch (e) {
+    effect.head = '"callee":' + captureBuiltins.stringify(name) + ',"this":{"$":"cut"},"args":[]';
+  }
+  for (let index = 0; index < frames.length; index += 1) {
+    const frame = frames[index];
+    if (frame.effects.length < shared.config.effects)
+      frame.effects.push(effect);
+    else
+      frame.effectsCut = true;
+    frame.inEffect += 1;
+  }
+  let result;
+  try {
+    if (read)
+      result = receiver[args[0]];
+    else
+      result = construct ? captureBuiltins.construct(callee, args) : captureBuiltins.apply(callee, receiver, args);
+  } catch (error) {
+    effect.out = '"throw":' + captureValue(shared, ids, error);
+    for (let index = 0; index < frames.length; index += 1)
+      frames[index].inEffect -= 1;
+    throw error;
+  }
+  for (let index = 0; index < frames.length; index += 1)
+    frames[index].inEffect -= 1;
+  const types = captureUtilTypes();
+  if (!read && types && types.isPromise(result)) {
+    // Settled where a measured function awaits it (`re`), or left a promise.
+    effect.out = '"result":{"$":"promise"}';
+    captureBuiltins.apply(captureBuiltins.weakMapSet, shared.effectPromises, [result, effect]);
+  } else if (read && typeof args[0] === "string" && typeof result === "string" && (shared.config.secretNames[args[0]] || CAPTURE_SECRET_NAME.test(args[0]))) {
+    effect.out = '"result":{"$":"redacted"}';
+  } else {
+    effect.out = '"result":' + captureValue(shared, ids, result);
+  }
+  return result;
+}
+// `f(...)` where `f` is imported or a global: the call, recorded.
+function captureCall(name, callee, ...args) {
+  return captureEffect(name, void 0, callee, args, false, false);
+}
+// `a.b(...)`: the method is read off its receiver before the arguments are
+// evaluated, as the call itself would; the call is made with them.
+function captureMethod(name, receiver, key) {
+  const callee = receiver[key];
+  return function(...args) {
+    return captureEffect(name, receiver, callee, args, false, false);
+  };
+}
+function captureNew(name, callee, ...args) {
+  return captureEffect(name, void 0, callee, args, true, false);
+}
+// An import or global read as a value: the value, a function among them
+// named for what it is, so a call of it through a variable is recorded under
+// that name and a record of it as a value carries it.
+function captureValueOf(name, value) {
+  if (typeof value === "function")
+    captureNameCallee(runtimeGlobal.__SUPERCOV_CAPTURE__ || captureShared(), name, value);
+  return value;
+}
+// `f(...)` with `f` a parameter or variable of the code's own: recorded
+// where `f` holds a function an import or a global gave.
+function captureDynamic(callee, ...args) {
+  const shared = runtimeGlobal.__SUPERCOV_CAPTURE__;
+  const name = shared && typeof callee === "function" ? captureBuiltins.apply(captureBuiltins.weakMapGet, shared.callees, [callee]) : void 0;
+  if (name === void 0)
+    return callee(...args);
+  return captureEffect(name, void 0, callee, args, false, false);
+}
+// `process.env.X` and `process.env[x]`: the value read, recorded.
+function captureRead(name, receiver, key) {
+  return captureEffect(name, receiver, void 0, [key], false, true);
+}
+function captureAppend(shared, line) {
+  if (shared.writtenBytes + shared.pendingBytes > shared.config.total) {
+    shared.stopped = true;
+    return;
+  }
+  shared.lines.push(line);
+  shared.pendingBytes += line.length;
+  if (shared.pendingBytes >= 4 * 1024 * 1024) {
+    captureFlush(shared);
+  } else if (!shared.flushScheduled) {
+    shared.flushScheduled = true;
+    try {
+      captureBuiltins.setTimeout(() => {
+        shared.flushScheduled = false;
+        captureFlush(shared);
+      }, 1e3).unref();
+    } catch (e) {
+      shared.flushScheduled = false;
+    }
+  }
+}
+function captureFlush(shared) {
+  if (shared.lines.length === 0)
+    return;
+  const text = shared.lines.join("");
+  shared.lines = [];
+  shared.writtenBytes += shared.pendingBytes;
+  shared.pendingBytes = 0;
+  const fs = getFs();
+  const runId = typeof process !== "undefined" && process.env ? process.env.SUPERCOV_RUN_ID : void 0;
+  if (!fs || !runId)
+    return;
+  try {
+    const directory = serverRunEvidenceDirectory(runId) + "/values";
+    if (shared.writer === void 0) {
+      makeEvidenceDirectory(fs, directory);
+      shared.writer = `${backgroundWriterToken()}${backgroundWriterToken()}`;
+    }
+    fs.appendFileSync(`${directory}/${shared.writer}.values`, text);
+  } catch (e) {
+  }
+}
 const directRuntimeApi = {
+  captureFile,
+  captureEnter,
+  captureCall,
+  captureMethod,
+  captureNew,
+  captureRead,
+  captureValueOf,
+  captureDynamic,
   activateCoverageScope,
   beginBufferedServerEvidence,
   bindCoverageContext,
@@ -3933,6 +4788,14 @@ if (globalThis.__SUPERCOV_DIRECT_RUNTIME__ == null)
 if (typeof process !== "undefined" && process.__SUPERCOV_DIRECT_RUNTIME__ == null)
   process.__SUPERCOV_DIRECT_RUNTIME__ = directRuntimeApi;
 export {
+  captureFile,
+  captureEnter,
+  captureCall,
+  captureMethod,
+  captureNew,
+  captureRead,
+  captureValueOf,
+  captureDynamic,
   activateCoverageScope,
   beginBufferedServerEvidence,
   bindCoverageContext,

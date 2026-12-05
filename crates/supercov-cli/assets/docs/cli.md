@@ -145,6 +145,35 @@ npx supercov runs <run-id> check --min-lines 80   # the id in unit.id
 The file is removed when the run starts and written when it is recorded, so a
 run that is not recorded leaves no id behind.
 
+### Record function values
+
+In JavaScript and TypeScript, `--capture-values` records every call of a named
+function in your source: `this` and the arguments it was given, what it
+returned or threw (an async function's once it settles), and in order the calls
+it made outside your code, to imported packages and globals (`fs`, `fetch`,
+`Date.now`, `console`, reads of `process.env`). Each record names the test that
+made it. `runs <run> values` prints them as JSON lines:
+
+```sh supercov-example
+npx supercov --capture-values -- npm test
+npx supercov runs latest values --file src/lib/apiKey.ts --fn apiKeysOf
+```
+
+```json
+{"v":1,"file":"src/lib/apiKey.ts","fn":"apiKeysOf","line":23,"export":"apiKeysOf","test":"node-test:3f…","this":{"$":"undefined"},"args":[{"$":"object","props":[["x-api-key","k1,k2"]]}],"result":["k1","k2"],"effects":[]}
+```
+
+Recording reads values without running any of your code: no getter, `toJSON`
+or proxy is touched (a getter is written `{"$":"accessor"}`, a proxy
+`{"$":"proxy"}`), so the program behaves as it does without it. Each function
+keeps its first 20 distinct calls per test (`SUPERCOV_CAPTURE_CALLS`), values
+are cut at depth 8 and 2,000 nodes, and a string that holds a credential (an API
+key, a bearer token, the value of an environment variable whose name contains
+`KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `AUTH`, or of one named in
+`SUPERCOV_CAPTURE_SECRETS`) is written `{"$":"redacted"}`.
+`SUPERCOV_CAPTURE_VALUES=1` is the same as the option. Without it nothing is
+recorded and the instrumented code is what it always was.
+
 ## List and select runs
 
 ```sh supercov
@@ -180,6 +209,7 @@ npx supercov runs <run-id> [query] [options]
 | `assertions` | Read the share of executed statements the tests assert, and the ones they do not; `assertions assess` works it out |
 | `mutants [path[:line]]` | See, for each mutant the language's established tool would make (StrykerJS, cargo-mutants, PIT, mutmut, Gremlins, mutant), whether a test reached it and changed its value |
 | `source <path>` | Read matching current project source with line numbers |
+| `values` | Print the function calls a run recorded with `--capture-values`, as JSON lines; `--file`, `--fn`, `--test` narrow them |
 | `minimize` | Find a small test subset that preserves a coverage target |
 
 Common examples:
@@ -1433,6 +1463,9 @@ terminal or offline environment after the package has been downloaded.
 | `SUPERCOV_MUTANTS` | Set to `1` to measure a run with the probes that record the values its mutants' verdicts read, and list its mutants as it runs (see [Mutants](#mutants)); a plain run lists none and places no probe |
 | `SUPERCOV_STRONG_WORKERS` | How many test processes a JavaScript or Python strong pass runs at once (default: about one per CPU) |
 | `SUPERCOV_STRONG_TIMEOUT_FACTOR` | A Playwright strong pass's time limit for a test run with a mutant: this many times the test's baseline, + 5 s (default `1.5`; `--timeout-factor` overrides it) |
+| `SUPERCOV_CAPTURE_VALUES` | Set to `1` to record function values, as `--capture-values` does (see [Record function values](#record-function-values)) |
+| `SUPERCOV_CAPTURE_CALLS` | With values recorded: the distinct calls kept per function per test (default `20`) |
+| `SUPERCOV_CAPTURE_SECRETS` | With values recorded: comma-separated names of environment variables whose values are never written, besides those whose names say they hold a secret |
 | `SUPERCOV_COMMAND_TIMEOUT_MS` | Stop the test command after this many milliseconds: what is still running is asked to stop, then made to five seconds later, what ran is recorded, and Supercov exits `124`. No deadline by default |
 
 Examples:
