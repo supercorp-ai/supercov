@@ -10,3 +10,11 @@ name = "Generated"
 [[lean_exe]]
 name = "conform-apikey"
 root = "Conform.ApiKey"
+
+[[lean_lib]]
+name = "CheckGen"
+globs = ["CheckGen.+"]
+
+[[lean_exe]]
+name = "check"
+root = "CheckGen.Run"

@@ -1,0 +1,147 @@
+import Lean.Data.Json
+import JsLean.Ops
+/-!
+# Recorded values (Supercov capture format, version 1)
+
+`ofV` rebuilds a recorded value on the heap; `toV` writes a value back in the same format, so two
+runs (old and new Lean, or Lean and the recording) compare as JSON.
+-/
+namespace JsLean
+open Lean
+
+def tag (j : Json) : Option String := (j.getObjValAs? String "$").toOption
+
+/-- Rebuild a recorded value. Shared objects (`"id"` / `{"$":"ref"}`) map to the same address. -/
+partial def ofV (j : Json) : StateT (Array (Nat × Val)) JS Val := do
+  let remember (v : Val) : StateT (Array (Nat × Val)) JS Val := do
+    if let .ok id := j.getObjValAs? Nat "id" then modify (·.push (id, v))
+    return v
+  match j with
+  | .null => return .null
+  | .bool b => return .bool b
+  | .num n => return .num n.toFloat
+  | .str s => return .str (Str.ofString s)
+  | .arr xs => do
+    let a ← alloc { kind := .array, props := #[] }
+    for h : i in [0:xs.size] do
+      let v ← ofV xs[i]
+      let o ← load a
+      store a { o with props := o.props.push (keyOfNat i, v) }
+    return .ref a
+  | .obj _ =>
+    match tag j with
+    | some "undefined" => return .undef
+    | some "num" => match (j.getObjValAs? String "v").toOption with
+      | some "NaN" => return .num (0.0 / 0.0)
+      | some "Infinity" => return .num (1.0 / 0.0)
+      | some "-Infinity" => return .num (-1.0 / 0.0)
+      | _ => unsup "-0 or an unknown number"
+    | some "object" => do
+      let a ← alloc { kind := .plain, props := #[] }
+      let v ← remember (.ref a)
+      if let .ok (.arr ps) := j.getObjVal? "props" then
+        for p in ps do
+          if let .arr #[.str k, x] := p then
+            let xv ← ofV x
+            let o ← load a
+            store a { o with props := o.props.push (Str.ofString k, xv) }
+      return v
+    | some "error" => do
+      let name := (j.getObjValAs? String "name").toOption.getD "Error"
+      let msg := (j.getObjValAs? String "message").toOption.getD ""
+      remember (.ref (← alloc { kind := .error (Str.ofString name), props := #[(Str.ofString "message", .str (Str.ofString msg))] }))
+    | some "map" => do
+      let mut es := #[]
+      if let .ok (.arr xs) := j.getObjVal? "entries" then
+        for e in xs do if let .arr #[k, x] := e then es := es.push (← ofV k, ← ofV x)
+      remember (.ref (← alloc { kind := .map es, props := #[] }))
+    | some "set" => do
+      let mut es := #[]
+      if let .ok (.arr xs) := j.getObjVal? "items" then for x in xs do es := es.push (← ofV x)
+      remember (.ref (← alloc { kind := .set es, props := #[] }))
+    | some "regexp" => do
+      let src := (j.getObjValAs? String "source").toOption.getD ""
+      let fl := (j.getObjValAs? String "flags").toOption.getD ""
+      remember (← regexNew src fl)
+    | some "fn" =>
+      -- Untranslated functions carry the name their calls are recorded under.
+      match (j.getObjValAs? String "callee").toOption with
+      | some c => return .ext c
+      | none => return .ext s!"fn#{(j.getObjValAs? Nat "id").toOption.getD 0}"
+    | some "ref" => do
+      let id := (j.getObjValAs? Nat "id").toOption.getD 0
+      match (← get).find? (·.1 == id) with
+      | some (_, v) => return v
+      | none => unsup "reference to an unseen object"
+    | some t => unsup s!"recorded value {t}"
+    | none => unsup "untagged object"
+
+def numV (f : Float) : Json :=
+  if f.isNaN then Json.mkObj [("$", "num"), ("v", "NaN")]
+  else if f.isInf then Json.mkObj [("$", "num"), ("v", if f > 0 then "Infinity" else "-Infinity")]
+  else if f.floor == f && f.abs < maxSafe then
+    .num (JsonNumber.fromInt (if f < 0 then -((-f).toUInt64.toNat : Int) else f.toUInt64.toNat))
+  else Json.mkObj [("$", "num"), ("bits", .num (JsonNumber.fromNat f.toBits.toNat))]
+
+/-- Write a value in the capture format (no sharing: shared objects are written in full). -/
+partial def toV (depth : Nat) (v : Val) : JS Json := do
+  if depth == 0 then return Json.mkObj [("$", "cut")]
+  match v with
+  | .undef => return Json.mkObj [("$", "undefined")]
+  | .null => return .null
+  | .bool b => return .bool b
+  | .num f => return numV f
+  | .str s => return .str s.toString
+  | .ext n => return Json.mkObj [("$", "ext"), ("name", .str n)]
+  | .ref a =>
+    let o ← load a
+    match o.kind with
+    | .array => return .arr (← (arrayElems o).mapM (toV (depth - 1)))
+    | .plain => return Json.mkObj [("$", "object"), ("props", .arr (← o.props.mapM fun (k, x) => do
+        return .arr #[.str k.toString, ← toV (depth - 1) x]))]
+    | .error n =>
+      let msg ← getProp v (Str.ofString "message")
+      return Json.mkObj [("$", "error"), ("name", .str n.toString), ("message", ← toV (depth - 1) msg)]
+    | .map es => return Json.mkObj [("$", "map"), ("entries", .arr (← es.mapM fun (k, x) => do
+        return .arr #[← toV (depth - 1) k, ← toV (depth - 1) x]))]
+    | .set es => return Json.mkObj [("$", "set"), ("items", .arr (← es.mapM (toV (depth - 1))))]
+    | .regex s f => return Json.mkObj [("$", "regexp"), ("source", .str s), ("flags", .str f)]
+    | .closure fid _ => return Json.mkObj [("$", "fn"), ("fid", .num fid)]
+    | .cell => return Json.mkObj [("$", "cell")]
+
+/-! ## Answering untranslated calls from a recording -/
+
+/-- Recorded effect calls, answered in order: the k-th untranslated call must be the k-th recorded
+one (same callee); its recorded result (or throw) is returned. Anything else is outside the
+recording. -/
+structure Replay where
+  effects : Array Json
+  next : Nat := 0
+
+def replayExt (effects : Array Json) : Ext := fun name _this _args h =>
+  -- The position lives in the heap's side table: a cell at address 0 holds the counter.
+  let pos := match h.objs[0]? with
+    | some { kind := .cell, props := #[(_, .num f)] } => f.toUInt64.toNat
+    | _ => 0
+  match effects[pos]? with
+  | none => (.error (.unsup s!"call to {name} not in the recording"), h)
+  | some e =>
+    let callee := (e.getObjValAs? String "callee").toOption.getD ""
+    if callee != name then (.error (.unsup s!"call to {name}, recorded {callee}"), h) else
+    let h := { h with objs := h.objs.set! 0 { kind := .cell, props := #[(#[], .num (pos + 1).toFloat)] } }
+    match e.getObjVal? "result", e.getObjVal? "throw" with
+    | .ok r, _ =>
+      match (((ofV r).run #[]).run (fun _ _ _ h => (.error (.unsup "nested call"), h))).run h with
+      | (.ok (v, _), h') => (.ok v, h')
+      | (.error err, h') => (.error err, h')
+    | _, .ok t =>
+      match (((ofV t).run #[]).run (fun _ _ _ h => (.error (.unsup "nested call"), h))).run h with
+      | (.ok (v, _), h') => (.error (.throw v), h')
+      | (.error err, h') => (.error err, h')
+    | _, _ => (.error (.unsup "effect without a result"), h)
+
+/-- Run `m` with a fresh heap whose first object is the replay counter. -/
+def runReplay (effects : Array Json) (m : JS α) : Except Abrupt α × Heap :=
+  ((m.run (replayExt effects)).run).run { objs := #[{ kind := .cell, props := #[(#[], .num 0)] }] }
+
+end JsLean

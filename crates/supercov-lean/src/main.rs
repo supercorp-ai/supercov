@@ -1,7 +1,9 @@
 //! `supercov-lean translate --out <dir> --root <dir> <files…>`: translate JS/TS files into Lean
 //! modules under `<dir>/Generated/`, and print one JSON line per function with the outcome.
 
-use std::path::Path;
+mod check;
+
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn json_str(s: &str) -> String {
@@ -19,7 +21,22 @@ fn json_str(s: &str) -> String {
     o
 }
 
-fn module_name(rel: &str) -> String {
+pub(crate) fn lean_str_lit(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+pub(crate) use supercov_lean::translate;
+
+pub(crate) fn module_name(rel: &str) -> String {
     let stem = rel
         .trim_end_matches(".ts")
         .trim_end_matches(".mts")
@@ -34,6 +51,33 @@ fn module_name(rel: &str) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("check") {
+        let mut a = check::CheckArgs {
+            repo: PathBuf::from("."),
+            base: String::new(),
+            head: String::new(),
+            records: PathBuf::new(),
+            lean: PathBuf::from("lean"),
+        };
+        let mut i = 2;
+        while i + 1 < args.len() {
+            let v = args[i + 1].clone();
+            match args[i].as_str() {
+                "--repo" => a.repo = v.into(),
+                "--base" => a.base = v,
+                "--head" => a.head = v,
+                "--records" => a.records = v.into(),
+                "--lean" => a.lean = v.into(),
+                other => panic!("unknown flag {other}"),
+            }
+            i += 2;
+        }
+        if let Err(e) = check::run(&a) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) != Some("translate") {
         eprintln!("usage: supercov-lean translate --out <dir> --root <dir> <files…>");
         std::process::exit(2);

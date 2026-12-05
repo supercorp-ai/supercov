@@ -1,0 +1,97 @@
+import JsLean.Values
+/-!
+# The test-free check
+
+For a recorded call of an exported function, run the old (base) and the new (head) Lean
+translation of its module on the recorded arguments, answering untranslated calls from the
+recording, and compare:
+
+- `same`: both agree (and the old one agrees with the recording);
+- `changed`: the new code behaves differently on a real input — a bug or an intended change;
+- `outside`: the new code makes a call the recording cannot answer, or uses something the
+  library does not model, so only a real run can tell;
+- `model`: the old translation disagrees with the recording itself, so the Lean (library or
+  translator) is wrong there and the result says nothing about the change.
+-/
+namespace JsLean
+open Lean
+
+structure ModuleFns where
+  init : Nat → JS (Array Val)
+  dispatch : Nat → Array Val → Nat → Val → Array Val → Array Val → JS Val
+  exports : List (String × (Nat ⊕ Nat))
+
+inductive Outcome where
+  | ret (v : Json)
+  | thrw (v : Json)
+  | outside (why : String)
+  deriving BEq, Inhabited
+
+def Outcome.toJson : Outcome → Json
+  | .ret v => Json.mkObj [("result", v)]
+  | .thrw v => Json.mkObj [("throw", v)]
+  | .outside w => Json.mkObj [("outside", .str w)]
+
+/-- Drop recording-only details (`id`s of shared objects) so values compare structurally. -/
+partial def normalize : Json → Json
+  | .obj kvs => Json.mkObj ((kvs.toArray.toList.filter (·.1 != "id")).map fun (k, v) => (k, normalize v))
+  | .arr xs => .arr (xs.map normalize)
+  | j => j
+
+def fuelFor : Nat := 200000
+
+def runCall (m : ModuleFns) (record : Json) : Outcome :=
+  let name := (record.getObjValAs? String "export").toOption.getD ""
+  let args := match record.getObjVal? "args" with | .ok (.arr xs) => xs | _ => #[]
+  let thisJ := (record.getObjVal? "this").toOption.getD .null
+  let effects := match record.getObjVal? "effects" with | .ok (.arr xs) => xs | _ => #[]
+  let prog : JS Json := do
+    let (vals, _) ← (do
+        let t ← ofV thisJ
+        let xs ← args.mapM ofV
+        return (t, xs)).run #[]
+    let mod ← m.init fuelFor
+    let r ← match m.exports.lookup name with
+      | some (.inl fid) => m.dispatch fuelFor mod fid vals.1 #[] vals.2
+      | some (.inr slot) => do callVal (m.dispatch fuelFor mod) (← cellGet (mod[slot]!)) vals.1 vals.2
+      | none => unsup s!"no export {name}"
+    toV 32 r
+  match runReplay effects prog with
+  | (.ok v, _) => .ret (normalize v)
+  | (.error (.throw v), h) =>
+    -- print the thrown value against the heap it was thrown in
+    match (((toV 32 v).run (fun _ _ _ h => (.error (.unsup "call while printing"), h))).run).run h with
+    | (.ok j, _) => .thrw (normalize j)
+    | (.error _, _) => .thrw (Json.str "<unprintable>")
+  | (.error (.unsup w), _) => .outside w
+  | (.error .fuel, _) => .outside "fuel"
+
+def recorded (record : Json) : Option Outcome :=
+  match record.getObjVal? "result", record.getObjVal? "throw" with
+  | .ok r, _ => some (.ret (normalize r))
+  | _, .ok t => some (.thrw (normalize t))
+  | _, _ => none
+
+/-- Compare thrown values by kind and message only (stack traces and extra props are not modelled). -/
+def sameOutcome : Outcome → Outcome → Bool
+  | .thrw a, .thrw b =>
+    let name := fun (j : Json) => (j.getObjValAs? String "name").toOption
+    let msg := fun (j : Json) => (j.getObjVal? "message").toOption
+    name a == name b && msg a == msg b
+  | a, b => a == b
+
+def checkRecord (base head : ModuleFns) (record : Json) : String × Json :=
+  let b := runCall base record
+  let h := runCall head record
+  let rec_ := recorded record
+  let verdict :=
+    match b, h with
+    | .outside _, _ => "model"
+    | _, .outside _ => "outside"
+    | _, _ =>
+      if rec_.isSome && !sameOutcome b rec_.get! then "model"
+      else if sameOutcome b h then "same" else "changed"
+  (verdict, Json.mkObj [("verdict", .str verdict), ("base", b.toJson), ("head", h.toJson),
+    ("recorded", (rec_.map Outcome.toJson).getD .null)])
+
+end JsLean
