@@ -944,10 +944,10 @@ impl<'s> Ctx<'s> {
                 if m.optional {
                     let t = self.fresh("o");
                     format!(
-                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else builtinGetD d {t} {k})"
+                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else builtinGetP d {t} {k})"
                     )
                 } else {
-                    format!("(do builtinGetD d (← {o}) {k})")
+                    format!("(do builtinGetP d (← {o}) {k})")
                 }
             }
             Expression::ComputedMemberExpression(m) => {
@@ -956,10 +956,10 @@ impl<'s> Ctx<'s> {
                 if m.optional {
                     let t = self.fresh("o");
                     format!(
-                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else getVD d {t} (← {k}))"
+                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else getVP d {t} (← {k}))"
                     )
                 } else {
-                    format!("(do getVD d (← {o}) (← {k}))")
+                    format!("(do getVP d (← {o}) (← {k}))")
                 }
             }
             Expression::ChainExpression(c) => match &c.expression {
@@ -976,7 +976,7 @@ impl<'s> Ctx<'s> {
                 // `new:<module>#<name>` / `new:global:<name>` calls (see `construct`).
                 let callee = self.expr(&n.callee)?;
                 let args = self.args(&n.arguments)?;
-                format!("(do construct d (← {callee}) {args})")
+                format!("(do constructP d (← {callee}) {args})")
             }
             Expression::ArrowFunctionExpression(a) => {
                 let name = self.fresh("arrow");
@@ -1069,10 +1069,10 @@ impl<'s> Ctx<'s> {
                 let t = self.fresh("o");
                 Ok(if s.optional {
                     format!(
-                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else builtinGetD d {t} {k})"
+                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else builtinGetP d {t} {k})"
                     )
                 } else {
-                    format!("(do builtinGetD d (← {o}) {k})")
+                    format!("(do builtinGetP d (← {o}) {k})")
                 })
             }
             MemberExpression::ComputedMemberExpression(c) => {
@@ -1081,10 +1081,10 @@ impl<'s> Ctx<'s> {
                 let t = self.fresh("o");
                 Ok(if c.optional {
                     format!(
-                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else getVD d {t} (← {k}))"
+                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else getVP d {t} (← {k}))"
                     )
                 } else {
-                    format!("(do getVD d (← {o}) (← {k}))")
+                    format!("(do getVP d (← {o}) (← {k}))")
                 })
             }
             MemberExpression::PrivateFieldExpression(p) => self.private_get(p),
@@ -1132,7 +1132,7 @@ impl<'s> Ctx<'s> {
                 format!("(do globalCall d {} {args})", lean_str(&g))
             } else {
                 format!(
-                    "(do callVal d (Val.ext {}) Val.undef {args})",
+                    "(do callValP d (Val.ext {}) Val.undef {args})",
                     lean_str(&format!("global:{g}"))
                 )
             });
@@ -1142,13 +1142,13 @@ impl<'s> Ctx<'s> {
             Expression::StaticMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
                 let f = self.super_get(&js_str(&m.property.name))?;
                 let this = self.read_this()?;
-                Ok(format!("(do callVal d (← {f}) (← {this}) {args})"))
+                Ok(format!("(do callValP d (← {f}) (← {this}) {args})"))
             }
             Expression::ComputedMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
                 let k = self.expr(&m.expression)?;
                 let f = self.super_get(&format!("(← {k})"))?;
                 let this = self.read_this()?;
-                Ok(format!("(do callVal d (← {f}) (← {this}) {args})"))
+                Ok(format!("(do callValP d (← {f}) (← {this}) {args})"))
             }
             Expression::PrivateFieldExpression(m) => {
                 let o = self.expr(&m.object)?;
@@ -1157,11 +1157,11 @@ impl<'s> Ctx<'s> {
                 let t = self.fresh("r");
                 if m.optional || c.optional {
                     Ok(format!(
-                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else callVal d (← privGet {t} (← {home}) {name}) {t} {args})"
+                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else callValP d (← privGet {t} (← {home}) {name}) {t} {args})"
                     ))
                 } else {
                     Ok(format!(
-                        "(do let {t} ← {o}; callVal d (← privGet {t} (← {home}) {name}) {t} {args})"
+                        "(do let {t} ← {o}; callValP d (← privGet {t} (← {home}) {name}) {t} {args})"
                     ))
                 }
             }
@@ -1171,11 +1171,11 @@ impl<'s> Ctx<'s> {
                 let t = self.fresh("r");
                 if m.optional || c.optional {
                     Ok(format!(
-                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else callMethod d {t} {name} {args})"
+                        "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else callMethodP d {t} {name} {args})"
                     ))
                 } else {
                     self.record(("*".into(), m.property.name.to_string()));
-                    Ok(format!("(do callMethod d (← {o}) {name} {args})"))
+                    Ok(format!("(do callMethodP d (← {o}) {name} {args})"))
                 }
             }
             Expression::ComputedMemberExpression(m) => {
@@ -1183,7 +1183,7 @@ impl<'s> Ctx<'s> {
                 let k = self.expr(&m.expression)?;
                 let t = self.fresh("r");
                 Ok(format!(
-                    "(do let {t} ← {o}; callVal d (← getVD d {t} (← {k})) {t} {args})"
+                    "(do let {t} ← {o}; callValP d (← getVP d {t} (← {k})) {t} {args})"
                 ))
             }
             _ => {
@@ -1191,10 +1191,10 @@ impl<'s> Ctx<'s> {
                 if c.optional {
                     let t = self.fresh("f");
                     Ok(format!(
-                        "(do let {t} ← {f}; if isNullish {t} then pure Val.undef else callVal d {t} Val.undef {args})"
+                        "(do let {t} ← {f}; if isNullish {t} then pure Val.undef else callValP d {t} Val.undef {args})"
                     ))
                 } else {
-                    Ok(format!("(do callVal d (← {f}) Val.undef {args})"))
+                    Ok(format!("(do callValP d (← {f}) Val.undef {args})"))
                 }
             }
         }
@@ -1263,7 +1263,7 @@ impl<'s> Ctx<'s> {
     fn place_read(&mut self, p: &Place) -> R<String> {
         Ok(match p {
             Place::Name(n) => self.read_name(n)?,
-            Place::Member(o, k) => format!("(getVD d {o} {k})"),
+            Place::Member(o, k) => format!("(getVP d {o} {k})"),
             Place::Private(o, h, n) => format!("(privGet {o} {h} {n})"),
         })
     }
@@ -1657,7 +1657,7 @@ impl<'s> Ctx<'s> {
         let mut statics = Vec::new();
         if let Some(fid) = self.fields_fn(c, cname, true)? {
             let clo = self.closure(fid, fields_key(c, true))?;
-            statics.push(format!("discard (callVal d (← {clo}) {f} #[])"));
+            statics.push(format!("discard (callValP d (← {clo}) {f} #[])"));
         }
         Ok((lines, f, statics))
     }
@@ -2272,13 +2272,13 @@ impl<'s> Ctx<'s> {
                         let ke = prop.key.as_expression().ok_or("computed key")?;
                         let k = self.fresh("dk");
                         let _ = writeln!(out, "{ind}let {k} ← toKey (← {})", self.expr(ke)?);
-                        let get = format!("(← getPropD d {t} {k})");
+                        let get = format!("(← getPropP d {t} {k})");
                         keys.push(k);
                         self.bind_pattern(&prop.value, &get, out, ind, mutable)?;
                         continue;
                     }
                     let key = prop.key.static_name().ok_or("pattern key")?.to_string();
-                    let get = format!("(← builtinGetD d {t} {})", lean_str(&key));
+                    let get = format!("(← builtinGetP d {t} {})", lean_str(&key));
                     keys.push(format!("(Str.ofString {})", lean_str(&key)));
                     self.bind_pattern(&prop.value, &get, out, ind, mutable)?;
                 }
@@ -2678,7 +2678,7 @@ impl<'s> Ctx<'s> {
         let _ = writeln!(out, "{ind}for {x} in (← forAwaitItems (← {it})) do");
         let inner = format!("{ind}  ");
         let _ = writeln!(out, "{inner}let {r} ← awaitV (← forAwaitNext {x})");
-        let xv = format!("(← builtinGetD d {r} \"value\")");
+        let xv = format!("(← builtinGetP d {r} \"value\")");
         self.frame().scope.push(BTreeMap::new());
         self.loop_flags.push(String::new());
         let res: R<()> = (|| {
