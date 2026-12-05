@@ -24,7 +24,13 @@ import { basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repository = resolve(import.meta.dirname, '..');
-const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`);
+// DIAGNOSTIC, not for merge: the gate against the published 4.32.0 binary.
+const released = mkdtempSync(resolve(realpathSync.native(tmpdir()), 'supercov-4320-'));
+assert.equal(spawnSync('npm', ['pack', '--silent', '@supercov/cli-linux-x64-gnu@4.32.0'], { cwd: released, encoding: 'utf8' }).status, 0);
+assert.equal(spawnSync('sh', ['-c', 'tar xzf *.tgz'], { cwd: released }).status, 0);
+const binary = spawnSync('sh', ['-c', 'find package -type f -name supercov | head -1'], { cwd: released, encoding: 'utf8' }).stdout.trim().replace(/^/, `${released}/`);
+spawnSync('chmod', ['+x', binary]);
+console.log(`[diag] measuring with ${binary}: ${spawnSync(binary, ['--version'], { encoding: 'utf8' }).stdout.trim()}`);
 const temporary = mkdtempSync(resolve(realpathSync.native(tmpdir()), 'supercov-report-parity-'));
 const project = resolve(temporary, 'shapes');
 const requireFromRepository = createRequire(resolve(repository, 'package.json'));
