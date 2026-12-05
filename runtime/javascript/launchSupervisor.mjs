@@ -841,8 +841,12 @@ export function installLaunchSupervisor() {
     patchChildProcesses();
     const moduleLoader = Module;
     const originalLoad = moduleLoader._load;
+    // Diagnostic only (Speed sets it): no walk of loaded exports.
+    const walkExports = process.env.SUPERCOV_DIAG_NO_WALK !== "1";
     moduleLoader._load = function supercovCapabilityLoad(request, parent, isMain) {
         const exports = originalLoad.call(this, request, parent, isMain);
+        if (!walkExports)
+            return exports;
         // A user's test command may itself be implemented by an installed
         // package. That package can import a VM/container/process SDK without
         // any project-owned module ever crossing the SDK boundary. Inspect all

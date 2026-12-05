@@ -282,6 +282,8 @@ export default {
     };
   },
 };
+// Diagnostic: the new binary skips its walk of loaded modules' exports.
+process.env.SUPERCOV_DIAG_NO_WALK = '1';
 const application = process.env.SPEED_APP ?? 'bulletproof';
 assert.ok(applications[application], `SPEED_APP names no application: ${application}`);
 const { project, description, suites: allSuites, reset, outputs = ['.next'], browserProfile = false } = applications[application]();
