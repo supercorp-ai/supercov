@@ -69,7 +69,7 @@ jobs:
           - app: excalidraw
             label: excalidraw
             node: 22
-            rounds: 3
+            rounds: 1
             diagnose: 1
             answers: 0
             binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov

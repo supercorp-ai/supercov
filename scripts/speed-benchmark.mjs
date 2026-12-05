@@ -495,7 +495,7 @@ if (process.env.SPEED_PERF_RECORD === '1' && perfStat?.event === 'instructions:u
       const data = join(output, `perf-${name}-${suite.name}.data`);
       const pidFile = join(output, `pids-${name}-${suite.name}.json`);
       const sampler = spawn('python3', [new URL('./speed/cpu-sampler.py', import.meta.url).pathname, join(output, `perf-cpu-${name}-${suite.name}.json`), pidFile], { stdio: 'ignore' });
-      const inner = ablation?.shell ? ['sh', '-c', `${ablation.shell} exec "$@"`, 'sh', ...suite.command] : suite.command;
+      const inner = extra?.shell ? ['sh', '-c', `${extra.shell} exec "$@"`, 'sh', ...suite.command] : suite.command;
       const measured = path ? [path, '--', ...inner] : inner;
       run(project, perfStat.perf, ['record', '-q', '-e', 'instructions:u', '-c', '2000000', '-o', data, '--', ...measured], `perf-${name}-${suite.name}`, { SUPERCOV_KEEP_WORKSPACE: '1', ...(extra?.env ?? {}) }, true);
       await new Promise((resolve) => setTimeout(resolve, 1000));
