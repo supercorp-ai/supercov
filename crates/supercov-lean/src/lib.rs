@@ -519,6 +519,11 @@ struct Ctx<'s> {
     fid_hash: Vec<String>,
     /// Calls recorded by the functions being emitted, innermost last.
     calls: Vec<BTreeSet<(String, String)>>,
+    /// Module-level functions callable on their own: name (as value capture records it), line,
+    /// function id, and a `JS Val` term reading the function from the module's cells.
+    callable: Vec<(String, usize, usize, String)>,
+    /// A module-level class declaration being defined: its slot and name.
+    module_class: Option<(usize, String)>,
 }
 
 /// Whether a loop body leaves the loop by `return`, or by a `break` aimed at it.
@@ -1401,7 +1406,10 @@ impl<'s> Ctx<'s> {
         if let Some(i) = self.module_vars.get(&name).copied()
             && self.frames.len() == 1
         {
-            let (lines, f, statics) = self.class_def(c, &name)?;
+            self.module_class = Some((i, name.clone()));
+            let r = self.class_def(c, &name);
+            self.module_class = None;
+            let (lines, f, statics) = r?;
             for l in lines {
                 let _ = writeln!(out, "{ind}{l}");
             }
@@ -1484,6 +1492,8 @@ impl<'s> Ctx<'s> {
     }
 
     fn class_def_inner(&mut self, c: &Class, cname: &str) -> R<(Vec<String>, String, Vec<String>)> {
+        // Only the declaration itself, not classes inside it, is reachable from a module slot.
+        let module_class = self.module_class.take();
         let mut lines = Vec::new();
         let derived = c.super_class.is_some();
         let par = match &c.super_class {
@@ -1534,6 +1544,15 @@ impl<'s> Ctx<'s> {
                     opts,
                     |cx| cx.ctor_body(Some((&f.params, body)), derived),
                 )?;
+                if let Some((slot, n)) = &module_class {
+                    let line = self.line_of(f.span.start);
+                    self.callable.push((
+                        format!("{n}#constructor"),
+                        line,
+                        fid,
+                        format!("cellGet (mod[{slot}]!)"),
+                    ));
+                }
                 (fid, f.span.start)
             }
             None => {
@@ -1578,6 +1597,28 @@ impl<'s> Ctx<'s> {
                     let target = if m.r#static { &f } else { &proto };
                     let (key, kname) = self.member_key(&m.key, m.computed)?;
                     let fid = self.method_fn(m, &format!("{cname}.{kname}"))?;
+                    if let Some((slot, n)) = &module_class
+                        && !m.computed
+                        && !matches!(m.key, PropertyKey::PrivateIdentifier(_))
+                    {
+                        let sep = if m.r#static { "." } else { "#" };
+                        let (label, part) = match m.kind {
+                            MethodDefinitionKind::Get => (format!("get {kname}"), 1),
+                            MethodDefinitionKind::Set => (format!("set {kname}"), 2),
+                            _ => (kname.clone(), 0),
+                        };
+                        let line = self.line_of(m.value.span.start);
+                        self.callable.push((
+                            format!("{n}{sep}{label}"),
+                            line,
+                            fid,
+                            format!(
+                                "do classMember (← cellGet (mod[{slot}]!)) {} {} {part}",
+                                m.r#static,
+                                lean_str(&kname)
+                            ),
+                        ));
+                    }
                     let clo = self.closure(fid, m.value.span.start)?;
                     let line = match (&m.key, m.kind) {
                         // A static private method: the class is both the object and the home.
@@ -2800,6 +2841,8 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         slot_imports: vec![],
         fid_hash: vec![],
         calls: vec![BTreeSet::new()],
+        callable: vec![],
+        module_class: None,
     };
     let _ = &cx.pending;
 
@@ -3050,6 +3093,8 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         let start = f.span.start;
         let line = cx.line_of(start);
         let lines = cx.line_of(f.span.end) - line + 1;
+        cx.callable
+            .push((name.clone(), line, fid, format!("cellGet (mod[{slot}]!)")));
         if f.generator {
             cx.reports.push(FunctionReport {
                 name,
@@ -3211,6 +3256,25 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         lean,
         "/-- The module run on its own: cells, function declarations, top-level code. -/\ndef init (fuel : Nat) : JS (Array Val) := do\n  let mod ← standaloneCells tdz importNames\n  let lk : Link := ⟨localDispatch fuel mod, mod, 0⟩\n  instantiate lk\n  body lk\n  return mod\n"
     );
+    cx.callable.sort_by_key(|c| c.2);
+    let table: Vec<String> = cx
+        .callable
+        .iter()
+        .map(|(n, line, fid, _)| format!("({}, {line}, {fid})", lean_str(n)))
+        .collect();
+    let _ = writeln!(
+        lean,
+        "/-- Module-level functions callable on their own: (name as value capture records it, line,\nfunction id). Get one with `functionValue` once the module ran (`init`, or a linked program's\n`evaluate`); `C#constructor` is the class itself, to construct. -/\ndef functions : List (String × Nat × Nat) := [{}]\n",
+        table.join(", ")
+    );
+    let _ = writeln!(
+        lean,
+        "/-- The function value of a `functions` entry, read from the module's cells. -/\ndef functionValue (mod : Array Val) (fid : Nat) : JS Val :=\n  match fid with"
+    );
+    for (_, _, fid, term) in &cx.callable {
+        let _ = writeln!(lean, "  | {fid} => {term}");
+    }
+    let _ = writeln!(lean, "  | _ => unsup \"not a module-level function\"\n");
     let ex: Vec<String> = link
         .exports
         .iter()
@@ -3319,11 +3383,34 @@ fn normalize_lean(text: &str, slots: &[String], caps: &[String], fid_hash: &[Str
 impl Ctx<'_> {
     fn module_decl(&mut self, v: &VariableDeclaration, out: &mut String) -> R<()> {
         for d in &v.declarations {
+            // `const f = (…) => …` / `= function …`: a callable module-level function.
+            let fn_init = match (&d.id, d.init.as_ref().map(|e| e.without_parentheses())) {
+                (
+                    BindingPattern::BindingIdentifier(id),
+                    Some(
+                        e @ (Expression::ArrowFunctionExpression(_)
+                        | Expression::FunctionExpression(_)),
+                    ),
+                ) => Some((id.name.to_string(), e.span().start, self.defs.len())),
+                _ => None,
+            };
             let val = match &d.init {
                 Some(e) => format!("(← {})", self.expr(e)?),
                 None => "Val.undef".into(),
             };
             self.bind_module(&d.id, &val, out)?;
+            if let Some((name, start, fid)) = fn_init {
+                // Its report (the last one made, after any functions inside it) by its binding.
+                if let Some(r) = self.reports.last_mut()
+                    && r.name.starts_with("t_")
+                {
+                    r.name = name.clone();
+                }
+                let slot = self.module_vars[&name];
+                let line = self.line_of(start);
+                self.callable
+                    .push((name, line, fid, format!("cellGet (mod[{slot}]!)")));
+            }
         }
         Ok(())
     }
@@ -3725,6 +3812,14 @@ pub fn link_program(ns: &str, import_prefix: &str, mods: &[LinkInput]) -> Linked
         out,
         "  | _ => unsup \"no such module\"\n\n/-- Link module `mi` and what it imports (those not linked yet: environments, then function\ndeclarations). -/\ndef link (fuel : Nat) (mi : Nat) : JS Unit := do\n  for k in ← linkModules tdzs bindings namespaces requests mi do instantiateOne fuel k\n\n/-- Link and evaluate module `mi` with what it imports. -/\ndef evaluate (fuel : Nat) (mi : Nat) : JS Unit := do\n  link fuel mi\n  evaluateModules requests (runBody fuel) mi\n"
     );
+    let _ = writeln!(
+        out,
+        "def functionValueOf (mi : Nat) (mod : Array Val) (fid : Nat) : JS Val :=\n  match mi with"
+    );
+    for (k, m) in mods.iter().enumerate() {
+        let _ = writeln!(out, "  | {k} => {}.functionValue mod fid", m.module);
+    }
+    let _ = writeln!(out, "  | _ => unsup \"no such module\"\n");
     let paths: Vec<String> = mods.iter().map(|m| lean_str(&m.path)).collect();
     let _ = writeln!(out, "def paths : Array String := #[{}]\n", paths.join(", "));
     let mut tables = vec![];
@@ -3757,6 +3852,14 @@ def callExport (fuel : Nat) (path name : String) (this : Val) (args : Array Val)
   evaluate fuel mi
   let some (k, s) := ((exportTable[mi]?).getD []).lookup name | unsup s!"no export {{name}} in {{path}}"
   callVal (progDispatch fuel) (← cellGet (((← get).modules[k]!)[s]!)) this args
+
+/-- A module-level function of the module at `path` (an entry of its `functions` table, by
+function id), with the program linked and that module evaluated. Call it with
+`callVal (progDispatch fuel) f this args`; a `C#constructor` entry is the class, for `construct`. -/
+def functionValue (fuel : Nat) (path : String) (fid : Nat) : JS Val := do
+  let some mi := moduleIndex path | unsup s!"no module {{path}}"
+  evaluate fuel mi
+  functionValueOf mi (((← get).modules[mi]?).getD #[]) fid
 
 /-- A module of the linked program in the checker's shape: `init` evaluates it and returns its
 export cells, `dispatch` is the program's. -/

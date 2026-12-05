@@ -358,6 +358,17 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
     let t ← toStr a0
     let fr ← if a1 matches .undef then pure (0) else do pure (clampIdx (← toNum a1) s.size)
     return .num (match strIndexOf s t fr with | some i => i.toFloat | none => -1)
+  | "lastIndexOf" =>
+    let t ← toStr a0
+    let p ← if a1 matches .undef then pure (0.0 / 0.0) else toNum a1
+    let start := if p.isNaN then s.size else min s.size (if p < 0 then 0 else p.floor.toUInt64.toNat)
+    let mut found : Float := -1
+    for k in [0:start + 1] do
+      let i := start - k
+      if i + t.size ≤ s.size && s.extract i (i + t.size) == t then
+        found := i.toFloat
+        break
+    return .num found
   | "includes" => return .bool (strIndexOf s (← toStr a0) 0).isSome
   | "startsWith" =>
     let t ← toStr a0
