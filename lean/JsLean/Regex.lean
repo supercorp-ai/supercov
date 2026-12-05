@@ -267,7 +267,13 @@ def escapeSource (src : String) : String := Id.run do
   for c in src.toList do
     if esc then
       esc := false
-      out := out.push c
+      -- an escaped line terminator keeps its backslash: `\` newline becomes `\n`
+      out := match c with
+        | '\n' => out.push 'n'
+        | '\r' => out.push 'r'
+        | '\u2028' => out ++ "u2028"
+        | '\u2029' => out ++ "u2029"
+        | _ => out.push c
       continue
     match c with
     | '\\' => esc := true; out := out.push c
