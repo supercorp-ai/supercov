@@ -324,7 +324,12 @@ function run(command, args, env = {}) {
 }
 
 const supercov = (command, args, env) => run(binary, ['--', command, ...args], { SUPERCOV_KEEP_WORKSPACE: '1', ...env });
-const plain = (command, args, env) => run(command, args, env);
+// The workspace an earlier run under Supercov kept, for c8 to read its
+// scripts, holds a copy of the project: Jest found its tests there too.
+const plain = (command, args, env) => {
+  rmSync(resolve(project, '.supercov'), { recursive: true, force: true });
+  return run(command, args, env);
+};
 
 // The fixture: each shape as CommonJS for Node, c8 and Jest, and as an ES
 // module for Vitest, line for line the same but for the export line.
