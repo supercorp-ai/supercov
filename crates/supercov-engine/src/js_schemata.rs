@@ -2213,7 +2213,7 @@ mod tests {
     fn strong(source: &str, file: &str) -> CandidateOutput {
         STRONG_FOR_TEST.with(|flag| flag.set(Some(true)));
         let output =
-            crate::js_instrumenter::tests::through_generator(|| instrument_candidate(source, file));
+            crate::js_instrumenter::tests::reprinted(instrument_candidate(source, file), file);
         STRONG_FOR_TEST.with(|flag| flag.set(None));
         output.unwrap_or_else(|error| panic!("{file}: {error}"))
     }

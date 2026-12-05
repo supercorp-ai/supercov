@@ -688,7 +688,7 @@ mod tests {
         MUTANTS_FOR_TEST.with(|flag| flag.set(Some(true)));
         PROBES_FOR_TEST.with(|flag| flag.set(probes));
         let output =
-            crate::js_instrumenter::tests::through_generator(|| instrument_candidate(source, file));
+            crate::js_instrumenter::tests::reprinted(instrument_candidate(source, file), file);
         MUTANTS_FOR_TEST.with(|flag| flag.set(None));
         PROBES_FOR_TEST.with(|flag| flag.set(true));
         let output = output.unwrap();

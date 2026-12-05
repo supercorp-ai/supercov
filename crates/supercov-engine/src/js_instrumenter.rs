@@ -1579,10 +1579,6 @@ fn generate_output(
     source_sensitive_functions: &HashSet<SpanKey>,
 ) -> Result<(String, Option<serde_json::Value>), CandidateError> {
     let (generated, map) = generate_candidate(program, file, source_sensitive_functions)?;
-    #[cfg(test)]
-    if tests::GENERATOR_VIEW.with(std::cell::Cell::get) {
-        return Ok((generated, map));
-    }
     let reconciled =
         crate::js_reconcile::reconcile(program, source, originals).and_then(|reconciled| {
             let ours = crate::js_reconcile::normalized(&reconciled.code, program.source_type);
@@ -13073,32 +13069,46 @@ pub(crate) fn stable_id(source: &str, file: &str, kind: &str, span: Span, suffix
 pub(crate) mod tests {
     use super::*;
 
-    thread_local! {
-        /// This module's tests read a transformation's shape through the code
-        /// generator's layout (the wrappers below); every other test reads
-        /// the copy as it is written, the author's text with Supercov's code
-        /// inserted (`js_reconcile`).
-        pub(super) static GENERATOR_VIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The copy as written, parsed and printed again by the code generator:
+    /// what a test reads of a transformation's shape (the probes placed, the
+    /// forms that keep types), whatever layout the copy was written in, the
+    /// author's text with Supercov's code inserted or the generator's own.
+    /// Its source map belongs to the text as written and is left out: a test
+    /// that reads the map reads the copy as written.
+    pub(crate) fn reprinted(
+        output: Result<CandidateOutput, CandidateError>,
+        file: &str,
+    ) -> Result<CandidateOutput, CandidateError> {
+        output.map(|mut output| {
+            output.code = reprinted_text(&output.code, file);
+            output.map = None;
+            output
+        })
     }
 
-    /// The copy as the code generator prints it, for tests that read a
-    /// transformation's shape in the generator's layout.
-    pub(crate) fn through_generator<R>(instrument: impl FnOnce() -> R) -> R {
-        GENERATOR_VIEW.with(|view| view.set(true));
-        let result = instrument();
-        GENERATOR_VIEW.with(|view| view.set(false));
-        result
+    /// `code`, which parses as `file`, printed again by the code generator.
+    pub(crate) fn reprinted_text(code: &str, file: &str) -> String {
+        let allocator = Allocator::default();
+        let source_type =
+            project_source_type(Path::new(file)).unwrap_or_else(|_| SourceType::mjs());
+        let parsed = Parser::new(&allocator, code, source_type).parse();
+        assert!(
+            parsed.errors.is_empty(),
+            "the copy parses: {:?}\n{code}",
+            parsed.errors
+        );
+        Codegen::new().build(&parsed.program).code
     }
 
     fn instrument_direct_candidate(
         source: &str,
         file: &str,
     ) -> Result<CandidateOutput, CandidateError> {
-        through_generator(|| super::instrument_direct_candidate(source, file))
+        reprinted(super::instrument_direct_candidate(source, file), file)
     }
 
     fn instrument_candidate(source: &str, file: &str) -> Result<CandidateOutput, CandidateError> {
-        through_generator(|| super::instrument_candidate(source, file))
+        reprinted(super::instrument_candidate(source, file), file)
     }
 
     fn instrument_candidate_with_binding(
@@ -13108,15 +13118,16 @@ pub(crate) mod tests {
         capability_wrapper: Option<&str>,
         elide_type_imports: bool,
     ) -> Result<CandidateOutput, CandidateError> {
-        through_generator(|| {
+        reprinted(
             super::instrument_candidate_with_binding(
                 source,
                 file,
                 runtime_binding,
                 capability_wrapper,
                 elide_type_imports,
-            )
-        })
+            ),
+            file,
+        )
     }
 
     thread_local! {
@@ -16409,7 +16420,7 @@ export function shapes(n: number): unknown {
         // The probes are placed in a run that lists its mutants.
         MUTANTS_FOR_TEST.with(|flag| flag.set(Some(true)));
         let source = "function f(list) {\n  let total = 0;\n  for (const item of list) {\n    if (item > 1) total += item;\n    else if (item === 0) continue;\n    else total -= 1;\n  }\n  return total;\n}\nconst twice = (value) => value * 2;\n";
-        let output = instrument_candidate(source, "app/f.js").unwrap();
+        let output = super::instrument_candidate(source, "app/f.js").unwrap();
         let lines = first_mappings(&output);
         let runtime = output.runtime.as_ref().unwrap();
         for (text, first) in &lines {
