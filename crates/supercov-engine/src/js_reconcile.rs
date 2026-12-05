@@ -1261,8 +1261,12 @@ pub(crate) fn reconcile(
                     line_start = source[..*end as usize].ends_with('\n');
                 }
             }
-            Piece::Inserted(text) => line_start &= text.is_empty(),
+            Piece::Inserted(text) => {
+                *text = spaced_blocks(text);
+                line_start &= text.is_empty();
+            }
             Piece::Statement(text) => {
+                *text = spaced_blocks(text);
                 if line_start {
                     text.insert(0, ' ');
                 }
@@ -1283,6 +1287,27 @@ pub(crate) fn reconcile(
         }
     }
     Ok(Reconciled { code, pieces })
+}
+
+/// Supercov's `{` followed by a space where text follows it: V8 begins a
+/// block's range at the `{`, which maps to nothing, and the statement after it
+/// begins past the space, which maps to the author's text before it, so the
+/// statement's own start stays unmapped where a tool composes this map with
+/// its own (see `open_statement`).
+fn spaced_blocks(text: &str) -> String {
+    let mut spaced = String::with_capacity(text.len() + 4);
+    let mut units = text.chars().peekable();
+    while let Some(unit) = units.next() {
+        spaced.push(unit);
+        if unit == '{'
+            && units
+                .peek()
+                .is_some_and(|next| !next.is_whitespace() && *next != '}')
+        {
+            spaced.push(' ');
+        }
+    }
+    spaced
 }
 
 /// Adjacent pieces of one kind as one, but Supercov's statements, which
@@ -1536,27 +1561,14 @@ fn supercovs_token(
     }
 }
 
-/// Punctuation no expression or statement begins with.
+/// Text no expression or statement begins with, and where no range of V8's
+/// begins: V8 begins a block's range at its `{`, a wrapped operand's at its
+/// `(`, and the range of the right side of `||`, `&&`, `??` or `? :` at the
+/// operator.
 fn after_no_expression(unit: char) -> bool {
     matches!(
         unit,
-        ';' | ','
-            | ')'
-            | ']'
-            | '}'
-            | '('
-            | '['
-            | '{'
-            | '='
-            | '|'
-            | '&'
-            | '?'
-            | ':'
-            | '.'
-            | '*'
-            | '%'
-            | '^'
-            | '>'
+        ' ' | ';' | ',' | ')' | ']' | '}' | '=' | '.' | '*' | '%' | '^' | '>'
     )
 }
 
@@ -1658,7 +1670,7 @@ mod tests {
             (0, 8, Some((0, 8))),
             (0, 9, Some((0, 9))),
             (1, 0, None),
-            (1, 1, Some((0, 8))),
+            (1, 1, None),
             (1, 2, Some((0, 8))),
             (1, 3, Some((0, 8))),
             (1, 4, Some((1, 0))),
