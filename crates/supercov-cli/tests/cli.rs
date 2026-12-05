@@ -17099,7 +17099,7 @@ fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
     project.commit("worker");
     let ran = project.supercov_with(
         &["--", "node", "--test"],
-        &[("SUPERCOV_TEST_FAULT", "fs.write@9")],
+        &[("SUPERCOV_TEST_FAULT", "fs.write@10")],
     );
     let stderr = ran.stderr();
     assert_eq!(ran.code(), 1, "{stderr}");
@@ -18132,16 +18132,13 @@ fn a_workspace_whose_git_repository_cannot_be_made_runs_without_one() {
     let on_branch = [
         ("git@1", "git init --quiet --bare"),
         ("git@2", "git rev-parse --git-common-dir"),
-        ("git@3", "+refs/tags/*:refs/tags/*: injected fault at git"),
+        ("git@3", "git fetch --quiet --no-tags"),
         ("git@4", "git config core.bare false"),
         ("git@6", "git symbolic-ref HEAD refs/heads/"),
         ("git@7", "git remote: injected fault at git"),
         ("git@8", "git config --get remote.origin.url"),
         ("git@9", "git remote add origin https://example.com/w.git"),
-        (
-            "git@10",
-            "+refs/remotes/*:refs/remotes/*: injected fault at git",
-        ),
+        ("git@10", "git fetch --quiet --no-tags"),
         ("git@11", "git read-tree HEAD"),
         ("fs.create_dir_all@8", "injected fault at fs"),
         // The objects borrowed, then Supercov's directories excluded.
