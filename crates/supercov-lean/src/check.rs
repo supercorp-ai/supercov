@@ -189,7 +189,7 @@ pub fn run(a: &CheckArgs) -> Result<(), String> {
     std::fs::write(dir.join("Run.lean"), run_lean).map_err(|e| e.to_string())?;
     let t0 = Instant::now();
     let build = Command::new("lake")
-        .args(["build", "check"])
+        .args(["build", "CheckGen.Run"])
         .current_dir(&a.lean)
         .output()
         .map_err(|e| e.to_string())?;
@@ -200,12 +200,19 @@ pub fn run(a: &CheckArgs) -> Result<(), String> {
             .filter(|l| l.contains("error"))
             .take(20)
             .collect();
-        return Err(format!("lake build check failed:\n{}", errors.join("\n")));
+        return Err(format!(
+            "lake build CheckGen.Run failed:\n{}",
+            errors.join("\n")
+        ));
     }
     let t_build = t0.elapsed();
     let t1 = Instant::now();
-    let mut cmd = Command::new(a.lean.join(".lake/build/bin/check"));
-    cmd.arg(&a.records);
+    // Interpreted, so only `.olean` files are built: compiling every generated module to native
+    // code needs far more memory and time than checking takes.
+    let mut cmd = Command::new("lake");
+    cmd.args(["env", "lean", "--run", "CheckGen/Run.lean"])
+        .current_dir(&a.lean);
+    cmd.arg(std::fs::canonicalize(&a.records).map_err(|e| e.to_string())?);
     if a.inputs_only {
         cmd.arg("--inputs-only");
     }
