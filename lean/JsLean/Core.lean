@@ -125,6 +125,9 @@ structure Obj where
   hidden : Array (Key × Slot) := #[]
   /-- Private fields and methods, by the class constructor that declares the name and its name. -/
   privs : Array (Ref × Key × Val) := #[]
+  /-- Some accessor in `hidden` is enumerable (an object literal's `get`/`set`): enumerating own
+  keys is then outside the model, since `props` and `hidden` do not keep one insertion order. -/
+  enumAccessors : Bool := false
   deriving Inhabited, Repr
 
 inductive Abrupt where
@@ -139,6 +142,10 @@ structure Heap where
   jobs : Array Job := #[]
   /-- The next suspended `async` function's id. -/
   nextCoro : Nat := 0
+  /-- A linked program's module environments (each module's cells, imports included). -/
+  modules : Array (Array Val) := #[]
+  /-- Per module: 0 not evaluated, 1 evaluating, 2 evaluated (ES module evaluation). -/
+  modState : Array Nat := #[]
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
@@ -220,8 +227,17 @@ def store (a : Ref) (o : Obj) : JS Unit :=
 
 def cellNew (v : Val) : JS Val := return .ref (← alloc { kind := .cell, props := #[(#[], v)] })
 
+/-- A cell before its `let`/`const`/`class` declaration has run (the temporal dead zone). -/
+def cellNewTDZ : JS Val := return .ref (← alloc { kind := .cell, props := #[] })
+
 def cellGet : Val → JS Val
-  | .ref a => do match (← load a).props[0]? with | some (_, v) => return v | none => unsup "cell"
+  | .ref a => do
+    match (← load a).props[0]? with
+    | some (_, v) => return v
+    | none =>
+      let e ← alloc { kind := .error (Str.ofString "ReferenceError"),
+                      props := #[(Str.ofString "message", .str (Str.ofString "Cannot access a binding before initialization"))] }
+      throw (.throw (.ref e))
   | _ => unsup "cell"
 
 def cellSet : Val → Val → JS Unit

@@ -79,6 +79,7 @@ def spreadInto (o v : Val) : JS Unit := do
   | .undef | .null => pure ()
   | .ref a =>
     let src ← load a
+    if src.enumAccessors then unsup "spread of an object with an accessor"
     match src.kind with
     | .plain | .array => for (k, x) in src.props do putProp o k x
     | _ => unsup "spread of a built-in object"
@@ -94,10 +95,113 @@ def forInKeys (v : Val) : JS (Array Val) := do
   match v with
   | .ref a =>
     let o ← load a
+    if o.enumAccessors then unsup "for-in over an object with an accessor"
+    if o.proto.isSome then unsup "for-in over an object with a prototype chain"
     match o.kind with
     | .plain | .array => return o.props.map (.str ·.1)
     | _ => unsup "for-in over a built-in object"
   | .undef | .null => return #[]
   | _ => unsup "for-in over a primitive"
+
+/-! ## Bitwise and exponent operators (ECMA-262 §7.1.6, §13.12, §6.1.6.1) -/
+
+/-- ToInt32 as an integer in [-2^31, 2^31). -/
+def toInt32 (v : Val) : JS Int := do
+  let x ← toNum v
+  if x.isNaN || x.isInf then return 0
+  let t := if x < 0 then x.ceil else x.floor
+  if t.abs ≥ 9223372036854775808.0 then unsup "ToInt32 of a number at or past 2^63"
+  let i : Int := if t < 0 then -((-t).toUInt64.toNat : Int) else (t.toUInt64.toNat : Int)
+  let m := i % 4294967296
+  return if m ≥ 2147483648 then m - 4294967296 else m
+
+/-- ToUint32 (as `JsLean.toUint32` of the regex library), from ToInt32. -/
+def toUint32Of (v : Val) : JS Nat := do
+  let i ← toInt32 v
+  return (if i < 0 then i + 4294967296 else i).toNat
+
+def ofInt32 (n : Int) : Val := .num (Float.ofInt n)
+
+def signed32 (u : UInt32) : Int :=
+  let n := u.toNat
+  if n ≥ 2147483648 then (n : Int) - 4294967296 else n
+
+def bitAnd (a b : Val) : JS Val := do
+  return ofInt32 (signed32 ((← toUint32Of a).toUInt32 &&& (← toUint32Of b).toUInt32))
+def bitOr (a b : Val) : JS Val := do
+  return ofInt32 (signed32 ((← toUint32Of a).toUInt32 ||| (← toUint32Of b).toUInt32))
+def bitXor (a b : Val) : JS Val := do
+  return ofInt32 (signed32 ((← toUint32Of a).toUInt32 ^^^ (← toUint32Of b).toUInt32))
+def bitNot (a : Val) : JS Val := do
+  return ofInt32 (signed32 (~~~ (← toUint32Of a).toUInt32))
+/-- `<<`: the count is taken modulo 32. -/
+def shl (a b : Val) : JS Val := do
+  let s := (← toUint32Of b) % 32
+  return ofInt32 (signed32 ((← toUint32Of a).toUInt32 <<< s.toUInt32))
+/-- `>>`: arithmetic shift (floor division by 2^s). -/
+def sar (a b : Val) : JS Val := do
+  let s := (← toUint32Of b) % 32
+  return ofInt32 (Int.ediv (← toInt32 a) ((2 : Int) ^ s))
+/-- `>>>`: logical shift, an unsigned result. -/
+def shr (a b : Val) : JS Val := do
+  let s := (← toUint32Of b) % 32
+  return .num ((← toUint32Of a) / 2 ^ s).toFloat
+
+/-- `**` (Number::exponentiate): C `pow`, except that ±1 to an infinite power is NaN. -/
+def expo (a b : Val) : JS Val := do
+  let x ← toNum a
+  let y ← toNum b
+  if y.isNaN then return .num (0.0 / 0.0)
+  if x.abs == 1 && y.isInf then return .num (0.0 / 0.0)
+  return .num (Float.pow x y)
+
+/-! ## `delete`, object rest, object literal accessors -/
+
+/-- `delete o[k]`: removes an own configurable property (class members and array elements are
+outside the model). -/
+def deleteProp (o k : Val) : JS Val := do
+  match o with
+  | .ref a =>
+    let key ← toKey k
+    let ob ← load a
+    if ob.kind matches .array then
+      if key.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then unsup "delete of an array element"
+    if ob.hidden.any (·.1 == key) then unsup "delete of a non-enumerable property"
+    store a { ob with props := ob.props.filter (·.1 != key) }
+    return .bool true
+  | .undef | .null => typeError "Cannot convert undefined or null to object"
+  | _ => return .bool true
+
+/-- `{ a, ...rest } = v`: rest gets the own enumerable properties not named before
+(CopyDataProperties). -/
+def objectRest (v : Val) (excluded : Array Key) : JS Val := do
+  match v with
+  | .undef | .null => typeError "Cannot destructure undefined or null"
+  | .ref a =>
+    let o ← load a
+    if o.enumAccessors then unsup "object rest of an object with an accessor"
+    match o.kind with
+    | .plain | .array => newObject (o.props.filter fun (k, _) => !excluded.contains k)
+    | _ => unsup "object rest of a built-in object"
+  | .str _ => unsup "object rest of a string"
+  | _ => newObject #[]
+
+/-- `get k() {}` / `set k(v) {}` in an object literal: an enumerable accessor. -/
+def defineLiteralAccessor (obj key g s : Val) : JS Unit := do
+  let k ← toKey key
+  match obj with
+  | .ref a =>
+    let o ← load a
+    let prev := o.hidden.find? (·.1 == k)
+    let (g0, s0) := match prev with
+      | some (_, .accessor g0 s0) => (g0, s0)
+      | _ => (Val.undef, Val.undef)
+    let slot := Slot.accessor (if g matches .undef then g0 else g) (if s matches .undef then s0 else s)
+    let props := o.props.filter (·.1 != k)
+    let hidden := match o.hidden.findIdx? (·.1 == k) with
+      | some i => o.hidden.set! i (k, slot)
+      | none => o.hidden.push (k, slot)
+    store a { o with props, hidden, enumAccessors := true }
+  | _ => unsup "accessor on a primitive"
 
 end JsLean

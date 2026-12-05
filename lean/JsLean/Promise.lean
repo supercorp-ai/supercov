@@ -52,6 +52,21 @@ def awaitV (v : Val) : AJS Val := fun k ek => do
     | .error x => ek (.throw x)
   performThen p (.coro id) (.coro id) none
 
+/-- A `for await` step over a value of a sync iterable (CreateAsyncFromSyncIterator's `next`):
+a promise of the iterator result, settled after the value's own promise. -/
+def forAwaitNext (v : Val) : JS Val := do
+  let q ← promiseResolve v
+  let p ← newPromise
+  let unwrap ← alloc { kind := .native "iterResult" #[], props := #[] }
+  performThen q (.fn (.ref unwrap)) .none (some p)
+  return .ref p
+
+/-- What `for await` iterates: a sync iterable's values (async iterables are not modelled). -/
+def forAwaitItems (v : Val) : JS (Array Val) := do
+  match v with
+  | .ext _ => unsup "for await over an import value"
+  | _ => iterate v
+
 /-- Call an `async` function: run its body to the first `await`, return its promise. A JS throw
 rejects the promise; `unsup` and `fuel` end the run. -/
 def asyncRun (body : AJS Val) : JS Val := do

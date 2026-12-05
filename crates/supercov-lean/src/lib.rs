@@ -19,13 +19,20 @@ use oxc_syntax::operator::{
 };
 
 /// One translated or refused function.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FunctionReport {
     pub name: String,
     pub line: usize,
     pub lines: usize,
     pub translated: bool,
     pub reason: Option<String>,
+    /// Fingerprint of the function's generated Lean, normalised: temporaries renumbered, module
+    /// slots and captured cells by name, nested functions by their own fingerprint. Equal
+    /// fingerprints mean the same Lean, whatever moved around it.
+    pub hash: String,
+    /// What it (or a function nested in it) can call or read: `("", name)` a binding of its own
+    /// module, `(specifier, name)` an import (`*` the namespace), `("*", m)` any method `m`.
+    pub calls: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +42,40 @@ pub struct ModuleReport {
     pub init_translated: bool,
     pub init_reason: Option<String>,
     pub parse_error: Option<String>,
+    /// What linking needs: the module's bindings, imports and exports.
+    pub link: ModuleLink,
+    /// Fingerprint and calls of the module's top-level code (as for functions).
+    pub init_hash: String,
+    pub init_calls: Vec<(String, String)>,
+}
+
+/// A module's interface to the linker (ECMA-262 §16.2.1.6 Source Text Module Records).
+#[derive(Debug, Clone, Default)]
+pub struct ModuleLink {
+    /// Own binding slots (variables, functions, classes, the default export); imports follow.
+    pub own_slots: usize,
+    /// Import bindings in slot order (slot `own_slots + i`), re-exported names included.
+    pub imports: Vec<ImportEntry>,
+    /// Exported name → slot (an own slot, or an import slot for indirect exports).
+    pub exports: Vec<(String, usize)>,
+    /// `export * from <specifier>`.
+    pub star_exports: Vec<String>,
+    /// Modules requested, in source order, without repeats.
+    pub requests: Vec<String>,
+    /// Number of function ids (closures hold `base + fid` in a linked program).
+    pub functions: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportEntry {
+    pub specifier: String,
+    /// The exporter's name, `default`, or `*` for the namespace.
+    pub imported: String,
+    /// The local name (what an unlinked module calls the import: `<specifier>#<local>`).
+    pub local: String,
+    /// Whether the module reads it as a value. TypeScript elides imports only types use, and a
+    /// declaration whose imports are all elided requests nothing.
+    pub used: bool,
 }
 
 type R<T> = Result<T, String>;
@@ -131,6 +172,8 @@ struct FnInfo {
     declared: BTreeSet<String>,
     free: BTreeSet<String>,
     cells: BTreeSet<String>,
+    /// Own names an inner function uses (a subset of `cells`).
+    captured: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -139,6 +182,11 @@ struct Collector {
     used: BTreeSet<String>,
     child_free: BTreeSet<String>,
     infos: HashMap<u32, FnInfo>,
+    /// Names assigned inside an expression (`f(x = 1)`, `a[i++]`): they live in cells, since a
+    /// Lean `let mut` can only be reassigned at statement level.
+    expr_assigned: BTreeSet<String>,
+    /// Span starts of assignments and updates that are whole statements.
+    stmt_level: BTreeSet<u32>,
 }
 
 impl Collector {
@@ -147,9 +195,15 @@ impl Collector {
         for n in self.child_free.difference(&self.declared) {
             free.insert(n.clone());
         }
-        let cells = self
+        let captured = self
             .child_free
             .intersection(&self.declared)
+            .cloned()
+            .collect();
+        let cells = self
+            .child_free
+            .union(&self.expr_assigned)
+            .filter(|n| self.declared.contains(*n))
             .cloned()
             .collect();
         (
@@ -157,6 +211,7 @@ impl Collector {
                 declared: self.declared,
                 free,
                 cells,
+                captured,
             },
             self.infos,
         )
@@ -169,6 +224,23 @@ impl Collector {
         self.child_free.extend(info.free.iter().cloned());
         self.infos.extend(infos);
         self.infos.insert(span_start, info);
+    }
+}
+
+impl Collector {
+    /// An expression statement (or `for` update) runs at statement level, and so do the parts
+    /// of a comma sequence there.
+    fn mark_stmt_level(&mut self, e: &Expression) {
+        match e.without_parentheses() {
+            Expression::SequenceExpression(s) => {
+                for x in &s.expressions {
+                    self.mark_stmt_level(x);
+                }
+            }
+            x => {
+                self.stmt_level.insert(x.span().start);
+            }
+        }
     }
 }
 
@@ -200,6 +272,32 @@ impl<'a> Visit<'a> for Collector {
             c.visit_formal_parameters(&it.params);
             c.visit_function_body(&it.body);
         });
+    }
+    fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
+        self.mark_stmt_level(&it.expression);
+        self.visit_expression(&it.expression);
+    }
+    fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+        if let Some(u) = &it.update {
+            self.mark_stmt_level(u);
+        }
+        walk::walk_for_statement(self, it);
+    }
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
+            && !self.stmt_level.contains(&it.span.start)
+        {
+            self.expr_assigned.insert(id.name.to_string());
+        }
+        walk::walk_assignment_expression(self, it);
+    }
+    fn visit_update_expression(&mut self, it: &UpdateExpression<'a>) {
+        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &it.argument
+            && !self.stmt_level.contains(&it.span.start)
+        {
+            self.expr_assigned.insert(id.name.to_string());
+        }
+        walk::walk_update_expression(self, it);
     }
     fn visit_this_expression(&mut self, _it: &ThisExpression) {
         self.used.insert(THIS.into());
@@ -340,6 +438,14 @@ fn fields_key(c: &Class, is_static: bool) -> u32 {
 // ---------------------------------------------------------------------------------------------
 // Emission
 
+/// An evaluated assignment target: a name, an object and key (variables holding them), or an
+/// object, its class and a private name.
+enum Place {
+    Name(String),
+    Member(String, String),
+    Private(String, String, String),
+}
+
 /// Where a name lives inside the function being emitted.
 #[derive(Clone)]
 enum Binding {
@@ -347,8 +453,6 @@ enum Binding {
     Cell,
     Captured(usize),
     Module(usize),
-    ModuleFn(usize),
-    Import(String),
 }
 
 struct Frame {
@@ -386,10 +490,11 @@ struct FnOpts {
 
 struct Ctx<'s> {
     src: &'s str,
+    /// The module's path (names its `import.meta`).
+    path: String,
     infos: HashMap<u32, FnInfo>,
+    /// Module bindings (own variables, functions, classes, then imports) and their slots.
     module_vars: BTreeMap<String, usize>,
-    module_fns: BTreeMap<String, usize>,
-    imports: BTreeMap<String, String>,
     /// Emitted function definitions by id; `None` when refused.
     defs: Vec<Option<String>>,
     reports: Vec<FunctionReport>,
@@ -405,6 +510,74 @@ struct Ctx<'s> {
     /// Cells created before their declaration (frame depth, scope depth, name), because a
     /// hoisted function declaration captures them.
     precreated: BTreeSet<(usize, usize, String)>,
+    /// Module slots below this are the module's own; the rest are imports (read-only).
+    own_slots: usize,
+    /// Per module slot: the binding's name, and for imports `(specifier, imported)`.
+    slot_names: Vec<String>,
+    slot_imports: Vec<Option<(String, String)>>,
+    /// Fingerprint of each function id.
+    fid_hash: Vec<String>,
+    /// Calls recorded by the functions being emitted, innermost last.
+    calls: Vec<BTreeSet<(String, String)>>,
+    /// Module-level functions callable on their own: name (as value capture records it), line,
+    /// function id, and a `JS Val` term reading the function from the module's cells.
+    callable: Vec<(String, usize, usize, String)>,
+    /// A module-level class declaration being defined: its slot and name.
+    module_class: Option<(usize, String)>,
+}
+
+/// Whether a loop body leaves the loop by `return`, or by a `break` aimed at it.
+fn leaves_loop(body: &Statement) -> bool {
+    #[derive(Default)]
+    struct Finder {
+        found: bool,
+        depth: usize,
+    }
+    impl<'a> Visit<'a> for Finder {
+        fn visit_return_statement(&mut self, _it: &ReturnStatement<'a>) {
+            self.found = true;
+        }
+        fn visit_break_statement(&mut self, it: &BreakStatement<'a>) {
+            if self.depth == 0 || it.label.is_some() {
+                self.found = true;
+            }
+        }
+        fn visit_function(&mut self, _it: &Function<'a>, _f: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _it: &ArrowFunctionExpression<'a>) {}
+        fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+            self.depth += 1;
+            walk::walk_for_statement(self, it);
+            self.depth -= 1;
+        }
+        fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+            self.depth += 1;
+            walk::walk_for_of_statement(self, it);
+            self.depth -= 1;
+        }
+        fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+            self.depth += 1;
+            walk::walk_for_in_statement(self, it);
+            self.depth -= 1;
+        }
+        fn visit_while_statement(&mut self, it: &WhileStatement<'a>) {
+            self.depth += 1;
+            walk::walk_while_statement(self, it);
+            self.depth -= 1;
+        }
+        fn visit_do_while_statement(&mut self, it: &DoWhileStatement<'a>) {
+            self.depth += 1;
+            walk::walk_do_while_statement(self, it);
+            self.depth -= 1;
+        }
+        fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
+            self.depth += 1;
+            walk::walk_switch_statement(self, it);
+            self.depth -= 1;
+        }
+    }
+    let mut f = Finder::default();
+    f.visit_statement(body);
+    f.found
 }
 
 /// Whether an expression awaits (not counting functions inside it).
@@ -449,13 +622,7 @@ impl<'s> Ctx<'s> {
                 return Some(Binding::Captured(i));
             }
         }
-        if let Some(i) = self.module_fns.get(name) {
-            return Some(Binding::ModuleFn(*i));
-        }
-        if let Some(i) = self.module_vars.get(name) {
-            return Some(Binding::Module(*i));
-        }
-        self.imports.get(name).map(|m| Binding::Import(m.clone()))
+        self.module_vars.get(name).map(|i| Binding::Module(*i))
     }
 
     fn declare(&mut self, name: &str) -> Binding {
@@ -479,10 +646,9 @@ impl<'s> Ctx<'s> {
             Some(Binding::Local) => format!("(pure {})", ident(name)),
             Some(Binding::Cell) => format!("(cellGet {})", ident(name)),
             Some(Binding::Captured(i)) => format!("(cellGet (cap[{i}]!))"),
-            Some(Binding::Module(i)) => format!("(cellGet (mod[{i}]!))"),
-            Some(Binding::ModuleFn(fid)) => format!("(newClosure {fid} #[])"),
-            Some(Binding::Import(m)) => {
-                format!("(pure (Val.ext {}))", lean_str(&format!("{m}#{name}")))
+            Some(Binding::Module(i)) => {
+                self.record_slot(i);
+                format!("(cellGet (mod[{i}]!))")
             }
             None => match name {
                 // Module-level `this` (ESM) and names of scopes that are not there.
@@ -501,7 +667,9 @@ impl<'s> Ctx<'s> {
             Some(Binding::Local) => format!("{} := {}", ident(name), value),
             Some(Binding::Cell) => format!("cellSet {} {}", ident(name), value),
             Some(Binding::Captured(i)) => format!("cellSet (cap[{i}]!) {value}"),
-            Some(Binding::Module(i)) => format!("cellSet (mod[{i}]!) {value}"),
+            Some(Binding::Module(i)) if i < self.own_slots => {
+                format!("cellSet (mod[{i}]!) {value}")
+            }
             _ => return refuse(format!("assignment to {name}")),
         })
     }
@@ -617,9 +785,6 @@ impl<'s> Ctx<'s> {
                 for p in &o.properties {
                     match p {
                         ObjectPropertyKind::ObjectProperty(p) => {
-                            if p.kind != PropertyKind::Init {
-                                return refuse("getter or setter in an object literal");
-                            }
                             let key = if p.computed {
                                 let k = p.key.as_expression().ok_or("computed key")?;
                                 format!("(← {})", self.expr(k)?)
@@ -632,7 +797,23 @@ impl<'s> Ctx<'s> {
                                 }
                             };
                             let v = self.expr(&p.value)?;
-                            let _ = write!(s, "; putV {t} {key} (← {v})");
+                            match p.kind {
+                                PropertyKind::Init => {
+                                    let _ = write!(s, "; putV {t} {key} (← {v})");
+                                }
+                                PropertyKind::Get => {
+                                    let _ = write!(
+                                        s,
+                                        "; defineLiteralAccessor {t} {key} (← {v}) Val.undef"
+                                    );
+                                }
+                                PropertyKind::Set => {
+                                    let _ = write!(
+                                        s,
+                                        "; defineLiteralAccessor {t} {key} Val.undef (← {v})"
+                                    );
+                                }
+                            }
                         }
                         ObjectPropertyKind::SpreadProperty(sp) => {
                             let v = self.expr(&sp.argument)?;
@@ -658,7 +839,19 @@ impl<'s> Ctx<'s> {
                         _ => format!("(do typeOf (← {a}))"),
                     },
                     UnaryOperator::Void => format!("(do discard {a}; pure Val.undef)"),
-                    _ => return refuse(format!("unary {}", u.operator.as_str())),
+                    UnaryOperator::BitwiseNot => format!("(do bitNot (← {a}))"),
+                    UnaryOperator::Delete => match u.argument.without_parentheses() {
+                        Expression::StaticMemberExpression(m) => {
+                            let o = self.expr(&m.object)?;
+                            format!("(do deleteProp (← {o}) {})", js_str(&m.property.name))
+                        }
+                        Expression::ComputedMemberExpression(m) => {
+                            let o = self.expr(&m.object)?;
+                            let k = self.expr(&m.expression)?;
+                            format!("(do deleteProp (← {o}) (← {k}))")
+                        }
+                        _ => return refuse("delete of a non-property"),
+                    },
                 }
             }
             Expression::BinaryExpression(b) => {
@@ -680,7 +873,13 @@ impl<'s> Ctx<'s> {
                     BinaryOperator::Inequality => "lne",
                     BinaryOperator::In => "hasIn",
                     BinaryOperator::Instanceof => "instanceOf",
-                    op => return refuse(format!("operator {}", op.as_str())),
+                    BinaryOperator::Exponential => "expo",
+                    BinaryOperator::ShiftLeft => "shl",
+                    BinaryOperator::ShiftRight => "sar",
+                    BinaryOperator::ShiftRightZeroFill => "shr",
+                    BinaryOperator::BitwiseOR => "bitOr",
+                    BinaryOperator::BitwiseXOR => "bitXor",
+                    BinaryOperator::BitwiseAnd => "bitAnd",
                 };
                 format!("(do {f} (← {l}) (← {r}))")
             }
@@ -793,14 +992,16 @@ impl<'s> Ctx<'s> {
                 self.closure(fid, a.span.start)?
             }
             Expression::FunctionExpression(f) => {
-                if f.generator {
-                    return refuse("generator function");
-                }
-                let body = f.body.as_ref().ok_or("function without a body")?;
                 let name =
                     f.id.as_ref()
                         .map(|i| i.name.to_string())
                         .unwrap_or_else(|| self.fresh("fn"));
+                if f.generator {
+                    let fid =
+                        self.refused_fn(&name, f.span.start, f.span.end, "generator function");
+                    return self.closure(fid, f.span.start);
+                }
+                let body = f.body.as_ref().ok_or("function without a body")?;
                 let fid = self.function(
                     &name,
                     f.span.start,
@@ -813,32 +1014,12 @@ impl<'s> Ctx<'s> {
                 self.closure(fid, f.span.start)?
             }
             Expression::AssignmentExpression(a) => {
-                // In expression position only property writes are mechanical (locals are `let mut`).
-                let v = self.assign_value(a)?;
-                let t = self.fresh("a");
-                match &a.left {
-                    AssignmentTarget::StaticMemberExpression(m) => {
-                        let o = self.expr(&m.object)?;
-                        format!(
-                            "(do let {t} ← {v}; putVD d (← {o}) {} {t}; pure {t})",
-                            js_str(&m.property.name)
-                        )
-                    }
-                    AssignmentTarget::ComputedMemberExpression(m) => {
-                        let o = self.expr(&m.object)?;
-                        let k = self.expr(&m.expression)?;
-                        format!("(do let {t} ← {v}; putVD d (← {o}) (← {k}) {t}; pure {t})")
-                    }
-                    AssignmentTarget::PrivateFieldExpression(m) => {
-                        let o = self.expr(&m.object)?;
-                        let name = self.private_name(&m.field.name)?;
-                        let home = self.read_home()?;
-                        format!(
-                            "(do let {t} ← {v}; privSet (← {o}) (← {home}) {name} {t}; pure {t})"
-                        )
-                    }
-                    _ => return refuse("assignment to a variable inside an expression"),
-                }
+                let (lines, v) = self.assignment(a, true)?;
+                format!("(do {}; pure {v})", lines.join("; "))
+            }
+            Expression::UpdateExpression(u) => {
+                let (lines, v) = self.update(u, true)?;
+                format!("(do {}; pure {v})", lines.join("; "))
             }
             Expression::AwaitExpression(a) => {
                 if !self.frames.last().is_some_and(|f| f.is_async) {
@@ -862,12 +1043,15 @@ impl<'s> Ctx<'s> {
                 self.frame().scope.pop();
                 r?
             }
-            Expression::UpdateExpression(_) => return refuse("++/-- inside an expression"),
             Expression::TaggedTemplateExpression(_) => return refuse("tagged template"),
             Expression::BigIntLiteral(_) => return refuse("bigint"),
             Expression::ImportExpression(_) => return refuse("dynamic import"),
             Expression::YieldExpression(_) => return refuse("yield"),
-            Expression::MetaProperty(_) => return refuse("import.meta / new.target"),
+            Expression::MetaProperty(m) if m.meta.name == "import" => format!(
+                "(pure (Val.ext {}))",
+                lean_str(&format!("{}#import.meta", self.path))
+            ),
+            Expression::MetaProperty(_) => return refuse("new.target"),
             other => {
                 return refuse(format!(
                     "expression at {}",
@@ -942,9 +1126,8 @@ impl<'s> Ctx<'s> {
         let callee = c.callee.without_parentheses();
         // Globals the library implements, or any other global (`console.log`) as an import.
         if let Some(g) = self.dotted_global(callee) {
-            if c.optional {
-                return refuse("optional call of a global");
-            }
+            // `g?.()` on a global: whether it exists is the caller's (`Ext`) to answer, as for a
+            // plain call.
             return Ok(if LIBRARY_GLOBALS.contains(&g.as_str()) {
                 format!("(do globalCall d {} {args})", lean_str(&g))
             } else {
@@ -991,6 +1174,7 @@ impl<'s> Ctx<'s> {
                         "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else callMethod d {t} {name} {args})"
                     ))
                 } else {
+                    self.record(("*".into(), m.property.name.to_string()));
                     Ok(format!("(do callMethod d (← {o}) {name} {args})"))
                 }
             }
@@ -1016,46 +1200,186 @@ impl<'s> Ctx<'s> {
         }
     }
 
-    /// The value an assignment stores (for compound operators, combined with the old value).
-    fn assign_value(&mut self, a: &AssignmentExpression) -> R<String> {
-        let rhs = self.expr(&a.right)?;
-        if a.operator == AssignmentOperator::Assign {
-            return Ok(rhs);
+    /// An assignment target with its object and key evaluated (into `pre`), so the target is
+    /// evaluated once, before the right-hand side, as in JavaScript.
+    fn place_simple(&mut self, t: &SimpleAssignmentTarget, pre: &mut Vec<String>) -> R<Place> {
+        match t {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                Ok(Place::Name(id.name.to_string()))
+            }
+            SimpleAssignmentTarget::TSAsExpression(x) => self.place_expr(&x.expression, pre),
+            SimpleAssignmentTarget::TSSatisfiesExpression(x) => self.place_expr(&x.expression, pre),
+            SimpleAssignmentTarget::TSNonNullExpression(x) => self.place_expr(&x.expression, pre),
+            SimpleAssignmentTarget::TSTypeAssertion(x) => self.place_expr(&x.expression, pre),
+            other => match other.as_member_expression() {
+                Some(m) => self.place_member(m, pre),
+                None => refuse("assignment target"),
+            },
         }
-        let old = match &a.left {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => self.read_name(&id.name)?,
-            AssignmentTarget::StaticMemberExpression(m) => {
-                let o = self.expr(&m.object)?;
-                format!("(do builtinGetD d (← {o}) {})", lean_str(&m.property.name))
+    }
+
+    fn place_expr(&mut self, e: &Expression, pre: &mut Vec<String>) -> R<Place> {
+        match e.without_parentheses() {
+            Expression::Identifier(id) => Ok(Place::Name(id.name.to_string())),
+            Expression::TSNonNullExpression(x) => self.place_expr(&x.expression, pre),
+            Expression::TSAsExpression(x) => self.place_expr(&x.expression, pre),
+            other => match other.as_member_expression() {
+                Some(m) => self.place_member(m, pre),
+                None => refuse("assignment target"),
+            },
+        }
+    }
+
+    fn place_member(&mut self, m: &MemberExpression, pre: &mut Vec<String>) -> R<Place> {
+        let o = self.fresh("po");
+        match m {
+            MemberExpression::StaticMemberExpression(s) => {
+                if matches!(s.object, Expression::Super(_)) {
+                    return refuse("assignment to a super property");
+                }
+                pre.push(format!("let {o} ← {}", self.expr(&s.object)?));
+                Ok(Place::Member(o, js_str(&s.property.name)))
             }
-            AssignmentTarget::ComputedMemberExpression(m) => {
-                let o = self.expr(&m.object)?;
-                let k = self.expr(&m.expression)?;
-                format!("(do getVD d (← {o}) (← {k}))")
+            MemberExpression::ComputedMemberExpression(c) => {
+                if matches!(c.object, Expression::Super(_)) {
+                    return refuse("assignment to a super property");
+                }
+                pre.push(format!("let {o} ← {}", self.expr(&c.object)?));
+                let k = self.fresh("pk");
+                pre.push(format!("let {k} ← {}", self.expr(&c.expression)?));
+                Ok(Place::Member(o, k))
             }
-            AssignmentTarget::PrivateFieldExpression(m) => self.private_get(m)?,
-            _ => return refuse("compound assignment target"),
-        };
-        let t = self.fresh("old");
-        Ok(match a.operator {
-            AssignmentOperator::Addition => format!("(do add (← {old}) (← {rhs}))"),
-            AssignmentOperator::Subtraction => format!("(do sub (← {old}) (← {rhs}))"),
-            AssignmentOperator::Multiplication => format!("(do mul (← {old}) (← {rhs}))"),
-            AssignmentOperator::LogicalOr => {
-                format!("(do let {t} ← {old}; if truthy {t} then pure {t} else {rhs})")
+            MemberExpression::PrivateFieldExpression(p) => {
+                pre.push(format!("let {o} ← {}", self.expr(&p.object)?));
+                let name = self.private_name(&p.field.name)?;
+                let h = self.fresh("ph");
+                let home = self.read_home()?;
+                pre.push(format!("let {h} ← {home}"));
+                Ok(Place::Private(o, h, name))
             }
-            AssignmentOperator::LogicalAnd => {
-                format!("(do let {t} ← {old}; if truthy {t} then {rhs} else pure {t})")
-            }
-            AssignmentOperator::LogicalNullish => {
-                format!("(do let {t} ← {old}; if isNullish {t} then {rhs} else pure {t})")
-            }
-            op => return refuse(format!("assignment operator {}", op.as_str())),
+        }
+    }
+
+    fn place_read(&mut self, p: &Place) -> R<String> {
+        Ok(match p {
+            Place::Name(n) => self.read_name(n)?,
+            Place::Member(o, k) => format!("(getVD d {o} {k})"),
+            Place::Private(o, h, n) => format!("(privGet {o} {h} {n})"),
         })
     }
 
+    /// The write as a `do` element; `in_expr` rules out a plain `let mut` local (those that are
+    /// assigned inside expressions are cells, see `Collector::expr_assigned`).
+    fn place_write(&mut self, p: &Place, v: &str, in_expr: bool) -> R<String> {
+        Ok(match p {
+            Place::Name(n) => {
+                if in_expr && matches!(self.lookup(n), Some(Binding::Local)) {
+                    return refuse("assignment to a local inside an expression");
+                }
+                self.write_name(n, v)?
+            }
+            Place::Member(o, k) => format!("putVD d {o} {k} {v}"),
+            Place::Private(o, h, n) => format!("privSet {o} {h} {n} {v}"),
+        })
+    }
+
+    /// An assignment as `do` elements, and the variable holding its value. `in_expr`: the
+    /// elements go in a nested `do` (an expression), not the function's own block.
+    fn assignment(&mut self, a: &AssignmentExpression, in_expr: bool) -> R<(Vec<String>, String)> {
+        let mut pre = Vec::new();
+        let place = match a.left.as_simple_assignment_target() {
+            Some(t) => self.place_simple(t, &mut pre)?,
+            None => return refuse("destructuring assignment"),
+        };
+        let v = self.fresh("av");
+        let op = match a.operator {
+            AssignmentOperator::Assign => None,
+            AssignmentOperator::Addition => Some("add"),
+            AssignmentOperator::Subtraction => Some("sub"),
+            AssignmentOperator::Multiplication => Some("mul"),
+            AssignmentOperator::Division => Some("div"),
+            AssignmentOperator::Remainder => Some("rem"),
+            AssignmentOperator::Exponential => Some("expo"),
+            AssignmentOperator::ShiftLeft => Some("shl"),
+            AssignmentOperator::ShiftRight => Some("sar"),
+            AssignmentOperator::ShiftRightZeroFill => Some("shr"),
+            AssignmentOperator::BitwiseOR => Some("bitOr"),
+            AssignmentOperator::BitwiseXOR => Some("bitXor"),
+            AssignmentOperator::BitwiseAnd => Some("bitAnd"),
+            AssignmentOperator::LogicalOr
+            | AssignmentOperator::LogicalAnd
+            | AssignmentOperator::LogicalNullish => {
+                // Short-circuit: the right side runs, and the target is written, only when
+                // the old value calls for it.
+                let o = self.fresh("ao");
+                pre.push(format!("let {o} ← {}", self.place_read(&place)?));
+                let cond = match a.operator {
+                    AssignmentOperator::LogicalOr => format!("!(truthy {o})"),
+                    AssignmentOperator::LogicalAnd => format!("truthy {o}"),
+                    _ => format!("isNullish {o}"),
+                };
+                let rhs = self.expr(&a.right)?;
+                let n = self.fresh("an");
+                let w = self.place_write(&place, &n, true);
+                match w {
+                    Ok(w) => pre.push(format!(
+                        "let {v} ← (if {cond} then (do let {n} ← {rhs}; {w}; pure {n}) else pure {o})"
+                    )),
+                    Err(e) if in_expr => return Err(e),
+                    Err(_) => {
+                        // A `let mut` local at statement level: a `do`-level `if`.
+                        let w = self.place_write(&place, &format!("(← {rhs})"), false)?;
+                        pre.push(format!("if {cond} then\n  {w}"));
+                        pre.push(format!("let {v} := Val.undef"));
+                    }
+                }
+                return Ok((pre, v));
+            }
+        };
+        match op {
+            None => pre.push(format!("let {v} ← {}", self.expr(&a.right)?)),
+            Some(f) => {
+                let old = self.place_read(&place)?;
+                let o = self.fresh("ao");
+                pre.push(format!("let {o} ← {old}"));
+                let rhs = self.expr(&a.right)?;
+                pre.push(format!("let {v} ← {f} {o} (← {rhs})"));
+            }
+        }
+        pre.push(self.place_write(&place, &v, in_expr)?);
+        Ok((pre, v))
+    }
+
+    /// `++x` / `x--`: ToNumeric of the old value, the new value written; the expression's value
+    /// is the new value (prefix) or the old number (postfix).
+    fn update(&mut self, u: &UpdateExpression, in_expr: bool) -> R<(Vec<String>, String)> {
+        let mut pre = Vec::new();
+        let place = self.place_simple(&u.argument, &mut pre)?;
+        let o = self.fresh("uo");
+        pre.push(format!("let {o} ← toNum (← {})", self.place_read(&place)?));
+        let n = self.fresh("un");
+        let op = if u.operator == UpdateOperator::Increment {
+            "+"
+        } else {
+            "-"
+        };
+        pre.push(format!("let {n} := Val.num ({o} {op} 1.0)"));
+        pre.push(self.place_write(&place, &n, in_expr)?);
+        Ok((
+            pre,
+            if u.prefix {
+                n
+            } else {
+                format!("(Val.num {o})")
+            },
+        ))
+    }
+
     fn closure(&mut self, fid: usize, start: u32) -> R<String> {
-        Ok(format!("(newClosure {fid} {})", self.captures(start)?))
+        Ok(format!(
+            "(newClosure (lk.base + {fid}) {})",
+            self.captures(start)?
+        ))
     }
 
     /// The captured cells of the function keyed by `start`, as a Lean array.
@@ -1082,7 +1406,10 @@ impl<'s> Ctx<'s> {
         if let Some(i) = self.module_vars.get(&name).copied()
             && self.frames.len() == 1
         {
-            let (lines, f, statics) = self.class_def(c, &name)?;
+            self.module_class = Some((i, name.clone()));
+            let r = self.class_def(c, &name);
+            self.module_class = None;
+            let (lines, f, statics) = r?;
             for l in lines {
                 let _ = writeln!(out, "{ind}{l}");
             }
@@ -1165,6 +1492,8 @@ impl<'s> Ctx<'s> {
     }
 
     fn class_def_inner(&mut self, c: &Class, cname: &str) -> R<(Vec<String>, String, Vec<String>)> {
+        // Only the declaration itself, not classes inside it, is reachable from a module slot.
+        let module_class = self.module_class.take();
         let mut lines = Vec::new();
         let derived = c.super_class.is_some();
         let par = match &c.super_class {
@@ -1215,6 +1544,15 @@ impl<'s> Ctx<'s> {
                     opts,
                     |cx| cx.ctor_body(Some((&f.params, body)), derived),
                 )?;
+                if let Some((slot, n)) = &module_class {
+                    let line = self.line_of(f.span.start);
+                    self.callable.push((
+                        format!("{n}#constructor"),
+                        line,
+                        fid,
+                        format!("cellGet (mod[{slot}]!)"),
+                    ));
+                }
                 (fid, f.span.start)
             }
             None => {
@@ -1237,7 +1575,7 @@ impl<'s> Ctx<'s> {
         let caps = self.captures(ctor_key)?;
         let f = self.fresh("cls");
         lines.push(format!(
-            "let {f} ← classDefine {ctor_fid} {caps} {derived} {par} {fields}"
+            "let {f} ← classDefine (lk.base + {ctor_fid}) {caps} {derived} {par} {fields}"
         ));
         lines.push(format!("cellSet {home} {f}"));
         let proto = self.fresh("proto");
@@ -1259,6 +1597,28 @@ impl<'s> Ctx<'s> {
                     let target = if m.r#static { &f } else { &proto };
                     let (key, kname) = self.member_key(&m.key, m.computed)?;
                     let fid = self.method_fn(m, &format!("{cname}.{kname}"))?;
+                    if let Some((slot, n)) = &module_class
+                        && !m.computed
+                        && !matches!(m.key, PropertyKey::PrivateIdentifier(_))
+                    {
+                        let sep = if m.r#static { "." } else { "#" };
+                        let (label, part) = match m.kind {
+                            MethodDefinitionKind::Get => (format!("get {kname}"), 1),
+                            MethodDefinitionKind::Set => (format!("set {kname}"), 2),
+                            _ => (kname.clone(), 0),
+                        };
+                        let line = self.line_of(m.value.span.start);
+                        self.callable.push((
+                            format!("{n}{sep}{label}"),
+                            line,
+                            fid,
+                            format!(
+                                "do classMember (← cellGet (mod[{slot}]!)) {} {} {part}",
+                                m.r#static,
+                                lean_str(&kname)
+                            ),
+                        ));
+                    }
                     let clo = self.closure(fid, m.value.span.start)?;
                     let line = match (&m.key, m.kind) {
                         // A static private method: the class is both the object and the home.
@@ -1322,7 +1682,7 @@ impl<'s> Ctx<'s> {
     fn method_fn(&mut self, m: &MethodDefinition, name: &str) -> R<usize> {
         let f = &m.value;
         if f.generator {
-            return refuse("generator method");
+            return Ok(self.refused_fn(name, f.span.start, f.span.end, "generator method"));
         }
         let body = f.body.as_ref().ok_or("method without a body")?;
         let opts = FnOpts {
@@ -1576,6 +1936,29 @@ impl<'s> Ctx<'s> {
         refuse("super outside a class member")
     }
 
+    /// A function outside the translated subset: an id whose calls are `unsup`, and its report.
+    fn refused_fn(&mut self, name: &str, start: u32, end: u32, why: &str) -> usize {
+        let fid = self.defs.len();
+        self.defs.push(None);
+        let line = self.line_of(start);
+        let lines = (self.line_of(end) + 1).saturating_sub(line).max(1);
+        let hash = fingerprint(&format!("refused: {why}"));
+        if self.fid_hash.len() <= fid {
+            self.fid_hash.resize(fid + 1, String::new());
+        }
+        self.fid_hash[fid] = hash.clone();
+        self.reports.push(FunctionReport {
+            name: name.into(),
+            line,
+            lines,
+            translated: false,
+            reason: Some(why.into()),
+            hash,
+            calls: vec![],
+        });
+        fid
+    }
+
     /// A function expression, declaration, arrow or method.
     #[allow(clippy::too_many_arguments)]
     fn function(
@@ -1603,6 +1986,23 @@ impl<'s> Ctx<'s> {
 
     /// Emit a function definition whose body `body` produces, in a new frame keyed by `start`
     /// (the scope-analysis key). Refusals are recorded, not returned.
+    fn record(&mut self, c: (String, String)) {
+        if let Some(set) = self.calls.last_mut() {
+            set.insert(c);
+        }
+    }
+
+    fn record_slot(&mut self, i: usize) {
+        let c = match self.slot_imports.get(i).cloned().flatten() {
+            Some(imp) => imp,
+            None => (
+                String::new(),
+                self.slot_names.get(i).cloned().unwrap_or_default(),
+            ),
+        };
+        self.record(c);
+    }
+
     fn emit_fn(
         &mut self,
         name: &str,
@@ -1613,6 +2013,7 @@ impl<'s> Ctx<'s> {
     ) -> R<usize> {
         let fid = self.defs.len();
         self.defs.push(None);
+        self.calls.push(BTreeSet::new());
         let info = self.infos.get(&start).cloned().unwrap_or_default();
         // Captured: free names the enclosing function holds (cells or its own captures).
         let mut cap = Vec::new();
@@ -1645,7 +2046,13 @@ impl<'s> Ctx<'s> {
         self.loop_flags = saved_flags;
         self.in_switch = saved_switch;
         self.in_js = saved_js;
-        self.frames.pop();
+        let frame = self.frames.pop().expect("frame");
+        let calls = self.calls.pop().unwrap_or_default();
+        // A nested function's calls are its enclosing function's too.
+        if let Some(parent) = self.calls.last_mut() {
+            parent.extend(calls.iter().cloned());
+        }
+        let calls: Vec<(String, String)> = calls.into_iter().collect();
         let line = self.line_of(start);
         let lines = (self.line_of(end) + 1).saturating_sub(line).max(1);
         let tail = match opts.ctor {
@@ -1655,11 +2062,22 @@ impl<'s> Ctx<'s> {
         };
         let _ = derived;
         let run = if opts.is_async { "asyncRun do" } else { "do" };
+        if self.fid_hash.len() <= fid {
+            self.fid_hash.resize(fid + 1, String::new());
+        }
         match result {
             Ok(text) => {
-                self.defs[fid] = Some(format!(
-                    "def f{fid} (fuel : Nat) (mod : Array Val) (this : Val) (cap : Array Val) (args : Array Val) : JS Val :=\n  let _ := this; let _ := cap\n  match fuel with\n  | 0 => throw .fuel\n  | fuel + 1 => {run}\n    let d : Dispatch := dispatch fuel mod\n    let _ := d\n{text}    return {tail}\n"
+                let def = format!(
+                    "def f{fid} (lk : Link) (this : Val) (cap : Array Val) (args : Array Val) : JS Val :=\n  let _ := this; let _ := cap\n  {run}\n    let d : Dispatch := lk.d\n    let mod := lk.mod\n    let _ := d; let _ := mod\n{text}    return {tail}\n"
+                );
+                let hash = fingerprint(&normalize_lean(
+                    &def,
+                    &self.slot_names,
+                    &frame.cap,
+                    &self.fid_hash,
                 ));
+                self.fid_hash[fid] = hash.clone();
+                self.defs[fid] = Some(def);
                 if !opts.unreported {
                     self.reports.push(FunctionReport {
                         name: name.into(),
@@ -1667,16 +2085,22 @@ impl<'s> Ctx<'s> {
                         lines,
                         translated: true,
                         reason: None,
+                        hash,
+                        calls,
                     });
                 }
             }
             Err(why) => {
+                let hash = fingerprint(&format!("refused: {why}"));
+                self.fid_hash[fid] = hash.clone();
                 self.reports.push(FunctionReport {
                     name: name.into(),
                     line,
                     lines,
                     translated: false,
                     reason: Some(why),
+                    hash,
+                    calls,
                 });
             }
         }
@@ -1776,9 +2200,6 @@ impl<'s> Ctx<'s> {
         let mut fns = Vec::new();
         for s in stmts {
             if let Statement::FunctionDeclaration(f) = s {
-                if f.generator {
-                    return refuse("generator function");
-                }
                 let name = f.id.as_ref().ok_or("function name")?.name.to_string();
                 let b = self.declare(&name);
                 if matches!(b, Binding::Cell) {
@@ -1788,16 +2209,20 @@ impl<'s> Ctx<'s> {
             }
         }
         for (f, name, b) in fns {
-            let body = f.body.as_ref().ok_or("function body")?;
-            let fid = self.function(
-                &name,
-                f.span.start,
-                &f.params,
-                body,
-                0,
-                f.span.end,
-                f.r#async,
-            )?;
+            let fid = if f.generator {
+                self.refused_fn(&name, f.span.start, f.span.end, "generator function")
+            } else {
+                let body = f.body.as_ref().ok_or("function body")?;
+                self.function(
+                    &name,
+                    f.span.start,
+                    &f.params,
+                    body,
+                    0,
+                    f.span.end,
+                    f.r#async,
+                )?
+            };
             let clo = self.closure(fid, f.span.start)?;
             match b {
                 Binding::Cell => {
@@ -1838,18 +2263,28 @@ impl<'s> Ctx<'s> {
                 }
             }
             BindingPattern::ObjectPattern(o) => {
-                if o.rest.is_some() {
-                    return refuse("object rest pattern");
-                }
                 let t = self.fresh("d");
                 let _ = writeln!(out, "{ind}let {t} := {v}");
+                let mut keys = Vec::new();
                 for prop in &o.properties {
                     if prop.computed {
-                        return refuse("computed key in a pattern");
+                        // The key is evaluated once, in order, and excluded from a rest.
+                        let ke = prop.key.as_expression().ok_or("computed key")?;
+                        let k = self.fresh("dk");
+                        let _ = writeln!(out, "{ind}let {k} ← toKey (← {})", self.expr(ke)?);
+                        let get = format!("(← getPropD d {t} {k})");
+                        keys.push(k);
+                        self.bind_pattern(&prop.value, &get, out, ind, mutable)?;
+                        continue;
                     }
                     let key = prop.key.static_name().ok_or("pattern key")?.to_string();
                     let get = format!("(← builtinGetD d {t} {})", lean_str(&key));
+                    keys.push(format!("(Str.ofString {})", lean_str(&key)));
                     self.bind_pattern(&prop.value, &get, out, ind, mutable)?;
+                }
+                if let Some(rest) = &o.rest {
+                    let r = format!("(← objectRest {t} #[{}])", keys.join(", "));
+                    self.bind_pattern(&rest.argument, &r, out, ind, mutable)?;
                 }
             }
             BindingPattern::ArrayPattern(a) => {
@@ -2012,7 +2447,7 @@ impl<'s> Ctx<'s> {
                                     return refuse("const in a for loop head");
                                 }
                                 for d in &v.declarations {
-                                    if self.frames.last().unwrap().info.cells.iter().any(|c| {
+                                    if self.frames.last().unwrap().info.captured.iter().any(|c| {
                                         matches!(&d.id, BindingPattern::BindingIdentifier(id) if id.name == c.as_str())
                                     }) {
                                         return refuse("for-loop variable captured by a closure (per-iteration binding)");
@@ -2043,10 +2478,8 @@ impl<'s> Ctx<'s> {
                 self.frame().scope.pop();
                 r?
             }
+            Statement::ForOfStatement(f) if f.r#await => self.for_await(f, out, ind)?,
             Statement::ForOfStatement(f) => {
-                if f.r#await {
-                    return refuse("for await");
-                }
                 let it = self.expr(&f.right)?;
                 let x = self.fresh("it");
                 let _ = writeln!(out, "{ind}for {x} in (← iterate (← {it})) do");
@@ -2228,6 +2661,60 @@ impl<'s> Ctx<'s> {
         Ok(())
     }
 
+    /// `for await (x of xs)` over a sync iterable (CreateAsyncFromSyncIterator): each step
+    /// awaits the iterator result, which settles after the value's own promise; a throw from the
+    /// body closes the iterator, which awaits once more. Leaving the loop with `break` or
+    /// `return` (another close) is not modelled.
+    fn for_await(&mut self, f: &ForOfStatement, out: &mut String, ind: &str) -> R<()> {
+        if !self.frames.last().is_some_and(|f| f.is_async) {
+            return refuse("for await outside an async function");
+        }
+        if leaves_loop(&f.body) {
+            return refuse("break or return inside for await");
+        }
+        let it = self.expr(&f.right)?;
+        let x = self.fresh("it");
+        let r = self.fresh("ir");
+        let _ = writeln!(out, "{ind}for {x} in (← forAwaitItems (← {it})) do");
+        let inner = format!("{ind}  ");
+        let _ = writeln!(out, "{inner}let {r} ← awaitV (← forAwaitNext {x})");
+        let xv = format!("(← builtinGetD d {r} \"value\")");
+        self.frame().scope.push(BTreeMap::new());
+        self.loop_flags.push(String::new());
+        let res: R<()> = (|| {
+            match &f.left {
+                ForStatementLeft::VariableDeclaration(v) => {
+                    let decl = v.declarations.first().ok_or("for-await binding")?;
+                    self.bind_pattern(
+                        &decl.id,
+                        &xv,
+                        out,
+                        &inner,
+                        v.kind != VariableDeclarationKind::Const,
+                    )?;
+                }
+                _ => return refuse("for-await target"),
+            }
+            let e = self.fresh("fe");
+            let _ = writeln!(out, "{inner}try");
+            let body = self.sub(&f.body, &inner)?;
+            out.push_str(&body);
+            let _ = writeln!(out, "{inner}catch {e} =>");
+            let _ = writeln!(out, "{inner}  match {e} with");
+            let _ = writeln!(
+                out,
+                "{inner}  | .throw {e}v => do discard (awaitV Val.undef); throw (.throw {e}v)"
+            );
+            let _ = writeln!(out, "{inner}  | other => throw other");
+            Ok(())
+        })();
+        self.loop_flags.pop();
+        self.frame().scope.pop();
+        res?;
+        let _ = writeln!(out, "{ind}discard (awaitV (← forAwaitNext Val.undef))");
+        Ok(())
+    }
+
     fn expr_stmt(&mut self, e: &Expression, out: &mut String, ind: &str) -> R<()> {
         match e.without_parentheses() {
             Expression::CallExpression(c) if matches!(c.callee, Expression::Super(_)) => {
@@ -2235,69 +2722,22 @@ impl<'s> Ctx<'s> {
                 self.super_call(&args, out, ind)?;
             }
             Expression::AssignmentExpression(a) => {
-                let v = self.assign_value(a)?;
-                match &a.left {
-                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                        let w = self.write_name(&id.name, &format!("(← {v})"))?;
-                        let _ = writeln!(out, "{ind}{w}");
+                let (lines, _) = self.assignment(a, false)?;
+                for l in lines {
+                    for part in l.split('\n') {
+                        let _ = writeln!(out, "{ind}{part}");
                     }
-                    AssignmentTarget::StaticMemberExpression(m) => {
-                        let o = self.expr(&m.object)?;
-                        let _ = writeln!(
-                            out,
-                            "{ind}putVD d (← {o}) {} (← {v})",
-                            js_str(&m.property.name)
-                        );
-                    }
-                    AssignmentTarget::ComputedMemberExpression(m) => {
-                        let o = self.expr(&m.object)?;
-                        let k = self.expr(&m.expression)?;
-                        let _ = writeln!(out, "{ind}putVD d (← {o}) (← {k}) (← {v})");
-                    }
-                    AssignmentTarget::PrivateFieldExpression(m) => {
-                        let o = self.expr(&m.object)?;
-                        let name = self.private_name(&m.field.name)?;
-                        let home = self.read_home()?;
-                        let _ = writeln!(out, "{ind}privSet (← {o}) (← {home}) {name} (← {v})");
-                    }
-                    _ => return refuse("destructuring assignment"),
+                }
+            }
+            Expression::SequenceExpression(seq) => {
+                for x in &seq.expressions {
+                    self.expr_stmt(x, out, ind)?;
                 }
             }
             Expression::UpdateExpression(u) => {
-                let op = if u.operator == UpdateOperator::Increment {
-                    "add"
-                } else {
-                    "sub"
-                };
-                match &u.argument {
-                    SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
-                        let cur = self.read_name(&id.name)?;
-                        let w = self
-                            .write_name(&id.name, &format!("(← {op} (← {cur}) (Val.num 1.0))"))?;
-                        let _ = writeln!(out, "{ind}{w}");
-                    }
-                    SimpleAssignmentTarget::StaticMemberExpression(m) => {
-                        let o = self.expr(&m.object)?;
-                        let t = self.fresh("u");
-                        let k = js_str(&m.property.name);
-                        let _ = writeln!(out, "{ind}let {t} ← {o}");
-                        let _ = writeln!(
-                            out,
-                            "{ind}putVD d {t} {k} (← {op} (← getVD d {t} {k}) (Val.num 1.0))"
-                        );
-                    }
-                    SimpleAssignmentTarget::PrivateFieldExpression(m) => {
-                        let o = self.expr(&m.object)?;
-                        let name = self.private_name(&m.field.name)?;
-                        let home = self.read_home()?;
-                        let t = self.fresh("u");
-                        let _ = writeln!(out, "{ind}let {t} ← {o}");
-                        let _ = writeln!(
-                            out,
-                            "{ind}privSet {t} (← {home}) {name} (← {op} (← privGet {t} (← {home}) {name}) (Val.num 1.0))"
-                        );
-                    }
-                    _ => return refuse("update target"),
+                let (lines, _) = self.update(u, false)?;
+                for l in lines {
+                    let _ = writeln!(out, "{ind}{l}");
                 }
             }
             other => {
@@ -2367,6 +2807,9 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
             init_translated: false,
             init_reason: None,
             parse_error: Some(format!("{} parse errors", parsed.errors.len())),
+            link: ModuleLink::default(),
+            init_hash: String::new(),
+            init_calls: vec![],
         };
     }
     let program = parsed.program;
@@ -2374,14 +2817,15 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
     // Scope analysis of the whole module (the module acts as the outermost function).
     let mut top = Collector::default();
     top.visit_program(&program);
+    // Names the module reads anywhere (as values; type positions are not visited).
+    let referenced: BTreeSet<String> = top.used.union(&top.child_free).cloned().collect();
     let (top_info, infos) = top.finish();
 
     let mut cx = Ctx {
         src: source,
+        path: path.to_string(),
         infos,
         module_vars: BTreeMap::new(),
-        module_fns: BTreeMap::new(),
-        imports: BTreeMap::new(),
         defs: vec![],
         reports: vec![],
         pending: vec![],
@@ -2392,89 +2836,187 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         class_privs: vec![],
         in_js: false,
         precreated: BTreeSet::new(),
+        own_slots: 0,
+        slot_names: vec![],
+        slot_imports: vec![],
+        fid_hash: vec![],
+        calls: vec![BTreeSet::new()],
+        callable: vec![],
+        module_class: None,
     };
     let _ = &cx.pending;
 
-    // Module bindings: imports, top-level function declarations (closures with fixed ids, ids
-    // assigned in order before translation so forward references work), and variables (cells).
+    // Module bindings (ECMA-262 §16.2.1.6.4 InitializeEnvironment): own slots for variables,
+    // classes, function declarations and the default export, then one slot per import.
+    // Function declarations get their ids first so forward references work.
+    let mut own: Vec<(String, bool)> = vec![];
+    let add_own = |own: &mut Vec<(String, bool)>, name: String, tdz: bool| {
+        if !own.iter().any(|(n, _)| *n == name) {
+            own.push((name, tdz));
+        }
+    };
+    let mut link = ModuleLink::default();
+    let request = |link: &mut ModuleLink, spec: &str| {
+        if !link.requests.iter().any(|r| r == spec) {
+            link.requests.push(spec.to_string());
+        }
+    };
+    // (exported name, local binding name)
     let mut exports: Vec<(String, String)> = vec![];
-    let mut top_fns: Vec<&Function> = vec![];
+    let mut top_fns: Vec<(String, &Function)> = vec![];
     let mut top_stmts: Vec<&Statement> = vec![];
     for s in &program.body {
         match s {
             Statement::ImportDeclaration(i) => {
-                if let Some(specs) = &i.specifiers {
-                    for sp in specs {
-                        let (local, imported) = match sp {
-                            ImportDeclarationSpecifier::ImportSpecifier(x) => {
-                                (x.local.name.to_string(), x.imported.name().to_string())
+                if i.import_kind.is_type() {
+                    continue;
+                }
+                let spec = i.source.value.to_string();
+                let mut entries = vec![];
+                for sp in i.specifiers.iter().flatten() {
+                    let (local, imported) = match sp {
+                        ImportDeclarationSpecifier::ImportSpecifier(x) => {
+                            if x.import_kind.is_type() {
+                                continue;
                             }
-                            ImportDeclarationSpecifier::ImportDefaultSpecifier(x) => {
-                                (x.local.name.to_string(), "default".into())
-                            }
-                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => {
-                                (x.local.name.to_string(), "*".into())
-                            }
-                        };
-                        let _ = imported;
-                        cx.imports.insert(local, i.source.value.to_string());
-                    }
+                            (x.local.name.to_string(), x.imported.name().to_string())
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(x) => {
+                            (x.local.name.to_string(), "default".into())
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => {
+                            (x.local.name.to_string(), "*".into())
+                        }
+                    };
+                    let used = referenced.contains(&local);
+                    entries.push(ImportEntry {
+                        specifier: spec.clone(),
+                        imported,
+                        local,
+                        used,
+                    });
+                }
+                // A side-effect import, or one with an import read as a value, is requested.
+                if i.specifiers.as_ref().is_none_or(|sp| sp.is_empty())
+                    || entries.iter().any(|e| e.used)
+                {
+                    request(&mut link, &spec);
+                }
+                link.imports.extend(entries);
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    add_own(&mut own, id.name.to_string(), false);
+                    top_fns.push((id.name.to_string(), f));
                 }
             }
-            Statement::FunctionDeclaration(f) => top_fns.push(f),
-            Statement::ExportNamedDeclaration(e) => match &e.declaration {
-                Some(Declaration::FunctionDeclaration(f)) => {
-                    top_fns.push(f);
-                    if let Some(id) = &f.id {
-                        exports.push((id.name.to_string(), id.name.to_string()));
-                    }
+            Statement::ExportNamedDeclaration(e) => {
+                if e.export_kind.is_type() {
+                    continue;
                 }
-                Some(Declaration::VariableDeclaration(v)) => {
-                    for d in &v.declarations {
-                        if let BindingPattern::BindingIdentifier(id) = &d.id {
+                if let Some(src) = &e.source {
+                    // `export { a as b } from "m"`: an import binding no local name reaches.
+                    let spec = src.value.to_string();
+                    request(&mut link, &spec);
+                    for sp in &e.specifiers {
+                        if sp.export_kind.is_type() {
+                            continue;
+                        }
+                        let exported = sp.exported.name().to_string();
+                        let local = format!("%re:{exported}");
+                        link.imports.push(ImportEntry {
+                            specifier: spec.clone(),
+                            imported: sp.local.name().to_string(),
+                            local: local.clone(),
+                            used: true,
+                        });
+                        exports.push((exported, local));
+                    }
+                    continue;
+                }
+                match &e.declaration {
+                    Some(Declaration::FunctionDeclaration(f)) => {
+                        if let Some(id) = &f.id {
+                            add_own(&mut own, id.name.to_string(), false);
+                            top_fns.push((id.name.to_string(), f));
                             exports.push((id.name.to_string(), id.name.to_string()));
                         }
                     }
-                    top_stmts.push(s);
-                }
-                Some(Declaration::ClassDeclaration(c)) => {
-                    if let Some(id) = &c.id {
-                        exports.push((id.name.to_string(), id.name.to_string()));
+                    Some(Declaration::VariableDeclaration(v)) => {
+                        let mut names = vec![];
+                        for d in &v.declarations {
+                            collect_binding_names(&d.id, &mut names);
+                        }
+                        for n in names {
+                            exports.push((n.clone(), n));
+                        }
+                        top_stmts.push(s);
                     }
-                    top_stmts.push(s);
-                }
-                Some(_) => top_stmts.push(s),
-                None => {
-                    for sp in &e.specifiers {
-                        exports.push((sp.exported.name().to_string(), sp.local.name().to_string()));
+                    Some(Declaration::ClassDeclaration(c)) => {
+                        if let Some(id) = &c.id {
+                            exports.push((id.name.to_string(), id.name.to_string()));
+                        }
+                        top_stmts.push(s);
+                    }
+                    Some(_) => top_stmts.push(s),
+                    None => {
+                        for sp in &e.specifiers {
+                            if sp.export_kind.is_type() {
+                                continue;
+                            }
+                            exports.push((
+                                sp.exported.name().to_string(),
+                                sp.local.name().to_string(),
+                            ));
+                        }
                     }
                 }
-            },
+            }
+            Statement::ExportAllDeclaration(e) => {
+                if e.export_kind.is_type() {
+                    continue;
+                }
+                let spec = e.source.value.to_string();
+                request(&mut link, &spec);
+                match &e.exported {
+                    Some(name) => {
+                        let exported = name.name().to_string();
+                        let local = format!("%re:{exported}");
+                        link.imports.push(ImportEntry {
+                            specifier: spec,
+                            imported: "*".into(),
+                            local: local.clone(),
+                            used: true,
+                        });
+                        exports.push((exported, local));
+                    }
+                    None => link.star_exports.push(spec),
+                }
+            }
             Statement::ExportDefaultDeclaration(e) => match &e.declaration {
                 ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                    top_fns.push(f);
-                    if let Some(id) = &f.id {
-                        exports.push(("default".into(), id.name.to_string()));
-                    }
+                    let name =
+                        f.id.as_ref()
+                            .map(|i| i.name.to_string())
+                            .unwrap_or_else(|| "%default".into());
+                    add_own(&mut own, name.clone(), false);
+                    top_fns.push((name.clone(), f));
+                    exports.push(("default".into(), name));
                 }
                 ExportDefaultDeclarationKind::ClassDeclaration(c) => {
                     exports.push(("default".into(), class_binding_name(c)));
                     top_stmts.push(s);
                 }
-                _ => top_stmts.push(s),
+                _ => {
+                    add_own(&mut own, "%default".into(), true);
+                    exports.push(("default".into(), "%default".into()));
+                    top_stmts.push(s);
+                }
             },
             other => top_stmts.push(other),
         }
     }
-    // Reserve ids for top-level functions, in order.
-    for f in &top_fns {
-        if let Some(id) = &f.id {
-            let fid = cx.defs.len();
-            cx.defs.push(None);
-            cx.module_fns.insert(id.name.to_string(), fid);
-        }
-    }
-    // Module variables.
+    // Variables and classes.
     for s in &top_stmts {
         let class = match s {
             Statement::ClassDeclaration(c) => Some(c),
@@ -2489,8 +3031,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
             _ => None,
         };
         if let Some(c) = class {
-            let i = cx.module_vars.len();
-            cx.module_vars.entry(class_binding_name(c)).or_insert(i);
+            add_own(&mut own, class_binding_name(c), true);
         }
         let decl = match s {
             Statement::VariableDeclaration(v) => Some(v),
@@ -2501,25 +3042,59 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
             _ => None,
         };
         if let Some(v) = decl {
+            let tdz = v.kind != VariableDeclarationKind::Var;
             for d in &v.declarations {
                 let mut names = vec![];
                 collect_binding_names(&d.id, &mut names);
                 for n in names {
-                    let i = cx.module_vars.len();
-                    cx.module_vars.entry(n).or_insert(i);
+                    add_own(&mut own, n, tdz);
                 }
             }
         }
     }
+    for (i, (n, _)) in own.iter().enumerate() {
+        cx.module_vars.insert(n.clone(), i);
+    }
+    cx.own_slots = own.len();
+    link.own_slots = own.len();
+    for (i, imp) in link.imports.iter().enumerate() {
+        cx.module_vars.insert(imp.local.clone(), own.len() + i);
+    }
+    cx.slot_names = own.iter().map(|(n, _)| n.clone()).collect();
+    cx.slot_imports = vec![None; own.len()];
+    for imp in &link.imports {
+        cx.slot_names.push(imp.local.clone());
+        cx.slot_imports
+            .push(Some((imp.specifier.clone(), imp.imported.clone())));
+    }
+    for (exported, local) in &exports {
+        if let Some(slot) = cx.module_vars.get(local) {
+            link.exports.push((exported.clone(), *slot));
+        }
+    }
+    // Reserve ids for top-level functions, in order.
+    let mut top_fids = vec![];
+    for _ in &top_fns {
+        top_fids.push(cx.defs.len());
+        cx.defs.push(None);
+        cx.fid_hash.push(String::new());
+    }
 
     // Translate top-level functions into their reserved ids.
-    for f in &top_fns {
-        let Some(id) = &f.id else { continue };
-        let name = id.name.to_string();
-        let fid = cx.module_fns[&name];
+    let mut instantiate = String::new();
+    for ((name, f), fid) in top_fns.iter().zip(&top_fids) {
+        let name = name.clone();
+        let fid = *fid;
+        let slot = cx.module_vars[&name];
+        let _ = writeln!(
+            instantiate,
+            "    cellSet (mod[{slot}]!) (← newClosure (lk.base + {fid}) #[])"
+        );
         let start = f.span.start;
         let line = cx.line_of(start);
         let lines = cx.line_of(f.span.end) - line + 1;
+        cx.callable
+            .push((name.clone(), line, fid, format!("cellGet (mod[{slot}]!)")));
         if f.generator {
             cx.reports.push(FunctionReport {
                 name,
@@ -2527,6 +3102,8 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
                 lines,
                 translated: false,
                 reason: Some("generator function".into()),
+                hash: fingerprint("refused: generator function"),
+                calls: vec![],
             });
             continue;
         }
@@ -2541,10 +3118,12 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
             cx.defs[fid] =
                 Some(text.replacen(&format!("def f{tmp_fid} "), &format!("def f{fid} "), 1));
         }
+        cx.fid_hash[fid] = cx.fid_hash[tmp_fid].clone();
     }
+    // The module's own calls are those of its top-level code (functions were reported).
+    cx.calls = vec![BTreeSet::new()];
 
-    // Module initialisation: the top-level statements in order, as function `init`.
-    let init_start = cx.defs.len();
+    // Module evaluation: the top-level statements in order, as `body`.
     cx.frames.push(Frame {
         info: top_info,
         cap: vec![],
@@ -2567,7 +3146,15 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
                     Some(Declaration::ClassDeclaration(c)) => {
                         cx.class_decl(c, &mut init_body, "    ")?
                     }
-                    _ => {}
+                    Some(other) => {
+                        if !other.is_typescript_syntax() {
+                            return refuse("export declaration");
+                        }
+                        if let Declaration::TSEnumDeclaration(_) = other {
+                            return refuse("enum");
+                        }
+                    }
+                    None => {}
                 },
                 Statement::ClassDeclaration(c) => cx.class_decl(c, &mut init_body, "    ")?,
                 Statement::ExportDefaultDeclaration(e) => {
@@ -2575,8 +3162,12 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
                         cx.class_decl(c, &mut init_body, "    ")?;
                     } else if let Some(x) = e.declaration.as_expression() {
                         let v = cx.expr(x)?;
-                        let _ = writeln!(init_body, "    discard {v}");
-                    } else {
+                        let slot = cx.module_vars["%default"];
+                        let _ = writeln!(init_body, "    cellSet (mod[{slot}]!) (← {v})");
+                    } else if !matches!(
+                        e.declaration,
+                        ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+                    ) {
                         return refuse("default export");
                     }
                 }
@@ -2586,7 +3177,13 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         Ok(())
     })();
     cx.frames.pop();
-    let _ = init_start;
+    link.functions = cx.defs.len();
+    let init_hash = fingerprint(&match &init_result {
+        Ok(()) => normalize_lean(&init_body, &cx.slot_names, &[], &cx.fid_hash),
+        Err(why) => format!("refused: {why}"),
+    });
+    let init_calls: Vec<(String, String)> =
+        cx.calls.pop().unwrap_or_default().into_iter().collect();
 
     // Assemble the Lean module.
     let mut lean = String::new();
@@ -2600,51 +3197,92 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
     );
     let _ = writeln!(lean, "namespace {module_name}\n");
     let _ = writeln!(lean, "def loopBound : Nat := 1000000\n");
-    let _ = writeln!(lean, "mutual\n");
     for d in cx.defs.iter().flatten() {
         let _ = writeln!(lean, "{d}");
     }
     let _ = writeln!(
         lean,
-        "def dispatch (fuel : Nat) (mod : Array Val) (fid : Nat) (this : Val) (cap : Array Val) (args : Array Val) : JS Val :=\n  match fuel with\n  | 0 => throw .fuel\n  | fuel + 1 =>\n    match fid with"
+        "/-- The module's functions by id. -/\ndef dispatchL (lk : Link) (fid : Nat) (this : Val) (cap : Array Val) (args : Array Val) : JS Val :=\n  match fid with"
     );
     for (i, d) in cx.defs.iter().enumerate() {
         if d.is_some() {
-            let _ = writeln!(lean, "    | {i} => f{i} fuel mod this cap args");
+            let _ = writeln!(lean, "  | {i} => f{i} lk this cap args");
         }
     }
-    let _ = writeln!(lean, "    | _ => unsup \"untranslated function\"\n\nend\n");
-    let nvars = cx.module_vars.len();
+    let _ = writeln!(lean, "  | _ => unsup \"untranslated function\"\n");
+    let _ = writeln!(
+        lean,
+        "/-- The module run on its own: its functions call each other with one unit of fuel per call. -/\ndef localDispatch : Nat → Array Val → Dispatch\n  | 0, _ => fun _ _ _ _ => throw .fuel\n  | fuel + 1, mod => fun fid this cap args => dispatchL ⟨localDispatch fuel mod, mod, 0⟩ fid this cap args\n\ndef dispatch (fuel : Nat) (mod : Array Val) : Dispatch := localDispatch fuel mod\n"
+    );
+    let tdz: Vec<&str> = own
+        .iter()
+        .map(|(_, t)| if *t { "true" } else { "false" })
+        .collect();
+    let _ = writeln!(
+        lean,
+        "/-- Own slots that start in the temporal dead zone (`let`, `const`, `class`). -/\ndef tdz : Array Bool := #[{}]\n",
+        tdz.join(", ")
+    );
+    let names: Vec<String> = link
+        .imports
+        .iter()
+        .map(|i| lean_str(&format!("{}#{}", i.specifier, i.local)))
+        .collect();
+    let _ = writeln!(
+        lean,
+        "/-- Import slots, as untranslated values when the module runs on its own. -/\ndef importNames : Array String := #[{}]\n",
+        names.join(", ")
+    );
+    let _ = writeln!(
+        lean,
+        "/-- Function declarations are initialised before any module code runs. -/\ndef instantiate (lk : Link) : JS Unit := do\n    let mod := lk.mod\n    let _ := mod\n{instantiate}    pure ()\n"
+    );
     match &init_result {
         Ok(()) => {
             let _ = writeln!(
                 lean,
-                "/-- Runs the module's top-level code; returns its variables' cells. -/\ndef init (fuel : Nat) : JS (Array Val) := do\n    let mut mod : Array Val := #[]\n    for _ in [0:{nvars}] do mod := mod.push (← cellNew Val.undef)\n    let d : Dispatch := dispatch fuel mod\n    let _ := d\n    let this := Val.undef\n    let _ := this\n    let cap : Array Val := #[]\n    let _ := cap\n{init_body}    return mod\n"
+                "/-- The module's top-level code. -/\ndef body (lk : Link) : JS Unit := do\n    let d : Dispatch := lk.d\n    let mod := lk.mod\n    let this := Val.undef\n    let cap : Array Val := #[]\n    let _ := d; let _ := mod; let _ := this; let _ := cap\n{init_body}    pure ()\n"
             );
         }
         Err(why) => {
             let _ = writeln!(
                 lean,
-                "-- Module initialisation outside the translated subset: {why}\ndef init (_fuel : Nat) : JS (Array Val) := unsup {}\n",
+                "-- Module code outside the translated subset: {why}\ndef body (_lk : Link) : JS Unit := unsup {}\n",
                 lean_str(why)
             );
         }
     }
     let _ = writeln!(
         lean,
-        "/-- Exported names and the module function ids or variable slots they denote. -/"
+        "/-- The module run on its own: cells, function declarations, top-level code. -/\ndef init (fuel : Nat) : JS (Array Val) := do\n  let mod ← standaloneCells tdz importNames\n  let lk : Link := ⟨localDispatch fuel mod, mod, 0⟩\n  instantiate lk\n  body lk\n  return mod\n"
     );
-    let mut ex = Vec::new();
-    for (exported, local) in &exports {
-        if let Some(fid) = cx.module_fns.get(local) {
-            ex.push(format!("({}, .inl {fid})", lean_str(exported)));
-        } else if let Some(i) = cx.module_vars.get(local) {
-            ex.push(format!("({}, .inr {i})", lean_str(exported)));
-        }
-    }
+    cx.callable.sort_by_key(|c| c.2);
+    let table: Vec<String> = cx
+        .callable
+        .iter()
+        .map(|(n, line, fid, _)| format!("({}, {line}, {fid})", lean_str(n)))
+        .collect();
     let _ = writeln!(
         lean,
-        "def exports : List (String × (Nat ⊕ Nat)) := [{}]\n",
+        "/-- Module-level functions callable on their own: (name as value capture records it, line,\nfunction id). Get one with `functionValue` once the module ran (`init`, or a linked program's\n`evaluate`); `C#constructor` is the class itself, to construct. -/\ndef functions : List (String × Nat × Nat) := [{}]\n",
+        table.join(", ")
+    );
+    let _ = writeln!(
+        lean,
+        "/-- The function value of a `functions` entry, read from the module's cells. -/\ndef functionValue (mod : Array Val) (fid : Nat) : JS Val :=\n  match fid with"
+    );
+    for (_, _, fid, term) in &cx.callable {
+        let _ = writeln!(lean, "  | {fid} => {term}");
+    }
+    let _ = writeln!(lean, "  | _ => unsup \"not a module-level function\"\n");
+    let ex: Vec<String> = link
+        .exports
+        .iter()
+        .map(|(n, slot)| format!("({}, .inr {slot})", lean_str(n)))
+        .collect();
+    let _ = writeln!(
+        lean,
+        "/-- Exported names and the slots they denote. -/\ndef exports : List (String × (Nat ⊕ Nat)) := [{}]\n",
         ex.join(", ")
     );
     let _ = writeln!(lean, "end {module_name}");
@@ -2655,17 +3293,124 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         init_translated: init_result.is_ok(),
         init_reason: init_result.err(),
         parse_error: None,
+        link,
+        init_hash,
+        init_calls,
     }
+}
+
+/// FNV-1a, 64 bits, as 16 hex digits: a stable fingerprint (not a security hash).
+fn fingerprint(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Generated Lean with what changes when unrelated code moves taken out: the function's id,
+/// temporaries (renumbered in order of appearance), module slots and captured cells (by name),
+/// nested functions (by fingerprint).
+fn normalize_lean(text: &str, slots: &[String], caps: &[String], fid_hash: &[String]) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut temps: HashMap<String, usize> = HashMap::new();
+    let mut i = 0;
+    let digits = |from: usize| -> (usize, usize) {
+        let mut j = from;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        (text[from..j].parse().unwrap_or(0), j)
+    };
+    let ident_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    if let Some(rest) = text.strip_prefix("def f") {
+        let (_, j) = digits(5);
+        if j > 5 && rest.as_bytes().get(j - 5) == Some(&b' ') {
+            out.push_str("def _");
+            i = j;
+        }
+    }
+    while i < b.len() {
+        let at = &text[i..];
+        if at.starts_with("(lk.base + ") {
+            let (n, j) = digits(i + 11);
+            if j > i + 11 && b.get(j) == Some(&b')') {
+                let _ = write!(out, "(fn:{})", fid_hash.get(n).map_or("?", String::as_str));
+                i = j + 1;
+                continue;
+            }
+        }
+        let mut moved = false;
+        for (pre, names) in [("mod[", slots), ("cap[", caps)] {
+            if at.starts_with(pre) {
+                let (n, j) = digits(i + 4);
+                if j > i + 4 && text[j..].starts_with("]!") {
+                    let _ = write!(out, "{pre}{}]", names.get(n).map_or("?", String::as_str));
+                    i = j + 2;
+                    moved = true;
+                    break;
+                }
+            }
+        }
+        if moved {
+            continue;
+        }
+        if at.starts_with("t_") && (i == 0 || !ident_char(b[i - 1])) {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let (_, k) = digits(j);
+            if k > j {
+                // A temporary and names derived from it (`t_e24v`) share its number.
+                let key = text[i..k].to_string();
+                let next = temps.len();
+                let n = *temps.entry(key).or_insert(next);
+                let _ = write!(out, "{}#{n}", &text[i..j]);
+                i = k;
+                continue;
+            }
+        }
+        let c = text[i..].chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 impl Ctx<'_> {
     fn module_decl(&mut self, v: &VariableDeclaration, out: &mut String) -> R<()> {
         for d in &v.declarations {
+            // `const f = (…) => …` / `= function …`: a callable module-level function.
+            let fn_init = match (&d.id, d.init.as_ref().map(|e| e.without_parentheses())) {
+                (
+                    BindingPattern::BindingIdentifier(id),
+                    Some(
+                        e @ (Expression::ArrowFunctionExpression(_)
+                        | Expression::FunctionExpression(_)),
+                    ),
+                ) => Some((id.name.to_string(), e.span().start, self.defs.len())),
+                _ => None,
+            };
             let val = match &d.init {
                 Some(e) => format!("(← {})", self.expr(e)?),
                 None => "Val.undef".into(),
             };
             self.bind_module(&d.id, &val, out)?;
+            if let Some((name, start, fid)) = fn_init {
+                // Its report (the last one made, after any functions inside it) by its binding.
+                if let Some(r) = self.reports.last_mut()
+                    && r.name.starts_with("t_")
+                {
+                    r.name = name.clone();
+                }
+                let slot = self.module_vars[&name];
+                let line = self.line_of(start);
+                self.callable
+                    .push((name, line, fid, format!("cellGet (mod[{slot}]!)")));
+            }
         }
         Ok(())
     }
@@ -2712,5 +3457,457 @@ fn collect_binding_names(p: &BindingPattern, out: &mut Vec<String>) {
             }
         }
         BindingPattern::AssignmentPattern(ap) => collect_binding_names(&ap.left, out),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Linking: a project's modules as one program (ECMA-262 §16.2.1.5–16.2.1.6)
+
+/// A translated module, as the linker sees it.
+pub struct LinkInput {
+    /// Path relative to the project root (`src/lib/a.ts`), as specifiers resolve against it.
+    pub path: String,
+    /// Its Lean namespace.
+    pub module: String,
+    pub link: ModuleLink,
+}
+
+/// The linked program and what linking found.
+pub struct LinkedProgram {
+    pub lean: String,
+    /// Evaluation order when every module is evaluated in path order (indices into the inputs).
+    pub order: Vec<usize>,
+    /// Imports bound to another module's cell or namespace.
+    pub linked_imports: usize,
+    /// Imports left untranslated (packages, `node:`, unresolved files).
+    pub external_imports: usize,
+    /// `<module>: <specifier>#<name>` imports that name nothing the target exports.
+    pub unresolved: Vec<String>,
+}
+
+/// The file a relative specifier names among the inputs (TypeScript NodeNext: `./a.js` is
+/// `./a.ts`); `None` for packages and `node:` modules.
+fn resolve_specifier(from: &str, spec: &str, index: &HashMap<String, usize>) -> Option<usize> {
+    if !(spec.starts_with("./") || spec.starts_with("../")) {
+        return None;
+    }
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for seg in spec.split('/') {
+        match seg {
+            "." | "" => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    let p = parts.join("/");
+    let mut cands = vec![p.clone()];
+    for (js, ts) in [
+        (".js", ".ts"),
+        (".js", ".tsx"),
+        (".mjs", ".mts"),
+        (".cjs", ".cts"),
+        (".jsx", ".tsx"),
+    ] {
+        if let Some(stem) = p.strip_suffix(js) {
+            cands.push(format!("{stem}{ts}"));
+        }
+    }
+    for ext in [
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".js",
+        ".mjs",
+        "/index.ts",
+        "/index.js",
+    ] {
+        cands.push(format!("{p}{ext}"));
+    }
+    cands.iter().find_map(|c| index.get(c).copied())
+}
+
+/// The module a specifier written in `from` names among `paths` (relative specifiers only), as
+/// the linker resolves it: for reading the call graph (`FunctionReport::calls`) across modules.
+pub fn resolve_module<'p>(from: &str, spec: &str, paths: &'p [String]) -> Option<&'p str> {
+    let index: HashMap<String, usize> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.clone(), i))
+        .collect();
+    resolve_specifier(from, spec, &index).map(|i| paths[i].as_str())
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Res {
+    /// Module `k`'s slot `s` (its namespace has slot `ns_slot(k)`).
+    Cell(usize, usize),
+    Ambiguous,
+}
+
+struct Linker<'a> {
+    mods: &'a [LinkInput],
+    index: HashMap<String, usize>,
+}
+
+impl Linker<'_> {
+    fn target(&self, m: usize, spec: &str) -> Option<usize> {
+        resolve_specifier(&self.mods[m].path, spec, &self.index)
+    }
+
+    /// The slot after a module's own and import slots: its namespace object's cell.
+    fn ns_slot(&self, k: usize) -> usize {
+        self.mods[k].link.own_slots + self.mods[k].link.imports.len()
+    }
+
+    /// What import slot `i` of module `m` is bound to; `None` if the target lacks the name.
+    fn resolve_import(
+        &self,
+        m: usize,
+        i: usize,
+        seen: &mut BTreeSet<(usize, String)>,
+    ) -> Option<Res> {
+        let imp = &self.mods[m].link.imports[i];
+        let own = self.mods[m].link.own_slots;
+        match self.target(m, &imp.specifier) {
+            None => Some(Res::Cell(m, own + i)),
+            Some(k) if imp.imported == "*" => Some(Res::Cell(k, self.ns_slot(k))),
+            Some(k) => self.resolve_export(k, &imp.imported, seen),
+        }
+    }
+
+    /// ResolveExport: own and indirect exports first, then `export *` (never `default`); two
+    /// different star bindings make the name ambiguous.
+    fn resolve_export(
+        &self,
+        m: usize,
+        name: &str,
+        seen: &mut BTreeSet<(usize, String)>,
+    ) -> Option<Res> {
+        if !seen.insert((m, name.to_string())) {
+            return None;
+        }
+        let link = &self.mods[m].link;
+        if let Some((_, slot)) = link.exports.iter().find(|(n, _)| n == name) {
+            return if *slot < link.own_slots {
+                Some(Res::Cell(m, *slot))
+            } else {
+                self.resolve_import(m, slot - link.own_slots, seen)
+            };
+        }
+        if name == "default" {
+            return None;
+        }
+        let mut found: Option<Res> = None;
+        for spec in &link.star_exports {
+            let Some(k) = self.target(m, spec) else {
+                continue;
+            };
+            match self.resolve_export(k, name, &mut seen.clone()) {
+                Some(Res::Ambiguous) => return Some(Res::Ambiguous),
+                Some(r) => match &found {
+                    Some(f) if *f != r => return Some(Res::Ambiguous),
+                    _ => found = Some(r),
+                },
+                None => {}
+            }
+        }
+        found
+    }
+
+    /// GetExportedNames.
+    fn export_names(&self, m: usize, seen: &mut BTreeSet<usize>) -> Vec<String> {
+        if !seen.insert(m) {
+            return vec![];
+        }
+        let link = &self.mods[m].link;
+        let mut names: Vec<String> = link.exports.iter().map(|(n, _)| n.clone()).collect();
+        for spec in &link.star_exports {
+            let Some(k) = self.target(m, spec) else {
+                continue;
+            };
+            for n in self.export_names(k, seen) {
+                if n != "default" && !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        names
+    }
+
+    /// Exported names and the cells they resolve to (ambiguous and unresolvable names dropped).
+    fn export_table(&self, m: usize) -> Vec<(String, usize, usize)> {
+        let mut out = vec![];
+        for n in self.export_names(m, &mut BTreeSet::new()) {
+            if let Some(Res::Cell(k, s)) = self.resolve_export(m, &n, &mut BTreeSet::new()) {
+                out.push((n, k, s));
+            }
+        }
+        out
+    }
+}
+
+/// Link translated modules into one program, namespace `ns`, importing each module as
+/// `<import_prefix>.<module>`. Each module keeps its own cells; an import slot is the exporter's
+/// cell (a live binding, in its dead zone until the exporter's declaration runs), a namespace
+/// import a namespace object over the exporter's cells, and an import of a package stays an
+/// untranslated value. Closures hold program-wide function ids (`base + fid`), and one dispatch
+/// over all modules spends one unit of fuel per call.
+pub fn link_program(ns: &str, import_prefix: &str, mods: &[LinkInput]) -> LinkedProgram {
+    let index: HashMap<String, usize> = mods
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.path.clone(), i))
+        .collect();
+    let lk = Linker { mods, index };
+    let mut bases = vec![];
+    let mut next = 0;
+    for m in mods {
+        bases.push(next);
+        next += m.link.functions;
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "-- Generated by supercov-lean: the linked program. Do not edit.\nimport JsLean"
+    );
+    for m in mods {
+        let _ = writeln!(out, "import {import_prefix}.{}", m.module);
+    }
+    let _ = writeln!(
+        out,
+        "open JsLean\n\nset_option maxRecDepth 8192\n\nnamespace {ns}\n"
+    );
+    // The dispatch over all modules, by program-wide function id.
+    fn tree(out: &mut String, mods: &[LinkInput], bases: &[usize], ids: &[usize], ind: &str) {
+        match ids {
+            [] => {
+                let _ = writeln!(out, "{ind}unsup \"untranslated function\"");
+            }
+            [k] => {
+                let b = bases[*k];
+                let _ = writeln!(
+                    out,
+                    "{ind}{}.dispatchL ⟨progDispatch fuel, mods[{k}]!, {b}⟩ (gfid - {b}) this cap args",
+                    mods[*k].module
+                );
+            }
+            _ => {
+                let mid = ids.len() / 2;
+                let _ = writeln!(out, "{ind}if gfid < {} then", bases[ids[mid]]);
+                tree(out, mods, bases, &ids[..mid], &format!("{ind}  "));
+                let _ = writeln!(out, "{ind}else");
+                tree(out, mods, bases, &ids[mid..], &format!("{ind}  "));
+            }
+        }
+    }
+    let with_fns: Vec<usize> = (0..mods.len())
+        .filter(|&k| mods[k].link.functions > 0)
+        .collect();
+    let _ = writeln!(
+        out,
+        "/-- Every module's functions by program-wide id; one unit of fuel per call. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    let mods := (← get).modules"
+    );
+    tree(&mut out, mods, &bases, &with_fns, "    ");
+    // Instantiation, as data for `linkModules`: own cells, namespaces, bound imports.
+    let mut linked = 0;
+    let mut external = 0;
+    let mut unresolved = vec![];
+    let tdzs: Vec<String> = mods.iter().map(|m| format!("{}.tdz", m.module)).collect();
+    let _ = writeln!(
+        out,
+        "\ndef tdzs : Array (Array Bool) := #[{}]\n",
+        tdzs.join(", ")
+    );
+    let mut nss = vec![];
+    for k in 0..mods.len() {
+        let entries: Vec<String> = lk
+            .export_table(k)
+            .into_iter()
+            .map(|(name, j, s)| format!("({}, {})", lean_str(&name), bound_term(&lk, j, s)))
+            .collect();
+        nss.push(format!("#[{}]", entries.join(", ")));
+    }
+    let _ = writeln!(
+        out,
+        "/-- Per module: its namespace object's entries. -/\ndef namespaces : Array (Array (String × Bound)) := #[\n  {}]\n",
+        nss.join(",\n  ")
+    );
+    let mut binds = vec![];
+    for (k, m) in mods.iter().enumerate() {
+        let mut imps = vec![];
+        for (i, imp) in m.link.imports.iter().enumerate() {
+            if !imp.used {
+                imps.push("Bound.ext \"elided\"".to_string());
+                continue;
+            }
+            match lk.resolve_import(k, i, &mut BTreeSet::new()) {
+                Some(Res::Cell(j, s)) if j == k && s == m.link.own_slots + i => {
+                    external += 1;
+                    imps.push(bound_term(&lk, j, s));
+                }
+                Some(Res::Cell(j, s)) => {
+                    linked += 1;
+                    imps.push(bound_term(&lk, j, s));
+                }
+                _ => {
+                    unresolved.push(format!("{}: {}#{}", m.path, imp.specifier, imp.imported));
+                    imps.push(format!(
+                        "Bound.ext {}",
+                        lean_str(&format!("unresolved:{}#{}", imp.specifier, imp.imported))
+                    ));
+                }
+            }
+        }
+        binds.push(format!("#[{}]", imps.join(", ")));
+    }
+    let _ = writeln!(
+        out,
+        "/-- Per module: what each import slot is bound to. -/\ndef bindings : Array (Array Bound) := #[\n  {}]\n",
+        binds.join(",\n  ")
+    );
+    let _ = writeln!(
+        out,
+        "def instantiateOne (fuel : Nat) (mi : Nat) : JS Unit := do\n  let mods := (← get).modules\n  match mi with"
+    );
+    for (k, m) in mods.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "  | {k} => {}.instantiate ⟨progDispatch fuel, mods[{k}]!, {}⟩",
+            m.module, bases[k]
+        );
+    }
+    let _ = writeln!(out, "  | _ => pure ()\n");
+    // Requests and module bodies.
+    let mut reqs = vec![];
+    for (k, m) in mods.iter().enumerate() {
+        let r: Vec<String> = m
+            .link
+            .requests
+            .iter()
+            .filter_map(|s| lk.target(k, s))
+            .map(|t| t.to_string())
+            .collect();
+        reqs.push(format!("#[{}]", r.join(", ")));
+    }
+    let _ = writeln!(
+        out,
+        "\n/-- Modules each module requests, in source order (translated modules only). -/\ndef requests : Array (Array Nat) := #[{}]\n",
+        reqs.join(", ")
+    );
+    let _ = writeln!(
+        out,
+        "def runBody (fuel : Nat) (mi : Nat) : JS Unit := do\n  let mods := (← get).modules\n  match mi with"
+    );
+    for (k, m) in mods.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "  | {k} => {}.body ⟨progDispatch fuel, mods[{k}]!, {}⟩",
+            m.module, bases[k]
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  | _ => unsup \"no such module\"\n\n/-- Link module `mi` and what it imports (those not linked yet: environments, then function\ndeclarations). -/\ndef link (fuel : Nat) (mi : Nat) : JS Unit := do\n  for k in ← linkModules tdzs bindings namespaces requests mi do instantiateOne fuel k\n\n/-- Link and evaluate module `mi` with what it imports. -/\ndef evaluate (fuel : Nat) (mi : Nat) : JS Unit := do\n  link fuel mi\n  evaluateModules requests (runBody fuel) mi\n"
+    );
+    let _ = writeln!(
+        out,
+        "def functionValueOf (mi : Nat) (mod : Array Val) (fid : Nat) : JS Val :=\n  match mi with"
+    );
+    for (k, m) in mods.iter().enumerate() {
+        let _ = writeln!(out, "  | {k} => {}.functionValue mod fid", m.module);
+    }
+    let _ = writeln!(out, "  | _ => unsup \"no such module\"\n");
+    let paths: Vec<String> = mods.iter().map(|m| lean_str(&m.path)).collect();
+    let _ = writeln!(out, "def paths : Array String := #[{}]\n", paths.join(", "));
+    let mut tables = vec![];
+    for k in 0..mods.len() {
+        let t: Vec<String> = lk
+            .export_table(k)
+            .iter()
+            .map(|(n, j, s)| format!("({}, {j}, {s})", lean_str(n)))
+            .collect();
+        tables.push(format!("[{}]", t.join(", ")));
+    }
+    let _ = writeln!(
+        out,
+        "/-- Per module: exported name ↦ (module, slot) of the cell it resolves to. -/\ndef exportTable : Array (List (String × Nat × Nat)) := #[\n  {}]\n",
+        tables.join(",\n  ")
+    );
+    let _ = writeln!(
+        out,
+        r#"def moduleIndex (path : String) : Option Nat := paths.findIdx? (· == path)
+
+/-- The cells of module `mi`'s exports, in `exportTable` order, after evaluating it. -/
+def exportCells (fuel : Nat) (mi : Nat) : JS (Array Val) := do
+  evaluate fuel mi
+  let mods := (← get).modules
+  return ((exportTable[mi]?).getD []).toArray.map fun (_, k, s) => (mods[k]!)[s]!
+
+/-- Call an export of the module at `path` with the program linked and that module evaluated. -/
+def callExport (fuel : Nat) (path name : String) (this : Val) (args : Array Val) : JS Val := do
+  let some mi := moduleIndex path | unsup s!"no module {{path}}"
+  evaluate fuel mi
+  let some (k, s) := ((exportTable[mi]?).getD []).lookup name | unsup s!"no export {{name}} in {{path}}"
+  callVal (progDispatch fuel) (← cellGet (((← get).modules[k]!)[s]!)) this args
+
+/-- A module-level function of the module at `path` (an entry of its `functions` table, by
+function id), with the program linked and that module evaluated. Call it with
+`callVal (progDispatch fuel) f this args`; a `C#constructor` entry is the class, for `construct`. -/
+def functionValue (fuel : Nat) (path : String) (fid : Nat) : JS Val := do
+  let some mi := moduleIndex path | unsup s!"no module {{path}}"
+  evaluate fuel mi
+  functionValueOf mi (((← get).modules[mi]?).getD #[]) fid
+
+/-- A module of the linked program in the checker's shape: `init` evaluates it and returns its
+export cells, `dispatch` is the program's. -/
+def moduleFns (path : String) : Option ModuleFns := do
+  let mi ← moduleIndex path
+  let names := ((exportTable[mi]?).getD []).mapIdx fun i (n, _, _) => (n, (Sum.inr i : Nat ⊕ Nat))
+  return {{ init := fun fuel => exportCells fuel mi, dispatch := fun fuel _ => progDispatch fuel, exports := names }}
+
+end {ns}"#
+    );
+    // Evaluation order with every module evaluated, in path order.
+    let mut order = vec![];
+    let mut state = vec![0u8; mods.len()];
+    fn visit(k: usize, lk: &Linker, state: &mut [u8], order: &mut Vec<usize>) {
+        if state[k] != 0 {
+            return;
+        }
+        state[k] = 1;
+        for s in &lk.mods[k].link.requests {
+            if let Some(t) = lk.target(k, s) {
+                visit(t, lk, state, order);
+            }
+        }
+        order.push(k);
+    }
+    for k in 0..mods.len() {
+        visit(k, &lk, &mut state, &mut order);
+    }
+    LinkedProgram {
+        lean: out,
+        order,
+        linked_imports: linked,
+        external_imports: external,
+        unresolved,
+    }
+}
+
+/// A module's cell as a `Bound`: own and namespace cells by slot; an import slot of `k` is
+/// one of `k`'s untranslated imports (what it re-exports of a package).
+fn bound_term(lk: &Linker, k: usize, s: usize) -> String {
+    let link = &lk.mods[k].link;
+    if s < link.own_slots || s == lk.ns_slot(k) {
+        format!("Bound.cell {k} {s}")
+    } else {
+        let imp = &link.imports[s - link.own_slots];
+        format!(
+            "Bound.ext {}",
+            lean_str(&format!("{}#{}", imp.specifier, imp.local))
+        )
     }
 }

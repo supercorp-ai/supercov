@@ -9,6 +9,14 @@ namespace JsLean
 
 abbrev Dispatch := Nat → Val → Array Val → Array Val → JS Val
 
+/-- What a translated function runs against: the dispatch for the functions it calls (with the
+remaining fuel), its module's cells (own variables, then imports), and the module's first
+function id in the program (closures hold program-wide ids). -/
+structure Link where
+  d : Dispatch
+  mod : Array Val
+  base : Nat
+
 def arg (args : Array Val) (i : Nat) : Val := args[i]?.getD .undef
 
 def typeError {α} (what : String) : JS α := do
@@ -74,6 +82,8 @@ def jsonStringify : Nat → Val → JS (Option Str)
         out := out ++ ((← jsonStringify n xs[i]).getD (Str.ofString "null"))
       return some (out.push 93)
     | .plain => do
+      if o.enumAccessors then unsup "JSON.stringify of an object with an accessor"
+      if (← lookupSlot a (Str.ofString "toJSON")).isSome then unsup "JSON.stringify calling toJSON"
       let mut out : Str := #[123]
       let mut first := true
       for (k, v) in o.props do
@@ -94,6 +104,7 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
     match a0 with
     | .ref a => do
       let o ← load a
+      if o.enumAccessors then unsup s!"{name} of an object with an accessor"
       match name with
       | "Object.keys" => newArray (o.props.map (.str ·.1))
       | "Object.values" => newArray (o.props.map (·.2))
@@ -173,7 +184,9 @@ def callNative (name : String) (data args : Array Val) : JS Val := do
   | "allResolve", _ => allElement data x
   | "allSettledResolve", _ => allElement data (← newObject #[(Str.ofString "status", .str (Str.ofString "fulfilled")), (Str.ofString "value", x)])
   | "allSettledReject", _ => allElement data (← newObject #[(Str.ofString "status", .str (Str.ofString "rejected")), (Str.ofString "reason", x)])
+  | "nsGet", #[cell] => cellGet cell
   | "valueThunk", #[v] => return v
+  | "iterResult", _ => newObject #[(Str.ofString "value", x), (Str.ofString "done", .bool false)]
   | "thrower", #[v] => throwVal v
   | _, _ => unsup s!"built-in function {name}"
 
@@ -345,6 +358,17 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
     let t ← toStr a0
     let fr ← if a1 matches .undef then pure (0) else do pure (clampIdx (← toNum a1) s.size)
     return .num (match strIndexOf s t fr with | some i => i.toFloat | none => -1)
+  | "lastIndexOf" =>
+    let t ← toStr a0
+    let p ← if a1 matches .undef then pure (0.0 / 0.0) else toNum a1
+    let start := if p.isNaN then s.size else min s.size (if p < 0 then 0 else p.floor.toUInt64.toNat)
+    let mut found : Float := -1
+    for k in [0:start + 1] do
+      let i := start - k
+      if i + t.size ≤ s.size && s.extract i (i + t.size) == t then
+        found := i.toFloat
+        break
+    return .num found
   | "includes" => return .bool (strIndexOf s (← toStr a0) 0).isSome
   | "startsWith" =>
     let t ← toStr a0
@@ -632,5 +656,106 @@ def construct (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
     | .closure .. => unsup "new on a function that is not a class"
     | _ => typeError "not a constructor"
   | _ => typeError "not a constructor"
+
+/-! ## Modules -/
+
+/-- A module's own cells: `let`/`const`/`class` slots start in the dead zone. -/
+def ownCells (tdz : Array Bool) : JS (Array Val) :=
+  tdz.mapM fun t => if t then cellNewTDZ else cellNew .undef
+
+/-- A module run on its own: imports are untranslated values named `<specifier>#<local>`. -/
+def standaloneCells (tdz : Array Bool) (imports : Array String) : JS (Array Val) := do
+  return (← ownCells tdz) ++ (← imports.mapM fun n => cellNew (.ext n))
+
+/-- A module namespace object: each export a getter reading the exporter's cell (live). -/
+def newNamespace (entries : Array (String × Val)) : JS Val := do
+  let mut hidden := #[]
+  for (k, cell) in entries do
+    let g ← alloc { kind := .native "nsGet" #[cell], props := #[] }
+    hidden := hidden.push (Str.ofString k, Slot.accessor (.ref g) .undef)
+  return .ref (← alloc { kind := .plain, props := #[], hidden })
+
+/-- What a module's import slot is bound to in a linked program: module `k`'s slot `s` (its own
+cell, or with `s` past its own cells, its namespace cell), or an untranslated value. -/
+inductive Bound where
+  | cell (k s : Nat)
+  | ext (name : String)
+
+/-- Create the environments of module `mi` and the modules it requests, transitively, that do
+not have one yet: own cells, namespace objects, import slots bound to the exporters' cells
+(`Heap.modules`, one entry per module, empty until linked). Returns the modules linked now. -/
+def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
+    (namespaces : Array (Array (String × Bound))) (requests : Array (Array Nat)) (mi : Nat) :
+    JS (Array Nat) := do
+  let n := tdzs.size
+  let h ← get
+  let mods := if h.modules.size == n then h.modules else Array.replicate n #[]
+  -- The modules to link: the request closure of `mi`, minus those linked before.
+  let mut seen : Array Bool := Array.replicate n false
+  let mut todo := #[mi]
+  let mut fresh : Array Nat := #[]
+  for _ in [0:n + 1] do
+    match todo.back? with
+    | none => break
+    | some k =>
+      todo := todo.pop
+      if seen[k]?.getD true then continue
+      seen := seen.set! k true
+      if (mods[k]?.getD #[]).isEmpty then fresh := fresh.push k
+      todo := todo ++ (requests[k]?.getD #[])
+  if fresh.isEmpty then return #[]
+  let mut owns : Array (Array Val) := Array.replicate n #[]
+  let mut nss : Array Val := Array.replicate n .undef
+  for k in fresh do
+    owns := owns.set! k (← ownCells (tdzs[k]?.getD #[]))
+    nss := nss.set! k (← cellNew .undef)
+  let isFresh (k : Nat) : Bool := fresh.contains k
+  let bound (b : Bound) : JS Val := match b with
+    | .cell k s => do
+      if isFresh k then
+        let own := owns[k]?.getD #[]
+        if h : s < own.size then return own[s] else return nss[k]?.getD .undef
+      else
+        let m := mods[k]?.getD #[]
+        let own := tdzs[k]?.getD #[]
+        if s < own.size then return m[s]?.getD .undef else return m.back?.getD .undef
+    | .ext name => cellNew (.ext name)
+  for k in fresh do
+    let es ← ((namespaces[k]?).getD #[]).mapM fun (nm, b) => do return (nm, ← bound b)
+    cellSet (nss[k]?.getD .undef) (← newNamespace es)
+  let mut mods := mods
+  for k in fresh do
+    mods := mods.set! k ((owns[k]?.getD #[]) ++ (← ((imports[k]?).getD #[]).mapM bound) ++ #[nss[k]?.getD .undef])
+  modify fun h =>
+    let st := if h.modState.size == n then h.modState else Array.replicate n 0
+    { h with modules := mods, modState := st }
+  return fresh
+
+/-- Evaluate module `mi` after the modules it requests, depth first in request order, each once;
+a module already being evaluated (a cycle) is skipped, as in ECMA-262 InnerModuleEvaluation. -/
+def evaluateModules (requests : Array (Array Nat)) (run : Nat → JS Unit) (mi : Nat) : JS Unit := do
+  let state (m : Nat) : JS Nat := do return ((← get).modState[m]?).getD 0
+  let setState (m s : Nat) : JS Unit := modify fun h =>
+    let st := if h.modState.size ≤ m then h.modState ++ Array.replicate (m + 1 - h.modState.size) 0 else h.modState
+    { h with modState := st.set! m s }
+  if (← state mi) != 0 then return
+  setState mi 1
+  let mut stack : Array (Nat × Nat) := #[(mi, 0)]
+  let bound := requests.foldl (fun n r => n + r.size + 1) 1
+  for _ in [0:bound] do
+    match stack.back? with
+    | none => break
+    | some (m, i) =>
+      let reqs := requests[m]?.getD #[]
+      if h : i < reqs.size then
+        stack := stack.set! (stack.size - 1) (m, i + 1)
+        let c := reqs[i]
+        if (← state c) == 0 then
+          setState c 1
+          stack := stack.push (c, 0)
+      else
+        stack := stack.pop
+        run m
+        setState m 2
 
 end JsLean

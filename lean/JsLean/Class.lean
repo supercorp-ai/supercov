@@ -209,4 +209,17 @@ def privHas (obj home : Val) (name : String) : JS Val := do
   | .ref a => return .bool ((← load a).privs.any (fun (c, k', _) => c == h && k' == k))
   | _ => typeError "Cannot use 'in' operator to search for a private field in a primitive"
 
+/-- A class member as a value: `part` 0 the method, 1 the getter, 2 the setter, on the prototype
+or (`isStatic`) the class. -/
+def classMember (cls : Val) (isStatic : Bool) (key : String) (part : Nat) : JS Val := do
+  let target ← if isStatic then pure cls else classProto cls
+  match target with
+  | .ref a =>
+    match (← load a).hidden.find? (·.1 == Str.ofString key), part with
+    | some (_, .data f), 0 => return f
+    | some (_, .accessor g _), 1 => return g
+    | some (_, .accessor _ st), 2 => return st
+    | _, _ => unsup s!"no class member {key}"
+  | _ => unsup "not a class"
+
 end JsLean
