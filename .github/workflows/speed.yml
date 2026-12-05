@@ -150,7 +150,7 @@ jobs:
           SPEED_SUITES: build
           SPEED_PROFILE_VARIANTS: plain,new
           SPEED_PERF_RECORD: "1"
-          SPEED_EXTRA_VARIANTS: '[{"name":"nopreload","of":"new","shell":"unset NODE_OPTIONS;"},{"name":"plainmaps","of":null,"env":{"NODE_OPTIONS":"--enable-source-maps"}}]'
+          SPEED_EXTRA_VARIANTS: '[{"name":"plainmaps","of":null,"env":{"NODE_OPTIONS":"--enable-source-maps"}}]'
         run: node scripts/speed-benchmark.mjs
       - if: always()
         uses: actions/upload-artifact@v4
