@@ -677,6 +677,7 @@ class CoveragePhaseController {
             scopeValue: encodeCoverageScope(this.scope),
             scopeCookie: COVERAGE_SCOPE_COOKIE,
             scopeSiteCookie: COVERAGE_SCOPE_SITE_COOKIE,
+            siteCopyHosts: adopted ? [] : this.siteCopyHosts(context),
         })});`);
         // A new document starts in the last action's phase, from the cookie
         // each action sets: one script per context, where a script replaced on
@@ -1226,6 +1227,18 @@ class CoveragePhaseController {
      * site from the first navigation on, and, on a secure origin, to frames
      * of the app's other hosts as well.
      */
+    /**
+     * The app's hosts that get only the site copy of the scope and phase
+     * cookies in this context: under Chromium, the hosts that accept it. A
+     * Lax copy there would never be written again, and every reader prefers
+     * it, so nothing may write one: not the actions, and not the script each
+     * new document runs (`announceAttempt`).
+     */
+    siteCopyHosts(context) {
+        return isChromium(context)
+            ? this.appHosts.map((url) => new URL(url)).filter(siteCopyAccepted).map((host) => host.hostname)
+            : [];
+    }
     async updateContextHeaders(context, phaseId, documentPhaseId) {
         const scope = encodeURIComponent(encodeCoverageScope(this.scope));
         const phase = phaseId ? encodeURIComponent(phaseId) : undefined;
@@ -1245,7 +1258,7 @@ class CoveragePhaseController {
         // what each action cost the browser's network service. Every reader
         // takes either copy. Other browsers, and a context whose browser is
         // not known, keep both.
-        const siteCopyServes = isChromium(context);
+        const siteCopyHosts = this.siteCopyHosts(context);
         const byHost = this.appHosts.map((url) => {
             const host = new URL(url);
             // For the app's own site: requests, navigations and sockets.
@@ -1254,10 +1267,10 @@ class CoveragePhaseController {
             // crosses sites must be Secure, which needs https or a local
             // host. Chromium keeps such a cookie only when it is given by
             // domain; given by an http URL it is dropped without a word.
-            if (!(host.protocol === "https:" || ["localhost", "127.0.0.1"].includes(host.hostname)))
+            if (!siteCopyAccepted(host))
                 return { cookies: own };
             const site = pairs(COVERAGE_SCOPE_SITE_COOKIE, COVERAGE_PHASE_SITE_COOKIE, COVERAGE_DOCUMENT_PHASE_SITE_COOKIE).map(([name, value]) => ({ name, value, domain: host.hostname, path: "/", sameSite: "None", secure: true }));
-            return siteCopyServes ? { cookies: site, refused: own } : { cookies: [...own, ...site] };
+            return siteCopyHosts.includes(host.hostname) ? { cookies: site, refused: own } : { cookies: [...own, ...site] };
         });
         // Every host's cookies in one call: a call per host, each its own
         // round trip through Playwright, was most of what an action waited
@@ -1316,12 +1329,17 @@ class CoveragePhaseController {
  * The attempt a new document belongs to, for the app's server: its cookies,
  * and the header its fetch sends to its own origin.
  */
-function announceAttempt({ attemptId, scopeHeader, scopeValue, scopeCookie, scopeSiteCookie }) {
+function announceAttempt({ attemptId, scopeHeader, scopeValue, scopeCookie, scopeSiteCookie, siteCopyHosts = [] }) {
     const coverageGlobal = globalThis;
     coverageGlobal.__SUPERCOV_ATTEMPT__ = { attemptId, scopeValue };
     coverageGlobal.__SUPERCOV_MCDC_TEST_ID__ = attemptId;
     try {
-        document.cookie = `${scopeCookie}=${encodeURIComponent(scopeValue)}; Path=/; SameSite=Lax`;
+        // Where each action gives the host only the site copy, a Lax copy
+        // written here would outlive this attempt: the next test's first
+        // navigation carried it, and the server, which prefers it, took the
+        // earlier attempt for the request.
+        if (!(globalThis.isSecureContext && siteCopyHosts.includes(location.hostname)))
+            document.cookie = `${scopeCookie}=${encodeURIComponent(scopeValue)}; Path=/; SameSite=Lax`;
         // And for this document's frames on another of the app's
         // hosts, where crossing sites is allowed.
         if (globalThis.isSecureContext)
@@ -1362,6 +1380,13 @@ function announceAttempt({ attemptId, scopeHeader, scopeValue, scopeCookie, scop
 // While timing: how many tests' scripts each context has run (a context
 // that outlives its test is registered by every later test).
 const contextScriptCopies = new WeakMap();
+/**
+ * Whether a host takes a cookie that crosses sites: it must be Secure, which
+ * needs https or a local host.
+ */
+function siteCopyAccepted(host) {
+    return host.protocol === "https:" || ["localhost", "127.0.0.1"].includes(host.hostname);
+}
 /** Whether a context's browser is Chromium; false when it cannot be told. */
 function isChromium(context) {
     try {
