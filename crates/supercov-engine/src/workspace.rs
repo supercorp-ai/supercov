@@ -2670,6 +2670,22 @@ fn let_copy_be_scanned(workspace: &Path) {
     }
 }
 
+/// The copy's own `.supercov` (its runtime, manifest and cached artifacts)
+/// is not the project's: the checkout has none there. Beside the copy the
+/// directory lets everything back in for tools that find sources the way Git
+/// lists them (`let_copy_be_scanned`), and Tailwind's automatic source
+/// detection read all of it: on Rallly 1,864 more files, 17,137 more
+/// candidates, and four utilities the plain build never had (`blur` and
+/// `isolate` from Supercov's cached runtime among them). It is ignored the
+/// way the project's store is. Best effort, and outside the counted
+/// filesystem calls: nothing depends on it.
+pub fn keep_supercov_out_of_scans(workspace: &Path) {
+    let ignore = workspace.join(".supercov/.gitignore");
+    if workspace.join(".supercov").is_dir() && std::fs::symlink_metadata(&ignore).is_err() {
+        let _ = std::fs::write(&ignore, "*\n");
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2708,6 +2724,37 @@ mod tests {
         release.join().unwrap();
         assert_eq!(fs::read_to_string(&to).unwrap(), "after");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copys_own_supercov_is_ignored_by_scans_once_it_exists() {
+        let workspace = std::env::temp_dir().join(format!(
+            "supercov-scans-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&workspace).unwrap();
+        // No .supercov yet: nothing is made.
+        keep_supercov_out_of_scans(&workspace);
+        assert!(!workspace.join(".supercov").exists());
+        // The run's own directory: ignored whole, as the project's store is.
+        fs::create_dir(workspace.join(".supercov")).unwrap();
+        keep_supercov_out_of_scans(&workspace);
+        assert_eq!(
+            fs::read(workspace.join(".supercov/.gitignore")).unwrap(),
+            b"*\n"
+        );
+        // One already there is left as it is.
+        fs::write(workspace.join(".supercov/.gitignore"), b"kept\n").unwrap();
+        keep_supercov_out_of_scans(&workspace);
+        assert_eq!(
+            fs::read(workspace.join(".supercov/.gitignore")).unwrap(),
+            b"kept\n"
+        );
+        let _ = fs::remove_dir_all(&workspace);
     }
 
     #[cfg(unix)]
