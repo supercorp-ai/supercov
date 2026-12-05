@@ -1,0 +1,1 @@
+- The Claude plugin manifest classifies the plugin for the Claude plugin directory's categories: it acts on code and pull requests, for engineering, in software and SaaS.
