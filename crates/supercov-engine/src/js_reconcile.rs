@@ -165,8 +165,12 @@ fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes)
 pub(crate) enum Piece {
     /// The author's text at this range of the source.
     Source(u32, u32),
-    /// Supercov's text.
+    /// Supercov's text inside a statement of the author's or around one: a
+    /// probe's wrapper, its parentheses, a block's braces.
     Inserted(String),
+    /// Supercov's statements of their own: a probe, a temporary's
+    /// declaration.
+    Statement(String),
 }
 
 /// Why a file is printed by the code generator instead.
@@ -580,7 +584,12 @@ impl<'a> Printer<'a, '_> {
     fn generate(&self, index: usize) -> Result<Vec<Piece>, Unsupported> {
         let node = &self.nodes[index];
         if !self.holds_original(index) {
-            return Ok(vec![Piece::Inserted(self.print_pure(node.kind)?)]);
+            let text = self.print_pure(node.kind)?;
+            return Ok(vec![if Self::is_statement(node.kind) {
+                Piece::Statement(text)
+            } else {
+                Piece::Inserted(text)
+            }]);
         }
         let mut out = Vec::new();
         let lit = |out: &mut Vec<Piece>, text: &str| out.push(Piece::Inserted(text.to_string()));
@@ -671,7 +680,15 @@ impl<'a> Printer<'a, '_> {
                         argument => out.extend(self.expression(argument.to_expression(), true)?),
                     }
                 }
-                lit(&mut out, ")");
+                // And its own `)`, where V8's range for its arguments ends.
+                let node = &self.nodes[index];
+                if node.original
+                    && self.source.as_bytes().get(node.span.end as usize - 1) == Some(&b')')
+                {
+                    out.push(Piece::Source(node.span.end - 1, node.span.end));
+                } else {
+                    lit(&mut out, ")");
+                }
             }
             AstKind::NewExpression(call) => {
                 lit(&mut out, "new ");
@@ -973,6 +990,22 @@ impl<'a> Printer<'a, '_> {
         Ok(pieces)
     }
 
+    fn is_statement(kind: AstKind<'a>) -> bool {
+        matches!(
+            kind,
+            AstKind::ExpressionStatement(_)
+                | AstKind::VariableDeclaration(_)
+                | AstKind::IfStatement(_)
+                | AstKind::BlockStatement(_)
+                | AstKind::ReturnStatement(_)
+                | AstKind::TryStatement(_)
+                | AstKind::EmptyStatement(_)
+                | AstKind::ImportDeclaration(_)
+                | AstKind::ExportNamedDeclaration(_)
+                | AstKind::ExportDefaultDeclaration(_)
+        )
+    }
+
     /// An author's statement whose grammar ends in `;` and whose text has none.
     fn unterminated(&self, index: usize) -> bool {
         let node = &self.nodes[index];
@@ -1221,7 +1254,7 @@ pub(crate) fn reconcile(
     for piece in &pieces {
         match piece {
             Piece::Source(start, end) => code.push_str(&source[*start as usize..*end as usize]),
-            Piece::Inserted(text) => {
+            Piece::Inserted(text) | Piece::Statement(text) => {
                 if text.contains('\n') {
                     return Err(Unsupported("an insertion spanning lines".into()));
                 }
@@ -1232,7 +1265,8 @@ pub(crate) fn reconcile(
     Ok(Reconciled { code, pieces })
 }
 
-/// Adjacent pieces of one kind as one.
+/// Adjacent pieces of one kind as one, but Supercov's statements, which
+/// each keep their own start.
 fn merge(pieces: Vec<Piece>) -> Vec<Piece> {
     let mut merged: Vec<Piece> = Vec::with_capacity(pieces.len());
     for piece in pieces {
@@ -1255,7 +1289,7 @@ pub(crate) fn authored_text(source: &str, pieces: &[Piece]) -> String {
         .iter()
         .filter_map(|piece| match piece {
             Piece::Source(start, end) => Some(&source[*start as usize..*end as usize]),
-            Piece::Inserted(_) => None,
+            Piece::Inserted(_) | Piece::Statement(_) => None,
         })
         .collect()
 }
@@ -1296,69 +1330,69 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
             }
         }
     };
-    // Where the author's text before an insertion ends, in the source, and
-    // where the author's text after it starts.
-    let mut authored_end: Option<(u32, u32)> = None;
-    let next_authored = pieces
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            pieces[index + 1..].iter().find_map(|piece| match piece {
-                Piece::Source(start, _) => Some(source_lines.position(source, *start)),
-                Piece::Inserted(_) => None,
-            })
-        })
-        .collect::<Vec<_>>();
+    // Each token of Supercov's statements maps to nothing, so a range or a
+    // statement that starts anywhere in one (a probe, a probe's own branch)
+    // is in no report, whichever way a tool looks for the nearest mapping.
+    // Its last character maps where the author's text before it does: a
+    // range of the author's that ends just before it (V8's, read at its end
+    // less one) stays the author's. Supercov's text that opens around the
+    // author's (a wrapper's parentheses, the `{` of a block it made of an
+    // arrow's body) maps to where the author's text next begins, which is
+    // where the wrapped expression begins without Supercov; text that closes
+    // around it has no mapping, so a position there reads as the author's
+    // text before it.
+    let mut last: Option<(u32, u32)> = None;
     for (index, piece) in pieces.iter().enumerate() {
         match piece {
             Piece::Inserted(text) => {
-                // What Supercov inserted maps to nothing, so a range that
-                // starts in it (a probe's own branch) is in no report. Its
-                // closing brackets and semicolons map to where the author's
-                // text before them ends: a function or a branch of the
-                // author's whose range ends on a bracket Supercov closed
-                // (the block a probe made of an arrow's body) ends there, as
-                // it does without Supercov, instead of in nothing.
-                // A block Supercov opened around the author's statements
-                // (an `if`'s branch, a loop's body) starts, for V8, at its
-                // `{`; without Supercov the branch starts at the author's
-                // statement, where that `{` maps.
-                let opens_onto = matches!(pieces.get(index + 1), Some(Piece::Source(..)))
-                    .then_some(next_authored[index])
-                    .flatten();
-                let mut closing = None;
+                let opens = !text.trim_end().ends_with([';', ')', ']', '}']);
+                let next = pieces[index + 1..]
+                    .iter()
+                    .find_map(|piece| match piece {
+                        Piece::Source(start, _) => Some(source_lines.position(source, *start)),
+                        _ => None,
+                    })
+                    .filter(|_| opens);
+                let mut opened = false;
                 for unit in text.chars() {
-                    if unit == '{'
-                        && let Some((source_line, source_column)) = opens_onto
-                    {
-                        tokens.push(oxc_sourcemap::Token::new(
-                            line,
-                            column,
-                            source_line,
-                            source_column,
-                            Some(0),
-                            None,
-                        ));
-                        closing = None;
-                        column += 1;
-                        continue;
-                    }
-                    let closes = matches!(unit, ')' | ']' | '}' | ';');
-                    if closing != Some(closes) {
-                        let closes_at = authored_end;
-                        tokens.push(match closes_at.filter(|_| closes) {
-                            Some((source_line, source_column)) => oxc_sourcemap::Token::new(
+                    if !opened && !matches!(unit, ')' | ']' | '}' | ';' | ',' | ' ') {
+                        opened = true;
+                        if let Some((source_line, source_column)) = next {
+                            tokens.push(oxc_sourcemap::Token::new(
                                 line,
                                 column,
                                 source_line,
                                 source_column,
                                 Some(0),
                                 None,
-                            ),
-                            None => oxc_sourcemap::Token::new(line, column, 0, 0, None, None),
-                        });
-                        closing = Some(closes);
+                            ));
+                        }
                     }
+                    column += unit.len_utf16() as u32;
+                }
+            }
+            Piece::Statement(text) => {
+                let mut previous_word = false;
+                let count = text.chars().count();
+                for (at, unit) in text.chars().enumerate() {
+                    let word = unit.is_alphanumeric() || unit == '_' || unit == '$';
+                    if at + 1 == count {
+                        if let Some((source_line, source_column)) = last {
+                            tokens.push(oxc_sourcemap::Token::new(
+                                line,
+                                column,
+                                source_line,
+                                source_column,
+                                Some(0),
+                                None,
+                            ));
+                        } else {
+                            tokens.push(oxc_sourcemap::Token::new(line, column, 0, 0, None, None));
+                        }
+                    } else if !word || !previous_word {
+                        tokens.push(oxc_sourcemap::Token::new(line, column, 0, 0, None, None));
+                    }
+                    previous_word = word;
                     column += unit.len_utf16() as u32;
                 }
             }
@@ -1368,9 +1402,9 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                 for (offset, unit) in text.char_indices() {
                     let at = *start + offset as u32;
                     let word = unit.is_alphanumeric() || unit == '_' || unit == '$';
-                    let boundary = offset == 0 || !word || !previous_word;
-                    if boundary && !unit.is_whitespace() || unit == '\n' {
+                    if offset == 0 || !word || !previous_word {
                         let (source_line, source_column) = source_lines.position(source, at);
+                        last = Some((source_line, source_column));
                         tokens.push(oxc_sourcemap::Token::new(
                             line,
                             column,
@@ -1387,7 +1421,6 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                         &mut column,
                     );
                 }
-                authored_end = Some(source_lines.position(source, *end));
             }
         }
     }
@@ -1428,15 +1461,19 @@ mod tests {
     use super::*;
 
     /// Each token of the author's text maps to its own place, wherever
-    /// Supercov's insertions moved it on its line; what was inserted maps to
-    /// nothing; a line's end maps to the source line's end.
+    /// Supercov's insertions moved it on its line; a line's end maps to the
+    /// source line's end. Each token of Supercov's statement maps to nothing,
+    /// but its last, which reads as the author's text before it; Supercov's
+    /// text that opens around the author's maps to where the author's begins.
     #[test]
     fn the_authors_text_maps_to_itself_and_what_was_inserted_to_nothing() {
         let source = "let a = 1\nfoo(a);\n";
         let pieces = [
             Piece::Source(0, 10),
-            Piece::Inserted("X();".into()),
-            Piece::Source(10, 18),
+            Piece::Statement("X();".into()),
+            Piece::Source(10, 13),
+            Piece::Inserted("(".into()),
+            Piece::Source(13, 18),
         ];
         let map = identity_map(source, &pieces, "src/a.js");
         let tokens = map
@@ -1458,15 +1495,16 @@ mod tests {
             (0, 8, Some((0, 8))),
             (0, 9, Some((0, 9))),
             (1, 0, None),
+            (1, 1, None),
+            (1, 2, None),
+            (1, 3, Some((0, 9))),
             (1, 4, Some((1, 0))),
             (1, 7, Some((1, 3))),
-            (1, 8, Some((1, 4))),
-            (1, 9, Some((1, 5))),
-            (1, 10, Some((1, 6))),
-            (1, 11, Some((1, 7))),
-            // The insertion's closing `);` maps to where the author's text
-            // before it ends.
-            (1, 2, Some((1, 0))),
+            (1, 8, Some((1, 3))),
+            (1, 9, Some((1, 4))),
+            (1, 10, Some((1, 5))),
+            (1, 11, Some((1, 6))),
+            (1, 12, Some((1, 7))),
         ] {
             assert!(tokens.contains(&expected), "{expected:?} in {tokens:?}");
         }
@@ -1494,6 +1532,7 @@ mod tests {
         );
     }
 
+    /// Statements stay apart: each begins with its own unmapped token.
     #[test]
     fn adjacent_pieces_of_one_kind_merge() {
         assert_eq!(
@@ -1503,11 +1542,15 @@ mod tests {
                 Piece::Inserted("a".into()),
                 Piece::Inserted("b".into()),
                 Piece::Source(7, 9),
+                Piece::Statement("x;".into()),
+                Piece::Statement("y;".into()),
             ]),
             [
                 Piece::Source(0, 5),
                 Piece::Inserted("ab".into()),
-                Piece::Source(7, 9)
+                Piece::Source(7, 9),
+                Piece::Statement("x;".into()),
+                Piece::Statement("y;".into()),
             ]
         );
     }
