@@ -17,7 +17,7 @@
 // of them by tool, file and item.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, resolve } from 'node:path';
@@ -502,14 +502,20 @@ try {
     const expected = await measure(plain, out('plain'));
     const actual = await measure(supercov, out('supercov'));
     assert.deepEqual(Object.keys(expected).sort(), names.map((name) => `${name}.${tool.startsWith('vitest') ? 'mjs' : 'js'}`).sort(), `${tool} reports every shape without Supercov`);
+    const before = report.length;
     for (const file of Object.keys(expected).sort()) {
       const found = differences(expected[file], actual[file]);
       if (found.length) report.push(`${tool} ${file}: ${found.length} item(s)\n  ${found.join('\n  ')}`);
     }
     for (const file of Object.keys(actual).filter((file) => !(file in expected)))
       report.push(`${tool} ${file}: reported only under Supercov`);
+    // Each tool's differences as it finishes, so a later tool's failure
+    // does not hide them, written at once: a long message on a pipe was cut
+    // short when the process exited.
+    writeSync(1, `${report.length === before ? `${tool}: as without Supercov` : report.slice(before).join('\n')}\n`);
   }
-  assert.equal(report.length, 0, `coverage reports differ under Supercov:\n${report.join('\n')}`);
+  const counts = report.map((entry) => entry.split('\n')[0]);
+  assert.equal(report.length, 0, `coverage reports differ under Supercov (each listed above):\n${counts.join('\n')}`);
   console.log(`every coverage tool reports ${names.length} shapes as it does without Supercov`);
 } finally {
   rmSync(temporary, { recursive: true, force: true });
