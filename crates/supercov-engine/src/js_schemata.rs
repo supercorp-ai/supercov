@@ -2213,7 +2213,7 @@ mod tests {
     fn strong(source: &str, file: &str) -> CandidateOutput {
         STRONG_FOR_TEST.with(|flag| flag.set(Some(true)));
         let output =
-            crate::js_instrumenter::tests::through_generator(|| instrument_candidate(source, file));
+            crate::js_instrumenter::tests::reprinted(instrument_candidate(source, file), file);
         STRONG_FOR_TEST.with(|flag| flag.set(None));
         output.unwrap_or_else(|error| panic!("{file}: {error}"))
     }
@@ -2304,10 +2304,11 @@ mod tests {
                 .collect::<Vec<_>>();
             assert!(unplaced.is_empty(), "{name}: {unplaced:#?}");
             assert!(output.points.is_empty() && output.decisions.is_empty());
+            // The file's name, in whichever quotes the copy was written with.
             assert!(
-                output
+                ['"', '\'', '`'].iter().any(|quote| output
                     .code
-                    .contains(&format!("__supercovStrongSlot1(\"{name}\")")),
+                    .contains(&format!("__supercovStrongSlot1({quote}{name}{quote})"))),
                 "{name}"
             );
             for index in 0..golden.len() {
