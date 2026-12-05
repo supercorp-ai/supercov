@@ -35,7 +35,8 @@ for c in "${cases[@]}"; do
   else want=$(node "$here/node-run.mjs" "$c" 2>&1); fi
   mod="M_$(echo "$stem" | tr -c 'A-Za-z0-9\n' '_')"
   "$bin" translate --out "$work/$stem" --root "$(dirname "$c")" "$c" > "$work/$stem.jsonl"
-  if grep -q '"ok":false\|"init":false' "$work/$stem.jsonl"; then
+  # A case with an expected output may hold refused functions (it checks what they do).
+  if [[ $first != "// expect: "* ]] && grep -q '"ok":false\|"init":false' "$work/$stem.jsonl"; then
     echo "FAIL $name: not translated: $(grep '"ok":false\|"init":false' "$work/$stem.jsonl" | head -3)"; fail=$((fail+1)); continue
   fi
   { cat "$work/$stem/Generated/$mod.lean"; sed "s/TESTMOD/$mod/g" "$here/Main.lean.in"; } > "$work/$stem.lean"

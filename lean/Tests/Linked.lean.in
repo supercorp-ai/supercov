@@ -10,6 +10,7 @@ partial def showVal (v : Val) : JS String := do
     | .plain => return "{" ++ ",".intercalate (← o.props.toList.mapM fun (k, x) => do
         return (Json.str k.toString).compress ++ ":" ++ (← showVal x)) ++ "}"
     | _ => return (← toJson 64 v).compress
+  | .num f => if f.isNaN || f.isInf then return "null" else return (← toJson 64 v).compress
   | _ => return (← toJson 64 v).compress
 
 open Lean JsLean in

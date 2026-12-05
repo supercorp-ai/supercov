@@ -82,6 +82,8 @@ def jsonStringify : Nat → Val → JS (Option Str)
         out := out ++ ((← jsonStringify n xs[i]).getD (Str.ofString "null"))
       return some (out.push 93)
     | .plain => do
+      if o.enumAccessors then unsup "JSON.stringify of an object with an accessor"
+      if (← lookupSlot a (Str.ofString "toJSON")).isSome then unsup "JSON.stringify calling toJSON"
       let mut out : Str := #[123]
       let mut first := true
       for (k, v) in o.props do
@@ -102,6 +104,7 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
     match a0 with
     | .ref a => do
       let o ← load a
+      if o.enumAccessors then unsup s!"{name} of an object with an accessor"
       match name with
       | "Object.keys" => newArray (o.props.map (.str ·.1))
       | "Object.values" => newArray (o.props.map (·.2))
@@ -183,6 +186,7 @@ def callNative (name : String) (data args : Array Val) : JS Val := do
   | "allSettledReject", _ => allElement data (← newObject #[(Str.ofString "status", .str (Str.ofString "rejected")), (Str.ofString "reason", x)])
   | "nsGet", #[cell] => cellGet cell
   | "valueThunk", #[v] => return v
+  | "iterResult", _ => newObject #[(Str.ofString "value", x), (Str.ofString "done", .bool false)]
   | "thrower", #[v] => throwVal v
   | _, _ => unsup s!"built-in function {name}"
 
@@ -666,26 +670,55 @@ inductive Bound where
   | cell (k s : Nat)
   | ext (name : String)
 
-/-- Create every module's environment: own cells, namespace objects, import slots bound to the
-exporters' cells (`Heap.modules`). Returns `false` when the program was already linked. -/
+/-- Create the environments of module `mi` and the modules it requests, transitively, that do
+not have one yet: own cells, namespace objects, import slots bound to the exporters' cells
+(`Heap.modules`, one entry per module, empty until linked). Returns the modules linked now. -/
 def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
-    (namespaces : Array (Array (String × Bound))) : JS Bool := do
-  if !(← get).modules.isEmpty then return false
-  let owns ← tdzs.mapM ownCells
-  let nss ← tdzs.mapM fun _ => cellNew .undef
+    (namespaces : Array (Array (String × Bound))) (requests : Array (Array Nat)) (mi : Nat) :
+    JS (Array Nat) := do
+  let n := tdzs.size
+  let h ← get
+  let mods := if h.modules.size == n then h.modules else Array.replicate n #[]
+  -- The modules to link: the request closure of `mi`, minus those linked before.
+  let mut seen : Array Bool := Array.replicate n false
+  let mut todo := #[mi]
+  let mut fresh : Array Nat := #[]
+  for _ in [0:n + 1] do
+    match todo.back? with
+    | none => break
+    | some k =>
+      todo := todo.pop
+      if seen[k]?.getD true then continue
+      seen := seen.set! k true
+      if (mods[k]?.getD #[]).isEmpty then fresh := fresh.push k
+      todo := todo ++ (requests[k]?.getD #[])
+  if fresh.isEmpty then return #[]
+  let mut owns : Array (Array Val) := Array.replicate n #[]
+  let mut nss : Array Val := Array.replicate n .undef
+  for k in fresh do
+    owns := owns.set! k (← ownCells (tdzs[k]?.getD #[]))
+    nss := nss.set! k (← cellNew .undef)
+  let isFresh (k : Nat) : Bool := fresh.contains k
   let bound (b : Bound) : JS Val := match b with
     | .cell k s => do
-      let own := owns[k]?.getD #[]
-      if h : s < own.size then return own[s] else return nss[k]?.getD .undef
-    | .ext n => cellNew (.ext n)
-  for h : k in [0:tdzs.size] do
-    let es ← ((namespaces[k]?).getD #[]).mapM fun (n, b) => do return (n, ← bound b)
+      if isFresh k then
+        let own := owns[k]?.getD #[]
+        if h : s < own.size then return own[s] else return nss[k]?.getD .undef
+      else
+        let m := mods[k]?.getD #[]
+        let own := tdzs[k]?.getD #[]
+        if s < own.size then return m[s]?.getD .undef else return m.back?.getD .undef
+    | .ext name => cellNew (.ext name)
+  for k in fresh do
+    let es ← ((namespaces[k]?).getD #[]).mapM fun (nm, b) => do return (nm, ← bound b)
     cellSet (nss[k]?.getD .undef) (← newNamespace es)
-  let mut mods := #[]
-  for h : k in [0:tdzs.size] do
-    mods := mods.push ((owns[k]?.getD #[]) ++ (← ((imports[k]?).getD #[]).mapM bound) ++ #[nss[k]?.getD .undef])
-  modify fun h => { h with modules := mods, modState := Array.replicate mods.size 0 }
-  return true
+  let mut mods := mods
+  for k in fresh do
+    mods := mods.set! k ((owns[k]?.getD #[]) ++ (← ((imports[k]?).getD #[]).mapM bound) ++ #[nss[k]?.getD .undef])
+  modify fun h =>
+    let st := if h.modState.size == n then h.modState else Array.replicate n 0
+    { h with modules := mods, modState := st }
+  return fresh
 
 /-- Evaluate module `mi` after the modules it requests, depth first in request order, each once;
 a module already being evaluated (a cycle) is skipped, as in ECMA-262 InnerModuleEvaluation. -/

@@ -125,6 +125,9 @@ structure Obj where
   hidden : Array (Key × Slot) := #[]
   /-- Private fields and methods, by the class constructor that declares the name and its name. -/
   privs : Array (Ref × Key × Val) := #[]
+  /-- Some accessor in `hidden` is enumerable (an object literal's `get`/`set`): enumerating own
+  keys is then outside the model, since `props` and `hidden` do not keep one insertion order. -/
+  enumAccessors : Bool := false
   deriving Inhabited, Repr
 
 inductive Abrupt where
