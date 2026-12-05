@@ -169,13 +169,16 @@ impl ProbeTable {
     }
 }
 
-/// Drops each statement probe that comes right after another statement
-/// probe in the same list, and returns the dropped places beside the probe
-/// that stays. Nothing runs between two such probes and nothing can jump
-/// between them, so the second runs exactly when the first does, in the
-/// same phase: a function's entry and its first statement, a statement and
-/// the next. The report gives the first's hits to both; the module carries a
-/// probe fewer, which the browser parses, compiles and runs on every load.
+/// Drops each statement probe that comes after another statement probe in
+/// the same list with nothing between them but statements that always run
+/// to their end (`completes_normally`), and returns the dropped places beside
+/// the probe that stays. Nothing between them can throw, jump or wait, and
+/// nothing can jump in between them, so the second runs exactly when the
+/// first does, in the same phase: a function's entry and its first
+/// statement, a statement and the next, the probes around `const n = 0;` or
+/// `export const f = () => …;`. The report gives the first's hits to both;
+/// the module carries a probe fewer, which a bundler handles and the browser
+/// parses, compiles and runs on every load.
 ///
 /// Both probes must be statement points, each named by that one call in the
 /// module and by an id no other place has: a place another call names can
@@ -322,6 +325,9 @@ impl AdjacentProbeMerger {
         let mergeable = |place: usize| self.mergeable.get(place) == Some(&true);
         let mut leader = None;
         let mut keep = Vec::new();
+        // The names earlier statements of this list declared: by the time a
+        // later statement of the list runs, each is initialized.
+        let mut declared = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
             let place = statement_probe_place(statement, &self.hit);
             match (leader, place) {
@@ -332,8 +338,14 @@ impl AdjacentProbeMerger {
                     keep[index] = false;
                     self.follows.push([place, first]);
                 }
-                _ => leader = place,
+                (_, Some(_)) => leader = place,
+                // A statement that cannot throw or jump runs to its end
+                // whenever it starts: the probe after it runs exactly when
+                // the one before it does.
+                (_, None) if completes_normally(statement, &declared) => {}
+                (_, None) => leader = None,
             }
+            declared_names(statement, &mut declared);
         }
         if keep.is_empty() {
             return;
@@ -343,6 +355,168 @@ impl AdjacentProbeMerger {
             index += 1;
             keep[index - 1]
         });
+    }
+}
+
+/// Whether a statement can only end by leaving: a `return`, `throw`,
+/// `break` or `continue`, alone or last in its block. Whatever follows it in
+/// its list then runs only where it did not.
+fn never_completes(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::ReturnStatement(_)
+        | Statement::ThrowStatement(_)
+        | Statement::BreakStatement(_)
+        | Statement::ContinueStatement(_) => true,
+        Statement::BlockStatement(block) => block.body.last().is_some_and(never_completes),
+        _ => false,
+    }
+}
+
+/// Whether a statement, once started, always runs to its end without
+/// running anything of the program's: nothing in it can throw, jump, wait or
+/// call. A binding of plain names to literals, functions and names declared
+/// earlier in the same list; a function's or a type's declaration, which
+/// does nothing where it stands; an export of names; an empty statement.
+/// `var` with a value is left out: at a script's top level it assigns to the
+/// global object, which can refuse it. Imports are left out of `declared`:
+/// an imported binding can be uninitialized in a cycle.
+fn completes_normally(statement: &Statement<'_>, declared: &[&str]) -> bool {
+    match statement {
+        Statement::EmptyStatement(_)
+        | Statement::FunctionDeclaration(_)
+        | Statement::TSTypeAliasDeclaration(_)
+        | Statement::TSInterfaceDeclaration(_) => true,
+        Statement::VariableDeclaration(declaration) => {
+            binding_completes_normally(declaration, declared)
+        }
+        Statement::ExportNamedDeclaration(export) => match &export.declaration {
+            None => true,
+            Some(Declaration::VariableDeclaration(declaration)) => {
+                binding_completes_normally(declaration, declared)
+            }
+            Some(
+                Declaration::FunctionDeclaration(_)
+                | Declaration::TSTypeAliasDeclaration(_)
+                | Declaration::TSInterfaceDeclaration(_),
+            ) => true,
+            Some(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// `let`, `const` or a bare `var` whose every name is plain and whose every
+/// value cannot throw.
+fn binding_completes_normally(declaration: &VariableDeclaration<'_>, declared: &[&str]) -> bool {
+    let kind_allows = |has_value: bool| match declaration.kind {
+        VariableDeclarationKind::Let | VariableDeclarationKind::Const => true,
+        VariableDeclarationKind::Var => !has_value,
+        _ => false,
+    };
+    !declaration.declare
+        && declaration.declarations.iter().all(|declarator| {
+            matches!(declarator.id, BindingPattern::BindingIdentifier(_))
+                && kind_allows(declarator.init.is_some())
+                && declarator
+                    .init
+                    .as_ref()
+                    .is_none_or(|value| evaluates_without_throwing(value, declared))
+        })
+}
+
+/// An expression whose evaluation can neither throw nor run code: a
+/// literal, a function made but not called, a name of `declared`, and
+/// arrays and objects of those with nothing computed or spread.
+fn evaluates_without_throwing(expression: &Expression<'_>, declared: &[&str]) -> bool {
+    match expression {
+        Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_) => true,
+        Expression::TemplateLiteral(template) => template.expressions.is_empty(),
+        Expression::Identifier(identifier) => declared.contains(&identifier.name.as_str()),
+        // `-1`, `!0`, `void 0`; `+` on a BigInt throws.
+        Expression::UnaryExpression(unary) => match unary.operator {
+            UnaryOperator::UnaryNegation | UnaryOperator::LogicalNot | UnaryOperator::Void => {
+                matches!(
+                    unary.argument,
+                    Expression::NumericLiteral(_)
+                        | Expression::BigIntLiteral(_)
+                        | Expression::StringLiteral(_)
+                        | Expression::BooleanLiteral(_)
+                        | Expression::NullLiteral(_)
+                )
+            }
+            UnaryOperator::UnaryPlus => matches!(unary.argument, Expression::NumericLiteral(_)),
+            _ => false,
+        },
+        Expression::ArrayExpression(array) => array.elements.iter().all(|element| match element {
+            ArrayExpressionElement::Elision(_) => true,
+            ArrayExpressionElement::SpreadElement(_) => false,
+            element => element
+                .as_expression()
+                .is_some_and(|element| evaluates_without_throwing(element, declared)),
+        }),
+        Expression::ObjectExpression(object) => object.properties.iter().all(|property| {
+            let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(property) = property else {
+                return false;
+            };
+            !property.computed && evaluates_without_throwing(&property.value, declared)
+        }),
+        Expression::ParenthesizedExpression(inner) => {
+            evaluates_without_throwing(&inner.expression, declared)
+        }
+        Expression::TSAsExpression(inner) => {
+            evaluates_without_throwing(&inner.expression, declared)
+        }
+        Expression::TSSatisfiesExpression(inner) => {
+            evaluates_without_throwing(&inner.expression, declared)
+        }
+        Expression::TSNonNullExpression(inner) => {
+            evaluates_without_throwing(&inner.expression, declared)
+        }
+        Expression::TSTypeAssertion(inner) => {
+            evaluates_without_throwing(&inner.expression, declared)
+        }
+        _ => false,
+    }
+}
+
+/// The plain names a statement of a list declares, for the statements after
+/// it: its `let`, `const` and `var` names, its function and its class.
+fn declared_names<'s>(statement: &'s Statement<'_>, names: &mut Vec<&'s str>) {
+    let declaration = match statement {
+        Statement::ExportNamedDeclaration(export) => match &export.declaration {
+            Some(Declaration::VariableDeclaration(declaration)) => Some(&**declaration),
+            Some(Declaration::FunctionDeclaration(function)) => {
+                names.extend(function.id.as_ref().map(|id| id.name.as_str()));
+                None
+            }
+            Some(Declaration::ClassDeclaration(class)) => {
+                names.extend(class.id.as_ref().map(|id| id.name.as_str()));
+                None
+            }
+            _ => None,
+        },
+        Statement::VariableDeclaration(declaration) => Some(&**declaration),
+        Statement::FunctionDeclaration(function) => {
+            names.extend(function.id.as_ref().map(|id| id.name.as_str()));
+            None
+        }
+        Statement::ClassDeclaration(class) => {
+            names.extend(class.id.as_ref().map(|id| id.name.as_str()));
+            None
+        }
+        _ => None,
+    };
+    for declarator in declaration.into_iter().flat_map(|d| d.declarations.iter()) {
+        if let BindingPattern::BindingIdentifier(id) = &declarator.id {
+            names.push(id.name.as_str());
+        }
     }
 }
 
@@ -6251,6 +6425,7 @@ fn instrument_candidate_with_binding(
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         after_statement: None,
         label_body: false,
+        labelled: false,
         inline_names: None,
     };
     transformer.visit_program(&mut parsed.program);
@@ -9860,6 +10035,9 @@ struct ControlProbeV2Transformer<'a, 's> {
     /// The statement being visited is the body of a label, which has to stay
     /// on it: what goes after the statement goes after the label.
     label_body: bool,
+    /// The statement being walked is a label's body: a `break` of that label
+    /// in it goes to the statement after it.
+    labelled: bool,
     /// The temporaries of a decision inside a parameter default, for the
     /// arrow that has to declare them around its conditional expression.
     inline_names: Option<Vec<String>>,
@@ -10586,6 +10764,7 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
     fn visit_statement(&mut self, statement: &mut Statement<'a>) {
         let label_body = self.label_body;
         self.label_body = matches!(statement, Statement::LabeledStatement(_));
+        self.labelled = label_body;
         walk_mut::walk_statement(self, statement);
         self.label_body = false;
         if label_body {
@@ -10654,7 +10833,15 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         let plan = decision_outcome_is_variable(&statement.test)
             .then(|| self.reserve_decision(&statement.test));
         self.visit_expression(&mut statement.test);
-        let reads = if statement.alternate.is_some() {
+        // A guard, `if (x) return;`, whose consequent never runs to its end:
+        // the statement after it runs exactly when the test was false, so
+        // the false outcome is recorded there with no frame to say so. Not
+        // the body of a label, which `break` in the consequent would leave
+        // for the statement after it.
+        let guard = statement.alternate.is_none()
+            && !std::mem::take(&mut self.labelled)
+            && never_completes(&statement.consequent);
+        let reads = if statement.alternate.is_some() || guard {
             DecisionReads::Nothing
         } else {
             DecisionReads::Frame
@@ -10667,6 +10854,23 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         let Some(applied) = applied else {
             return;
         };
+        if guard {
+            let taken = self
+                .ast
+                .statement_expression(Span::default(), self.outcome(&applied, true));
+            self.prepend_statement(&mut statement.consequent, taken);
+            let skipped = self.ast.statement_expression(
+                Span::default(),
+                self.ast.expression_logical(
+                    Span::default(),
+                    self.number(1),
+                    LogicalOperator::And,
+                    self.outcome(&applied, false),
+                ),
+            );
+            self.after_statement = Some((None, skipped));
+            return;
+        }
         let Some(alternate) = &mut statement.alternate else {
             let taken = self
                 .ast
@@ -15607,6 +15811,10 @@ export function shapes(n: number): unknown {
                 "  if (client && strict) return client;\n",
                 "  return null;\n",
                 "}\n",
+                "export function count(client: { id: number } | null, strict: boolean, seen: number[]) {\n",
+                "  if (client && strict) seen.push(client.id);\n",
+                "  return seen;\n",
+                "}\n",
                 "export function size(list: string[] | null) {\n",
                 "  if (!list) { return 0; } else { return list.length; }\n",
                 "}\n",
@@ -15621,17 +15829,61 @@ export function shapes(n: number): unknown {
             // condition ends in the assignment of its own value.
             // The true outcome of `&&` alone has one vector, both conditions
             // true (2 + 3 * 2), and is recorded as that number.
-            "if ((t0 = 1, t2 = 0, t1 = client) && (t0 += 3, t2 = strict)) {\n\t\t\tEND(0, 8, 1), t0 = 0;",
+            "if ((t0 = 1, t2 = 0, t1 = client) && (t0 += 3, t2 = strict)) {\n\t\t\tEND(0, 8, 1);",
             // Without an `else` there is nowhere inside the statement for the
             // false outcome, and an `else` made for it would be a branch to
-            // a coverage tool the tests run: it is recorded after the `if`,
-            // when the frame says it has not been.
-            "\t\t}\n\t\tt0 && END(0, t0 + +!!t1 + 3 * +!!t2);\n\t}",
+            // a coverage tool the tests run: it is recorded after the `if`.
+            // A guard's consequent never runs to its end, so the statement
+            // after it runs only when the test was false: no frame says so.
+            "\t\t}\n\t\t1 && END(0, t0 + +!!t1 + 3 * +!!t2);\n\t}",
+            // Any other `if`: when the frame says it has not been.
+            "if ((t3 = 1, t5 = 0, t4 = client) && (t3 += 3, t5 = strict)) {\n\t\t\tEND(1, 8, 1), t3 = 0;",
+            "\t\t}\n\t\tt3 && END(1, t3 + +!!t4 + 3 * +!!t5);\n\t}",
             // A lone condition's value is the outcome: each branch records its
             // one vector, and the test is left as written.
-            "if (!list) {\n\t\tEND(1, 2, 1);",
-            "} else {\n\t\tEND(1, 1);",
-            "return list ? (void END(2, 2, 1), list[0]) : (void END(2, 1), undefined);",
+            "if (!list) {\n\t\tEND(2, 2, 1);",
+            "} else {\n\t\tEND(2, 1);",
+            "return list ? (void END(3, 2, 1), list[0]) : (void END(3, 1), undefined);",
+        ] {
+            assert!(shaped.contains(expected), "{expected}\n{shaped}");
+        }
+    }
+
+    #[test]
+    fn a_guard_records_its_false_outcome_after_itself_without_a_frame() {
+        // A consequent that can only leave -- `return`, `throw`, `break`,
+        // `continue`, alone or last in its block -- leaves the statement after
+        // the `if` to the false outcome alone. A consequent that may run to
+        // its end, or a label's body that `break` would leave for the
+        // statement after it, keeps the frame.
+        let shaped = decision_shape(
+            concat!(
+                "export function guards(list: number[], n: number) {\n",
+                "  for (const item of list) {\n",
+                "    if (item < 0) continue;\n",
+                "    if (item > 9) { n += item; break; }\n",
+                "    if (item === 5) { if (n) return n; }\n",
+                "    if (item === 7) throw new Error('seven');\n",
+                "  }\n",
+                "  done: if (n > 3) { n = 3; break done; }\n",
+                "  return n;\n",
+                "}\n",
+            ),
+            "src/guards.ts",
+        );
+        for expected in [
+            "if (item < 0) {\n\t\t\t\t\t\tEND(0, 2, 1);",
+            "continue;\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(0, 1);",
+            "if (item > 9) {\n\t\t\t\t\t\tEND(1, 2, 1);",
+            "break;\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(1, 1);",
+            // Its last statement is an `if`, which may run to its end.
+            "if (t0 = 1, item === 5) {\n\t\t\t\t\t\tEND(2, 2, 1), t0 = 0;",
+            "t0 && END(2, 1);",
+            "if (n) {\n\t\t\t\t\t\t\t\tEND(3, 2, 1);",
+            "return n;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\t1 && END(3, 1);",
+            "throw new Error(\"seven\");\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(4, 1);",
+            "done: if (t1 = 1, n > 3) {\n\t\t\tEND(5, 2, 1), t1 = 0;",
+            "\t\t}\n\t\tt1 && END(5, 1);",
         ] {
             assert!(shaped.contains(expected), "{expected}\n{shaped}");
         }
@@ -15662,10 +15914,10 @@ export function shapes(n: number): unknown {
             "\t\t}\n\t\tt0 && END(0, 1);\n\t}",
             // A `do … while` body runs before its test: the frame says whether
             // one came before this iteration, and starts cleared.
-            "{\n\t\tt2 = 0;\n\t\tdo {\n\t\t\tt2 && (END(2, 2, 1), t2 = 0);",
-            "} while (t2 = 1, i > 0);\n\t\tt2 && END(2, 1);\n\t}",
-            "for (let j = 0; t3 = 1, j < limit; j++) {\n\t\t\tEND(3, 2, 1), t3 = 0;",
-            "\t\t}\n\t\tt3 && END(3, 1);\n\t}",
+            "{\n\t\tt1 = 0;\n\t\tdo {\n\t\t\tt1 && (END(2, 2, 1), t1 = 0);",
+            "} while (t1 = 1, i > 0);\n\t\tt1 && END(2, 1);\n\t}",
+            "for (let j = 0; t2 = 1, j < limit; j++) {\n\t\t\tEND(3, 2, 1), t2 = 0;",
+            "\t\t}\n\t\tt2 && END(3, 1);\n\t}",
         ] {
             assert!(shaped.contains(expected), "{expected}\n{shaped}");
         }
@@ -17819,6 +18071,54 @@ export function shapes(n: number): unknown {
         assert_eq!(merged(&[1, 9], vec![1, 1, 1], run), (3, vec![]));
         assert_eq!(merged(&[], vec![2, 1, 1], run), (2, vec![[2, 1]]));
         assert_eq!(merged(&[], vec![1, 2, 1], run), (3, vec![]));
+    }
+
+    /// Between two statement probes, a statement that runs to its end
+    /// whenever it starts lets the second merge into the first: a binding of
+    /// literals, functions and names an earlier statement of the list
+    /// declared; a function or type declaration; an export of names.
+    #[test]
+    fn probes_merge_across_statements_that_always_complete() {
+        let merged = |source: &str| {
+            let points = source.matches("hit(").count();
+            let named = PlacesNamed {
+                file: "file".into(),
+                hit: "hit".into(),
+                others: Vec::new(),
+                counts: vec![1; points],
+            };
+            let mut merger = adjacent_probe_merger("hit", &named, &[]);
+            with_program(source, |_, program| merger.merge(&mut program.body));
+            merger.follows
+        };
+        assert_eq!(
+            merged(concat!(
+                "hit(0);\nconst a = 1, b = -2, c = `t`, d = [1, , null], e = { f: () => a, g() {} };\n",
+                "hit(1);\nlet h;\nhit(2);\nfunction i() {}\nhit(3);\nexport const j = (a);\n",
+                "hit(4);\nexport { a };\nhit(5);\n",
+            )),
+            vec![[1, 0], [2, 0], [3, 0], [4, 0], [5, 0]]
+        );
+        // Each of these can throw, run code or leave: the probe after it stays.
+        for between in [
+            "const a = f();",
+            "const a = undeclared;",
+            "const a = +1n;",
+            "var a = 1;",
+            "const { a } = {};",
+            "const a = [...b];",
+            "const a = { [k]: 1 };",
+            "const a = `${b}`;",
+            "class A {}",
+            "a = 1;",
+            "import x from \"x\";\nconst a = x;",
+        ] {
+            assert_eq!(
+                merged(&format!("hit(0);\n{between}\nhit(1);\n")),
+                Vec::<[usize; 2]>::new(),
+                "{between}"
+            );
+        }
     }
 
     /// The registration is the declaration of the module's file name whose
