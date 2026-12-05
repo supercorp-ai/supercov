@@ -1964,27 +1964,27 @@ fn changed_line_needs(
 }
 
 fn render_needs(needs: &[ChangedLineNeed]) -> String {
-    if needs.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("\nWhat a test still needs on the changed lines:\n");
-    for need in needs {
-        out.push_str(&format!(
-            "  {}:{}  {}  {}\n",
-            need.file,
-            need.line,
-            if need.state == "missing" {
+    let listed = needs
+        .iter()
+        .map(|need| {
+            let state = if need.state == "missing" {
                 "not run    "
             } else {
                 "partly run "
-            },
-            need.source.as_deref().unwrap_or("(source unavailable)")
-        ));
-        for each in &need.needs {
-            out.push_str(&format!("      {each}\n"));
-        }
+            };
+            let source = need.source.as_deref().unwrap_or("(source unavailable)");
+            let below = need
+                .needs
+                .iter()
+                .map(|each| format!("      {each}\n"))
+                .collect::<String>();
+            format!("  {}:{}  {state}  {source}\n{below}", need.file, need.line)
+        })
+        .collect::<String>();
+    if listed.is_empty() {
+        return listed;
     }
-    out
+    format!("\nWhat a test still needs on the changed lines:\n{listed}")
 }
 
 fn render_patch(

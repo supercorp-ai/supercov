@@ -248,15 +248,15 @@ fn python(root: &Path) -> Option<Result<Found, String>> {
             "manage.py is here: a Django project, whose tests need its settings".into(),
         ));
     }
-    // unittest finds test*.py here, and in the packages below.
+    // unittest finds test*.py here, and in the test packages below.
     let unittest = fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
         .any(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            (name.starts_with("test") && name.ends_with(".py"))
-                || (entry.path().join("__init__.py").exists() && name.starts_with("test"))
+            name.starts_with("test")
+                && (name.ends_with(".py") || entry.path().join("__init__.py").exists())
         });
     if unittest {
         return found(
