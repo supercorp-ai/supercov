@@ -458,6 +458,12 @@ fn a_patch_leaves_out_what_cannot_be_measured_and_refuses_unread_detail() {
     project.git(&["init", "-q"]);
     project.commit("scoped");
     project.edit("src/scoped.js", "  return a + b;", "  return b + a;");
+    // The line whose body is outside measurement changes too.
+    project.edit(
+        "src/scoped.js",
+        "  with (scope) {",
+        "  with (scope) { // the scope",
+    );
     project.measure(&[]);
     let patch = project
         .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
