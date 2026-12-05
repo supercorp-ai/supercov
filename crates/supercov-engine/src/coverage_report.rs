@@ -3404,76 +3404,6 @@ fn create_coverage_view_with_model(
         summary.completeness_blocked = Some(true);
     }
 
-    // Each dimension summarises the decisions summarised whole above, over
-    // fewer tests: what read whole reads in part.
-    let dimension_coverage = |field: &str| -> Vec<DimensionCoverage> {
-        let values = tests
-            .iter()
-            .map(|test| {
-                if field == "kind" {
-                    test.provenance.kind.clone()
-                } else {
-                    test.provenance.runner.clone()
-                }
-            })
-            .collect::<BTreeSet<_>>();
-        values
-            .into_iter()
-            .map(|value| {
-                let in_dimension = |test: &&TestCoverageResult| {
-                    if field == "kind" {
-                        test.provenance.kind == value
-                    } else {
-                        test.provenance.runner == value
-                    }
-                };
-                // Coverage is summarised over the tests that have coverage of
-                // their own. A Go test that called `t.Parallel()` reached real
-                // code and contributes no hits, because nothing can say which
-                // code -- so counting it here reported a package covered
-                // entirely by parallel tests as covered 0%, which is a wrong
-                // number rather than a missing one.
-                let selected = tests
-                    .iter()
-                    .filter(in_dimension)
-                    .filter(|test| coverage_is_its_own(&test.attribution))
-                    .map(|test| test.id.clone())
-                    .collect::<BTreeSet<_>>();
-                let counted = tests
-                    .iter()
-                    .filter(in_dimension)
-                    .map(|test| test.id.clone())
-                    .collect::<BTreeSet<_>>();
-                DimensionCoverage {
-                    kind: (field == "kind").then(|| value.clone()),
-                    runner: (field == "runner").then(|| value.clone()),
-                    // Counted whether or not anything could be attributed to
-                    // them: they ran.
-                    tests: tests
-                        .iter()
-                        .filter(|test| counted.contains(&test.id) && test.role == "test")
-                        .count(),
-                    setups: tests
-                        .iter()
-                        .filter(|test| counted.contains(&test.id) && test.role == "setup")
-                        .count(),
-                    attributed: tests
-                        .iter()
-                        .filter(|test| selected.contains(&test.id) && test.role == "test")
-                        .count(),
-                    summary: summary_for_results(
-                        &decisions,
-                        &points,
-                        &branches,
-                        &lines,
-                        Some(&selected),
-                    )
-                    .expect("summarised whole above"),
-                }
-            })
-            .collect()
-    };
-
     Ok(CoverageView {
         generated_at: generated_at.into(),
         variant: coverage_model.variant.clone(),
@@ -3489,8 +3419,12 @@ fn create_coverage_view_with_model(
         limitations: manifest.limitations.clone(),
         transport: None,
         summary,
-        coverage_by_kind: dimension_coverage("kind"),
-        coverage_by_runner: dimension_coverage("runner"),
+        coverage_by_kind: dimension_coverage(
+            "kind", &tests, &decisions, &points, &branches, &lines,
+        ),
+        coverage_by_runner: dimension_coverage(
+            "runner", &tests, &decisions, &points, &branches, &lines,
+        ),
         decisions,
         points,
         branches,
@@ -3499,6 +3433,78 @@ fn create_coverage_view_with_model(
         phases,
         lines,
     })
+}
+
+/// Each dimension's row: the decisions, points, branches and lines summarised
+/// whole, over the tests of one kind or runner -- what read whole reads in
+/// part.
+fn dimension_coverage(
+    field: &str,
+    tests: &[TestCoverageResult],
+    decisions: &[DecisionResult],
+    points: &[PointResult],
+    branches: &[BranchResult],
+    lines: &[LineResult],
+) -> Vec<DimensionCoverage> {
+    let values = tests
+        .iter()
+        .map(|test| {
+            if field == "kind" {
+                test.provenance.kind.clone()
+            } else {
+                test.provenance.runner.clone()
+            }
+        })
+        .collect::<BTreeSet<_>>();
+    values
+        .into_iter()
+        .map(|value| {
+            let in_dimension = |test: &&TestCoverageResult| {
+                if field == "kind" {
+                    test.provenance.kind == value
+                } else {
+                    test.provenance.runner == value
+                }
+            };
+            // Coverage is summarised over the tests that have coverage of
+            // their own. A Go test that called `t.Parallel()` reached real
+            // code and contributes no hits, because nothing can say which
+            // code -- so counting it here reported a package covered
+            // entirely by parallel tests as covered 0%, which is a wrong
+            // number rather than a missing one.
+            let selected = tests
+                .iter()
+                .filter(in_dimension)
+                .filter(|test| coverage_is_its_own(&test.attribution))
+                .map(|test| test.id.clone())
+                .collect::<BTreeSet<_>>();
+            let counted = tests
+                .iter()
+                .filter(in_dimension)
+                .map(|test| test.id.clone())
+                .collect::<BTreeSet<_>>();
+            DimensionCoverage {
+                kind: (field == "kind").then(|| value.clone()),
+                runner: (field == "runner").then(|| value.clone()),
+                // Counted whether or not anything could be attributed to
+                // them: they ran.
+                tests: tests
+                    .iter()
+                    .filter(|test| counted.contains(&test.id) && test.role == "test")
+                    .count(),
+                setups: tests
+                    .iter()
+                    .filter(|test| counted.contains(&test.id) && test.role == "setup")
+                    .count(),
+                attributed: tests
+                    .iter()
+                    .filter(|test| selected.contains(&test.id) && test.role == "test")
+                    .count(),
+                summary: summary_for_results(decisions, points, branches, lines, Some(&selected))
+                    .expect("summarised whole above"),
+            }
+        })
+        .collect()
 }
 
 /// A run's views one at a time, each built when asked for: what the index
@@ -3626,8 +3632,18 @@ pub fn analyze_coverage_results(
         passing_is_all,
         passing_is_every_result(&request.raw_results)
     );
+    // A run whose results outside the passed view recorded nothing -- tests
+    // it skipped, most often -- has a passed view that is the whole view
+    // without those tests: built again, it was the work of a second whole
+    // view beside the first, 35 billion instructions of Excalidraw's run,
+    // which skips 48 of its 7,052 tests.
+    let left_out = if passing_is_all {
+        Some(BTreeSet::new())
+    } else {
+        silent_left_out(&request.raw_results, &passing)
+    };
     let (view, passed, failed) = std::thread::scope(|scope| {
-        let passed = (!passing_is_all).then(|| scope.spawn(|| build(&passing)));
+        let passed = left_out.is_none().then(|| scope.spawn(|| build(&passing)));
         let failed = scope.spawn(|| build(&failing));
         let view = build(&all);
         (
@@ -3640,7 +3656,12 @@ pub fn analyze_coverage_results(
     // what built whole builds in part.
     let view = view?;
     let (passed, failed) = (
-        passed.map_or_else(|| view.clone(), |passed| passed.expect("built whole above")),
+        match (passed, &left_out) {
+            (Some(passed), _) => passed.expect("built whole above"),
+            (None, left_out) => {
+                view_without(&view, left_out.as_ref().expect("left out when not built"))
+            }
+        },
         failed.expect("built whole above"),
     );
     let execution = match request.test_exit_code {
@@ -3665,6 +3686,138 @@ pub fn analyze_coverage_results(
         mutation: None,
         passed_is_whole: passing_is_all,
     })
+}
+
+/// The tests of the results outside `passing` (a subsequence of `results`,
+/// in order) when none of those results recorded anything -- no phase, no
+/// snapshot, no server record -- and none of their tests has a result in
+/// `passing`: the whole view without those tests is then the passed view.
+fn silent_left_out<'a>(
+    results: &'a [RawTestResult],
+    passing: &[&RawTestResult],
+) -> Option<BTreeSet<&'a str>> {
+    let mut kept = passing.iter().peekable();
+    let mut left_out = BTreeSet::new();
+    for raw in results {
+        if kept.next_if(|kept| std::ptr::eq(**kept, raw)).is_some() {
+            continue;
+        }
+        if !(raw.phases.is_empty()
+            && raw.runtime.is_empty()
+            && raw.browser.is_empty()
+            && raw.server.is_empty())
+        {
+            return None;
+        }
+        left_out.insert(raw_test_id(raw));
+    }
+    let passing_tests = passing
+        .iter()
+        .map(|raw| raw_test_id(raw))
+        .collect::<HashSet<_>>();
+    left_out
+        .iter()
+        .all(|test| !passing_tests.contains(test))
+        .then_some(left_out)
+}
+
+/// `view` without the tests `left_out`, which recorded nothing: as
+/// `create_coverage_view_with_model` builds it from the results of the other
+/// tests. What no test of `left_out` reached -- every obligation, line and
+/// phase -- is the same; its tests, test files and kind and runner rows are
+/// those of the tests left. Its large parts are copied side by side: one
+/// after another, copying Excalidraw's whole view took 1.5 s.
+fn view_without(view: &CoverageView, left_out: &BTreeSet<&str>) -> CoverageView {
+    let (decisions, points, branches, lines, phases, tests) = std::thread::scope(|scope| {
+        let decisions = scope.spawn(|| view.decisions.clone());
+        let points = scope.spawn(|| view.points.clone());
+        let branches = scope.spawn(|| view.branches.clone());
+        let lines = scope.spawn(|| view.lines.clone());
+        let phases = scope.spawn(|| view.phases.clone());
+        let tests = view
+            .tests
+            .iter()
+            .filter(|test| !left_out.contains(test.id.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        (
+            decisions.join().unwrap_or_else(crate::threads::rethrow),
+            points.join().unwrap_or_else(crate::threads::rethrow),
+            branches.join().unwrap_or_else(crate::threads::rethrow),
+            lines.join().unwrap_or_else(crate::threads::rethrow),
+            phases.join().unwrap_or_else(crate::threads::rethrow),
+            tests,
+        )
+    });
+    let (test_files, coverage_by_kind, coverage_by_runner) = if left_out.is_empty() {
+        (
+            view.test_files.clone(),
+            view.coverage_by_kind.clone(),
+            view.coverage_by_runner.clone(),
+        )
+    } else {
+        let by_id = tests
+            .iter()
+            .map(|test| (test.id.as_str(), test))
+            .collect::<FastMap<_, _>>();
+        // A test file's lines are its tests' lines, and those left out have
+        // none.
+        let test_files = view
+            .test_files
+            .iter()
+            .filter_map(|file| {
+                let kept = file
+                    .tests
+                    .iter()
+                    .filter(|test| !left_out.contains(test.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let of_kept = |trait_of: fn(&TestCoverageResult) -> &String| {
+                    let values = kept
+                        .iter()
+                        .map(|test| trait_of(by_id[test.as_str()]).clone())
+                        .collect::<BTreeSet<_>>();
+                    sorted(&values)
+                };
+                if kept.is_empty() {
+                    return None;
+                }
+                let (runners, kinds) = (
+                    of_kept(|test| &test.provenance.runner),
+                    of_kept(|test| &test.provenance.kind),
+                );
+                Some(TestFileResult {
+                    file: file.file.clone(),
+                    tests: kept,
+                    runners,
+                    kinds,
+                    lines: file.lines.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let dimension =
+            |field| dimension_coverage(field, &tests, &decisions, &points, &branches, &lines);
+        (test_files, dimension("kind"), dimension("runner"))
+    };
+    CoverageView {
+        generated_at: view.generated_at.clone(),
+        variant: view.variant.clone(),
+        scope: view.scope.clone(),
+        model: view.model.clone(),
+        integrity: view.integrity.clone(),
+        limitations: view.limitations.clone(),
+        transport: view.transport.clone(),
+        summary: view.summary.clone(),
+        coverage_by_kind,
+        coverage_by_runner,
+        decisions,
+        points,
+        branches,
+        tests,
+        test_files,
+        phases,
+        lines,
+    }
 }
 
 /// Parse each entry on its own, on every core, keeping their order. Every
@@ -6356,6 +6509,138 @@ mod tests {
         assert_eq!(report.filters.passed, built);
         assert_eq!(report.filters.passed, report.view);
         assert!(report.filters.failed.tests.is_empty());
+    }
+
+    /// A run whose results outside the passed view recorded nothing takes
+    /// its passed view from the whole view without their tests, and it is
+    /// what building it from the passing results gives: tests skipped beside
+    /// passing ones in a file, a file whose tests were all skipped, and a kind
+    /// and a runner only skipped tests had. A result outside it that recorded
+    /// something, or whose test passed in another attempt, has it built.
+    #[test]
+    fn a_passed_view_without_silent_tests_is_the_one_built_from_passing_results() {
+        let manifest = CoverageManifest {
+            unmeasured: Vec::new(),
+            decisions: vec![],
+            points: vec![point("a", 1), point("b", 2), point("unreached", 3)],
+            branches: vec![],
+            limitations: vec![],
+            scope: None,
+            assertion_sites: Vec::new(),
+            probe_tables: Default::default(),
+        };
+        let silent = |id: &str, file: &str, kind: &str, runner: &str| {
+            let mut result = raw(id, 0, "skipped", &[]);
+            result.runtime.clear();
+            result.test_file = Some(file.into());
+            result.provenance.kind = kind.into();
+            result.provenance.runner = runner.into();
+            result
+        };
+        let mut other_runner = raw("other runner", 0, "passed", &["b"]);
+        other_runner.provenance.runner = "vitest".into();
+        let request = CoverageReportRequest {
+            run_id: "run".into(),
+            manifest,
+            raw_results: vec![
+                silent("skipped first", "tests/app.test.js", "unit", "node:test"),
+                raw("first", 0, "passed", &["a"]),
+                silent(
+                    "skipped alone",
+                    "tests/skipped.test.js",
+                    "e2e",
+                    "playwright",
+                ),
+                other_runner,
+                raw("second", 0, "passed", &["a", "b"]),
+                silent("skipped beside", "tests/app.test.js", "unit", "vitest"),
+            ],
+            generated_at: "time".into(),
+            coverage_model: None,
+            integrity: Some(serde_json::json!({"fingerprint": "f"})),
+            test_exit_code: ExitCodeInput::Missing,
+        };
+        let passing = passing_coverage_results(&request.raw_results);
+        assert_eq!(passing.len(), 3);
+        assert_eq!(
+            silent_left_out(&request.raw_results, &passing),
+            Some(BTreeSet::from([
+                "skipped alone",
+                "skipped beside",
+                "skipped first"
+            ]))
+        );
+        let report = analyze_coverage_results(&request).unwrap();
+        let built =
+            analyze_coverage_view(&request, crate::coverage_index::CoverageViewId::Passed).unwrap();
+        assert_eq!(report.filters.passed, built);
+        assert_ne!(report.filters.passed, report.view);
+        assert!(!report.passed_is_whole);
+        assert_eq!(report.view.test_files.len(), 2);
+        assert_eq!(report.filters.passed.test_files.len(), 1);
+        assert_eq!(report.view.coverage_by_kind.len(), 2);
+        assert_eq!(report.filters.passed.coverage_by_kind.len(), 1);
+
+        // A result outside it that recorded something: built.
+        let mut observed = request.clone();
+        observed.raw_results[0].runtime = raw("x", 0, "skipped", &["unreached"]).runtime;
+        let passing = passing_coverage_results(&observed.raw_results);
+        assert_eq!(silent_left_out(&observed.raw_results, &passing), None);
+        for recorded in [
+            |result: &mut RawTestResult| {
+                result.phases.push(CoveragePhase {
+                    id: "p".into(),
+                    kind: "test".into(),
+                    operation: "p".into(),
+                    source: None,
+                    caused_by_phase_id: None,
+                    started_at_ms: 1,
+                    ended_at_ms: Some(2),
+                    status: None,
+                    error: None,
+                })
+            },
+            |result: &mut RawTestResult| result.browser = raw("x", 0, "skipped", &[]).runtime,
+            |result: &mut RawTestResult| {
+                result.server.push(ServerRecord {
+                    record_type: "hit".into(),
+                    vector: None,
+                    id: Some("a".into()),
+                    timestamp_ms: None,
+                    phase_id: None,
+                    scope: None,
+                    request: None,
+                    outcome: None,
+                })
+            },
+        ] {
+            let mut recorded_request = request.clone();
+            recorded(&mut recorded_request.raw_results[0]);
+            let passing = passing_coverage_results(&recorded_request.raw_results);
+            assert_eq!(
+                silent_left_out(&recorded_request.raw_results, &passing),
+                None
+            );
+        }
+        let report = analyze_coverage_results(&observed).unwrap();
+        assert_eq!(
+            report.filters.passed,
+            analyze_coverage_view(&observed, crate::coverage_index::CoverageViewId::Passed)
+                .unwrap()
+        );
+        // A test skipped in one attempt that passed in another: built, its
+        // attempts in the passed view being the passing one's alone.
+        let mut retried = request.clone();
+        retried
+            .raw_results
+            .push(raw("skipped first", 1, "passed", &["b"]));
+        let passing = passing_coverage_results(&retried.raw_results);
+        assert_eq!(silent_left_out(&retried.raw_results, &passing), None);
+        let report = analyze_coverage_results(&retried).unwrap();
+        assert_eq!(
+            report.filters.passed,
+            analyze_coverage_view(&retried, crate::coverage_index::CoverageViewId::Passed).unwrap()
+        );
     }
 
     #[test]
