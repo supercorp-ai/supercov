@@ -1890,7 +1890,7 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
         (
             "a plugin is not pytest, and unittest finds the test files",
             vec![
-                "requirements.txt=pytest-cov\n",
+                "requirements.txt=pytest-cov\npytest_bdd\nzope.interface>=5\n",
                 "requirements.in=pytest\n",
                 "pyproject.toml=[project]\nname = \"a\"\nversion = \"1\"\n[tool.setuptools]\nzip-safe = false\n[tool.a]\nlevel = 3\n",
                 "setup.cfg=[metadata]\nname = a\n",
@@ -1901,7 +1901,7 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
         ),
         (
             "unittest in a test package",
-            vec!["tests/__init__.py", "tests/test_a.py"],
+            vec!["tests/__init__.py", "tests/test_a.py", "helper.py"],
             Ok(("python -m unittest", "test files and no pytest")),
         ),
         (
