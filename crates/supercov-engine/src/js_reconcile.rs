@@ -1274,11 +1274,70 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
             }
         }
     };
-    for piece in pieces {
+    // Where the author's text before an insertion ends, in the source, and
+    // where the author's text after it starts.
+    let mut authored_end: Option<(u32, u32)> = None;
+    let next_authored = pieces
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            pieces[index + 1..].iter().find_map(|piece| match piece {
+                Piece::Source(start, _) => Some(source_lines.position(source, *start)),
+                Piece::Inserted(_) => None,
+            })
+        })
+        .collect::<Vec<_>>();
+    for (index, piece) in pieces.iter().enumerate() {
         match piece {
             Piece::Inserted(text) => {
-                tokens.push(oxc_sourcemap::Token::new(line, column, 0, 0, None, None));
-                advance(text, &mut line, &mut column);
+                // What Supercov inserted maps to nothing, so a range that
+                // starts in it (a probe's own branch) is in no report. Its
+                // closing brackets and semicolons map to where the author's
+                // text before them ends: a function or a branch of the
+                // author's whose range ends on a bracket Supercov closed
+                // (the block a probe made of an arrow's body) ends there, as
+                // it does without Supercov, instead of in nothing.
+                // A block Supercov opened around the author's statements
+                // (an `if`'s branch, a loop's body) starts, for V8, at its
+                // `{`; without Supercov the branch starts at the author's
+                // statement, where that `{` maps.
+                let opens_onto = matches!(pieces.get(index + 1), Some(Piece::Source(..)))
+                    .then_some(next_authored[index])
+                    .flatten();
+                let mut closing = None;
+                for unit in text.chars() {
+                    if unit == '{'
+                        && let Some((source_line, source_column)) = opens_onto
+                    {
+                        tokens.push(oxc_sourcemap::Token::new(
+                            line,
+                            column,
+                            source_line,
+                            source_column,
+                            Some(0),
+                            None,
+                        ));
+                        closing = None;
+                        column += 1;
+                        continue;
+                    }
+                    let closes = matches!(unit, ')' | ']' | '}' | ';');
+                    if closing != Some(closes) {
+                        tokens.push(match authored_end.filter(|_| closes) {
+                            Some((source_line, source_column)) => oxc_sourcemap::Token::new(
+                                line,
+                                column,
+                                source_line,
+                                source_column,
+                                Some(0),
+                                None,
+                            ),
+                            None => oxc_sourcemap::Token::new(line, column, 0, 0, None, None),
+                        });
+                        closing = Some(closes);
+                    }
+                    column += unit.len_utf16() as u32;
+                }
             }
             Piece::Source(start, end) => {
                 let text = &source[*start as usize..*end as usize];
@@ -1305,6 +1364,7 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                         &mut column,
                     );
                 }
+                authored_end = Some(source_lines.position(source, *end));
             }
         }
     }
@@ -1381,6 +1441,9 @@ mod tests {
             (1, 9, Some((1, 5))),
             (1, 10, Some((1, 6))),
             (1, 11, Some((1, 7))),
+            // The insertion's closing `);` maps to where the author's text
+            // before it ends.
+            (1, 2, Some((1, 0))),
         ] {
             assert!(tokens.contains(&expected), "{expected:?} in {tokens:?}");
         }
