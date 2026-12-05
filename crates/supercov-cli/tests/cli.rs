@@ -33617,3 +33617,62 @@ fn a_merged_ruby_run_s_mutants_run_under_a_command_that_runs_its_parts() {
         "{statuses:?}"
     );
 }
+
+/// A binding that cannot throw -- a literal, `+1`, a string -- runs to its
+/// end whenever it starts, so the statement probe after it merges into the
+/// probe before it. Every merged line still reads as covered by the test
+/// that ran it, and a function no test called still reads as not covered.
+#[test]
+fn lines_after_bindings_that_cannot_throw_are_covered_by_the_test_that_ran_them() {
+    let project = Project::empty("bindings-that-complete");
+    project.write(
+        "package.json",
+        r#"{ "name": "bindings-that-complete", "private": true, "type": "module" }"#,
+    );
+    project.write(
+        "src/sign.js",
+        concat!(
+            "export function sign(value) {\n",
+            "  const unit = +1;\n",
+            "  const label = \"sign\";\n",
+            "  if (value < 0) return -unit;\n",
+            "  return unit + label.length * 0;\n",
+            "}\n",
+            "export function unused() {\n",
+            "  const unit = +1;\n",
+            "  return unit;\n",
+            "}\n",
+        ),
+    );
+    project.write(
+        "test/sign.test.js",
+        concat!(
+            "import { test } from \"node:test\";\n",
+            "import assert from \"node:assert/strict\";\n",
+            "import { sign } from \"../src/sign.js\";\n",
+            "test(\"signs both ways\", () => {\n",
+            "  assert.equal(sign(-3), -1);\n",
+            "  assert.equal(sign(3), 1);\n",
+            "});\n",
+        ),
+    );
+    project.git(&["init", "-q"]);
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    for line in [2, 3, 4, 5] {
+        let read = project
+            .supercov(&["runs", "latest", "line", &format!("src/sign.js:{line}")])
+            .succeeds();
+        assert!(
+            read.contains("COVERED")
+                && !read.contains("NOT COVERED")
+                && read.contains("signs both ways"),
+            "{line}: {read}"
+        );
+    }
+    for line in [8, 9] {
+        let read = project
+            .supercov(&["runs", "latest", "line", &format!("src/sign.js:{line}")])
+            .succeeds();
+        assert!(read.contains("NOT COVERED"), "{line}: {read}");
+    }
+}
