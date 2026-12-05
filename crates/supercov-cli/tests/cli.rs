@@ -4777,6 +4777,54 @@ fn tests_that_load_build_output_the_copy_left_out_are_told_why() {
     assert!(!stderr.contains("late.js"), "{stderr}");
 }
 
+/// Supercov's resolve hook is off while a `require` resolves and back
+/// before any module code runs, so an `import` from code that `require`
+/// loaded -- a helper, a file a transpiler's own extension handler compiles,
+/// as ts-node's does -- still has the files the copy lacks noted, and a
+/// failed `require` reads as it does without Supercov. A file a dependency
+/// fails to load is the dependency's, never named.
+#[cfg(unix)]
+#[test]
+fn loads_from_required_code_are_noted_with_the_resolve_hook_off_during_require() {
+    let project = Project::empty("left-out-required");
+    project.write("package.json", r#"{ "name": "required", "private": true }"#);
+    project.write(
+        "src/helper.cjs",
+        "exports.loaded = import(\"../dist/helper-built.js\").then(() => \"ok\", (error) => error.code);\n",
+    );
+    project.write(
+        "src/view.tpl",
+        "exports.loaded = import(\"../dist/view-built.js\").then(() => \"ok\", (error) => error.code);\n",
+    );
+    project.write(
+        "node_modules/dep/index.js",
+        "try { require(\"./dist/inside.js\"); } catch (error) { exports.missing = error.code; }\n",
+    );
+    project.write(
+        "test/required.test.cjs",
+        "const test = require(\"node:test\");\nconst assert = require(\"node:assert/strict\");\nconst fs = require(\"node:fs\");\nrequire.extensions[\".tpl\"] = (module, file) => module._compile(fs.readFileSync(file, \"utf8\"), file);\nconst helper = require(\"../src/helper.cjs\");\nconst view = require(\"../src/view.tpl\");\nconst dep = require(\"dep\");\ntest(\"loads what was built\", async () => {\n  assert.equal(dep.missing, \"MODULE_NOT_FOUND\");\n  assert.equal(await helper.loaded, \"ok\");\n  assert.equal(await view.loaded, \"ok\");\n});\ntest(\"requires what was built\", () => {\n  try {\n    require(\"../dist/required-built.cjs\");\n  } catch (error) {\n    console.log(`required: ${error.code} ${error.message.split(\"\\n\")[0]} ${error.requireStack.map((file) => file.slice(file.lastIndexOf(\"/\") + 1)).join(\",\")}`);\n    throw error;\n  }\n});\n",
+    );
+    project.write(".gitignore", "dist/\nnode_modules/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    for name in ["helper-built.js", "view-built.js", "required-built.cjs"] {
+        project.write(&format!("dist/{name}"), "module.exports = {};\n");
+    }
+    let ran = project.supercov(&["--", "node", "--test"]);
+    let stderr = ran.stderr();
+    assert_ne!(ran.code(), 0, "{stderr}");
+    assert!(
+        stderr.contains("could not load dist/helper-built.js, dist/required-built.cjs, dist/view-built.js, which the project has and its isolated copy does not"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("inside.js"), "{stderr}");
+    let stdout = ran.stdout();
+    assert!(
+        stdout.contains("required: MODULE_NOT_FOUND Cannot find module '../dist/required-built.cjs' required.test.cjs"),
+        "{stdout}"
+    );
+}
+
 /// A target runner configuration Supercov cannot read -- here a runner that
 /// leads to the crate itself -- refuses the run, saying why, as plain
 /// `cargo test` fails on it. Run without the runner, the tests would pass.

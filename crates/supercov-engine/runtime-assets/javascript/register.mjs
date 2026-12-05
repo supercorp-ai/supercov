@@ -1284,7 +1284,61 @@ const loaderData = {
 if (typeof Module.registerHooks === "function") {
     const hooks = await import("./resolve-loader.mjs");
     hooks.initialize(loaderData);
-    Module.registerHooks({ resolve: hooks.resolveSync, load: hooks.loadSync });
+    // While a resolve hook is registered, Node resolves each `require` that
+    // misses its cache by way of URLs: the parent's path and the result made
+    // into URLs and the result back into a path, for every require and every
+    // built-in, before and after our hook, which passes every `require` on
+    // as it came (its CommonJS work -- missing files, node:test, Playwright --
+    // is done by the `Module._load` and `Module._resolveFilename` wrappers
+    // above). On a Vitest suite that was about 2 s of CPU. Node takes the
+    // plain path when no resolve hook is registered at the moment a require
+    // resolves, so ours is taken off for that moment and put back before any
+    // code can run: when the module's source is loaded (every file Node
+    // reads for `require`, an ES module among them), when a module compiles
+    // (a transpiler's own handler too), and when the require returns. An
+    // `import` resolves only while code runs, so it always finds the hook.
+    // Once anything else registers hooks of its own, ours stays where it is,
+    // so the order of every hook is as registered.
+    const registerHooks = Module.registerHooks;
+    let resolveHooks = registerHooks({ resolve: hooks.resolveSync });
+    let resolveRegistered = true;
+    let resolveOffDuringRequire = true;
+    const resolveBack = () => {
+        if (!resolveRegistered) {
+            resolveHooks = registerHooks({ resolve: hooks.resolveSync });
+            resolveRegistered = true;
+        }
+    };
+    registerHooks({
+        load(url, context, nextLoad) {
+            resolveBack();
+            return hooks.loadSync(url, context, nextLoad);
+        },
+    });
+    Module.registerHooks = function (...args) {
+        resolveBack();
+        resolveOffDuringRequire = false;
+        return Reflect.apply(registerHooks, this, args);
+    };
+    const loadRequired = Module._load;
+    Module._load = function supercovPlainResolve(request, parent, isMain) {
+        if (resolveRegistered && resolveOffDuringRequire) {
+            resolveHooks.deregister();
+            resolveRegistered = false;
+        }
+        try {
+            return loadRequired.call(this, request, parent, isMain);
+        }
+        finally {
+            resolveBack();
+        }
+    };
+    const compileRequired = Module.prototype._compile;
+    Module.prototype._compile = function _compile(...args) {
+        resolveBack();
+        return Reflect.apply(compileRequired, this, args);
+    };
+    syncBuiltinESMExports();
     // Playwright compiles ES modules in the hooks thread its own loader
     // starts, which these hooks no longer reach: the cache patch goes to that
     // thread by itself, ahead of the first module anyone registers off this
