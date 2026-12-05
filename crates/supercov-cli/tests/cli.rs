@@ -391,10 +391,8 @@ fn patch_says_what_a_test_still_needs_on_each_changed_line() {
         &text,
         &[
             "What a test still needs on the changed lines:",
-            "  src/cart.js:13  partly run",
-            "      decision never true",
-            "  src/cart.js:14  not run      ",
-            "return express ? 16 : 5;",
+            "  src/cart.js:13  partly run   if (express || sum < 40) {\n      decision never true\n",
+            "  src/cart.js:14  not run      return express ? 16 : 5;\n",
         ],
     );
     let json = project
@@ -423,13 +421,10 @@ fn patch_says_what_a_test_still_needs_on_each_changed_line() {
     );
     assert_eq!(needs[1]["line"], 14);
     assert_eq!(needs[1]["state"], "missing");
-    assert!(
-        needs[1]["source"]
-            .as_str()
-            .unwrap()
-            .contains("return express ? 16 : 5;"),
-        "{json}"
-    );
+    assert_eq!(needs[0]["source"], "if (express || sum < 40) {");
+    assert_eq!(needs[1]["source"], "return express ? 16 : 5;");
+    // A line no test ran needs only that: what is inside it follows.
+    assert_eq!(needs[1]["needs"], serde_json::json!([]), "{json}");
 
     // A change every test runs all of leaves nothing to say.
     project.git(&["checkout", "--", "src/cart.js"]);

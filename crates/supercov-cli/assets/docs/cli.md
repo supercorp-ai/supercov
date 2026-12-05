@@ -717,8 +717,10 @@ What a test still needs on the changed lines:
   src/cart.js:14  not run      return express ? 16 : 5;
 ```
 
-`--json` gives the same as `needs`: each with `file`, `line`, `state`
-(`missing` or `part`), `source` and the `needs` sentences. A line whose only
+A line no test ran is listed alone: what is inside it follows from running it.
+Each shows the changed line as the checkout has it. `--json` gives the same as
+`needs`: each with `file`, `line`, `state` (`missing` or `part`), `source` and
+the `needs` sentences. A line whose only
 gap is one Supercov cannot measure needs no test, so is not listed.
 
 `--kind`, `--runner`, `--tag`, `--title` and `--test-file` ask whether some of
