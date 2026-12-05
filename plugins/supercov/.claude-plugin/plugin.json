@@ -36,5 +36,13 @@
     "ruby",
     "code-quality",
     "security"
-  ]
+  ],
+  "classification": {
+    "object_acted_on": [
+      "code",
+      "pull-requests"
+    ],
+    "work_department": "engineering",
+    "industry": "software-saas"
+  }
 }
