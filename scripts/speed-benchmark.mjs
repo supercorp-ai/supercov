@@ -291,7 +291,7 @@ export default {
             '  *-nopreload) unset NODE_OPTIONS ;;',
             'esac',
             'cd excalidraw-app',
-            'if [ -n "$SPEED_PERF" ]; then exec "$SPEED_PERF" stat -e instructions:u -x , -o "$SPEED_OUTPUT_DIR/tsc-$SPEED_LABEL.csv" -- ../node_modules/.bin/tsc --noEmit --extendedDiagnostics --listFiles; fi',
+            'if [ -n "$SPEED_PERF" ] && "$SPEED_PERF" stat -e instructions:u -x , -o /dev/null -- true 2>/dev/null; then exec "$SPEED_PERF" stat -e instructions:u -x , -o "$SPEED_OUTPUT_DIR/tsc-$SPEED_LABEL.csv" -- ../node_modules/.bin/tsc --noEmit --extendedDiagnostics --listFiles; fi',
             'exec ../node_modules/.bin/tsc --noEmit --extendedDiagnostics --listFiles',
           ].join('\n')],
         }]
