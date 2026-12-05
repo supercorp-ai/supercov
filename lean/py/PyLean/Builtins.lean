@@ -101,11 +101,9 @@ def encodeStr (s : String) (enc : String) (errors : String) : HeapM Bytes := do
     for i in [0:cs.size] do
       if cs[i]!.toNat ≥ limit then
         let c := cs[i]!.toNat
-        let esc := if c < 256 then "\\x" ++ hex2 c else if c < 65536 then "\\u" ++ (String.ofList (List.replicate (4 - (natToHex c).length) '0')) ++ natToHex c else "\\U" ++ (String.ofList (List.replicate (8 - (natToHex c).length) '0')) ++ natToHex c
         let codec := if limit == 128 then "ascii" else "latin-1"
         let rng := if limit == 128 then "128" else "256"
-        -- the exception's message; its other attributes are not modelled
-        throw (.raise (← alloc (.inst (.bi "UnicodeEncodeError") #[("args", .tuple #[.str codec, .str s, .int i, .int (i + 1), .str s!"ordinal not in range({rng})"]), ("__msg", .str s!"'{codec}' codec can't encode character '{esc}' in position {i}: ordinal not in range({rng})")])))
+        throw (.raise (← alloc (.inst (.bi "UnicodeEncodeError") #[("args", .tuple #[.str codec, .str s, .int i, .int (i + 1), .str s!"ordinal not in range({rng})"])])))
     return cs.map (·.toNat.toUInt8)
   if encl == "utf-8" || encl == "utf8" then return s.toUTF8.toList.toArray
   unsup s!"encoding {enc}"
@@ -252,15 +250,6 @@ def dataclassApply (d : Dispatch) (cls : Val) (kw : Array (String × Val)) : PY 
   let own := ci.ns
   let hasOwn := fun (k : String) => (lookupStr own k).isSome
   let classHash := lookupStr own "__hash__"
-  let explicitHash := match classHash with
-    | none => false
-    | some .none => hasOwn "__eq__"  -- `__hash__ = None` with no own `__eq__` is "explicit"
-    | some _ => true
-  let explicitHash := match classHash with
-    | some .none => !hasOwn "__eq__"
-    | some _ => true
-    | none => false
-  let _ := explicitHash
   let mut ns := own
   if init then
     if !hasOwn "__init__" then ns := setStr ns "__init__" (← alloc (.partialBi "dataclass.__init__" #[cls] #[]))
@@ -886,12 +875,26 @@ def runBuiltin (d : Dispatch) (name : String) (args : Array Val) (kw : Array (St
     if let .ref r := self then
       if let .inst c ats ← load r then store r (.inst c (setStr ats "args" (.tuple (args.extract 1 args.size))))
     return .none
+  | "AttributeError.__init__" =>
+    -- also takes `name=` and `obj=` (3.10+), which the model does not keep
+    if !kw.isEmpty then unsup "AttributeError(name=…, obj=…)"
+    d (.builtin "BaseException.__init__") args kw
   | "BaseException.__new__" =>
     let c ← a0 ()
     alloc (.inst c #[("args", .tuple (args.extract 1 args.size))])
   | "BaseException.__str__" => return .str (← excStr d (← a0 ()))
   | "BaseException.__repr__" => return .str (← reprV d (← a0 ()))
   | "KeyError.__str__" => return .str (← strV d (← a0 ()))
+  | "UnicodeEncodeError.__str__" =>
+    -- CPython's message for one unencodable character (`end == start + 1`)
+    match ← getAttr d (← a0 ()) "args" with
+    | .tuple #[.str codec, .str obj, .int st, .int en, .str reason] =>
+      if en != st + 1 then unsup "UnicodeEncodeError over several characters"
+      let c := (chars obj)[st.toNat]!.toNat
+      let pad := fun (w : Nat) (h : String) => String.ofList (List.replicate (w - h.length) '0') ++ h
+      let esc := if c < 256 then "\\x" ++ hex2 c else if c < 65536 then "\\u" ++ pad 4 (natToHex c) else "\\U" ++ pad 8 (natToHex c)
+      return .str s!"'{codec}' codec can't encode character '{esc}' in position {st}: {reason}"
+    | _ => unsup "UnicodeEncodeError arguments"
   | "type.__new__" => typeNew d (← a0 ()) (args.extract 1 args.size) kw
   | "type.__init__" => return .none
   | "type.__repr__" => return .str (← reprV d (← a0 ()))

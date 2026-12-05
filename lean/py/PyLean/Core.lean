@@ -128,17 +128,26 @@ structure Heap where
   modules : Array (Option Ref) := #[]
   /-- Values yielded by the eager generator bodies running now, innermost last. -/
   yields : Array (Array Val) := #[]
-  /-- While a generator body runs eagerly: objects below this index existed before it, so
-  writing them is outside the model and reading them is recorded. -/
+  /-- While a generator body runs eagerly: objects below this index existed before it; its
+  reads and writes of them are recorded with the number of values yielded so far. -/
   genFloor : Option Nat := none
-  genReads : Array Ref := #[]
-  /-- Objects read by generators that have not finished: changing one is outside the model. -/
-  watched : Array (Ref × Array Ref) := #[]
+  genReads : Array (Ref × Nat) := #[]
+  genWrites : Array (Ref × Nat) := #[]
+  /-- Generators run eagerly but not consumed to the end, with what they read and wrote. CPython
+  runs the body lazily: an access recorded at yield count `j` happens there during the
+  `(j+1)`-th `next`. Until the consumer has received that value, another party reading what the
+  body wrote, or writing what it read or wrote, could see a different order of effects, so it is
+  outside the model. -/
+  watched : Array (Ref × Array (Ref × Nat) × Array (Ref × Nat)) := #[]
   deriving Inhabited
 
 abbrev HeapM := ExceptT Abrupt (StateM Heap)
 
-/-- Calls into untranslated code: name, arguments, keyword arguments ↦ result. -/
+/-- Calls into untranslated code: name, arguments, keyword arguments ↦ result.
+
+An `Ext` also runs inside the eager run of a generator body (see `runGen`), where `genFloor` is
+set: one with effects on objects it did not create must use `store` (which refuses there) or
+refuse itself while `genFloor` is set. -/
 abbrev Ext := String → Array Val → Array (String × Val) → HeapM Val
 
 abbrev PY := ReaderT Ext HeapM
@@ -163,22 +172,45 @@ def alloc (o : Kind) : HeapM Val := do
   modify fun h => { h with objs := h.objs.push o }
   return .ref n
 
+/-- How many values generator `g` has handed out (see `watched`). -/
+def consumed (h : Heap) (g : Ref) : Nat :=
+  match h.objs[g]? with
+  | some (.iter (.gen (.buffered _ i _))) => i
+  | _ => 0
+
+/-- Whether `a` has an access by an unfinished generator that CPython would not have made yet. -/
+def pending (h : Heap) (a : Ref) (writesOnly : Bool) : Bool :=
+  h.watched.any fun (g, rs, ws) =>
+    let i := consumed h g
+    ws.any (fun (r, j) => r == a && i ≤ j) || (!writesOnly && rs.any (fun (r, j) => r == a && i ≤ j))
+
+def yieldCount (h : Heap) : Nat := (h.yields.back?.map (·.size)).getD 0
+
+/-- Record `a` at the current yield count (the latest access counts). -/
+def recordAt (xs : Array (Ref × Nat)) (a : Ref) (n : Nat) : Array (Ref × Nat) :=
+  match xs.findIdx? (·.1 == a) with
+  | some i => xs.set! i (a, max n xs[i]!.2)
+  | none => xs.push (a, n)
+
 def load (a : Ref) : HeapM Kind := do
   let h ← get
   match h.objs[a]? with
   | none => unsup "dangling reference"
   | some o =>
+    if !h.watched.isEmpty && pending h a true then
+      unsup "reading an object an unfinished generator changes"
     if let some f := h.genFloor then
-      if a < f && !h.genReads.contains a then
-        modify fun h => { h with genReads := h.genReads.push a }
+      if a < f then
+        modify fun h => { h with genReads := recordAt h.genReads a (yieldCount h) }
     return o
 
 def store (a : Ref) (o : Kind) : HeapM Unit := do
   let h ← get
+  if !h.watched.isEmpty && pending h a false then
+    unsup "changing an object an unfinished generator uses"
   if let some f := h.genFloor then
-    if a < f then unsup "a generator body changes an object it did not create"
-  if h.watched.any (fun (_, rs) => rs.contains a) then
-    unsup "an object read by an unfinished generator changes"
+    if a < f then
+      modify fun h => { h with genWrites := recordAt h.genWrites a (yieldCount h) }
   modify fun h => { h with objs := h.objs.set! a o }
 
 /-! ## Cells and locals -/

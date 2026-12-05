@@ -585,28 +585,39 @@ def iterV (d : Dispatch) (v : Val) : PY Val := do
   | .ext n => unsup s!"iterating an import ({n})"
   | _ => throwPy "TypeError" s!"'{← typeName v}' object is not iterable"
 
-/-- Run a generator body to its end, collecting what it yields (see `GenSt`). Writes to objects
-that existed before are outside the model; reads are recorded, and changes to what was read are
-outside the model until the generator finishes, so the eager run agrees with CPython's lazy one. -/
+/-- Run a generator body to its end, collecting what it yields (see `GenSt`). Its reads and
+writes of objects that existed before are recorded (see `Heap.watched`), so the eager run agrees
+with CPython's lazy one or the run is outside the model. -/
 def runGen (d : Dispatch) (m fid : Nat) (cap : Array Val) (defs : Array (Option Val))
-    (args : Array Val) (kw : Array (String × Val)) : PY (Array Val × Option Val × Array Ref) := do
+    (args : Array Val) (kw : Array (String × Val)) :
+    PY (Array Val × Option Val × Array (Ref × Nat) × Array (Ref × Nat)) := do
   let h ← get
   let saveFloor := h.genFloor
   let saveReads := h.genReads
-  modify fun h => { h with genFloor := some h.objs.size, genReads := #[], yields := h.yields.push #[] }
+  let saveWrites := h.genWrites
+  modify fun h => { h with genFloor := some h.objs.size, genReads := #[], genWrites := #[],
+                           yields := h.yields.push #[] }
   let r ← tryCatch (do discard <| d (.user m fid cap defs) args kw; pure (none : Option Abrupt))
     (fun e => pure (some e))
   let h ← get
   let items := h.yields.back!
   let reads := h.genReads
-  modify fun h => { h with genFloor := saveFloor, genReads := saveReads ++ reads,
-                           yields := h.yields.pop }
+  let writes := h.genWrites
+  -- An enclosing eager run makes these accesses too, at a point of its own run that is not
+  -- tracked: they count as happening at its end.
+  let inf := 1000000000
+  let outer := fun (saved : Array (Ref × Nat)) (xs : Array (Ref × Nat)) =>
+    match saveFloor with
+    | some f => xs.foldl (fun acc (a, _) => if a < f then recordAt acc a inf else acc) saved
+    | none => saved
+  modify fun h => { h with genFloor := saveFloor, genReads := outer saveReads reads,
+                           genWrites := outer saveWrites writes, yields := h.yields.pop }
   match r with
-  | none => return (items, none, reads)
+  | none => return (items, none, reads, writes)
   | some (.raise e) =>
     if ← isInst e (.bi "StopIteration") then
-      return (items, some (← newExc "RuntimeError" #[.str "generator raised StopIteration"]), reads)
-    return (items, some e, reads)
+      return (items, some (← newExc "RuntimeError" #[.str "generator raised StopIteration"]), reads, writes)
+    return (items, some e, reads, writes)
   | some other => throw other
 
 def genYield (v : Val) : HeapM Val := do
@@ -677,9 +688,9 @@ def nextV (d : Dispatch) (it : Val) : PY (Option Val) := do
         match g with
         | .fresh m fid cap defs args kw =>
           store a (.iter (.gen .running))
-          let (items, exc, reads) ← runGen d m fid cap defs args kw
+          let (items, exc, reads, writes) ← runGen d m fid cap defs args kw
           store a (.iter (.gen (.buffered items 0 exc)))
-          modify fun h => { h with watched := h.watched.push (a, reads) }
+          modify fun h => { h with watched := h.watched.push (a, reads, writes) }
           nextV' a
         | .running => throwPy "ValueError" "generator already executing"
         | .buffered .. => nextV' a

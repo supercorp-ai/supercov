@@ -1801,7 +1801,7 @@ impl<'s> Ctx<'s> {
                     return refuse("async for");
                 }
                 let src = self.atom(&f.iter)?;
-                let _ = self.line(out, ind, "do");
+                self.line(out, ind, "do");
                 let ind = &inner;
                 let inner = format!("{ind}{IND}");
                 let it = self.fresh("it");
@@ -2526,7 +2526,7 @@ pub fn translate(rel_path: &str, source: &str, pkg: &Package, index: usize) -> M
     );
     let _ = BTreeMap::<u8, u8>::new();
     ModuleReport {
-        lean: simplify(&lean),
+        lean,
         functions: cx.reports,
         init_unsup,
         parse_error: None,
@@ -2560,112 +2560,6 @@ fn matching(b: &[u8], open: usize) -> Option<usize> {
         i += 1;
     }
     None
-}
-
-/// Whether `body` has a top-level `;` (a do-sequence of several steps).
-fn has_top_semicolon(b: &[u8]) -> bool {
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    if b[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-            }
-            b'(' | b'[' => depth += 1,
-            b')' | b']' => depth -= 1,
-            b';' if depth == 0 => return true,
-            _ => {}
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Flatten generated terms without changing evaluation order: `(← (pure x))` is `x`, and
-/// `(← (do f …))` (one step) is `(← f …)`; nested actions are lifted in the same
-/// left-to-right, inner-first order either way. Deep `do` nesting is what makes elaboration slow.
-fn simplify(text: &str) -> String {
-    let mut s = text.to_string();
-    loop {
-        let b = s.as_bytes();
-        let mut out = String::with_capacity(s.len());
-        let mut i = 0;
-        let mut changed = false;
-        let mut last = 0;
-        while i + 4 < b.len() {
-            if b[i] == b'"' {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    if b[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            if s[i..].starts_with("(← (") {
-                let inner_open = i + "(← ".len();
-                if let (Some(close), Some(inner_close)) = (matching(b, i), matching(b, inner_open))
-                    && inner_close + 1 == close
-                {
-                    let inner = &s[inner_open..=inner_close];
-                    if let Some(x) = inner.strip_prefix("(pure ") {
-                        out.push_str(&s[last..i]);
-                        out.push_str(&x[..x.len() - 1]);
-                        last = close + 1;
-                        i = close + 1;
-                        changed = true;
-                        continue;
-                    }
-                    if !inner.starts_with("(do ")
-                        && !inner.starts_with("(fun")
-                        && !inner.contains('\n')
-                        && !has_top_semicolon(inner[1..inner.len() - 1].as_bytes())
-                    {
-                        out.push_str(&s[last..i]);
-                        out.push_str("(← ");
-                        out.push_str(&inner[1..inner.len() - 1]);
-                        out.push(')');
-                        last = close + 1;
-                        i = close + 1;
-                        changed = true;
-                        continue;
-                    }
-                    if let Some(body) = inner.strip_prefix("(do ") {
-                        let body = &body[..body.len() - 1];
-                        if !has_top_semicolon(body.as_bytes())
-                            && !body.starts_with("let ")
-                            && !body.starts_with("if ")
-                            && !body.starts_with("match ")
-                            && !body.contains('\n')
-                        {
-                            out.push_str(&s[last..i]);
-                            out.push_str("(← ");
-                            out.push_str(body);
-                            out.push(')');
-                            last = close + 1;
-                            i = close + 1;
-                            changed = true;
-                            continue;
-                        }
-                    }
-                }
-            }
-            i += s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        }
-        out.push_str(&s[last..]);
-        if !changed {
-            return out;
-        }
-        s = out;
-    }
 }
 
 /// The package file: the call table over all modules, with fuel.

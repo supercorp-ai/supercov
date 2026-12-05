@@ -81,6 +81,10 @@ def biOwnNames (n : String) : Option (List String) :=
       "add_note", "__suppress_context__", "__dict__", "__traceback__", "__context__", "__cause__",
       "__doc__"]
   | "KeyError" => some ["__init__", "__new__", "__doc__", "__str__"]
+  | "AttributeError" | "NameError" => some ["__doc__", "__init__", "__str__", "name", "obj",
+      "__getstate__", "__reduce__"]
+  | "UnicodeEncodeError" => some ["__init__", "__new__", "__doc__", "__str__", "encoding", "object",
+      "start", "end", "reason"]
   | "type" => some ["__new__", "__init__", "__call__", "__repr__", "__getattribute__",
       "__setattr__", "__delattr__", "__name__", "__qualname__", "__module__", "__bases__",
       "__mro__", "__dict__", "__doc__", "__base__", "__basicsize__", "__dictoffset__", "__flags__",
@@ -101,7 +105,15 @@ def biOwnNames (n : String) : Option (List String) :=
 
 /-- Class-level attributes the model implements on built-in classes, as built-in callables. -/
 def biClassAttr (cls name : String) : Option Val :=
-  if simpleExc cls || cls == "KeyError" then
+  if cls == "AttributeError" || cls == "NameError" then
+    match name with
+    | "__init__" => some (.bi "AttributeError.__init__")
+    | "__str__" => some (.bi "BaseException.__str__")
+    | "__doc__" => some .none
+    | _ => none
+  else if cls == "UnicodeEncodeError" then
+    if name == "__str__" then some (.bi "UnicodeEncodeError.__str__") else none
+  else if simpleExc cls || cls == "KeyError" then
     match name with
     | "__init__" => some (.bi "BaseException.__init__")
     | "__new__" => some (.bi "BaseException.__new__")
@@ -309,9 +321,7 @@ def userMethod (v : Val) (name : String) : HeapM (Option Val) := do
 def callV (d : Dispatch) (f : Val) (args : Array Val) (kw : Array (String × Val) := #[]) : PY Val := do
   match f with
   | .bi n => d (.builtin n) args kw
-  | .ext n =>
-    if (← get).genFloor.isSome then unsup "a call to untranslated code inside a generator body"
-    (← read) n args kw
+  | .ext n => (← read) n args kw
   | .ref a =>
     match ← load a with
     | .func m fid _ _ cap defs gen =>
@@ -320,9 +330,7 @@ def callV (d : Dispatch) (f : Val) (args : Array Val) (kw : Array (String × Val
     | .bound self g =>
       match g with
       | .bi n => d (.builtin n) (#[self] ++ args) kw
-      | .ext n =>
-        if (← get).genFloor.isSome then unsup "a call to untranslated code inside a generator body"
-        (← read) n (#[self] ++ args) kw
+      | .ext n => (← read) n (#[self] ++ args) kw
       | g => d (.builtin "call") (#[g, self] ++ args) kw
     | .cls _ => d (.builtin "type.__call__") (#[f] ++ args) kw
     | .partialBi n a k => d (.builtin n) (a ++ args) (k ++ kw)
@@ -404,17 +412,37 @@ def biAllNames (t : String) : List String :=
   | "set" => ["add", "clear", "copy", "difference", "difference_update", "discard",
       "intersection", "intersection_update", "isdisjoint", "issubset", "issuperset", "pop",
       "remove", "symmetric_difference", "symmetric_difference_update", "union", "update"]
-  | "int" | "bool" => ["as_integer_ratio", "bit_count", "bit_length", "conjugate", "denominator",
+  | "int" | "bool" => ["is_integer", "as_integer_ratio", "bit_count", "bit_length", "conjugate", "denominator",
       "from_bytes", "imag", "numerator", "real", "to_bytes"]
   | "float" => ["as_integer_ratio", "conjugate", "fromhex", "hex", "imag", "is_integer", "real"]
   | "NoneType" => []
+  | _ => []
+
+/-- Dunder names of built-in value types in CPython 3.10, plus later additions (`__getstate__`,
+`__buffer__`, …): a dunder outside this list is an exact `AttributeError`. -/
+def biDunders (t : String) : List String :=
+  let later := ["__getstate__", "__buffer__", "__release_buffer__", "__bytes__", "__class_getitem__"]
+  match t with
+  | "str" => later ++ ["__add__", "__class__", "__contains__", "__delattr__", "__dir__", "__doc__", "__eq__", "__format__", "__ge__", "__getattribute__", "__getitem__", "__getnewargs__", "__gt__", "__hash__", "__init__", "__init_subclass__", "__iter__", "__le__", "__len__", "__lt__", "__mod__", "__mul__", "__ne__", "__new__", "__reduce__", "__reduce_ex__", "__repr__", "__rmod__", "__rmul__", "__setattr__", "__sizeof__", "__str__", "__subclasshook__"]
+  | "bytes" => later ++ ["__add__", "__class__", "__contains__", "__delattr__", "__dir__", "__doc__", "__eq__", "__format__", "__ge__", "__getattribute__", "__getitem__", "__getnewargs__", "__gt__", "__hash__", "__init__", "__init_subclass__", "__iter__", "__le__", "__len__", "__lt__", "__mod__", "__mul__", "__ne__", "__new__", "__reduce__", "__reduce_ex__", "__repr__", "__rmod__", "__rmul__", "__setattr__", "__sizeof__", "__str__", "__subclasshook__"]
+  | "bytearray" => later ++ ["__add__", "__alloc__", "__class__", "__contains__", "__delattr__", "__delitem__", "__dir__", "__doc__", "__eq__", "__format__", "__ge__", "__getattribute__", "__getitem__", "__gt__", "__hash__", "__iadd__", "__imul__", "__init__", "__init_subclass__", "__iter__", "__le__", "__len__", "__lt__", "__mod__", "__mul__", "__ne__", "__new__", "__reduce__", "__reduce_ex__", "__repr__", "__rmod__", "__rmul__", "__setattr__", "__setitem__", "__sizeof__", "__str__", "__subclasshook__"]
+  | "list" => later ++ ["__add__", "__class__", "__class_getitem__", "__contains__", "__delattr__", "__delitem__", "__dir__", "__doc__", "__eq__", "__format__", "__ge__", "__getattribute__", "__getitem__", "__gt__", "__hash__", "__iadd__", "__imul__", "__init__", "__init_subclass__", "__iter__", "__le__", "__len__", "__lt__", "__mul__", "__ne__", "__new__", "__reduce__", "__reduce_ex__", "__repr__", "__reversed__", "__rmul__", "__setattr__", "__setitem__", "__sizeof__", "__str__", "__subclasshook__"]
+  | "tuple" => later ++ ["__add__", "__class__", "__class_getitem__", "__contains__", "__delattr__", "__dir__", "__doc__", "__eq__", "__format__", "__ge__", "__getattribute__", "__getitem__", "__getnewargs__", "__gt__", "__hash__", "__init__", "__init_subclass__", "__iter__", "__le__", "__len__", "__lt__", "__mul__", "__ne__", "__new__", "__reduce__", "__reduce_ex__", "__repr__", "__rmul__", "__setattr__", "__sizeof__", "__str__", "__subclasshook__"]
+  | "dict" => later ++ ["__class__", "__class_getitem__", "__contains__", "__delattr__", "__delitem__", "__dir__", "__doc__", "__eq__", "__format__", "__ge__", "__getattribute__", "__getitem__", "__gt__", "__hash__", "__init__", "__init_subclass__", "__ior__", "__iter__", "__le__", "__len__", "__lt__", "__ne__", "__new__", "__or__", "__reduce__", "__reduce_ex__", "__repr__", "__reversed__", "__ror__", "__setattr__", "__setitem__", "__sizeof__", "__str__", "__subclasshook__"]
+  | "set" => later ++ ["__and__", "__class__", "__class_getitem__", "__contains__", "__delattr__", "__dir__", "__doc__", "__eq__", "__format__", "__ge__", "__getattribute__", "__gt__", "__hash__", "__iand__", "__init__", "__init_subclass__", "__ior__", "__isub__", "__iter__", "__ixor__", "__le__", "__len__", "__lt__", "__ne__", "__new__", "__or__", "__rand__", "__reduce__", "__reduce_ex__", "__repr__", "__ror__", "__rsub__", "__rxor__", "__setattr__", "__sizeof__", "__str__", "__sub__", "__subclasshook__", "__xor__"]
+  | "frozenset" => later ++ ["__and__", "__class__", "__class_getitem__", "__contains__", "__delattr__", "__dir__", "__doc__", "__eq__", "__format__", "__ge__", "__getattribute__", "__gt__", "__hash__", "__init__", "__init_subclass__", "__iter__", "__le__", "__len__", "__lt__", "__ne__", "__new__", "__or__", "__rand__", "__reduce__", "__reduce_ex__", "__repr__", "__ror__", "__rsub__", "__rxor__", "__setattr__", "__sizeof__", "__str__", "__sub__", "__subclasshook__", "__xor__"]
+  | "int" => later ++ ["__abs__", "__add__", "__and__", "__bool__", "__ceil__", "__class__", "__delattr__", "__dir__", "__divmod__", "__doc__", "__eq__", "__float__", "__floor__", "__floordiv__", "__format__", "__ge__", "__getattribute__", "__getnewargs__", "__gt__", "__hash__", "__index__", "__init__", "__init_subclass__", "__int__", "__invert__", "__le__", "__lshift__", "__lt__", "__mod__", "__mul__", "__ne__", "__neg__", "__new__", "__or__", "__pos__", "__pow__", "__radd__", "__rand__", "__rdivmod__", "__reduce__", "__reduce_ex__", "__repr__", "__rfloordiv__", "__rlshift__", "__rmod__", "__rmul__", "__ror__", "__round__", "__rpow__", "__rrshift__", "__rshift__", "__rsub__", "__rtruediv__", "__rxor__", "__setattr__", "__sizeof__", "__str__", "__sub__", "__subclasshook__", "__truediv__", "__trunc__", "__xor__"]
+  | "bool" => later ++ ["__abs__", "__add__", "__and__", "__bool__", "__ceil__", "__class__", "__delattr__", "__dir__", "__divmod__", "__doc__", "__eq__", "__float__", "__floor__", "__floordiv__", "__format__", "__ge__", "__getattribute__", "__getnewargs__", "__gt__", "__hash__", "__index__", "__init__", "__init_subclass__", "__int__", "__invert__", "__le__", "__lshift__", "__lt__", "__mod__", "__mul__", "__ne__", "__neg__", "__new__", "__or__", "__pos__", "__pow__", "__radd__", "__rand__", "__rdivmod__", "__reduce__", "__reduce_ex__", "__repr__", "__rfloordiv__", "__rlshift__", "__rmod__", "__rmul__", "__ror__", "__round__", "__rpow__", "__rrshift__", "__rshift__", "__rsub__", "__rtruediv__", "__rxor__", "__setattr__", "__sizeof__", "__str__", "__sub__", "__subclasshook__", "__truediv__", "__trunc__", "__xor__"]
+  | "float" => later ++ ["__abs__", "__add__", "__bool__", "__ceil__", "__class__", "__delattr__", "__dir__", "__divmod__", "__doc__", "__eq__", "__float__", "__floor__", "__floordiv__", "__format__", "__ge__", "__getattribute__", "__getformat__", "__getnewargs__", "__gt__", "__hash__", "__init__", "__init_subclass__", "__int__", "__le__", "__lt__", "__mod__", "__mul__", "__ne__", "__neg__", "__new__", "__pos__", "__pow__", "__radd__", "__rdivmod__", "__reduce__", "__reduce_ex__", "__repr__", "__rfloordiv__", "__rmod__", "__rmul__", "__round__", "__rpow__", "__rsub__", "__rtruediv__", "__setattr__", "__setformat__", "__sizeof__", "__str__", "__sub__", "__subclasshook__", "__truediv__", "__trunc__"]
+  | "NoneType" => later ++ ["__bool__", "__class__", "__delattr__", "__dir__", "__doc__", "__eq__", "__format__", "__ge__", "__getattribute__", "__gt__", "__hash__", "__init__", "__init_subclass__", "__le__", "__lt__", "__ne__", "__new__", "__reduce__", "__reduce_ex__", "__repr__", "__setattr__", "__sizeof__", "__str__", "__subclasshook__"]
   | _ => []
 
 /-- Attribute lookup on a value of a built-in type. -/
 def biValueAttr (v : Val) (t name : String) : HeapM Val := do
   if (biMethods t).contains name then return ← alloc (.bound v (.bi s!"{t}.{name}"))
   if name == "__class__" then return .bi t
-  if name.startsWith "__" || (biAllNames t).contains name then unsup s!"{t}.{name}"
+  if (biAllNames t).contains name || (biDunders t).contains name then unsup s!"{t}.{name}"
+  if name.startsWith "__" && (biDunders t).isEmpty then unsup s!"{t}.{name}"
   throwPy "AttributeError" s!"'{t}' object has no attribute '{name}'"
 
 def attrErrorInst (cname name : String) : HeapM Val :=
