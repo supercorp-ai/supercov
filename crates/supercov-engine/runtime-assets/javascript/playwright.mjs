@@ -1238,27 +1238,36 @@ class CoveragePhaseController {
         // The context's own headers are left alone: they are the suite's, and
         // a test that sets more with `setExtraHTTPHeaders` keeps them. Setting
         // them back at every phase dropped a test's `X-Forwarded-For`.
+        // Chromium sends a host's Secure SameSite=None cookie to its own
+        // pages as well as to its frames on another site, so where it keeps
+        // that copy the Lax copy carried the same values to the same requests
+        // and was written twice at every action, for every context: half of
+        // what each action cost the browser's network service. Every reader
+        // takes either copy. Other browsers, and a context whose browser is
+        // not known, keep both.
+        const siteCopyServes = isChromium(context);
         const byHost = this.appHosts.map((url) => {
             const host = new URL(url);
             // For the app's own site: requests, navigations and sockets.
-            const cookies = pairs(COVERAGE_SCOPE_COOKIE, COVERAGE_PHASE_COOKIE, COVERAGE_DOCUMENT_PHASE_COOKIE).map(([name, value]) => ({ name, value, url, sameSite: "Lax" }));
+            const own = pairs(COVERAGE_SCOPE_COOKIE, COVERAGE_PHASE_COOKIE, COVERAGE_DOCUMENT_PHASE_COOKIE).map(([name, value]) => ({ name, value, url, sameSite: "Lax" }));
             // For its frames on another of its hosts: a cookie that
             // crosses sites must be Secure, which needs https or a local
             // host. Chromium keeps such a cookie only when it is given by
             // domain; given by an http URL it is dropped without a word.
-            if (host.protocol === "https:" || ["localhost", "127.0.0.1"].includes(host.hostname)) {
-                cookies.push(...pairs(COVERAGE_SCOPE_SITE_COOKIE, COVERAGE_PHASE_SITE_COOKIE, COVERAGE_DOCUMENT_PHASE_SITE_COOKIE).map(([name, value]) => ({ name, value, domain: host.hostname, path: "/", sameSite: "None", secure: true })));
-            }
-            return cookies;
+            if (!(host.protocol === "https:" || ["localhost", "127.0.0.1"].includes(host.hostname)))
+                return { cookies: own };
+            const site = pairs(COVERAGE_SCOPE_SITE_COOKIE, COVERAGE_PHASE_SITE_COOKIE, COVERAGE_DOCUMENT_PHASE_SITE_COOKIE).map(([name, value]) => ({ name, value, domain: host.hostname, path: "/", sameSite: "None", secure: true }));
+            return siteCopyServes ? { cookies: site, refused: own } : { cookies: [...own, ...site] };
         });
         // Every host's cookies in one call: a call per host, each its own
         // round trip through Playwright, was most of what an action waited
         // for. A cookie is kept per host, for every port of it: hosts that
         // differ only by port gave the same cookies twice, and each goes once.
         // A cookie the browser refuses fails the whole call, so then each host
-        // is given its own and one refused leaves the others theirs.
+        // is given its own and one refused leaves the others theirs; a host
+        // whose site copy is refused gets its Lax copy.
         const distinct = new Map();
-        for (const cookie of byHost.flat()) {
+        for (const cookie of byHost.flatMap((host) => host.cookies)) {
             const target = cookie.url ? new URL(cookie.url) : undefined;
             const where = target ? `${target.protocol}//${target.hostname}${target.pathname}` : `${cookie.domain}${cookie.path}`;
             const key = JSON.stringify([cookie.name, cookie.value, where, cookie.sameSite, cookie.secure ?? false]);
@@ -1267,7 +1276,10 @@ class CoveragePhaseController {
         }
         await context.addCookies([...distinct.values()]).catch((error) => {
             timingCount(timingBuckets ? `activate.cookiesRefused: ${String(error?.message ?? error).split("\n")[0].slice(0, 120)}` : "activate.cookiesRefused");
-            return Promise.all(byHost.map((cookies) => context.addCookies(cookies).catch(() => timingCount("activate.hostCookiesRefused"))));
+            return Promise.all(byHost.map(({ cookies, refused }) => context.addCookies(cookies).catch(() => {
+                timingCount("activate.hostCookiesRefused");
+                return refused ? context.addCookies(refused).catch(() => timingCount("activate.hostCookiesRefused")) : undefined;
+            })));
         });
     }
     async activatePage(page, phaseId) {
@@ -1350,6 +1362,15 @@ function announceAttempt({ attemptId, scopeHeader, scopeValue, scopeCookie, scop
 // While timing: how many tests' scripts each context has run (a context
 // that outlives its test is registered by every later test).
 const contextScriptCopies = new WeakMap();
+/** Whether a context's browser is Chromium; false when it cannot be told. */
+function isChromium(context) {
+    try {
+        return context.browser?.()?.browserType?.().name?.() === "chromium";
+    }
+    catch {
+        return false;
+    }
+}
 // The disposable of the script each context's newest registration added.
 const contextInitScripts = new WeakMap();
 const LEAVING_BINDING = "__supercovLeaving";
