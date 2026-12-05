@@ -1,1 +1,0 @@
-- Playwright under Chromium: a page that outlives its test (a serial describe's `beforeAll` page) no longer sends the earlier test's scope with the next test's first navigation. Its document wrote a Lax copy of the scope cookie that actions no longer refresh, and servers prefer that copy; documents on those hosts now write only the site copy, as the actions do.
