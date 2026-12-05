@@ -1589,6 +1589,13 @@ mod tests {
             normalized("x = 1e300", module),
             normalized("x = Infinity", module)
         );
+        // Where the author shadows `Infinity`, the generator's identifier
+        // reads the parameter: its program is the changed one. The copy keeps
+        // the author's literal, and is accepted.
+        assert_eq!(
+            normalized("function f(Infinity) { return 1e10000 }", module),
+            normalized("function f(Infinity) { return Infinity }", module)
+        );
     }
 
     #[test]
