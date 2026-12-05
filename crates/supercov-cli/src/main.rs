@@ -1915,7 +1915,7 @@ struct ChangedLineNeed {
 
 /// Each changed line with something left for a test, read from the files'
 /// detail as `runs <id> file` reads it, under the same test filter. A line
-/// whose only gap is a measurement limit needs no test, so is left out. The
+/// whose only gap is outside measurement needs no test, so is left out. The
 /// source is the changed line as the checkout has it: what a gap quotes is
 /// the expression it sits on.
 fn changed_line_needs(
@@ -1942,7 +1942,7 @@ fn changed_line_needs(
             detail
                 .gap_lines
                 .into_iter()
-                .filter(|gap| gap.state != "limited" && file.executable.contains(&gap.line))
+                .filter(|gap| file.executable.contains(&gap.line))
                 .map(|gap| ChangedLineNeed {
                     file: file.file.clone(),
                     line: gap.line,
@@ -1958,6 +1958,9 @@ fn changed_line_needs(
                         .or(gap.source),
                     state: gap.state,
                 })
+                // A line that ran, and whose only gap is outside measurement,
+                // leaves nothing for a test to do.
+                .filter(|need| need.state == "missing" || !need.needs.is_empty())
                 .collect::<Vec<_>>()
         })
         .collect())
