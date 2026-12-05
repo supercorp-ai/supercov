@@ -675,8 +675,25 @@ and `--json` gives `result: "error"` with the reasons: a gate over a failed
 suite cannot pass. A run whose source has changed since is refused, because
 its lines no longer map onto the checkout.
 
+Then it says what a test still needs on each changed line, as `file` says it:
+a line no test ran, and a line a test ran without all of it, with the branch
+outcomes, conditions and functions no test reached there:
+
+```
+What a test still needs on the changed lines:
+  src/cart.js:13  partly run   if (express || sum < 40) {
+      decision never true
+      `express` was never true; needs `express` true, decision true
+  src/cart.js:14  not run      return express ? 16 : 5;
+```
+
+`--json` gives the same as `needs`: each with `file`, `line`, `state`
+(`missing` or `part`), `source` and the `needs` sentences. A line whose only
+gap is one Supercov cannot measure needs no test, so is not listed.
+
 `--kind`, `--runner`, `--tag`, `--title` and `--test-file` ask whether some of
-the tests reach the change: the E2E tests, or the tests of one file.
+the tests reach the change: the E2E tests, or the tests of one file. The needs
+are read under the same filter.
 
 `--annotate github` prints workflow-command annotations on stdout, combining
 adjacent misses into one range and capping the total (`--max-annotations`). It

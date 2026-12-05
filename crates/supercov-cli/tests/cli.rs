@@ -371,6 +371,80 @@ fn a_failing_suite_keeps_its_exit_status_and_cannot_pass_a_gate() {
     assert_eq!(failed["ok"], true, "{failed}");
 }
 
+/// A patch says what a test still needs on each changed line, as `file`
+/// says it: a line no test ran, and a line a test ran without taking its
+/// other way, with the outcomes and conditions never seen. `--json` gives
+/// them as `needs`, under the same test filter as the rest.
+#[test]
+fn patch_says_what_a_test_still_needs_on_each_changed_line() {
+    let project = Project::cart("patch-needs");
+    project.edit(
+        "src/cart.js",
+        "  if (express || sum < 50) {\n    return express ? 15 : 5;",
+        "  if (express || sum < 40) {\n    return express ? 16 : 5;",
+    );
+    project.measure(&[]);
+    let text = project
+        .supercov(&["runs", "patch", "--base", "HEAD"])
+        .succeeds();
+    contains_all(
+        &text,
+        &[
+            "What a test still needs on the changed lines:",
+            "  src/cart.js:13  partly run",
+            "      decision never true",
+            "  src/cart.js:14  not run      ",
+            "return express ? 16 : 5;",
+        ],
+    );
+    let json = project
+        .supercov(&[
+            "runs",
+            "patch",
+            "--base",
+            "HEAD",
+            "--json",
+            "--test-file",
+            "test/cart.test.js",
+        ])
+        .json();
+    let needs = json["data"]["needs"].as_array().unwrap();
+    assert_eq!(needs.len(), 2, "{json}");
+    assert_eq!(needs[0]["file"], "src/cart.js");
+    assert_eq!(needs[0]["line"], 13);
+    assert_eq!(needs[0]["state"], "part");
+    assert!(
+        needs[0]["needs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|need| need == "decision never true"),
+        "{json}"
+    );
+    assert_eq!(needs[1]["line"], 14);
+    assert_eq!(needs[1]["state"], "missing");
+    assert!(
+        needs[1]["source"]
+            .as_str()
+            .unwrap()
+            .contains("return express ? 16 : 5;"),
+        "{json}"
+    );
+
+    // A change every test runs all of leaves nothing to say.
+    project.git(&["checkout", "--", "src/cart.js"]);
+    project.edit("src/cart.js", "  let sum = 0;", "  let sum = 0 * 1;");
+    project.measure(&[]);
+    let covered = project
+        .supercov(&["runs", "patch", "--base", "HEAD"])
+        .succeeds();
+    assert!(!covered.contains("What a test still needs"), "{covered}");
+    let covered = project
+        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
+        .json();
+    assert_eq!(covered["data"]["needs"], serde_json::json!([]), "{covered}");
+}
+
 #[test]
 fn patch_judges_only_the_lines_a_change_touches() {
     let project = Project::cart("patch");
