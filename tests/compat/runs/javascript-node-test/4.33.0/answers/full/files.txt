@@ -4,4 +4,4 @@ src/price.js
   uncovered: lines 4  statements 4  functions 1  branch outcomes 5  MC/DC conditions 3
 
 showing 1-1 of 1
-inspect file: npx supercov runs 'run_c8243d4a52fee015' file 'src/price.js'
+inspect file: npx supercov runs 'run_56356ddac264f6dd' file 'src/price.js'

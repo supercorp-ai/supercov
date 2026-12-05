@@ -1,11 +1,11 @@
-run run_200eddd88559b0c6
+run run_685ba31934e9b9d0
 command: node --test test/price.test.js
 
 Coverage
   Lines      53.85% (7/13)
   Branches   40.00% (4/10)
   MC/DC      40.00% (2/5)
-Assertions   not assessed — npx supercov runs run_200eddd88559b0c6 assertions assess
+Assertions   not assessed — npx supercov runs run_685ba31934e9b9d0 assertions assess
 
 By test kind
   unit            2 test(s)  lines  53.85%  branches  40.00%  MC/DC  40.00%
@@ -27,9 +27,9 @@ Remaining
   Files with measurement limits     0
 
 Commands
-  npx supercov runs 'run_200eddd88559b0c6' files
-  npx supercov runs 'run_200eddd88559b0c6' gaps
-  npx supercov runs 'run_200eddd88559b0c6' kinds
-  npx supercov runs 'run_200eddd88559b0c6' runners
-  npx supercov runs 'run_200eddd88559b0c6' scope
-  npx supercov runs run_200eddd88559b0c6 --help
+  npx supercov runs 'run_685ba31934e9b9d0' files
+  npx supercov runs 'run_685ba31934e9b9d0' gaps
+  npx supercov runs 'run_685ba31934e9b9d0' kinds
+  npx supercov runs 'run_685ba31934e9b9d0' runners
+  npx supercov runs 'run_685ba31934e9b9d0' scope
+  npx supercov runs run_685ba31934e9b9d0 --help
