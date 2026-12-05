@@ -791,6 +791,7 @@ fn run_javascript(
         &workspace,
         &crate::javascript_frontend::rewritten_files(&workspace),
     );
+    crate::workspace::keep_supercov_out_of_scans(&workspace);
     drop(instrumentation_progress);
     let adapter_setup_ms = elapsed_ms(adapter_started);
     if let Some(detail) = crate::javascript_frontend::setup_timing_detail() {
