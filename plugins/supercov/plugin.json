@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "supercov",
   "version": "4.33.0",
-  "description": "Coverage, security and code quality for coding agents.",
+  "description": "Test coverage for coding agents: line, branch and MC/DC coverage per test, and the untested code to test next.",
   "author": {
     "name": "Supercorp",
     "url": "https://supercorp.ai"

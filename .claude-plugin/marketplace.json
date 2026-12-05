@@ -9,7 +9,7 @@
     {
       "name": "supercov",
       "source": "./plugins/supercov",
-      "description": "Coverage, security and code quality for coding agents."
+      "description": "Test coverage for coding agents: line, branch and MC/DC coverage per test, and the untested code to test next."
     }
   ]
 }

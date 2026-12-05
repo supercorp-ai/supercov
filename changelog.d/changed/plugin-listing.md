@@ -1,0 +1,1 @@
+- The plugin's description in every plugin manifest and marketplace now leads with test coverage: "Test coverage for coding agents: line, branch and MC/DC coverage per test, and the untested code to test next." The Claude plugin manifest also names the documentation, support, privacy policy and terms of service pages the Claude plugin directory shows.

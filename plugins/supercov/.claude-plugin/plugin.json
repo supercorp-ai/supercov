@@ -1,12 +1,16 @@
 {
   "name": "supercov",
   "version": "4.33.0",
-  "description": "Coverage, security and code quality for coding agents.",
+  "description": "Test coverage for coding agents: line, branch and MC/DC coverage per test, and the untested code to test next.",
   "author": {
     "name": "Supercorp",
     "url": "https://supercorp.ai"
   },
   "homepage": "https://supercov.com",
+  "documentationUrl": "https://supercov.com/docs",
+  "supportUrl": "https://github.com/supercorp-ai/supercov/issues",
+  "privacyPolicyUrl": "https://supercov.com/privacy",
+  "termsOfServiceUrl": "https://supercov.com/terms",
   "repository": "https://github.com/supercorp-ai/supercov",
   "license": "MIT",
   "keywords": [
