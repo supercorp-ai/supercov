@@ -70,11 +70,11 @@ jobs:
           - app: excalidraw
             label: excalidraw-tsc
             node: 22
-            rounds: 3
+            rounds: 2
             diagnose: 0
             answers: 0
             tsc: 1
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov,new-nocache=binaries/supercov-new/supercov,new-nodirect=binaries/supercov-new/supercov,new-bare=binaries/supercov-new/supercov,new-nopreload=binaries/supercov-new/supercov
+            binaries: new=binaries/supercov-new/supercov,new-nopreload=binaries/supercov-new/supercov
     # Rallly's tests reach Postgres and Mailpit where its .env.test says.
     services:
       postgres:
