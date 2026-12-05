@@ -62,6 +62,7 @@ mod human_query;
 mod public_query;
 mod quality;
 mod source_query;
+mod test_command;
 mod tests_query;
 
 use human_query::render_human;
@@ -81,7 +82,8 @@ Score the source with Jev:
 
 Measure your full test command:
   npx supercov -- npm test
-  supercov -- <test command>           measure the complete command
+  npx supercov test                    find the project's test command and measure it
+  supercov -- <test command>           measure the complete command you give
   supercov --exact-attribution -- ...  credit every test, running yours in order
 
 Inspect a run with small, paginated answers:
@@ -353,6 +355,7 @@ fn main() -> ExitCode {
                 Some("merge") => merge_command(asked),
                 Some("import") => import_command(asked),
                 Some("mutants") => mutants_test_command::mutants_command(asked),
+                Some("test") => test_command::test_command(asked, RunOptions::default()),
                 Some(other) => {
                     eprintln!(
                         "[supercov] No help for {other}: it is no command. Try supercov help."
@@ -370,6 +373,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--") => public_coverage_run(arguments.collect(), RunOptions::default()),
+        // Before a first word that names a program: `test` is one on Unix.
+        Some("test") => test_command::test_command(arguments.collect(), RunOptions::default()),
         Some("mutants") => mutants_test_command::mutants_command(arguments.collect()),
         // The one thing worth asking for before the command: credit every test
         // with what it reached, wherever that can only be had by running the
@@ -378,6 +383,12 @@ fn main() -> ExitCode {
         // them.
         Some("--exact-attribution") => match arguments.next() {
             Some(separator) if separator == "--" => public_coverage_run(
+                arguments.collect(),
+                RunOptions {
+                    exact_attribution: true,
+                },
+            ),
+            Some(command) if command == "test" => test_command::test_command(
                 arguments.collect(),
                 RunOptions {
                     exact_attribution: true,

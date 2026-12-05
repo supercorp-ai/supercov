@@ -1674,6 +1674,413 @@ fn a_test_command_whose_separator_was_lost_is_measured() {
     assert_eq!(runs(), 5);
 }
 
+/// `supercov test` reads the test command from the project's own files, one
+/// language's way each, and chooses none where two languages, or a
+/// language's own files, leave it open. `--plan` says what it would measure
+/// and measures nothing. Entries are a file (`path`, or `path=contents`) or
+/// a directory (`path/`).
+#[test]
+fn supercov_test_reads_the_test_command_from_the_projects_files() {
+    let maven = if cfg!(windows) { "mvnw.cmd" } else { "./mvnw" };
+    let gradle = if cfg!(windows) {
+        "gradlew.bat"
+    } else {
+        "./gradlew"
+    };
+    let maven_test = format!("{maven} test");
+    let gradle_test = format!("{gradle} test");
+    // A case: what it is, its files, and the command and reason chosen, or
+    // the refusal.
+    type Case<'a> = (&'a str, Vec<&'a str>, Result<(&'a str, &'a str), &'a str>);
+    let cases: Vec<Case> = vec![
+        // JavaScript: the test script, run with the package manager the
+        // project names, or the one whose lockfile it keeps.
+        (
+            "npm, no lockfile",
+            vec![r#"package.json={"scripts":{"test":"node --test"}}"#],
+            Ok(("npm test", "run with npm (no lockfile)")),
+        ),
+        (
+            "npm lockfile",
+            vec![
+                r#"package.json={"scripts":{"test":"jest"}}"#,
+                "package-lock.json",
+            ],
+            Ok(("npm test", "(package-lock.json)")),
+        ),
+        (
+            "yarn",
+            vec![r#"package.json={"scripts":{"test":"jest"}}"#, "yarn.lock"],
+            Ok(("yarn test", "(yarn.lock)")),
+        ),
+        (
+            "pnpm",
+            vec![
+                r#"package.json={"scripts":{"test":"vitest"}}"#,
+                "pnpm-lock.yaml",
+            ],
+            Ok(("pnpm test", "(pnpm-lock.yaml)")),
+        ),
+        (
+            "bun text lockfile",
+            vec![
+                r#"package.json={"scripts":{"test":"bun test"}}"#,
+                "bun.lock",
+            ],
+            Ok(("bun run test", "(bun.lock)")),
+        ),
+        (
+            "bun binary lockfile",
+            vec![
+                r#"package.json={"scripts":{"test":"bun test"}}"#,
+                "bun.lockb",
+            ],
+            Ok(("bun run test", "(bun.lockb)")),
+        ),
+        (
+            "packageManager over the lockfile",
+            vec![
+                r#"package.json={"packageManager":"pnpm@9.15.0","scripts":{"test":"vitest"}}"#,
+                "package-lock.json",
+            ],
+            Ok(("pnpm test", "the packageManager field")),
+        ),
+        (
+            "a packageManager Supercov does not run falls back to the lockfile",
+            vec![
+                r#"package.json={"packageManager":"deno@2.1.0","scripts":{"test":"vitest"}}"#,
+                "yarn.lock",
+            ],
+            Ok(("yarn test", "(yarn.lock)")),
+        ),
+        (
+            "npm init's placeholder is no suite",
+            vec![
+                r#"package.json={"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+            ],
+            Err("No test command found here"),
+        ),
+        (
+            "no test script",
+            vec![r#"package.json={"scripts":{"build":"tsc"}}"#],
+            Err("No test command found here"),
+        ),
+        (
+            "a test script that is not text",
+            vec![r#"package.json={"scripts":{"test":1}}"#],
+            Err("No test command found here"),
+        ),
+        (
+            "package.json that is not JSON",
+            vec!["package.json={"],
+            Err("No test command found here"),
+        ),
+        // Rust.
+        (
+            "a package",
+            vec!["Cargo.toml=[package]\nname = \"a\"\n"],
+            Ok(("cargo test", "from Cargo.toml")),
+        ),
+        (
+            "a package that is also a workspace",
+            vec!["Cargo.toml=[package]\nname = \"a\"\n[workspace]\nmembers = [\"b\"]\n"],
+            Ok(("cargo test --workspace", "also a workspace")),
+        ),
+        (
+            "a workspace that chose its default members",
+            vec![
+                "Cargo.toml=[package]\nname = \"a\"\n[workspace]\nmembers = [\"b\"]\ndefault-members = [\".\"]\n",
+            ],
+            Ok(("cargo test", "from Cargo.toml")),
+        ),
+        (
+            "a virtual workspace",
+            vec!["Cargo.toml=[workspace]\nmembers = [\"b\"]\n"],
+            Ok(("cargo test", "from Cargo.toml")),
+        ),
+        (
+            "Cargo.toml that is not TOML",
+            vec!["Cargo.toml=[package"],
+            Err("No test command found here"),
+        ),
+        // Go.
+        (
+            "a module",
+            vec!["go.mod=module example.com/a\n"],
+            Ok(("go test ./...", "from go.mod")),
+        ),
+        // Java and Kotlin.
+        ("Maven", vec!["pom.xml"], Ok(("mvn test", "from pom.xml"))),
+        (
+            "Maven's wrapper",
+            vec!["pom.xml", "mvnw", "mvnw.cmd"],
+            Ok((maven_test.as_str(), "the Maven wrapper")),
+        ),
+        (
+            "Gradle",
+            vec!["build.gradle.kts"],
+            Ok(("gradle test", "from build.gradle.kts")),
+        ),
+        (
+            "Gradle's wrapper, settings alone",
+            vec!["settings.gradle", "gradlew", "gradlew.bat"],
+            Ok((
+                gradle_test.as_str(),
+                "settings.gradle and the Gradle wrapper",
+            )),
+        ),
+        (
+            "Maven and Gradle",
+            vec!["pom.xml", "build.gradle"],
+            Err("pom.xml and build.gradle are both here"),
+        ),
+        // Python: pytest where anything names it, through the tool that
+        // keeps the environment.
+        (
+            "pytest.ini",
+            vec!["pytest.ini"],
+            Ok(("pytest", "pytest's settings")),
+        ),
+        (
+            "conftest.py",
+            vec!["conftest.py"],
+            Ok(("pytest", "pytest's settings")),
+        ),
+        (
+            "setup.cfg's section",
+            vec!["setup.cfg=[metadata]\nname = a\n\n[tool:pytest]\naddopts = -q\n"],
+            Ok(("pytest", "pytest's settings")),
+        ),
+        (
+            "tox.ini's section",
+            vec!["tox.ini=[tox]\n[pytest]\n"],
+            Ok(("pytest", "pytest's settings")),
+        ),
+        (
+            "pyproject.toml's settings",
+            vec!["pyproject.toml=[tool.pytest.ini_options]\naddopts = \"-q\"\n"],
+            Ok(("pytest", "pytest's settings")),
+        ),
+        (
+            "a dependency group, run with uv",
+            vec![
+                "pyproject.toml=[project]\nname = \"a\"\nversion = \"1\"\n[dependency-groups]\ndev = [\"pytest>=8\", \"ruff\"]\n",
+                "uv.lock",
+            ],
+            Ok(("uv run pytest", "run with uv (uv.lock)")),
+        ),
+        (
+            "Poetry's dev dependency",
+            vec![
+                "pyproject.toml=[tool.poetry]\nname = \"a\"\npackage-mode = false\n[tool.poetry.group.dev.dependencies]\npytest = \"^8\"\n",
+                "poetry.lock",
+            ],
+            Ok(("poetry run pytest", "run with Poetry (poetry.lock)")),
+        ),
+        (
+            "a requirements file",
+            vec!["requirements-dev.txt=ruff\npytest[psutil]==8.3\n"],
+            Ok(("pytest", "pytest's settings or requirement")),
+        ),
+        (
+            "a Pipfile",
+            vec!["Pipfile=[dev-packages]\npytest = \"*\"\n"],
+            Ok(("pytest", "pytest's settings or requirement")),
+        ),
+        (
+            "a plugin is not pytest, and unittest finds the test files",
+            vec![
+                "requirements.txt=pytest-cov\npytest_bdd\nzope.interface>=5\n",
+                "requirements.in=pytest\n",
+                "pyproject.toml=[project]\nname = \"a\"\nversion = \"1\"\n[tool.setuptools]\nzip-safe = false\n[tool.a]\nlevel = 3\n",
+                "setup.cfg=[metadata]\nname = a\n",
+                "tox.ini=[tox]\n",
+                "test_a.py",
+            ],
+            Ok(("python -m unittest", "test files and no pytest")),
+        ),
+        (
+            "unittest in a test package",
+            vec!["tests/__init__.py", "tests/test_a.py", "helper.py"],
+            Ok(("python -m unittest", "test files and no pytest")),
+        ),
+        (
+            "pyproject.toml that is not TOML, and tests unittest cannot import",
+            vec![
+                "pyproject.toml=[project",
+                "tests/test_a.py",
+                "testing.txt",
+                "pkg/__init__.py",
+            ],
+            Err("No test command found here"),
+        ),
+        (
+            "Django without pytest",
+            vec!["manage.py", "test_a.py"],
+            Err("manage.py is here: a Django project"),
+        ),
+        (
+            "Django with pytest-django's settings",
+            vec!["manage.py", "pytest.ini"],
+            Ok(("pytest", "pytest's settings")),
+        ),
+        // Ruby: only where the project is Ruby's.
+        (
+            "RSpec with a Gemfile",
+            vec!["Gemfile", ".rspec"],
+            Ok(("bundle exec rspec", "spec/ or .rspec")),
+        ),
+        (
+            "RSpec in a gem without a Gemfile",
+            vec!["a.gemspec", "spec/a_spec.rb"],
+            Ok(("rspec", "spec/ or .rspec")),
+        ),
+        (
+            "Rails",
+            vec!["Gemfile", "bin/rails", "test/models/a_test.rb"],
+            Ok(("bin/rails test", "test/ and bin/rails")),
+        ),
+        (
+            "Minitest through Rake with a Gemfile",
+            vec!["Gemfile", "Rakefile", "test/a_test.rb"],
+            Ok(("bundle exec rake test", "test/ and a Rakefile")),
+        ),
+        (
+            "Minitest through Rake without one",
+            vec!["Rakefile", "test/a_test.rb"],
+            Ok(("rake test", "test/ and a Rakefile")),
+        ),
+        (
+            "test/ with nothing that runs it",
+            vec!["Gemfile", "test/a_test.rb"],
+            Err("No test command found here"),
+        ),
+        (
+            "RSpec and Minitest",
+            vec!["Gemfile", "spec/a_spec.rb", "test/a_test.rb"],
+            Err("spec/ and test/ are both here"),
+        ),
+        (
+            "spec/ in a project that is not Ruby's",
+            vec!["spec/a.spec.js"],
+            Err("No test command found here"),
+        ),
+        // Several languages, or one and a doubt: none is chosen.
+        (
+            "JavaScript and Go",
+            vec![
+                r#"package.json={"scripts":{"test":"node --test"}}"#,
+                "go.mod",
+            ],
+            Err("npm test       from the test script in package.json"),
+        ),
+        (
+            "JavaScript and a Django doubt",
+            vec![r#"package.json={"scripts":{"test":"jest"}}"#, "manage.py"],
+            Err("  manage.py is here"),
+        ),
+        ("nothing at all", vec![], Err("No test command found here")),
+    ];
+    for (label, files, expected) in cases {
+        let project = Project::empty("supercov-test-plan");
+        for entry in files {
+            match entry.split_once('=') {
+                Some((file, contents)) => project.write(file, contents),
+                None if entry.ends_with('/') => {
+                    std::fs::create_dir_all(project.root.join(entry)).unwrap()
+                }
+                None => project.write(entry, ""),
+            }
+        }
+        let ran = project.supercov(&["test", "--plan"]);
+        match expected {
+            Ok((command, because)) => {
+                assert_eq!(ran.succeeds().trim(), command, "{label}");
+                assert!(ran.stderr().contains(because), "{label}: {}", ran.stderr());
+            }
+            Err(message) => {
+                let refused = ran.exits(2);
+                assert!(refused.contains(message), "{label}: {refused}");
+                assert!(
+                    refused.contains("supercov -- <test command>"),
+                    "{label}: {refused}"
+                );
+            }
+        }
+    }
+}
+
+/// `supercov test` measures what it chose, says so first, and passes words
+/// after `--` on to the tests (through npm's own `--`); `--exact-attribution`
+/// goes before it as before a command. A word it does not know is refused
+/// and measures nothing, and `help test` is its usage.
+#[test]
+fn supercov_test_measures_the_command_it_found() {
+    let project = Project::cart("supercov-test-measures");
+    let measured = project.supercov(&["test"]);
+    assert_eq!(measured.code(), 0, "{}", measured.stderr());
+    assert!(
+        measured
+            .stderr()
+            .contains("[supercov] measuring `npm test`: the test script in package.json"),
+        "{}",
+        measured.stderr()
+    );
+    let run = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(run["data"]["tests"], 3, "{run}");
+
+    let passed_on = project.supercov(&["test", "--plan", "--", "--test-only"]);
+    assert_eq!(passed_on.succeeds().trim(), "npm test -- --test-only");
+    // Other package managers pass them on as they are.
+    let yarn = Project::empty("supercov-test-yarn-words");
+    yarn.write("package.json", r#"{"scripts":{"test":"jest"}}"#);
+    yarn.write("yarn.lock", "");
+    let passed_on = yarn.supercov(&["test", "--plan", "--", "--watch=false"]);
+    assert_eq!(passed_on.succeeds().trim(), "yarn test --watch=false");
+    let exact = project.supercov(&["--exact-attribution", "test"]);
+    assert_eq!(exact.code(), 0, "{}", exact.stderr());
+    assert!(
+        exact.stderr().contains("measuring `npm test`"),
+        "{}",
+        exact.stderr()
+    );
+
+    let refused = project.supercov(&["test", "--runInBand"]).exits(2);
+    assert!(
+        refused.contains("Unknown option: --runInBand. Words for the tests go after --"),
+        "{refused}"
+    );
+    for asked in [&["help", "test"][..], &["test", "--help"], &["test", "-h"]] {
+        let usage = project.supercov(asked).succeeds();
+        assert!(
+            usage.starts_with("Usage: supercov test [--plan]"),
+            "{asked:?}: {usage}"
+        );
+    }
+    assert!(
+        project
+            .supercov(&["--help"])
+            .succeeds()
+            .contains("npx supercov test")
+    );
+}
+
+/// With no run and no command given, `supercov mutants` measures what
+/// `supercov test` would, and where that is nothing, says why.
+#[test]
+fn mutants_with_no_run_measure_the_command_supercov_test_finds() {
+    let project = Project::cart("mutants-finds-command");
+    let planned = project.supercov(&["mutants", "--plan"]);
+    assert!(
+        planned
+            .stderr()
+            .contains("[supercov] measuring `npm test`: the test script in package.json"),
+        "{}",
+        planned.stderr()
+    );
+    assert!(project.supercov(&["runs", "--json"]).json()["data"]["runs"][0]["id"].is_string());
+}
+
 #[test]
 fn mistakes_are_named_and_end_with_two() {
     let project = Project::cart("mistakes");
@@ -1728,6 +2135,7 @@ fn a_command_whose_directory_is_gone_says_so() {
         &["merge"][..],
         &["import", "evidence.lcov", "--background"],
         &["--", "true"],
+        &["test"],
         &["runs", "clean"],
         &["__supervise", "--", "true"],
     ] {
@@ -30180,8 +30588,8 @@ fn mutants_test_names_each_mistake_in_its_options_before_it_reads_a_run() {
     let nothing = empty.supercov(&["mutants", "--json"]).exits(2);
     assert!(
         nothing.contains(
-            "No run to read mutants from: give the test command, supercov mutants -- <test command>"
-        ),
+            "[supercov] No run to read mutants from.\n[supercov] No test command found here"
+        ) && nothing.contains("Give it: supercov mutants -- <test command>"),
         "{nothing}"
     );
 }
