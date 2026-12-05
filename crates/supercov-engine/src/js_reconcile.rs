@@ -1483,11 +1483,21 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                 for (offset, unit) in text.char_indices() {
                     let at = *start + offset as u32;
                     let word = unit.is_alphanumeric() || unit == '_' || unit == '$';
-                    if offset == 0 || !word || !previous_word {
+                    // A line break has no mapping: without Supercov, a tool
+                    // that maps the file through its own map (Vite's) finds
+                    // none there either, and reads a range that ends at the
+                    // line's end as ending past the last mapped character.
+                    // Nor does a line's indentation: c8 takes a range whose
+                    // start maps to nothing (Supercov's) to start where the
+                    // line's first column maps, and counted Supercov's ranges
+                    // as the author's while the indentation mapped.
+                    let indentation = unit.is_whitespace()
+                        && tokens.last().is_none_or(|token: &oxc_sourcemap::Token| {
+                            token.get_dst_line() != line
+                        });
+                    if (offset == 0 || !word || !previous_word) && unit != '\n' && !indentation {
                         let (source_line, source_column) = source_lines.position(source, at);
-                        if unit != '\n' {
-                            last = Some((source_line, source_column));
-                        }
+                        last = Some((source_line, source_column));
                         tokens.push(oxc_sourcemap::Token::new(
                             line,
                             column,
@@ -1506,28 +1516,6 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                 }
             }
         }
-    }
-    // The copy's last mapping is where the program ends: a tool reading past
-    // the last line (Node's coverage and c8 at the file's end, through the
-    // line the frontend maps below the code) reads the program's last
-    // character there, not its final line break, which a tool that maps the
-    // copy through its own map (Vite) would take for one more column of the
-    // last line.
-    let end = source.trim_end().len();
-    if end > 0
-        && end < source.len()
-        && let Some(final_break) = tokens.last().copied()
-        && final_break.get_source_id().is_some()
-    {
-        let (source_line, source_column) = source_lines.position(source, end as u32 - 1);
-        tokens.push(oxc_sourcemap::Token::new(
-            final_break.get_dst_line(),
-            final_break.get_dst_col() + 1,
-            source_line,
-            source_column,
-            Some(0),
-            None,
-        ));
     }
     oxc_sourcemap::SourceMap::new(
         None,
@@ -1634,12 +1622,11 @@ mod tests {
     use super::*;
 
     /// Each token of the author's text maps to its own place, wherever
-    /// Supercov's insertions moved it on its line; a line's end maps to the
-    /// source line's end. Supercov's statement maps to nothing where an
-    /// expression can begin and to the author's last character before it
+    /// Supercov's insertions moved it on its line; a line break and a line's
+    /// indentation map to nothing. Supercov's statement maps to nothing where
+    /// an expression can begin and to the author's last character before it
     /// elsewhere; Supercov's text that opens around the author's maps to where
-    /// the author's begins; one column past the final line break maps to the
-    /// program's last character.
+    /// the author's begins.
     #[test]
     fn the_authors_text_maps_to_itself_and_what_was_inserted_to_nothing() {
         let source = "let a = 1\nfoo(a);\n";
@@ -1668,7 +1655,6 @@ mod tests {
             (0, 4, Some((0, 4))),
             (0, 6, Some((0, 6))),
             (0, 8, Some((0, 8))),
-            (0, 9, Some((0, 9))),
             (1, 0, None),
             (1, 1, None),
             (1, 2, Some((0, 8))),
@@ -1679,10 +1665,16 @@ mod tests {
             (1, 9, Some((1, 4))),
             (1, 10, Some((1, 5))),
             (1, 11, Some((1, 6))),
-            (1, 12, Some((1, 7))),
-            (1, 13, Some((1, 6))),
         ] {
             assert!(tokens.contains(&expected), "{expected:?} in {tokens:?}");
+        }
+        for line_break in [(0, 9), (1, 12)] {
+            assert!(
+                !tokens
+                    .iter()
+                    .any(|(line, column, _)| (*line, *column) == line_break),
+                "{line_break:?} in {tokens:?}"
+            );
         }
         assert_eq!(
             map.get_sources().collect::<Vec<_>>(),
