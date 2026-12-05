@@ -2040,3 +2040,103 @@ test("a module-level literal is read through a proxy that records which keys eac
   const failing = trackV2({ hit: () => { throw new Error("no"); } }, 0, [], { a: 1 });
   assert.equal(failing.a, 1);
 });
+
+// A child that loads the launch supervisor, then a CommonJS module exporting
+// the global object (as lodash's root does), and prints what it asks for.
+function walkGlobals(before, after) {
+  const root = mkdtempSync(resolve(tmpdir(), "supercov-global-walk-"));
+  try {
+    writeFileSync(resolve(root, "root.cjs"), "module.exports = globalThis;\n");
+    const supervisor = pathToFileURL(resolve("runtime/javascript/launchSupervisor.mjs")).href;
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "--eval",
+        `import { createRequire } from "node:module";
+         const { installLaunchSupervisor } = await import(${JSON.stringify(supervisor)});
+         installLaunchSupervisor();
+         ${before}
+         createRequire(${JSON.stringify(resolve(root, "root.cjs"))})("./root.cjs");
+         ${after}`,
+      ],
+      { cwd: process.cwd(), env: { ...process.env, SUPERCOV_EXECUTION_LOG: resolve(root, "execution.jsonl") }, encoding: "utf8" },
+    );
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("a builder put on the global object after start is still found through a module that exports it", () => {
+  const patched = walkGlobals(
+    "globalThis.LaterBuilder = class { static build() {} };",
+    "process.stdout.write(JSON.stringify(globalThis.LaterBuilder.build.name));",
+  );
+  assert.equal(patched, "supercovCapabilityBuild");
+});
+
+test("a builtin global replaced after start is walked again, and an untouched one is not", () => {
+  const [replaced, untouched] = walkGlobals(
+    "globalThis.URL = class { static build() {} }; Object.defineProperty(Map, 'build', { value() {}, writable: true, configurable: true });",
+    "process.stdout.write(JSON.stringify([globalThis.URL.build.name, Map.build.name]));",
+  );
+  assert.equal(replaced, "supercovCapabilityBuild");
+  // Map is the one Node put there: passed over, though it has a builder's shape.
+  assert.equal(untouched, "value");
+});
+
+// Node 20 defines these as getters, which the walk never follows.
+const lazyData = "value" in (Object.getOwnPropertyDescriptor(globalThis, "Performance") ?? {});
+test("a lazy Node global stays unread until its module loads, then is walked", { skip: !lazyData }, () => {
+  const [undiciBefore, performanceBuild] = walkGlobals(
+    // perf_hooks loads; the lazy Performance global is read and walked.
+    "const { Performance } = await import('node:perf_hooks'); Object.defineProperty(Performance, 'build', { value() {}, writable: true, configurable: true });",
+    "process.stdout.write(JSON.stringify([process.moduleLoadList.includes('NativeModule internal/deps/undici/undici'), Performance.build.name]));",
+  );
+  assert.equal(undiciBefore, false);
+  assert.equal(performanceBuild, "supercovCapabilityBuild");
+});
+
+test("every global the running Node defines lazily is in the walk's list", { skip: !process.moduleLoadList }, async () => {
+  const { NODE_LAZY_GLOBALS } = await import("../../runtime/javascript/launchSupervisor.mjs");
+  const listed = Object.values(NODE_LAZY_GLOBALS).flat();
+  // In a fresh process, reading every other global's descriptor loads no module.
+  const unlisted = spawnSync(
+    process.execPath,
+    [
+      "-e",
+      `const listed = new Set(${JSON.stringify(listed)});
+       const loaded = [];
+       for (const name of Reflect.ownKeys(globalThis)) {
+         if (listed.has(name)) continue;
+         const count = process.moduleLoadList.length;
+         Object.getOwnPropertyDescriptor(globalThis, name);
+         if (process.moduleLoadList.length > count) loaded.push(String(name));
+       }
+       process.stdout.write(JSON.stringify(loaded));`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(unlisted.status, 0, unlisted.stderr);
+  assert.deepEqual(JSON.parse(unlisted.stdout), [], "globals Node defines lazily that NODE_LAZY_GLOBALS lacks");
+  // And each listed one loads the module it is listed under, where reading it loads any.
+  for (const [id, names] of Object.entries(NODE_LAZY_GLOBALS))
+    for (const name of names) {
+      const probe = spawnSync(
+        process.execPath,
+        [
+          "-e",
+          `const before = new Set(process.moduleLoadList);
+           Object.getOwnPropertyDescriptor(globalThis, ${JSON.stringify(name)});
+           const loaded = JSON.stringify(process.moduleLoadList.filter((m) => !before.has(m)));
+           process.stdout.write(loaded);`,
+        ],
+        { encoding: "utf8" },
+      );
+      const loaded = JSON.parse(probe.stdout);
+      if (loaded.length > 0)
+        assert.ok(loaded.includes(`NativeModule ${id}`), `${name} loads ${loaded.join(", ")}, not ${id}`);
+    }
+});

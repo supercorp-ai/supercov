@@ -646,6 +646,78 @@ function firstOwnKeys(object) {
     }
     return Reflect.ownKeys(object);
 }
+// Node's own globals are not walked. A module that exports the global object
+// (lodash's root, globalThis polyfills) led the walk through every global,
+// and reading a lazy global's descriptor is what loads it: FormData alone
+// loaded undici, ~9 ms in a process that never used fetch.
+//
+// The names globalThis has when this module first runs (the preload, before
+// the command's code) are Node's. Each one's descriptor is kept, and a global
+// whose descriptor is the same when the walk meets it is passed over. A
+// global replaced since (another value, getter or setter) is walked, and so
+// is any global added later.
+//
+// Node 22+ defines the globals below lazily (src/node_util.cc,
+// DefineLazyProperties): the first read of the descriptor runs `require` of
+// the module named. No read can tell an untouched one from one the command
+// assigned, so they are kept unread and passed over until their module has
+// loaded; from then on a read costs nothing, and they are walked as before.
+// The one global this misses: one of these replaced by assignment before
+// anything loaded its module. A Node that defines another lazily makes the
+// first read here load it (slower, never wrong); runtime-shims.test.mjs fails
+// for it, so the list is kept whole.
+export const NODE_LAZY_GLOBALS = {
+    "internal/abort_controller": ["AbortController", "AbortSignal"],
+    "internal/event_target": ["CustomEvent"],
+    "internal/encoding": ["TextEncoder", "TextDecoder"],
+    "internal/webstreams/transformstream": ["TransformStream", "TransformStreamDefaultController"],
+    "internal/webstreams/writablestream": ["WritableStream", "WritableStreamDefaultController", "WritableStreamDefaultWriter"],
+    "internal/webstreams/readablestream": [
+        "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+        "ReadableByteStreamController", "ReadableStreamDefaultController",
+    ],
+    "internal/webstreams/queuingstrategies": ["ByteLengthQueuingStrategy", "CountQueuingStrategy"],
+    "internal/webstreams/encoding": ["TextEncoderStream", "TextDecoderStream"],
+    "internal/webstreams/compression": ["CompressionStream", "DecompressionStream"],
+    "internal/worker/clone_dom_exception": ["QuotaExceededError"],
+    "internal/worker/js_transferable": ["structuredClone"],
+    "internal/worker/io": ["BroadcastChannel", "MessageChannel", "MessagePort"],
+    "internal/webworker": ["Worker"],
+    "internal/blob": ["Blob"],
+    "internal/file": ["File"],
+    "perf_hooks": [
+        "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure",
+        "PerformanceObserver", "PerformanceObserverEntryList", "PerformanceResourceTiming",
+    ],
+    "internal/deps/undici/undici": [
+        "FormData", "Headers", "Request", "Response", "MessageEvent", "CloseEvent", "ErrorEvent",
+        "EventSource", "WebSocket",
+    ],
+    "internal/crypto/webcrypto": ["Crypto", "CryptoKey", "SubtleCrypto"],
+    "internal/navigator": ["Navigator"],
+    "internal/webstorage": ["Storage"],
+    "buffer": ["atob", "btoa"],
+};
+const lazyGlobalModules = new Map(Object.entries(NODE_LAZY_GLOBALS).flatMap(([id, names]) => names.map((name) => [name, `NativeModule ${id}`])));
+// Live: Node appends each builtin module as it loads.
+const loadedModules = process.moduleLoadList ?? [];
+const startupGlobals = new Map(Reflect.ownKeys(globalThis).map((name) => [
+    name,
+    lazyGlobalModules.has(name) ? undefined : Object.getOwnPropertyDescriptor(globalThis, name),
+]));
+// Whether the walk passes over this global without reading it.
+function unreadGlobal(key) {
+    const module = lazyGlobalModules.get(key);
+    return module !== undefined && startupGlobals.has(key) && !loadedModules.includes(module);
+}
+// Whether this global is still what Node put there.
+function startupGlobal(key, descriptor) {
+    const start = startupGlobals.get(key);
+    return start !== undefined &&
+        start.value === descriptor.value &&
+        start.get === descriptor.get &&
+        start.set === descriptor.set;
+}
 function inspectExports(value, depth = 0) {
     if (((!value || typeof value !== "object") && typeof value !== "function") ||
         depth > 2)
@@ -662,13 +734,16 @@ function inspectExports(value, depth = 0) {
         return;
     const keys = firstOwnKeys(object);
     const count = keys.length < EXPORT_KEY_LIMIT ? keys.length : EXPORT_KEY_LIMIT;
+    const global = object === globalThis;
     for (let index = 0; index < count; index++) {
         const key = keys[index];
         if (key === "prototype" || key === "caller" || key === "callee")
             continue;
+        if (global && unreadGlobal(key))
+            continue;
         try {
             const descriptor = Object.getOwnPropertyDescriptor(object, key);
-            if (descriptor && "value" in descriptor)
+            if (descriptor && "value" in descriptor && !(global && startupGlobal(key, descriptor)))
                 inspectExports(descriptor.value, depth + 1);
         }
         catch {
