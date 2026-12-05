@@ -686,13 +686,11 @@ const CHECKPOINT: usize = 256;
 
 impl<'s> Utf16LineIndex<'s> {
     fn new(source: &'s str) -> Self {
-        let mut starts = Vec::with_capacity(source.lines().count() + 1);
-        starts.push(0);
-        starts.extend(
-            source
-                .char_indices()
-                .filter_map(|(offset, character)| (character == '\n').then_some(offset + 1)),
-        );
+        // `\n` is one byte that never occurs inside another character, so a
+        // byte search finds the same line starts as walking the characters:
+        // that walk, over every generated text, was a tenth of instrumenting.
+        let mut starts = vec![0];
+        starts.extend(memchr::memchr_iter(b'\n', source.as_bytes()).map(|offset| offset + 1));
         let checkpoints = (0..starts.len())
             .map(|line| {
                 let end = starts.get(line + 1).copied().unwrap_or(source.len());
@@ -9782,11 +9780,28 @@ impl<'s> CandidateNames<'s> {
     }
 
     fn within(source: &'s str, namespace: &str) -> Self {
-        let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-        let underscored = source
-            .split(|c: char| !identifier(c))
-            .filter(|word| word.starts_with('_'))
-            .collect();
+        // Words are runs of ASCII identifier bytes. A byte of a character
+        // that is not ASCII is never one, so splitting on bytes gives the
+        // words splitting on characters did, each on character boundaries.
+        let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
+        let bytes = source.as_bytes();
+        let mut underscored = HashSet::default();
+        let mut at = 0;
+        while let Some(start) = memchr::memchr(b'_', &bytes[at..]).map(|offset| at + offset) {
+            let word_start = if start > 0 && identifier(bytes[start - 1]) {
+                None
+            } else {
+                Some(start)
+            };
+            let end = bytes[start..]
+                .iter()
+                .position(|&byte| !identifier(byte))
+                .map_or(bytes.len(), |offset| start + offset);
+            if let Some(word_start) = word_start {
+                underscored.insert(&source[word_start..end]);
+            }
+            at = end.max(start + 1);
+        }
         Self {
             source,
             underscored,
@@ -16938,6 +16953,31 @@ export function shapes(n: number): unknown {
         assert_eq!(names.allocate("_p"), "_p2");
         // A name the source has is taken, underscored or not.
         assert_eq!(names.allocate("plain"), "plain3");
+    }
+
+    #[test]
+    fn underscored_words_are_the_words_a_split_on_characters_finds() {
+        for source in [
+            "",
+            "_",
+            "a_b _c é_d 日_e $_f _g$ __h1;_i\n_",
+            "x._y(_z)+_😀_w",
+            "_start(); a._b(); x = y_ ? _y : $_z;\n_tail",
+        ] {
+            let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+            let split: HashSet<&str> = source
+                .split(|c: char| !identifier(c))
+                .filter(|word| word.starts_with('_'))
+                .collect();
+            assert_eq!(CandidateNames::new(source).underscored, split, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn line_starts_are_after_every_newline_byte() {
+        let source = "a\r\nb\rc\u{2028}d\n\né\n";
+        let index = Utf16LineIndex::new(source);
+        assert_eq!(index.starts, [0, 3, 11, 12, 15]);
     }
 
     #[test]
