@@ -54,6 +54,10 @@ Everything after `--` is the command Supercov measures. The agent should use
 the same complete command your project uses before merging or deploying.
 If the project has several suites, tell it which one to use.
 
+`npx supercov test` finds the command itself, from `package.json`,
+`Cargo.toml`, `go.mod`, Maven, Gradle, pytest or Ruby's files, and says which
+it chose.
+
 Supercov runs that command in an isolated, instrumented copy of the project.
 The command keeps its normal arguments, environment, output, and exit status.
 If one command launches several supported runners, their evidence lands in one
