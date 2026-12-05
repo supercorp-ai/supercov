@@ -1926,6 +1926,10 @@ fn instrument_source(
     let source = fs::read_to_string(&path).map_err(|source| io_error(&path, source))?;
     let capability_wrapper = runtime_specifier(relative, "capability.mjs");
     let elide = crate::typescript_imports::elides_type_imports(workspace, file);
+    // Diagnostic: a second, discarded pass, to read one pass's cost in Speed.
+    if std::env::var_os("SUPERCOV_DIAG_INSTRUMENT_TWICE").is_some() {
+        let _ = instrument_with_import_policy(&source, file, &capability_wrapper, elide);
+    }
     let instrumented = timed(&SETUP.instrument_ns, || {
         crate::fault::or("instrument-source", injected_instrumentation_error, || {
             instrument_with_import_policy(&source, file, &capability_wrapper, elide)
