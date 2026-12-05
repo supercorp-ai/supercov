@@ -34,8 +34,6 @@ pub(crate) fn lean_str_lit(s: &str) -> String {
     o
 }
 
-pub(crate) use supercov_lean::translate;
-
 pub(crate) fn module_name(rel: &str) -> String {
     let stem = rel
         .trim_end_matches(".ts")
@@ -59,6 +57,7 @@ fn main() {
             records: PathBuf::new(),
             lean: PathBuf::from("lean"),
             inputs_only: false,
+            src: "src".into(),
         };
         let mut i = 2;
         while i < args.len() {
@@ -74,6 +73,7 @@ fn main() {
                 "--head" => a.head = v,
                 "--records" => a.records = v.into(),
                 "--lean" => a.lean = v.into(),
+                "--src" => a.src = v,
                 other => panic!("unknown flag {other}"),
             }
             i += 2;

@@ -1,14 +1,20 @@
 //! `supercov-lean check`: decide what a code change does on recorded real inputs, without tests.
 //!
-//! The changed files are translated at both revisions; a generated Lean driver runs the old and
-//! the new translation of each changed module on every recorded call into it (answering
-//! untranslated calls from the recording) and reports, per call, `same`, `changed`, `outside`
-//! (the recording cannot answer the new code) or `model` (the old translation disagrees with the
-//! recording itself).
+//! Both revisions of the project are translated and linked into one Lean program each. Every
+//! recorded call of a module-level function in an affected module (a changed one, or one that
+//! imports a changed one, directly or not) runs in the old and the new program, with untranslated
+//! calls answered from the recording, and is reported as `same`, `changed`, `outside` (the
+//! recording cannot answer the new code) or `model` (the old translation disagrees with the
+//! recording itself). Generated modules are named by their content, so files that did not change
+//! are shared between revisions and Lean builds only what changed.
 
+use std::collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+
+use supercov_lean::{LinkInput, link_program, resolve_module, translate};
 
 use crate::{lean_str_lit, module_name};
 
@@ -20,6 +26,8 @@ pub struct CheckArgs {
     pub lean: PathBuf,
     /// The recording was made at another revision than `base`: use it for inputs only.
     pub inputs_only: bool,
+    /// The source directory inside the repository.
+    pub src: String,
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
@@ -50,62 +58,132 @@ fn is_source(path: &str) -> bool {
         })
 }
 
-pub fn run(a: &CheckArgs) -> Result<(), String> {
-    let started = Instant::now();
-    let changed: Vec<String> = git(&a.repo, &["diff", "--name-only", &a.base, &a.head])?
+struct Revision {
+    /// Path → Lean module (content-named) of every translated file.
+    modules: BTreeMap<String, String>,
+    /// Path → the relative modules it imports.
+    imports: BTreeMap<String, Vec<String>>,
+    program: String,
+    functions: (usize, usize),
+}
+
+/// Translate and link every source file of `rev`.
+fn revision(a: &CheckArgs, rev: &str, tag: &str, dir: &Path) -> Result<Revision, String> {
+    let listing = git(
+        &a.repo,
+        &["ls-tree", "-r", "--name-only", rev, "--", &a.src],
+    )?;
+    let paths: Vec<String> = listing
         .lines()
         .filter(|p| is_source(p))
         .map(str::to_string)
         .collect();
-    let dir = a.lean.join("CheckGen");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    // Remove only what an earlier check wrote.
-    for entry in std::fs::read_dir(&dir)
-        .map_err(|e| e.to_string())?
-        .flatten()
-    {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if (name.starts_with("B_") || name.starts_with("H_") || name == "Run.lean")
-            && name.ends_with(".lean")
-        {
-            let _ = std::fs::remove_file(entry.path());
+    let mut inputs = vec![];
+    let mut modules = BTreeMap::new();
+    let mut requests = BTreeMap::new();
+    let mut functions = (0, 0);
+    for path in &paths {
+        let src = git(&a.repo, &["show", &format!("{rev}:{path}")])?;
+        let mut h = DefaultHasher::new();
+        (path, &src, env!("CARGO_PKG_VERSION")).hash(&mut h);
+        let name = format!("C{:016x}_{}", h.finish(), module_name(path));
+        let report = translate(path, &src, &name);
+        if report.parse_error.is_some() {
+            continue;
+        }
+        functions.0 += report.functions.iter().filter(|f| f.translated).count();
+        functions.1 += report.functions.len();
+        let file = dir.join(format!("{name}.lean"));
+        if !file.exists() {
+            std::fs::write(&file, &report.lean).map_err(|e| e.to_string())?;
+        }
+        requests.insert(path.clone(), report.link.requests.clone());
+        modules.insert(path.clone(), name.clone());
+        inputs.push(LinkInput {
+            path: path.clone(),
+            module: name,
+            link: report.link,
+        });
+    }
+    let mut imports = BTreeMap::new();
+    for (path, reqs) in &requests {
+        let targets = reqs
+            .iter()
+            .filter_map(|s| resolve_module(path, s, &paths).map(str::to_string))
+            .collect();
+        imports.insert(path.clone(), targets);
+    }
+    let program = format!("P_{tag}");
+    let linked = link_program(&program, "CheckGen", &inputs);
+    std::fs::write(dir.join(format!("{program}.lean")), linked.lean).map_err(|e| e.to_string())?;
+    Ok(Revision {
+        modules,
+        imports,
+        program,
+        functions,
+    })
+}
+
+/// Modules that are `changed` or import one of them, directly or not.
+fn affected(rev: &Revision, changed: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = changed.clone();
+    loop {
+        let before = out.len();
+        for (path, targets) in &rev.imports {
+            if targets.iter().any(|t| out.contains(t)) {
+                out.insert(path.clone());
+            }
+        }
+        if out.len() == before {
+            return out;
         }
     }
-    let mut imports = String::new();
-    let mut table = Vec::new();
-    let mut translated_functions = (0usize, 0usize);
-    for path in &changed {
-        let m = module_name(path);
-        let mut side = |rev: &str, prefix: &str| -> Option<String> {
-            let src = git(&a.repo, &["show", &format!("{rev}:{path}")]).ok()?;
-            let name = format!("{prefix}{m}");
-            let report = crate::translate(path, &src, &name);
-            if report.parse_error.is_some() {
-                return None;
-            }
-            translated_functions.0 += report.functions.iter().filter(|f| f.translated).count();
-            translated_functions.1 += report.functions.len();
-            std::fs::write(dir.join(format!("{name}.lean")), report.lean).ok()?;
-            imports.push_str(&format!("import CheckGen.{name}\n"));
-            Some(name)
-        };
-        let b = side(&a.base, "B_");
-        let h = side(&a.head, "H_");
-        let fns = |n: &Option<String>| match n {
-            Some(n) => format!("some ⟨{n}.init, {n}.dispatch, {n}.exports⟩"),
-            None => "none".into(),
-        };
-        table.push(format!(
-            "({}, {}, {})",
-            lean_str_lit(path),
-            fns(&b),
-            fns(&h)
-        ));
-    }
+}
+
+pub fn run(a: &CheckArgs) -> Result<(), String> {
+    let started = Instant::now();
+    let changed: BTreeSet<String> = git(
+        &a.repo,
+        &["diff", "--name-only", &a.base, &a.head, "--", &a.src],
+    )?
+    .lines()
+    .filter(|p| is_source(p))
+    .map(str::to_string)
+    .collect();
+    let dir = a.lean.join("CheckGen");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let base = revision(a, &a.base, "base", &dir)?;
+    let head = revision(a, &a.head, "head", &dir)?;
+    let mut touched = affected(&base, &changed);
+    touched.extend(affected(&head, &changed));
     let t_translate = started.elapsed();
+
+    let target = |rev: &Revision, path: &str| -> String {
+        match rev.modules.get(path) {
+            Some(m) => format!(
+                "some {{ dispatch := {p}.progDispatch, value := fun fuel fid => {p}.functionValue fuel {path} fid, functions := {m}.functions }}",
+                p = rev.program,
+                path = lean_str_lit(path)
+            ),
+            None => "none".into(),
+        }
+    };
+    let rows: Vec<String> = touched
+        .iter()
+        .map(|p| {
+            format!(
+                "({}, {}, {})",
+                lean_str_lit(p),
+                target(&base, p),
+                target(&head, p)
+            )
+        })
+        .collect();
     let run_lean = format!(
-        "import JsLean\n{imports}open Lean JsLean\n\ndef table : List (String × Option ModuleFns × Option ModuleFns) := [\n  {}\n]\n\n{}",
-        table.join(",\n  "),
+        "import JsLean\nimport CheckGen.{}\nimport CheckGen.{}\nopen Lean JsLean\n\ndef table : List (String × Option Target × Option Target) := [\n  {}\n]\n\n{}",
+        base.program,
+        head.program,
+        rows.join(",\n  "),
         include_str!("check_main.lean")
     );
     std::fs::write(dir.join("Run.lean"), run_lean).map_err(|e| e.to_string())?;
@@ -116,25 +194,31 @@ pub fn run(a: &CheckArgs) -> Result<(), String> {
         .output()
         .map_err(|e| e.to_string())?;
     if !build.status.success() {
-        return Err(format!(
-            "lake build check failed:\n{}",
-            String::from_utf8_lossy(&build.stdout)
-        ));
+        let log = String::from_utf8_lossy(&build.stdout);
+        let errors: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("error"))
+            .take(20)
+            .collect();
+        return Err(format!("lake build check failed:\n{}", errors.join("\n")));
     }
     let t_build = t0.elapsed();
     let t1 = Instant::now();
-    let out = Command::new(a.lean.join(".lake/build/bin/check"))
-        .arg(&a.records)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(a.lean.join(".lake/build/bin/check"));
+    cmd.arg(&a.records);
+    if a.inputs_only {
+        cmd.arg("--inputs-only");
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
     let t_run = t1.elapsed();
     print!("{}", String::from_utf8_lossy(&out.stdout));
     eprint!("{}", String::from_utf8_lossy(&out.stderr));
     println!(
-        "changed source files: {}; functions translated {}/{}; translate {} ms, lean build {:.1} s, check {:.2} s",
+        "changed source files: {}; affected modules: {}; functions translated {}/{} (head); translate {} ms, lean build {:.1} s, check {:.2} s",
         changed.len(),
-        translated_functions.0,
-        translated_functions.1,
+        touched.len(),
+        head.functions.0,
+        head.functions.1,
         t_translate.as_millis(),
         t_build.as_secs_f64(),
         t_run.as_secs_f64()

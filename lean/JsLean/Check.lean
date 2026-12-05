@@ -109,3 +109,73 @@ def checkRecord (base head : ModuleFns) (record : Json) (againstRecording : Bool
     ("recorded", (rec_.map Outcome.toJson).getD .null)])
 
 end JsLean
+
+namespace JsLean
+open Lean
+
+/-! ## Calling any recorded module-level function of a linked program -/
+
+/-- How to reach a module's functions in one revision's linked program. -/
+structure Target where
+  dispatch : Nat → Dispatch
+  /-- The function value of the entry `fid` (linking and evaluating what the module needs). -/
+  value : Nat → Nat → JS Val
+  /-- The module's `functions` table: (name, line, fid). -/
+  functions : List (String × Nat × Nat)
+
+/-- The entry a record names: same name, nearest start line (lines move between revisions). -/
+def pickFid (fns : List (String × Nat × Nat)) (name : String) (line : Nat) : Option Nat :=
+  let dist := fun (l : Nat) => if l ≥ line then l - line else line - l
+  (fns.filter (·.1 == name)).foldl (fun best (_, l, f) =>
+    match best with
+    | some (bl, _) => if dist l < dist bl then some (l, f) else best
+    | none => some (l, f)) none |>.map (·.2)
+
+def runTarget (t : Target) (record : Json) : Outcome :=
+  let name := (record.getObjValAs? String "fn").toOption.getD ""
+  let line := (record.getObjValAs? Nat "line").toOption.getD 0
+  let args := match record.getObjVal? "args" with | .ok (.arr xs) => xs | _ => #[]
+  let thisJ := (record.getObjVal? "this").toOption.getD .null
+  let effects := match record.getObjVal? "effects" with | .ok (.arr xs) => xs | _ => #[]
+  let prog : JS Json := do
+    let some fid := pickFid t.functions name line | unsup s!"no function {name} near line {line}"
+    let (vals, _) ← (do
+        let th ← ofV thisJ
+        let xs ← args.mapM ofV
+        return (th, xs)).run #[]
+    let d := t.dispatch fuelFor
+    let r ← runJobs d 100000 do
+      let f ← t.value fuelFor fid
+      if name.endsWith "#constructor" then construct d f vals.2 else callVal d f vals.1 vals.2
+    match r with
+    | .ref a =>
+      match (← load a).kind with
+      | .promise (.fulfilled v) _ => toV 32 v
+      | .promise (.rejected v) _ => throw (.throw v)
+      | .promise .pending _ => unsup "promise still pending after the job queue"
+      | _ => toV 32 r
+    | _ => toV 32 r
+  match runReplay effects prog with
+  | (.ok v, _) => .ret (normalize v)
+  | (.error (.throw v), h) =>
+    match runWith noExt h (toV 32 v) with
+    | (.ok j, _) => .thrw (normalize j)
+    | (.error _, _) => .thrw (Json.str "<unprintable>")
+  | (.error (.unsup w), _) => .outside w
+  | (.error .fuel, _) => .outside "fuel"
+
+def checkTargets (base head : Target) (record : Json) (againstRecording : Bool) : String × Json :=
+  let b := runTarget base record
+  let h := runTarget head record
+  let rec_ := if againstRecording then recorded record else none
+  let verdict :=
+    match b, h with
+    | .outside _, _ => "model"
+    | _, .outside _ => "outside"
+    | _, _ =>
+      if rec_.isSome && !sameOutcome b rec_.get! then "model"
+      else if sameOutcome b h then "same" else "changed"
+  (verdict, Json.mkObj [("verdict", .str verdict), ("base", b.toJson), ("head", h.toJson),
+    ("recorded", (rec_.map Outcome.toJson).getD .null)])
+
+end JsLean
