@@ -12,6 +12,9 @@ out = sys.argv[1]
 tick = os.sysconf('SC_CLK_TCK')
 start = {}
 seen = {}
+# DIAG: pid -> command line, for joining a perf record by pid.
+pids_out = sys.argv[2] if len(sys.argv) > 2 else None
+pids = {}
 
 
 def kind(comm, cmd):
@@ -73,6 +76,8 @@ def sample(first):
             # last sample counted it as 'node other ?' before.
             known = seen.get(key)
             what = known[0] if known and not cmd else kind(comm, cmd)
+            if cmd:
+                pids[pid] = [what, cmd[:300]]
             seen[key] = (what, used - start.get(key, 0))
 
 
@@ -90,4 +95,8 @@ while True:
     with open(out + '.tmp', 'w') as handle:
         json.dump(totals, handle)
     os.replace(out + '.tmp', out)
+    if pids_out:
+        with open(pids_out + '.tmp', 'w') as handle:
+            json.dump(pids, handle)
+        os.replace(pids_out + '.tmp', pids_out)
     time.sleep(0.5)

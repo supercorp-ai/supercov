@@ -367,7 +367,7 @@ function retiredInstructions(file, event) {
   return Number.isFinite(count) ? count : undefined;
 }
 
-function suiteRun(round, variant, suite, binary) {
+function suiteRun(round, variant, suite, binary, ablation = undefined) {
   reset(`${round}-${variant}-${suite.name}`);
   // Every run builds from nothing, as on a fresh CI checkout: Supercov's copy
   // never has the project's build, and a plain run after the first found the
@@ -381,10 +381,11 @@ function suiteRun(round, variant, suite, binary) {
   const transformCache = join(output, 'transform-cache');
   rmSync(transformCache, { recursive: true, force: true });
   // Supercov's copy is kept, for the traces of the tests that failed in it.
-  const env = { PLAYWRIGHT_JSON_OUTPUT_NAME: report, SUPERCOV_KEEP_WORKSPACE: '1', PWTEST_CACHE_DIR: transformCache };
+  const env = { PLAYWRIGHT_JSON_OUTPUT_NAME: report, SUPERCOV_KEEP_WORKSPACE: '1', PWTEST_CACHE_DIR: transformCache, ...(ablation?.env ?? {}) };
+  const inner = ablation?.shell ? ['sh', '-c', `${ablation.shell} exec "$@"`, 'sh', ...suite.command] : suite.command;
   const [plainCommand, ...plainArgs] = binary
-    ? [binary, '--', ...suite.command]
-    : suite.command;
+    ? [binary, '--', ...inner]
+    : inner;
   // The instructions every process of the run retired, in user space: a
   // count a busy or slow machine barely moves, where wall time moves by
   // several percent from one round to the next.
@@ -411,7 +412,7 @@ function suiteRun(round, variant, suite, binary) {
   if (count !== undefined) extra[perfStat.event === 'task-clock' ? 'cpuMs' : 'instructions'] = count;
   sample(round, variant, suite.name, seconds, extra);
   keepTraces(`${round}-${variant}-${suite.name}`);
-  if (!binary || suite.build) return;
+  if (!binary || suite.build || ablation) return;
   const latest = JSON.parse(
     run(project, binary, ['runs', 'latest', '--json'], `${round}-${variant}-${suite.name}-latest`)
       .stdout,
@@ -444,6 +445,13 @@ function suiteRun(round, variant, suite, binary) {
   return id;
 }
 
+// DIAG: SPEED_EXTRA_VARIANTS = [{name, of (binary name or null), shell, env}].
+const extraVariants = JSON.parse(process.env.SPEED_EXTRA_VARIANTS ?? '[]').map((entry) => ({
+  name: entry.name,
+  path: entry.of ? binaries.find((binary) => binary.name === entry.of).path : undefined,
+  extra: { shell: entry.shell, env: entry.env ?? {} },
+}));
+
 for (let round = 1; round <= rounds; round += 1) {
   // A run leaves its copy of the repository in .supercov, and the app's
   // Vitest includes collect the copy's tests: plain starts from none.
@@ -455,12 +463,16 @@ for (let round = 1; round <= rounds; round += 1) {
   // with time for fewer runs, whose others run on machines beside it.
   const variants = process.env.SPEED_PLAIN === 'only'
     ? [{ name: 'plain' }]
-    : [...(process.env.SPEED_PLAIN === '0' ? [] : [{ name: 'plain' }]), ...binaries];
+    : [...(process.env.SPEED_PLAIN === '0' ? [] : [{ name: 'plain' }]), ...binaries, ...extraVariants];
   const shift = (round - 1 + Number(process.env.SPEED_ORDER_OFFSET ?? 0)) % variants.length;
   let order = variants.map((_, index) => variants[(index + shift) % variants.length]);
   if (round % 2 === 0) order = order.reverse();
-  for (const { name, path } of order) {
+  for (const { name, path, extra } of order) {
     rmSync(join(project, '.supercov'), { recursive: true, force: true });
+    if (extra) {
+      for (const suite of suites) suiteRun(round, name, suite, path, extra);
+      continue;
+    }
     if (!path) {
       for (const suite of suites) suiteRun(round, 'plain', suite);
       continue;
@@ -468,6 +480,52 @@ for (let round = 1; round <= rounds; round += 1) {
     for (const suite of suites) suiteRun(round, name, suite, path);
     const { seconds } = run(project, path, ['merge'], `${round}-${name}-merge`);
     sample(round, name, 'merge', seconds);
+  }
+}
+
+// DIAG: every variant's build once more under `perf record`, sampling
+// retired user instructions, joined by pid to each process's command line:
+// where the extra instructions go, process by process and by DSO.
+if (process.env.SPEED_PERF_RECORD === '1' && perfStat?.event === 'instructions:u') {
+  const variants = [{ name: 'plain' }, ...binaries, ...extraVariants];
+  for (const { name, path, extra } of variants) {
+    for (const suite of suites) {
+      rmSync(join(project, '.supercov'), { recursive: true, force: true });
+      for (const built of outputs) rmSync(join(project, built), { recursive: true, force: true });
+      const data = join(output, `perf-${name}-${suite.name}.data`);
+      const pidFile = join(output, `pids-${name}-${suite.name}.json`);
+      const sampler = spawn('python3', [new URL('./speed/cpu-sampler.py', import.meta.url).pathname, join(output, `perf-cpu-${name}-${suite.name}.json`), pidFile], { stdio: 'ignore' });
+      const inner = ablation?.shell ? ['sh', '-c', `${ablation.shell} exec "$@"`, 'sh', ...suite.command] : suite.command;
+      const measured = path ? [path, '--', ...inner] : inner;
+      run(project, perfStat.perf, ['record', '-q', '-e', 'instructions:u', '-c', '2000000', '-o', data, '--', ...measured], `perf-${name}-${suite.name}`, { SUPERCOV_KEEP_WORKSPACE: '1', ...(extra?.env ?? {}) }, true);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      sampler.kill();
+      const report = run(project, perfStat.perf, ['report', '-i', data, '--sort', 'pid,dso', '-F', 'sample,pid,dso', '--stdio', '-q'], `perf-report-${name}-${suite.name}`, {}, true).stdout;
+      const pidMap = existsSync(pidFile) ? JSON.parse(readFileSync(pidFile, 'utf8')) : {};
+      const byKind = {};
+      const byProcess = {};
+      for (const line of report.split('\n')) {
+        const match = line.trim().match(/^(\d+)\s+(\d+):(\S+)\s+(.+)$/);
+        if (!match) continue;
+        const [, count, pid, comm, dso] = match;
+        const instructions = Number(count) * 2e6;
+        const known = pidMap[pid];
+        const kind = known ? known[0] : `? ${comm}`;
+        const dsoKind = /\[JIT\]|perf-\d+\.map|\/memfd|\[unknown\]|anon/.test(dso) ? 'jit/unknown' : dso.split('/').at(-1);
+        byKind[`${kind} | ${dsoKind}`] = (byKind[`${kind} | ${dsoKind}`] ?? 0) + instructions;
+        const processKey = `${pid} ${known ? known[1].slice(0, 160) : comm}`;
+        byProcess[processKey] = (byProcess[processKey] ?? 0) + instructions;
+      }
+      const lines = [
+        `== ${name} ${suite.name}: by kind | dso (billions)`,
+        ...Object.entries(byKind).sort(([, a], [, b]) => b - a).slice(0, 60).map(([key, value]) => `${(value / 1e9).toFixed(2)}  ${key}`),
+        `== by process (billions)`,
+        ...Object.entries(byProcess).sort(([, a], [, b]) => b - a).slice(0, 40).map(([key, value]) => `${(value / 1e9).toFixed(2)}  ${key}`),
+      ];
+      writeFileSync(join(output, `perf-split-${name}-${suite.name}.txt`), `${lines.join('\n')}\n`);
+      console.log(lines.join('\n'));
+      rmSync(data, { force: true });
+    }
   }
 }
 
