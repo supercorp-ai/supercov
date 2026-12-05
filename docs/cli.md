@@ -750,25 +750,30 @@ jobs:
       - uses: actions/checkout@v6
       - run: npm ci
       - uses: supercorp-ai/supercov@v4
-        with:
-          command: npm test
 ```
 
 `command` is the test command in any supported language: `pytest`,
-`cargo test`, `go test ./...`, `bundle exec rspec`, `mvn test`. The step takes
+`cargo test`, `go test ./...`, `bundle exec rspec`, `mvn test`. Left out, it is
+the one [`supercov test`](#let-supercov-find-the-command) finds in the working
+directory; where it finds none, or more than one, the step fails and names
+them. The step takes
 the place of the one that ran the tests, and fails when they fail. It needs no
 account and no server: the comment is written with the workflow's own token,
 and everything else stays on the runner.
 
-The comment gives the coverage of the changed lines, the run's line, branch and
-MC/DC coverage, and each changed file with the lines no test ran, linked to the
-commit. A later push rewrites the same comment. The job summary holds the same
+The comment says how many changed lines need a test, then lists each as a
+checklist item linked to the line at the commit: a line no test ran, or a line
+a test ran without all of it, with what is left there in the words of
+[`patch`](#check-the-lines-a-change-touches) (a branch never taken, a
+condition that never decided). Under them is the run's line, branch and MC/DC
+coverage. The diff marks the same lines: "Not covered" for lines no test ran,
+"Partly tested" with what is left. A later push rewrites the same comment. The job summary holds the same
 report, which is what a pull request from a fork gets: its token cannot write a
 comment.
 
 | Input | Default | |
 | --- | --- | --- |
-| `command` | required | The test command. One command; put several in a script. |
+| `command` | what `supercov test` finds | The test command. One command; put several in a script. |
 | `working-directory` | `.` | Where to run it. |
 | `min-changed-lines` | none | Fail below this percentage of changed lines covered. |
 | `min-lines`, `min-branches`, `min-mcdc` | none | Fail below this percentage for the whole run. |
