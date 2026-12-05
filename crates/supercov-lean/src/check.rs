@@ -18,6 +18,8 @@ pub struct CheckArgs {
     pub head: String,
     pub records: PathBuf,
     pub lean: PathBuf,
+    /// The recording was made at another revision than `base`: use it for inputs only.
+    pub inputs_only: bool,
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {

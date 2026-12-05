@@ -1,0 +1,173 @@
+name: Lean backtest
+
+# Would the Lean check have replaced the test runs on supergateway's real history?
+# One Supercov run with values captured at the oldest commit of the window; then, for every later
+# change on main (first-parent), the Lean check of that change on the recorded inputs, next to what
+# the tests said: the change's own suite, and the parent's tests run against the change's code (a
+# regression the old tests catch). The report joins them per commit.
+on:
+  workflow_dispatch:
+    inputs:
+      head:
+        description: supergateway commit the window ends at
+        default: main
+      window:
+        description: first-parent commits in the window
+        default: "60"
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  TS_NODE_TRANSPILE_ONLY: "true"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      commits: ${{ steps.plan.outputs.commits }}
+    steps:
+      - id: plan
+        run: |
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git sg
+          cd sg
+          head=$(git rev-parse "${{ inputs.head }}")
+          mapfile -t chain < <(git rev-list --first-parent --max-count="${{ inputs.window }}" "$head" | tac)
+          base=${chain[0]}
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          json="["
+          for ((i = 1; i < ${#chain[@]}; i++)); do
+            c=${chain[$i]}; p=${chain[$((i-1))]}
+            src=$(git diff --name-only "$p" "$c" -- src | wc -l)
+            tests=$(git diff --name-only "$p" "$c" -- tests | wc -l)
+            json+="{\"sha\":\"$c\",\"parent\":\"$p\",\"src\":$src,\"tests\":$tests},"
+          done
+          json="${json%,}]"
+          echo "commits=$json" >> "$GITHUB_OUTPUT"
+          echo "base $base; $((${#chain[@]} - 1)) commits" >> "$GITHUB_STEP_SUMMARY"
+
+  record:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lean-backtest
+      - run: cargo build --profile measure -p supercov
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Record supergateway at the base
+        run: |
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
+          cd "$RUNNER_TEMP/sg"
+          git checkout --quiet "${{ needs.plan.outputs.base }}"
+          printf '.supercov\n' >> .git/info/exclude
+          for attempt in 1 2 3; do npm ci --no-audit --no-fund && break; sleep 20; done
+          start=$SECONDS
+          "$GITHUB_WORKSPACE/target/measure/supercov" --capture-values -- npm test > "$RUNNER_TEMP/record.log" 2>&1 || echo "suite exit $?" >> "$GITHUB_STEP_SUMMARY"
+          echo "recorded run: $((SECONDS - start)) s" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/values"
+          "$GITHUB_WORKSPACE/target/measure/supercov" runs latest values > "$RUNNER_TEMP/values/values.jsonl"
+          wc -l "$RUNNER_TEMP/values/values.jsonl" >> "$GITHUB_STEP_SUMMARY"
+          tail -n 20 "$RUNNER_TEMP/record.log"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: values
+          path: ${{ runner.temp }}/values
+
+  truth:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        commit: ${{ fromJson(needs.plan.outputs.commits) }}
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Tests at the commit, and the parent's tests on the commit's code
+        run: |
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git sg
+          cd sg
+          c=${{ matrix.commit.sha }}; p=${{ matrix.commit.parent }}
+          git checkout --quiet "$c"
+          for attempt in 1 2 3; do npm ci --no-audit --no-fund > /dev/null && break; sleep 20; done
+          start=$SECONDS; if npm test > ../own.log 2>&1; then own=0; else own=$?; fi; own_s=$((SECONDS - start))
+          git checkout --quiet "$p" -- tests
+          start=$SECONDS; if npm test > ../old.log 2>&1; then old=0; else old=$?; fi; old_s=$((SECONDS - start))
+          mkdir -p ../truth
+          echo "{\"sha\":\"$c\",\"own\":$own,\"own_s\":$own_s,\"old_tests\":$old,\"old_s\":$old_s}" > "../truth/$c.json"
+          tail -n 8 ../own.log; tail -n 8 ../old.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: truth-${{ matrix.commit.sha }}
+          path: truth
+
+  check:
+    needs: [plan, record]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml') }}
+          restore-keys: lean-
+      - uses: actions/download-artifact@v4
+        with:
+          name: values
+          path: values
+      - name: Lean check of every commit
+        run: |
+          cargo build --release -p supercov-lean
+          (cd lean && lake build JsLean)
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
+          mkdir -p checks
+          echo '${{ needs.plan.outputs.commits }}' > commits.json
+          node -e 'for (const c of require("./commits.json")) console.log(c.sha, c.parent, c.src)' | while read -r c p src; do
+            start=$SECONDS
+            if [ "$src" = 0 ]; then
+              echo "{\"sha\":\"$c\",\"src\":0,\"summary\":{\"calls\":0},\"seconds\":0}" > "checks/$c.json"; continue
+            fi
+            out=$(./target/release/supercov-lean check --repo "$RUNNER_TEMP/sg" --base "$p" --head "$c" --records values/values.jsonl --lean lean --inputs-only 2>&1) || true
+            summary=$(printf '%s\n' "$out" | grep '^{"summary"' | tail -1)
+            [ -n "$summary" ] || summary='{"summary":{"error":1}}'
+            printf '%s\n' "$out" | grep -v '^{"summary"' | head -40 > "checks/$c.log"
+            echo "{\"sha\":\"$c\",\"src\":$src,${summary:1:-1},\"seconds\":$((SECONDS - start))}" > "checks/$c.json"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checks
+          path: checks
+
+  report:
+    needs: [plan, check, truth]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+      - name: Join
+        run: node lean/Backtest/report.mjs art '${{ needs.plan.outputs.commits }}' >> "$GITHUB_STEP_SUMMARY"

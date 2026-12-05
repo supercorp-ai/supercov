@@ -92,10 +92,12 @@ def sameOutcome : Outcome → Outcome → Bool
     name a == name b && msg a == msg b
   | a, b => a == b
 
-def checkRecord (base head : ModuleFns) (record : Json) : String × Json :=
+/-- `againstRecording`: whether the base revision is the one the recording was made at, so the old
+translation must reproduce the recorded outcome (otherwise the recording only supplies inputs). -/
+def checkRecord (base head : ModuleFns) (record : Json) (againstRecording : Bool := true) : String × Json :=
   let b := runCall base record
   let h := runCall head record
-  let rec_ := recorded record
+  let rec_ := if againstRecording then recorded record else none
   let verdict :=
     match b, h with
     | .outside _, _ => "model"

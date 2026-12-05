@@ -58,10 +58,16 @@ fn main() {
             head: String::new(),
             records: PathBuf::new(),
             lean: PathBuf::from("lean"),
+            inputs_only: false,
         };
         let mut i = 2;
-        while i + 1 < args.len() {
-            let v = args[i + 1].clone();
+        while i < args.len() {
+            if args[i] == "--inputs-only" {
+                a.inputs_only = true;
+                i += 1;
+                continue;
+            }
+            let v = args.get(i + 1).cloned().unwrap_or_default();
             match args[i].as_str() {
                 "--repo" => a.repo = v.into(),
                 "--base" => a.base = v,
