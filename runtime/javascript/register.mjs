@@ -285,53 +285,50 @@ function installProjectSourceText() {
     // Measured files by their authored text, read the first time a `vm` call
     // is given text as long as one of them.
     let byText;
-    // How long each measured file's text is, worked out on the first `vm`
-    // call that is given text. Every process of a run started by looking at
-    // each file: a stat and two paths per file, about a third of a second of
-    // CPU per process of a Vitest suite of 900 measured files, and jsdom
-    // makes a `vm` call in every window it creates. What the author wrote
-    // stays as it is for the run, so its lengths are worked out once, by the
-    // first process that needs them, and kept beside the run's compiled code
-    // for the rest. A file a tool of the command wrote to is read as it is
-    // now, so where there is one, each file is looked at as before.
-    let lengths;
-    const textLengths = () => {
-        if (lengths !== undefined)
-            return lengths;
+    // How long each measured file's text is. Every process of a run looked
+    // at each file to know: a stat and two paths per file, about a third of
+    // a second of CPU per process of a Vitest suite of 900 measured files.
+    // What the author wrote stays as it is for the run, so its lengths are
+    // worked out once, by the first process, and kept beside the run's
+    // compiled code for the rest, which read that one file. A file a tool of
+    // the command wrote to is read as it is now, so where there is one, each
+    // file is looked at as before. They are taken as the process starts, not
+    // on the first `vm` call that needs them: left to then, a Vite build on
+    // Node 22 that never made one took 2.5% more instructions.
+    const lengths = (() => {
         const directory = process.env.SUPERCOV_COMPILE_CACHE;
-        const lengthsKept = directory
+        const kept = directory
             ? resolve(directory, `authored-lengths-${createHash("sha256").update(JSON.stringify([...authored])).digest("hex").slice(0, 32)}.json`)
             : undefined;
         const changed = exists(changedRoot);
-        if (!changed && lengthsKept !== undefined) {
+        if (!changed && kept !== undefined) {
             try {
-                lengths = new Set(JSON.parse(String(Reflect.apply(readSync, fs, [lengthsKept, "utf8"]))));
-                return lengths;
+                return new Set(JSON.parse(String(Reflect.apply(readSync, fs, [kept, "utf8"]))));
             }
             catch { }
         }
-        lengths = new Set();
+        const found = new Set();
         for (const file of authored) {
             try {
-                lengths.add(fs.statSync(changed ? authoredText(file) : resolve(authoredRoot, file)).size);
+                found.add(fs.statSync(changed ? authoredText(file) : resolve(authoredRoot, file)).size);
             }
             catch { }
         }
-        if (!changed && lengthsKept !== undefined) {
+        if (!changed && kept !== undefined) {
             try {
-                writeFileWhole(lengthsKept, JSON.stringify([...lengths]));
+                writeFileWhole(kept, JSON.stringify([...found]));
             }
             catch { }
         }
-        return lengths;
-    };
+        return found;
+    })();
     // The copy to run for `code`: itself when it is already instrumented.
     const copyOf = (code) => {
         if (typeof code !== "string")
             return undefined;
         if (code.includes("__SUPERCOV_DIRECT_RUNTIME__"))
             return code;
-        if (!textLengths().has(Buffer.byteLength(code)))
+        if (!lengths.has(Buffer.byteLength(code)))
             return undefined;
         if (byText === undefined) {
             byText = new Map();
