@@ -5460,10 +5460,9 @@ mod tests {
             fs::read_dir(mirrored.join("objects/pack")).unwrap().count(),
             0
         );
-        assert!(
-            fs::read_to_string(mirrored.join("objects/info/alternates"))
-                .unwrap()
-                .contains(".git/objects")
+        assert_eq!(
+            fs::read_to_string(mirrored.join("objects/info/alternates")).unwrap(),
+            format!("{}\n", root.join(".git").join("objects").display())
         );
 
         for site in [
