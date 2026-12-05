@@ -63,6 +63,7 @@ mod public_query;
 mod quality;
 mod source_query;
 mod tests_query;
+mod values_query;
 
 use human_query::render_human;
 use public_query::{PublicQueryInvocation, help_for, parse_public_query};
@@ -83,6 +84,7 @@ Measure your full test command:
   npx supercov -- npm test
   supercov -- <test command>           measure the complete command
   supercov --exact-attribution -- ...  credit every test, running yours in order
+  supercov --capture-values -- ...     record each JS/TS function call's values
 
 Inspect a run with small, paginated answers:
   supercov runs latest                 newest run summary
@@ -376,27 +378,36 @@ fn main() -> ExitCode {
         // suite differently. Written once here rather than as a flag per
         // language, because what someone wants is the same thing in all of
         // them.
-        Some("--exact-attribution") => match arguments.next() {
-            Some(separator) if separator == "--" => public_coverage_run(
-                arguments.collect(),
-                RunOptions {
-                    exact_attribution: true,
-                },
-            ),
-            // As below: the `--` after the option was lost on the way here.
-            Some(command) if starts_a_program(&command) => public_coverage_run(
-                std::iter::once(command).chain(arguments).collect(),
-                RunOptions {
-                    exact_attribution: true,
-                },
-            ),
-            _ => {
-                eprintln!(
-                    "[supercov] --exact-attribution goes before the command: supercov --exact-attribution -- <test command>"
-                );
-                ExitCode::from(2)
+        // `--capture-values` records, for every call of a measured
+        // JavaScript or TypeScript function, what it was given and what came
+        // of it: either option, in either order, before the command.
+        Some(first @ ("--exact-attribution" | "--capture-values")) => {
+            let mut options = RunOptions::default();
+            let mut option = Some(first.to_owned());
+            loop {
+                match option.as_deref() {
+                    Some("--exact-attribution") => options.exact_attribution = true,
+                    Some("--capture-values") => options.capture_values = true,
+                    Some("--") => break public_coverage_run(arguments.collect(), options),
+                    // As below: the `--` after the option was lost on the way here.
+                    Some(command) if starts_a_program(command) => {
+                        break public_coverage_run(
+                            std::iter::once(command.to_owned())
+                                .chain(arguments)
+                                .collect(),
+                            options,
+                        );
+                    }
+                    _ => {
+                        eprintln!(
+                            "[supercov] {first} goes before the command: supercov {first} -- <test command>"
+                        );
+                        break ExitCode::from(2);
+                    }
+                }
+                option = arguments.next();
             }
-        },
+        }
         Some("__instrument-js") => instrument_js(),
         Some("__query-stored-run") => query_stored_run(),
         Some("__supervise") => supervise(),
@@ -2390,6 +2401,9 @@ struct RunOptions {
     /// attributes exactly at no cost -- one process per test, per-test
     /// coverage maps -- it already does, and this changes nothing.
     exact_attribution: bool,
+    /// Record every call of a measured JavaScript or TypeScript function
+    /// (`supercov runs <run> values`). The same as `SUPERCOV_CAPTURE_VALUES=1`.
+    capture_values: bool,
 }
 
 fn process_exit_code(code: i32) -> ExitCode {
@@ -2434,6 +2448,9 @@ fn could_not_measure(error: &str) -> ExitCode {
 
 fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
     let command_started = Instant::now();
+    if options.capture_values {
+        supercov_engine::js_value_capture::set_capture(true);
+    }
     let command_ms = || command_started.elapsed().as_secs_f64() * 1000.0;
     if command.is_empty() {
         eprintln!("Usage: supercov -- <test command>");
@@ -3660,6 +3677,9 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
         && arguments.iter().any(|a| a == "--format")
     {
         return mutants_export::command(&arguments);
+    }
+    if command == "runs" && arguments.get(1).is_some_and(|a| a == "values") {
+        return values_query::command(&arguments);
     }
     if command == "runs" && arguments.get(1).is_some_and(|a| a == "source") {
         return source_query::command(&arguments);

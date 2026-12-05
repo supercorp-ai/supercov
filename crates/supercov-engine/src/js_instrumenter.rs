@@ -6012,6 +6012,11 @@ fn instrument_candidate_with_binding(
             capability_wrapper,
         );
     }
+    // Value capture, planned on the program as written, where its scopes
+    // say what is imported and what is global; applied after every probe.
+    let capture_plan = crate::js_value_capture::capture_enabled()
+        .then(|| crate::js_value_capture::plan(&parsed.program, source))
+        .filter(|plan| !plan.is_empty());
     let safety = analyze_safety(&allocator, &mut parsed.program, source, file);
     let erased = erased_imports(&parsed.program, elide_type_imports);
     let excluded_statements = parsed
@@ -6569,6 +6574,35 @@ fn instrument_candidate_with_binding(
     };
     request_transformer.visit_program(&mut parsed.program);
     let uses_request_phase = request_transformer.used;
+    let capture_names = capture_plan.as_ref().map(|_| {
+        let mut names = name_base.fresh();
+        (
+            crate::js_value_capture::Names {
+                frame: names.allocate("__scV"),
+                file: names.allocate("__scVF"),
+                enter: names.allocate("__scVE"),
+                call: names.allocate("__scVC"),
+                method: names.allocate("__scVM"),
+                construct: names.allocate("__scVN"),
+                read: names.allocate("__scVR"),
+            },
+            names.allocate("__scVL"),
+        )
+    });
+    let capture_used = match (&capture_plan, &capture_names) {
+        (Some(plan), Some((names, _))) => {
+            let mut applier = crate::js_value_capture::Applier {
+                ast,
+                plan,
+                skipped: &safety.source_sensitive_functions,
+                names,
+                used: crate::js_value_capture::Used::default(),
+            };
+            applier.visit_program(&mut parsed.program);
+            Some(applier.used)
+        }
+        _ => None,
+    };
 
     // Neither ids nor text: a module carries its table's key and the size of
     // each list, and the manifest holds the table. The runtime names a point
@@ -6680,6 +6714,24 @@ fn instrument_candidate_with_binding(
             ),
         ),
     );
+    // The file's captured functions, registered once it starts: each call
+    // names its function by its place in this table.
+    if let (Some(plan), Some((names, register)), Some(used)) =
+        (&capture_plan, &capture_names, &capture_used)
+        && used.enter
+    {
+        parsed.program.body.insert(
+            1,
+            crate::js_value_capture::registration(
+                ast,
+                runtime_declaration_kind,
+                names,
+                register,
+                file,
+                json_expression(ast, &crate::js_value_capture::site_table(plan)),
+            ),
+        );
+    }
     // Where the probes are placed, the end of the module's top level: a
     // read of a module-level value until then is one made as modules load
     // (`js_value_reads`), from its registration on.
@@ -6735,6 +6787,20 @@ fn instrument_candidate_with_binding(
     }
     if uses_request_phase {
         runtime_imports.insert(10, ("withRequestPhase", &with_request_phase));
+    }
+    if let (Some((names, register)), Some(used)) = (&capture_names, &capture_used) {
+        for (export, local, wanted) in [
+            ("captureFile", register, used.enter),
+            ("captureEnter", &names.enter, used.enter),
+            ("captureCall", &names.call, used.call),
+            ("captureMethod", &names.method, used.method),
+            ("captureNew", &names.construct, used.construct),
+            ("captureRead", &names.read, used.read),
+        ] {
+            if wanted {
+                runtime_imports.push((export, local));
+            }
+        }
     }
     // The runtime's global, bound once for the helpers after the first.
     let runtime_object = name_base.fresh().allocate("__scR");

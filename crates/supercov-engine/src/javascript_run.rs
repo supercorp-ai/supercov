@@ -689,7 +689,18 @@ fn run_javascript(
         integrity.fingerprint.execution,
         crate::source_manifest::digest(&request.command),
         crate::source_manifest::digest(&project.root.to_string_lossy()),
-        crate::source_manifest::digest(&(&project.source_files, &source_roots, probes))
+        if crate::js_value_capture::capture_enabled() {
+            // A copy that records values is another copy; one that does not
+            // keeps the key it always had.
+            crate::source_manifest::digest(&(
+                &project.source_files,
+                &source_roots,
+                probes,
+                "values",
+            ))
+        } else {
+            crate::source_manifest::digest(&(&project.source_files, &source_roots, probes))
+        }
     );
     let prior_workspace = cached_workspace_path(&root, cleanup.lock());
     let reusable_frontend = read_javascript_frontend_cache(&prior_workspace, &frontend_cache_key);
@@ -974,6 +985,13 @@ fn run_javascript(
             root.display().to_string(),
         ),
     ]);
+    // Any Supercov the tests start records values too.
+    if crate::js_value_capture::capture_enabled() {
+        overrides.insert(
+            crate::js_value_capture::CAPTURE_VALUES_VARIABLE.into(),
+            "1".into(),
+        );
+    }
     // Playwright keeps each test file it compiles in the system's temporary
     // directory, the code in one file and its source map in another, and
     // takes the code without looking for the map. macOS removes files there
