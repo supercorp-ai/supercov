@@ -344,8 +344,7 @@ fn calls_are_recorded_with_their_values_and_effects() {
     // A call of an import, with `new URL` before it.
     let config = one(&all, "readConfig");
     assert_eq!(config["result"], "configured");
-    assert_eq!(config["effects"][0]["callee"], "global:URL");
-    assert_eq!(config["effects"][0]["new"], true);
+    assert_eq!(config["effects"][0]["callee"], "new:global:URL");
     assert_eq!(config["effects"][1]["callee"], "node:fs#readFileSync");
     // A function an import gave is named as its calls are, as a value and
     // when the code calls it through a parameter.

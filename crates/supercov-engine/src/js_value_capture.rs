@@ -844,7 +844,10 @@ impl<'a> Visit<'a> for Planner<'_> {
         if self.function_depth > 0
             && let Some(name) = self.callee_name(&call.callee, true)
         {
-            self.plan.calls.insert(key(call.span), name);
+            // As the translator names a construction: `new:global:URL`.
+            self.plan
+                .calls
+                .insert(key(call.span), format!("new:{name}"));
         }
         walk::walk_new_expression(self, call);
     }

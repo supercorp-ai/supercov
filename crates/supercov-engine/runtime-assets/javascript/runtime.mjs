@@ -4490,7 +4490,7 @@ function captureHash(text) {
   return (first >>> 0).toString(36) + ":" + (second >>> 0).toString(36) + ":" + text.length;
 }
 function captureEffectText(effect) {
-  return "{" + effect.head + "," + (effect.settled || effect.out || '"result":{"$":"cut"}') + (effect.read ? ',"read":true' : "") + (effect.construct ? ',"new":true' : "") + "}";
+  return "{" + effect.head + "," + (effect.settled || effect.out || '"result":{"$":"cut"}') + (effect.read ? ',"read":true' : "") + "}";
 }
 function captureCommit(frame) {
   const shared = frame.shared;
