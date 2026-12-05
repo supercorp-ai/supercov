@@ -468,7 +468,14 @@ fn a_patch_leaves_out_what_cannot_be_measured_and_refuses_unread_detail() {
     let patch = project
         .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
         .json();
-    assert_eq!(patch["data"]["patch"]["covered"], 1, "{patch}");
+    // Both changed lines ran; the one whose body is outside measurement
+    // leaves nothing for a test.
+    assert_eq!(patch["data"]["patch"]["covered"], 2, "{patch}");
+    assert_eq!(
+        patch["data"]["patch"]["files"][0]["executable"],
+        serde_json::json!([3, 8]),
+        "{patch}"
+    );
     assert_eq!(patch["data"]["needs"], serde_json::json!([]), "{patch}");
 
     // The runs are listed once for the patch and again for the detail.
