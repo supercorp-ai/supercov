@@ -1,3 +1,4 @@
+import JsLean.NumberString
 /-!
 # JsLean: JavaScript semantics for code translated by `supercov-lean`
 
@@ -248,15 +249,12 @@ def cellSet : Val → Val → JS Unit
 
 def maxSafe : Float := 9007199254740992.0
 
-/-- `Number::toString` for the values this library prints exactly: integers below 2^53. -/
+/-- `Number::toString` (exact: `JsLean.Node.numberToString`, with a fast path for integers). -/
 def numToStr (f : Float) : Except Abrupt Str :=
-  if f.isNaN then .ok (Str.ofString "NaN")
-  else if f.isInf then .ok (Str.ofString (if f > 0 then "Infinity" else "-Infinity"))
-  else if f == 0 then .ok (Str.ofString "0")
-  else if f.floor == f && f.abs < maxSafe then
+  if f.floor == f && f.abs < maxSafe && f != 0 then
     let n : Int := if f < 0 then -((-f).toUInt64.toNat : Int) else (f.toUInt64.toNat : Int)
     .ok (Str.ofString (toString n))
-  else .error (.unsup "Number::toString of a fraction or a large number")
+  else .ok (Str.ofString (JsLean.Node.numberToString f))
 
 def toStr : Val → JS Str
   | .undef => return Str.ofString "undefined"
@@ -306,6 +304,12 @@ def truthy : Val → Bool
   | .str s => !s.isEmpty
   | .ref _ | .ext _ => true
 
+/-- An object of the platform models (`JsLean.Node`): a `URL`, a `Buffer`, … (`Kind.native
+"host:<Class>"`). It is an object, not a function; only `JsLean.Platform` reads or calls it. -/
+def Kind.isHost : Kind → Bool
+  | .native n _ => n.startsWith "host:"
+  | _ => false
+
 def typeOf : Val → JS Val
   | .undef => return .str (Str.ofString "undefined")
   | .null => return .str (Str.ofString "object")
@@ -313,7 +317,8 @@ def typeOf : Val → JS Val
   | .num _ => return .str (Str.ofString "number")
   | .str _ => return .str (Str.ofString "string")
   | .ref a => do match (← load a).kind with
-    | .closure .. | .classCtor .. | .native .. => return .str (Str.ofString "function")
+    | .native n _ => return .str (Str.ofString (if n.startsWith "host:" then "object" else "function"))
+    | .closure .. | .classCtor .. => return .str (Str.ofString "function")
     | _ => return .str (Str.ofString "object")
   | .ext _ => unsup "typeof an import"
 
@@ -444,7 +449,11 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
         if k == Str.ofString "message" then return .str #[]
         else if k == Str.ofString "name" then return .str n
         else unsup s!"error property {k.toString}"
-      | .closure .. | .native .. =>
+      | .native n _ =>
+        if n.startsWith "host:" then unsup s!"property {k.toString} of a platform object"
+        else if fnProtoNames.contains k.toString || k == Str.ofString "prototype" then unsup s!"function property {k.toString}"
+        else return .undef
+      | .closure .. =>
         if fnProtoNames.contains k.toString || k == Str.ofString "prototype" then unsup s!"function property {k.toString}"
         else return .undef
       | .classCtor _ _ parent _ =>
@@ -467,6 +476,7 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
   match v with
   | .ref a =>
     let o ← load a
+    if o.kind.isHost then unsup s!"writing {k.toString} of a platform object"
     match o.props.findIdx? (·.1 == k) with
     | some i => store a { o with props := o.props.set! i (k, x) }
     | none =>
@@ -526,7 +536,8 @@ def rejectPromise (p : Ref) (v : Val) : JS Unit := settle p (.rejected v)
 /-- Whether `v` can be called (an import is taken to be a function). -/
 def isCallable : Val → JS Bool
   | .ref a => do return match (← load a).kind with
-    | .closure .. | .native .. | .classCtor .. => true
+    | .native n _ => !n.startsWith "host:"
+    | .closure .. | .classCtor .. => true
     | _ => false
   | .ext _ => return true
   | _ => return false

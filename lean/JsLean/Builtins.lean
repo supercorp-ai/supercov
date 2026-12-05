@@ -73,6 +73,7 @@ def jsonStringify : Nat → Val → JS (Option Str)
   | n + 1, .ref a => do
     let o ← load a
     match o.kind with
+    | .native n _ => if n.startsWith "host:" then unsup "JSON.stringify of a platform object" else return none
     | .closure .. => return none
     | .array => do
       let mut out : Str := #[91]
@@ -196,7 +197,8 @@ def callVal0 (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   | .ref a =>
     match (← load a).kind with
     | .closure fid cap => d fid this cap args
-    | .native name data => callNative name data args
+    | .native name data =>
+      if name.startsWith "host:" then typeError "not a function" else callNative name data args
     | .classCtor .. => typeError "Class constructor cannot be invoked without 'new'"
     | _ => typeError "not a function"
   | .ext name =>

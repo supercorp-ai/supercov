@@ -8,3 +8,5 @@ import JsLean.Promise
 import JsLean.Class
 import JsLean.Values
 import JsLean.Check
+import JsLean.Node
+import JsLean.Platform
