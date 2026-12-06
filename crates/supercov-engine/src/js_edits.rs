@@ -62,13 +62,13 @@
 //!   author's; no other edit may fall inside it.
 //! - `terminate(at)`: the `;` before Supercov's text after the author's
 //!   statement ending at `at`.
-//! - `reprint_call`, `reprint_new` and `reprint_array`: the reconciler
-//!   prints a list again, joined with `,`, when an item's node is replaced
-//!   rather than wrapped.
-//! - `unrecorded(why)`: a change with no edit; the file falls back to the
-//!   reconciler.
+//! - `reprint_call`, `reprint_new` and `reprint_array`: a list printed
+//!   again, joined with `,`, when an item's node is replaced rather than
+//!   wrapped.
+//! - `unrecorded(why)`: a change with no edit; the file cannot be laid out,
+//!   and runs as written, unmeasured.
 
-use crate::js_reconcile::Piece;
+use crate::js_copy::Piece;
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, Span};
@@ -80,9 +80,19 @@ pub(crate) enum Stage {
     /// An anonymous function's value, passed through a helper that keeps
     /// the name an assignment gives it.
     AssignmentNameSafety,
+    /// The strong pass's switches on a function body's or a `case`'s
+    /// statements: outside a switch on the one statement among them.
+    StrongBody,
+    /// The strong pass's switches: a mutant's branches and the author's
+    /// node as the last.
+    Strong,
     /// The runtime's bindings and the registration at the top, and the
     /// `loaded()` call at the end.
     Header,
+    /// The `const` that wraps a capability import's values, right after the
+    /// import: before the author's next statement and every other
+    /// transformer's statements there.
+    CapabilityImports,
     /// A route module's handlers and a server entry's default export,
     /// wrapped to run in their request's phase: its statements go before
     /// the probes of the author's statement after them, and its wrappers
@@ -249,8 +259,8 @@ pub(crate) struct Edits {
     stage: Stage,
     items: Vec<Edit>,
     pairs: u32,
-    /// Why some of the transformer's change has no edit: the copy is then
-    /// the reconciler's.
+    /// Why some of the transformer's change has no edit: the copy cannot
+    /// then be laid out.
     unrecorded: Option<&'static str>,
 }
 
@@ -519,11 +529,6 @@ impl EditList {
         Wrappers(ends)
     }
 
-    /// Something changed the program in a way no edit records.
-    pub(crate) fn unrecorded(&mut self, why: &'static str) {
-        self.unrecorded.get_or_insert(why);
-    }
-
     /// A slot's wrapper goes outside the earlier transformers' wrappers of
     /// the same text: its rank is moved below theirs, its closing's with it.
     fn rank_slots(&mut self) {
@@ -598,9 +603,6 @@ impl EditList {
                 _ => {}
             }
             if edit.at < cursor {
-                if std::env::var_os("SUPERCOV_EDITS_TRACE").is_some() {
-                    eprintln!("inside replaced: {edit:?} cursor {cursor} after {replaced:?}");
-                }
                 return Err("an edit inside the author's text another replaced");
             }
             if edit.at > cursor {
@@ -623,8 +625,8 @@ impl EditList {
     }
 }
 
-/// Whether the reconciler prints the author's expression as an operand
-/// without parentheses of its own (`Printer::expression`).
+/// Whether the author's expression is an operand that needs no
+/// parentheses of its own where a reprinted list holds it.
 fn tight(expression: &Expression<'_>) -> bool {
     matches!(
         expression,
@@ -647,12 +649,12 @@ fn tight(expression: &Expression<'_>) -> bool {
     )
 }
 
-/// The reconciler prints an author's call, `new` or array afresh once
-/// Supercov takes one of its items' places (the item is then not the
-/// author's): `,` between the items, the author's space and comments
-/// between them gone. These edits make the author's text that print.
+/// An author's call, `new` or array printed afresh once Supercov takes one
+/// of its items' places (the item is then not the author's): `,` between
+/// the items, the author's space and comments between them gone. These
+/// edits make the author's text that print.
 impl Edits {
-    /// A callee or `new`'s class the reconciler parenthesizes.
+    /// A callee or `new`'s class that needs parentheses.
     fn operand(&mut self, expression: &Expression<'_>) {
         if !tight(expression) {
             let span = expression.span();
@@ -692,7 +694,7 @@ impl Edits {
         let types = call
             .type_arguments
             .as_ref()
-            .map(|arguments| crate::js_reconcile::print_type_arguments(arguments));
+            .map(|arguments| crate::js_copy::print_type_arguments(arguments));
         let rest = &source[callee as usize..call.span.end as usize];
         let own = (types.is_none() && rest.trim_start().starts_with(open))
             .then(|| callee + (rest.len() - rest.trim_start().len()) as u32);
@@ -845,13 +847,13 @@ pub(crate) fn unterminated(statement: &Statement<'_>, source: &str) -> bool {
         Statement::ExportDefaultDeclaration(node) => AstKind::ExportDefaultDeclaration(node),
         _ => return false,
     };
-    crate::js_reconcile::unterminated(kind, statement.span(), source)
+    crate::js_copy::unterminated(kind, statement.span(), source)
 }
 
 /// The end of a body's last directive, where it leaves out its `;`.
 pub(crate) fn directives_end(directives: &[Directive<'_>], source: &str) -> Option<u32> {
     let last = directives.last()?;
-    crate::js_reconcile::unterminated(AstKind::Directive(last), last.span, source)
+    crate::js_copy::unterminated(AstKind::Directive(last), last.span, source)
         .then_some(last.span.end)
 }
 
@@ -873,7 +875,7 @@ pub(crate) struct Plan {
     pub(crate) dropped: Vec<usize>,
 }
 
-/// The copy's pieces before `js_reconcile::finish`, or why the edits do not
+/// The copy's pieces before `js_copy::finish`, or why the edits do not
 /// make it.
 pub(crate) fn lay_out(
     mut plan: Plan,
@@ -901,10 +903,15 @@ pub(crate) fn lay_out(
         if !is_supercovs(statement.span()) {
             return Err("the header is not the program's first statements");
         }
-        header.statement(
+        // Before every opening at the author's first statement, a switch
+        // around that statement included.
+        header.open_statement_with(
             top,
-            crate::js_reconcile::print_statement(statement)
-                .ok_or("a header statement the printer does not know")?,
+            u32::MAX,
+            Piece::Statement(
+                crate::js_copy::print_statement(statement)
+                    .ok_or("a header statement the printer does not know")?,
+            ),
         );
     }
     if plan.trailer {
@@ -923,8 +930,7 @@ pub(crate) fn lay_out(
         let mut trailer = Edits::new(Stage::Trailer);
         trailer.statement(
             program.span.end,
-            crate::js_reconcile::print_statement(last)
-                .ok_or("a trailer the printer does not know")?,
+            crate::js_copy::print_statement(last).ok_or("a trailer the printer does not know")?,
         );
         plan.list.add(trailer);
     }
@@ -943,7 +949,7 @@ pub(crate) fn string(value: &str) -> String {
     {
         format!("`{value}`")
     } else {
-        crate::js_reconcile::print_string(value)
+        crate::js_copy::print_string(value)
     }
 }
 
@@ -972,8 +978,8 @@ mod tests {
     use oxc_span::SourceType;
 
     /// A comment between an operator's operands stays where the author put
-    /// it, without parentheses: the reconciler read it as a changed operator
-    /// and printed the expression again without it.
+    /// it, without parentheses: the copy does not print the expression
+    /// again without it.
     #[test]
     fn a_comment_between_operands_is_copied_as_written() {
         let source = "x = a && /* c */ b;\ny = a + // d\n  b;\n";
@@ -987,7 +993,7 @@ mod tests {
         let mut plan = Plan::default();
         plan.list.add(edits);
         let pieces = lay_out(plan, &program, source).unwrap();
-        let copy = crate::js_reconcile::finish(pieces, program.span, source, &program);
+        let copy = crate::js_copy::finish(pieces, program.span, source, &program);
         assert_eq!(
             copy.code,
             " hit(0);x = a && /* c */ b;\n hit(1);y = a + // d\n  b;\n"
@@ -1026,7 +1032,7 @@ mod tests {
                 ..Plan::default()
             };
             let pieces = lay_out(plan, &program, source).unwrap();
-            let copy = crate::js_reconcile::finish(pieces, program.span, source, &program);
+            let copy = crate::js_copy::finish(pieces, program.span, source, &program);
             assert_eq!(copy.code, expected, "{source:?}");
         }
     }
@@ -1068,7 +1074,7 @@ mod replace_tests {
 }
 
 /// Group C's control probe against the statement and function probes, as
-/// the reconciler prints them. The try and loop stages stand in for the
+/// the copy lays them out. The try and loop stages stand in for the
 /// control probe's: its `let` before the probes (`ExtendedTemporaries`),
 /// its entries in a probe's block before the probe (`ExtendedEntries`), its
 /// own block inside the probe (`ExtendedWrap`), and its expression wrappers

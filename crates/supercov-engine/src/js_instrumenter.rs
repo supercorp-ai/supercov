@@ -633,139 +633,63 @@ fn prune_unused_runtime_helpers(
     }
 }
 
-/// The instrumented copy: the author's text with Supercov's code inserted
-/// (`js_reconcile`), and its map. A program the reconciler cannot print is a
-/// bug of Supercov's, kept to that file: it runs as written, unmeasured.
+/// The instrumented copy: the author's text with the transformers' edits
+/// laid in (`js_edits`), and its map. A program whose edits cannot be laid
+/// out is a bug of Supercov's, kept to that file: it runs as written,
+/// unmeasured.
 ///
-/// Tests, and CI where `SUPERCOV_RECONCILE_CHECK` asks, also check that the
-/// copy is the program the code generator prints from the same tree, ignoring
-/// layout: a copy that differs would run something other than what the
-/// transformers built.
+/// Tests also check that the copy is the program the code generator prints
+/// from the same tree, ignoring layout: a copy that differs would run
+/// something other than what the transformers built.
 fn generate_output(
     program: &Program<'_>,
     file: &str,
     source: &str,
-    originals: &crate::js_reconcile::OriginalNodes,
-    plan: Option<crate::js_edits::Plan>,
+    plan: crate::js_edits::Plan,
 ) -> Result<(String, Option<serde_json::Value>), CandidateError> {
-    // fault-site: js-instrumenter.reconcile-unsupported
-    let reconciled = crate::fault::or(
-        "reconcile-unsupported",
-        || Err(crate::js_reconcile::Unsupported("injected".into())),
-        || crate::js_reconcile::reconcile(program, source, originals),
+    // fault-site: js-instrumenter.edits-unrecorded
+    let copy = crate::fault::or(
+        "edits-unrecorded",
+        || Err("injected"),
+        || crate::js_edits::lay_out(plan, program, source),
     )
-    .and_then(|reconciled| {
-        if !(cfg!(test) || std::env::var_os("SUPERCOV_RECONCILE_CHECK").is_some()) {
-            return Ok(reconciled);
+    .map(|pieces| crate::js_copy::finish(pieces, program.span, source, program))
+    .and_then(|copy| {
+        if !cfg!(test) {
+            return Ok(copy);
         }
-        // fault-site: js-instrumenter.reconcile-check
+        // fault-site: js-instrumenter.copy-check
         let generated = crate::fault::or(
-            "reconcile-check",
+            "copy-check",
             || "0".to_owned(),
             || Codegen::new().build(program).code,
         );
-        let ours = crate::js_reconcile::normalized(&reconciled.code, program.source_type);
-        let theirs = crate::js_reconcile::normalized(&generated, program.source_type);
+        let ours = crate::js_copy::normalized(&copy.code, program.source_type);
+        let theirs = crate::js_copy::normalized(&generated, program.source_type);
         if ours.is_some() && ours == theirs {
-            Ok(reconciled)
+            Ok(copy)
         } else {
-            Err(crate::js_reconcile::Unsupported(
-                "not the program the code generator prints".into(),
-            ))
+            Err("not the program the code generator prints")
         }
     });
     #[cfg(test)]
-    tests::LAST_RECONCILED.with(|last| {
-        *last.borrow_mut() = Some(match &reconciled {
-            Ok(reconciled) => Ok(reconciled.pieces.clone()),
-            Err(unsupported) => Err(unsupported.0.clone()),
+    tests::LAST_COPY.with(|last| {
+        *last.borrow_mut() = Some(match &copy {
+            Ok(copy) => Ok(copy.pieces.clone()),
+            Err(why) => Err((*why).to_owned()),
         });
     });
-    #[cfg(test)]
-    let plan = {
-        tests::LAST_EDITED.with(|last| {
-            *last.borrow_mut() = plan.map(|plan| {
-                crate::js_edits::lay_out(plan, program, source)
-                    .map(|pieces| {
-                        crate::js_reconcile::finish(pieces, program.span, source, program).pieces
-                    })
-                    .map_err(str::to_owned)
-            });
-        });
-        None::<crate::js_edits::Plan>
-    };
-    if let (Some(plan), Ok(reconciled), Some(check)) =
-        (plan, &reconciled, std::env::var_os("SUPERCOV_EDITS_CHECK"))
-    {
-        let outcome = match crate::js_edits::lay_out(plan, program, source) {
-            Err(why) => format!("unrecorded\t{why}"),
-            Ok(pieces) => {
-                let edited = crate::js_reconcile::finish(pieces, program.span, source, program);
-                if edited.pieces == reconciled.pieces {
-                    "same".to_owned()
-                } else {
-                    let at = edited
-                        .pieces
-                        .iter()
-                        .zip(&reconciled.pieces)
-                        .position(|(a, b)| a != b)
-                        .unwrap_or(edited.pieces.len().min(reconciled.pieces.len()));
-                    let full = std::env::var_os("SUPERCOV_EDITS_CHECK_FULL").is_some();
-                    let near = |pieces: &[crate::js_reconcile::Piece]| {
-                        let window = if full {
-                            pieces
-                        } else {
-                            &pieces[at.saturating_sub(2)..(at + 3).min(pieces.len())]
-                        };
-                        format!("{window:?}").replace(['\t', '\n'], " ")
-                    };
-                    let same_program =
-                        crate::js_reconcile::normalized(&edited.code, program.source_type)
-                            .is_some_and(|ours| {
-                                Some(ours)
-                                    == crate::js_reconcile::normalized(
-                                        &reconciled.code,
-                                        program.source_type,
-                                    )
-                            });
-                    if let Some(full) = std::env::var_os("SUPERCOV_EDITS_CHECK_FULL") {
-                        let line =
-                            format!("{}\t{:?}\t{:?}\n", file, edited.pieces, reconciled.pieces);
-                        let _ = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(full)
-                            .and_then(|mut out| {
-                                std::io::Write::write_all(&mut out, line.as_bytes())
-                            });
-                    }
-                    format!(
-                        "{}\t{at}\tedits {}\treconciler {}",
-                        if same_program { "program" } else { "differ" },
-                        near(&edited.pieces),
-                        near(&reconciled.pieces)
-                    )
-                }
-            }
-        };
-        let line = format!("{outcome}\t{file}\n");
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(check)
-            .and_then(|mut out| std::io::Write::write_all(&mut out, line.as_bytes()));
-    }
-    let report = std::env::var_os("SUPERCOV_RECONCILE_REPORT_FILE");
-    match reconciled {
-        Ok(reconciled) => {
-            record_reconcile_outcome(report.as_deref(), file, None);
-            let map = crate::js_reconcile::identity_map(source, &reconciled.pieces, file);
-            Ok((reconciled.code, Some(source_map_value(&map))))
+    let report = std::env::var_os("SUPERCOV_COPY_REPORT_FILE");
+    match copy {
+        Ok(copy) => {
+            record_copy_outcome(report.as_deref(), file, None);
+            let map = crate::js_copy::identity_map(source, &copy.pieces, file);
+            Ok((copy.code, Some(source_map_value(&map))))
         }
-        Err(crate::js_reconcile::Unsupported(reason)) => {
-            record_reconcile_outcome(report.as_deref(), file, Some(&reason));
+        Err(why) => {
+            record_copy_outcome(report.as_deref(), file, Some(why));
             Err(CandidateError::Internal(format!(
-                "the instrumented copy could not be printed: {reason}"
+                "the instrumented copy could not be laid out: {why}"
             )))
         }
     }
@@ -812,19 +736,19 @@ fn source_map_value(map: &oxc_sourcemap::SourceMap) -> serde_json::Value {
     serde_json::Value::Object(value)
 }
 
-/// One line per instrumented file, where `SUPERCOV_RECONCILE_REPORT_FILE`
-/// names a file: `reconciled\t<file>`, or `generator\t<file>\t<reason>` for a
-/// file whose copy could not be printed. CI sums them over every process a job
-/// runs (`scripts/reconcile-report.mjs`); a line is one append, so processes
+/// One line per instrumented file, where `SUPERCOV_COPY_REPORT_FILE` names
+/// a file: `copied\t<file>`, or `unmeasured\t<file>\t<reason>` for a file
+/// whose edits could not be laid out. CI sums them over every process a job
+/// runs (`scripts/copy-report.mjs`); a line is one append, so processes
 /// writing at once do not interleave. Nothing is recorded where it cannot be.
-fn record_reconcile_outcome(report: Option<&std::ffi::OsStr>, file: &str, reason: Option<&str>) {
+fn record_copy_outcome(report: Option<&std::ffi::OsStr>, file: &str, reason: Option<&str>) {
     let Some(report) = report else {
         return;
     };
     let clean = |text: &str| text.replace(['\t', '\n'], " ");
     let line = match reason {
-        Some(reason) => format!("generator\t{}\t{}\n", clean(file), clean(reason)),
-        None => format!("reconciled\t{}\n", clean(file)),
+        Some(reason) => format!("unmeasured\t{}\t{}\n", clean(file), clean(reason)),
+        None => format!("copied\t{}\n", clean(file)),
     };
     let _ = std::fs::OpenOptions::new()
         .create(true)
@@ -1688,11 +1612,16 @@ fn capability_import_edits(
 /// Wrap value imports that can hide a remote execution capability. This is an
 /// ahead-of-run Rust transform; the runtime shim only proxies the imported
 /// value and never parses or rewrites source.
+///
+/// The text it adds is recorded in `edits`: each wrapped local renamed, the
+/// wrapping `const` before the author's next statement and its probe, and
+/// the wrapper's import first in the header (`wrapped` > 0).
 fn transform_capability_imports<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source: &str,
     wrapper: &str,
+    edits: &mut crate::js_edits::Edits,
 ) -> usize {
     if !capability_source_candidate(source) || !program.source_type.is_module() {
         return 0;
@@ -1706,12 +1635,24 @@ fn transform_capability_imports<'a>(
     let wrapper_local = names.allocate("__supercovImportedCapability");
     let mut wrapped = 0;
     let mut output = ast.vec();
+    // Where each statement's `const` goes: before the author's next
+    // statement, and its probe; after the last, at the program's end, past
+    // its comments.
+    let next = (0..program.body.len())
+        .map(|index| {
+            program.body[index + 1..]
+                .iter()
+                .find_map(authored_statement)
+                .map_or(program.span.end, crate::js_edits::statement_start)
+        })
+        .collect::<Vec<_>>();
     // A capability call names an import, so the program has statements.
     program
         .body
         .take_in(allocator)
         .into_iter()
-        .for_each(|statement| {
+        .zip(next)
+        .for_each(|(statement, next)| {
             let Statement::ImportDeclaration(mut declaration) = statement else {
                 output.push(statement);
                 return;
@@ -1730,20 +1671,25 @@ fn transform_capability_imports<'a>(
                 .iter_mut()
                 .flatten()
                 .for_each(|specifier| {
-                    let local = match specifier {
+                    // Where the specifier's ` as local` starts, or none
+                    // where it names the import alone (`{ X }`); a default
+                    // or namespace import's local is replaced on its own.
+                    let (local, alias) = match specifier {
                         ImportDeclarationSpecifier::ImportSpecifier(specifier)
                             if specifier.import_kind == ImportOrExportKind::Type =>
                         {
                             return;
                         }
                         ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
-                            &mut specifier.local
+                            let imported = specifier.imported.span();
+                            let alias = (imported != specifier.local.span).then_some(imported.end);
+                            (&mut specifier.local, Some(alias))
                         }
                         ImportDeclarationSpecifier::ImportDefaultSpecifier(specifier) => {
-                            &mut specifier.local
+                            (&mut specifier.local, None)
                         }
                         ImportDeclarationSpecifier::ImportNamespaceSpecifier(specifier) => {
-                            &mut specifier.local
+                            (&mut specifier.local, None)
                         }
                     };
                     let original = local.name.to_string();
@@ -1751,6 +1697,15 @@ fn transform_capability_imports<'a>(
                         return;
                     }
                     let raw = names.allocate(&format!("__supercovRaw{original}"));
+                    match alias {
+                        Some(None) => {
+                            edits.close(local.span.start, local.span.end, &format!(" as {raw}"));
+                        }
+                        Some(Some(start)) => {
+                            edits.replace(start, local.span.end, &format!(" as {raw}"));
+                        }
+                        None => edits.replace(local.span.start, local.span.end, &raw),
+                    }
                     local.name = ast.ident(&raw);
                     let wrapped_value = ast.expression_call(
                         Span::default(),
@@ -1774,16 +1729,25 @@ fn transform_capability_imports<'a>(
                     ));
                     wrapped += 1;
                 });
-            output.push(Statement::ImportDeclaration(declaration));
+            let span = declaration.span;
+            let import = Statement::ImportDeclaration(declaration);
             if !declarations.is_empty() {
-                output.push(Statement::VariableDeclaration(
-                    ast.alloc_variable_declaration(
-                        Span::default(),
-                        VariableDeclarationKind::Const,
-                        declarations,
-                        false,
-                    ),
+                let wrapping = Statement::VariableDeclaration(ast.alloc_variable_declaration(
+                    Span::default(),
+                    VariableDeclarationKind::Const,
+                    declarations,
+                    false,
                 ));
+                let text =
+                    crate::js_copy::print_statement(&wrapping).expect("a declaration prints");
+                if crate::js_edits::unterminated(&import, source) {
+                    edits.terminate(span.end);
+                }
+                edits.statement(next, text);
+                output.push(import);
+                output.push(wrapping);
+            } else {
+                output.push(import);
             }
         });
     if wrapped > 0 {
@@ -3665,7 +3629,7 @@ impl<'a> VisitMut<'a> for AssertedTargetTransformer<'a> {
         &mut self,
         assignment: &mut oxc_ast::ast::AssignmentExpression<'a>,
     ) {
-        // The reconciler prints an assignment whose target loses its
+        // The copy prints an assignment whose target loses its
         // assertion again: `(target=value)`, the author's target and value
         // in it.
         if let Some(simple) = assignment.left.as_simple_assignment_target() {
@@ -4786,7 +4750,7 @@ impl<'a> Visit<'a> for InfectionSites<'a> {
                 {
                     // A copy without the author's spans: Supercov's text,
                     // which the edits print whole. With them, the copy took
-                    // some of the author's nodes' places in the reconciler.
+                    // some of the author's nodes' places.
                     let mut copy = callback.clone_in(allocator);
                     SpansCleared.visit_expression(&mut copy);
                     self.pure_callbacks.insert(span_key(call.span), copy);
@@ -4850,7 +4814,7 @@ struct InfectionProbeTransformer<'a, 'b> {
 }
 
 /// The lists of the author's (a call's arguments, a `new`'s, an array's
-/// elements) one of whose items a pass replaces: the reconciler prints them
+/// elements) one of whose items a pass replaces: the copy prints them
 /// afresh, which `replaced` says of an item and these record.
 pub(crate) fn reprint_lists<'a>(
     edits: &mut crate::js_edits::Edits,
@@ -5029,7 +4993,7 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
                 };
                 let (open, close) = self.method_text(call.span, true);
                 let receiver = member.object.span();
-                // The reconciler reprints the member when the file has a
+                // The copy reprints the member when the file has a
                 // `?.` before its name: it reads the text between the
                 // receiver's span, which a probe's call has none of, and the
                 // name for one.
@@ -5056,7 +5020,7 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
         }
     }
 
-    /// `base?.a.method(f)` as the reconciler prints its conditional: the
+    /// `base?.a.method(f)` as the copy prints its conditional: the
     /// test reads the author's `base`, the probe's receiver the base again
     /// and the members from the link on, the call keeps its own arguments.
     fn record_optional(&mut self, chain: &ChainExpression<'a>) {
@@ -5126,7 +5090,7 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
     }
 
     /// The method probe's text before and after the receiver it reads. The
-    /// reconciler parenthesizes a pure callback, except in the conditional
+    /// copy parenthesizes a pure callback, except in the conditional
     /// of a call whose own `?.` is the chain's, which it prints whole.
     fn method_text(&mut self, span: Span, parenthesized: bool) -> (String, String) {
         let (method, arrow) = self.sites.methods[&span_key(span)].clone();
@@ -5137,7 +5101,7 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
             close.push(',');
             close.push_str(&crate::js_edits::string(&self.site(arrow, "arrow")));
             if let Some(callback) = self.sites.pure_callbacks.get(&span_key(span)) {
-                let text = crate::js_reconcile::print_expression(callback);
+                let text = crate::js_copy::print_expression(callback);
                 close.push(',');
                 if parenthesized && matches!(callback, Expression::ArrowFunctionExpression(_)) {
                     close.push_str(&format!("({text})"));
@@ -5691,7 +5655,6 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
         ));
     }
 
-    let originals = crate::js_reconcile::record_original(&parsed.program);
     let semantics = file_semantics(&parsed.program);
     let safety = analyze_safety(
         &allocator,
@@ -5757,15 +5720,17 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
     branches.extend(extended_analysis.branches);
     branches.extend(logical_analysis.branches);
     branches.extend(switch_analysis.branches);
-    AssertedTargetTransformer {
+    let mut asserted_targets = AssertedTargetTransformer {
         ast: AstBuilder::new(&allocator),
         referenced: Vec::new(),
         merger: None,
         edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssertedTarget),
         reprinted: None,
-    }
-    .visit_program(&mut parsed.program);
-    let (generated, map) = generate_output(&parsed.program, file, source, &originals, None)?;
+    };
+    asserted_targets.visit_program(&mut parsed.program);
+    let mut plan = crate::js_edits::Plan::default();
+    plan.list.add(asserted_targets.edits);
+    let (generated, map) = generate_output(&parsed.program, file, source, plan)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: false,
@@ -5886,8 +5851,8 @@ fn instrument_candidate_with_binding(
     capability_wrapper: Option<&str>,
     elide_type_imports: bool,
 ) -> Result<CandidateOutput, CandidateError> {
+    use crate::js_copy::Piece;
     use crate::js_edits::{Edits, Stage};
-    use crate::js_reconcile::Piece;
     let _positions = PositionScope::enter();
     let source_type =
         project_source_type(Path::new(file)).map_err(CandidateError::UnknownSourceType)?;
@@ -5913,15 +5878,11 @@ fn instrument_candidate_with_binding(
         ));
     }
 
-    // What the parser made of the author's text, before any transformer:
-    // the copy keeps it byte for byte.
-    let originals = crate::js_reconcile::record_original(&parsed.program);
     if strong_enabled() {
         return instrument_strong(
             &allocator,
             &mut parsed.program,
             source,
-            &originals,
             file,
             runtime_binding,
             capability_wrapper,
@@ -6228,7 +6189,6 @@ fn instrument_candidate_with_binding(
         blocks: crate::js_edits::Edits::new(crate::js_edits::Stage::Block),
         directive_end: None,
         expression_body: false,
-        module_block: false,
     };
     statement_transformer.visit_program(&mut parsed.program);
     plan.list.add(statement_transformer.edits);
@@ -6834,10 +6794,17 @@ fn instrument_candidate_with_binding(
         &runtime_object,
     );
 
-    let capability = capability_wrapper.is_some();
-    if let Some(wrapper) = capability_wrapper {
-        transform_capability_imports(&allocator, &mut parsed.program, source, wrapper);
-    }
+    let mut capability_edits = Edits::new(Stage::CapabilityImports);
+    let wrapped = capability_wrapper.map_or(0, |wrapper| {
+        transform_capability_imports(
+            &allocator,
+            &mut parsed.program,
+            source,
+            wrapper,
+            &mut capability_edits,
+        )
+    });
+    plan.list.add(capability_edits);
     let limitations = Vec::new();
     let mut asserted_targets = AssertedTargetTransformer {
         ast: AstBuilder::new(&allocator),
@@ -6853,12 +6820,10 @@ fn instrument_candidate_with_binding(
         .map(|merger| merger.follows)
         .unwrap_or_default();
     follows.sort_unstable();
-    plan.header = 2;
+    // The runtime's two bindings, after the capability wrapper's import.
+    plan.header = 2 + usize::from(wrapped > 0);
     plan.trailer = probes_enabled();
     plan.dropped = follows.iter().map(|[place, _]| *place).collect();
-    if capability {
-        plan.list.unrecorded("capability imports");
-    }
     plan.list.add(std::mem::replace(
         &mut asserted_targets.edits,
         crate::js_edits::Edits::new(crate::js_edits::Stage::AssertedTarget),
@@ -6876,7 +6841,7 @@ fn instrument_candidate_with_binding(
         &mcdc_begin,
         &asserted_targets.referenced,
     );
-    let (code, map) = generate_output(&parsed.program, file, source, &originals, Some(plan))?;
+    let (code, map) = generate_output(&parsed.program, file, source, plan)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -6961,7 +6926,6 @@ fn instrument_strong<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source: &'a str,
-    originals: &crate::js_reconcile::OriginalNodes,
     file: &str,
     runtime_binding: RuntimeBinding,
     capability_wrapper: Option<&str>,
@@ -7014,7 +6978,7 @@ fn instrument_strong<'a>(
     let probe_file_v2 = names.allocate("__scF");
     let probe_clock_v2 = names.allocate("__scC");
     let probe_hits_v2 = names.allocate("__scS");
-    let placed = crate::js_schemata::place(
+    let (placed, switches) = crate::js_schemata::place(
         allocator,
         program,
         file,
@@ -7057,6 +7021,15 @@ fn instrument_strong<'a>(
         edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssignmentNameSafety),
     };
     assignment_name_safety.visit_program(program);
+    let mut plan = crate::js_edits::Plan::default();
+    for switches in switches {
+        plan.list.add(switches);
+    }
+    plan.list.add(std::mem::replace(
+        &mut assignment_name_safety.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::AssignmentNameSafety),
+    ));
+    let authors = program.body.len();
     let mut runtime_imports = vec![("mcdcBegin", &mcdc_begin)];
     if assignment_name_safety.used {
         runtime_imports.push((
@@ -7107,10 +7080,16 @@ fn instrument_strong<'a>(
         runtime_imports,
         &runtime_object,
     );
+    plan.header = program.body.len() - authors;
     if let Some(wrapper) = capability_wrapper {
-        transform_capability_imports(allocator, program, source, wrapper);
+        let mut edits = crate::js_edits::Edits::new(crate::js_edits::Stage::CapabilityImports);
+        // The wrapper's import goes first, before the runtime's bindings.
+        if transform_capability_imports(allocator, program, source, wrapper, &mut edits) > 0 {
+            plan.header += 1;
+        }
+        plan.list.add(edits);
     }
-    let (code, map) = generate_output(program, file, source, originals, None)?;
+    let (code, map) = generate_output(program, file, source, plan)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -7542,8 +7521,6 @@ struct StatementProbeTransformer<'a> {
     directive_end: Option<u32>,
     /// The statements next visited are an arrow's expression body.
     expression_body: bool,
-    /// The statements next visited are a TypeScript namespace's.
-    module_block: bool,
 }
 
 impl<'a> StatementProbeTransformer<'a> {
@@ -7649,15 +7626,11 @@ impl<'a> VisitMut<'a> for StatementProbeTransformer<'a> {
         // Where the author's statement before ends without its `;`.
         let mut previous_unterminated = self.directive_end.take();
         let expression_body = std::mem::take(&mut self.expression_body);
-        let module_block = std::mem::take(&mut self.module_block);
         for mut statement in original {
             let ids = self.take_statement_ids(&statement);
             self.visit_statement(&mut statement);
             if !ids.is_empty() {
-                if crate::js_edits::is_supercovs(statement.span())
-                    || expression_body
-                    || module_block
-                {
+                if crate::js_edits::is_supercovs(statement.span()) || expression_body {
                     self.edits
                         .unrecorded("a probe before Supercov's statement or in an expression body");
                 }
@@ -7684,12 +7657,6 @@ impl<'a> VisitMut<'a> for StatementProbeTransformer<'a> {
     fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
         self.directive_end = crate::js_edits::directives_end(&body.directives, self.source);
         walk_mut::walk_function_body(self, body);
-    }
-
-    fn visit_ts_module_block(&mut self, block: &mut oxc_ast::ast::TSModuleBlock<'a>) {
-        self.module_block = true;
-        walk_mut::walk_ts_module_block(self, block);
-        self.module_block = false;
     }
 
     fn visit_function(&mut self, function: &mut Function<'a>, flags: ScopeFlags) {
@@ -8200,6 +8167,13 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
         self.edits.close(span.start, span.end, ")");
     }
 
+    /// `(T = 1, ` and `)` around whatever holds a private field's object:
+    /// the optional member's helper there (`q?.#p`) included.
+    fn record_reached_object(&mut self, frame: &str, span: Span) {
+        self.edits
+            .wrap(span.start, span.end, &format!("(({frame}=1),"), ")", true);
+    }
+
     /// The text a callee becomes, as `instrument_callee` changes it.
     fn record_callee(&mut self, callee: &Expression<'a>, site: &OptionalCallSiteRuntime) {
         let frame = site.frame.as_str();
@@ -8221,7 +8195,7 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
             }
             Expression::StaticMemberExpression(member) => static_member(&mut self.edits, member),
             Expression::PrivateFieldExpression(member) => {
-                self.record_reached(frame, member.object.span());
+                self.record_reached_object(frame, member.object.span());
             }
             Expression::ChainExpression(chain) => match &chain.expression {
                 ChainElement::ComputedMemberExpression(member) => {
@@ -8231,7 +8205,7 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
                     static_member(&mut self.edits, member);
                 }
                 ChainElement::PrivateFieldExpression(member) => {
-                    self.record_reached(frame, member.object.span());
+                    self.record_reached_object(frame, member.object.span());
                 }
                 ChainElement::CallExpression(_) | ChainElement::TSNonNullExpression(_) => {
                     self.record_reached(frame, chain.span);
@@ -8830,7 +8804,7 @@ impl<'a> DefaultTransformer<'a> {
 
     /// A statement of Supercov's as the copy prints it.
     fn printed_entry(&mut self, entry: &Statement<'a>) -> String {
-        crate::js_reconcile::print_statement(entry).expect("a default's entry is a call")
+        crate::js_copy::print_statement(entry).expect("a default's entry is a call")
     }
 
     /// The entries at the top of a function's body.
@@ -9117,7 +9091,7 @@ impl<'a> VisitMut<'a> for DefaultTransformer<'a> {
                     self.edits.close(
                         parameter.pattern.span().start,
                         parameter.pattern.span().end,
-                        &crate::js_reconcile::print_type_annotation(&annotation),
+                        &crate::js_copy::print_type_annotation(&annotation),
                     );
                     parameter.type_annotation = Some(annotation);
                 }
@@ -9226,7 +9200,7 @@ struct ExtendedTransformer<'a, 's> {
 impl<'a> ExtendedTransformer<'a, '_> {
     /// A statement of Supercov's as the copy prints it.
     fn printed(&mut self, statement: &Statement<'a>) -> String {
-        crate::js_reconcile::print_statement(statement)
+        crate::js_copy::print_statement(statement)
             .expect("a try or loop statement is an expression, a declaration or a block")
     }
 
@@ -10545,8 +10519,8 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
     // intercept probe identifiers (see `enter_with_statement`).
     fn visit_with_statement(&mut self, _statement: &mut WithStatement<'a>) {}
 
-    // An item `instrument_assignment` takes the place of: the reconciler
-    // prints the list again.
+    // An item `instrument_assignment` takes the place of: the copy prints
+    // the list again.
     fn visit_call_expression(&mut self, call: &mut CallExpression<'a>) {
         if call
             .arguments
@@ -10642,7 +10616,7 @@ struct SwitchTransformer<'a, 's> {
 impl<'a> SwitchTransformer<'a, '_> {
     /// A statement of Supercov's as the copy prints it.
     fn printed(&mut self, statement: &Statement<'a>) -> String {
-        crate::js_reconcile::print_statement(statement)
+        crate::js_copy::print_statement(statement)
             .expect("a switch statement is an expression, a declaration or an if")
     }
     fn identifier(&self, name: &str) -> Expression<'a> {
@@ -10856,7 +10830,7 @@ struct RouteRequestPhaseTransformer<'a, 's> {
     edits: crate::js_edits::Edits,
     /// The statements this pass adds, by their place in the new body, with
     /// their text.
-    added: Vec<(usize, Vec<crate::js_reconcile::Piece>)>,
+    added: Vec<(usize, Vec<crate::js_copy::Piece>)>,
     /// Where the header goes when a statement of Supercov's that holds the
     /// author's text comes before the author's first statement left.
     top: Option<u32>,
@@ -10926,10 +10900,8 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
 
     /// A statement this pass adds, next in the new body.
     fn add(&mut self, output: &oxc_allocator::Vec<'a, Statement<'a>>, text: String) {
-        self.added.push((
-            output.len(),
-            vec![crate::js_reconcile::Piece::Statement(text)],
-        ));
+        self.added
+            .push((output.len(), vec![crate::js_copy::Piece::Statement(text)]));
     }
 
     fn wrap_expression(&self, expression: Expression<'a>) -> Expression<'a> {
@@ -11068,7 +11040,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             }
         } else {
             for (_, specifier) in &handlers {
-                let (start, end) = crate::js_reconcile::with_separator(
+                let (start, end) = crate::js_copy::with_separator(
                     self.source,
                     specifier.span.start,
                     specifier.span.end,
@@ -11116,12 +11088,12 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                     NONE,
                     ImportOrExportKind::Value,
                 ));
-            // The reconciler prints the statement around the author's name,
+            // The copy prints the statement around the author's name,
             // and the author's module where no export of the author's keeps
             // it, in double quotes where one does.
             if module_free {
                 // The import holds the author's text of the statement it
-                // replaces, so the reconciler prints it in that statement's
+                // replaces, so the copy prints it in that statement's
                 // place, the header before it.
                 module_free = false;
                 if handlers_count > 1 {
@@ -11157,9 +11129,9 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                         .unrecorded("a handler's module that needs escapes");
                 }
                 let pieces = vec![
-                    crate::js_reconcile::Piece::Inserted("import {".into()),
-                    crate::js_reconcile::Piece::Source(local.start, local.end),
-                    crate::js_reconcile::Piece::Inserted(format!(
+                    crate::js_copy::Piece::Inserted("import {".into()),
+                    crate::js_copy::Piece::Source(local.start, local.end),
+                    crate::js_copy::Piece::Inserted(format!(
                         " as {original_name}}} from \"{}\";",
                         source.value
                     )),
@@ -11262,7 +11234,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                 statement => output.push(statement),
             }
         }
-        // Each statement added goes where the reconciler puts a statement of
+        // Each statement added goes where the copy puts a statement of
         // Supercov's: before the author's next statement, or at the end,
         // after a `;` the author's statement before it leaves out.
         for (place, pieces) in std::mem::take(&mut self.added) {
@@ -11603,7 +11575,7 @@ fn rebuilt_member_property(member: &ComputedMemberExpression<'_>) -> Option<Span
     .then(|| member.expression.span())
 }
 
-/// The reconciler prints such a member again once its author's property is
+/// The copy prints such a member again once its author's property is
 /// replaced rather than wrapped: `?.[` and `]` its own, the
 /// author's space around the property gone.
 fn record_rebuilt_member(
@@ -12422,7 +12394,7 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     }
 
     fn instrument_conditions_v1(
-        &self,
+        &mut self,
         expression: &mut Expression<'a>,
         frame_name: &str,
         next_index: &mut usize,
@@ -12434,8 +12406,12 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             Expression::LogicalExpression(logical)
                 if matches!(logical.operator, LogicalOperator::And | LogicalOperator::Or) =>
             {
+                let (left, right) = operand_bounds(logical, self.bound);
+                let outer = std::mem::replace(&mut self.bound, left);
                 self.instrument_conditions_v1(&mut logical.left, frame_name, next_index);
+                self.bound = right;
                 self.instrument_conditions_v1(&mut logical.right, frame_name, next_index);
+                self.bound = outer;
             }
             Expression::UnaryExpression(unary)
                 if unary.operator.is_not() && has_compound_boolean_decision(&unary.argument) =>
@@ -12445,6 +12421,22 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             _ => {
                 let index = *next_index;
                 *next_index += 1;
+                // `mcdcCondition(frame, index, condition)`: a comma
+                // expression of the author's is an argument in parentheses.
+                let (span, slot) = self.authored(expression);
+                let sequence = !slot && matches!(expression, Expression::SequenceExpression(_));
+                let (left, right) = if sequence { ("(", ")") } else { ("", "") };
+                self.conditions.wrap(
+                    span.start,
+                    span.end,
+                    &format!(
+                        "{}({frame_name},{},{left}",
+                        self.mcdc_condition,
+                        crate::js_edits::number(index)
+                    ),
+                    &format!("{right})"),
+                    slot,
+                );
                 let original = expression.take_in(self.ast.allocator);
                 *expression = self.instrument_condition_v1(original, frame_name, index);
             }
@@ -12473,13 +12465,28 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         reads: DecisionReads,
     ) -> Option<AppliedDecision> {
         if plan.condition_count > 32 {
-            self.conditions
-                .unrecorded("a decision too wide for the encoding");
             let frame_name = self.scratch_for("_scF", plan.inline_frame);
+            // The test's own place, before its conditions are wrapped.
+            let (span, slot) = self.authored(test);
             let mut next_index = 0;
             self.instrument_conditions_v1(test, &frame_name, &mut next_index);
             debug_assert_eq!(next_index, plan.condition_count);
 
+            let decision = &self.decisions[plan.index];
+            // In parentheses wherever it is: a comma in a test is the one
+            // that needs them, and around the others they change nothing.
+            let open = format!(
+                "(({frame_name}={}({},{})),{}({frame_name},",
+                self.mcdc_begin,
+                crate::js_edits::string(&decision.id),
+                crate::js_edits::number(decision.conditions.len()),
+                self.mcdc_end,
+            );
+            self.conditions
+                .wrap(span.start, span.end, &open, "))", slot);
+            if plan.inline_frame {
+                self.record_inline_frame(span, std::slice::from_ref(&frame_name));
+            }
             let decision = &self.decisions[plan.index];
             let begin = self.ast.expression_call(
                 Span::default(),
@@ -14883,11 +14890,11 @@ pub(crate) mod tests {
     fn a_source_map_value_is_the_map_its_serializer_writes() {
         let source = "const s = \"a\\\"b\";\n\tlet t = `é ${s}`; // \u{2028}</script>\n";
         let pieces = vec![
-            crate::js_reconcile::Piece::Source(0, 10),
-            crate::js_reconcile::Piece::Inserted("(0,".into()),
-            crate::js_reconcile::Piece::Source(10, source.len() as u32),
+            crate::js_copy::Piece::Source(0, 10),
+            crate::js_copy::Piece::Inserted("(0,".into()),
+            crate::js_copy::Piece::Source(10, source.len() as u32),
         ];
-        let map = crate::js_reconcile::identity_map(source, &pieces, "dir/\"quoted\".js");
+        let map = crate::js_copy::identity_map(source, &pieces, "dir/\"quoted\".js");
         let written: serde_json::Value = serde_json::from_str(&map.to_json_string()).unwrap();
         let value = source_map_value(&map);
         assert_eq!(value, written);
@@ -14935,7 +14942,7 @@ pub(crate) mod tests {
             ast: AstBuilder::new(&allocator),
         }
         .visit_program(&mut program);
-        crate::js_reconcile::LayoutFlagsCleared.visit_program(&mut program);
+        crate::js_copy::LayoutFlagsCleared.visit_program(&mut program);
         Codegen::new().build(&program).code
     }
 
@@ -14991,21 +14998,17 @@ pub(crate) mod tests {
     }
 
     thread_local! {
-        /// What the last copy was made of, or why the code generator printed it.
-        pub(super) static LAST_RECONCILED: std::cell::RefCell<Option<Result<Vec<crate::js_reconcile::Piece>, String>>> =
-            const { std::cell::RefCell::new(None) };
-        /// What the last copy laid out from the transformers' edits was made
-        /// of, or why it could not be laid out.
-        pub(super) static LAST_EDITED: std::cell::RefCell<Option<Result<Vec<crate::js_reconcile::Piece>, String>>> =
+        /// What the last copy was made of, or why it could not be laid out.
+        pub(super) static LAST_COPY: std::cell::RefCell<Option<Result<Vec<crate::js_copy::Piece>, String>>> =
             const { std::cell::RefCell::new(None) };
     }
 
-    /// The decisions' and the selections' text, recorded as edits, is the
-    /// reconciler's copy piece for piece: around a statement probe's block
-    /// and an arrow's, inside an optional call's helper, in a call's list
-    /// the reconciler prints again, and a default's frame.
+    /// The decisions' and the selections' edits lay out the program the
+    /// transformers built: around a statement probe's block and an arrow's,
+    /// inside an optional call's helper, in a call's list printed again, and
+    /// a default's frame.
     #[test]
-    fn the_decisions_and_selections_edits_lay_out_the_reconcilers_copy() {
+    fn the_decisions_and_selections_edits_lay_out_the_transformed_program() {
         let cases = [
             (
                 "src/decisions.js",
@@ -15021,23 +15024,108 @@ pub(crate) mod tests {
             ),
         ];
         for (file, source) in cases {
-            let (_, pieces) = reconciled(source, file);
-            let edited = LAST_EDITED
-                .with(|last| last.borrow_mut().take())
-                .expect("the edits were laid out")
-                .unwrap_or_else(|why| panic!("{file}: {why}"));
-            assert_eq!(edited, pieces, "{file}");
+            // `copied` holds the copy to the code generator's program.
+            let (output, _) = copied(source, file);
+            assert!(output.code.contains("__scH"), "{file}: {}", output.code);
+        }
+    }
+
+    /// A capability import's edits lay out the program the transform built:
+    /// the wrapper's import first in the header, each wrapped local renamed
+    /// (shorthand, aliased, default, namespace), and the wrapping `const`
+    /// before the next statement's probe, or at the end after the last
+    /// import's trailing comment.
+    #[test]
+    fn the_capability_imports_edits_lay_out_the_transformed_program() {
+        let cases = [
+            (
+                "src/a.mjs",
+                "import './setup.mjs';\nimport { ImageBuilder, ordinaryHelper } from './sdk.mjs';\nawait ImageBuilder.build({ mounts: [{ source: process.cwd(), target: '/workspace' }] });\nordinaryHelper();\n",
+            ),
+            (
+                "src/b.mjs",
+                "// lead\nimport Def, { X as Y } from \"./sdk.mjs\"\nimport * as NS from './ns.mjs';\nDef.run({ hostPath: 1, guestPath: 2 }); Y.run({ hostRoot: 1, guestRoot: 2 }); NS.go({ hostPath: 1, guestPath: 2 })\n",
+            ),
+            (
+                "src/c.ts",
+                "import type { T } from './t';\nexport function f(x: T) { return Sandbox.create({ mounts: [{ source: 'a', target: 'b' }] }); }\nimport { Sandbox } from './sdk' // last\n",
+            ),
+        ];
+        for (file, source) in cases {
+            let output =
+                super::instrument_with_import_policy(source, file, "../.supercov/w.mjs", false)
+                    .unwrap();
+            assert!(
+                output.code.contains("__supercovRaw"),
+                "{file}: {}",
+                output.code
+            );
+        }
+        // After the last import, past its comment, on a line of its own.
+        let output = super::instrument_with_import_policy(
+            cases[2].1,
+            cases[2].0,
+            "../.supercov/w.mjs",
+            false,
+        )
+        .unwrap();
+        assert!(
+            output.code.ends_with(
+                "from './sdk'; // last\n const Sandbox=__supercovImportedCapability(__supercovRawSandbox1);"
+            ),
+            "{}",
+            output.code
+        );
+    }
+
+    /// A decision too wide for the encoding keeps the call-based form, laid
+    /// out in each place a decision's test is: a statement's, a
+    /// conditional's, a default's frame, an arrow's, with a comma
+    /// expression among its conditions. `copied` holds each copy to the
+    /// code generator's program.
+    #[test]
+    fn a_decision_too_wide_for_the_encoding_is_laid_out_wherever_it_is() {
+        let wide = (0..34)
+            .map(|i| match i {
+                5 => "(g(), a5)".to_owned(),
+                i if i % 3 == 0 => format!("a{i} || b{i}"),
+                i => format!("a{i}"),
+            })
+            .collect::<Vec<_>>()
+            .join(" && ");
+        for (file, source) in [
+            ("src/if.js", format!("if ({wide}) f();\n")),
+            ("src/conditional.js", format!("x = ({wide}) ? 1 : 2;\n")),
+            (
+                "src/default.js",
+                format!("function f(p = ({wide}) ? 1 : 2) {{ return p }}\n"),
+            ),
+            (
+                "src/loops.js",
+                format!("while ({wide}) f();\ndo f(); while ({wide})\nfor (; {wide};) f();\n"),
+            ),
+            (
+                "src/arrow.js",
+                format!("const k = (p = (({wide}) ? 1 : 2)) => p;\n"),
+            ),
+        ] {
+            let (output, _) = copied(&source, file);
+            assert!(
+                output.code.contains("__supercovMcdcBegin("),
+                "{file}: {}",
+                output.code
+            );
         }
     }
 
     /// `instrument_candidate`'s copy as written to the workspace, and what it
     /// is made of: the author's text and Supercov's.
-    fn reconciled(source: &str, file: &str) -> (CandidateOutput, Vec<crate::js_reconcile::Piece>) {
+    fn copied(source: &str, file: &str) -> (CandidateOutput, Vec<crate::js_copy::Piece>) {
         let output = super::instrument_candidate(source, file);
-        let pieces = LAST_RECONCILED
+        let pieces = LAST_COPY
             .with(|last| last.borrow_mut().take())
-            .expect("the copy was printed")
-            .unwrap_or_else(|reason| panic!("{file}: printed by the code generator: {reason}"));
+            .expect("the copy was laid out")
+            .unwrap_or_else(|why| panic!("{file}: {why}"));
         (output.unwrap(), pieces)
     }
 
@@ -15087,7 +15175,7 @@ pub(crate) mod tests {
             ),
         ];
         for (file, source) in fixtures {
-            let (output, pieces) = reconciled(source, file);
+            let (output, pieces) = copied(source, file);
             // A route handler is exported by a wrapper of Supercov's under its
             // own name: the author's `export` and the name are all of the
             // author's text the copy leaves out.
@@ -15097,13 +15185,13 @@ pub(crate) mod tests {
                 source.to_string()
             };
             assert_eq!(
-                crate::js_reconcile::authored_text(source, &pieces),
+                crate::js_copy::authored_text(source, &pieces),
                 expected,
                 "{file}\n{}",
                 output.code
             );
             for piece in &pieces {
-                if let crate::js_reconcile::Piece::Inserted(text) = piece {
+                if let crate::js_copy::Piece::Inserted(text) = piece {
                     assert!(!text.contains('\n'), "{file}: {text}");
                 }
             }
@@ -15125,7 +15213,7 @@ pub(crate) mod tests {
             "export { sharedLoader as loader, extra } from './shared.ts';\n",
             "export { extra, sharedLoader as loader } from './shared.ts';\n",
         ] {
-            let (output, _) = reconciled(source, "app/routes/reexport.ts");
+            let (output, _) = copied(source, "app/routes/reexport.ts");
             assert!(
                 output.code.contains("export { extra } from './shared.ts';"),
                 "{source}\n{}",
@@ -15192,9 +15280,9 @@ pub(crate) mod tests {
                 "export function s(a, b) {\n  a(), b();\n  for (let i = 0, j = 1; i < 2; i++, j++) a(i, j);\n  const v = (a(), b());\n  return v || (a(), b());\n}\n",
             ),
         ] {
-            let (output, pieces) = reconciled(source, file);
+            let (output, pieces) = copied(source, file);
             assert_eq!(
-                crate::js_reconcile::authored_text(source, &pieces),
+                crate::js_copy::authored_text(source, &pieces),
                 source,
                 "{file}\n{}",
                 output.code
@@ -16230,15 +16318,15 @@ export const r = v && w && q;
     #[test]
     fn a_step_that_fails_refuses_the_file() {
         // A copy that is not the program the transformers built is refused.
-        crate::fault::during("reconcile-check", || {
+        crate::fault::during("copy-check", || {
             let output = instrument_direct_candidate("export const a = 1;\n", "src/a.js");
             assert!(
                 matches!(&output, Err(CandidateError::Internal(message)) if message.contains("not the program")),
                 "{output:?}"
             );
         });
-        // A copy the reconciler cannot print is Supercov's bug, kept to the file.
-        crate::fault::during("reconcile-unsupported", || {
+        // A copy whose edits cannot be laid out is Supercov's bug, kept to the file.
+        crate::fault::during("edits-unrecorded", || {
             let source = "// c\nexport const a = 1;\n";
             for output in [
                 instrument_direct_candidate(source, "src/comments.js"),
@@ -20194,13 +20282,13 @@ export function shapes(n: number): unknown {
         assert!(!strong_mode(strong_mode_code(None), || None));
     }
 
-    /// Each instrumented file is one line of the reconcile report, a
+    /// Each instrumented file is one line of the copy report, a
     /// reason's tabs and newlines made spaces; with no report named, or one
     /// that cannot be opened, nothing is written and nothing fails.
     #[test]
-    fn the_reconcile_report_has_a_line_per_file() {
+    fn the_copy_report_has_a_line_per_file() {
         let directory = std::env::temp_dir().join(format!(
-            "supercov-reconcile-report-{}-{:?}",
+            "supercov-copy-report-{}-{:?}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -20209,21 +20297,21 @@ export function shapes(n: number): unknown {
         ));
         std::fs::create_dir_all(&directory).unwrap();
         let report = directory.join("report.tsv");
-        record_reconcile_outcome(Some(report.as_os_str()), "src/a.js", None);
-        record_reconcile_outcome(
+        record_copy_outcome(Some(report.as_os_str()), "src/a.js", None);
+        record_copy_outcome(
             Some(report.as_os_str()),
             "src/b.ts",
             Some("a\treason\nsplit"),
         );
-        record_reconcile_outcome(None, "src/c.js", None);
-        record_reconcile_outcome(
+        record_copy_outcome(None, "src/c.js", None);
+        record_copy_outcome(
             Some(directory.join("missing/report.tsv").as_os_str()),
             "src/d.js",
             None,
         );
         assert_eq!(
             std::fs::read_to_string(&report).unwrap(),
-            "reconciled\tsrc/a.js\ngenerator\tsrc/b.ts\ta reason split\n"
+            "copied\tsrc/a.js\nunmeasured\tsrc/b.ts\ta reason split\n"
         );
         std::fs::remove_dir_all(&directory).unwrap();
     }
@@ -20400,7 +20488,7 @@ export function shapes(n: number): unknown {
             *files.borrow_mut() = Some(["src/empty.js".to_owned(), "src/f.js".to_owned()].into());
         });
         let empty = instrument_candidate("export {};\n", "src/empty.js");
-        let failed = crate::fault::during("reconcile-unsupported", || {
+        let failed = crate::fault::during("edits-unrecorded", || {
             instrument_candidate("// kept\nexport const f = (a, b) => a < b;\n", "src/f.js")
         });
         STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = None);

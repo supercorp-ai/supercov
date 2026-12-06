@@ -52,11 +52,11 @@ pub mod javascript_run;
 #[cfg(test)]
 mod js_babel_print;
 pub mod js_compiled_equivalence;
+mod js_copy;
 mod js_edits;
 pub mod js_instrumenter;
 mod js_mutant_links;
 mod js_mutants;
-mod js_reconcile;
 mod js_regex_mutants;
 mod js_schemata;
 mod js_static_mutants;
