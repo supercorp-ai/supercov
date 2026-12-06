@@ -19130,19 +19130,19 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
 #[test]
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
-        ("fs.rename@46", "runtime.d.mts"),
-        ("fs.rename@47", "playwright.mjs"),
-        ("fs.rename@49", "playwright.config.mjs"),
-        ("fs.rename@50", "vitest.config.mjs"),
-        ("fs.rename@53", "vitestCommands.mjs"),
+        ("fs.rename@47", "runtime.d.mts"),
+        ("fs.rename@48", "playwright.mjs"),
+        ("fs.rename@50", "playwright.config.mjs"),
+        ("fs.rename@51", "vitest.config.mjs"),
+        ("fs.rename@54", "vitestCommands.mjs"),
         ("fs.create_dir_all@12", ".authored/test"),
-        ("fs.rename@55", "test/cart.test.js"),
-        ("fs.rename@56", "authored-sources.json"),
-        ("fs.rename@57", "statement-exclusions.json"),
-        ("fs.rename@58", "mutants.json"),
-        ("fs.rename@59", "manifest.json"),
-        ("fs.rename@60", "instrumentation-complete"),
-        ("fs.rename@61", "injected fault at fs"),
+        ("fs.rename@56", "test/cart.test.js"),
+        ("fs.rename@57", "authored-sources.json"),
+        ("fs.rename@58", "statement-exclusions.json"),
+        ("fs.rename@59", "mutants.json"),
+        ("fs.rename@60", "manifest.json"),
+        ("fs.rename@61", "instrumentation-complete"),
+        ("fs.rename@62", "injected fault at fs"),
     ] {
         let project = Project::cart("js-copy-writes");
         project.write(".gitignore", "out/\nnode_modules/\n");
