@@ -72,29 +72,53 @@ jobs:
           "$SUPERCOV" runs latest values > "$RUNNER_TEMP/values/supergateway.jsonl"
           "$SUPERCOV" runs latest > "$RUNNER_TEMP/values/summary.txt" 2>&1 || true
           node - "$RUNNER_TEMP/values/supergateway.jsonl" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          // Streamed: a suite's records run to gigabytes, past a string's limit.
           const fs = require("node:fs");
           const zlib = require("node:zlib");
-          const text = fs.readFileSync(process.argv[2], "utf8");
-          const lines = text.split("\n").filter(Boolean);
-          const records = lines.map((line) => JSON.parse(line));
+                    (async () => {
           const functions = new Map();
-          let effects = 0, unattributed = 0, throws = 0, redacted = 0, cut = 0;
-          for (const record of records) {
+          const tests = new Set();
+          let environments = 0, records = 0, bytes = 0, gzipped = 0, effects = 0, unattributed = 0, throws = 0, redacted = 0, cut = 0;
+          const gzip = zlib.createGzip();
+          gzip.on("data", (chunk) => { gzipped += chunk.length; });
+          const done = new Promise((resolve) => gzip.on("end", resolve));
+          // Split on "\n" only: readline also splits on U+2028/U+2029, which
+          // records hold unescaped inside strings.
+          async function* lines(path) {
+            let rest = "";
+            for await (const chunk of fs.createReadStream(path, { encoding: "utf8", highWaterMark: 1 << 22 })) {
+              const parts = (rest + chunk).split("\n");
+              rest = parts.pop();
+              yield* parts;
+            }
+            if (rest) yield rest;
+          }
+          for await (const line of lines(process.argv[2])) {
+            if (!line) continue;
+            records += 1;
+            bytes += Buffer.byteLength(line) + 1;
+            gzip.write(line + "\n");
+            const record = JSON.parse(line);
+            if (record.kind === "environment") { environments += 1; continue; }
             const key = `${record.file}:${record.fn}`;
             functions.set(key, (functions.get(key) || 0) + 1);
+            tests.add(record.test);
             effects += record.effects.length;
             if (record.test === null) unattributed += 1;
             if ("throw" in record) throws += 1;
+            redacted += (line.match(/"\$":"redacted"/g) || []).length;
+            cut += (line.match(/"\$":"cut"/g) || []).length;
           }
-          redacted = (text.match(/"\$":"redacted"/g) || []).length;
-          cut = (text.match(/"\$":"cut"/g) || []).length;
+          gzip.end();
+          await done;
           const top = [...functions].sort((a, b) => b[1] - a[1]).slice(0, 15);
           console.log("\n### Records\n");
-          console.log(`- ${records.length} records of ${functions.size} functions, ${new Set(records.map((r) => r.test)).size} tests`);
-          console.log(`- ${(Buffer.byteLength(text) / 1048576).toFixed(1)} MiB as JSON lines, ${(zlib.gzipSync(text).length / 1048576).toFixed(2)} MiB gzipped`);
+          console.log(`- ${records} records of ${functions.size} functions, ${tests.size} tests; ${environments} environments`);
+          console.log(`- ${(bytes / 1048576).toFixed(1)} MiB as JSON lines, ${(gzipped / 1048576).toFixed(2)} MiB gzipped`);
           console.log(`- ${effects} effects; ${throws} throws; ${unattributed} records with no test; ${redacted} redacted values; ${cut} cut values`);
           console.log("\n| Function | Records |\n| --- | --- |");
           for (const [name, count] of top) console.log(`| ${name} | ${count} |`);
+          })();
           EOF
           ls -l .supercov/runs/*/evidence.raw.gz 2>/dev/null | awk '{print $5, $9}' | sed 's/^/evidence bytes: /' >> "$GITHUB_STEP_SUMMARY" || true
           for log in "$RUNNER_TEMP"/*.log; do echo "== $log"; tail -n 15 "$log"; done

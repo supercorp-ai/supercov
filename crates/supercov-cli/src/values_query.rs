@@ -4,7 +4,7 @@
 use std::{io::Write, process::ExitCode};
 use supercov_engine::run_store::{discover_runs, select_run};
 
-const HELP: &str = "Usage: supercov runs <run> values [--file <path>] [--fn <name>] [--test <id>]\n\nPrint the function calls a run measured with --capture-values recorded, as JSON lines:\none object per call, with its file, function, line, export, test, this, arguments,\nresult or thrown value, and the calls it made outside the measured code (effects).\n--file keeps one project-relative file's calls, --fn one function's (its name or the\nname it is exported as), --test one test's.\n";
+const HELP: &str = "Usage: supercov runs <run> values [--file <path>] [--fn <name>] [--test <id>]\n\nPrint the function calls a run measured with --capture-values recorded, as JSON lines:\nfirst each environment the test processes ran with ({\"kind\":\"environment\",\"env\":n,\"values\":{...}}),\nthen one object per call, naming its environment by \"env\", with its file, function, line, export, test, this, arguments,\nresult or thrown value, and the calls it made outside the measured code (effects).\n--file keeps one project-relative file's calls, --fn one function's (its name or the\nname it is exported as), --test one test's.\n";
 
 pub fn command(args: &[String]) -> ExitCode {
     if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
@@ -58,7 +58,9 @@ pub fn command(args: &[String]) -> ExitCode {
     let file = file.map(|file| file.trim_start_matches("./").to_owned());
     let mut stdout = std::io::stdout().lock();
     for line in lines {
-        if file.is_some() || function.is_some() || test.is_some() {
+        // The environments the records name are printed whatever is kept.
+        let environment = line.starts_with("{\"v\":1,\"kind\":\"environment\"");
+        if !environment && (file.is_some() || function.is_some() || test.is_some()) {
             let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
                 continue;
             };

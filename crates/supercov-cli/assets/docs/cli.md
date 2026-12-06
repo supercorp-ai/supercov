@@ -150,9 +150,17 @@ run that is not recorded leaves no id behind.
 In JavaScript and TypeScript, `--capture-values` records every call of a named
 function in your source: `this` and the arguments it was given, what it
 returned or threw (an async function's once it settles), and in order the calls
-it made outside your code, to imported packages and globals (`fs`, `fetch`,
-`Date.now`, `console`, reads of `process.env`). Each record names the test that
-made it. `runs <run> values` prints them as JSON lines:
+it made outside your code: to imported packages and globals (`fs`, `fetch`,
+`Date.now`, `console`, reads of `process.env`), to functions it was handed that
+are not yours (a test's fake, named `fn#<id>`), and to objects of classes your
+code does not define (a socket, a server, a client), which are written as a
+handle `{"$":"host","class":"Socket","id":3}` and whose method calls and
+property reads are recorded as `host#3.write` and `host#3.get remotePort`. Each
+record names the test that made it, and the environment its process ran with
+(`"env":0`): the output starts with each distinct environment,
+`{"v":1,"kind":"environment","env":0,"values":{...}}`, holding
+`process.platform`, `process.arch`, `process.version`, `process.cwd()`,
+`process.env` and the like. `runs <run> values` prints them as JSON lines:
 
 ```sh supercov-example
 npx supercov --capture-values -- npm test

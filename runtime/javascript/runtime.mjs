@@ -3886,6 +3886,8 @@ var captureBuiltins = {
   setAdd: Set.prototype.add,
   stringIndexOf: String.prototype.indexOf,
   regexpTest: RegExp.prototype.test,
+  functionToString: Function.prototype.toString,
+  decodeURIComponent,
   // Taken before any test can fake them: a suite's fake timers must not
   // see, or run, the writer's flush.
   setTimeout: typeof setTimeout === "function" ? setTimeout : void 0,
@@ -3962,6 +3964,14 @@ function captureShared() {
     // recorded under: so named wherever they are passed or called.
     callees: /* @__PURE__ */ new WeakMap(),
     nextFunctionId: 1,
+    // Each function by what it is: the measured code's own (1), the
+    // engine's (2), or anything else (3), whose calls are effects.
+    functionKinds: /* @__PURE__ */ new WeakMap(),
+    // Each prototype by what its instances are: hosts, or the measured
+    // code's own class (its name, file and line), or values written whole.
+    classes: /* @__PURE__ */ new WeakMap(),
+    hostIds: /* @__PURE__ */ new WeakMap(),
+    nextHostId: 1,
     effectPromises: /* @__PURE__ */ new WeakMap(),
     files: /* @__PURE__ */ new Map(),
     lines: [],
@@ -3970,11 +3980,65 @@ function captureShared() {
     writer: void 0,
     sequence: 0,
     stopped: false,
-    flushScheduled: false
+    flushScheduled: false,
+    environment: null
   };
   runtimeGlobal.__SUPERCOV_CAPTURE__ = shared;
   flushOnTermination(() => captureFlush(shared));
+  shared.environment = captureEnvironment(shared);
   return shared;
+}
+// What the process ran with, as the code reads it without a call: written
+// once per process, first, as `{"v":1,"kind":"environment","env":"<id>",
+// "values":{...}}`; each record names it by `"env":"<id>"`, which the query
+// numbers. An environment variable's value is redacted as any value is.
+function captureEnvironment(shared) {
+  const values = [];
+  const add = (name, read) => {
+    try {
+      const value = read();
+      if (value !== void 0)
+        values.push(captureBuiltins.stringify(name) + ":" + captureBuiltins.stringify(value));
+    } catch (e) {
+    }
+  };
+  const proc = typeof process !== "undefined" ? process : void 0;
+  const builtin = (name) => {
+    const getBuiltinModule = proc ? proc.getBuiltinModule : void 0;
+    return getBuiltinModule == null ? void 0 : getBuiltinModule(name);
+  };
+  if (proc) {
+    add("process.platform", () => proc.platform);
+    add("process.arch", () => proc.arch);
+    add("process.version", () => proc.version);
+    add("process.versions.node", () => proc.versions && proc.versions.node);
+    add("process.cwd()", () => proc.cwd());
+    add("process.execPath", () => proc.execPath);
+  }
+  add("os.EOL", () => builtin("node:os").EOL);
+  add("os.homedir()", () => builtin("node:os").homedir());
+  add("os.tmpdir()", () => builtin("node:os").tmpdir());
+  add("path.sep", () => builtin("node:path").sep);
+  try {
+    const env = proc && proc.env ? proc.env : {};
+    const names = Object.keys(env).sort();
+    const entries = [];
+    for (const name of names) {
+      if (name.indexOf("SUPERCOV_") === 0)
+        continue;
+      const value = env[name];
+      if (typeof value !== "string")
+        continue;
+      const secret = shared.config.secretNames[name] || CAPTURE_SECRET_NAME.test(name) || captureSecret(shared, value);
+      entries.push(captureBuiltins.stringify(name) + ":" + (secret ? '{"$":"redacted"}' : captureBuiltins.stringify(value)));
+    }
+    values.push('"process.env":{' + entries.join(",") + "}");
+  } catch (e) {
+  }
+  const text = "{" + values.join(",") + "}";
+  const id = captureHash(text);
+  captureAppend(shared, '{"v":1,"kind":"environment","env":' + captureBuiltins.stringify(id) + ',"values":' + text + "}\n");
+  return id;
 }
 function captureSecret(shared, text) {
   if (text.length < 8)
@@ -4041,6 +4105,114 @@ function capturePlainPrototype(prototype) {
   } catch (e) {
     return false;
   }
+}
+function captureFunctionId(shared, value) {
+  let id = captureBuiltins.apply(captureBuiltins.weakMapGet, shared.functionIds, [value]);
+  if (id === void 0) {
+    id = shared.nextFunctionId++;
+    captureBuiltins.apply(captureBuiltins.weakMapSet, shared.functionIds, [value, id]);
+  }
+  return id;
+}
+// The instrumenter puts the directive "__scvfp" in each function of the
+// measured code, and "__scvfp:class:<line>:<file>" in each class: the
+// function's own source text says whose it is.
+function captureSource(value) {
+  try {
+    return captureBuiltins.apply(captureBuiltins.functionToString, value, []);
+  } catch (e) {
+    return "";
+  }
+}
+// 1: the measured code's own; 2: the engine's (`Array.prototype.push`); 3:
+// anything else -- a test's fake, a package's function, a bound function.
+function captureFunctionKind(shared, value) {
+  let kind = captureBuiltins.apply(captureBuiltins.weakMapGet, shared.functionKinds, [value]);
+  if (kind !== void 0)
+    return kind;
+  const types = captureUtilTypes();
+  if (types === null || types.isProxy(value)) {
+    kind = 3;
+  } else {
+    const text = captureSource(value);
+    if (captureBuiltins.apply(captureBuiltins.stringIndexOf, text, ["__scvfp"]) !== -1)
+      kind = 1;
+    else if (captureBuiltins.apply(captureBuiltins.stringIndexOf, text, ["{ [native code] }"]) !== -1 && captureBuiltins.apply(captureBuiltins.stringIndexOf, captureOwnName(value), ["bound "]) !== 0)
+      kind = 2;
+    else
+      kind = 3;
+  }
+  captureBuiltins.apply(captureBuiltins.weakMapSet, shared.functionKinds, [value, kind]);
+  return kind;
+}
+function captureConstructorOf(prototype) {
+  let current = prototype;
+  for (let depth = 0; current && depth < 32; depth += 1) {
+    if (!captureReadable(current))
+      return void 0;
+    try {
+      const constructor = captureBuiltins.descriptor(current, "constructor");
+      if (constructor && "value" in constructor && typeof constructor.value === "function")
+        return constructor.value;
+      current = captureBuiltins.prototypeOf(current);
+    } catch (e) {
+      return void 0;
+    }
+  }
+  return void 0;
+}
+// What an object of a prototype (not a plain object's) is, judged once per
+// prototype from its constructor: the measured code's class (with where it
+// is defined), a value the engine defines and the record writes whole (a
+// Map, an Error, a typed array), or a host.
+function captureClass(shared, value, prototype) {
+  let known = captureBuiltins.apply(captureBuiltins.weakMapGet, shared.classes, [prototype]);
+  if (known !== void 0)
+    return known;
+  const types = captureUtilTypes();
+  const constructor = captureConstructorOf(prototype);
+  const name = constructor === void 0 ? "" : captureOwnName(constructor);
+  if (constructor === void 0 || types === null || types.isTypedArray(value) || types.isArrayBuffer(value) || types.isSharedArrayBuffer(value) || types.isDataView(value) || types.isMap(value) || types.isSet(value) || types.isDate(value) || types.isRegExp(value) || types.isPromise(value) || types.isWeakMap(value) || types.isWeakSet(value) || types.isBoxedPrimitive(value) || types.isGeneratorObject(value) || types.isMapIterator(value) || types.isSetIterator(value) || types.isNativeError(value) || captureBuiltins.apply(captureBuiltins.errorIsPrototypeOf, captureBuiltins.errorPrototype, [value])) {
+    known = { host: false, name, file: void 0, line: 0 };
+  } else {
+    // Anything else not of the measured code's own classes is a host, an
+    // object of the engine's own (`process`, an `Intl` formatter) among them.
+    const kind = captureFunctionKind(shared, constructor);
+    known = { host: kind !== 1, name, file: void 0, line: 0 };
+    if (kind === 1) {
+      const text = captureSource(constructor);
+      const at = captureBuiltins.apply(captureBuiltins.stringIndexOf, text, ["__scvfp:class:"]);
+      if (at !== -1) {
+        const match = /^(\d+):([A-Za-z0-9%._~\/-]*)/.exec(text.slice(at + 14));
+        if (match) {
+          try {
+            known.file = captureBuiltins.decodeURIComponent(match[2]);
+            known.line = Number(match[1]);
+          } catch (e) {
+          }
+        }
+      }
+    }
+  }
+  captureBuiltins.apply(captureBuiltins.weakMapSet, shared.classes, [prototype, known]);
+  return known;
+}
+// A host's id, or 0 for a value that is no host.
+function captureHostId(shared, value) {
+  if (value === null || typeof value !== "object")
+    return 0;
+  const id = captureBuiltins.apply(captureBuiltins.weakMapGet, shared.hostIds, [value]);
+  if (id !== void 0)
+    return id;
+  const types = captureUtilTypes();
+  if (types === null || captureBuiltins.isArray(value) || types.isProxy(value))
+    return 0;
+  const prototype = captureBuiltins.prototypeOf(value);
+  if (capturePlainPrototype(prototype) || !captureClass(shared, value, prototype).host)
+    return 0;
+  const fresh = shared.nextHostId++;
+  captureBuiltins.apply(captureBuiltins.weakMapSet, shared.hostIds, [value, fresh]);
+  return fresh;
 }
 function captureBase64(bytes) {
   try {
@@ -4121,16 +4293,6 @@ function captureWrite(context, value, depth) {
     out.push('{"$":"cut"}');
     return;
   }
-  if (typeof value === "function") {
-    let id = captureBuiltins.apply(captureBuiltins.weakMapGet, context.shared.functionIds, [value]);
-    if (id === void 0) {
-      id = context.shared.nextFunctionId++;
-      captureBuiltins.apply(captureBuiltins.weakMapSet, context.shared.functionIds, [value, id]);
-    }
-    const callee = captureBuiltins.apply(captureBuiltins.weakMapGet, context.shared.callees, [value]);
-    out.push('{"$":"fn","name":', captureBuiltins.stringify(captureOwnName(value)), ',"id":', String(id), callee === void 0 ? "}" : ',"callee":' + captureBuiltins.stringify(callee) + "}");
-    return;
-  }
   const types = captureUtilTypes();
   if (types === null) {
     out.push('{"$":"cut"}');
@@ -4138,6 +4300,17 @@ function captureWrite(context, value, depth) {
   }
   if (types.isProxy(value)) {
     out.push('{"$":"proxy"}');
+    return;
+  }
+  if (typeof value === "function") {
+    const shared = context.shared;
+    const id = captureFunctionId(shared, value);
+    // Named where an import or a global gave it, `fn#<id>` where it is
+    // neither the measured code's nor the engine's: its calls are effects.
+    let callee = captureBuiltins.apply(captureBuiltins.weakMapGet, shared.callees, [value]);
+    if (callee === void 0 && captureFunctionKind(shared, value) === 3)
+      callee = "fn#" + id;
+    out.push('{"$":"fn","name":', captureBuiltins.stringify(captureOwnName(value)), ',"id":', String(id), callee === void 0 ? "}" : ',"callee":' + captureBuiltins.stringify(callee) + "}");
     return;
   }
   if (value === runtimeGlobal) {
@@ -4289,7 +4462,18 @@ function captureWrite(context, value, depth) {
   if (plain) {
     out.push('{"$":"object"');
   } else {
-    out.push('{"$":"class","name":', captureBuiltins.stringify(captureConstructorName(prototype)));
+    const known = captureClass(context.shared, value, prototype);
+    if (known.host) {
+      // An instance of a class the measured code does not define (a socket,
+      // a server, a package's client): a handle, not its internals; what
+      // the code does with it is recorded as effects of `host#<id>`.
+      const id = captureHostId(context.shared, value);
+      out.push('{"$":"host","class":', captureBuiltins.stringify(known.name), ',"id":', String(id), ',"callee":"host#', String(id), '"}');
+      return;
+    }
+    out.push('{"$":"class","name":', captureBuiltins.stringify(known.name));
+    if (known.file !== void 0)
+      out.push(',"file":', captureBuiltins.stringify(known.file), ',"line":', String(known.line));
   }
   entry.slot = out.length;
   out.push("", ",");
@@ -4359,7 +4543,7 @@ function captureFile(file, sites) {
   const registered = { file, sites: [] };
   for (let index = 0; index < sites.length; index += 1) {
     const site = sites[index];
-    const prefix = '{"v":1,"file":' + captureBuiltins.stringify(file) + ',"fn":' + captureBuiltins.stringify(site[0]) + ',"line":' + site[1] + ',"export":' + captureBuiltins.stringify(site[2]) + ',"test":';
+    const prefix = '{"v":1,"env":' + captureBuiltins.stringify(shared.environment) + ',"file":' + captureBuiltins.stringify(file) + ',"fn":' + captureBuiltins.stringify(site[0]) + ',"line":' + site[1] + ',"export":' + captureBuiltins.stringify(site[2]) + ',"test":';
     const previous = known && known.sites[index];
     registered.sites.push({ prefix, async: site[3] === 1, tests: previous && previous.prefix === prefix ? previous.tests : /* @__PURE__ */ new Map() });
   }
@@ -4494,10 +4678,17 @@ function captureEffectText(effect) {
 }
 function captureCommit(frame) {
   const shared = frame.shared;
+  // A closure the function made holds its frame, and the frame must not
+  // hold the program's values once they are written: a value kept alive
+  // here would change what the program's garbage collection frees.
+  const value = frame.value;
+  frame.value = void 0;
+  frame.awaiting = void 0;
+  frame.saved = null;
   if (shared.stopped)
     return;
   try {
-    const outcome = (frame.outcome === 2 ? '"throw":' : '"result":') + captureValue(shared, frame.ids, frame.value);
+    const outcome = (frame.outcome === 2 ? '"throw":' : '"result":') + captureValue(shared, frame.ids, value);
     const effects = [];
     for (let index = 0; index < frame.effects.length; index += 1)
       effects.push(captureEffectText(frame.effects[index]));
@@ -4564,23 +4755,53 @@ function captureNameCallee(shared, name, callee) {
   if (typeof callee === "function" && captureBuiltins.apply(captureBuiltins.weakMapGet, shared.callees, [callee]) === void 0)
     captureBuiltins.apply(captureBuiltins.weakMapSet, shared.callees, [callee, name]);
 }
-function captureEffect(name, receiver, callee, args, construct, read) {
+// Whether a call outside the measured code now is part of a captured call.
+function captureLive(shared) {
+  let frame = shared.current;
+  for (let depth = 0; frame && depth < 64; depth += 1) {
+    if (frame.inEffect > 0)
+      return false;
+    if (!frame.ended)
+      return true;
+    frame = frame.parent;
+  }
+  return false;
+}
+// How an effect is made and recorded: a call whose `this` is named for the
+// import or global it is on, a construction, a read of `process.env`, a call
+// whose `this` is written as a value, a read of a host's property.
+var CAPTURE_NAMED = 0;
+var CAPTURE_CONSTRUCT = 1;
+var CAPTURE_ENV = 2;
+var CAPTURE_CALL = 3;
+var CAPTURE_HOST_READ = 4;
+function captureEffect(name, receiver, callee, args, kind) {
   const shared = runtimeGlobal.__SUPERCOV_CAPTURE__;
-  if (shared && !read)
+  const read = kind === CAPTURE_ENV || kind === CAPTURE_HOST_READ;
+  // Only an import's or a global's name follows the function elsewhere.
+  if (shared && (kind === CAPTURE_NAMED || kind === CAPTURE_CONSTRUCT))
     captureNameCallee(shared, name, callee);
   const frames = shared && !shared.stopped && shared.current ? captureActive(shared) : [];
   if (frames.length === 0) {
     if (read)
       return receiver[args[0]];
-    return construct ? captureBuiltins.construct(callee, args) : captureBuiltins.apply(callee, receiver, args);
+    return kind === CAPTURE_CONSTRUCT ? captureBuiltins.construct(callee, args) : captureBuiltins.apply(callee, receiver, args);
   }
   const ids = { next: 1 };
-  const effect = { head: "", out: "", settled: void 0, ids, read, construct };
-  const hash = name.indexOf("#");
-  const dot = name.lastIndexOf(".");
-  const thisText = construct || read || receiver === void 0 ? '{"$":"undefined"}' : '{"$":"ext","name":' + captureBuiltins.stringify(dot > hash ? name.slice(0, dot) : name) + "}";
+  const effect = { head: "", out: "", settled: void 0, ids, read };
   try {
-    effect.head = '"callee":' + captureBuiltins.stringify(name) + "," + captureHead(shared, ids, void 0, args).replace('"this":{"$":"undefined"}', '"this":' + thisText);
+    let head;
+    if (kind === CAPTURE_CALL) {
+      head = captureHead(shared, ids, receiver, args);
+    } else if (kind === CAPTURE_HOST_READ) {
+      head = captureHead(shared, ids, receiver, []);
+    } else {
+      const hash = name.indexOf("#");
+      const dot = name.lastIndexOf(".");
+      const thisText = kind !== CAPTURE_NAMED || receiver === void 0 ? '{"$":"undefined"}' : '{"$":"ext","name":' + captureBuiltins.stringify(dot > hash ? name.slice(0, dot) : name) + "}";
+      head = captureHead(shared, ids, void 0, args).replace('"this":{"$":"undefined"}', '"this":' + thisText);
+    }
+    effect.head = '"callee":' + captureBuiltins.stringify(name) + "," + head;
   } catch (e) {
     effect.head = '"callee":' + captureBuiltins.stringify(name) + ',"this":{"$":"cut"},"args":[]';
   }
@@ -4597,7 +4818,7 @@ function captureEffect(name, receiver, callee, args, construct, read) {
     if (read)
       result = receiver[args[0]];
     else
-      result = construct ? captureBuiltins.construct(callee, args) : captureBuiltins.apply(callee, receiver, args);
+      result = kind === CAPTURE_CONSTRUCT ? captureBuiltins.construct(callee, args) : captureBuiltins.apply(callee, receiver, args);
   } catch (error) {
     effect.out = '"throw":' + captureValue(shared, ids, error);
     for (let index = 0; index < frames.length; index += 1)
@@ -4611,7 +4832,7 @@ function captureEffect(name, receiver, callee, args, construct, read) {
     // Settled where a measured function awaits it (`re`), or left a promise.
     effect.out = '"result":{"$":"promise"}';
     captureBuiltins.apply(captureBuiltins.weakMapSet, shared.effectPromises, [result, effect]);
-  } else if (read && typeof args[0] === "string" && typeof result === "string" && (shared.config.secretNames[args[0]] || CAPTURE_SECRET_NAME.test(args[0]))) {
+  } else if (kind === CAPTURE_ENV && typeof args[0] === "string" && typeof result === "string" && (shared.config.secretNames[args[0]] || CAPTURE_SECRET_NAME.test(args[0]))) {
     effect.out = '"result":{"$":"redacted"}';
   } else {
     effect.out = '"result":' + captureValue(shared, ids, result);
@@ -4620,18 +4841,18 @@ function captureEffect(name, receiver, callee, args, construct, read) {
 }
 // `f(...)` where `f` is imported or a global: the call, recorded.
 function captureCall(name, callee, ...args) {
-  return captureEffect(name, void 0, callee, args, false, false);
+  return captureEffect(name, void 0, callee, args, CAPTURE_NAMED);
 }
 // `a.b(...)`: the method is read off its receiver before the arguments are
 // evaluated, as the call itself would; the call is made with them.
 function captureMethod(name, receiver, key) {
   const callee = receiver[key];
   return function(...args) {
-    return captureEffect(name, receiver, callee, args, false, false);
+    return captureEffect(name, receiver, callee, args, CAPTURE_NAMED);
   };
 }
 function captureNew(name, callee, ...args) {
-  return captureEffect(name, void 0, callee, args, true, false);
+  return captureEffect(name, void 0, callee, args, CAPTURE_CONSTRUCT);
 }
 // An import or global read as a value: the value, a function among them
 // named for what it is, so a call of it through a variable is recorded under
@@ -4641,18 +4862,60 @@ function captureValueOf(name, value) {
     captureNameCallee(runtimeGlobal.__SUPERCOV_CAPTURE__ || captureShared(), name, value);
   return value;
 }
+// The name a call of a function outside the measured code is recorded
+// under: the import or global it came from, or `fn#<id>`, the id its value
+// is written with.
+function captureCalleeName(shared, callee) {
+  const name = captureBuiltins.apply(captureBuiltins.weakMapGet, shared.callees, [callee]);
+  return name === void 0 ? "fn#" + captureFunctionId(shared, callee) : name;
+}
 // `f(...)` with `f` a parameter or variable of the code's own: recorded
-// where `f` holds a function an import or a global gave.
+// unless `f` is the measured code's own function or the engine's.
 function captureDynamic(callee, ...args) {
   const shared = runtimeGlobal.__SUPERCOV_CAPTURE__;
-  const name = shared && typeof callee === "function" ? captureBuiltins.apply(captureBuiltins.weakMapGet, shared.callees, [callee]) : void 0;
-  if (name === void 0)
+  if (shared === void 0 || typeof callee !== "function" || shared.current === null || shared.stopped)
     return callee(...args);
-  return captureEffect(name, void 0, callee, args, false, false);
+  const name = captureBuiltins.apply(captureBuiltins.weakMapGet, shared.callees, [callee]);
+  if (name !== void 0)
+    return captureEffect(name, void 0, callee, args, CAPTURE_NAMED);
+  if (!captureLive(shared) || captureFunctionKind(shared, callee) !== 3)
+    return captureBuiltins.apply(callee, void 0, args);
+  return captureEffect(captureCalleeName(shared, callee), void 0, callee, args, CAPTURE_CALL);
+}
+// `receiver.key(...)`, the method read before the arguments, as the call
+// itself reads it: recorded as `host#<id>.key` where the receiver is a host,
+// as `fn#<id>` (or its import's name) where the method is neither the
+// measured code's own nor the engine's.
+function captureInvoke(receiver, key, callee, label, ...args) {
+  if (typeof callee !== "function")
+    throw new TypeError(label + " is not a function");
+  const shared = runtimeGlobal.__SUPERCOV_CAPTURE__;
+  if (shared === void 0 || shared.current === null || shared.stopped)
+    return captureBuiltins.apply(callee, receiver, args);
+  const kind = captureFunctionKind(shared, callee);
+  if (kind === 1 || !captureLive(shared))
+    return captureBuiltins.apply(callee, receiver, args);
+  const host = captureHostId(shared, receiver);
+  if (host !== 0)
+    return captureEffect("host#" + host + "." + String(key), receiver, callee, args, CAPTURE_CALL);
+  if (kind === 2)
+    return captureBuiltins.apply(callee, receiver, args);
+  return captureEffect(captureCalleeName(shared, callee), receiver, callee, args, CAPTURE_CALL);
+}
+// `receiver.key` read: recorded as `host#<id>.get key` where the receiver
+// is a host.
+function captureGet(receiver, key) {
+  const shared = runtimeGlobal.__SUPERCOV_CAPTURE__;
+  if (shared === void 0 || shared.current === null || shared.stopped || receiver === null || typeof receiver !== "object")
+    return receiver[key];
+  const host = captureHostId(shared, receiver);
+  if (host === 0 || typeof key === "symbol" || !captureLive(shared))
+    return receiver[key];
+  return captureEffect("host#" + host + ".get " + String(key), receiver, void 0, [key], CAPTURE_HOST_READ);
 }
 // `process.env.X` and `process.env[x]`: the value read, recorded.
 function captureRead(name, receiver, key) {
-  return captureEffect(name, receiver, void 0, [key], false, true);
+  return captureEffect(name, receiver, void 0, [key], CAPTURE_ENV);
 }
 function captureAppend(shared, line) {
   if (shared.writtenBytes + shared.pendingBytes > shared.config.total) {
@@ -4705,6 +4968,8 @@ const directRuntimeApi = {
   captureRead,
   captureValueOf,
   captureDynamic,
+  captureInvoke,
+  captureGet,
   activateCoverageScope,
   beginBufferedServerEvidence,
   bindCoverageContext,
@@ -4796,6 +5061,8 @@ export {
   captureRead,
   captureValueOf,
   captureDynamic,
+  captureInvoke,
+  captureGet,
   activateCoverageScope,
   beginBufferedServerEvidence,
   bindCoverageContext,
