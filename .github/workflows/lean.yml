@@ -128,7 +128,12 @@ jobs:
         run: |
           lake build sg-screen SgTheorems.Speed
           files=$(python3 -c "import json; print(' '.join(sorted({r['file'] for r in map(json.loads, open('SgTests/data/tests-0e25afe.jsonl')) if r['pure']})))")
-          .lake/build/bin/sg-screen $files > "$RUNNER_TEMP/screen.jsonl"
+          # one process per test file: all files in one process outgrew the runner's memory
+          : > "$RUNNER_TEMP/screen.jsonl"
+          for f in $files; do
+            timeout 900 .lake/build/bin/sg-screen "$f" >> "$RUNNER_TEMP/screen.jsonl" || echo "{\"file\":\"$f\",\"outcome\":\"screen exited $?\"}" >> "$RUNNER_TEMP/screen.jsonl"
+          done
+          echo "screened: $(grep -c '"outcome":"pass"' "$RUNNER_TEMP/screen.jsonl") pass"
           SG_SPEED=1 SgTests/kernel.sh "$RUNNER_TEMP/screen.jsonl" "$RUNNER_TEMP/speed.jsonl" 180 3
           python3 - "$RUNNER_TEMP/speed.jsonl" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
           import json, sys, statistics as st
@@ -140,9 +145,12 @@ jobs:
               if v: print(f"- {k}: median {st.median(v):.0f} ms, total {sum(v)/1000:.0f} s")
           EOF
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: sg-speed
-          path: ${{ runner.temp }}/speed.jsonl
+          path: |
+            ${{ runner.temp }}/speed.jsonl
+            ${{ runner.temp }}/screen.jsonl
       - name: Kernel-check the theorems
         working-directory: lean
         run: |
