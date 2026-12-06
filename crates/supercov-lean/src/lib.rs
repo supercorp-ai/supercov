@@ -867,10 +867,10 @@ impl<'s> Ctx<'s> {
                     BinaryOperator::LessEqualThan => "le",
                     BinaryOperator::GreaterThan => "gt",
                     BinaryOperator::GreaterEqualThan => "ge",
-                    BinaryOperator::StrictEquality => "seq",
-                    BinaryOperator::StrictInequality => "sne",
-                    BinaryOperator::Equality => "leq",
-                    BinaryOperator::Inequality => "lne",
+                    BinaryOperator::StrictEquality => "seqP",
+                    BinaryOperator::StrictInequality => "sneP",
+                    BinaryOperator::Equality => "leqP",
+                    BinaryOperator::Inequality => "lneP",
                     BinaryOperator::In => "hasIn",
                     BinaryOperator::Instanceof => "instanceOf",
                     BinaryOperator::Exponential => "expo",
@@ -2624,7 +2624,7 @@ impl<'s> Ctx<'s> {
                                 let tv = self.expr(t)?;
                                 let _ = writeln!(
                                     out,
-                                    "{inner}if !{m} then {m} ← strictEq {dv} (← {tv})"
+                                    "{inner}if !{m} then {m} ← strictEqP {dv} (← {tv})"
                                 );
                             }
                             None => {
@@ -3254,7 +3254,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
     }
     let _ = writeln!(
         lean,
-        "/-- The module run on its own: cells, function declarations, top-level code. -/\ndef init (fuel : Nat) : JS (Array Val) := do\n  let mod ← standaloneCells tdz importNames\n  let lk : Link := ⟨localDispatch fuel mod, mod, 0⟩\n  instantiate lk\n  body lk\n  return mod\n"
+        "/-- The module run on its own: cells, function declarations, top-level code. -/\ndef init (fuel : Nat) : JS (Array Val) := do\n  let mod ← standaloneCells tdz importNames importValue\n  let lk : Link := ⟨localDispatch fuel mod, mod, 0⟩\n  instantiate lk\n  body lk\n  return mod\n"
     );
     cx.callable.sort_by_key(|c| c.2);
     let table: Vec<String> = cx
@@ -3810,7 +3810,7 @@ pub fn link_program(ns: &str, import_prefix: &str, mods: &[LinkInput]) -> Linked
     }
     let _ = writeln!(
         out,
-        "  | _ => unsup \"no such module\"\n\n/-- Link module `mi` and what it imports (those not linked yet: environments, then function\ndeclarations). -/\ndef link (fuel : Nat) (mi : Nat) : JS Unit := do\n  for k in ← linkModules tdzs bindings namespaces requests mi do instantiateOne fuel k\n\n/-- Link and evaluate module `mi` with what it imports. -/\ndef evaluate (fuel : Nat) (mi : Nat) : JS Unit := do\n  link fuel mi\n  evaluateModules requests (runBody fuel) mi\n"
+        "  | _ => unsup \"no such module\"\n\n/-- Link module `mi` and what it imports (those not linked yet: environments, then function\ndeclarations). -/\ndef link (fuel : Nat) (mi : Nat) : JS Unit := do\n  for k in ← linkModules tdzs bindings namespaces requests mi importValue do instantiateOne fuel k\n\n/-- Link and evaluate module `mi` with what it imports. -/\ndef evaluate (fuel : Nat) (mi : Nat) : JS Unit := do\n  link fuel mi\n  evaluateModules requests (runBody fuel) mi\n"
     );
     let _ = writeln!(
         out,
