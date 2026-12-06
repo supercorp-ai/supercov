@@ -425,6 +425,7 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
     if isLoopPrim name then
       if let some run := loopPrim? d name args then return ← run
     if name == "global:process.cwd" then return ← callExt "env:process.cwd()" .undef #[]
+    if name == "global:JSON.stringify" && args.size > 1 then return ← jsonStringifyWith d args
     -- Randomness the shims make deterministic (`crypto.randomUUID`, a counter).
     if name == "node:crypto#randomUUID" || name == "crypto#randomUUID" then
       if let some (g, _) ← definedGlobal? "crypto.randomUUID" then return ← callVal d g .undef args

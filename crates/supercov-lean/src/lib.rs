@@ -1097,7 +1097,12 @@ impl<'s> Ctx<'s> {
                 r?
             }
             Expression::TaggedTemplateExpression(_) => return refuse("tagged template"),
-            Expression::BigIntLiteral(_) => return refuse("bigint"),
+            // An opaque value (`bigintLit`): only arithmetic on it leaves the model, so a
+            // module-level constant or a branch that never runs (`win32` only) costs nothing.
+            Expression::BigIntLiteral(b) => format!(
+                "(bigintLit {})",
+                lean_str(b.raw.as_ref().map_or("0", |r| r.trim_end_matches('n')))
+            ),
             // `import("m")` of a module linked into the program: its namespace, as a resolved
             // promise (the module was requested statically, so it has been evaluated).
             Expression::ImportExpression(ie) => match &ie.source {

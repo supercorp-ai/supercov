@@ -681,8 +681,82 @@ def builtinGetD (d : Dispatch) (v : Val) (k : String) : JS Val := do
     | _, _ => getPropD d v (Str.ofString k)
   | _ => getPropD d v (Str.ofString k)
 
+/-- SerializeJSONProperty with a replacer and indentation (ECMA-262 §25.5.2.2): `toJSON`, then
+the replacer function called on the holder, then the value; an array replacer lists the keys of
+objects. `none`: the property is left out. -/
+def jsonSerialize (d : Dispatch) (replacer : Val) (keys : Option (Array Str)) (gap : Str) :
+    Nat → Str → Val → Str → Val → JS (Option Str)
+  | 0, _, _, _, _ => unsup "JSON.stringify nesting"
+  | n + 1, indent, holder, key, value => do
+    let mut v := value
+    if let .ref a := v then
+      if (← lookupSlot a (Str.ofString "toJSON")).isSome then
+        let f ← getProp v (Str.ofString "toJSON")
+        if ← isCallable f then v ← callVal d f v #[.str key]
+    if ← isCallable replacer then v ← callVal d replacer holder #[.str key, v]
+    match v with
+    | .ref a =>
+      let o ← load a
+      let inner := indent ++ gap
+      let sep : Str := if gap.isEmpty then #[44] else #[44, 10] ++ inner
+      let open_ : Str := if gap.isEmpty then #[] else #[10] ++ inner
+      let close : Str := if gap.isEmpty then #[] else #[10] ++ indent
+      match o.kind with
+      | .array =>
+        let xs := arrayElems o
+        if xs.isEmpty then return some (Str.ofString "[]")
+        let mut parts : Array Str := #[]
+        for h : i in [0:xs.size] do
+          let k := Str.ofString (toString i)
+          parts := parts.push ((← jsonSerialize d replacer keys gap n inner v k xs[i]).getD (Str.ofString "null"))
+        let body := parts.foldl (fun (acc : Str) p => if acc.isEmpty then p else acc ++ sep ++ p) #[]
+        return some (#[91] ++ open_ ++ body ++ close ++ #[93])
+      | .plain | .error _ =>
+        if o.enumAccessors then unsup "JSON.stringify of an object with an accessor"
+        let props : Array (Str × Val) := if o.kind matches .error _ then #[] else o.props
+        let ks : Array Str := match keys with
+          | some ks => ks.filter fun k => props.any fun p => p.1 == k
+          | none => props.map fun p => p.1
+        let colon : Str := if gap.isEmpty then #[58] else #[58, 32]
+        let mut parts : Array Str := #[]
+        for k in ks do
+          let x := (props.find? (·.1 == k)).map (·.2) |>.getD .undef
+          if let some sv ← jsonSerialize d replacer keys gap n inner v k x then
+            parts := parts.push (jsonQuote k ++ colon ++ sv)
+        if parts.isEmpty then return some (Str.ofString "{}")
+        let body := parts.foldl (fun (acc : Str) p => if acc.isEmpty then p else acc ++ sep ++ p) #[]
+        return some (#[123] ++ open_ ++ body ++ close ++ #[125])
+      | _ => jsonStringify 64 v
+    | w => jsonStringify 64 w
+
+/-- `JSON.stringify(value, replacer, space)` with a replacer or a space. -/
+def jsonStringifyWith (d : Dispatch) (args : Array Val) : JS Val := do
+  let replacer := arg args 1
+  let keys ← match replacer with
+    | .ref a => do
+      let o ← load a
+      if o.kind matches .array then
+        let mut ks : Array Str := #[]
+        for x in arrayElems o do
+          match x with
+          | .str s => if !ks.contains s then ks := ks.push s
+          | .num _ => let s ← toStr x; if !ks.contains s then ks := ks.push s
+          | _ => pure ()
+        pure (some ks)
+      else pure none
+    | _ => pure none
+  let gap : Str ← match arg args 2 with
+    | .num f => pure (Array.replicate (if f.isNaN || f < 1 then 0 else if f > 10 then 10 else f.toUInt64.toNat) 32)
+    | .str s => pure (s.extract 0 10)
+    | _ => pure #[]
+  let holder ← newObject #[(#[], arg args 0)]
+  match ← jsonSerialize d replacer keys gap 64 #[] holder #[] (arg args 0) with
+  | some s => return .str s
+  | none => return .undef
+
 /-- A global function call: the library's, or the caller's (`Ext`). -/
 def globalCall (d : Dispatch) (name : String) (args : Array Val) : JS Val :=
+  if name == "JSON.stringify" && args.size > 1 then jsonStringifyWith d args else
   match pureGlobal? name args with
   | some run => run
   | none => callVal d (.ext ("global:" ++ name)) .undef args

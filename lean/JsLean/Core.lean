@@ -371,7 +371,8 @@ def typeOf : Val → JS Val
   | .num _ => return .str (Str.ofString "number")
   | .str _ => return .str (Str.ofString "string")
   | .ref a => do match (← load a).kind with
-    | .native n _ => return .str (Str.ofString (if n.startsWith "host:" then "object" else "function"))
+    | .native n _ => return .str (Str.ofString (if n == "host:BigInt" then "bigint"
+        else if n.startsWith "host:" then "object" else "function"))
     | .closure .. | .classCtor .. => return .str (Str.ofString "function")
     | _ => return .str (Str.ofString "object")
   | .ext _ => unsup "typeof an import"
@@ -383,7 +384,12 @@ def strictEq : Val → Val → JS Bool
   | .bool a, .bool b => return a == b
   | .num a, .num b => return a == b
   | .str a, .str b => return a == b
-  | .ref a, .ref b => return a == b
+  | .ref a, .ref b => do
+    if a == b then return true
+    -- bigints (`bigintLit`) are values: equal digits are the same bigint
+    match (← load a).kind, (← load b).kind with
+    | .native "host:BigInt" #[.str x], .native "host:BigInt" #[.str y] => return x == y
+    | _, _ => return false
   | .ext a, .ext b => if a == b then return true else unsup s!"identity of imports {a} and {b}"
   | .ext n, _ | _, .ext n => unsup s!"identity of an import ({n})"
   | _, _ => return false
