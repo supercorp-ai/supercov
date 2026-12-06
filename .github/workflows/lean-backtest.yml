@@ -34,6 +34,7 @@ jobs:
       base: ${{ steps.plan.outputs.base }}
       commits: ${{ steps.plan.outputs.commits }}
       reuse: ${{ steps.plan.outputs.reuse }}
+      reuse_truth: ${{ steps.plan.outputs.reuse_truth }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -42,6 +43,8 @@ jobs:
         run: |
           # A run whose recording and test results to reuse (same window), named in this file.
           if [ -f self/lean/Backtest/reuse-run ]; then echo "reuse=$(tr -d ' \n' < self/lean/Backtest/reuse-run)" >> "$GITHUB_OUTPUT"; fi
+          # A run whose test results alone to reuse; the recording is made again (a new capture format).
+          if [ -f self/lean/Backtest/reuse-truth ]; then echo "reuse_truth=$(tr -d ' \n' < self/lean/Backtest/reuse-truth)" >> "$GITHUB_OUTPUT"; fi
           git clone --quiet https://github.com/supercorp-ai/supergateway.git sg
           cd sg
           head=$(git rev-parse "${{ inputs.head || 'main' }}")
@@ -95,7 +98,7 @@ jobs:
 
   truth:
     needs: plan
-    if: needs.plan.outputs.reuse == ''
+    if: needs.plan.outputs.reuse == '' && needs.plan.outputs.reuse_truth == ''
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -187,12 +190,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: art
-      - if: needs.plan.outputs.reuse != ''
+      - if: needs.plan.outputs.reuse != '' || needs.plan.outputs.reuse_truth != ''
         uses: actions/download-artifact@v4
         with:
           path: art
           pattern: truth-*
-          run-id: ${{ needs.plan.outputs.reuse }}
+          run-id: ${{ needs.plan.outputs.reuse || needs.plan.outputs.reuse_truth }}
           github-token: ${{ github.token }}
       - name: Join
         run: node lean/Backtest/report.mjs art '${{ needs.plan.outputs.commits }}' >> "$GITHUB_STEP_SUMMARY"

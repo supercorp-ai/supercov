@@ -157,12 +157,24 @@ no k-th entry for is outside the recording. -/
 def replayExt (effects : Array Json) (env : Json := .null) : Ext := fun name _this _args h =>
   -- Facts about the recorded process (`process.platform`, `process.env`), from its environment record.
   if name.startsWith "env:" then
-    match (env.getObjVal? "values").toOption.bind (fun vs => (vs.getObjVal? (name.drop 4).toString).toOption) with
+    -- The longest recorded key the name starts with (`process.env` for `process.env.HOME`),
+    -- then the rest of the path through that value's fields.
+    let path := (name.drop 4).toString
+    let values := match env.getObjVal? "values" with | .ok (.obj kvs) => kvs.toArray.toList | _ => []
+    let best := values.foldl (fun acc (k, v) =>
+      if (path == k || path.startsWith (k ++ ".")) && (acc.map (·.1.length)).getD 0 < k.length then some (k, v) else acc) none
+    let found := best.bind fun (k, v) =>
+      ((path.drop k.length).toString.splitOn ".").filter (· != "") |>.foldl
+        (fun o field => o.bind fun j => (j.getObjVal? field).toOption) (some v)
+    match found with
     | some v =>
       match runWith noExt h ((ofV v).run #[]) with
       | (.ok (x, _), h') => (.ok x, h')
       | (.error err, h') => (.error err, h')
-    | none => (.error (.unsup s!"{name} not in the recording's environment"), h)
+    | none =>
+      -- A variable the environment does not have reads as undefined; anything else is unknown.
+      if best.map (·.1) == some "process.env" then (.ok .undef, h)
+      else (.error (.unsup s!"{name} not in the recording's environment"), h)
   else
   -- Object 0 of the heap counts the calls answered so far, per callee.
   let counters := match h.objs[0]? with | some o => o.props | none => #[]
