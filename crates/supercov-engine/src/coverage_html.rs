@@ -558,7 +558,11 @@ pub fn html(
             escape(metric.name()),
             counts.covered,
             counts.eligible,
-            escape(state_label(&counts.applicability)),
+            escape(if view.not_measured.iter().any(|kind| kind == metric.name()) {
+                "not measured in this run"
+            } else {
+                state_label(&counts.applicability)
+            }),
         );
     });
 
@@ -655,6 +659,7 @@ mod tests {
 
     fn view() -> RunView {
         RunView {
+            not_measured: Vec::new(),
             schema_version: RUN_VIEW_SCHEMA_VERSION,
             run: "run_1".into(),
             generated_at: "now".into(),

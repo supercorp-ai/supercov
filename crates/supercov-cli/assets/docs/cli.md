@@ -149,6 +149,18 @@ this run` for that kind, never 0%, `runs` lists no number for it, and
 `runs check --min-branches` or `--min-mcdc` on it exits 2 with how to measure
 it.
 
+A kind left out is no obligation anywhere in the run: no file, line or test
+reads as missing a branch nobody measured, `runs <id> decision` says decisions
+were not measured, and the HTML report says "not measured in this run". Exports
+leave the kind out where their format allows: LCOV writes no `BRF`/`BRH`, and
+JaCoCo no `BRANCH` counter. Cobertura's `branch-rate` attribute and Istanbul's
+`coverage-summary.json` `branches` entry are required by their formats and read
+as they do for code with no branches.
+
+`merge` combines runs kind by kind: the merged run measures every kind one of
+them did, and says which runs left each out. A run that left out a kind
+another measured is counted there from what it recorded.
+
 ### Let Supercov find the command
 
 ```sh supercov

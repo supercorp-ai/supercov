@@ -180,9 +180,13 @@ pub fn lcov(view: &RunView) -> String {
                 if branch.taken { "1" } else { "-" }
             );
         }
-        let (covered_branches, branches) = file.metric(Metric::Branches).counts();
-        let _ = writeln!(out, "BRF:{branches}");
-        let _ = writeln!(out, "BRH:{covered_branches}");
+        // A run that did not measure branches (`--metric`) says nothing of
+        // them: no count a reader could take for a percentage.
+        if !view.not_measured.iter().any(|kind| kind == "branches") {
+            let (covered_branches, branches) = file.metric(Metric::Branches).counts();
+            let _ = writeln!(out, "BRF:{branches}");
+            let _ = writeln!(out, "BRH:{covered_branches}");
+        }
         let (conditions, shown) = mcdc_records(&file.conditions, &mut out);
         if conditions > 0 {
             let _ = writeln!(out, "MCF:{conditions}");
@@ -638,9 +642,18 @@ fn jacoco_counter(out: &mut String, indent: &str, kind: &str, (covered, total): 
 /// The counters JaCoCo states at every level. Supercov counts no bytecode
 /// instructions, so an instruction here is a measured line, the unit the
 /// line records below count in.
-fn jacoco_counters(out: &mut String, indent: &str, metric: impl Fn(Metric) -> (usize, usize)) {
+fn jacoco_counters(
+    out: &mut String,
+    indent: &str,
+    branches: bool,
+    metric: impl Fn(Metric) -> (usize, usize),
+) {
     jacoco_counter(out, indent, "INSTRUCTION", metric(Metric::Lines));
-    jacoco_counter(out, indent, "BRANCH", metric(Metric::Branches));
+    // A counter is stated where it was measured: JaCoCo's own report leaves
+    // out a counter it has nothing for.
+    if branches {
+        jacoco_counter(out, indent, "BRANCH", metric(Metric::Branches));
+    }
     jacoco_counter(out, indent, "LINE", metric(Metric::Lines));
     jacoco_counter(out, indent, "METHOD", metric(Metric::Functions));
 }
@@ -652,6 +665,7 @@ fn jacoco_counters(out: &mut String, indent: &str, metric: impl Fn(Metric) -> (u
 /// bytecode Supercov never measured, and its branches as taken and untaken
 /// alternatives.
 pub fn jacoco(view: &RunView, timestamp: u64) -> String {
+    let measures_branches = !view.not_measured.iter().any(|kind| kind == "branches");
     let mut out = String::new();
     // Not `standalone`, as JaCoCo writes it: its document has no whitespace
     // between elements, and this one is indented, which a standalone
@@ -722,7 +736,7 @@ pub fn jacoco(view: &RunView, timestamp: u64) -> String {
                     u8::from(covered)
                 );
             }
-            jacoco_counters(&mut out, "      ", |metric| file.metric(metric).counts());
+            jacoco_counters(&mut out, "      ", measures_branches, |metric| file.metric(metric).counts());
             out.push_str("    </sourcefile>\n");
         });
         let sum = |metric: Metric| {
@@ -731,10 +745,12 @@ pub fn jacoco(view: &RunView, timestamp: u64) -> String {
                 (covered + each_covered, total + each_total)
             })
         };
-        jacoco_counters(&mut out, "    ", sum);
+        jacoco_counters(&mut out, "    ", measures_branches, sum);
         out.push_str("  </package>\n");
     }
-    jacoco_counters(&mut out, "  ", |metric| counts(view, metric));
+    jacoco_counters(&mut out, "  ", measures_branches, |metric| {
+        counts(view, metric)
+    });
     out.push_str("</report>\n");
     out
 }
@@ -835,6 +851,7 @@ mod tests {
 
     fn fixture() -> RunView {
         RunView {
+            not_measured: Vec::new(),
             schema_version: RUN_VIEW_SCHEMA_VERSION,
             run: "run_1".into(),
             generated_at: "now".into(),

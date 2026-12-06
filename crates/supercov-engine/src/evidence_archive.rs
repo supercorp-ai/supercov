@@ -329,9 +329,22 @@ pub fn collect_sources(
 
 /// Entries in the order an archive holds them, each path checked and held
 /// once, with the manifest among them: what reading the archive gives back.
+/// The archive entry naming the coverage kinds a narrowed run measured.
+pub const METRICS_ENTRY: &str = "metrics.json";
+
 pub(crate) fn canonicalize_entries(
     mut entries: Vec<EvidenceArchiveEntry>,
 ) -> Result<Vec<EvidenceArchiveEntry>, EvidenceArchiveError> {
+    // A run that measures fewer coverage kinds (`--metric`) says which in its
+    // evidence, where every analysis of it reads it, now or later.
+    if let Some(names) = crate::metric_selection::selected().names()
+        && !entries.iter().any(|entry| entry.path == METRICS_ENTRY)
+    {
+        entries.push(EvidenceArchiveEntry {
+            path: METRICS_ENTRY.into(),
+            contents: serde_json::to_vec(&names).expect("names serialize"),
+        });
+    }
     for entry in &entries {
         validate_archive_path(&entry.path)?;
     }

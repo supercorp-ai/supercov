@@ -765,6 +765,7 @@ type RunView, written and read = {
   totals: [MetricView]
   files: [FileView]
   sourceNeighbourhoods: [(string, string)]
+  notMeasured?: [string]
 }
 
 type RuntimeEvent, written and read = closed {

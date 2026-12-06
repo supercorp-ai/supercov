@@ -271,6 +271,7 @@ fn create_analyzable_run(
         kind: "if".into(),
     };
     let manifest = CoverageManifest {
+        metrics: None,
         unmeasured: Vec::new(),
         decisions: vec![decision.clone()],
         points: vec![PointMeta {

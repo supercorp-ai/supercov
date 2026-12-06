@@ -5561,6 +5561,7 @@ mod tests {
             ..Default::default()
         };
         let manifest = crate::coverage_report::CoverageManifest {
+            metrics: None,
             decisions: Vec::new(),
             points: Vec::new(),
             branches: Vec::new(),
