@@ -426,6 +426,10 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
       if let some run := loopPrim? d name args then return ← run
     if name == "global:process.cwd" then return ← callExt "env:process.cwd()" .undef #[]
     if name == "global:JSON.stringify" && args.size > 1 then return ← jsonStringifyWith d args
+    -- `Error(msg, { cause })` called without `new` makes an error all the same.
+    if ["global:Error", "global:TypeError", "global:RangeError", "global:SyntaxError",
+        "global:ReferenceError"].contains name then
+      return ← construct d (.ext name) args
     -- Randomness the shims make deterministic (`crypto.randomUUID`, a counter).
     if name == "node:crypto#randomUUID" || name == "crypto#randomUUID" then
       if let some (g, _) ← definedGlobal? "crypto.randomUUID" then return ← callVal d g .undef args

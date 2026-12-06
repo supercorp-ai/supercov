@@ -2,7 +2,11 @@
 // `__runTests`, which runs them one after another and returns what Node's reporter would report.
 import { takeUncaught, setTimeout as primSetTimeout, clearTimeout as primClearTimeout, defineGlobal, getGlobal } from 'lean:prim'
 
-const registered = []
+// What a file registers, by suite: tests, suites and `before` hooks in order, and the hooks
+// that run around each test of the suite (and of the suites inside it).
+const newScope = () => ({ items: [], beforeEach: [], afterEach: [], after: [] })
+const top = newScope()
+let scope = top
 const results = []
 let current = null
 
@@ -269,7 +273,7 @@ async function withTimeout(promise, ms) {
   }
 }
 
-async function runTest(t, parent, depth) {
+async function runTest(t, parent, depth, hooks = { beforeEach: [], afterEach: [] }) {
   const ctx = new TestContext(t.name, parent)
   ctx.depth = depth
   if (t.options.skip || t.options.todo || t.fn === undefined) {
@@ -280,10 +284,18 @@ async function runTest(t, parent, depth) {
   current = ctx
   let failure = null
   try {
+    for (const each of hooks.beforeEach) await each(ctx)
     await withTimeout(Promise.resolve().then(() => t.fn(ctx)), t.options.timeout)
     await Promise.all(ctx.subtests)
   } catch (error) {
     failure = error
+  }
+  for (const each of hooks.afterEach) {
+    try {
+      await each(ctx)
+    } catch (error) {
+      if (failure === null) failure = error
+    }
   }
   for (const after of ctx.afters.reverse()) {
     try {
@@ -309,7 +321,7 @@ async function runTest(t, parent, depth) {
 export function test(name, options, fn) {
   const t = normalize(name, options, fn)
   if (current !== null) return current.test(t.name, t.options, t.fn)
-  registered.push(t)
+  scope.items.push(t)
   return Promise.resolve()
 }
 
@@ -327,23 +339,54 @@ export const it = test
 export const mock = new MockTracker()
 
 export function before(fn) {
-  registered.push({ name: '<before>', options: {}, fn, hook: true })
+  scope.items.push({ name: '<before>', options: {}, fn, hook: true })
 }
 
 export function after(fn) {
-  afterAll.push(fn)
+  scope.after.push(fn)
 }
-const afterAll = []
+
+export function beforeEach(fn) {
+  scope.beforeEach.push(fn)
+}
+
+export function afterEach(fn) {
+  scope.afterEach.push(fn)
+}
+
+// A suite's callback runs while the file registers, collecting its tests.
+export function describe(name, options, fn) {
+  const t = normalize(name, options, fn)
+  const inner = newScope()
+  scope.items.push({ name: t.name, options: t.options, suite: inner })
+  const outer = scope
+  scope = inner
+  try {
+    if (t.fn !== undefined) t.fn()
+  } finally {
+    scope = outer
+  }
+  return Promise.resolve()
+}
+export const suite = describe
+
+async function runScope(s, depth, outerHooks) {
+  const hooks = {
+    beforeEach: [...outerHooks.beforeEach, ...s.beforeEach],
+    afterEach: [...s.afterEach, ...outerHooks.afterEach],
+  }
+  for (const t of s.items) {
+    if (t.hook) await t.fn()
+    else if (t.suite !== undefined) {
+      if (t.options.skip || t.options.todo) continue
+      await runScope(t.suite, depth + 1, hooks)
+    } else await runTest(t, null, depth, hooks)
+  }
+  for (const fn of s.after) await fn()
+}
 
 export async function __runTests() {
-  for (const t of registered) {
-    if (t.hook) {
-      await t.fn()
-      continue
-    }
-    await runTest(t, null, 0)
-  }
-  for (const fn of afterAll) await fn()
+  await runScope(top, 0, { beforeEach: [], afterEach: [] })
   return results
 }
 

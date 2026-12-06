@@ -1076,6 +1076,14 @@ impl<'s> Ctx<'s> {
             }
             Expression::AwaitExpression(a) => {
                 if !self.frames.last().is_some_and(|f| f.is_async) {
+                    // Module-level `await import("m")`: the namespace, read at once. The module
+                    // was requested and evaluated first; only the turn TLA yields is not modelled.
+                    if let Expression::ImportExpression(ie) = a.argument.without_parentheses()
+                        && let Expression::StringLiteral(lit) = &ie.source
+                        && ie.options.is_none()
+                    {
+                        return self.read_name(&dynamic_import_local(&lit.value));
+                    }
                     return refuse("await outside an async function");
                 }
                 let v = self.expr(&a.argument)?;
@@ -3622,7 +3630,54 @@ impl Ctx<'_> {
                 let _ = writeln!(out, "    cellSet (mod[{i}]!) {v}");
                 Ok(())
             }
-            _ => refuse("destructuring at module level"),
+            // Patterns as in `bind_pattern`, each name bound to its module cell.
+            BindingPattern::ObjectPattern(o) => {
+                let t = self.fresh("d");
+                let _ = writeln!(out, "    let {t} := {v}");
+                let mut keys = Vec::new();
+                for prop in &o.properties {
+                    if prop.computed {
+                        let ke = prop.key.as_expression().ok_or("computed key")?;
+                        let k = self.fresh("dk");
+                        let _ = writeln!(out, "    let {k} ← toKey (← {})", self.expr(ke)?);
+                        let get = format!("(← getPropP d {t} {k})");
+                        keys.push(k);
+                        self.bind_module(&prop.value, &get, out)?;
+                        continue;
+                    }
+                    let key = prop.key.static_name().ok_or("pattern key")?.to_string();
+                    let get = format!("(← builtinGetP d {t} {})", lean_str(&key));
+                    keys.push(format!("(Str.ofString {})", lean_str(&key)));
+                    self.bind_module(&prop.value, &get, out)?;
+                }
+                if let Some(rest) = &o.rest {
+                    let r = format!("(← objectRest {t} #[{}])", keys.join(", "));
+                    self.bind_module(&rest.argument, &r, out)?;
+                }
+                Ok(())
+            }
+            BindingPattern::ArrayPattern(a) => {
+                let t = self.fresh("d");
+                let _ = writeln!(out, "    let {t} ← iterate {v}");
+                for (i, el) in a.elements.iter().enumerate() {
+                    if let Some(el) = el {
+                        self.bind_module(el, &format!("(({t}[{i}]?).getD Val.undef)"), out)?;
+                    }
+                }
+                if let Some(rest) = &a.rest {
+                    let n = a.elements.len();
+                    let r = format!("(← newArray ({t}.extract {n} {t}.size))");
+                    self.bind_module(&rest.argument, &r, out)?;
+                }
+                Ok(())
+            }
+            BindingPattern::AssignmentPattern(ap) => {
+                let d = self.expr(&ap.right)?;
+                let t = self.fresh("dv");
+                let _ = writeln!(out, "    let {t} := {v}");
+                let w = format!("(← if {t} matches .undef then {d} else pure {t})");
+                self.bind_module(&ap.left, &w, out)
+            }
         }
     }
 }

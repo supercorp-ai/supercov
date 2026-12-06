@@ -1,6 +1,6 @@
 // The globals of a program run in Lean: `process`, `Date.now`, `performance.now`,
 // `structuredClone`. Evaluated before the program's own modules.
-import { defineGlobal, now, env, queueMicrotask as primQueueMicrotask } from 'lean:prim'
+import { defineGlobal, now, env, outside, queueMicrotask as primQueueMicrotask } from 'lean:prim'
 import { EventEmitter } from './events.mjs'
 import { fetch, Headers, Response } from './fetch.mjs'
 import * as childProcess from './child_process.mjs'
@@ -140,4 +140,24 @@ defineGlobal('crypto.randomUUID', () => {
   uuids++
   const hex = uuids.toString(16).padStart(12, '0')
   return `00000000-0000-4000-8000-${hex}`
+})
+// Own data properties, as the model keeps them (enumerable, writable, configurable). A
+// descriptor that would make an accessor or a non-enumerable property is outside the model.
+const ownKeys = (o) => (o === null || o === undefined ? [] : Object.keys(o))
+defineGlobal('Object.hasOwn', (o, k) => {
+  if (o === null || o === undefined) throw new TypeError('Cannot convert undefined or null to object')
+  return ownKeys(o).includes(String(k))
+})
+defineGlobal('Object.getOwnPropertyDescriptor', (o, k) => {
+  if (!ownKeys(o).includes(String(k))) return undefined
+  return { value: o[k], writable: true, enumerable: true, configurable: true }
+})
+defineGlobal('Object.defineProperty', (o, k, desc) => {
+  if ((typeof o !== 'object' && typeof o !== 'function') || o === null) throw new TypeError('Object.defineProperty called on non-object')
+  if (desc.get !== undefined || desc.set !== undefined) outside('Object.defineProperty with an accessor')
+  const exists = ownKeys(o).includes(String(k))
+  if (desc.writable === false || desc.configurable === false || desc.enumerable === false || (!exists && desc.enumerable !== true))
+    outside('Object.defineProperty of a non-enumerable, read-only or fixed property')
+  if ('value' in desc) o[k] = desc.value
+  return o
 })

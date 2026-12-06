@@ -22,7 +22,7 @@ while IFS= read -r line; do targs+=("$line"); done < <(python3 "$here/prepare.py
 "$bin" translate --link --out "$work/gen" --root "$work/src" "${targs[@]}" > "$work/translate.jsonl" 2> "$work/translate.err"
 grep '"ok":false\|"init":false' "$work/translate.jsonl" > "$work/refused.jsonl"
 files=$(python3 "$here/files.py" "$root")
-{ echo "import JsLean"
+{ printf "import JsLean\nset_option maxHeartbeats 0\n"
   for f in "$work/gen"/Generated/M_*.lean "$work/gen/Generated/Program.lean"; do grep -v '^import ' "$f"; done
   sed -e "s#GLOBALS#__shims/node/globals.mjs#; s#TESTSHIM#__shims/node/test.mjs#g; s#TESTFILE#$test#; s#PROJECTROOT#$rootabs#" "$here/Run.lean.in" | python3 -c 'import sys; sys.stdout.write(sys.stdin.read().replace("FILES", sys.argv[1]))' "$files"; } > "$work/run.lean"
 t2=$(python3 -c "import time; print(int(time.time()*1000))")

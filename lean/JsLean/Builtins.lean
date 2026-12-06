@@ -567,7 +567,13 @@ def arrMethod (d : Dispatch) (a : Ref) (o : Obj) (m : String) (args : Array Val)
       let i := xs.size - 1 - k
       if ← strictEq xs[i]! a0 then return .num i.toFloat
     return .num (-1)
-  | "keys" | "values" | "entries" => unsup s!"Array.prototype.{m} iterator"
+  -- Iteration results become arrays, as for Map and Set: what `for … of` and spread read.
+  | "keys" => newArray ((List.range xs.size).toArray.map fun i => .num i.toFloat)
+  | "values" => newArray xs
+  | "entries" => do
+    let mut out := #[]
+    for h : i in [0:xs.size] do out := out.push (← newArray #[.num i.toFloat, xs[i]])
+    newArray out
   | _ => unsup s!"Array.prototype.{m}"
 
 /-! ## Map and Set (iteration results become arrays) -/
@@ -774,7 +780,13 @@ def newBuiltin (name : String) (args : Array Val) : JS Val := do
     for v in ← iterate (arg args 0) do
       if !(← containsVal es v) then es := es.push v
     return .ref (← alloc { kind := .set es, props := #[] })
-  | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" => newError name (arg args 0)
+  | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" => do
+    let e ← newError name (arg args 0)
+    -- InstallErrorCause: an options object with an own `cause`
+    if let .ref o := arg args 1 then
+      if (← load o).props.any (·.1 == Str.ofString "cause") then
+        putProp e (Str.ofString "cause") (← getProp (.ref o) (Str.ofString "cause"))
+    return e
   | _ => unsup s!"new {name}"
 
 def newBuiltinNames : List String := ["Map", "Set", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError"]
