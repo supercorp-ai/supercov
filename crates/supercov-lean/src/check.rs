@@ -209,10 +209,13 @@ pub fn run(a: &CheckArgs) -> Result<(), String> {
     let t1 = Instant::now();
     // Interpreted, so only `.olean` files are built: compiling every generated module to native
     // code needs far more memory and time than checking takes.
+    // Only the records of affected modules, streamed: a whole recording can be gigabytes.
+    let relevant = dir.join("records.jsonl");
+    let kept = filter_records(&a.records, &touched, &relevant)?;
     let mut cmd = Command::new("lake");
     cmd.args(["env", "lean", "--run", "CheckGen/Run.lean"])
         .current_dir(&a.lean);
-    cmd.arg(std::fs::canonicalize(&a.records).map_err(|e| e.to_string())?);
+    cmd.arg(std::fs::canonicalize(&relevant).map_err(|e| e.to_string())?);
     if a.inputs_only {
         cmd.arg("--inputs-only");
     }
@@ -221,9 +224,10 @@ pub fn run(a: &CheckArgs) -> Result<(), String> {
     print!("{}", String::from_utf8_lossy(&out.stdout));
     eprint!("{}", String::from_utf8_lossy(&out.stderr));
     println!(
-        "changed source files: {}; affected modules: {}; functions translated {}/{} (head); translate {} ms, lean build {:.1} s, check {:.2} s",
+        "changed source files: {}; affected modules: {}; records kept {}; functions translated {}/{} (head); translate {} ms, lean build {:.1} s, check {:.2} s",
         changed.len(),
         touched.len(),
+        kept,
         head.functions.0,
         head.functions.1,
         t_translate.as_millis(),
@@ -231,4 +235,37 @@ pub fn run(a: &CheckArgs) -> Result<(), String> {
         t_run.as_secs_f64()
     );
     Ok(())
+}
+
+/// The `"file"` of a capture record, read without parsing the whole line (it is the second key).
+fn record_file(line: &str) -> Option<&str> {
+    let after = &line[line.find("\"file\"")? + 6..];
+    let after = after
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    Some(&after[..after.find('"')?])
+}
+
+/// Copy the records of `files` from `from` to `to`, a line at a time; returns how many.
+fn filter_records(from: &Path, files: &BTreeSet<String>, to: &Path) -> Result<usize, String> {
+    use std::io::{BufRead, BufReader, BufWriter, Write};
+    let input = BufReader::new(std::fs::File::open(from).map_err(|e| e.to_string())?);
+    let mut out = BufWriter::new(std::fs::File::create(to).map_err(|e| e.to_string())?);
+    let mut kept = 0;
+    for line in input.split(b'\n') {
+        let line = line.map_err(|e| e.to_string())?;
+        let Ok(text) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        if record_file(text).is_some_and(|f| files.contains(f)) {
+            out.write_all(&line)
+                .and_then(|_| out.write_all(b"\n"))
+                .map_err(|e| e.to_string())?;
+            kept += 1;
+        }
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(kept)
 }

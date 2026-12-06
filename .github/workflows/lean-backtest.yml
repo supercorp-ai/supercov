@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
@@ -32,9 +33,15 @@ jobs:
     outputs:
       base: ${{ steps.plan.outputs.base }}
       commits: ${{ steps.plan.outputs.commits }}
+      reuse: ${{ steps.plan.outputs.reuse }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          path: self
       - id: plan
         run: |
+          # A run whose recording and test results to reuse (same window), named in this file.
+          if [ -f self/lean/Backtest/reuse-run ]; then echo "reuse=$(tr -d ' \n' < self/lean/Backtest/reuse-run)" >> "$GITHUB_OUTPUT"; fi
           git clone --quiet https://github.com/supercorp-ai/supergateway.git sg
           cd sg
           head=$(git rev-parse "${{ inputs.head || 'main' }}")
@@ -54,6 +61,7 @@ jobs:
 
   record:
     needs: plan
+    if: needs.plan.outputs.reuse == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -87,6 +95,7 @@ jobs:
 
   truth:
     needs: plan
+    if: needs.plan.outputs.reuse == ''
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -118,6 +127,7 @@ jobs:
 
   check:
     needs: [plan, record]
+    if: always() && needs.plan.result == 'success' && (needs.record.result == 'success' || needs.plan.outputs.reuse != '')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -141,6 +151,8 @@ jobs:
         with:
           name: values
           path: values
+          run-id: ${{ needs.plan.outputs.reuse || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Lean check of every commit
         run: |
           cargo build --release -p supercov-lean
@@ -153,10 +165,12 @@ jobs:
             if [ "$src" = 0 ]; then
               echo "{\"sha\":\"$c\",\"src\":0,\"summary\":{\"calls\":0},\"seconds\":0}" > "checks/$c.json"; continue
             fi
+            echo "== $c ($src source files)"
             out=$(./target/release/supercov-lean check --repo "$RUNNER_TEMP/sg" --base "$p" --head "$c" --records values/values.jsonl --lean lean --inputs-only 2>&1) || true
             summary=$(printf '%s\n' "$out" | grep '^{"summary"' | tail -1)
             [ -n "$summary" ] || summary='{"summary":{"error":1}}'
             printf '%s\n' "$out" | grep -v '^{"summary"' | head -40 > "checks/$c.log"
+            printf '%s\n' "$out" | tail -2
             echo "{\"sha\":\"$c\",\"src\":$src,${summary:1:-1},\"seconds\":$((SECONDS - start))}" > "checks/$c.json"
           done
       - uses: actions/upload-artifact@v4
@@ -173,5 +187,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: art
+      - if: needs.plan.outputs.reuse != ''
+        uses: actions/download-artifact@v4
+        with:
+          path: art
+          pattern: truth-*
+          run-id: ${{ needs.plan.outputs.reuse }}
+          github-token: ${{ github.token }}
       - name: Join
         run: node lean/Backtest/report.mjs art '${{ needs.plan.outputs.commits }}' >> "$GITHUB_STEP_SUMMARY"

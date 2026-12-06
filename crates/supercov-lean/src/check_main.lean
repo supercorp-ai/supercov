@@ -4,7 +4,10 @@ def main (args : List String) : IO UInt32 := do
   let mut counts : Std.HashMap String Nat := {}
   let mut shown : Std.HashMap String Nat := {}
   let mut calls : Nat := 0
-  for line in ← IO.FS.lines (args.headD "/dev/stdin") do
+  let h ← IO.FS.Handle.mk (args.headD "/dev/stdin") .read
+  repeat
+    let line ← h.getLine
+    if line.isEmpty then break
     let .ok j := Json.parse line | continue
     let file := (j.getObjValAs? String "file").toOption.getD ""
     let some (b?, h?) := table.lookup file | continue
