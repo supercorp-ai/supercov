@@ -681,6 +681,20 @@ fn generate_output(
             Err(unsupported) => Err(unsupported.0.clone()),
         });
     });
+    #[cfg(test)]
+    let plan = match plan {
+        Some(plan) if std::env::var_os("SUPERCOV_EDITS_CHECK").is_none() => {
+            let edited = crate::js_edits::lay_out(plan, program, source).map(|pieces| {
+                (
+                    crate::js_reconcile::finish(pieces, program.span, source, program).code,
+                    Codegen::new().build(program).code,
+                )
+            });
+            tests::LAST_EDITED.with(|last| *last.borrow_mut() = Some(edited));
+            None
+        }
+        plan => plan,
+    };
     if let (Some(plan), Ok(reconciled), Some(check)) =
         (plan, &reconciled, std::env::var_os("SUPERCOV_EDITS_CHECK"))
     {
@@ -14144,6 +14158,10 @@ pub(crate) mod tests {
     thread_local! {
         /// What the last copy was made of, or why the code generator printed it.
         pub(super) static LAST_RECONCILED: std::cell::RefCell<Option<Result<Vec<crate::js_reconcile::Piece>, String>>> =
+            const { std::cell::RefCell::new(None) };
+        /// The last copy laid out from the edits, beside the code
+        /// generator's print of the same program; or why there is none.
+        pub(crate) static LAST_EDITED: std::cell::RefCell<Option<Result<(String, String), &'static str>>> =
             const { std::cell::RefCell::new(None) };
     }
 

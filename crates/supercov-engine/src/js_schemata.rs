@@ -2389,6 +2389,58 @@ mod tests {
         );
     }
 
+    /// The strong copy laid out from the edits: it parses, and it is the
+    /// program the code generator prints for the switched program.
+    ///
+    /// The reconciler's copy of these is another program, which its check
+    /// refuses: the candidate's own result is not read.
+    fn edited_is_the_generators(source: &str, file: &str) -> String {
+        STRONG_FOR_TEST.with(|flag| flag.set(Some(true)));
+        let _ = instrument_candidate(source, file);
+        STRONG_FOR_TEST.with(|flag| flag.set(None));
+        let (edited, generated) = crate::js_instrumenter::tests::LAST_EDITED
+            .with(|last| last.borrow_mut().take())
+            .expect("a copy laid out from the edits")
+            .unwrap_or_else(|why| panic!("{file}: {why}"));
+        assert!(
+            edited.contains("__supercovStrong.a==="),
+            "{file}: no switch"
+        );
+        let source_type = project_source_type(Path::new(file)).unwrap();
+        let edited_program = crate::js_reconcile::normalized(&edited, source_type)
+            .unwrap_or_else(|| panic!("{file}: the edits' copy does not parse\n{edited}"));
+        assert_eq!(
+            Some(edited_program),
+            crate::js_reconcile::normalized(&generated, source_type),
+            "{file}\n{edited}"
+        );
+        edited
+    }
+
+    /// A switch on an `if`'s conditional test keeps its `?` and `:`.
+    #[test]
+    fn a_switched_conditional_test_keeps_its_branches() {
+        let edited = edited_is_the_generators(
+            "export function f(options) {\n  if (options == null ? void 0 : options.actionResult) {\n    return 1;\n  }\n  return 2;\n}\n",
+            "src/oc.js",
+        );
+        assert!(!edited.contains(")(__supercovStrong.h()"), "{edited}");
+    }
+
+    /// A statement switch after a bare `return`, and after a statement
+    /// with no `;`, stays a statement of its own.
+    #[test]
+    fn a_statement_switch_after_an_unterminated_statement_stands_alone() {
+        edited_is_the_generators(
+            "export function g(meta: boolean, data: number) {\n  if (!meta) return\n  add(data)\n  const x = data\n  return x\n}\nfunction add(n: number) { return n }\n",
+            "src/asi.ts",
+        );
+        edited_is_the_generators(
+            "export function h(a, b) {\n  let c = a\n  if (a > b) c = b\n  return c\n}\n",
+            "src/asi.js",
+        );
+    }
+
     /// Every mutant of every parity fixture gets the replacement code
     /// StrykerJS prints for it, byte for byte.
     #[test]
