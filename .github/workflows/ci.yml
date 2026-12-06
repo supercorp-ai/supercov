@@ -357,10 +357,10 @@ jobs:
           # mutations.xml is read by PIT's own reader, with this job's Java.
           SUPERCOV_REQUIRE_PIT_READER: "1"
           # Every JavaScript file the gates' projects instrument, and which of
-          # them the code generator printed: counted in the next step.
-          SUPERCOV_RECONCILE_REPORT_FILE: ${{ runner.temp }}/reconcile-report.tsv
+          # them Supercov could not lay its edits into: counted in the next step.
+          SUPERCOV_COPY_REPORT_FILE: ${{ runner.temp }}/copy-report.tsv
       - if: ${{ !cancelled() }}
-        run: node scripts/reconcile-report.mjs "$RUNNER_TEMP/reconcile-report.tsv" "engine-integrations ${{ matrix.group }}/${{ matrix.groups }}"
+        run: node scripts/copy-report.mjs "$RUNNER_TEMP/copy-report.tsv" "engine-integrations ${{ matrix.group }}/${{ matrix.groups }}"
       - if: matrix.group == 1 && (fromJSON(needs.plan.outputs.jobs)['engine-integrations'].mode == 'full' || fromJSON(needs.plan.outputs.jobs)['engine-integrations'].browser)
         run: cargo test -p supercov --test cli a_browser_worker_bootstraps_when_playwright_is_launched_by_a_unit_test
         env:
