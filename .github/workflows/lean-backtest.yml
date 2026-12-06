@@ -172,7 +172,7 @@ jobs:
             out=$(./target/release/supercov-lean check --repo "$RUNNER_TEMP/sg" --base "$p" --head "$c" --records values/values.jsonl --lean lean --inputs-only 2>&1) || true
             summary=$(printf '%s\n' "$out" | grep '^{"summary"' | tail -1)
             [ -n "$summary" ] || summary='{"summary":{"error":1}}'
-            printf '%s\n' "$out" | grep -v '^{"summary"' | head -40 > "checks/$c.log"
+            printf '%s\n' "$out" | grep -v '^{"summary"' > "checks/$c.log"
             printf '%s\n' "$out" | tail -2
             echo "{\"sha\":\"$c\",\"src\":$src,${summary:1:-1},\"seconds\":$((SECONDS - start))}" > "checks/$c.json"
           done
@@ -195,7 +195,7 @@ jobs:
         with:
           path: art
           pattern: truth-*
-          run-id: ${{ needs.plan.outputs.reuse || needs.plan.outputs.reuse_truth }}
+          run-id: ${{ needs.plan.outputs.reuse_truth || needs.plan.outputs.reuse }}
           github-token: ${{ github.token }}
       - name: Join
         run: node lean/Backtest/report.mjs art '${{ needs.plan.outputs.commits }}' >> "$GITHUB_STEP_SUMMARY"

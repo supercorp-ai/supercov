@@ -80,6 +80,10 @@ partial def ofV (j : Json) : StateT (Array (Nat × Val)) JS Val := do
       match Node.platformCall? "global:Buffer.from" .undef #[.str (Str.ofString b64), .str (Str.ofString "base64")] with
       | some mk => remember (← mk)
       | none => unsup "recorded bytes"
+    | some "host" =>
+      -- An object of untranslated code (a socket, a server, a URL): calls on it are recorded effects
+      -- under its callee name (`host#3.write`).
+      return .ext ((j.getObjValAs? String "callee").toOption.getD s!"host#{(j.getObjValAs? Nat "id").toOption.getD 0}")
     | some "ext" => return .ext ((j.getObjValAs? String "name").toOption.getD "?")
     | some "class" => do
       -- An instance of a class the recording names (the module namespace for top-level calls):
