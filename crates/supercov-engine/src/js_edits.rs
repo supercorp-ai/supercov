@@ -399,19 +399,25 @@ pub(crate) fn lay_out(
     }
     if plan.trailer {
         let last = body.last().ok_or("no trailer")?;
-        let at = match body
+        if let Some((author, (_, end))) = body
             .iter()
             .rev()
             .find_map(|statement| authored_bounds(statement).map(|bounds| (statement, bounds)))
+            && !is_supercovs(author.span())
+            && unterminated(author, source)
         {
-            Some((author, (_, end))) => {
-                if !is_supercovs(author.span()) && unterminated(author, source) {
-                    header.terminate(end);
-                }
-                end
-            }
-            None => top,
-        };
+            header.terminate(end);
+        }
+        // After the author's last text, comments included. A line comment
+        // that runs to the end of the file would take the call into it.
+        let at = program.span.end;
+        if program
+            .comments
+            .last()
+            .is_some_and(|comment| comment.is_line() && comment.span.end == at)
+        {
+            header.open(at, "\n");
+        }
         header.statement(
             at,
             crate::js_reconcile::print_statement(last)
@@ -444,7 +450,7 @@ pub(crate) fn number(value: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxc_allocator::Allocator;
+    use oxc_allocator::{Allocator, CloneIn};
     use oxc_parser::Parser;
     use oxc_span::SourceType;
 
@@ -469,6 +475,43 @@ mod tests {
             copy.code,
             " hit(0);x = a && /* c */ b;\n hit(1);y = a + // d\n  b;\n"
         );
+    }
+
+    /// The call that ends a module's loading goes after the author's last
+    /// text, comments included, and on a line of its own where that text is
+    /// a line comment without a newline: the comment would take it in.
+    #[test]
+    fn the_end_of_program_call_is_never_inside_a_line_comment() {
+        let allocator = Allocator::default();
+        let call = Parser::new(&allocator, "f.loaded();", SourceType::mjs())
+            .parse()
+            .program
+            .body
+            .into_iter()
+            .next()
+            .unwrap();
+        for (source, expected) in [
+            ("x();\n// end", "x();\n// end\nf.loaded();"),
+            ("x();\n// end\n", "x();\n// end\n f.loaded();"),
+            ("x(); /* end */", "x(); /* end */f.loaded();"),
+        ] {
+            let mut program = Parser::new(&allocator, source, SourceType::mjs())
+                .parse()
+                .program;
+            // Supercov's statement has no text of the author's.
+            let mut call = call.clone_in(&allocator);
+            if let Statement::ExpressionStatement(statement) = &mut call {
+                statement.span = Span::default();
+            }
+            program.body.push(call);
+            let plan = Plan {
+                trailer: true,
+                ..Plan::default()
+            };
+            let pieces = lay_out(plan, &program, source).unwrap();
+            let copy = crate::js_reconcile::finish(pieces, program.span, source, &program);
+            assert_eq!(copy.code, expected, "{source:?}");
+        }
     }
 }
 
