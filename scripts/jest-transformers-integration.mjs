@@ -148,15 +148,13 @@ test('packages', () => { expect(twice(half(4))).toBe(4); });
 //   - An `if` without `else` loses its empty "else" location: istanbul's
 //     remap drops a location it cannot map, and only a file with a source map
 //     is remapped (plain projects here have none, the copy has one).
-//   - ts-jest compiles the copy and reads no map in it: Jest counts
-//     Supercov's probes as the author's code. @swc/jest reads it in part.
+//   - @swc/jest's own map has no positions where nodes end; through the
+//     copy's it reads one line and one statement fewer.
 const differences = {
   babel: { branches: [-1, -1] },
-  'ts-jest': { lines: [1, 1], statements: [19, 16], branches: [3, 2] },
-  swc: { lines: [-1, 0], statements: [1, 2] },
+  swc: { lines: [-1, 0], statements: [-1, 0] },
   custom: { branches: [-1, -1] },
   ignore: { branches: [-1, -1] },
-  esm: { lines: [2, 2], statements: [19, 16], branches: [3, 2] },
 };
 
 // Plain's coverage with a setup's known differences applied, as totals and
