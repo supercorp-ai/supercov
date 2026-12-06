@@ -2,18 +2,71 @@
 //! is the author's text with these edits laid in, without a walk of the
 //! transformed program to find what changed.
 //!
-//! An edit sits at an offset of the author's source. At one offset come, in
-//! order: the text that closes around expressions of the author's ending
-//! there (innermost first); the `;` that ends the author's statement before
-//! Supercov's; the text that closes around whole statements (a probe's
-//! block); the text that opens around statements; Supercov's own
-//! statements; the text that opens around expressions (outermost first);
-//! and a replacement of the author's text from there.
+//! # Where an edit goes
 //!
-//! Of two wrappers at one offset, the one around the wider text is outside.
-//! Of two around the same text, the earlier transformer's is outside, but
-//! for a wrapper of what a slot holds (`Edits::wrap` with `slot`), which
-//! goes around whatever an earlier transformer put in the slot.
+//! An edit sits at an offset of the author's source. The edits at one
+//! offset go in this order of groups:
+//!
+//! 1. `CloseExpression`: text closing around an expression of the author's
+//!    that ends here (`)`).
+//! 2. `Terminate`: the `;` the author's statement ending here leaves out,
+//!    once. It comes after the expressions' closes (`f(x);`, never
+//!    `f(x;)`) and before the statements' closes (`{p;g();}`).
+//! 3. `CloseStatement`: text closing around a whole statement (a block's
+//!    `}`), and statements of Supercov's after it inside that block.
+//! 4. `OpenStatement`: a block Supercov opens around the author's
+//!    statement or an arrow's body, holding the statements at its top.
+//! 5. `Statement`: Supercov's own statements, probes included.
+//! 6. `Wrap`: a block opened inside the statement's probe (a `try` or loop
+//!    flag's block, a control probe's block), with the statements at its
+//!    top, in the order recorded.
+//! 7. `OpenExpression`: text opening around an expression of the author's
+//!    starting here (`f(`, `return `).
+//! 8. `Replace`: Supercov's text in place of the author's from here.
+//!
+//! Within a group, an opening around more of the author's text (a later
+//! `extent`) comes first, and its closing last. Around the same text, the
+//! stage earlier in `Stage` is outside, and within one stage the order
+//! recorded is. Closes are the reverse: the inner one first.
+//!
+//! The stage order is the nesting order, not the order the transformers
+//! run in. A transformer whose statements must come before another's in
+//! the same block (an entry put at the block's index 0) records them in a
+//! stage before that one. One whose block goes around the other's probe
+//! records it in a stage after it, in the `Wrap` group.
+//!
+//! A slot wrapper (`wrap` with `slot`) wraps whatever is in a value's
+//! place, an earlier transformer's wrapper of the same text included, so
+//! it goes outside those. Every other wrapper wraps the author's node
+//! itself, inside such wrappers.
+//!
+//! # Which call
+//!
+//! - `statement(at, text)`: a statement of Supercov's before the author's
+//!   text at `at`. In a `Wrap` stage it is in the wrap's block.
+//! - `probe(at, text, place, after)`: a statement point's probe, which the
+//!   merge of adjacent probes may drop with the `;` at `after`.
+//! - `open(at, text)` and `close(start, end, text)`: text around the
+//!   author's text from `start` to `end`. The close gives its open the
+//!   extent; an open with no close goes first at its offset. The stage
+//!   decides the groups: `Block` is a statement's block, `ExtendedWrap` and
+//!   `SwitchWrap` are `Wrap`s, and every other stage is an expression's.
+//! - `wrap(start, end, open, close, slot)`: both at once, with `slot`.
+//! - `open_expression`, `close_expression`, `open_statement` and
+//!   `close_statement`: the same with the group named.
+//! - `close_statement_with(at, extent, text)`: a statement after the
+//!   author's, inside the blocks closing there (a `finally`'s block).
+//! - `statement_pieces` and `open_statement_with`: a statement that holds
+//!   the author's text, and a piece right after a block's `{`.
+//! - `replace(start, end, text)`: Supercov's text in place of the
+//!   author's; no other edit may fall inside it.
+//! - `terminate(at)`: the `;` before Supercov's text after the author's
+//!   statement ending at `at`.
+//! - `reprint_call`, `reprint_new` and `reprint_array`: the reconciler
+//!   prints a list again, joined with `,`, when an item's node is replaced
+//!   rather than wrapped.
+//! - `unrecorded(why)`: a change with no edit; the file falls back to the
+//!   reconciler.
 
 use crate::js_reconcile::Piece;
 use oxc_ast::AstKind;
@@ -946,5 +999,223 @@ mod replace_tests {
         let mut list = EditList::default();
         list.add(overlapping);
         assert!(list.lay_out(0, 6, &[]).is_err());
+    }
+}
+
+/// Group C's control probe against the statement and function probes, as
+/// the reconciler prints them. The try and loop stages stand in for the
+/// control probe's: its `let` before the probes (`ExtendedTemporaries`),
+/// its entries in a probe's block before the probe (`ExtendedEntries`), its
+/// own block inside the probe (`ExtendedWrap`), and its expression wrappers
+/// (the optional chain's stages, outer to inner).
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    fn text(list: EditList, source: &str) -> String {
+        list.lay_out(0, source.len() as u32, &[])
+            .unwrap()
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Source(start, end) => source[start as usize..end as usize].to_owned(),
+                Piece::Inserted(text) | Piece::Statement(text) => text,
+            })
+            .collect()
+    }
+
+    fn at(source: &str, needle: &str) -> u32 {
+        source.find(needle).unwrap() as u32
+    }
+
+    fn list(all: Vec<Edits>) -> EditList {
+        let mut list = EditList::default();
+        for edits in all {
+            list.add(edits);
+        }
+        list
+    }
+
+    /// `while(x) if(a&&b) g()`: the control probe's entry goes in the
+    /// statement probe's block before its probe, its own block around the
+    /// same `if` after the probe, and at `g`'s end the closes interleave:
+    /// the probe's `}` around `g`, the control probe's statement and `}`,
+    /// the probe's `}` around the `if`.
+    #[test]
+    fn a_control_block_sits_inside_the_probe_around_the_same_statement() {
+        let source = "while(x) if(a&&b) g()";
+        let (x, iff, a, b, g, end) = (
+            at(source, "x"),
+            at(source, "if"),
+            at(source, "a"),
+            at(source, "b"),
+            at(source, "g"),
+            source.len() as u32,
+        );
+        let mut temporaries = Edits::new(Stage::ExtendedTemporaries);
+        temporaries.statement(0, "let _f0,_f1,_v1,_v2;".into());
+        let mut probes = Edits::new(Stage::StatementProbe);
+        probes.probe(0, "p0;".into(), 0, None);
+        probes.probe(iff, "p1;".into(), 1, None);
+        probes.probe(g, "p2;".into(), 2, None);
+        probes.terminate(end);
+        let mut blocks = Edits::new(Stage::Block);
+        blocks.open(iff, "{");
+        blocks.close(iff, end, "}");
+        blocks.open(g, "{");
+        blocks.close(g, end, "}");
+        let mut entries = Edits::new(Stage::ExtendedEntries);
+        entries.statement(iff, "e0;".into());
+        entries.statement(g, "e1;".into());
+        let mut wraps = Edits::new(Stage::ExtendedWrap);
+        wraps.open(0, "{");
+        wraps.close(0, end, "}");
+        wraps.close_statement_with(end, 0, "after0;".into());
+        wraps.open(iff, "{");
+        wraps.close(iff, end, "}");
+        wraps.close_statement_with(end, iff, "after1;".into());
+        let mut conditions = Edits::new(Stage::OptionalMember);
+        conditions.open(x, "((F0=1),");
+        conditions.close(x, x + 1, ")");
+        conditions.open(a, "((F1=1),(V=");
+        conditions.close(a, a + 1, "))");
+        conditions.open(b, "((F1+=3),(V=");
+        conditions.close(b, b + 1, "))");
+        assert_eq!(
+            text(
+                list(vec![
+                    temporaries,
+                    probes,
+                    blocks,
+                    entries,
+                    wraps,
+                    conditions
+                ]),
+                source
+            ),
+            "let _f0,_f1,_v1,_v2;p0;{while(((F0=1),x)) {e0;p1;{if(((F1=1),(V=a))&&((F1+=3),(V=b))) {e1;p2;g();}after1;}}after0;}"
+        );
+    }
+
+    /// `const f = (a, b) => a && b || c;`: the control probe's `let` goes
+    /// inside the function probe's `{` before its probe, its value wrapper
+    /// after the probe's `return `, its condition's inside that.
+    #[test]
+    fn an_arrow_body_holds_the_let_before_the_probe_and_the_value_after_return() {
+        let source = "const f = (a, b) => a && b || c;";
+        let (body, b, end) = (at(source, "a &&"), at(source, "b ||"), at(source, ";"));
+        let mut temporaries = Edits::new(Stage::ExtendedTemporaries);
+        temporaries.statement(body, "let _f,_r;".into());
+        let mut blocks = Edits::new(Stage::Block);
+        blocks.open(body, "{");
+        let mut function = Edits::new(Stage::FunctionProbe);
+        function.statement(body, "p1;".into());
+        function.open(body, "return ");
+        function.close(body, end, ";}");
+        let mut value = Edits::new(Stage::OptionalMember);
+        value.open(body, "((_r=");
+        value.close(body, end, "),end(),_r)");
+        let mut condition = Edits::new(Stage::OptionalCall);
+        condition.open(body, "((F=1),(V=");
+        condition.close(body, body + 1, "))");
+        condition.open(b, "((F+=3),(V=");
+        condition.close(b, b + 1, "))");
+        assert_eq!(
+            text(
+                list(vec![temporaries, blocks, function, value, condition]),
+                source
+            ),
+            "const f = (a, b) => {let _f,_r;p1;return ((_r=((F=1),(V=a)) && ((F+=3),(V=b)) || c),end(),_r);};"
+        );
+    }
+
+    /// `x = c ? a : b` then `y()`: the branch's `)` comes before the `;`
+    /// the next statement's probe needs.
+    #[test]
+    fn an_expression_closes_before_the_semicolon() {
+        let source = "x = c ? a : b\ny()";
+        let (a, b, y) = (at(source, "a"), at(source, "b"), at(source, "y"));
+        let mut probes = Edits::new(Stage::StatementProbe);
+        probes.probe(0, "p0;".into(), 0, None);
+        probes.probe(y, "p1;".into(), 1, Some(b + 1));
+        let mut branches = Edits::new(Stage::OptionalMember);
+        branches.open(a, "((void e(1)),");
+        branches.close(a, a + 1, ")");
+        branches.open(b, "((void e(0)),");
+        branches.close(b, b + 1, ")");
+        assert_eq!(
+            text(list(vec![probes, branches]), source),
+            "p0;x = c ? ((void e(1)),a) : ((void e(0)),b);\np1;y()"
+        );
+    }
+
+    /// `do g(); while (a && b)`: the control probe's block holds its own
+    /// statement before the loop, its entry goes in the probe's block of
+    /// the body, and after the loop come the `;`, its statement and `}`.
+    #[test]
+    fn a_wrap_holds_its_statements_in_the_order_recorded() {
+        let source = "do g(); while (a && b)";
+        let (g, a, b, end) = (
+            at(source, "g"),
+            at(source, "a"),
+            at(source, "b"),
+            source.len() as u32,
+        );
+        let mut probes = Edits::new(Stage::StatementProbe);
+        probes.probe(0, "p0;".into(), 0, None);
+        probes.probe(g, "p1;".into(), 1, None);
+        let mut blocks = Edits::new(Stage::Block);
+        blocks.open(g, "{");
+        blocks.close(g, g + 4, "}");
+        let mut entries = Edits::new(Stage::ExtendedEntries);
+        entries.statement(g, "e;".into());
+        let mut wraps = Edits::new(Stage::ExtendedWrap);
+        wraps.open(0, "{");
+        wraps.statement(0, "_f=0;".into());
+        wraps.close(0, end, "}");
+        wraps.close_statement_with(end, 0, "after;".into());
+        wraps.terminate(end);
+        let mut conditions = Edits::new(Stage::OptionalMember);
+        conditions.open(a, "((F=1),(V=");
+        conditions.close(a, a + 1, "))");
+        conditions.open(b, "((F+=3),(V=");
+        conditions.close(b, b + 1, "))");
+        assert_eq!(
+            text(
+                list(vec![probes, blocks, entries, wraps, conditions]),
+                source
+            ),
+            "p0;{_f=0;do {e;p1;g();} while (((F=1),(V=a)) && ((F+=3),(V=b)));after;}"
+        );
+    }
+
+    /// `a ? b && c : !(a || c)`: around the same text, the branch's text
+    /// (an earlier stage) is outside the value's; the conditions are inside.
+    #[test]
+    fn around_the_same_text_the_earlier_stage_is_outside() {
+        let source = "v = a ? b && c : !(a || c);";
+        let (then, otherwise, a, c, end) = (
+            at(source, "b &&"),
+            at(source, "!("),
+            at(source, "a ||"),
+            at(source, "c)"),
+            at(source, ";"),
+        );
+        let mut branches = Edits::new(Stage::OptionalCallRoot);
+        branches.open(then, "((void e(1)),");
+        branches.close(then, then + 6, ")");
+        branches.open(otherwise, "((void e(0)),");
+        branches.close(otherwise, end, ")");
+        let mut value = Edits::new(Stage::OptionalMember);
+        value.open(otherwise, "((_r=");
+        value.close(otherwise, end, "),_r)");
+        let mut conditions = Edits::new(Stage::OptionalCall);
+        conditions.open(a, "((F=1),(V=");
+        conditions.close(a, a + 1, "))");
+        conditions.open(c, "((F+=3),(V=");
+        conditions.close(c, c + 1, "))");
+        assert_eq!(
+            text(list(vec![branches, value, conditions]), source),
+            "v = a ? ((void e(1)),b && c) : ((void e(0)),((_r=!(((F=1),(V=a)) || ((F+=3),(V=c)))),_r));"
+        );
     }
 }
