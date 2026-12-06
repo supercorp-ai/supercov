@@ -23,3 +23,25 @@ print(f"\nPer commit on average: fingerprints {tot['hash']/n:.1f} s, builds {tot
       f"kernel re-checks {tot['kernel']/n:.1f} s (theorem-seconds), Node for the same tests {tot['node']/n:.2f} s.")
 zero = sum(1 for r in ok if r['unaffected'] == r['theorems'])
 print(f"Commits needing no proof work: {zero}/{len(ok)}.")
+
+# repairs (repair.py): broken theorems whose new behaviour the commit's own tests accept
+reps = []
+for f in sorted(os.listdir(sys.argv[1])):
+    if f.startswith('repairs-') and f.endswith('.jsonl'):
+        reps += [json.loads(l) for l in open(os.path.join(sys.argv[1], f)) if l.strip()]
+if reps:
+    print('\n### Repairs\n')
+    print('| commit | test | mechanical (own test) | model | attempts | in tok | out tok | cache read | $ | min | lines |')
+    print('|---|---|---|---|---|---|---|---|---|---|---|')
+    tot = dict(d=0.0, m=0.0, ok=0, mech=0)
+    for r in reps:
+        m = r.get('repair') or {}
+        tot['d'] += m.get('dollars', 0); tot['m'] += m.get('minutes', 0)
+        tot['ok'] += bool(m.get('ok')); tot['mech'] += bool(r['mechanical'].get('ok'))
+        print(f"| {r['commit'][:7]} | {r['file'].split('/')[-1]}:{r['i']} | {r['mechanical'].get('ok')} | "
+              f"{m.get('model', '-')}: {m.get('ok', '-')} | {m.get('attempts', '-')} | {m.get('input_tokens', '-')} | "
+              f"{m.get('output_tokens', '-')} | {m.get('cache_read_tokens', '-')} | {m.get('dollars', '-')} | "
+              f"{m.get('minutes', '-')} | {m.get('lines_changed', '-')} |")
+    print(f"\n{len(reps)} repairs: {tot['mech']} mechanical (the commit's own test is a theorem), "
+          f"{tot['ok']} by the model, ${tot['d']:.2f} and {tot['m']:.0f} min in all.")
+    print(f"Proof cost per commit including repairs: model ${tot['d']/n:.3f}, repair minutes {tot['m']/n:.1f}.")

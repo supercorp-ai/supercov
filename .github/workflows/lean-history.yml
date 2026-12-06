@@ -10,6 +10,7 @@ on:
     paths:
       - ".github/workflows/lean-history.yml"
       - "lean/SgTests/history.sh"
+      - "lean/SgTests/repair.py"
       - "lean/SgTests/data/routes-*.jsonl"
 
 concurrency:
@@ -31,6 +32,9 @@ jobs:
   shard:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      REPAIR_MODEL: claude-opus-5-5
     strategy:
       fail-fast: false
       matrix:
@@ -55,6 +59,8 @@ jobs:
             lean/.lake
           key: lean-sg-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml', 'lean/SgTests/**', 'crates/supercov-lean/src/**') }}
           restore-keys: lean-sg-
+      - name: Claude API client (theorem repairs)
+        run: pip install --quiet anthropic
       - name: Build the translator
         run: cargo build -p supercov-lean --release
       - name: supergateway at the pinned commit
@@ -78,6 +84,8 @@ jobs:
           for c in $(cat commits.txt); do
             SG_JOBS=4 lean/SgTests/history.sh "$sg" "$c" "out/$c.json" || echo "{\"commit\":\"$c\",\"error\":true}" > "out/$c.json"
             python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['commit'][:7], {k: d.get(k) for k in ('unaffected','rechecked','broken','kernel_s','error')})" "out/$c.json"
+            # broken theorems whose new behaviour the commit's own tests accept: repaired, with costs
+            python3 lean/SgTests/repair.py "$sg" "$c" "out/$c.json" "out/repairs-$c.jsonl" || echo "repair of $c failed"
           done
       - uses: actions/upload-artifact@v4
         with:

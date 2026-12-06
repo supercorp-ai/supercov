@@ -92,7 +92,7 @@ pinned, own = node(f'{w}/node-pinned.jsonl'), node(f'{w}/node-own.jsonl')
 per = []
 for t in thms:
     k = (t['file'], t['i']); nk = (t['file'], t['test'], t['n'])
-    r = {'file': t['file'], 'i': t['i'], 'test': t['test']}
+    r = {'file': t['file'], 'i': t['i'], 'test': t['test'], 'n': t['n']}
     if k not in aff: r['state'] = 'unaffected'
     else:
         r['why'] = aff[k]
