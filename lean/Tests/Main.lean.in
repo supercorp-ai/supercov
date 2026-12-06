@@ -34,7 +34,22 @@ def endEntry (r : Except Abrupt Val) : JS Json := do
 
 open Lean JsLean in
 def main : IO Unit := do
-  let ext : Ext := fun name _ _ h => (.error (.unsup s!"call to {name}"), h)
+  -- Environment facts, as the checker answers them from a recording's environment record.
+  let platform := if System.Platform.isOSX then "darwin" else if System.Platform.isWindows then "win32" else "linux"
+  let cwd := (← IO.currentDir).toString
+  let mut env : Array (String × String) := #[]
+  for k in ["HOME", "SUPERCOV_SURELY_UNSET_VAR"] do
+    if let some v ← IO.getEnv k then env := env.push (k, v)
+  let ext : Ext := fun name _ _ h =>
+    let s (x : String) := Val.str (Str.ofString x)
+    match name with
+    | "env:process.platform" => (.ok (s platform), h)
+    | "env:process.cwd()" => (.ok (s cwd), h)
+    | _ =>
+      if name.startsWith "env:process.env." then
+        let k := (name.drop 16).toString
+        (.ok ((env.find? (·.1 == k)).map (s ·.2) |>.getD .undef), h)
+      else (.error (.unsup s!"call to {name}"), h)
   let run : JS String := do
     let log ← newArray #[]
     let r ← try

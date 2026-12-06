@@ -934,8 +934,9 @@ impl<'s> Ctx<'s> {
             }
             Expression::StaticMemberExpression(m) => {
                 if let Some(g) = self.dotted_global(e) {
+                    // Environment facts and values the platform models resolve on read.
                     return Ok(format!(
-                        "(pure (Val.ext {}))",
+                        "(resolveExt (Val.ext {}))",
                         lean_str(&format!("global:{g}"))
                     ));
                 }
