@@ -5910,7 +5910,15 @@ fn instrument_candidate_with_binding(
         .map(|merger| merger.follows)
         .unwrap_or_default();
     follows.sort_unstable();
+    let diag_follows = follows.clone();
     let probe_table = ProbeTable::new(file, point_ids, decision_ids, follows);
+    diag_write_membership(
+        source,
+        &probe_table.key,
+        &point_analysis.points,
+        &collector.decisions,
+        &diag_follows,
+    );
     // The registration was written at the top of this module, as the walks
     // since keep it.
     set_registration_key(ast, &mut parsed.program, &probe_file_v2, &probe_table.key)
@@ -6501,7 +6509,7 @@ struct StatementProbeTransformer<'a> {
 
 impl<'a> StatementProbeTransformer<'a> {
     fn probe(&self, target: &PointTarget) -> Statement<'a> {
-        if self.loop_depth > 0 {
+        if self.loop_depth > 0 && std::env::var_os("SUPERCOV_DIAG_COUNT_DIR").is_none() {
             probe_v2_hit(
                 self.ast,
                 &self.coverage_hit_v2,
@@ -17815,4 +17823,101 @@ export function shapes(n: number): unknown {
             assert!(!wrappable(text), "{text} is not recorded");
         }
     }
+}
+
+/// Diagnostic only (Speed): each point's and decision's innermost function,
+/// written beside the run for the counting runtime.
+fn diag_write_membership(
+    source: &str,
+    key: &str,
+    points: &[CandidatePoint],
+    decisions: &[CandidateDecision],
+    follows: &[[usize; 2]],
+) {
+    let Some(dir) = std::env::var_os("SUPERCOV_DIAG_COUNT_DIR") else {
+        return;
+    };
+    let mut wanted = HashSet::<(usize, usize)>::default();
+    for point in points {
+        wanted.insert((point.line, point.column));
+    }
+    for decision in decisions {
+        wanted.insert((decision.line, decision.column));
+    }
+    let mut offsets = HashMap::<(usize, usize), usize>::default();
+    let (mut line, mut column) = (1usize, 1usize);
+    for (offset, character) in source.char_indices() {
+        if wanted.contains(&(line, column)) {
+            offsets.insert((line, column), offset);
+        }
+        if character == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += character.len_utf16();
+        }
+    }
+    let span = |line: usize, column: usize, text: &str| {
+        offsets
+            .get(&(line, column))
+            .map(|start| (*start, *start + text.len()))
+    };
+    // Functions by start, with their ends.
+    let functions = points
+        .iter()
+        .enumerate()
+        .filter(|(_, point)| point.kind == "function")
+        .filter_map(|(index, point)| {
+            span(point.line, point.column, &point.source).map(|(start, end)| (index, start, end))
+        })
+        .collect::<Vec<_>>();
+    let innermost = |at: usize| {
+        functions
+            .iter()
+            .filter(|(_, start, end)| *start <= at && at < *end)
+            .max_by_key(|(_, start, _)| *start)
+            .map_or(-1i64, |(index, _, _)| *index as i64)
+    };
+    let followers = follows.iter().map(|pair| pair[0]).collect::<HashSet<_>>();
+    let point_function = points
+        .iter()
+        .enumerate()
+        .map(|(index, point)| {
+            if followers.contains(&index) {
+                return -1;
+            }
+            if point.kind == "function" {
+                return index as i64;
+            }
+            span(point.line, point.column, &point.source).map_or(-1, |(start, _)| innermost(start))
+        })
+        .collect::<Vec<_>>();
+    let decision_function = decisions
+        .iter()
+        .map(|decision| {
+            span(decision.line, decision.column, &decision.source)
+                .map_or(-1, |(start, _)| innermost(start))
+        })
+        .collect::<Vec<_>>();
+    let flags = points
+        .iter()
+        .map(|point| {
+            if point.kind != "function" {
+                return 0;
+            }
+            let text = point.source.trim_start();
+            let asynchronous = text.starts_with("async ") || text.starts_with("async(");
+            let head = text.split(['(', '{']).next().unwrap_or("");
+            let generator = head.contains('*');
+            u8::from(asynchronous) | (u8::from(generator) << 1)
+        })
+        .collect::<Vec<_>>();
+    let body = serde_json::json!({
+        "pointFunction": point_function,
+        "decisionFunction": decision_function,
+        "flags": flags,
+    });
+    let dir = std::path::Path::new(&dir).join("membership");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(format!("{key}.json")), body.to_string());
 }

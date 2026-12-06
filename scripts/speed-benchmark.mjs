@@ -465,7 +465,13 @@ for (let round = 1; round <= rounds; round += 1) {
       for (const suite of suites) suiteRun(round, 'plain', suite);
       continue;
     }
-    for (const suite of suites) suiteRun(round, name, suite, path);
+    for (const suite of suites) {
+      // Diagnostic branch only: the counting runtime writes per suite.
+      process.env.SUPERCOV_DIAG_COUNT_DIR = join(logs, `count-${suite.name}-${name}-${round}`);
+      mkdirSync(process.env.SUPERCOV_DIAG_COUNT_DIR, { recursive: true });
+      suiteRun(round, name, suite, path);
+      delete process.env.SUPERCOV_DIAG_COUNT_DIR;
+    }
     const { seconds } = run(project, path, ['merge'], `${round}-${name}-merge`);
     sample(round, name, 'merge', seconds);
   }

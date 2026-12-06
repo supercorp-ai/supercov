@@ -65,50 +65,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - app: bulletproof
-            label: bulletproof
-            node: 22
-            rounds: 3
-            diagnose: 1
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
-          # 170 Playwright tests on one worker, base against new on one runner
-          # (a Supercov without f8f3d872 could not build it, so it measured
-          # new alone until every base had it). Three rounds for the ratio,
-          # and the diagnostic pass on another runner beside it.
-          - app: rallly
-            label: rallly
-            node: 24
-            rounds: 3
-            diagnose: 0
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
-          # The same on a second runner: runners differ, and the ratio with
-          # them, by more than a change of a few seconds moves it.
-          - app: rallly
-            label: rallly-second
-            node: 24
-            rounds: 3
-            diagnose: 0
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
-          # A large Vite app: its Vitest suite and its production build.
-          # Without the profiler: profiled, its unit suite starved the runner
-          # until GitHub stopped it, 280 s into the first round, on three runs
-          # of 2026-12-04. Bulletproof and Rallly still profile.
-          # Without answers: comparing them listed every mutant, file and
-          # record of the run, which outgrew the runner's 16 GB on a run this
-          # large (killed, exit 143, on every run of 2026-12-04). Bulletproof
-          # and Rallly compare theirs.
+          # Diagnostic branch only: the counting runtime, one round.
           - app: excalidraw
             label: excalidraw
             node: 22
-            rounds: 3
+            rounds: 1
             diagnose: 0
             answers: 0
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
+            binaries: new=binaries/supercov-new/supercov
           - app: rallly
-            label: rallly-diagnose
+            label: rallly
             node: 24
             rounds: 1
-            diagnose: 1
+            diagnose: 0
+            answers: 0
             binaries: new=binaries/supercov-new/supercov
     # Rallly's tests reach Postgres and Mailpit where its .env.test says.
     services:

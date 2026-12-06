@@ -2552,6 +2552,143 @@ function probePointName(file, place) {
 function probeDecisionName(file, place) {
   return probePlaceName(file.decisionNames, file.decisionAliases, file.decisionWidths.length, "d", file.key, place);
 }
+// Diagnostic only (Speed): how many probe executions run in a function that
+// every point and both outcomes of every decision of had already recorded in
+// the epoch: what a plain copy switched in once a function is covered could skip.
+let diagCountState;
+function diagCountFs() {
+  try {
+    return globalThis.process && globalThis.process.getBuiltinModule ? globalThis.process.getBuiltinModule("node:fs") : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function diagCountFlush() {
+  const state2 = diagCountState;
+  const fs = diagCountFs();
+  if (!state2 || !fs)
+    return;
+  let thread = 0;
+  try {
+    thread = globalThis.process.getBuiltinModule("node:worker_threads").threadId;
+  } catch {
+  }
+  try {
+    fs.writeFileSync(`${state2.dir}/count-${globalThis.process.pid}-${thread}.json`, JSON.stringify(state2.totals));
+  } catch {
+  }
+}
+function diagCount(file) {
+  const env = globalThis.process && globalThis.process.env;
+  const dir = env && env.SUPERCOV_DIAG_COUNT_DIR;
+  if (!dir || isBrowser)
+    return;
+  const fs = diagCountFs();
+  if (!fs)
+    return;
+  let membership;
+  try {
+    membership = JSON.parse(fs.readFileSync(`${dir}/membership/${file.key}.json`, "utf8"));
+  } catch {
+    if (!diagCountState)
+      diagCountState = { dir, totals: {}, last: 0 };
+    diagCountState.totals.filesWithoutMembership = (diagCountState.totals.filesWithoutMembership || 0) + 1;
+    return;
+  }
+  if (!diagCountState) {
+    diagCountState = { dir, totals: {}, last: 0 };
+    try {
+      globalThis.process.on("exit", diagCountFlush);
+      const timer = setInterval(diagCountFlush, 2e3);
+      if (timer && timer.unref)
+        timer.unref();
+    } catch {
+    }
+  }
+  const totals = diagCountState.totals;
+  const add = (name, amount = 1) => {
+    totals[name] = (totals[name] || 0) + amount;
+  };
+  add("files");
+  const pointFunction = membership.pointFunction;
+  const decisionFunction = membership.decisionFunction;
+  const flags = membership.flags;
+  const size = pointFunction.length;
+  const required = new Uint32Array(size);
+  for (let index = 0; index < size; index += 1)
+    if (pointFunction[index] >= 0)
+      required[pointFunction[index]] += 1;
+  for (let index = 0; index < decisionFunction.length; index += 1)
+    if (decisionFunction[index] >= 0)
+      required[decisionFunction[index]] += 2;
+  const countEpoch = new Float64Array(size);
+  const count = new Uint32Array(size);
+  const coveredEpoch = new Float64Array(size);
+  const outcomeEpoch = new Float64Array(decisionFunction.length * 2);
+  const clock = file.clock;
+  const hitEpochs = file.hitEpochs;
+  const bump = (fn, epoch) => {
+    if (countEpoch[fn] !== epoch) {
+      countEpoch[fn] = epoch;
+      count[fn] = 0;
+    }
+    count[fn] += 1;
+    if (count[fn] >= required[fn])
+      coveredEpoch[fn] = epoch;
+  };
+  const kind = (fn) => (flags[fn] & 1 ? "Async" : flags[fn] & 2 ? "Generator" : "Sync");
+  const hit = file.hit;
+  file.hit = (index) => {
+    const epoch = clock.e;
+    const fn = index < size ? pointFunction[index] : -2;
+    add("hit");
+    if (epoch !== epoch) {
+      add("hitNoEpoch");
+    } else if (fn === -2) {
+      add("hitUntracked");
+    } else if (fn === -1) {
+      add("hitOutsideFunction");
+    } else {
+      const covered = coveredEpoch[fn] === epoch;
+      if (covered)
+        add(`hitCovered${kind(fn)}`);
+      else
+        add(`hitOpen${kind(fn)}`);
+      if (fn === index) {
+        add("calls");
+        if (covered)
+          add(`callsCovered${kind(fn)}`);
+      }
+    }
+    const before = hitEpochs[index];
+    hit(index);
+    if (fn >= 0 && epoch === epoch && before !== epoch && hitEpochs[index] === epoch) {
+      add("firstHits");
+      bump(fn, epoch);
+    }
+  };
+  const end = file.end;
+  file.end = (decision, encoded, outcome) => {
+    const epoch = clock.e;
+    const fn = decision < decisionFunction.length ? decisionFunction[decision] : -1;
+    add("end");
+    if (epoch === epoch && fn >= 0) {
+      if (coveredEpoch[fn] === epoch)
+        add(`endCovered${kind(fn)}`);
+      const slot = decision * 2 + (outcome ? 1 : 0);
+      if (outcomeEpoch[slot] !== epoch && encoded !== 0) {
+        outcomeEpoch[slot] = epoch;
+        bump(fn, epoch);
+      }
+    }
+    end(decision, encoded, outcome);
+  };
+  const now = Date.now();
+  if (now - diagCountState.last > 2e3) {
+    diagCountState.last = now;
+    diagCountFlush();
+  }
+}
 function registerProbeV2(definition) {
   var _a8, _b;
   const pointCount = definition.points;
@@ -2618,6 +2755,7 @@ function registerProbeV2(definition) {
     }
     recordMcdcEndV2(file, decisionIndex, encoded, outcome);
   };
+  diagCount(file);
   if (isBrowser) {
     state.probeV2Clock.fast = true;
     activateProbeV2Key(`browser\0${(_a8 = runtimeGlobal.__SUPERCOV_MCDC_TEST_ID__) != null ? _a8 : testId}\0${(_b = runtimeGlobal.__SUPERCOV_PHASE_ID__) != null ? _b : "unscoped"}`);
