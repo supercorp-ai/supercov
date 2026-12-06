@@ -1599,19 +1599,43 @@ fn generate_output(
             Err(unsupported) => Err(unsupported.0.clone()),
         });
     });
+    let report = std::env::var_os("SUPERCOV_RECONCILE_REPORT_FILE");
     match reconciled {
         Ok(reconciled) => {
+            record_reconcile_outcome(report.as_deref(), file, None);
             let map = crate::js_reconcile::identity_map(source, &reconciled.pieces, file);
             let map = serde_json::from_str(&map.to_json_string()).expect("a source map serializes");
             Ok((reconciled.code, Some(map)))
         }
         Err(crate::js_reconcile::Unsupported(reason)) => {
+            record_reconcile_outcome(report.as_deref(), file, Some(&reason));
             if std::env::var_os("SUPERCOV_RECONCILE_REPORT").is_some() {
                 eprintln!("[supercov] {file}: printed by the code generator: {reason}");
             }
             Ok((generated, map))
         }
     }
+}
+
+/// One line per instrumented file, where `SUPERCOV_RECONCILE_REPORT_FILE`
+/// names a file: `reconciled\t<file>`, or `generator\t<file>\t<reason>` for a
+/// copy the code generator printed. CI sums them over every process a job
+/// runs (`scripts/reconcile-report.mjs`); a line is one append, so processes
+/// writing at once do not interleave. Nothing is recorded where it cannot be.
+fn record_reconcile_outcome(report: Option<&std::ffi::OsStr>, file: &str, reason: Option<&str>) {
+    let Some(report) = report else {
+        return;
+    };
+    let clean = |text: &str| text.replace(['\t', '\n'], " ");
+    let line = match reason {
+        Some(reason) => format!("generator\t{}\t{}\n", clean(file), clean(reason)),
+        None => format!("reconciled\t{}\n", clean(file)),
+    };
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(report)
+        .and_then(|mut out| std::io::Write::write_all(&mut out, line.as_bytes()));
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -13247,6 +13271,93 @@ pub(crate) mod tests {
         }
     }
 
+    /// A route re-export whose handler a request-phase wrapper exports
+    /// instead loses that one specifier and its comma, in either order, and
+    /// keeps the other as the author wrote it (a shorthand specifier is its
+    /// local and its exported name at one place, both the author's).
+    #[test]
+    fn a_route_reexport_loses_the_wrapped_specifier_and_its_comma() {
+        for source in [
+            "export { sharedLoader as loader, extra } from './shared.ts';\n",
+            "export { extra, sharedLoader as loader } from './shared.ts';\n",
+        ] {
+            let (output, _) = reconciled(source, "app/routes/reexport.ts");
+            assert!(
+                output.code.contains("export { extra } from './shared.ts';"),
+                "{source}\n{}",
+                output.code
+            );
+            assert!(
+                output.code.contains("__supercovloaderCoverageOriginal"),
+                "{source}\n{}",
+                output.code
+            );
+        }
+    }
+
+    /// Supercov's code around the author's expressions is printed as the
+    /// generator prints the program: an optional access Supercov spelled out
+    /// keeps its `?.`, and an author's function in an argument slot gets no
+    /// parens of Supercov's (the printer keeps them, as a hint that it is
+    /// called at once). A sequence in such a slot keeps its own, and a type
+    /// Supercov gives a defaulted parameter follows its name. An arrow's
+    /// expression body stays an expression, a directive and a statement the
+    /// author left to automatic semicolons end before Supercov's text, and
+    /// Supercov's text never runs into the author's word before it.
+    #[test]
+    fn supercovs_code_around_the_authors_expressions_is_the_generators_program() {
+        for (file, source) in [
+            (
+                "src/chain.js",
+                "export function g(o) {\n  return o?.a?.b ?? o?.[\"d\"]?.e;\n}\n",
+            ),
+            (
+                "src/assign.js",
+                "export function f(named, x) {\n  named &&= function () { return x; };\n  named ||= (function () { return 1; });\n  named ??= [function () {}, () => x];\n  return named;\n}\n",
+            ),
+            (
+                "src/with.cjs",
+                "function f(a) {\n  with (a) {\n    return () => x;\n  }\n}\nmodule.exports = f;\n",
+            ),
+            (
+                "src/invoked.js",
+                "export const r = (() => 3)?.();\nexport const s = (function () { return 4; })?.();\n",
+            ),
+            (
+                "src/directive.js",
+                "export function d() {\n  'use something'\n}\nexport const e = function () { \"x\" };\n",
+            ),
+            (
+                "src/asi.js",
+                "export function t(o) {\n  let a = () => a\n  a?.()?.length\n  return a\n}\n",
+            ),
+            (
+                "src/delete.js",
+                "export function del(o) {\n  return delete[1]?.r;\n}\n",
+            ),
+            (
+                "src/label.ts",
+                "export function decode<E extends 'utf8' | 'hex' = 'utf8'>(text: string, encoding = 'utf8' as E): string {\n  return encoding === 'hex' ? text.toUpperCase() : text;\n}\n",
+            ),
+            (
+                "src/defaults.ts",
+                "export const run = async (fn: () => Promise<number>, retries = 2): Promise<number> => {\n  let last = 0;\n  while (retries-- > 0) last = await fn();\n  return last;\n};\nexport function pick(client: { id: number } | null, strict = false, label: string = \"x\") {\n  return strict && client ? client.id : label;\n}\n",
+            ),
+            (
+                "src/sequence.js",
+                "export function s(a, b) {\n  a(), b();\n  for (let i = 0, j = 1; i < 2; i++, j++) a(i, j);\n  const v = (a(), b());\n  return v || (a(), b());\n}\n",
+            ),
+        ] {
+            let (output, pieces) = reconciled(source, file);
+            assert_eq!(
+                crate::js_reconcile::authored_text(source, &pieces),
+                source,
+                "{file}\n{}",
+                output.code
+            );
+        }
+    }
+
     /// Shapes the instrumenter has to place probes around: each
     /// instruments (output that does not parse is an error), and a test
     /// file's assertions are counted through every way of importing them.
@@ -18441,6 +18552,40 @@ export function shapes(n: number): unknown {
         assert!(strong_mode(strong_mode_code(Some(true)), || None));
         assert!(strong_mode(strong_mode_code(None), on));
         assert!(!strong_mode(strong_mode_code(None), || None));
+    }
+
+    /// Each instrumented file is one line of the reconcile report, a
+    /// reason's tabs and newlines made spaces; with no report named, or one
+    /// that cannot be opened, nothing is written and nothing fails.
+    #[test]
+    fn the_reconcile_report_has_a_line_per_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "supercov-reconcile-report-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let report = directory.join("report.tsv");
+        record_reconcile_outcome(Some(report.as_os_str()), "src/a.js", None);
+        record_reconcile_outcome(
+            Some(report.as_os_str()),
+            "src/b.ts",
+            Some("a\treason\nsplit"),
+        );
+        record_reconcile_outcome(None, "src/c.js", None);
+        record_reconcile_outcome(
+            Some(directory.join("missing/report.tsv").as_os_str()),
+            "src/d.js",
+            None,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&report).unwrap(),
+            "reconciled\tsrc/a.js\ngenerator\tsrc/b.ts\ta reason split\n"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// `SUPERCOV_STRONG_FILES` names a JSON list of paths; a missing file
