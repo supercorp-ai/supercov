@@ -34441,3 +34441,114 @@ fn metric_picks_the_coverage_kinds_a_run_measures() {
     let summary = project.supercov(&["runs", "latest"]).succeeds();
     assert!(summary.contains("MC/DC      20.00% (1/5)"), "{summary}");
 }
+
+/// A run that left kinds out (`--metric`) has no obligation of them anywhere:
+/// no file or line reads as missing a branch nobody measured, a decision is
+/// named as not measured, and exports leave the kind out where their format
+/// allows. Runs merge kind by kind, naming the runs that left a kind out.
+#[test]
+fn a_run_that_left_kinds_out_has_no_obligation_of_them_anywhere() {
+    let project = Project::cart("metric-obligations");
+    project
+        .supercov(&["--metric", "lines", "--", "node", "--test"])
+        .succeeds();
+    let lines_only = project.latest();
+    for query in [
+        vec!["runs", "latest", "files"],
+        vec!["runs", "latest", "gaps"],
+    ] {
+        let out = project.supercov(&query).succeeds();
+        assert!(
+            out.contains("branch outcomes 0  MC/DC conditions 0"),
+            "{query:?}: {out}"
+        );
+    }
+    let detail = project
+        .supercov(&["runs", "latest", "file", "src/cart.js"])
+        .succeeds();
+    contains_all(
+        &detail,
+        &[
+            "Branch outcomes not taken       0",
+            "MC/DC conditions not shown      0",
+        ],
+    );
+    let decision = project
+        .supercov(&["runs", "latest", "decision", "src/cart.js:13"])
+        .exits(2);
+    assert!(
+        decision.contains(
+            "src/cart.js:13: decisions were not measured in this run; rerun with --metric mcdc"
+        ),
+        "{decision}"
+    );
+    let reports = project.root.join("reports");
+    for (format, absent) in [("lcov", "BRF:"), ("jacoco", "type=\"BRANCH\"")] {
+        let path = reports.join(format);
+        project
+            .supercov(&[
+                "runs",
+                "report",
+                "--format",
+                format,
+                "--output",
+                path.to_str().unwrap(),
+            ])
+            .succeeds();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(absent), "{format}: {text}");
+    }
+    let html = reports.join("html");
+    project
+        .supercov(&[
+            "runs",
+            "report",
+            "--format",
+            "html",
+            "--output",
+            html.to_str().unwrap(),
+        ])
+        .succeeds();
+    let page = std::fs::read_to_string(html.join("index.html")).unwrap();
+    assert!(page.contains("not measured in this run"), "{page}");
+
+    // Branches without MC/DC keep the branches a test missed.
+    project
+        .supercov(&["--metric", "branches", "--", "node", "--test"])
+        .succeeds();
+    let gaps = project.supercov(&["runs", "latest", "gaps"]).succeeds();
+    assert!(
+        gaps.contains("branch outcomes 4  MC/DC conditions 0"),
+        "{gaps}"
+    );
+
+    // Two runs that measured lines alone merge into one that did.
+    project
+        .supercov(&["--metric", "lines", "--", "node", "--test"])
+        .succeeds();
+    let second = project.latest();
+    project
+        .supercov(&["merge", &lines_only, &second])
+        .succeeds();
+    let merged = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(
+        merged.contains("Branches   not measured in this run"),
+        "{merged}"
+    );
+    // With a run of every kind, every kind is measured, and the runs that
+    // left one out are named.
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    let every = project.latest();
+    let merging = project.supercov(&["merge", &lines_only, &every]);
+    merging.succeeds();
+    assert!(
+        merging.stderr().contains(&format!(
+            "branches: measured by 1 of 2 runs; {lines_only} did not (--metric)"
+        )),
+        "{}",
+        merging.stderr()
+    );
+    let merged = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(merged.contains("MC/DC      "), "{merged}");
+    assert!(!merged.contains("not measured in this run"), "{merged}");
+}

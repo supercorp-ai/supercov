@@ -4,7 +4,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdir
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { changedNeeds, comment, input, marker, nativeTarget, needAnnotations, percentage, unpack, verify } from './lib.mjs';
+import { changedNeeds, comment, input, marker, nativeTarget, needAnnotations, percentage, unpack, verify, metricOptions } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const environment = process.env;
@@ -168,8 +168,9 @@ async function main() {
   // The run this step recorded, by the id it writes: another step of the job
   // may be recording a run in the same checkout at the same time.
   const idFile = join(environment.RUNNER_TEMP || tmpdir(), `supercov-run-id-${process.pid}`);
-  console.log(`::group::supercov -- ${command}`);
-  const run = spawnSync(`"${binary}" -- ${command}`, {
+  const metrics = metricOptions(input(environment, 'metric'));
+  console.log(`::group::supercov ${metrics}-- ${command}`);
+  const run = spawnSync(`"${binary}" ${metrics}-- ${command}`, {
     cwd,
     shell: true,
     stdio: 'inherit',
@@ -193,7 +194,8 @@ async function main() {
     const summary = query(binary, cwd, ['runs', recorded]).data;
     outputs['run-id'] = summary.run;
     outputs.lines = percentage(summary.coverage.lines.covered, summary.coverage.lines.total).replace('%', '');
-    outputs.branches = percentage(summary.coverage.branches.covered, summary.coverage.branches.total).replace('%', '');
+    // Empty where the run did not measure branches (`metric`).
+    outputs.branches = (summary.notMeasured ?? []).includes('branches') ? '' : percentage(summary.coverage.branches.covered, summary.coverage.branches.total).replace('%', '');
 
     const minimums = ['lines', 'branches', 'mcdc'].flatMap((metric) => {
       const floor = input(environment, `min-${metric}`);

@@ -4616,6 +4616,7 @@ mod tests {
                 .collect(),
         };
         let measured = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: Vec::new(),
             points: Vec::new(),
@@ -4670,6 +4671,7 @@ mod tests {
         };
         use crate::rust_runtime::{RustProbeEntry, RustProbeObservation as O};
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![DecisionMeta {
                 id: "d".into(),

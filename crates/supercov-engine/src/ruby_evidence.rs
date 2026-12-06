@@ -2752,6 +2752,7 @@ pub(crate) mod tests {
     fn a_snapshot_is_read_against_the_manifest() {
         use crate::coverage_report::{BranchAlternativeMeta, BranchMeta};
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![DecisionMeta {
                 id: "d".into(),

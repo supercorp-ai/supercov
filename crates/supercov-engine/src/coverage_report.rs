@@ -94,6 +94,11 @@ pub struct CoverageManifest {
     /// `~p<key>.<place>` and `~d<key>.<place>` is read back through it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub probe_tables: BTreeMap<String, ProbeTableIds>,
+    /// The coverage kinds the run measured, where `--metric` narrowed them:
+    /// read from the archive's `metrics.json`, never from the manifest's own
+    /// bytes. The analysis leaves every other kind's obligations out.
+    #[serde(skip)]
+    pub metrics: Option<Vec<String>>,
 }
 
 /// A module's point and decision ids, in the order its probes number them.
@@ -3361,11 +3366,21 @@ fn create_coverage_view_with_model(
                 phases.join().unwrap_or_else(crate::threads::rethrow),
             )
         });
-    let (decisions, outcome_branches) = decided?;
-    let branches = branches
+    let (mut decisions, outcome_branches) = decided?;
+    let mut branches = branches
         .into_iter()
         .chain(outcome_branches)
         .collect::<Vec<_>>();
+    // A kind the run did not measure (`--metric`) has no obligation here, so
+    // no line, file or test reads as missing it. A run with branches but no
+    // MC/DC keeps each decision's two outcomes, which are branches above.
+    let set = crate::metric_selection::MetricSet::recorded(manifest.metrics.as_deref());
+    if !set.mcdc {
+        decisions.clear();
+    }
+    if !set.branches {
+        branches.clear();
+    }
     let total_obligations = decisions.len() + points.len() + branches.len();
     let (decisions, points, branches) = if declined.is_empty() {
         (decisions, points, branches)
@@ -4385,7 +4400,15 @@ fn archive_request_from<D>(
             .find(|entry| entry.path == path)
             .expect("a read archive holds its manifest, declaration and model")
     };
-    let manifest = parse_entry::<CoverageManifest>(held("manifest.json"))?;
+    let mut manifest = parse_entry::<CoverageManifest>(held("manifest.json"))?;
+    // The kinds a narrowed run measured (`--metric`); every kind where the
+    // archive names none.
+    if let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.path == crate::evidence_archive::METRICS_ENTRY)
+    {
+        manifest.metrics = Some(parse_entry::<Vec<String>>(entry)?);
+    }
 
     let scoped = parse_scoped_server_records(entries.iter().filter(|entry| {
         entry.path.starts_with("server/")
@@ -5852,6 +5875,7 @@ mod tests {
             })
         };
         let manifest = |scope: Value| CoverageManifest {
+            metrics: None,
             decisions: vec![DecisionMeta {
                 id: "w-decision".into(),
                 file: "w.rs".into(),
@@ -5962,6 +5986,7 @@ mod tests {
             label: None,
         };
         let measured_only = CoverageManifest {
+            metrics: None,
             decisions: vec![],
             points: vec![point("measured", 1)],
             branches: vec![],
@@ -5972,6 +5997,7 @@ mod tests {
             probe_tables: Default::default(),
         };
         let with_declined = CoverageManifest {
+            metrics: None,
             decisions: vec![],
             points: vec![point("measured", 1), point("declined", 2)],
             branches: vec![],
@@ -6036,6 +6062,7 @@ mod tests {
             label: None,
         };
         let manifest = CoverageManifest {
+            metrics: None,
             decisions: vec![],
             points: vec![point("declined")],
             branches: vec![],
@@ -6062,6 +6089,7 @@ mod tests {
     #[test]
     fn report_retains_unexecuted_manifest_conditions() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![DecisionMeta {
                 id: "decision".into(),
@@ -6100,6 +6128,7 @@ mod tests {
             kind: "if".into(),
         };
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![meta("decision", "src/app.js", "left && right")],
             points: vec![],
@@ -6174,6 +6203,7 @@ mod tests {
                 .collect(),
         };
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: vec!["a1".into(), "a2".into(), "a3".into()],
             decisions: vec![],
             points: vec![],
@@ -6195,6 +6225,7 @@ mod tests {
     #[test]
     fn frozen_manifest_ignores_out_of_scope_synthetic_decisions() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![DecisionMeta {
                 id: "application-decision".into(),
@@ -6239,6 +6270,7 @@ mod tests {
             kind: "if".into(),
         };
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![expected],
             points: vec![],
@@ -6268,6 +6300,7 @@ mod tests {
     #[test]
     fn neither_timestamp_nor_explicit_phase_links_award_assertion_credit() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![point("hit", 1)],
@@ -6323,6 +6356,7 @@ mod tests {
             kind: "if".into(),
         };
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![decision.clone()],
             points: vec![point("hit", 1)],
@@ -6471,6 +6505,7 @@ mod tests {
     #[test]
     fn a_run_that_all_passed_has_the_whole_view_as_its_passed_view() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![point("a", 1), point("b", 2), point("unreached", 3)],
@@ -6517,6 +6552,7 @@ mod tests {
     #[test]
     fn a_passed_view_without_silent_tests_is_the_one_built_from_passing_results() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![point("a", 1), point("b", 2), point("unreached", 3)],
@@ -6643,6 +6679,7 @@ mod tests {
     #[test]
     fn verified_view_uses_only_the_terminal_successful_attempt() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![point("failed", 1), point("passed", 2), point("expected", 3)],
@@ -6740,6 +6777,7 @@ mod tests {
     #[test]
     fn a_request_without_its_own_evidence_is_refused() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![point("a", 1)],
@@ -6824,6 +6862,7 @@ mod tests {
         let request = CoverageReportRequest {
             run_id: "run".into(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: vec![],
                 points: vec![point("expected", 1)],
@@ -6854,6 +6893,7 @@ mod tests {
         let request = CoverageReportRequest {
             run_id: "run".into(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: vec![],
                 points: vec![],
@@ -6940,6 +6980,7 @@ mod tests {
     #[test]
     fn archive_analysis_rejects_any_malformed_recognized_jsonl() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![point("background-hit", 1), point("test-hit", 2)],
@@ -7038,6 +7079,7 @@ mod tests {
     #[test]
     fn an_archive_whose_declaration_or_model_does_not_read_is_refused() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![point("known", 1)],
@@ -7098,6 +7140,7 @@ mod tests {
         // torn line is one lost record: the report must still build, count it,
         // and surface it through the corrupt-evidence accounting.
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![],
@@ -7232,6 +7275,7 @@ mod tests {
     #[test]
     fn archive_analysis_rejects_cross_run_evidence() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![],
@@ -7308,6 +7352,7 @@ mod tests {
         }
 
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![],
@@ -7672,6 +7717,7 @@ mod tests {
 
     fn manifest_of(decisions: Vec<DecisionMeta>, branches: Vec<BranchMeta>) -> CoverageManifest {
         CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions,
             points: vec![point("work", 2)],
@@ -8019,6 +8065,7 @@ mod tests {
         assert!(values.hits.is_empty() && values.phase_id.is_none());
         assert_eq!(results[1], plain);
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![point("s", 1)],
@@ -8055,6 +8102,7 @@ mod tests {
     #[test]
     fn a_server_process_s_values_decide_its_mutants_and_an_older_runtime_s_silence_does_not() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![point("s", 1)],
@@ -8148,6 +8196,7 @@ mod tests {
     #[test]
     fn an_archive_whose_server_values_or_mutants_do_not_read_is_refused() {
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![],
             points: vec![point("s", 1)],

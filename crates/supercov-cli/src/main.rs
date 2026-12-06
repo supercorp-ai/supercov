@@ -1347,7 +1347,7 @@ fn coverage_check_command(arguments: &[String]) -> ExitCode {
 
     let result = (|| -> Result<supercov_engine::run_view::Outcome, String> {
         let root = std::env::current_dir().map_err(|error| error.to_string())?;
-        let (run, mut view) =
+        let (run, view) =
             load_run_and_view(&root, selector, (!filter.is_empty()).then_some(&filter))?;
         // A floor on a kind the run left out (`--metric`) has nothing to judge:
         // it is not met and not missed, and the gate says so.
@@ -1375,10 +1375,6 @@ fn coverage_check_command(arguments: &[String]) -> ExitCode {
                 })
             })
             .collect::<Vec<_>>();
-        // Nor is its number shown: it is not the run's.
-        if !set.is_all() {
-            set.clear_view(&mut view);
-        }
         let outcome = if left_out.is_empty() {
             supercov_engine::run_view::check(&view, &floors, per_file)
         } else {
@@ -2262,6 +2258,18 @@ fn run_view_of(
     )?;
     view.stale = comparison.stale;
     view.stale_reasons = comparison.reasons;
+    // The kinds the run left out (`--metric`): nothing to read there, and
+    // named, for a gate to refuse and an export to leave out.
+    let set =
+        supercov_engine::metric_selection::MetricSet::recorded(run.metadata.metrics.as_deref());
+    if !set.is_all() {
+        set.clear_view(&mut view);
+        view.not_measured = set
+            .not_measured()
+            .iter()
+            .map(|metric| metric.name().to_owned())
+            .collect();
+    }
     Ok(view)
 }
 
@@ -3697,8 +3705,23 @@ fn execute_coverage_query(
         } else {
             None
         };
-        query_indexed(&index, report.as_ref(), &request, newer_query)
-            .map_err(|error| error.agent_error())
+        query_indexed(&index, report.as_ref(), &request, newer_query).map_err(|error| {
+            let mut error = error.agent_error();
+            // A run that measured no MC/DC (`--metric`) holds no decision: it
+            // was not measured, which is not the same as no decision there.
+            if error.code == agent_json::ErrorCode::DecisionNotFound
+                && !supercov_engine::metric_selection::MetricSet::recorded(
+                    run.metadata.metrics.as_deref(),
+                )
+                .mcdc
+            {
+                error.message = format!(
+                    "{}: decisions were not measured in this run; rerun with --metric mcdc",
+                    request.selector.as_deref().unwrap_or("decision")
+                );
+            }
+            error
+        })
     })();
     // A line past the end of its file is no line, as it is when asked
     // alone: it fails, the others stand; all failing fails the call.
