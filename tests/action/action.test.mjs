@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { annotation, comment, input, marker, nativeTarget, percentage, ranges, unpack, verify } from '../../action/lib.mjs';
+import { annotation, changedNeeds, comment, input, marker, nativeTarget, needAnnotations, partAnnotation, percentage, ranges, unpack, verify, metricOptions } from '../../action/lib.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`);
@@ -72,6 +72,23 @@ test('lines are grouped, and a percentage is never rounded up', () => {
   assert.equal(percentage(0, 0), 'n/a');
 });
 
+test('the metric input is one kind a line, each a --metric, and anything else is refused before a shell reads it', () => {
+  assert.equal(metricOptions(''), '');
+  assert.equal(metricOptions('lines\n\n  branches \n'), '--metric lines --metric branches ');
+  assert.throws(() => metricOptions('lines; rm -rf /'), /is no coverage kind/);
+  assert.throws(() => metricOptions('lines,branches'), /one kind a line/);
+});
+
+test('a kind the run did not measure reads as not measured, never as a percentage', () => {
+  const body = comment({
+    title: 'Coverage',
+    command: 'npm test',
+    version: '1.0.0',
+    summary: { tests: 3, notMeasured: ['branches', 'mcdc'], coverage: { lines: { covered: 1, total: 2 }, branches: { covered: 0, total: 0 }, coveredConditions: 0, conditions: 0 } },
+  });
+  assert.match(body, /\| 50\.00% \(1 of 2\) \| not measured \| not measured \| 3 \|/);
+});
+
 test('inputs are read as the runner names them', () => {
   assert.equal(input({ 'INPUT_WORKING-DIRECTORY': ' web ' }, 'working-directory', '.'), 'web');
   assert.equal(input({ 'INPUT_WORKING-DIRECTORY': '' }, 'working-directory', '.'), '.');
@@ -100,11 +117,60 @@ test('a server the tests drove has its own section, and a file it measured is no
       },
     ],
   });
-  assert.match(body, /#### Python server\n\n\*\*Changed lines: 75\.00% \(3 of 4\)\*\* covered by a test\./);
-  assert.match(body, /\| `app\/views\.py` \| 12 \|/);
+  // A Supercov that says only which changed lines ran: each one no test ran is an item.
+  assert.match(body, /#### Python server\n\n\*\*1 changed line needs a test\.\*\* 3 of 4 changed lines ran in a test \(75\.00%\)\.\n\n- \[ \] `app\/views\.py:12` not run by any test\n/);
+  assert.match(body, /\*\*Every changed line is tested:\*\* all 2 changed lines ran in a test/);
   // Missing only where no run measured it.
   assert.match(body, /not run by the test command at all: `docs\/notes\.py`\n/);
   assert.doesNotMatch(body, /at all: .*views\.py/);
+});
+
+test('what a test still needs is a checklist, cut at the limit with the command for the rest', () => {
+  const coverage = { lines: { covered: 1, total: 4 }, branches: { covered: 0, total: 2 }, coveredConditions: 0, conditions: 1 };
+  const needs = [
+    { file: 'src/a.js', line: 3, state: 'part', source: 'if (a) {', needs: ['decision never true'] },
+    { file: 'src/a.js', line: 4, state: 'missing', source: 'return 1;', needs: [] },
+    { file: 'src/b.js', line: 9, state: 'missing', needs: ['function not called'] },
+  ];
+  const body = comment({
+    title: 'Coverage',
+    command: 'npm test',
+    version: '4.34.0',
+    summary: { coverage, tests: 1 },
+    patch: { eligible: 4, covered: 2, files: [] },
+    needs,
+    base: '0123456789abcdef',
+    links: (file, start) => `https://example.com/${file}#L${start}`,
+    limit: 2,
+  });
+  assert.match(body, /\*\*3 changed lines need a test\.\*\* 2 of 4 changed lines ran in a test \(50\.00%\)\./);
+  assert.ok(body.includes('- [ ] [`src/a.js:3`](https://example.com/src/a.js#L3) partly run; decision never true: `if (a) {`\n'), body);
+  assert.ok(body.includes('- [ ] [`src/a.js:4`](https://example.com/src/a.js#L4) not run by any test: `return 1;`\n'), body);
+  assert.ok(body.includes('1 more line: `npx supercov runs latest patch --base 0123456789ab` lists every one.'), body);
+  assert.doesNotMatch(body, /src\/b\.js/);
+  const none = comment({ title: 'Coverage', command: 'npm test', version: '4.34.0', summary: { coverage, tests: 1 }, patch: { eligible: 0, covered: 0, files: [] }, needs: [] });
+  assert.match(none, /\*\*Changed lines:\*\* nothing executable changed\./);
+  const many = comment({ title: 'Coverage', command: 'npm test', version: '4.34.0', summary: { coverage, tests: 1 }, patch: { eligible: 30, covered: 0, files: [] }, needs: Array.from({ length: 23 }, (_, line) => ({ file: 'a.js', line, state: 'missing', needs: [] })), limit: 20 });
+  assert.ok(many.includes('3 more lines: `npx supercov runs latest patch --base <base>` lists every one.'), many);
+  assert.match(none, /<a href="https:\/\/supercov\.com\/docs\/github-action">Add it to your repository<\/a><\/sub>\n$/);
+  assert.deepEqual(changedNeeds({ files: [{ file: 'x.js', uncovered: [2] }] }, undefined), [{ file: 'x.js', line: 2, state: 'missing', needs: [] }]);
+  assert.deepEqual(changedNeeds(undefined, undefined), []);
+});
+
+test('lines no test ran are marked as ranges, and a line run in part with what it lacks', () => {
+  const left = [
+    { file: 'a.js', line: 3, state: 'missing', needs: [] },
+    { file: 'a.js', line: 4, state: 'missing', needs: [] },
+    { file: 'a.js', line: 6, state: 'part', needs: ['decision never true', '`x` was never 100%'] },
+    { file: 'b.js', line: 1, state: 'missing', needs: [] },
+  ];
+  assert.deepEqual(needAnnotations(left, (file) => `web/${file}`), [
+    '::warning file=web/a.js,line=3,endLine=4,title=Not covered::Changed lines 3 to 4 not run by any test.',
+    '::warning file=web/a.js,line=6,endLine=6,title=Partly tested::Changed line 6: decision never true; `x` was never 100%25.',
+    '::warning file=web/b.js,line=1,endLine=1,title=Not covered::Changed line 1 not run by any test.',
+  ]);
+  assert.equal(needAnnotations(left, (file) => file, 1).length, 1);
+  assert.equal(partAnnotation('a,b.js', 2, ['a\nb']), '::warning file=a%2Cb.js,line=2,endLine=2,title=Partly tested::Changed line 2: a%0Ab.');
 });
 
 test('an annotation escapes what would end the command', () => {
@@ -216,12 +282,14 @@ test('a pull request is told which changed lines no test ran, in one comment kep
     assert.equal(github.comments.length, 1);
     const body = github.comments[0].body;
     assert.ok(body.startsWith('<!-- supercov-coverage-comment: Coverage -->\n### Coverage\n'), body);
-    assert.match(body, /\*\*Changed lines: 75\.00% \(3 of 4\)\*\* covered by a test\./);
+    assert.match(body, /\*\*2 changed lines need a test\.\*\* 3 of 4 changed lines ran in a test \(75\.00%\)\./);
+    assert.match(body, /- \[ \] \[`src\/price\.js:6`\]\([^)]+#L6\) partly run; decision never true/);
     assert.match(body, /\| Lines \| Branches \| MC\/DC \| Tests \|\n\| --- \| --- \| --- \| --- \|\n\| 83\.33% \(5 of 6\) \| 50\.00% \(1 of 2\) \| [^|]+ \| 2 \|/);
     // The file is named from where the tests ran, and linked from the repository's root at the pull request's commit.
-    assert.ok(body.includes(`| \`src/price.js\` | [7](https://github.com/acme/shop/blob/${change.head}/web/src/price.js#L7) |`), body);
-    assert.match(body, /Measured by <a href="https:\/\/supercov.com">Supercov<\/a> \d+\.\d+\.\d+ running `node --test`\./);
+    assert.ok(body.includes(`- [ ] [\`src/price.js:7\`](https://github.com/acme/shop/blob/${change.head}/web/src/price.js#L7) not run by any test: \`return price / 2;\`\n`), body);
+    assert.match(body, /Measured by <a href="https:\/\/supercov\.com\/docs\/github-action">Supercov<\/a> \d+\.\d+\.\d+ running `node --test` · <a href="https:\/\/supercov\.com\/docs\/github-action">Add it to your repository<\/a>/);
     assert.ok(first.output.includes('::warning file=web/src/price.js,line=7,endLine=7,title=Not covered::Changed line 7 not run by any test.'), first.output);
+    assert.ok(first.output.includes('::warning file=web/src/price.js,line=6,endLine=6,title=Partly tested::Changed line 6: decision never true'), first.output);
     assert.ok(first.summary.startsWith('### Coverage\n'), first.summary);
     assert.match(first.outputs, /^run-id=run_\w+\nlines=83\.33\nbranches=50\.00\nchanged-lines=75\.00\n$/);
     assert.equal(first.path.trim(), dirname(binary));
@@ -277,7 +345,43 @@ test('a token that may not comment leaves the summary and does not fail the step
     const result = await act(change, github.url);
     assert.equal(result.status, 0, result.output);
     assert.match(result.output, /::notice title=Supercov::The coverage comment was not posted/);
-    assert.match(result.summary, /\*\*Changed lines: 75\.00% \(3 of 4\)\*\*/);
+    assert.match(result.summary, /\*\*2 changed lines need a test\.\*\*/);
+  } finally {
+    github.close();
+  }
+});
+
+test('with no command given, the one supercov test finds is measured and named', { skip: !existsSync(binary) && `no binary at ${binary}` }, async () => {
+  const change = project();
+  const github = await api();
+  try {
+    const manifest = join(change.root, 'web/package.json');
+    writeFileSync(manifest, JSON.stringify({ name: 'web', type: 'module', private: true, scripts: { test: 'node --test' } }));
+    const found = await act(change, github.url, { INPUT_COMMAND: '' });
+    assert.equal(found.status, 0, found.output);
+    assert.match(found.output, /\[supercov\] from the test script in package\.json, run with npm/);
+    assert.match(github.comments[0].body, /running `npm test`/);
+
+    // Nothing that says how the tests run: the step fails, saying so.
+    writeFileSync(manifest, JSON.stringify({ name: 'web', type: 'module', private: true }));
+    const nothing = await act(change, github.url, { INPUT_COMMAND: '' });
+    assert.equal(nothing.status, 2, nothing.output);
+    assert.match(nothing.output, /::error title=Supercov::\[supercov\] No test command found here.*Give it with the `command` input\./);
+  } finally {
+    github.close();
+  }
+});
+
+test('a Supercov from before supercov test is not asked to find the command', { skip: process.platform === 'win32' && 'the stand-in is a shell script' }, async () => {
+  const change = project();
+  const github = await api();
+  try {
+    const old = join(temporary('supercov-old-'), 'supercov');
+    writeFileSync(old, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "supercov 4.31.0"; exit 0; fi\nexit 2\n', { mode: 0o755 });
+    const result = await act(change, github.url, { INPUT_COMMAND: '', INPUT_BINARY: old });
+    assert.equal(result.status, 2, result.output);
+    assert.match(result.output, /::error title=Supercov::Supercov 4\.31\.0 cannot find the test command: give it with the `command` input/);
+    assert.equal(github.comments.length, 0);
   } finally {
     github.close();
   }

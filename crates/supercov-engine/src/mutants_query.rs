@@ -1588,6 +1588,7 @@ mod tests {
         let mut report = analyze_coverage_results(&CoverageReportRequest {
             run_id: "run".into(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: Vec::new(),
                 points: vec![

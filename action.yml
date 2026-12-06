@@ -1,13 +1,14 @@
-name: Supercov coverage comment
-description: Run your tests and comment on the pull request which changed lines no test ran. Eight languages, no account, no token, no server.
+name: Supercov Coverage Comment
+description: 'Comment on pull requests with the changed lines no test ran. Any test command: Jest, Vitest, pytest, Go, Rust, JVM, Ruby.'
 author: Supercorp
 branding:
   icon: check-circle
   color: green
 inputs:
   command:
-    description: The test command to measure, such as `npm test`, `pytest` or `cargo test`. One command; put several in a script.
-    required: true
+    description: The test command to measure, such as `npm test`, `pytest` or `cargo test`. One command; put several in a script. Left out, the one `supercov test` finds in the working directory (a package.json test script, Cargo.toml, go.mod, Maven, Gradle, pytest, RSpec, Rails or Rake).
+    required: false
+    default: 
   working-directory:
     description: Where to run it, relative to the repository's root.
     default: .
@@ -32,6 +33,8 @@ inputs:
   min-branches:
     description: Fail when branch coverage of the whole run is below this percentage.
     default: ''
+  metric:
+    description: 'The coverage kinds to measure, one a line (lines, statements, functions, branches, mcdc, or all), each passed as `--metric`. Left out, every kind is measured. A kind the run leaves out reads as not measured in the comment.'
   min-mcdc:
     description: Fail when MC/DC of the whole run is below this percentage.
     default: ''

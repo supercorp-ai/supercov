@@ -595,6 +595,7 @@ mod tests {
             BranchAlternativeMeta, BranchMeta, CoverageManifest, DecisionMeta,
         };
         let manifest = CoverageManifest {
+            metrics: None,
             decisions: vec![DecisionMeta {
                 id: "d".into(),
                 file: "src/gone.rs".into(),

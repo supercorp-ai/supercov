@@ -52,6 +52,8 @@ pub mod javascript_run;
 #[cfg(test)]
 mod js_babel_print;
 pub mod js_compiled_equivalence;
+mod js_copy;
+mod js_edits;
 pub mod js_instrumenter;
 mod js_mutant_links;
 mod js_mutants;
@@ -68,6 +70,7 @@ pub mod jvm_schemata;
 pub mod jvm_strong;
 mod kotlin_grammar;
 pub mod lifecycle;
+pub mod metric_selection;
 pub mod mutant_list;
 pub mod mutants_query;
 pub mod mutation_report;
@@ -139,6 +142,7 @@ pub mod strong_reach;
 pub mod strong_tiers;
 pub mod strong_verdicts;
 pub mod support_reach;
+pub mod test_command_discovery;
 #[cfg(test)]
 mod test_directory;
 pub mod test_kind;

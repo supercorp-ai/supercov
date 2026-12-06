@@ -213,6 +213,7 @@ fn prepare(
         );
     }
     let mut manifest = CoverageManifest {
+        metrics: None,
         unmeasured: Vec::new(),
         decisions: Vec::new(),
         points: Vec::new(),

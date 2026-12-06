@@ -4,7 +4,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdir
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { annotation, comment, input, marker, nativeTarget, percentage, ranges, unpack, verify } from './lib.mjs';
+import { changedNeeds, comment, input, marker, nativeTarget, needAnnotations, percentage, unpack, verify, metricOptions } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const environment = process.env;
@@ -130,8 +130,7 @@ async function post(repository, number, title, body) {
 }
 
 async function main() {
-  const command = input(environment, 'command');
-  if (!command) throw new Error('the `command` input is required: the test command to measure, such as `npm test`');
+  let command = input(environment, 'command');
   const workspace = environment.GITHUB_WORKSPACE || process.cwd();
   const cwd = resolve(workspace, input(environment, 'working-directory', '.'));
   const title = input(environment, 'title', 'Coverage');
@@ -152,11 +151,26 @@ async function main() {
   }
   if (environment.GITHUB_PATH) appendFileSync(environment.GITHUB_PATH, `${dirname(binary)}\n`);
 
+  // No command given: the one `supercov test` finds in the working directory. A Supercov from
+  // before `test` was its command would run the system's `test` program instead, so it is asked
+  // first whether it has the command.
+  if (!command) {
+    const known = spawnSync(binary, ['help', 'test'], { cwd, encoding: 'utf8' });
+    if (known.status !== 0) {
+      throw new Error(`Supercov ${version} cannot find the test command: give it with the \`command\` input, such as \`npm test\``);
+    }
+    const plan = spawnSync(binary, ['test', '--plan'], { cwd, encoding: 'utf8' });
+    if (plan.status !== 0) throw new Error(`${plan.stderr.trim()}\nGive it with the \`command\` input.`);
+    command = plan.stdout.trim();
+    console.log(plan.stderr.trim());
+  }
+
   // The run this step recorded, by the id it writes: another step of the job
   // may be recording a run in the same checkout at the same time.
   const idFile = join(environment.RUNNER_TEMP || tmpdir(), `supercov-run-id-${process.pid}`);
-  console.log(`::group::supercov -- ${command}`);
-  const run = spawnSync(`"${binary}" -- ${command}`, {
+  const metrics = metricOptions(input(environment, 'metric'));
+  console.log(`::group::supercov ${metrics}-- ${command}`);
+  const run = spawnSync(`"${binary}" ${metrics}-- ${command}`, {
     cwd,
     shell: true,
     stdio: 'inherit',
@@ -180,7 +194,8 @@ async function main() {
     const summary = query(binary, cwd, ['runs', recorded]).data;
     outputs['run-id'] = summary.run;
     outputs.lines = percentage(summary.coverage.lines.covered, summary.coverage.lines.total).replace('%', '');
-    outputs.branches = percentage(summary.coverage.branches.covered, summary.coverage.branches.total).replace('%', '');
+    // Empty where the run did not measure branches (`metric`).
+    outputs.branches = (summary.notMeasured ?? []).includes('branches') ? '' : percentage(summary.coverage.branches.covered, summary.coverage.branches.total).replace('%', '');
 
     const minimums = ['lines', 'branches', 'mcdc'].flatMap((metric) => {
       const floor = input(environment, `min-${metric}`);
@@ -198,6 +213,7 @@ async function main() {
     }
 
     let patch;
+    let needs;
     let patchError;
     if (base) {
       if (reachBase(cwd, base)) {
@@ -210,6 +226,7 @@ async function main() {
         }
         if (result.data?.patch) {
           patch = result.data.patch;
+          needs = result.data.needs;
           if (patch.eligible > 0) outputs['changed-lines'] = percentage(patch.covered, patch.eligible).replace('%', '');
           if (result.data.result === 'fail') floors.push(`changed lines ${percentage(patch.covered, patch.eligible)}, below ${floor}%`);
         } else {
@@ -236,25 +253,24 @@ async function main() {
       if (base && patch) {
         try {
           const result = query(binary, cwd, ['runs', companion.id, 'patch', '--base', base]);
-          if (result.data?.patch) server.patch = result.data.patch;
-          else server.patchError = (result.data?.reasons ?? ['the run could not be mapped onto the change']).join('; ');
+          if (result.data?.patch) {
+            server.patch = result.data.patch;
+            server.needs = result.data.needs;
+          } else server.patchError = (result.data?.reasons ?? ['the run could not be mapped onto the change']).join('; ');
         } catch (error) {
           server.patchError = error.message.split('\n')[0];
         }
       }
       servers.push(server);
     }
-    body = comment({ title, command, version, summary, patch, patchError, servers, floors, links });
+    body = comment({ title, command, version, summary, patch, needs, patchError, servers, floors, links, base });
 
     if (patch && input(environment, 'annotate', 'true') === 'true') {
-      let left = 30;
-      for (const file of [patch, ...servers.map((server) => server.patch)].filter(Boolean).flatMap((each) => each.files)) {
-        for (const [start, end] of ranges(file.uncovered)) {
-          if (left === 0) break;
-          left -= 1;
-          console.log(annotation(inRepository(file.file), start, end));
-        }
-      }
+      const left = [
+        ...changedNeeds(patch, needs),
+        ...servers.filter((server) => server.patch).flatMap((server) => changedNeeds(server.patch, server.needs)),
+      ];
+      for (const line of needAnnotations(left, inRepository)) console.log(line);
     }
   }
 

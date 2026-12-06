@@ -2283,6 +2283,28 @@ fn first_files<'a>(files: impl ExactSizeIterator<Item = &'a str>) -> String {
 }
 
 /// Says which files the build left out of the denominator.
+/// The project with what this run's build did not compile taken out. The
+/// denominator is what the compiler built, not what the module tree
+/// resolves: a module behind a `#[cfg]` that is off is resolved, never
+/// compiled, and could never be covered. A Rust Worker's crate counts
+/// though `cargo test` may never compile it: worker-build does, when a test
+/// starts the Worker, and runs that started different Workers have one
+/// denominator. Asked once the tests have run: nextest and rustdoc build for
+/// themselves, and before they did, the target held only what an earlier
+/// build left (a cached target from before a file existed declined it).
+fn without_uncompiled_sources(
+    project: &PreparedRustProject,
+    diagnostics: &mut dyn Write,
+) -> Result<PreparedRustProject, RustTestRunnerError> {
+    let (manifest, declined) =
+        decline_uncompiled_sources(project, &worker_files(project, &project.probes.workers));
+    report_declined(&declined, diagnostics)?;
+    Ok(PreparedRustProject {
+        manifest,
+        ..project.clone()
+    })
+}
+
 fn report_declined(
     declined: &BTreeSet<String>,
     diagnostics: &mut dyn Write,
@@ -2339,19 +2361,6 @@ pub fn run_prepared_rust_tests(
         Vec::new()
     };
     let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
-    // The denominator is what the compiler built, not what the module tree
-    // resolves: a module behind a `#[cfg]` that is off is resolved, never
-    // compiled, and could never be covered. A Rust Worker's crate counts
-    // though `cargo test` may never compile it: worker-build does, when a
-    // test starts the Worker, and runs that started different Workers have
-    // one denominator.
-    let (manifest, declined) =
-        decline_uncompiled_sources(project, &worker_files(project, &project.probes.workers));
-    report_declined(&declined, diagnostics)?;
-    let project = &PreparedRustProject {
-        manifest,
-        ..project.clone()
-    };
     // A signal that reaches the runner alone must not leave the test
     // processes running: on 2026-09-07 an orphaned tokio test spun on two
     // cores for an hour. The guard covers every child spawned below.
@@ -2385,6 +2394,7 @@ pub fn run_prepared_rust_tests(
         );
         let project = &project;
         let artifact_count = outcome.artifact_files.len();
+        let project = &without_uncompiled_sources(project, diagnostics)?;
         let measured = &project.manifest;
         let project = &PreparedRustProject {
             manifest: settle_cfg_gates(project, &evidence_root, diagnostics)?,
@@ -2767,6 +2777,7 @@ pub fn run_prepared_rust_tests(
     } else {
         Vec::new()
     };
+    let project = &without_uncompiled_sources(project, diagnostics)?;
     // Only observed runners may be declared. A run with no tests at all keeps
     // the libtest declaration, as it always has.
     let measured = &project.manifest;
@@ -4616,6 +4627,7 @@ mod tests {
                 .collect(),
         };
         let measured = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: Vec::new(),
             points: Vec::new(),
@@ -4670,6 +4682,7 @@ mod tests {
         };
         use crate::rust_runtime::{RustProbeEntry, RustProbeObservation as O};
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: vec![DecisionMeta {
                 id: "d".into(),

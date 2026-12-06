@@ -52,6 +52,7 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "jest.config.mjs",
     "jestReporter.mjs",
     "jestRuntime.cjs",
+    "jestTransform.cjs",
     "launchSupervisor.mjs",
     "mocha.mjs",
     "nodeAssert.mjs",
@@ -148,13 +149,9 @@ fn counted(counter: &AtomicU64) -> u64 {
 /// The error a test injects in place of instrumenting a file: a broken
 /// invariant of Supercov's own, which stops the run.
 fn injected_instrumentation_error<T>() -> Result<T, crate::js_instrumenter::CandidateError> {
-    Err(
-        crate::js_instrumenter::CandidateError::CommentPreservation {
-            expected: 0,
-            actual: 0,
-            detail: "injected".into(),
-        },
-    )
+    Err(crate::js_instrumenter::CandidateError::UnknownSourceType(
+        "injected".into(),
+    ))
 }
 
 fn timed<T>(counter: &AtomicU64, operation: impl FnOnce() -> T) -> T {
@@ -1123,6 +1120,65 @@ fn edit_mappings(map: &mut Option<serde_json::Value>, edit: impl FnOnce(&str) ->
     }
 }
 
+/// Every `from` in the copy written `to`, the map's later positions on each
+/// such line moved by the difference: the helpers share their line with the
+/// author's first code, which kept its columns only while the text before it
+/// kept its length.
+fn replace_keeping_map(output: &mut crate::js_instrumenter::CandidateOutput, from: &str, to: &str) {
+    let delta = to.encode_utf16().count() as i64 - from.encode_utf16().count() as i64;
+    // Per line of the copy, each replacement's column, in UTF-16 units.
+    let mut moves: Vec<(u32, u32)> = Vec::new();
+    for (line, text) in output.code.split('\n').enumerate() {
+        let mut column = 0;
+        let mut rest = text;
+        while let Some(at) = rest.find(from) {
+            column += rest[..at].encode_utf16().count() as u32;
+            moves.push((line as u32, column));
+            column += from.encode_utf16().count() as u32;
+            rest = &rest[at + from.len()..];
+        }
+    }
+    output.code = output.code.replace(from, to);
+    let map = output
+        .map
+        .as_ref()
+        .expect("the instrumenter maps every file it writes");
+    let parsed = oxc_sourcemap::SourceMap::from_json_string(&map.to_string())
+        .expect("the instrumenter's map parses");
+    let tokens = parsed
+        .get_tokens()
+        .map(|token| {
+            let (line, column) = (token.get_dst_line(), token.get_dst_col());
+            let before = moves
+                .iter()
+                .filter(|(at_line, at)| *at_line == line && *at < column)
+                .count() as i64;
+            oxc_sourcemap::Token::new(
+                line,
+                (column as i64 + before * delta) as u32,
+                token.get_src_line(),
+                token.get_src_col(),
+                token.get_source_id(),
+                token.get_name_id(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let moved = oxc_sourcemap::SourceMap::new(
+        parsed.get_file().cloned(),
+        parsed.get_names().cloned().collect(),
+        parsed.get_source_root().map(str::to_string),
+        parsed.get_sources().cloned().collect(),
+        parsed
+            .get_source_contents()
+            .map(|content| content.cloned())
+            .collect(),
+        tokens.into_boxed_slice(),
+        None,
+    );
+    output.map =
+        Some(serde_json::from_str(&moved.to_json_string()).expect("a source map serializes"));
+}
+
 /// Sprockets reads a file's `//= require` and `//= link` directives only from
 /// the comments it opens with, and stops at the first line of code. The
 /// runtime and its bindings went above them, so a Rails app's
@@ -1221,15 +1277,20 @@ fn compact_runtime(runtime_source: &str) -> String {
 /// <global>.mcdcBegin`, or, in TypeScript, `<name>: typeof import("…")
 /// .mcdcBegin = <global>.mcdcBegin`. With `typed` false, only the first.
 fn helper_declaration(code: &str, name: &str, global: &str, typed: bool) -> Option<usize> {
-    let value = format!("= {global}.mcdcBegin");
+    // Spaced as the code generator prints it or as the copy of the author's
+    // text inserts it, on one line: `h = g.mcdcBegin` or `h=g.mcdcBegin`.
+    let value = format!("={global}.mcdcBegin");
+    let unspaced = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
     let mut from = 0;
     while let Some(found) = code[from..].find(name) {
         let at = from + found;
         let rest = &code[at + name.len()..];
-        let declared = rest.split([',', ';', '\n']).next().unwrap_or_default();
-        if declared.trim() == value
-            || (typed && declared.starts_with(": ") && declared.trim_end().ends_with(&value))
-        {
+        let declared = unspaced(rest.split([',', ';', '\n']).next().unwrap_or_default());
+        if declared == value || (typed && declared.starts_with(':') && declared.ends_with(&value)) {
             return Some(at);
         }
         from = at + name.len();
@@ -1330,11 +1391,24 @@ fn is_es_module(path: &Path, code: &str) -> bool {
     match path.extension().and_then(|value| value.to_str()) {
         Some("mjs" | "mts") => true,
         Some("cjs" | "cts") => false,
-        // The code as the instrumenter printed it, which spaces every
-        // `import` and `export` the same way.
-        _ => code.lines().any(|line| {
+        // A statement that starts with an `import` or `export` declaration,
+        // at a line's start or after Supercov's statements inserted before
+        // the author's first (`var h=g.mcdcBegin;import{one}from"./one"`),
+        // spaced as the author wrote it or not. `import(` and `import.meta`
+        // are expressions.
+        _ => code.lines().flat_map(|line| line.split(';')).any(|line| {
             let line = line.trim_start();
-            line.starts_with("import ") || line.starts_with("export ")
+            ["import", "export"].iter().any(|keyword| {
+                line.strip_prefix(keyword).is_some_and(|rest| {
+                    rest.chars().next().is_some_and(|next| {
+                        !(next.is_alphanumeric()
+                            || next == '_'
+                            || next == '$'
+                            || next == '('
+                            || next == '.')
+                    })
+                })
+            })
         }),
     }
 }
@@ -1987,9 +2061,11 @@ fn instrument_source(
         .code
         .contains(crate::js_instrumenter::RUNTIME_TYPES_MODULE)
     {
-        output.code = output.code.replace(
+        let specifier = runtime_specifier(relative, "runtime.mjs");
+        replace_keeping_map(
+            &mut output,
             crate::js_instrumenter::RUNTIME_TYPES_MODULE,
-            &runtime_specifier(relative, "runtime.mjs"),
+            &specifier,
         );
     }
     // Host processes need the settings-aware loader first; browser pages
@@ -2684,6 +2760,67 @@ mod tests {
         assert_eq!(untouched.code, before);
     }
 
+    /// The helpers' type specifier written longer moves the map with it: the
+    /// author's first code shares their line and still maps to its own place.
+    #[test]
+    fn a_longer_helper_type_specifier_moves_the_authors_columns_with_it() {
+        let source = "export const a = 1;\n";
+        let mut output =
+            crate::js_instrumenter::instrument_direct_candidate(source, "src/a.ts").unwrap();
+        let from = crate::js_instrumenter::RUNTIME_TYPES_MODULE;
+        assert!(output.code.matches(from).count() >= 1, "{}", output.code);
+        replace_keeping_map(&mut output, from, "../.supercov/node_modules/runtime.mjs");
+        assert!(!output.code.contains(from));
+        let map =
+            oxc_sourcemap::SourceMap::from_json_string(&output.map.as_ref().unwrap().to_string())
+                .unwrap();
+        let (line, text) = output
+            .code
+            .split('\n')
+            .enumerate()
+            .find(|(_, text)| text.contains("export const a"))
+            .unwrap();
+        let column = text[..text.find("export const a").unwrap()]
+            .encode_utf16()
+            .count() as u32;
+        assert!(
+            map.get_tokens()
+                .any(|token| token.get_dst_line() == line as u32
+                    && token.get_dst_col() == column
+                    && token.get_src_line() == 0
+                    && token.get_src_col() == 0),
+            "{}",
+            output.code
+        );
+    }
+
+    /// Module syntax at a line's start, spaced or not, makes a module; an
+    /// `import(...)` call or `import.meta` does not.
+    #[test]
+    fn a_module_is_told_by_its_declarations_however_spaced() {
+        let path = Path::new("src/a.js");
+        for module in [
+            "import x from 'y';\n",
+            "import{h as h1}from\"r\";const a = 1;\n",
+            "  export const a = 1;\n",
+            "export{a};\n",
+            "import\"./side.js\";\n",
+            "export*from\"./b.js\";\n",
+            "var h_1=globalThis.__supercovRuntime.mcdcBegin;import{one}from\"./one.mjs\"\n",
+        ] {
+            assert!(is_es_module(path, module), "{module}");
+        }
+        for script in [
+            "import('./lazy.js');\n",
+            "const url = import.meta.url;\n",
+            "importer();\nexported = 1;\n",
+        ] {
+            assert!(!is_es_module(path, script), "{script}");
+        }
+        assert!(is_es_module(Path::new("a.mjs"), ""));
+        assert!(!is_es_module(Path::new("a.cjs"), "export const a = 1;"));
+    }
+
     // A TypeScript file's helpers are declared with their types.
     #[test]
     fn a_helper_declaration_is_found_with_or_without_its_type() {
@@ -2691,6 +2828,15 @@ mod tests {
         let untyped =
             "var x = 1;\nvar h_1 = globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin, c_1 = 2;";
         assert_eq!(helper_declaration(untyped, "h_1", global, false), Some(15));
+        // As the copy of the author's text inserts it: on one line, unspaced.
+        let inserted =
+            "var h_1=globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin,c_1=2;const a = 1;";
+        assert_eq!(helper_declaration(inserted, "h_1", global, false), Some(4));
+        let typed_inserted = "var h_1:typeof import(\"./r.mjs\").mcdcBegin=globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin;";
+        assert_eq!(
+            helper_declaration(typed_inserted, "h_1", global, true),
+            Some(4)
+        );
         let typed = "var h_1: typeof import(\"./r.mjs\").mcdcBegin = globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin, c_1 = 2;";
         assert_eq!(helper_declaration(typed, "h_1", global, true), Some(4));
         assert_eq!(helper_declaration(typed, "h_1", global, false), None);
@@ -3969,7 +4115,11 @@ mod tests {
             "app/checked.mjs",
             "web/lib/util.mjs",
         ] {
-            assert!(shared(file), "{file}");
+            assert!(
+                shared(file),
+                "{file}\n{}",
+                fs::read_to_string(workspace.join(file)).unwrap()
+            );
         }
         for file in [
             "app/legacy.cjs",

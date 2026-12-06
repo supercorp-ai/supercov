@@ -55,22 +55,58 @@ export function percentage(covered, total) {
 }
 
 const count = (covered, total) => `${percentage(covered, total)} (${covered} of ${total})`;
+/// A kind the run left out (`--metric`) has no number: not measured.
+const measuredCount = (summary, kind, covered, total) =>
+  (summary.notMeasured ?? []).includes(kind) ? 'not measured' : count(covered, total);
+
+/// The `metric` input, one coverage kind a line, as the `--metric` options of
+/// the measured run. A line that is no plain name is refused here, before a
+/// shell reads it; the CLI refuses a name that is no kind.
+export function metricOptions(value) {
+  const names = value.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+  for (const name of names) {
+    if (!/^[a-z]+$/.test(name)) throw new Error(`metric: ${JSON.stringify(name)} is no coverage kind; give one kind a line, such as lines or branches`);
+  }
+  return names.map((name) => `--metric ${name} `).join('');
+}
 
 /// The hidden first line that lets a later run find its own comment.
 export const marker = (title) => `<!-- supercov-coverage-comment: ${title} -->`;
 
 const inline = (text) => `\`${String(text).replaceAll('`', '')}\``;
 
+/// Where the comment's reader learns what wrote it, and how to add it to their own repository.
+export const HOME = 'https://supercov.com/docs/github-action';
+
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+/// What a test still needs on each changed line: what `supercov runs <id> patch --json` says as
+/// `needs`, or, from a Supercov that says only which changed lines ran, each one no test ran.
+export function changedNeeds(patch, needs) {
+  if (needs) return needs;
+  return (patch?.files ?? []).flatMap((file) => file.uncovered.map((line) => ({ file: file.file, line, state: 'missing', needs: [] })));
+}
+
+/// One item of the checklist: where, what is left there, and the line itself.
+function needItem(need, links) {
+  const where = `${need.file}:${need.line}`;
+  const address = links?.(need.file, need.line, need.line);
+  const label = address ? `[${inline(where)}](${address})` : inline(where);
+  const what = need.state === 'missing' ? ['not run by any test', ...need.needs] : ['partly run', ...need.needs];
+  const source = need.source ? `: ${inline(need.source)}` : '';
+  return `- [ ] ${label} ${what.join('; ')}${source}`;
+}
+
 /// The comment, which is also the job summary.
 ///
 /// `links` turns a file and a range into an address, or is absent where there is no commit to
-/// point at.
-export function comment({ title, command, version, failed, summary, patch, patchError, servers = [], floors = [], links, limit = 20 }) {
+/// point at. `base` is the commit the change is measured from, for the command that lists the rest.
+export function comment({ title, command, version, failed, summary, patch, needs, patchError, servers = [], floors = [], links, base, limit = 20 }) {
   const lines = [marker(title), `### ${title}`, ''];
   if (failed !== undefined) {
     lines.push(`The test command ${inline(command)} failed (exit ${failed}), so there is no coverage to report for this commit.`);
   } else {
-    measured(lines, { summary, patch, patchError, links, limit });
+    measured(lines, { summary, patch, needs, patchError, links, base, limit });
     // A file is not run at all only where no run measured it: the browser
     // run does not measure the server its tests drove, which has a run of
     // its own.
@@ -83,52 +119,70 @@ export function comment({ title, command, version, failed, summary, patch, patch
     }
     for (const server of servers) {
       lines.push('', `#### ${server.language} server`, '');
-      measured(lines, { ...server, links, limit });
+      measured(lines, { ...server, links, base, limit });
     }
     for (const floor of floors) lines.push('', `**Below the floor:** ${floor}`);
   }
-  lines.push('', `<sub>Measured by <a href="https://supercov.com">Supercov</a> ${version} running ${inline(command)}.</sub>`);
+  lines.push('', `<sub>Measured by <a href="${HOME}">Supercov</a> ${version} running ${inline(command)} · <a href="${HOME}">Add it to your repository</a></sub>`);
   return `${lines.join('\n')}\n`;
 }
 
-/// One run's changed lines, totals and the changed files with lines no test ran.
-function measured(lines, { summary, patch, patchError, links, limit }) {
+/// One run's changed lines: how many need a test and the checklist of them, then the run's totals.
+function measured(lines, { summary, patch, needs, patchError, links, base, limit }) {
   const coverage = summary.coverage;
   if (patch) {
-    lines.push(
-      patch.eligible === 0
-        ? '**Changed lines:** nothing executable changed.'
-        : `**Changed lines: ${count(patch.covered, patch.eligible)}** covered by a test.`,
-      '',
-    );
+    const left = changedNeeds(patch, needs);
+    if (patch.eligible === 0) {
+      lines.push('**Changed lines:** nothing executable changed.');
+    } else if (left.length === 0) {
+      lines.push(`**Every changed line is tested:** all ${plural(patch.eligible, 'changed line', 'changed lines')} ran in a test, every branch and condition on them included.`);
+    } else {
+      lines.push(
+        `**${plural(left.length, 'changed line needs a test', 'changed lines need a test')}.** ${patch.covered} of ${patch.eligible} changed lines ran in a test (${percentage(patch.covered, patch.eligible)}).`,
+        '',
+      );
+      for (const need of left.slice(0, limit)) lines.push(needItem(need, links));
+      if (left.length > limit) {
+        const rest = `npx supercov runs latest patch --base ${base ? base.slice(0, 12) : '<base>'}`;
+        lines.push('', `${plural(left.length - limit, 'more line', 'more lines')}: ${inline(rest)} lists every one.`);
+      }
+    }
+    lines.push('');
   } else if (patchError) {
     lines.push(`Changed lines could not be read: ${patchError}`, '');
   }
   lines.push('| Lines | Branches | MC/DC | Tests |', '| --- | --- | --- | --- |');
   lines.push(
-    `| ${count(coverage.lines.covered, coverage.lines.total)} | ${count(coverage.branches.covered, coverage.branches.total)} | ${count(coverage.coveredConditions, coverage.conditions)} | ${summary.tests} |`,
+    `| ${count(coverage.lines.covered, coverage.lines.total)} | ${measuredCount(summary, 'branches', coverage.branches.covered, coverage.branches.total)} | ${measuredCount(summary, 'mcdc', coverage.coveredConditions, coverage.conditions)} | ${summary.tests} |`,
   );
-  const uncovered = (patch?.files ?? []).filter((file) => file.uncovered.length > 0);
-  if (uncovered.length > 0) {
-    lines.push('', '| Changed file | Lines no test ran |', '| --- | --- |');
-    for (const file of uncovered.slice(0, limit)) {
-      const cells = ranges(file.uncovered).map(([start, end]) => {
-        const label = start === end ? `${start}` : `${start}-${end}`;
-        const address = links?.(file.file, start, end);
-        return address ? `[${label}](${address})` : label;
-      });
-      lines.push(`| ${inline(file.file)} | ${cells.join(', ')} |`);
-    }
-    if (uncovered.length > limit) lines.push('', `${uncovered.length - limit} more files have changed lines no test ran.`);
-  }
 }
+
+const property = (value) =>
+  value.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A').replaceAll(':', '%3A').replaceAll(',', '%2C');
+const message = (value) => value.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
 
 /// A workflow command that marks lines in the pull request's diff.
 export function annotation(file, start, end) {
-  const property = (value) =>
-    value.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A').replaceAll(':', '%3A').replaceAll(',', '%2C');
   const where = start === end ? `line ${start}` : `lines ${start} to ${end}`;
   return `::warning file=${property(file)},line=${start},endLine=${end},title=Not covered::Changed ${where} not run by any test.`;
+}
+
+/// A changed line a test ran without all of it, marked with what is left.
+export function partAnnotation(file, line, needs) {
+  return `::warning file=${property(file)},line=${line},endLine=${line},title=Partly tested::Changed line ${line}: ${message(needs.join('; '))}.`;
+}
+
+/// The annotations for what a test still needs: adjacent lines no test ran as one range, and each
+/// line a test ran part of on its own, at most `limit` of them.
+export function needAnnotations(left, inRepository, limit = 30) {
+  const out = [];
+  const byFile = Map.groupBy(left, (need) => need.file);
+  for (const [file, needs] of byFile) {
+    const missing = needs.filter((need) => need.state === 'missing').map((need) => need.line);
+    for (const [start, end] of ranges(missing)) out.push(annotation(inRepository(file), start, end));
+    for (const need of needs.filter((each) => each.state !== 'missing')) out.push(partAnnotation(inRepository(file), need.line, need.needs));
+  }
+  return out.slice(0, limit);
 }
 
 /// An input as the runner passes it: `INPUT_` and the name in capitals.

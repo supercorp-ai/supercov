@@ -178,7 +178,8 @@ npx supercov mutants -- npm test
 
 `supercov mutants` measures the command with the probes that record the values
 its mutants' verdicts read (`SUPERCOV_MUTANTS=1`), lists the mutants, and runs
-the strong pass. Without `--` it uses the latest run's command. The pass's
+the strong pass. Without `--` it uses the latest run's command, and with no
+run, the command `supercov test` finds. The pass's
 summary gives the mutation score, every verdict counted, and ends with the
 mutants the tests let survive.
 

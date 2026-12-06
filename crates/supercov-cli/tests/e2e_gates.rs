@@ -95,6 +95,7 @@ gates! {
     rust_embedded_runtime => "scripts/rust-embedded-runtime-integration.mjs",
     rust_direct_vitest => "scripts/rust-direct-vitest-integration.mjs",
     rust_direct_jest => "scripts/rust-direct-jest-integration.mjs",
+    jest_transformers => "scripts/jest-transformers-integration.mjs",
     rust_direct_playwright => "scripts/rust-direct-playwright-integration.mjs",
     rust_custom_browser_playwright => "scripts/rust-custom-browser-playwright-integration.mjs",
     rust_classic_browser => "scripts/rust-classic-browser-integration.mjs",

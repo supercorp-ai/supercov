@@ -159,7 +159,7 @@ fn printed(out: &mut dyn Write, lines: &str) -> ExitCode {
 
 /// Each file's detail as `runs <id> file <path> --json` gives its data, for
 /// every file, from the run read once.
-fn file_details(
+pub(crate) fn file_details(
     root: &std::path::Path,
     run: &str,
     files: &[String],

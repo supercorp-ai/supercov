@@ -6,7 +6,7 @@
 //! transport, and attribution behavior are defined by Supercov's frozen contracts.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use oxc_allocator::{Allocator, CloneIn, TakeIn};
@@ -15,11 +15,11 @@ use oxc_ast::{
     ast::{
         Argument, ArrayExpressionElement, ArrowFunctionExpression, AssignmentExpression,
         AssignmentPattern, AssignmentTarget, BindingPattern, CallExpression, CatchClause,
-        ChainElement, ChainExpression, Class, Comment, ComputedMemberExpression,
-        ConditionalExpression, Declaration, DoWhileStatement, ExportDefaultDeclarationKind,
-        Expression, ExpressionStatement, ForInStatement, ForOfStatement, ForStatement,
-        ForStatementLeft, FormalParameter, FormalParameterKind, FormalParameters, Function,
-        FunctionBody, IfStatement, ImportDeclarationSpecifier, ImportOrExportKind, JSXExpression,
+        ChainElement, ChainExpression, Class, ComputedMemberExpression, ConditionalExpression,
+        Declaration, DoWhileStatement, ExportDefaultDeclarationKind, Expression,
+        ExpressionStatement, ForInStatement, ForOfStatement, ForStatement, ForStatementLeft,
+        FormalParameter, FormalParameterKind, FormalParameters, Function, FunctionBody,
+        IfStatement, ImportDeclarationSpecifier, ImportOrExportKind, JSXExpression,
         JSXExpressionContainer, LogicalExpression, NewExpression, PrivateFieldExpression, Program,
         PropertyKey, PropertyKind, Statement, StaticMemberExpression, SwitchStatement,
         TSGlobalDeclaration, TSModuleDeclaration, TryStatement, VariableDeclaration,
@@ -27,7 +27,7 @@ use oxc_ast::{
     },
 };
 use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
-use oxc_codegen::{Codegen, CodegenOptions};
+use oxc_codegen::Codegen;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, GetSpanMut, SourceType, Span};
@@ -584,733 +584,7 @@ fn repeated_places(ids: &[String]) -> Vec<usize> {
     repeated
 }
 
-fn restore_comment_text(
-    program: &Program<'_>,
-    generated: &str,
-    map: oxc_sourcemap::SourceMap,
-) -> Result<(String, oxc_sourcemap::SourceMap), CandidateError> {
-    if program.comments.is_empty() {
-        return Ok((generated.to_string(), map));
-    }
-    let allocator = Allocator::default();
-    // A fault prints text that does not parse, as a printer bug would.
-    let printed = crate::fault::or("reprinted-parse", || "(", || generated);
-    let reparsed = Parser::new(&allocator, printed, program.source_type).parse();
-    if !reparsed.errors.is_empty() {
-        return Err(CandidateError::Parse(
-            reparsed
-                .errors
-                .into_iter()
-                .map(|error| error.to_string())
-                .collect(),
-        ));
-    }
-    let mut matched = vec![false; program.comments.len()];
-    let mut original_index = 0;
-    let mut edits = Vec::<(usize, usize, String)>::new();
-    for emitted in &reparsed.program.comments {
-        let emitted_text = emitted.span.source_text(generated);
-        let same = |index: usize| {
-            let original = &program.comments[index];
-            original.kind == emitted.kind
-                && equal_ignoring_whitespace(
-                    original.span.source_text(program.source_text),
-                    emitted_text,
-                )
-        };
-        // Comments come out in source order, with one exception: the printer
-        // writes a `@__NO_SIDE_EFFECTS__` annotation after the documentation
-        // comment it stood before. Looking only forward gave up there, and
-        // zod's `v4/core/api.ts` could not be instrumented at all. A comment
-        // the forward scan stepped over is still waiting behind it.
-        let index = match (original_index..program.comments.len()).find(|index| same(*index)) {
-            Some(index) => {
-                original_index = index + 1;
-                index
-            }
-            None => match (0..original_index).find(|index| !matched[*index] && same(*index)) {
-                Some(index) => index,
-                // The counts are usually equal here, so reporting them alone
-                // says the opposite of what happened: nothing was dropped, one
-                // comment was not recognised. Name it.
-                None => {
-                    return Err(CandidateError::CommentPreservation {
-                        expected: program.comments.len(),
-                        actual: reparsed.program.comments.len(),
-                        detail: format!(
-                            "no source comment matches the generated comment {emitted_text:?}                          (matched {} before it)",
-                            edits.len()
-                        ),
-                    });
-                }
-            },
-        };
-        let original = &program.comments[index];
-        matched[index] = true;
-        edits.push((
-            emitted.span.start as usize,
-            emitted.span.end as usize,
-            original.span.source_text(program.source_text).to_string(),
-        ));
-    }
-
-    let source_lines = Utf16LineIndex::new(program.source_text);
-    let generated_lines = Utf16LineIndex::new(generated);
-    let mut mappings = map
-        .get_tokens()
-        .filter_map(|token| {
-            token.get_source_id()?;
-            Some((
-                source_lines
-                    .byte_offset(token.get_src_line() as usize, token.get_src_col() as usize),
-                generated_lines
-                    .byte_offset(token.get_dst_line() as usize, token.get_dst_col() as usize),
-            ))
-        })
-        .collect::<Vec<_>>();
-    mappings.sort_unstable_by_key(|(source, destination)| (*source, *destination));
-    let statements = statement_spans(&reparsed.program);
-    // The file has comments here, so this runs at least once.
-    program
-        .comments
-        .iter()
-        .enumerate()
-        .for_each(|(index, original)| {
-            if matched[index] {
-                return;
-            }
-            let anchor = if original.attached_to > 0 {
-                original.attached_to as usize
-            } else {
-                original.span.end as usize
-            };
-            let mapping_index = mappings.partition_point(|(source, _)| *source < anchor);
-            let mapped = mappings
-                .get(mapping_index)
-                .map_or(generated.len(), |(_, destination)| *destination);
-            let (destination, text) = place_restored_comment(
-                generated,
-                &statements,
-                mapped,
-                original,
-                original.span.source_text(program.source_text),
-            );
-            edits.push((destination, destination, text));
-        });
-    edits.sort_by_key(|(start, end, _)| (*start, *end));
-    let restored_len = edits
-        .iter()
-        .fold(generated.len(), |length, (start, end, text)| {
-            length + text.len() - (end - start)
-        });
-    let mut restored = String::with_capacity(restored_len);
-    let mut cursor = 0;
-    // Each comment, kept by the printer or not, is one edit, and there are
-    // comments: a program with none returned above.
-    edits.iter().try_for_each(|(start, end, replacement)| {
-        if *start < cursor {
-            return Err(CandidateError::CommentPreservation {
-                expected: program.comments.len(),
-                actual: reparsed.program.comments.len(),
-                detail: format!(
-                    "restored comments overlap: {replacement:?} would be placed at byte {start},                      behind byte {cursor} already written"
-                ),
-            });
-        }
-        restored.push_str(&generated[cursor..*start]);
-        restored.push_str(replacement);
-        cursor = *end;
-        Ok(())
-    })?;
-    restored.push_str(&generated[cursor..]);
-    let map = shift_source_map(map, generated, &restored, &edits);
-    Ok((restored, map))
-}
-
-/// Every statement span in a program, so a restored comment can be anchored
-/// to a statement boundary.
-fn statement_spans(program: &Program<'_>) -> Vec<Span> {
-    struct Spans(Vec<Span>);
-    impl<'a> Visit<'a> for Spans {
-        fn visit_statement(&mut self, statement: &Statement<'a>) {
-            self.0.push(statement.span());
-            walk::walk_statement(self, statement);
-        }
-    }
-    let mut spans = Spans(Vec::new());
-    spans.visit_program(program);
-    spans.0
-}
-
-/// Where a comment the generator dropped goes back in, and with what
-/// whitespace around it.
-///
-/// The mapped position is only a hint: it is where the node the comment was
-/// attached to landed, and that can be mid-line. A comment that carries a
-/// line break must not be dropped there. After `return`, `throw`, `break`,
-/// `continue` or `yield` the break lets automatic semicolon insertion end the
-/// statement early -- `return` + newline + JSX parsed as `return;` with the
-/// JSX unreachable, and the bundler then removed the whole tree, so a React
-/// component rendered nothing under measurement while passing plainly. A `//`
-/// comment inserted before more code on the same line comments that code out.
-/// Such a comment moves to the start of the innermost statement containing
-/// the position, where a line break is always inert. A single-line block
-/// comment is inert wherever it sits, so mid-line it stays inline.
-fn place_restored_comment(
-    generated: &str,
-    statements: &[Span],
-    mapped: usize,
-    comment: &Comment,
-    text: &str,
-) -> (usize, String) {
-    let line_prefix = |offset: usize| generated[..offset].rsplit('\n').next().unwrap_or("");
-    let at_line_start = line_prefix(mapped)
-        .chars()
-        .all(|character| character == ' ' || character == '\t');
-    if at_line_start {
-        let mut placed = String::new();
-        placed.push(if comment.preceded_by_newline() {
-            '\n'
-        } else {
-            ' '
-        });
-        placed.push_str(text);
-        placed.push(if comment.is_line() || comment.followed_by_newline() {
-            '\n'
-        } else {
-            ' '
-        });
-        return (mapped, placed);
-    }
-    if !comment.is_line() && !text.contains('\n') {
-        let leading = if generated[..mapped].ends_with([' ', '\t']) {
-            ""
-        } else {
-            " "
-        };
-        return (mapped, format!("{leading}{text} "));
-    }
-    let Some(statement) = statements
-        .iter()
-        .filter(|span| span.start as usize <= mapped && mapped < span.end as usize)
-        .max_by_key(|span| span.start)
-    else {
-        return (mapped, format!("\n{text}\n"));
-    };
-    let start = statement.start as usize;
-    let indentation: String = line_prefix(start)
-        .chars()
-        .take_while(|character| *character == ' ' || *character == '\t')
-        .collect();
-    (start, format!("{text}\n{indentation}"))
-}
-
-/// Whether two comments are the same comment, ignoring how they were laid out
-/// and the one escape a JavaScript code generator introduces into them.
-///
-/// A comment has no escape semantics -- its bytes are its text -- but codegen
-/// still rewrites `</script` to `<\/script` inside one, so the output can sit
-/// inside an HTML `<script>` element without closing it early. Measured
-/// against oxc: that sequence and no other. `</div`, `</style`, `<!--`, `-->`
-/// and a bare `/` are all emitted unchanged, as is a `<\/` the author wrote.
-///
-/// Comparing the two spellings as different text cost the whole file: the
-/// matcher below walks originals in order, so one comment it cannot recognise
-/// consumes every remaining original and fails the run.
-fn equal_ignoring_whitespace(left: &str, right: &str) -> bool {
-    fn significant(text: &str) -> impl Iterator<Item = char> + '_ {
-        let mut rest = text.char_indices();
-        std::iter::from_fn(move || {
-            loop {
-                let (index, character) = rest.next()?;
-                // Normalise both sides, so a `<\/` the author wrote still matches
-                // itself and only the codegen artefact is collapsed.
-                if character == '\\'
-                    && text[index + 1..].starts_with('/')
-                    && text[..index].ends_with('<')
-                {
-                    continue;
-                }
-                if !character.is_whitespace() {
-                    return Some(character);
-                }
-            }
-        })
-    }
-    significant(left).eq(significant(right))
-}
-
-/// Line starts, and for each line how to turn a UTF-16 column into bytes
-/// without walking the line from its start.
-///
-/// Every source-map token is converted, and walking the line made a file with
-/// long lines cost the product of its tokens and its line length: recording
-/// Actual stopped for more than half an hour inside one such file. An ASCII
-/// line's column is its byte offset; a line that is not keeps a checkpoint
-/// every `CHECKPOINT` UTF-16 units, so a lookup walks at most that far.
-struct Utf16LineIndex<'s> {
-    source: &'s str,
-    starts: Vec<usize>,
-    /// Per line: `None` when ASCII, otherwise `(utf16 column, byte offset)`
-    /// checkpoints from the line's start, the first being `(0, 0)`.
-    checkpoints: Vec<Option<Vec<(usize, usize)>>>,
-}
-
 const CHECKPOINT: usize = 256;
-
-impl<'s> Utf16LineIndex<'s> {
-    fn new(source: &'s str) -> Self {
-        let mut starts = Vec::with_capacity(source.lines().count() + 1);
-        starts.push(0);
-        starts.extend(
-            source
-                .char_indices()
-                .filter_map(|(offset, character)| (character == '\n').then_some(offset + 1)),
-        );
-        let checkpoints = (0..starts.len())
-            .map(|line| {
-                let end = starts.get(line + 1).copied().unwrap_or(source.len());
-                let text = &source[starts[line]..end];
-                if text.is_ascii() {
-                    return None;
-                }
-                let mut marks = vec![(0, 0)];
-                let mut column = 0;
-                // A line that is not ASCII has characters.
-                text.char_indices().for_each(|(offset, character)| {
-                    if column >= marks.last().expect("a first mark").0 + CHECKPOINT {
-                        marks.push((column, offset));
-                    }
-                    column += character.len_utf16();
-                });
-                Some(marks)
-            })
-            .collect();
-        Self {
-            source,
-            starts,
-            checkpoints,
-        }
-    }
-
-    fn line_end(&self, line: usize) -> usize {
-        self.starts
-            .get(line + 1)
-            .copied()
-            .unwrap_or(self.source.len())
-    }
-
-    fn byte_offset(&self, target_line: usize, target_utf16_col: usize) -> usize {
-        let Some(&start) = self.starts.get(target_line) else {
-            return self.source.len();
-        };
-        let end = self.line_end(target_line);
-        match &self.checkpoints[target_line] {
-            None => start + target_utf16_col.min(end - start),
-            Some(marks) => {
-                let at = marks.partition_point(|(column, _)| *column <= target_utf16_col) - 1;
-                let (column, offset) = marks[at];
-                start
-                    + offset
-                    + utf16_col_to_byte(
-                        &self.source[start + offset..end],
-                        target_utf16_col - column,
-                    )
-            }
-        }
-    }
-
-    fn line_col(&self, byte_offset: usize) -> (u32, u32) {
-        let byte_offset = byte_offset.min(self.source.len());
-        let line = self.starts.partition_point(|start| *start <= byte_offset) - 1;
-        let start = self.starts[line];
-        let column = match &self.checkpoints[line] {
-            None => byte_offset - start,
-            Some(marks) => {
-                let at = marks.partition_point(|(_, offset)| *offset <= byte_offset - start) - 1;
-                let (column, offset) = marks[at];
-                column
-                    + self.source[start + offset..byte_offset]
-                        .chars()
-                        .map(char::len_utf16)
-                        .sum::<usize>()
-            }
-        };
-        (line as u32, column as u32)
-    }
-}
-
-fn utf16_col_to_byte(line: &str, target_utf16_col: usize) -> usize {
-    let mut column = 0;
-    for (offset, character) in line.char_indices() {
-        if column >= target_utf16_col {
-            return offset;
-        }
-        column += character.len_utf16();
-    }
-    line.len()
-}
-
-fn shift_source_map(
-    map: oxc_sourcemap::SourceMap,
-    generated: &str,
-    restored: &str,
-    edits: &[(usize, usize, String)],
-) -> oxc_sourcemap::SourceMap {
-    let generated_lines = Utf16LineIndex::new(generated);
-    let restored_lines = Utf16LineIndex::new(restored);
-    let mut edit_index = 0;
-    let mut shift = 0isize;
-    let tokens = map
-        .get_tokens()
-        .map(|token| {
-            let original_offset = generated_lines
-                .byte_offset(token.get_dst_line() as usize, token.get_dst_col() as usize);
-            while let Some((start, end, replacement)) = edits.get(edit_index) {
-                if *end > original_offset {
-                    break;
-                }
-                shift += replacement.len() as isize - (*end - *start) as isize;
-                edit_index += 1;
-            }
-            // Every edit is a comment, and no token of the code is inside
-            // one: each moves by the edits before it.
-            let shifted_offset = original_offset.saturating_add_signed(shift);
-            let (dst_line, dst_col) = restored_lines.line_col(shifted_offset);
-            oxc_sourcemap::Token::new(
-                dst_line,
-                dst_col,
-                token.get_src_line(),
-                token.get_src_col(),
-                token.get_source_id(),
-                token.get_name_id(),
-            )
-        })
-        .collect::<Vec<_>>();
-    oxc_sourcemap::SourceMap::new(
-        map.get_file().cloned(),
-        map.get_names().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_root().map(str::to_string),
-        map.get_sources().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_contents()
-            .map(|content| content.cloned())
-            .collect::<Vec<Option<Arc<str>>>>(),
-        tokens.into_boxed_slice(),
-        None,
-    )
-}
-
-/// Puts back, as written, every function whose source text the program reads.
-///
-/// Such a function is left without probes, but the whole file is printed
-/// again from its tree, and the printer lays a function out its own way:
-/// `function f() { return 1; }` came back as `function f() {\n\treturn 1;\n}`,
-/// so `f.toString()` differed under measurement. A function of the output is
-/// matched to its source by the first position inside it the source map says
-/// was printed from somewhere (an arrow's is a parameter, not its start).
-/// Inside a restored function each line maps to its own line of the source.
-fn restore_function_source(
-    program: &Program<'_>,
-    sensitive: &HashSet<SpanKey>,
-    generated: &str,
-    map: oxc_sourcemap::SourceMap,
-) -> Result<(String, oxc_sourcemap::SourceMap), CandidateError> {
-    if sensitive.is_empty() {
-        return Ok((generated.to_string(), map));
-    }
-    let allocator = Allocator::default();
-    // A fault prints text that does not parse, as a printer bug would.
-    let printed = crate::fault::or("reprinted-parse", || "(", || generated);
-    let reparsed = Parser::new(&allocator, printed, program.source_type).parse();
-    if !reparsed.errors.is_empty() {
-        return Err(CandidateError::Parse(
-            reparsed
-                .errors
-                .into_iter()
-                .map(|error| error.to_string())
-                .collect(),
-        ));
-    }
-    struct Functions(Vec<Span>);
-    impl<'a> Visit<'a> for Functions {
-        fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-            self.0.push(function.span);
-            walk::walk_function(self, function, flags);
-        }
-        fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
-            self.0.push(arrow.span);
-            walk::walk_arrow_function_expression(self, arrow);
-        }
-    }
-    let mut functions = Functions(Vec::new());
-    functions.visit_program(&reparsed.program);
-    functions.0.sort_by_key(|span| span.start);
-
-    let source_lines = Utf16LineIndex::new(program.source_text);
-    let generated_lines = Utf16LineIndex::new(generated);
-    let mut printed_from = map
-        .get_tokens()
-        .filter_map(|token| {
-            token.get_source_id()?;
-            Some((
-                generated_lines
-                    .byte_offset(token.get_dst_line() as usize, token.get_dst_col() as usize),
-                source_lines
-                    .byte_offset(token.get_src_line() as usize, token.get_src_col() as usize),
-            ))
-        })
-        .collect::<Vec<_>>();
-    printed_from.sort_unstable();
-    let mut used = HashSet::default();
-    // (generated start, generated end, source start, source end)
-    let mut edits = Vec::<(usize, usize, usize, usize)>::new();
-    // The output holds the functions whose source is read.
-    functions.0.iter().for_each(|span| {
-        let (start, end) = (span.start as usize, span.end as usize);
-        if edits.last().is_some_and(|edit| start < edit.1) {
-            return;
-        }
-        let first = printed_from.partition_point(|(generated, _)| *generated < start);
-        let Some(&(_, source)) = printed_from
-            .get(first)
-            .filter(|(generated, _)| *generated < end)
-        else {
-            return;
-        };
-        // The innermost source-read function holding that position.
-        let Some(&(source_start, source_end)) = sensitive
-            .iter()
-            .filter(|(from, to)| *from as usize <= source && source < *to as usize)
-            .min_by_key(|(from, to)| to - from)
-        else {
-            return;
-        };
-        if !used.insert((source_start, source_end)) {
-            return;
-        }
-        edits.push((start, end, source_start as usize, source_end as usize));
-    });
-    if edits.is_empty() {
-        return Ok((generated.to_string(), map));
-    }
-
-    let mut restored = String::with_capacity(generated.len());
-    let mut cursor = 0;
-    // Where each edit landed in the restored text.
-    let mut placed = Vec::with_capacity(edits.len());
-    edits
-        .iter()
-        .for_each(|(start, end, source_start, source_end)| {
-            restored.push_str(&generated[cursor..*start]);
-            placed.push(restored.len());
-            restored.push_str(&program.source_text[*source_start..*source_end]);
-            cursor = *end;
-        });
-    restored.push_str(&generated[cursor..]);
-
-    let restored_lines = Utf16LineIndex::new(&restored);
-    let shifted = |offset: usize| {
-        let before = edits.partition_point(|edit| edit.1 <= offset);
-        let shift = edits[..before]
-            .iter()
-            .map(|(start, end, source_start, source_end)| {
-                (source_end - source_start) as isize - (end - start) as isize
-            })
-            .sum::<isize>();
-        offset.saturating_add_signed(shift)
-    };
-    let mut tokens = Vec::new();
-    map.get_tokens().for_each(|token| {
-        let offset = generated_lines
-            .byte_offset(token.get_dst_line() as usize, token.get_dst_col() as usize);
-        // What the printer wrote inside a restored function is gone.
-        if edits
-            .iter()
-            .any(|(start, end, _, _)| *start < offset && offset < *end)
-        {
-            return;
-        }
-        let (dst_line, dst_col) = restored_lines.line_col(shifted(offset));
-        tokens.push(oxc_sourcemap::Token::new(
-            dst_line,
-            dst_col,
-            token.get_src_line(),
-            token.get_src_col(),
-            token.get_source_id(),
-            token.get_name_id(),
-        ));
-    });
-    let source_id = map.get_tokens().find_map(|token| token.get_source_id());
-    edits
-        .iter()
-        .zip(&placed)
-        .for_each(|((_, _, source_start, source_end), at)| {
-            let text = &program.source_text[*source_start..*source_end];
-            let mut line_start = 0;
-            // A function's text has at least one line.
-            text.split_inclusive('\n').for_each(|line| {
-                if line_start > 0 {
-                    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-                    let (dst_line, dst_col) = restored_lines.line_col(at + line_start + indent);
-                    let (src_line, src_col) =
-                        source_lines.line_col(source_start + line_start + indent);
-                    tokens.push(oxc_sourcemap::Token::new(
-                        dst_line, dst_col, src_line, src_col, source_id, None,
-                    ));
-                }
-                line_start += line.len();
-            });
-        });
-    tokens.sort_by_key(|token| (token.get_dst_line(), token.get_dst_col()));
-    let map = oxc_sourcemap::SourceMap::new(
-        map.get_file().cloned(),
-        map.get_names().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_root().map(str::to_string),
-        map.get_sources().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_contents()
-            .map(|content| content.cloned())
-            .collect::<Vec<Option<Arc<str>>>>(),
-        tokens.into_boxed_slice(),
-        None,
-    );
-    Ok((restored, map))
-}
-
-/// Where a statement Supercov generated inside a function or block starts, in
-/// the source map: past the source's end, where no node of the program starts
-/// and no comment is attached (a comment ending the file is attached to its
-/// length, and oxc prints a comment where its position is printed), rewritten
-/// to an unmapped segment once the code is out. `None` when the source's last
-/// line has non-ASCII text, where oxc's column table has no entry that far;
-/// those files keep the generated statements unmapped-by-omission, as before.
-fn generated_statement_span(source: &str) -> Option<Span> {
-    let last_line = source.rfind('\n').map_or(0, |newline| newline + 1);
-    // oxc parses no source of 4 GiB, so the length fits.
-    let length = source.len() as u32;
-    source[last_line..]
-        .is_ascii()
-        .then(|| Span::new(length.saturating_add(1), length.saturating_add(2)))
-}
-
-/// A coverage tool the tests run itself (c8, nyc, Node's `--test-coverage`,
-/// Jest, Vitest) reads the instrumented copy through its source map. oxc maps
-/// a node only when its start differs from the last one it mapped, and gives a
-/// generated node none, so a probe inherited the mapping before it: V8 counted
-/// a probe's `||` as a branch of the user's line, and the statement after a
-/// block Supercov added (whose brace took the statement's own start) lost its
-/// mapping, and with it its place in istanbul's report. Each such statement
-/// now starts at `generated_statement_span`, which this makes unmapped: the
-/// probe maps to nothing, and the user's statement after it maps again.
-///
-/// A block Supercov wraps around a statement takes that statement's span, so
-/// its closing brace maps to the statement's last character, where the
-/// statement's own last token or an inner block's brace often already mapped:
-/// the brace then went unmapped, and the enclosing `if` or function, ending
-/// there, left istanbul's report. An empty statement at the unmapped span
-/// before the brace lets it map again.
-struct GeneratedStatementSpans<'a, 's> {
-    ast: AstBuilder<'a>,
-    source: &'s str,
-    span: Span,
-    depth: usize,
-}
-
-impl GeneratedStatementSpans<'_, '_> {
-    /// A block or body Supercov made around the user's code, rather than one
-    /// the user wrote: its span starts somewhere other than a `{`.
-    fn borrowed(&self, span: Span) -> bool {
-        !span.is_empty()
-            && span != self.span
-            && self.source.as_bytes().get(span.start as usize) != Some(&b'{')
-    }
-}
-
-impl<'a> VisitMut<'a> for GeneratedStatementSpans<'a, '_> {
-    fn visit_statement(&mut self, statement: &mut Statement<'a>) {
-        // Top-level ones stay unmapped by omission: the file's first mapping
-        // is then the user's, which Node's coverage takes for a range starting
-        // at the top of the file.
-        if self.depth > 0 && statement.span().is_empty() {
-            *statement.span_mut() = self.span;
-        }
-        self.depth += 1;
-        walk_mut::walk_statement(self, statement);
-        self.depth -= 1;
-    }
-
-    fn visit_block_statement(&mut self, block: &mut oxc_ast::ast::BlockStatement<'a>) {
-        // Every block is inside a statement, so never at the top level.
-        if block.span.is_empty() {
-            block.span = self.span;
-        } else if self.borrowed(block.span)
-            // Not after a jump: `allowUnreachableCode: false` would reject it
-            // in a TypeScript build of the instrumented copy.
-            && !matches!(
-                block.body.last(),
-                Some(
-                    Statement::ReturnStatement(_)
-                        | Statement::ThrowStatement(_)
-                        | Statement::BreakStatement(_)
-                        | Statement::ContinueStatement(_)
-                )
-            )
-        {
-            block.body.push(self.ast.statement_empty(self.span));
-        }
-        walk_mut::walk_block_statement(self, block);
-    }
-
-    fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
-        // An arrow's expression body made a block: its brace maps just past
-        // the expression, where nothing inside it mapped.
-        if self.borrowed(body.span) && (body.span.end as usize) < self.source.len() {
-            body.span.end += 1;
-        }
-        self.depth += 1;
-        walk_mut::walk_function_body(self, body);
-        self.depth -= 1;
-    }
-}
-
-/// Node's own coverage looks a range's start up on the wrong line half the
-/// time when the range starts a line: with a source map, a line of the
-/// generated file ends, for it, where the next one starts, and its search
-/// takes whichever of the two it reaches first, which the length of the file
-/// decides. From the line before, it reads one column past that line's end,
-/// which gives the mapping before it: a top-level function was reported a
-/// line early, or lost its range and with it a branch, where the same file a
-/// line longer or shorter was reported right.
-///
-/// Only a function or class declaration at the top level starts a range at
-/// column 0. Each gets an empty statement on the line before it, which
-/// `map_closing_lines` maps to where the declaration starts: both lines then
-/// give the same answer, and nothing else is ever looked up on a line that
-/// holds only `;`.
-fn separate_top_level_declarations<'a>(ast: AstBuilder<'a>, program: &mut Program<'a>, span: Span) {
-    let starts_a_range = |statement: &Statement<'a>| match statement {
-        Statement::FunctionDeclaration(function) => !function.declare,
-        Statement::ClassDeclaration(class) => !class.declare,
-        _ => false,
-    };
-    // Overload signatures stay next to their implementation.
-    let signature = |statement: &Statement<'a>| matches!(statement, Statement::FunctionDeclaration(function) if function.body.is_none());
-    let mut separated = ast.vec_with_capacity(program.body.len());
-    let mut after_signature = false;
-    // A program with nothing in it was left as it was before this: there
-    // are statements.
-    program
-        .body
-        .take_in(ast.allocator)
-        .into_iter()
-        .for_each(|statement| {
-            if starts_a_range(&statement) && !after_signature {
-                separated.push(ast.statement_empty(span));
-            }
-            after_signature = signature(&statement);
-            separated.push(statement);
-        });
-    program.body = separated;
-}
 
 /// Bind only the runtime helpers the instrumented program calls. Every file
 /// bound all twenty of them, each with its type where TypeScript reads it:
@@ -1359,212 +633,128 @@ fn prune_unused_runtime_helpers(
     }
 }
 
-fn mark_generated_statements<'a>(ast: AstBuilder<'a>, program: &mut Program<'a>) {
-    let Some(span) = generated_statement_span(program.source_text) else {
-        return;
-    };
-    separate_top_level_declarations(ast, program, span);
-    GeneratedStatementSpans {
-        ast,
-        source: program.source_text,
-        span,
-        depth: 0,
-    }
-    .visit_program(program);
-}
-
-fn unmap_generated_statements(
-    map: oxc_sourcemap::SourceMap,
-    source: &str,
-) -> oxc_sourcemap::SourceMap {
-    let Some(span) = generated_statement_span(source) else {
-        return map;
-    };
-    let line = source.matches('\n').count() as u32;
-    let column = span.start - source.rfind('\n').map_or(0, |newline| newline as u32 + 1);
-    let is_generated = |token: &oxc_sourcemap::Token| {
-        token.get_src_line() == line && token.get_src_col() == column
-    };
-    if !map.get_tokens().any(|token| is_generated(&token)) {
-        return map;
-    }
-    let tokens = map
-        .get_tokens()
-        .map(|token| {
-            if is_generated(&token) {
-                oxc_sourcemap::Token::new(
-                    token.get_dst_line(),
-                    token.get_dst_col(),
-                    0,
-                    0,
-                    None,
-                    None,
-                )
-            } else {
-                token
-            }
-        })
-        .collect::<Vec<_>>();
-    oxc_sourcemap::SourceMap::new(
-        map.get_file().cloned(),
-        map.get_names().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_root().map(str::to_string),
-        map.get_sources().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_contents()
-            .map(|content| content.cloned())
-            .collect::<Vec<Option<Arc<str>>>>(),
-        tokens.into_boxed_slice(),
-        None,
-    )
-}
-
-/// A line of the instrumented copy starting with a closing brace Supercov
-/// added (a wrapper's `try` block, `} finally {`) has no mapping at that
-/// brace, and istanbul, c8 and v8-to-istanbul look a position up on its own
-/// line only: a V8 range or a statement ending there was dropped from their
-/// reports. Node's own coverage takes the nearest mapping before it instead;
-/// so does each such brace now, with a copy of that mapping, unmapped if it
-/// was.
+/// The instrumented copy: the author's text with the transformers' edits
+/// laid in (`js_edits`), and its map. A program whose edits cannot be laid
+/// out is a bug of Supercov's, kept to that file: it runs as written,
+/// unmeasured.
 ///
-/// oxc maps where a node starts, never a statement's closing `;`, so a range
-/// ending with `break;` ended, for Node's own coverage, at the `b`: the line
-/// was no longer inside the range of the `case` no test reached, and read as
-/// covered. When the text after a line's last mapping is the source's own
-/// text after that position, ending in `;`, the `;` maps to the source's.
-fn map_closing_lines(
-    map: oxc_sourcemap::SourceMap,
-    code: &str,
-    source: &str,
-) -> oxc_sourcemap::SourceMap {
-    let source_lines = source.split('\n').collect::<Vec<_>>();
-    let tokens = map.get_tokens().collect::<Vec<_>>();
-    let mut patched = Vec::with_capacity(tokens.len());
-    let mut next = 0;
-    let mut previous: Option<oxc_sourcemap::Token> = None;
-    let mut added = false;
-    for (line, text) in code.split('\n').enumerate() {
-        let line = line as u32;
-        let first = next;
-        while next < tokens.len() && tokens[next].get_dst_line() == line {
-            next += 1;
-        }
-        // The line `separate_top_level_declarations` put before a
-        // declaration maps to where that declaration starts.
-        if text == ";"
-            && next == first + 1
-            && tokens[first].get_source_id().is_none()
-            && let Some(declaration) = tokens.get(next)
-            && declaration.get_dst_col() == 0
-            && declaration.get_source_id().is_some()
-        {
-            let separator = oxc_sourcemap::Token::new(
-                line,
-                0,
-                declaration.get_src_line(),
-                declaration.get_src_col(),
-                declaration.get_source_id(),
-                None,
-            );
-            patched.push(separator);
-            previous = Some(separator);
-            added = true;
-            continue;
-        }
-        let column = (text.len() - text.trim_start().len()) as u32;
-        if text.trim_start().starts_with(['}', ')', ']'])
-            && (first == next || tokens[first].get_dst_col() > column)
-            && let Some(previous) = &previous
-        {
-            patched.push(oxc_sourcemap::Token::new(
-                line,
-                column,
-                previous.get_src_line(),
-                previous.get_src_col(),
-                previous.get_source_id(),
-                None,
-            ));
-            added = true;
-        }
-        patched.extend_from_slice(&tokens[first..next]);
-        if next > first {
-            let last = tokens[next - 1];
-            previous = Some(last);
-            if let (Some(_), Some(original)) = (
-                last.get_source_id(),
-                source_lines.get(last.get_src_line() as usize),
-            ) && text.is_ascii()
-                && original.is_ascii()
-            {
-                let generated_rest = text
-                    .get(last.get_dst_col() as usize..)
-                    .unwrap_or("")
-                    .trim_end();
-                let original_rest = original
-                    .get(last.get_src_col() as usize..)
-                    .unwrap_or("")
-                    .trim_end();
-                if generated_rest.len() > 1
-                    && generated_rest.ends_with(';')
-                    && original_rest.starts_with(generated_rest)
-                {
-                    let offset = (generated_rest.len() - 1) as u32;
-                    let end = oxc_sourcemap::Token::new(
-                        line,
-                        last.get_dst_col() + offset,
-                        last.get_src_line(),
-                        last.get_src_col() + offset,
-                        last.get_source_id(),
-                        None,
-                    );
-                    patched.push(end);
-                    previous = Some(end);
-                    added = true;
-                }
-            }
-        }
-    }
-    patched.extend_from_slice(&tokens[next..]);
-    if !added {
-        return map;
-    }
-    oxc_sourcemap::SourceMap::new(
-        map.get_file().cloned(),
-        map.get_names().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_root().map(str::to_string),
-        map.get_sources().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_contents()
-            .map(|content| content.cloned())
-            .collect::<Vec<Option<Arc<str>>>>(),
-        patched.into_boxed_slice(),
-        None,
-    )
-}
-
-fn generate_candidate(
+/// Tests also check that the copy is the program the code generator prints
+/// from the same tree, ignoring layout: a copy that differs would run
+/// something other than what the transformers built.
+fn generate_output(
     program: &Program<'_>,
     file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
+    source: &str,
+    plan: crate::js_edits::Plan,
 ) -> Result<(String, Option<serde_json::Value>), CandidateError> {
-    let options = CodegenOptions {
-        source_map_path: Some(Path::new(file).to_path_buf()),
-        ..CodegenOptions::default()
-    };
-    let generated = Codegen::new().with_options(options).build(program);
-    // Unmapped before comments are restored: a restored comment goes where
-    // the first mapping at or after it in the source was printed, and the
-    // generated statements' placeholder is past every comment.
-    let map = unmap_generated_statements(
-        generated.map.expect("source maps are enabled"),
-        program.source_text,
-    );
-    let (code, map) = restore_comment_text(program, &generated.code, map)?;
-    let (code, map) = restore_function_source(program, source_sensitive_functions, &code, map)?;
-    let map = map_closing_lines(map, &code, program.source_text);
-    let map = Some({
-        serde_json::from_str(&map.to_json_string())
-            .expect("oxc must serialize its own generated source map")
+    // fault-site: js-instrumenter.edits-unrecorded
+    let copy = crate::fault::or(
+        "edits-unrecorded",
+        || Err("injected"),
+        || crate::js_edits::lay_out(plan, program, source),
+    )
+    .map(|pieces| crate::js_copy::finish(pieces, program.span, source, program))
+    .and_then(|copy| {
+        if !cfg!(test) {
+            return Ok(copy);
+        }
+        // fault-site: js-instrumenter.copy-check
+        let generated = crate::fault::or(
+            "copy-check",
+            || "0".to_owned(),
+            || Codegen::new().build(program).code,
+        );
+        let ours = crate::js_copy::normalized(&copy.code, program.source_type);
+        let theirs = crate::js_copy::normalized(&generated, program.source_type);
+        if ours.is_some() && ours == theirs {
+            Ok(copy)
+        } else {
+            Err("not the program the code generator prints")
+        }
     });
-    Ok((code, map))
+    #[cfg(test)]
+    tests::LAST_COPY.with(|last| {
+        *last.borrow_mut() = Some(match &copy {
+            Ok(copy) => Ok(copy.pieces.clone()),
+            Err(why) => Err((*why).to_owned()),
+        });
+    });
+    let report = std::env::var_os("SUPERCOV_COPY_REPORT_FILE");
+    match copy {
+        Ok(copy) => {
+            record_copy_outcome(report.as_deref(), file, None);
+            let map = crate::js_copy::identity_map(source, &copy.pieces, file);
+            Ok((copy.code, Some(source_map_value(&map))))
+        }
+        Err(why) => {
+            record_copy_outcome(report.as_deref(), file, Some(why));
+            Err(CandidateError::Internal(format!(
+                "the instrumented copy could not be laid out: {why}"
+            )))
+        }
+    }
+}
+
+/// A source map as the JSON its own serializer writes, built as a value:
+/// the same fields in the same order, without writing the source's text into
+/// a string and reading it back.
+fn source_map_value(map: &oxc_sourcemap::SourceMap) -> serde_json::Value {
+    let json = map.to_json();
+    let strings = |items: Vec<String>| {
+        serde_json::Value::Array(items.into_iter().map(serde_json::Value::String).collect())
+    };
+    let mut value = serde_json::Map::new();
+    value.insert("version".into(), serde_json::Value::from(3u64));
+    if let Some(file) = json.file {
+        value.insert("file".into(), file.into());
+    }
+    if let Some(root) = json.source_root {
+        value.insert("sourceRoot".into(), root.into());
+    }
+    value.insert("names".into(), strings(json.names));
+    value.insert("sources".into(), strings(json.sources));
+    if let Some(contents) = json.sources_content {
+        value.insert(
+            "sourcesContent".into(),
+            serde_json::Value::Array(
+                contents
+                    .into_iter()
+                    .map(|content| {
+                        content.map_or(serde_json::Value::Null, serde_json::Value::String)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(ignored) = json.x_google_ignore_list {
+        value.insert("x_google_ignoreList".into(), ignored.into());
+    }
+    value.insert("mappings".into(), json.mappings.into());
+    if let Some(debug_id) = json.debug_id {
+        value.insert("debugId".into(), debug_id.into());
+    }
+    serde_json::Value::Object(value)
+}
+
+/// One line per instrumented file, where `SUPERCOV_COPY_REPORT_FILE` names
+/// a file: `copied\t<file>`, or `unmeasured\t<file>\t<reason>` for a file
+/// whose edits could not be laid out. CI sums them over every process a job
+/// runs (`scripts/copy-report.mjs`); a line is one append, so processes
+/// writing at once do not interleave. Nothing is recorded where it cannot be.
+fn record_copy_outcome(report: Option<&std::ffi::OsStr>, file: &str, reason: Option<&str>) {
+    let Some(report) = report else {
+        return;
+    };
+    let clean = |text: &str| text.replace(['\t', '\n'], " ");
+    let line = match reason {
+        Some(reason) => format!("unmeasured\t{}\t{}\n", clean(file), clean(reason)),
+        None => format!("copied\t{}\n", clean(file)),
+    };
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(report)
+        .and_then(|mut out| std::io::Write::write_all(&mut out, line.as_bytes()));
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1620,11 +810,6 @@ pub enum CandidateError {
     /// Supercov broke one of its own invariants on this file: a bug, with
     /// the message it panicked with.
     Internal(String),
-    CommentPreservation {
-        expected: usize,
-        actual: usize,
-        detail: String,
-    },
 }
 
 impl std::fmt::Display for CandidateError {
@@ -1635,14 +820,6 @@ impl std::fmt::Display for CandidateError {
             }
             Self::Parse(messages) => write!(formatter, "{}", messages.join("; ")),
             Self::Internal(message) => write!(formatter, "an internal error: {message}"),
-            Self::CommentPreservation {
-                expected,
-                actual,
-                detail,
-            } => write!(
-                formatter,
-                "{expected} comments in the source, {actual} after instrumenting: {detail}"
-            ),
         }
     }
 }
@@ -2435,11 +1612,16 @@ fn capability_import_edits(
 /// Wrap value imports that can hide a remote execution capability. This is an
 /// ahead-of-run Rust transform; the runtime shim only proxies the imported
 /// value and never parses or rewrites source.
+///
+/// The text it adds is recorded in `edits`: each wrapped local renamed, the
+/// wrapping `const` before the author's next statement and its probe, and
+/// the wrapper's import first in the header (`wrapped` > 0).
 fn transform_capability_imports<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source: &str,
     wrapper: &str,
+    edits: &mut crate::js_edits::Edits,
 ) -> usize {
     if !capability_source_candidate(source) || !program.source_type.is_module() {
         return 0;
@@ -2453,12 +1635,24 @@ fn transform_capability_imports<'a>(
     let wrapper_local = names.allocate("__supercovImportedCapability");
     let mut wrapped = 0;
     let mut output = ast.vec();
+    // Where each statement's `const` goes: before the author's next
+    // statement, and its probe; after the last, at the program's end, past
+    // its comments.
+    let next = (0..program.body.len())
+        .map(|index| {
+            program.body[index + 1..]
+                .iter()
+                .find_map(authored_statement)
+                .map_or(program.span.end, crate::js_edits::statement_start)
+        })
+        .collect::<Vec<_>>();
     // A capability call names an import, so the program has statements.
     program
         .body
         .take_in(allocator)
         .into_iter()
-        .for_each(|statement| {
+        .zip(next)
+        .for_each(|(statement, next)| {
             let Statement::ImportDeclaration(mut declaration) = statement else {
                 output.push(statement);
                 return;
@@ -2477,20 +1671,25 @@ fn transform_capability_imports<'a>(
                 .iter_mut()
                 .flatten()
                 .for_each(|specifier| {
-                    let local = match specifier {
+                    // Where the specifier's ` as local` starts, or none
+                    // where it names the import alone (`{ X }`); a default
+                    // or namespace import's local is replaced on its own.
+                    let (local, alias) = match specifier {
                         ImportDeclarationSpecifier::ImportSpecifier(specifier)
                             if specifier.import_kind == ImportOrExportKind::Type =>
                         {
                             return;
                         }
                         ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
-                            &mut specifier.local
+                            let imported = specifier.imported.span();
+                            let alias = (imported != specifier.local.span).then_some(imported.end);
+                            (&mut specifier.local, Some(alias))
                         }
                         ImportDeclarationSpecifier::ImportDefaultSpecifier(specifier) => {
-                            &mut specifier.local
+                            (&mut specifier.local, None)
                         }
                         ImportDeclarationSpecifier::ImportNamespaceSpecifier(specifier) => {
-                            &mut specifier.local
+                            (&mut specifier.local, None)
                         }
                     };
                     let original = local.name.to_string();
@@ -2498,6 +1697,15 @@ fn transform_capability_imports<'a>(
                         return;
                     }
                     let raw = names.allocate(&format!("__supercovRaw{original}"));
+                    match alias {
+                        Some(None) => {
+                            edits.close(local.span.start, local.span.end, &format!(" as {raw}"));
+                        }
+                        Some(Some(start)) => {
+                            edits.replace(start, local.span.end, &format!(" as {raw}"));
+                        }
+                        None => edits.replace(local.span.start, local.span.end, &raw),
+                    }
                     local.name = ast.ident(&raw);
                     let wrapped_value = ast.expression_call(
                         Span::default(),
@@ -2521,16 +1729,25 @@ fn transform_capability_imports<'a>(
                     ));
                     wrapped += 1;
                 });
-            output.push(Statement::ImportDeclaration(declaration));
+            let span = declaration.span;
+            let import = Statement::ImportDeclaration(declaration);
             if !declarations.is_empty() {
-                output.push(Statement::VariableDeclaration(
-                    ast.alloc_variable_declaration(
-                        Span::default(),
-                        VariableDeclarationKind::Const,
-                        declarations,
-                        false,
-                    ),
+                let wrapping = Statement::VariableDeclaration(ast.alloc_variable_declaration(
+                    Span::default(),
+                    VariableDeclarationKind::Const,
+                    declarations,
+                    false,
                 ));
+                let text =
+                    crate::js_copy::print_statement(&wrapping).expect("a declaration prints");
+                if crate::js_edits::unterminated(&import, source) {
+                    edits.terminate(span.end);
+                }
+                edits.statement(next, text);
+                output.push(import);
+                output.push(wrapping);
+            } else {
+                output.push(import);
             }
         });
     if wrapped > 0 {
@@ -3554,9 +2771,11 @@ fn type_only_import(statement: &Statement<'_>) -> bool {
 
 /// Local binding classification, not dependency/taint analysis. The caller
 /// enables implicit elision only for a recognized compiler configuration.
-fn erased_imports(program: &Program<'_>, elide_type_imports: bool) -> HashSet<SpanKey> {
-    let semantic = SemanticBuilder::new().build(program).semantic;
-    let scoping = semantic.scoping();
+fn erased_imports(
+    program: &Program<'_>,
+    scoping: &oxc_semantic::Scoping,
+    elide_type_imports: bool,
+) -> HashSet<SpanKey> {
     program
         .body
         .iter()
@@ -3849,39 +3068,191 @@ fn rendered_expression_is_measurable(expression: &Expression<'_>) -> bool {
     }
 }
 
-fn collect_points<'a>(
+/// What the read-only collectors find, in one walk of the program: each
+/// hook goes to every collector in turn, and each keeps its own state, so
+/// what one finds is what it would find walking alone.
+struct Analyses {
+    points: PointAnalysis,
+    optional: OptionalMemberAnalysis,
+    call: OptionalCallAnalysis,
+    assignment: LogicalAssignmentAnalysis,
+    default: DefaultAnalysis,
+    extended: ExtendedAnalysis,
+    logical: LogicalBranchAnalysis,
+    switch: SwitchAnalysis,
+}
+
+struct AnalysisCollectors<'s> {
+    statements: PointCollector<'s>,
+    functions: PointCollector<'s>,
+    optional: OptionalMemberCollector<'s>,
+    call: OptionalCallCollector<'s>,
+    assignment: LogicalAssignmentCollector<'s>,
+    default: DefaultCollector<'s>,
+    extended: ExtendedCollector<'s>,
+    logical: LogicalBranchCollector<'s>,
+    switch: SwitchCollector<'s>,
+}
+
+macro_rules! forward_hooks {
+    ($($hook:ident: $node:ident),* $(,)?) => {
+        $(
+            fn $hook(&mut self, node: &mut $node<'a>, context: &mut TraverseCtx<'a, ()>) {
+                Traverse::$hook(&mut self.statements, node, context);
+                Traverse::$hook(&mut self.functions, node, context);
+                Traverse::$hook(&mut self.optional, node, context);
+                Traverse::$hook(&mut self.call, node, context);
+                Traverse::$hook(&mut self.assignment, node, context);
+                Traverse::$hook(&mut self.default, node, context);
+                Traverse::$hook(&mut self.extended, node, context);
+                Traverse::$hook(&mut self.logical, node, context);
+                Traverse::$hook(&mut self.switch, node, context);
+            }
+        )*
+    };
+}
+
+impl<'a> Traverse<'a, ()> for AnalysisCollectors<'_> {
+    forward_hooks! {
+        enter_statement: Statement,
+        enter_expression: Expression,
+        enter_declaration: Declaration,
+        enter_class: Class,
+        enter_function: Function,
+        exit_function: Function,
+        enter_arrow_function_expression: ArrowFunctionExpression,
+        exit_arrow_function_expression: ArrowFunctionExpression,
+        enter_with_statement: WithStatement,
+        exit_with_statement: WithStatement,
+        enter_ts_global_declaration: TSGlobalDeclaration,
+        exit_ts_global_declaration: TSGlobalDeclaration,
+        enter_ts_module_declaration: TSModuleDeclaration,
+        exit_ts_module_declaration: TSModuleDeclaration,
+        enter_switch_statement: SwitchStatement,
+        enter_try_statement: TryStatement,
+        exit_try_statement: TryStatement,
+        enter_for_in_statement: ForInStatement,
+        exit_for_in_statement: ForInStatement,
+        enter_for_of_statement: ForOfStatement,
+        exit_for_of_statement: ForOfStatement,
+        enter_variable_declaration: VariableDeclaration,
+        enter_chain_expression: ChainExpression,
+        exit_chain_expression: ChainExpression,
+        enter_call_expression: CallExpression,
+        enter_computed_member_expression: ComputedMemberExpression,
+        enter_static_member_expression: StaticMemberExpression,
+        enter_private_field_expression: PrivateFieldExpression,
+        exit_assignment_expression: AssignmentExpression,
+        exit_logical_expression: LogicalExpression,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_analyses<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source: &str,
     file: &str,
     source_sensitive_functions: &HashSet<SpanKey>,
     erased_imports: &HashSet<SpanKey>,
-) -> PointAnalysis {
-    let mut analysis = PointAnalysis::default();
-    for pass in [PointPass::Statements, PointPass::Functions] {
-        let mut collector = PointCollector {
+    entered_loops: HashSet<SpanKey>,
+    decision_logical_nodes: &HashSet<SpanKey>,
+) -> Analyses {
+    let points = |pass| PointCollector {
+        source,
+        file,
+        pass,
+        points: Vec::new(),
+        statement_targets: HashMap::default(),
+        function_targets: HashMap::default(),
+        rendered_targets: HashMap::default(),
+        source_sensitive_functions,
+        erased_imports,
+        unsafe_function_depth: 0,
+        with_depth: 0,
+        ambient_depth: 0,
+    };
+    let mut collectors = AnalysisCollectors {
+        statements: points(PointPass::Statements),
+        functions: points(PointPass::Functions),
+        optional: OptionalMemberCollector {
             source,
             file,
-            pass,
-            points: Vec::new(),
-            statement_targets: HashMap::default(),
-            function_targets: HashMap::default(),
-            rendered_targets: HashMap::default(),
             source_sensitive_functions,
-            erased_imports,
             unsafe_function_depth: 0,
             with_depth: 0,
-            ambient_depth: 0,
-        };
-        traverse_mut(&mut collector, allocator, program, Default::default(), ());
-        analysis.points.extend(collector.points);
-        analysis
-            .statement_targets
-            .extend(collector.statement_targets);
-        analysis.function_targets.extend(collector.function_targets);
-        analysis.rendered_targets.extend(collector.rendered_targets);
+            analysis: OptionalMemberAnalysis::default(),
+        },
+        call: OptionalCallCollector {
+            source,
+            file,
+            source_sensitive_functions,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            chain_roots: Vec::new(),
+            analysis: OptionalCallAnalysis::default(),
+        },
+        assignment: LogicalAssignmentCollector {
+            source,
+            file,
+            source_sensitive_functions,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            analysis: LogicalAssignmentAnalysis::default(),
+        },
+        default: DefaultCollector {
+            source,
+            file,
+            source_sensitive_functions,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            analysis: DefaultAnalysis::default(),
+        },
+        extended: ExtendedCollector {
+            source,
+            file,
+            source_sensitive_functions,
+            entered_loops,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            analysis: ExtendedAnalysis::default(),
+        },
+        logical: LogicalBranchCollector {
+            source,
+            file,
+            decision_logical_nodes,
+            source_sensitive_functions,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            analysis: LogicalBranchAnalysis::default(),
+        },
+        switch: SwitchCollector {
+            source,
+            file,
+            source_sensitive_functions,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            analysis: SwitchAnalysis::default(),
+        },
+    };
+    traverse_mut(&mut collectors, allocator, program, Default::default(), ());
+    let mut points = PointAnalysis::default();
+    for collector in [collectors.statements, collectors.functions] {
+        points.points.extend(collector.points);
+        points.statement_targets.extend(collector.statement_targets);
+        points.function_targets.extend(collector.function_targets);
+        points.rendered_targets.extend(collector.rendered_targets);
     }
-    analysis
+    Analyses {
+        points,
+        optional: collectors.optional.analysis,
+        call: collectors.call.analysis,
+        assignment: collectors.assignment.analysis,
+        default: collectors.default.analysis,
+        extended: collectors.extended.analysis,
+        logical: collectors.logical.analysis,
+        switch: collectors.switch.analysis,
+    }
 }
 
 impl<'s> SafetyScanner<'s> {
@@ -4051,25 +3422,38 @@ impl<'a> Traverse<'a, ()> for SafetyScanner<'_> {
     }
 }
 
+/// The file's one semantic build, read by every analysis that needs its
+/// bindings. oxc_traverse uses resolved lexical scope IDs while walking
+/// ancestry; building semantics initializes those IDs without changing the
+/// AST.
+struct FileSemantics {
+    scoping: oxc_semantic::Scoping,
+    entered_loops: HashSet<SpanKey>,
+}
+
+fn file_semantics(program: &Program<'_>) -> FileSemantics {
+    let semantic = SemanticBuilder::new().build(program).semantic;
+    let entered_loops = provably_entered_loops(&semantic);
+    FileSemantics {
+        scoping: semantic.into_scoping(),
+        entered_loops,
+    }
+}
+
 fn analyze_safety<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source: &str,
     file: &str,
+    scoping: &oxc_semantic::Scoping,
 ) -> SafetyAnalysis {
-    // oxc_traverse uses resolved lexical scope IDs while walking ancestry.
-    // Building semantics here initializes those IDs without changing the AST.
-    let scoping = SemanticBuilder::new()
-        .build(program)
-        .semantic
-        .into_scoping();
     let mut reads = SourceReads {
-        scoping: &scoping,
+        scoping,
         symbols: HashSet::default(),
         properties: HashSet::default(),
     };
     reads.visit_program(program);
-    let mut scanner = SafetyScanner::new(source, file, &scoping);
+    let mut scanner = SafetyScanner::new(source, file, scoping);
     scanner.source_reads = reads.symbols;
     scanner.source_read_properties = reads.properties;
     traverse_mut(&mut scanner, allocator, program, Default::default(), ());
@@ -4137,9 +3521,61 @@ struct AssertedTargetTransformer<'a> {
     referenced: Vec<&'a str>,
     /// Adjacent statement probes are merged on this walk too.
     merger: Option<AdjacentProbeMerger>,
+    /// The assertions' text taken off.
+    edits: crate::js_edits::Edits,
+    /// The target of the assignment last printed again around it.
+    reprinted: Option<Span>,
 }
 
 impl<'a> AssertedTargetTransformer<'a> {
+    /// Where the target is once every assertion and parenthesis around it
+    /// is taken off, as `target` takes them.
+    /// Whether it is a non-null assertion, too.
+    fn stripped(mut expression: &Expression<'a>) -> (Span, bool) {
+        loop {
+            expression = match expression {
+                Expression::TSAsExpression(asserted) => &asserted.expression,
+                Expression::TSSatisfiesExpression(asserted) => &asserted.expression,
+                Expression::ParenthesizedExpression(parenthesized) => &parenthesized.expression,
+                _ => {
+                    return (
+                        expression.span(),
+                        matches!(expression, Expression::TSNonNullExpression(_)),
+                    );
+                }
+            };
+        }
+    }
+
+    fn record_reprint(
+        &mut self,
+        assignment: &oxc_ast::ast::AssignmentExpression<'a>,
+        outer: Span,
+        (inner, non_null): (Span, bool),
+    ) {
+        let right = assignment.right.span();
+        if [outer, inner, right, assignment.span]
+            .into_iter()
+            .any(crate::js_edits::is_supercovs)
+        {
+            self.edits
+                .unrecorded("an assertion taken off a target of Supercov's");
+        }
+        self.reprinted = Some(outer);
+        self.edits.replace(assignment.span.start, inner.start, "(");
+        // After a non-null target the printer puts a space, as it keeps
+        // `!=` from forming.
+        let operator = assignment.operator.as_str();
+        let spaced = if non_null {
+            format!(" {operator}")
+        } else {
+            operator.to_owned()
+        };
+        self.edits.replace(inner.end, right.start, &spaced);
+        self.edits
+            .close_expression(right.end, assignment.span.start, ")");
+    }
+
     /// The target an assertion wraps. The parser allows only targets there
     /// (`(f() as T) = v` is a syntax error): a name, a member, a wrapper or
     /// parentheses.
@@ -4189,10 +3625,36 @@ impl<'a> VisitMut<'a> for AssertedTargetTransformer<'a> {
         }
     }
 
+    fn visit_assignment_expression(
+        &mut self,
+        assignment: &mut oxc_ast::ast::AssignmentExpression<'a>,
+    ) {
+        // The copy prints an assignment whose target loses its
+        // assertion again: `(target=value)`, the author's target and value
+        // in it.
+        if let Some(simple) = assignment.left.as_simple_assignment_target() {
+            let outer = simple.span();
+            let inner = match simple {
+                oxc_ast::ast::SimpleAssignmentTarget::TSAsExpression(asserted) => {
+                    Some(Self::stripped(&asserted.expression))
+                }
+                oxc_ast::ast::SimpleAssignmentTarget::TSSatisfiesExpression(asserted) => {
+                    Some(Self::stripped(&asserted.expression))
+                }
+                _ => None,
+            };
+            if let Some(inner) = inner {
+                self.record_reprint(assignment, outer, inner);
+            }
+        }
+        walk_mut::walk_assignment_expression(self, assignment);
+    }
+
     fn visit_simple_assignment_target(
         &mut self,
         target: &mut oxc_ast::ast::SimpleAssignmentTarget<'a>,
     ) {
+        let outer = target.span();
         loop {
             let inner = match target {
                 oxc_ast::ast::SimpleAssignmentTarget::TSAsExpression(asserted) => {
@@ -4204,6 +3666,15 @@ impl<'a> VisitMut<'a> for AssertedTargetTransformer<'a> {
                 _ => break,
             };
             *target = Self::target(inner.take_in(self.ast.allocator));
+        }
+        if target.span() != outer && self.reprinted != Some(outer) {
+            let inner = target.span();
+            if crate::js_edits::is_supercovs(inner) || crate::js_edits::is_supercovs(outer) {
+                self.edits
+                    .unrecorded("an assertion taken off a target of Supercov's");
+            }
+            self.edits.replace(outer.start, inner.start, "");
+            self.edits.replace(inner.end, outer.end, "");
         }
         walk_mut::walk_simple_assignment_target(self, target);
     }
@@ -4333,9 +3804,12 @@ pub(crate) fn mutants_enabled() -> bool {
     if let Some(on) = MUTANTS_FOR_TEST.with(std::cell::Cell::get) {
         return on;
     }
+    // Read once: nothing in this process sets it, and instrumentation asked
+    // several times a file, each read a lock and a copy of the environment's.
+    static MUTANTS_ENVIRONMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     LISTING_MUTANTS.with(std::cell::Cell::get)
         || strong_enabled()
-        || switched_on(std::env::var("SUPERCOV_MUTANTS").ok())
+        || *MUTANTS_ENVIRONMENT.get_or_init(|| switched_on(std::env::var("SUPERCOV_MUTANTS").ok()))
 }
 
 /// Whether a switch's environment variable, set to `value`, turns it on:
@@ -4383,9 +3857,14 @@ pub(crate) fn strong_enabled() -> bool {
     if let Some(on) = STRONG_FOR_TEST.with(std::cell::Cell::get) {
         return on;
     }
+    static STRONG_ENVIRONMENT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     strong_mode(
         STRONG_MODE.load(std::sync::atomic::Ordering::SeqCst),
-        || std::env::var("SUPERCOV_STRONG").ok(),
+        || {
+            STRONG_ENVIRONMENT
+                .get_or_init(|| std::env::var("SUPERCOV_STRONG").ok())
+                .clone()
+        },
     )
 }
 
@@ -4602,6 +4081,39 @@ struct ComparisonTransformer<'a, 'b> {
     /// Each comparison wrapped, with its site: the mutants' `compare` links.
     /// Two comparisons can share a site (`a < b < c`), which the span tells.
     placed: Vec<(Span, String)>,
+    edits: crate::js_edits::Edits,
+}
+
+impl ComparisonTransformer<'_, '_> {
+    /// The probe's code for a comparison it records: the relation, or 4 for
+    /// an equality whose own value is recorded.
+    fn code_of(&self, binary: &oxc_ast::ast::BinaryExpression<'_>) -> Option<u32> {
+        // Every relational comparison here is the source's: no pass
+        // generates one (they generate `+`, `*`, `===`, `&`, `|` and `^`),
+        // and a generated equality's empty span is no equality site.
+        Some(match binary.operator {
+            BinaryOperator::LessThan => 0,
+            BinaryOperator::LessEqualThan => 1,
+            BinaryOperator::GreaterThan => 2,
+            BinaryOperator::GreaterEqualThan => 3,
+            BinaryOperator::StrictEquality
+            | BinaryOperator::StrictInequality
+            | BinaryOperator::Equality
+            | BinaryOperator::Inequality
+                if self.equality_sites.contains(&span_key(binary.span)) =>
+            {
+                4
+            }
+            _ => return None,
+        })
+    }
+
+    fn code(&self, expression: &Expression<'_>) -> Option<u32> {
+        match expression {
+            Expression::BinaryExpression(binary) => self.code_of(binary),
+            _ => None,
+        }
+    }
 }
 
 impl<'a> VisitMut<'a> for ComparisonTransformer<'a, '_> {
@@ -4626,30 +4138,50 @@ impl<'a> VisitMut<'a> for ComparisonTransformer<'a, '_> {
     }
 
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+        let mut edits = std::mem::replace(
+            &mut self.edits,
+            crate::js_edits::Edits::new(crate::js_edits::Stage::Comparison),
+        );
+        // A relation's node is gone, its operands the call's; an
+        // equality stays whole, inside it.
+        reprint_lists(&mut edits, self.source, expression, |item| {
+            self.code(item).is_some_and(|code| code < 4)
+        });
+        self.edits = edits;
+        // Recorded before the walk: a comparison's call opens where its
+        // left operand does, outside any comparison that operand is.
+        let site = self.code(expression).map(|code| {
+            let Expression::BinaryExpression(binary) = &*expression else {
+                unreachable!("only a binary expression has a code");
+            };
+            let (line, column) = line_and_utf16_column(self.source, binary.span.start as usize);
+            let site = format!("{}:{}:{}", self.file, line, column);
+            let compare_v2 = self.helpers.name("compareV2");
+            let open = format!("{compare_v2}({},", crate::js_edits::string(&site));
+            if code == 4 {
+                self.edits
+                    .wrap(binary.span.start, binary.span.end, &open, ",0,4)", false);
+            } else {
+                self.edits.wrap(
+                    binary.span.start,
+                    binary.span.end,
+                    &open,
+                    &format!(",{code})"),
+                    false,
+                );
+                self.edits
+                    .replace(binary.left.span().end, binary.right.span().start, ",");
+            }
+            site
+        });
         walk_mut::walk_expression(self, expression);
-        let Expression::BinaryExpression(binary) = expression else {
+        let Some(site) = site else {
             return;
         };
-        let code = match binary.operator {
-            BinaryOperator::LessThan => 0,
-            BinaryOperator::LessEqualThan => 1,
-            BinaryOperator::GreaterThan => 2,
-            BinaryOperator::GreaterEqualThan => 3,
-            BinaryOperator::StrictEquality
-            | BinaryOperator::StrictInequality
-            | BinaryOperator::Equality
-            | BinaryOperator::Inequality
-                if self.equality_sites.contains(&span_key(binary.span)) =>
-            {
-                4
-            }
-            _ => return,
+        let Expression::BinaryExpression(binary) = expression else {
+            unreachable!("the walk keeps a comparison a comparison");
         };
-        // Every relational comparison here is the source's: no pass
-        // generates one (they generate `+`, `*`, `===`, `&`, `|` and `^`),
-        // and a generated equality's empty span is no equality site.
-        let (line, column) = line_and_utf16_column(self.source, binary.span.start as usize);
-        let site = format!("{}:{}:{}", self.file, line, column);
+        let code = self.code_of(binary).expect("the comparison has its code");
         let span = binary.span;
         self.placed.push((span, site.clone()));
         // An equality's own value is what is recorded: the comparison stays
@@ -5078,6 +4610,15 @@ fn pure_expression(expression: &Expression<'_>) -> bool {
     }
 }
 
+/// Every span in a copy cleared: none of it is the author's text.
+struct SpansCleared;
+
+impl<'a> VisitMut<'a> for SpansCleared {
+    fn visit_span(&mut self, span: &mut Span) {
+        *span = Span::default();
+    }
+}
+
 /// Where the arithmetic, assignment, method and arrow probes go, found on the
 /// source as written (the other passes rewrite bodies with calls of their
 /// own).
@@ -5207,8 +4748,12 @@ impl<'a> Visit<'a> for InfectionSites<'a> {
                     && matches!(method, "some" | "every")
                     && matches!(callback, Expression::ArrowFunctionExpression(arrow) if pure_callback(arrow))
                 {
-                    self.pure_callbacks
-                        .insert(span_key(call.span), callback.clone_in(allocator));
+                    // A copy without the author's spans: Supercov's text,
+                    // which the edits print whole. With them, the copy took
+                    // some of the author's nodes' places.
+                    let mut copy = callback.clone_in(allocator);
+                    SpansCleared.visit_expression(&mut copy);
+                    self.pure_callbacks.insert(span_key(call.span), copy);
                 }
                 self.methods
                     .insert(span_key(call.span), (method.to_string(), arrow));
@@ -5263,6 +4808,63 @@ struct InfectionProbeTransformer<'a, 'b> {
     /// The site of each probe placed, an arrow read by its method's among
     /// them: the mutants' `probe` links.
     placed: Vec<String>,
+    edits: crate::js_edits::Edits,
+    /// Where the source's first `?.` is (see `record`'s method probe).
+    question_dot: Option<usize>,
+}
+
+/// The lists of the author's (a call's arguments, a `new`'s, an array's
+/// elements) one of whose items a pass replaces: the copy prints them
+/// afresh, which `replaced` says of an item and these record.
+pub(crate) fn reprint_lists<'a>(
+    edits: &mut crate::js_edits::Edits,
+    source: &str,
+    expression: &Expression<'a>,
+    replaced: impl Fn(&Expression<'a>) -> bool,
+) {
+    let argument = |argument: &Argument<'a>| argument.as_expression().is_some_and(&replaced);
+    // Supercov's own call is printed whole, its items with it.
+    if crate::js_edits::is_supercovs(expression.span()) {
+        return;
+    }
+    match expression {
+        // A probe's call in a comparison's place has the comparison's span
+        // and a callee of Supercov's.
+        Expression::CallExpression(call)
+            if !crate::js_edits::is_supercovs(call.callee.span())
+                && call.arguments.iter().any(argument) =>
+        {
+            edits.reprint_call(call, source);
+        }
+        Expression::NewExpression(new) if new.arguments.iter().any(argument) => {
+            edits.reprint_new(new);
+        }
+        Expression::ArrayExpression(array)
+            if array
+                .elements
+                .iter()
+                .any(|element| element.as_expression().is_some_and(&replaced)) =>
+        {
+            edits.reprint_array(array);
+        }
+        _ => {}
+    }
+}
+
+/// A probe helper's name in recorded text, until the walk has named the
+/// helpers in the order it uses them (`ProbeHelpers`).
+fn helper_mark(export: &'static str) -> String {
+    format!("\u{0}{export}\u{0}")
+}
+
+/// What the infection pass does to an expression, decided before its walk
+/// to record its text, and again after it to make the change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InfectionPlan {
+    Arith(u32),
+    Assign(u32),
+    Method,
+    OptionalMethod,
 }
 
 /// An infection probe's site: the file, the probed expression's span and
@@ -5276,6 +4878,243 @@ pub(crate) fn infection_probe_site(file: &str, source: &str, span: Span, kind: &
 impl<'a> InfectionProbeTransformer<'a, '_> {
     fn site(&self, span: Span, kind: &str) -> String {
         infection_probe_site(self.file, self.source, span, kind)
+    }
+
+    /// What the pass does to `expression`, as its `visit_expression` decides.
+    fn plan(&self, expression: &Expression<'a>) -> Option<InfectionPlan> {
+        match expression {
+            Expression::BinaryExpression(binary) => {
+                let code = match binary.operator {
+                    BinaryOperator::Addition => 0,
+                    BinaryOperator::Subtraction => 1,
+                    BinaryOperator::Multiplication => 2,
+                    BinaryOperator::Division => 3,
+                    BinaryOperator::Remainder => 4,
+                    _ => return None,
+                };
+                let left_operand = match &binary.left {
+                    Expression::BinaryExpression(left) => &left.right,
+                    left => left,
+                };
+                (!(binary.span.is_unspanned()
+                    || Self::string_typed(&binary.right)
+                    || Self::string_typed(left_operand)))
+                .then_some(InfectionPlan::Arith(code))
+            }
+            Expression::AssignmentExpression(assignment) => {
+                let code = match assignment.operator {
+                    AssignmentOperator::Addition => 0,
+                    AssignmentOperator::Subtraction => 1,
+                    AssignmentOperator::Multiplication => 2,
+                    AssignmentOperator::Division => 3,
+                    AssignmentOperator::Remainder => 4,
+                    AssignmentOperator::ShiftLeft => 5,
+                    AssignmentOperator::ShiftRight => 6,
+                    AssignmentOperator::BitwiseAnd => 7,
+                    AssignmentOperator::BitwiseOR => 8,
+                    _ => return None,
+                };
+                (matches!(
+                    assignment.left,
+                    AssignmentTarget::AssignmentTargetIdentifier(_)
+                ) && !(assignment.span.is_unspanned() || Self::string_typed(&assignment.right)))
+                .then_some(InfectionPlan::Assign(code))
+            }
+            Expression::CallExpression(call) => {
+                (matches!(call.callee, Expression::StaticMemberExpression(_))
+                    && self.sites.methods.contains_key(&span_key(call.span)))
+                .then_some(InfectionPlan::Method)
+            }
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::CallExpression(call)
+                    if self
+                        .sites
+                        .optional_methods
+                        .contains_key(&span_key(call.span)) =>
+                {
+                    Some(InfectionPlan::OptionalMethod)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The text of the probe `plan` puts around `expression`.
+    fn record(&mut self, expression: &Expression<'a>, plan: InfectionPlan) {
+        match (plan, expression) {
+            (InfectionPlan::Arith(code), Expression::BinaryExpression(binary)) => {
+                let arith_v2 = helper_mark("arithV2");
+                let site = self.site(binary.span, "arith");
+                self.edits.wrap(
+                    binary.span.start,
+                    binary.span.end,
+                    &format!("{arith_v2}({},", crate::js_edits::string(&site)),
+                    &format!(",{code})"),
+                    false,
+                );
+                self.edits
+                    .replace(binary.left.span().end, binary.right.span().start, ",");
+            }
+            (InfectionPlan::Assign(code), Expression::AssignmentExpression(assignment)) => {
+                let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left else {
+                    unreachable!("an assignment site assigns a name");
+                };
+                let assign_v2 = helper_mark("assignV2");
+                let site = self.site(assignment.span, "assign");
+                // What a decision or a selection put in the value's place
+                // reaches to the assignment's end.
+                let right = match authored_span(&assignment.right) {
+                    Some(right) if crate::js_edits::is_supercovs(assignment.right.span()) => {
+                        Span::new(right.start, assignment.span.end)
+                    }
+                    Some(right) => right,
+                    None => {
+                        self.edits
+                            .unrecorded("an assignment probe's value of Supercov's");
+                        Span::default()
+                    }
+                };
+                self.edits.wrap(
+                    right.start,
+                    right.end,
+                    &format!(
+                        "{assign_v2}({},{},",
+                        crate::js_edits::string(&site),
+                        target.name
+                    ),
+                    &format!(",{code})"),
+                    true,
+                );
+            }
+            (InfectionPlan::Method, Expression::CallExpression(call)) => {
+                let Expression::StaticMemberExpression(member) = &call.callee else {
+                    unreachable!("a method site calls a member");
+                };
+                let (open, close) = self.method_text(call.span, true);
+                let receiver = member.object.span();
+                // The copy reprints the member when the file has a
+                // `?.` before its name: it reads the text between the
+                // receiver's span, which a probe's call has none of, and the
+                // name for one.
+                if self
+                    .question_dot
+                    .is_some_and(|at| at + 2 <= member.property.span.start as usize)
+                {
+                    self.edits
+                        .wrap(receiver.start, receiver.end, &open, "", true);
+                    self.edits.replace(
+                        receiver.end,
+                        member.property.span.end,
+                        &format!("{close}.{}", member.property.name),
+                    );
+                } else {
+                    self.edits
+                        .wrap(receiver.start, receiver.end, &open, &close, true);
+                }
+            }
+            (InfectionPlan::OptionalMethod, Expression::ChainExpression(chain)) => {
+                self.record_optional(chain);
+            }
+            _ => unreachable!("a plan is made for its own kind of expression"),
+        }
+    }
+
+    /// `base?.a.method(f)` as the copy prints its conditional: the
+    /// test reads the author's `base`, the probe's receiver the base again
+    /// and the members from the link on, the call keeps its own arguments.
+    fn record_optional(&mut self, chain: &ChainExpression<'a>) {
+        let ChainElement::CallExpression(call) = &chain.expression else {
+            unreachable!("an optional method site is a chain's call");
+        };
+        let Expression::StaticMemberExpression(method) = &call.callee else {
+            unreachable!("an optional method site calls a member");
+        };
+        let base_name = self.sites.optional_methods[&span_key(call.span)].clone();
+        let again = base_name.as_deref().unwrap_or("this");
+        let (open, close) = self.method_text(call.span, !method.optional);
+        let test = |base_end: u32| {
+            (
+                base_end,
+                format!(" === null)||({again}===void 0))?(void 0):{open}{again}"),
+            )
+        };
+        // The link: the method's own, or the member of the receiver whose
+        // object is the base.
+        // The base's own text: an optional member's probe may have wrapped
+        // it already.
+        let base_of = |object: &Expression<'a>| authored_span(object).unwrap_or_default();
+        let (base, middle) = if method.optional {
+            (base_of(&method.object), None)
+        } else {
+            let mut link = match &method.object {
+                Expression::StaticMemberExpression(member) => member,
+                _ => unreachable!("an optional method's receiver is member reads"),
+            };
+            while !link.optional {
+                link = match &link.object {
+                    Expression::StaticMemberExpression(member) => member,
+                    _ => unreachable!("an optional method's receiver reaches its link"),
+                };
+            }
+            (
+                base_of(&link.object),
+                Some((link.property.span.end, link.property.name)),
+            )
+        };
+        self.edits
+            .wrap(chain.span.start, chain.span.end, "(((", ")", false);
+        if base.start != chain.span.start {
+            self.edits
+                .unrecorded("an optional method's chain before its base");
+        }
+        let (at, mut text) = test(base.end);
+        match middle {
+            None => {
+                text.push_str(&close);
+                text.push('.');
+                text.push_str(&method.property.name);
+                self.edits.replace(at, method.property.span.end, &text);
+            }
+            Some((link_end, property)) => {
+                text.push('.');
+                text.push_str(&property);
+                self.edits.replace(at, link_end, &text);
+                self.edits.replace(
+                    method.object.span().end,
+                    method.property.span.end,
+                    &format!("{close}.{}", method.property.name),
+                );
+            }
+        }
+    }
+
+    /// The method probe's text before and after the receiver it reads. The
+    /// copy parenthesizes a pure callback, except in the conditional
+    /// of a call whose own `?.` is the chain's, which it prints whole.
+    fn method_text(&mut self, span: Span, parenthesized: bool) -> (String, String) {
+        let (method, arrow) = self.sites.methods[&span_key(span)].clone();
+        let method_v2 = helper_mark("methodV2");
+        let site = self.site(span, "method");
+        let mut close = format!(",{}", crate::js_edits::string(&method));
+        if let Some(arrow) = arrow {
+            close.push(',');
+            close.push_str(&crate::js_edits::string(&self.site(arrow, "arrow")));
+            if let Some(callback) = self.sites.pure_callbacks.get(&span_key(span)) {
+                let text = crate::js_copy::print_expression(callback);
+                close.push(',');
+                if parenthesized && matches!(callback, Expression::ArrowFunctionExpression(_)) {
+                    close.push_str(&format!("({text})"));
+                } else {
+                    close.push_str(&text);
+                }
+            }
+        }
+        close.push(')');
+        (
+            format!("{method_v2}({},", crate::js_edits::string(&site)),
+            close,
+        )
     }
 
     fn string(&self, text: &str) -> Argument<'a> {
@@ -5336,8 +5175,42 @@ impl<'a> VisitMut<'a> for InfectionProbeTransformer<'a, '_> {
         {
             return;
         }
+        let wrapped =
+            !arrow.span.is_unspanned() && self.sites.arrows.contains(&span_key(arrow.span));
+        if wrapped {
+            // The concise body's text, inside the block a function probe
+            // may have given it.
+            let value = match arrow.body.statements.last() {
+                Some(Statement::ReturnStatement(statement)) => statement.argument.as_ref(),
+                _ => arrow.get_expression(),
+            };
+            // What a decision or a selection put in the concise body's
+            // place reaches to the arrow's end.
+            let authored = value.and_then(|value| match authored_span(value) {
+                Some(span) if crate::js_edits::is_supercovs(value.span()) => {
+                    Some(Span::new(span.start, arrow.span.end))
+                }
+                span => span,
+            });
+            match authored {
+                Some(span) if !span.is_unspanned() => {
+                    let value_v2 = helper_mark("valueV2");
+                    let site = self.site(arrow.span, "arrow");
+                    self.edits.wrap(
+                        span.start,
+                        span.end,
+                        &format!("{value_v2}({},", crate::js_edits::string(&site)),
+                        ")",
+                        true,
+                    );
+                }
+                _ => self
+                    .edits
+                    .unrecorded("an arrow probe's value of Supercov's"),
+            }
+        }
         walk_mut::walk_arrow_function_expression(self, arrow);
-        if arrow.span.is_unspanned() || !self.sites.arrows.contains(&span_key(arrow.span)) {
+        if !wrapped {
             return;
         }
         let site = self.site(arrow.span, "arrow");
@@ -5364,7 +5237,28 @@ impl<'a> VisitMut<'a> for InfectionProbeTransformer<'a, '_> {
     }
 
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+        let mut edits = std::mem::replace(
+            &mut self.edits,
+            crate::js_edits::Edits::new(crate::js_edits::Stage::InfectionProbe),
+        );
+        reprint_lists(&mut edits, self.source, expression, |item| {
+            matches!(
+                self.plan(item),
+                Some(InfectionPlan::Arith(_) | InfectionPlan::OptionalMethod)
+            )
+        });
+        self.edits = edits;
+        // Recorded before the walk: a probe's call opens where the author's
+        // expression does, outside any probe of the expressions in it.
+        let planned = self.plan(expression);
+        if let Some(plan) = planned {
+            self.record(expression, plan);
+        }
         walk_mut::walk_expression(self, expression);
+        if self.plan(expression) != planned {
+            self.edits
+                .unrecorded("an infection probe the walk decided otherwise");
+        }
         match expression {
             Expression::BinaryExpression(binary) => {
                 let code = match binary.operator {
@@ -5590,6 +5484,7 @@ struct AssignmentNameSafetyTransformer<'a> {
     ast: AstBuilder<'a>,
     parenthesized_assignment_value: String,
     used: bool,
+    edits: crate::js_edits::Edits,
 }
 
 impl<'a> VisitMut<'a> for AssignmentNameSafetyTransformer<'a> {
@@ -5605,6 +5500,14 @@ impl<'a> VisitMut<'a> for AssignmentNameSafetyTransformer<'a> {
             return;
         }
         self.used = true;
+        let span = assignment.right.span();
+        self.edits.wrap(
+            span.start,
+            span.end,
+            &format!("{}(", self.parenthesized_assignment_value),
+            &format!(",`{}`)", identifier.name),
+            true,
+        );
         let right = assignment.right.take_in(self.ast.allocator);
         assignment.right = self.ast.expression_call(
             Span::default(),
@@ -5752,8 +5655,15 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
         ));
     }
 
-    let safety = analyze_safety(&allocator, &mut parsed.program, source, file);
-    let erased = erased_imports(&parsed.program, elide_type_imports);
+    let semantics = file_semantics(&parsed.program);
+    let safety = analyze_safety(
+        &allocator,
+        &mut parsed.program,
+        source,
+        file,
+        &semantics.scoping,
+    );
+    let erased = erased_imports(&parsed.program, &semantics.scoping, elide_type_imports);
     let excluded_statements = parsed
         .program
         .body
@@ -5773,14 +5683,6 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
             }
         })
         .collect();
-    let point_analysis = collect_points(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-        &erased,
-    );
     let mut collector = DecisionCollector {
         source,
         file,
@@ -5792,55 +5694,24 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
         value_logical_nodes: HashSet::default(),
     };
     collector.visit_program(&parsed.program);
-    let optional_analysis = collect_optional_member_branches(
+    let Analyses {
+        points: point_analysis,
+        optional: optional_analysis,
+        call: call_analysis,
+        assignment: assignment_analysis,
+        default: default_analysis,
+        extended: extended_analysis,
+        logical: logical_analysis,
+        switch: switch_analysis,
+    } = collect_analyses(
         &allocator,
         &mut parsed.program,
         source,
         file,
         &safety.source_sensitive_functions,
-    );
-    let call_analysis = collect_optional_call_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let assignment_analysis = collect_logical_assignment_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let default_analysis = collect_default_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let extended_analysis = collect_extended_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let logical_analysis = collect_logical_value_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
+        &erased,
+        semantics.entered_loops,
         &collector.decision_logical_nodes,
-        &safety.source_sensitive_functions,
-    );
-    let switch_analysis = collect_switch_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
     );
     let mut branches = optional_analysis.branches;
     branches.extend(call_analysis.branches);
@@ -5849,14 +5720,17 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
     branches.extend(extended_analysis.branches);
     branches.extend(logical_analysis.branches);
     branches.extend(switch_analysis.branches);
-    AssertedTargetTransformer {
+    let mut asserted_targets = AssertedTargetTransformer {
         ast: AstBuilder::new(&allocator),
         referenced: Vec::new(),
         merger: None,
-    }
-    .visit_program(&mut parsed.program);
-    let (generated, map) =
-        generate_candidate(&parsed.program, file, &safety.source_sensitive_functions)?;
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssertedTarget),
+        reprinted: None,
+    };
+    asserted_targets.visit_program(&mut parsed.program);
+    let mut plan = crate::js_edits::Plan::default();
+    plan.list.add(asserted_targets.edits);
+    let (generated, map) = generate_output(&parsed.program, file, source, plan)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: false,
@@ -5977,6 +5851,8 @@ fn instrument_candidate_with_binding(
     capability_wrapper: Option<&str>,
     elide_type_imports: bool,
 ) -> Result<CandidateOutput, CandidateError> {
+    use crate::js_copy::Piece;
+    use crate::js_edits::{Edits, Stage};
     let _positions = PositionScope::enter();
     let source_type =
         project_source_type(Path::new(file)).map_err(CandidateError::UnknownSourceType)?;
@@ -6012,8 +5888,15 @@ fn instrument_candidate_with_binding(
             capability_wrapper,
         );
     }
-    let safety = analyze_safety(&allocator, &mut parsed.program, source, file);
-    let erased = erased_imports(&parsed.program, elide_type_imports);
+    let semantics = file_semantics(&parsed.program);
+    let safety = analyze_safety(
+        &allocator,
+        &mut parsed.program,
+        source,
+        file,
+        &semantics.scoping,
+    );
+    let erased = erased_imports(&parsed.program, &semantics.scoping, elide_type_imports);
     let excluded_statements = parsed
         .program
         .body
@@ -6033,14 +5916,6 @@ fn instrument_candidate_with_binding(
             }
         })
         .collect();
-    let point_analysis = collect_points(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-        &erased,
-    );
     let mut collector = DecisionCollector {
         source,
         file,
@@ -6082,55 +5957,24 @@ fn instrument_candidate_with_binding(
     };
     let top_level_awaits =
         probes_enabled() && crate::js_value_reads::awaits_at_top_level(&parsed.program);
-    let optional_analysis = collect_optional_member_branches(
+    let Analyses {
+        points: point_analysis,
+        optional: optional_analysis,
+        call: call_analysis,
+        assignment: assignment_analysis,
+        default: default_analysis,
+        extended: extended_analysis,
+        logical: logical_analysis,
+        switch: switch_analysis,
+    } = collect_analyses(
         &allocator,
         &mut parsed.program,
         source,
         file,
         &safety.source_sensitive_functions,
-    );
-    let call_analysis = collect_optional_call_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let assignment_analysis = collect_logical_assignment_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let default_analysis = collect_default_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let extended_analysis = collect_extended_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let logical_analysis = collect_logical_value_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
+        &erased,
+        semantics.entered_loops,
         &collector.decision_logical_nodes,
-        &safety.source_sensitive_functions,
-    );
-    let switch_analysis = collect_switch_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
     );
     let mut branches = optional_analysis.branches;
     branches.extend(call_analysis.branches.clone());
@@ -6213,12 +6057,15 @@ fn instrument_candidate_with_binding(
     let default_entered_v2 = names.allocate("__scDE");
     let typescript = parsed.program.source_type.is_typescript();
     let ast = AstBuilder::new(&allocator);
+    let mut plan = crate::js_edits::Plan::default();
     let mut assignment_name_safety = AssignmentNameSafetyTransformer {
         ast,
         parenthesized_assignment_value: parenthesized_assignment_value.clone(),
         used: false,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssignmentNameSafety),
     };
     assignment_name_safety.visit_program(&mut parsed.program);
+    plan.list.add(assignment_name_safety.edits);
     let point_indices = point_analysis
         .points
         .iter()
@@ -6337,23 +6184,37 @@ fn instrument_candidate_with_binding(
         targets: statement_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         loop_depth: 0,
+        source,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::StatementProbe),
+        blocks: crate::js_edits::Edits::new(crate::js_edits::Stage::Block),
+        directive_end: None,
+        expression_body: false,
     };
     statement_transformer.visit_program(&mut parsed.program);
+    plan.list.add(statement_transformer.edits);
+    plan.list.add(statement_transformer.blocks);
     let mut function_transformer = FunctionProbeTransformer {
         ast,
         coverage_hit_v2: probe_hit_at_v2.clone(),
         targets: function_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
+        source,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::FunctionProbe),
+        blocks: crate::js_edits::Edits::new(crate::js_edits::Stage::Block),
     };
     function_transformer.visit_program(&mut parsed.program);
+    plan.list.add(function_transformer.edits);
+    plan.list.add(function_transformer.blocks);
     let mut rendered_transformer = RenderedExpressionTransformer {
         ast,
         rendered_value_v2: rendered_value_v2.clone(),
         probe_file_v2: probe_file_v2.clone(),
         targets: rendered_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::RenderedExpression),
     };
     rendered_transformer.visit_program(&mut parsed.program);
+    plan.list.add(rendered_transformer.edits);
     // Made first so a member right after an optional call can read the
     // call's frame; it rewrites the program after the members.
     let mut call_transformer = OptionalCallTransformer::new(
@@ -6376,6 +6237,7 @@ fn instrument_candidate_with_binding(
                 .map(|site| (*member, site.frame.clone()))
         })
         .collect();
+    OptionalCallRecorder(&mut call_transformer).visit_program(&parsed.program);
     let mut optional_transformer = OptionalMemberTransformer {
         ast,
         optional_select_v2: optional_select_v2.clone(),
@@ -6384,9 +6246,26 @@ fn instrument_candidate_with_binding(
         links: optional_analysis.links,
         call_frames,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::OptionalMember),
     };
     optional_transformer.visit_program(&mut parsed.program);
+    plan.list.add(optional_transformer.edits);
     call_transformer.visit_program(&mut parsed.program);
+    plan.list.add(std::mem::replace(
+        &mut call_transformer.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::OptionalCall),
+    ));
+    for edits in [
+        &mut call_transformer.temporaries,
+        &mut call_transformer.callee_markers,
+        &mut call_transformer.markers,
+        &mut call_transformer.root_edits,
+    ] {
+        plan.list.add(std::mem::replace(
+            edits,
+            crate::js_edits::Edits::new(crate::js_edits::Stage::OptionalCall),
+        ));
+    }
     let mut default_transformer = DefaultTransformer {
         ast,
         default_selected_v2: default_selected_v2.clone(),
@@ -6401,8 +6280,16 @@ fn instrument_candidate_with_binding(
         parameter_pattern_depth: 0,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         typescript,
+        source,
+        tails: Vec::new(),
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::DefaultValue),
+        entries_edits: crate::js_edits::Edits::new(crate::js_edits::Stage::DefaultEntries),
+        blocks: crate::js_edits::Edits::new(crate::js_edits::Stage::Block),
     };
     default_transformer.visit_program(&mut parsed.program);
+    plan.list.add(default_transformer.edits);
+    plan.list.add(default_transformer.entries_edits);
+    plan.list.add(default_transformer.blocks);
     let mut extended_transformer = ExtendedTransformer {
         ast,
         coverage_hit_v2: probe_hit_at_v2.clone(),
@@ -6412,8 +6299,19 @@ fn instrument_candidate_with_binding(
         names: name_base.fresh(),
         scope_declarations: Vec::new(),
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
+        source,
+        scope_tops: Vec::new(),
+        temporaries: crate::js_edits::Edits::new(crate::js_edits::Stage::ExtendedTemporaries),
+        entries: crate::js_edits::Edits::new(crate::js_edits::Stage::ExtendedEntries),
+        blocks: crate::js_edits::Edits::new(crate::js_edits::Stage::Block),
+        wraps: crate::js_edits::Edits::new(crate::js_edits::Stage::ExtendedWrap),
+        previous_unterminated: None,
     };
     extended_transformer.visit_program(&mut parsed.program);
+    plan.list.add(extended_transformer.temporaries);
+    plan.list.add(extended_transformer.entries);
+    plan.list.add(extended_transformer.blocks);
+    plan.list.add(extended_transformer.wraps);
     let mut transformer = ControlProbeV2Transformer {
         ast,
         decisions: &collector.decisions,
@@ -6429,11 +6327,49 @@ fn instrument_candidate_with_binding(
         parameter_depth: 0,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         after_statement: None,
+        after_text: None,
         label_body: false,
         labelled: false,
         inline_names: None,
+        source,
+        temporaries: Edits::new(Stage::DecisionTemporaries),
+        entries: Edits::new(Stage::DecisionEntries),
+        blocks: Edits::new(Stage::Block),
+        wraps: Edits::new(Stage::DecisionWrap),
+        branches: Edits::new(Stage::DecisionBranch),
+        values: Edits::new(Stage::DecisionValue),
+        conditions: Edits::new(Stage::DecisionCondition),
+        frames: Vec::new(),
+        wrappers: plan.list.wrappers(),
+        bound: u32::MAX,
+        probe_block: None,
+        arrow_body: None,
+        unterminated_before: None,
     };
     transformer.visit_program(&mut parsed.program);
+    for stage in [
+        Stage::DecisionTemporaries,
+        Stage::DecisionEntries,
+        Stage::DecisionWrap,
+        Stage::DecisionBranch,
+        Stage::DecisionValue,
+        Stage::DecisionCondition,
+    ] {
+        let edits = match stage {
+            Stage::DecisionTemporaries => &mut transformer.temporaries,
+            Stage::DecisionEntries => &mut transformer.entries,
+            Stage::DecisionWrap => &mut transformer.wraps,
+            Stage::DecisionBranch => &mut transformer.branches,
+            Stage::DecisionValue => &mut transformer.values,
+            _ => &mut transformer.conditions,
+        };
+        plan.list.add(std::mem::replace(edits, Edits::new(stage)));
+    }
+    plan.list.add(std::mem::replace(
+        &mut transformer.blocks,
+        Edits::new(Stage::Block),
+    ));
+    let decision_frames = std::mem::take(&mut transformer.frames);
     let mut logical_transformer = LogicalValueTransformer {
         ast,
         select_short_v2: select_short_v2.clone(),
@@ -6456,16 +6392,65 @@ fn instrument_candidate_with_binding(
         logical_targets: selection_targets,
         assignment_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
+        source,
+        edits: Edits::new(Stage::Selection),
+        temporaries: Edits::new(Stage::SelectionTemporaries),
+        frame_temporaries: HashMap::default(),
+        after_declaration_text: Vec::new(),
+        after_declarations: Edits::new(Stage::SelectionRecords),
+        arrow_body: None,
+        decision_frames: decision_frames
+            .iter()
+            .map(|(span, _)| span_key(*span))
+            .collect(),
+        wrappers: plan.list.wrappers(),
+        bound: u32::MAX,
     };
     logical_transformer.visit_program(&mut parsed.program);
+    plan.list.add(std::mem::replace(
+        &mut logical_transformer.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::Selection),
+    ));
+    plan.list.add(std::mem::replace(
+        &mut logical_transformer.after_declarations,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::SelectionRecords),
+    ));
+    plan.list.add(std::mem::replace(
+        &mut logical_transformer.temporaries,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::SelectionTemporaries),
+    ));
+    // A decision's frame: `(()=>{let ..;return value;})()`, the selections'
+    // `let` first.
+    let mut frames = Edits::new(Stage::DecisionFrame);
+    for (span, names) in decision_frames {
+        let (start, end) = (span.start, span.end);
+        frames.open_expression(start, end, "(()=>{");
+        if let Some(selections) = logical_transformer
+            .frame_temporaries
+            .remove(&span_key(span))
+        {
+            frames.open_expression_with(start, end, Piece::Statement(selections));
+        }
+        let own = format!("let {};", names.join(","));
+        frames.open_expression_with(start, end, Piece::Statement(own));
+        frames.open_expression(start, end, "return ");
+        frames.close_expression(end, start, ";})()");
+    }
+    plan.list.add(frames);
     let mut switch_transformer = SwitchTransformer {
         ast,
         coverage_hit: coverage_hit.clone(),
         targets: switch_analysis.targets,
         names: name_base.fresh(),
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
+        source,
+        entries: crate::js_edits::Edits::new(crate::js_edits::Stage::SwitchEntries),
+        wraps: crate::js_edits::Edits::new(crate::js_edits::Stage::SwitchWrap),
+        previous_unterminated: None,
     };
     switch_transformer.visit_program(&mut parsed.program);
+    plan.list.add(switch_transformer.entries);
+    plan.list.add(switch_transformer.wraps);
     // The probes (with SUPERCOV_MUTANTS=1): each relational comparison of
     // the source records whether its operands were less, equal, greater or
     // unordered, and the infection probes whether Stryker's replacement
@@ -6486,10 +6471,15 @@ fn instrument_candidate_with_binding(
         source,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         placed: Vec::new(),
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::Comparison),
     };
     if probes_enabled() {
         comparison_transformer.visit_program(&mut parsed.program);
     }
+    plan.list.add(std::mem::replace(
+        &mut comparison_transformer.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::Comparison),
+    ));
     let mut infection_transformer = InfectionProbeTransformer {
         ast,
         helpers: comparison_transformer.helpers,
@@ -6498,31 +6488,69 @@ fn instrument_candidate_with_binding(
         source,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         placed: Vec::new(),
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::InfectionProbe),
+        question_dot: source.find("?."),
     };
     if probes_enabled() {
         infection_transformer.visit_program(&mut parsed.program);
     }
+    let mut infection_edits = std::mem::replace(
+        &mut infection_transformer.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::InfectionProbe),
+    );
+    infection_edits.rewrite(|text| {
+        for (export, name) in &infection_transformer.helpers.named {
+            let mark = helper_mark(export);
+            if text.contains(&mark) {
+                *text = text.replace(&mark, name);
+            }
+        }
+    });
+    plan.list.add(infection_edits);
     let mut helpers = infection_transformer.helpers;
+    let mut read_edits = crate::js_edits::Edits::new(crate::js_edits::Stage::ValueRead);
     if !value_reads.nodes.is_empty() {
         let mut name = |export| helpers.name(export);
-        crate::js_value_reads::ReadTransformer {
+        let mut reads = crate::js_value_reads::ReadTransformer {
             ast,
             file: probe_file_v2.clone(),
             helper: &mut name,
             base: reads_base,
             nodes: &value_reads.nodes,
             done: HashSet::default(),
-        }
-        .visit_program(&mut parsed.program);
+            edits: read_edits,
+            mark: helper_mark,
+        };
+        reads.visit_program(&mut parsed.program);
+        read_edits = reads.edits;
     }
+    let mut resume_edits = crate::js_edits::Edits::new(crate::js_edits::Stage::Resume);
+    let mut loop_edits = crate::js_edits::Edits::new(crate::js_edits::Stage::ResumeLoop);
     if top_level_awaits {
         let mut name = |export| helpers.name(export);
-        crate::js_value_reads::ResumeTransformer {
+        let mut resume = crate::js_value_reads::ResumeTransformer {
             ast,
             file: probe_file_v2.clone(),
             helper: &mut name,
-        }
-        .visit_program(&mut parsed.program);
+            edits: resume_edits,
+            loops: loop_edits,
+            mark: helper_mark,
+            source,
+        };
+        resume.visit_program(&mut parsed.program);
+        resume_edits = resume.edits;
+        loop_edits = resume.loops;
+    }
+    for mut edits in [read_edits, resume_edits, loop_edits] {
+        edits.rewrite(|text| {
+            for (export, name) in &helpers.named {
+                let mark = helper_mark(export);
+                if text.contains(&mark) {
+                    *text = text.replace(&mark, name);
+                }
+            }
+        });
+        plan.list.add(edits);
     }
     let probe_helpers = helpers.named;
     let mutants = mutant_facts.map_or_else(Vec::new, |(ledger, facts)| {
@@ -6547,8 +6575,17 @@ fn instrument_candidate_with_binding(
         with_request_phase: with_request_phase.clone(),
         used: false,
         names: name_base.fresh(),
+        source,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::RouteRequestPhase),
+        added: Vec::new(),
+        top: None,
     };
     route_transformer.transform_program(&mut parsed.program);
+    plan.top = route_transformer.top;
+    plan.list.add(std::mem::replace(
+        &mut route_transformer.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::RouteRequestPhase),
+    ));
     let mut request_transformer = RequestPhaseTransformer {
         ast,
         with_request_phase: with_request_phase.clone(),
@@ -6566,8 +6603,13 @@ fn instrument_candidate_with_binding(
             ],
             counts: vec![0; point_analysis.points.len()],
         },
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::RequestPhase),
     };
     request_transformer.visit_program(&mut parsed.program);
+    plan.list.add(std::mem::replace(
+        &mut request_transformer.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::RequestPhase),
+    ));
     let uses_request_phase = request_transformer.used;
 
     // Neither ids nor text: a module carries its table's key and the size of
@@ -6752,15 +6794,24 @@ fn instrument_candidate_with_binding(
         &runtime_object,
     );
 
-    if let Some(wrapper) = capability_wrapper {
-        transform_capability_imports(&allocator, &mut parsed.program, source, wrapper);
-    }
+    let mut capability_edits = Edits::new(Stage::CapabilityImports);
+    let wrapped = capability_wrapper.map_or(0, |wrapper| {
+        transform_capability_imports(
+            &allocator,
+            &mut parsed.program,
+            source,
+            wrapper,
+            &mut capability_edits,
+        )
+    });
+    plan.list.add(capability_edits);
     let limitations = Vec::new();
-    mark_generated_statements(ast, &mut parsed.program);
     let mut asserted_targets = AssertedTargetTransformer {
         ast: AstBuilder::new(&allocator),
         referenced: Vec::new(),
         merger: Some(merger),
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssertedTarget),
+        reprinted: None,
     };
     asserted_targets.visit_program(&mut parsed.program);
     let mut follows = asserted_targets
@@ -6769,6 +6820,14 @@ fn instrument_candidate_with_binding(
         .map(|merger| merger.follows)
         .unwrap_or_default();
     follows.sort_unstable();
+    // The runtime's two bindings, after the capability wrapper's import.
+    plan.header = 2 + usize::from(wrapped > 0);
+    plan.trailer = probes_enabled();
+    plan.dropped = follows.iter().map(|[place, _]| *place).collect();
+    plan.list.add(std::mem::replace(
+        &mut asserted_targets.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::AssertedTarget),
+    ));
     let probe_table = ProbeTable::new(file, point_ids, decision_ids, follows);
     // The registration was written at the top of this module, as the walks
     // since keep it.
@@ -6782,8 +6841,7 @@ fn instrument_candidate_with_binding(
         &mcdc_begin,
         &asserted_targets.referenced,
     );
-    let (code, map) =
-        generate_candidate(&parsed.program, file, &safety.source_sensitive_functions)?;
+    let (code, map) = generate_output(&parsed.program, file, source, plan)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -6877,7 +6935,8 @@ fn instrument_strong<'a>(
     if strong_files().is_some_and(|files| !files.contains(file)) {
         return Ok(written_as_is(source, file, Vec::new()));
     }
-    let safety = analyze_safety(allocator, program, source, file);
+    let semantics = file_semantics(program);
+    let safety = analyze_safety(allocator, program, source, file, &semantics.scoping);
     let ledger = crate::js_mutants::enumerate(program, source);
     let facts = crate::js_mutant_links::MutantFacts::collect(program, source, &[]);
     let module_syntax = program.body.iter().any(|statement| {
@@ -6919,7 +6978,7 @@ fn instrument_strong<'a>(
     let probe_file_v2 = names.allocate("__scF");
     let probe_clock_v2 = names.allocate("__scC");
     let probe_hits_v2 = names.allocate("__scS");
-    let placed = crate::js_schemata::place(
+    let (placed, switches) = crate::js_schemata::place(
         allocator,
         program,
         file,
@@ -6959,8 +7018,18 @@ fn instrument_strong<'a>(
         ast,
         parenthesized_assignment_value: parenthesized_assignment_value.clone(),
         used: false,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssignmentNameSafety),
     };
     assignment_name_safety.visit_program(program);
+    let mut plan = crate::js_edits::Plan::default();
+    for switches in switches {
+        plan.list.add(switches);
+    }
+    plan.list.add(std::mem::replace(
+        &mut assignment_name_safety.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::AssignmentNameSafety),
+    ));
+    let authors = program.body.len();
     let mut runtime_imports = vec![("mcdcBegin", &mcdc_begin)];
     if assignment_name_safety.used {
         runtime_imports.push((
@@ -7011,11 +7080,16 @@ fn instrument_strong<'a>(
         runtime_imports,
         &runtime_object,
     );
+    plan.header = program.body.len() - authors;
     if let Some(wrapper) = capability_wrapper {
-        transform_capability_imports(allocator, program, source, wrapper);
+        let mut edits = crate::js_edits::Edits::new(crate::js_edits::Stage::CapabilityImports);
+        // The wrapper's import goes first, before the runtime's bindings.
+        if transform_capability_imports(allocator, program, source, wrapper, &mut edits) > 0 {
+            plan.header += 1;
+        }
+        plan.list.add(edits);
     }
-    mark_generated_statements(ast, program);
-    let (code, map) = generate_candidate(program, file, &safety.source_sensitive_functions)?;
+    let (code, map) = generate_output(program, file, source, plan)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -7299,6 +7373,87 @@ fn probe_temporaries<'a>(
     ))
 }
 
+/// The author's text an expression is, through the nodes of Supercov's an
+/// earlier transformer wrapped it in: from the first of the author's nodes
+/// in it to the last.
+pub(crate) fn authored_span(expression: &Expression<'_>) -> Option<Span> {
+    let span = expression.span();
+    if !crate::js_edits::is_supercovs(span) {
+        return Some(span);
+    }
+    let inner: Vec<Span> = match expression {
+        Expression::SequenceExpression(sequence) => sequence
+            .expressions
+            .iter()
+            .filter_map(authored_span)
+            .collect(),
+        Expression::CallExpression(call) => std::iter::once(&call.callee)
+            .filter_map(authored_span)
+            .chain(
+                call.arguments
+                    .iter()
+                    .filter_map(Argument::as_expression)
+                    .filter_map(authored_span),
+            )
+            .collect(),
+        Expression::ParenthesizedExpression(parenthesized) => {
+            authored_span(&parenthesized.expression)
+                .into_iter()
+                .collect()
+        }
+        // A decision's condition kept in its temporary.
+        Expression::AssignmentExpression(assignment) => {
+            authored_span(&assignment.right).into_iter().collect()
+        }
+        _ => Vec::new(),
+    };
+    let start = inner.iter().map(|span| span.start).min()?;
+    let end = inner.iter().map(|span| span.end).max()?;
+    Some(Span::new(start, end))
+}
+
+/// `let a, b;` as the code generator prints `probe_temporaries`.
+fn temporaries_text(names: &[String], typescript: bool) -> String {
+    let annotation = if typescript { ":any" } else { "" };
+    let declared = names
+        .iter()
+        .map(|name| format!("{name}{annotation}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("let {declared};")
+}
+
+/// Where Supercov's statements at the top of a body go: before the author's
+/// first statement, before the expression an arrow's body was (where the
+/// function probe made it a block), or at `end`; and the end of a last
+/// directive that leaves out its `;`.
+fn scope_top(
+    statements: &[Statement<'_>],
+    directives: &[oxc_ast::ast::Directive<'_>],
+    end: u32,
+    source: &str,
+) -> (u32, Option<u32>) {
+    let author = statements
+        .iter()
+        .find(|statement| !crate::js_edits::is_supercovs(statement.span()))
+        .map(crate::js_edits::statement_start);
+    let returned = || {
+        statements.iter().find_map(|statement| match statement {
+            Statement::ReturnStatement(node) => node
+                .argument
+                .as_ref()
+                .map(|argument| argument.span())
+                .filter(|span| !crate::js_edits::is_supercovs(*span))
+                .map(|span| span.start),
+            _ => None,
+        })
+    };
+    (
+        author.or_else(returned).unwrap_or(end),
+        crate::js_edits::directives_end(directives, source),
+    )
+}
+
 /// `T = value`, as an expression.
 fn assign_temporary<'a>(ast: AstBuilder<'a>, name: &str, value: Expression<'a>) -> Expression<'a> {
     ast.expression_assignment(
@@ -7357,9 +7512,31 @@ struct StatementProbeTransformer<'a> {
     /// Loops around the statement in its own function: a statement in a loop
     /// body repeats, and its probe keeps the inline check there.
     loop_depth: usize,
+    source: &'a str,
+    edits: crate::js_edits::Edits,
+    /// The braces of each block made around a probed statement.
+    blocks: crate::js_edits::Edits,
+    /// The end of the last directive of the body whose statements come next,
+    /// where it leaves out its `;`.
+    directive_end: Option<u32>,
+    /// The statements next visited are an arrow's expression body.
+    expression_body: bool,
 }
 
 impl<'a> StatementProbeTransformer<'a> {
+    /// The probe's text, as the code generator prints it.
+    fn probe_text(&self, target: &PointTarget) -> String {
+        let index = crate::js_edits::number(target.index);
+        if self.loop_depth > 0 {
+            format!(
+                "{}[{index}]==={}.e||{}({index});",
+                self.probe_hits_v2, self.probe_clock_v2, self.coverage_hit_v2
+            )
+        } else {
+            format!("{}({index});", self.coverage_hit_v2)
+        }
+    }
+
     fn probe(&self, target: &PointTarget) -> Statement<'a> {
         if self.loop_depth > 0 {
             probe_v2_hit(
@@ -7419,6 +7596,21 @@ impl<'a> StatementProbeTransformer<'a> {
         // statement's own start and end: a coverage tool mapping the copy back
         // (nyc, Jest) dropped a statement whose end was a brace of nowhere.
         let span = statement.span();
+        if crate::js_edits::is_supercovs(span) || matches!(statement, Statement::BlockStatement(_))
+        {
+            self.edits
+                .unrecorded("a probe's block around a block or Supercov's statement");
+        }
+        let start = crate::js_edits::statement_start(statement);
+        self.edits.open_statement(start, span.end, "{");
+        for target in &ids {
+            self.edits
+                .probe(start, self.probe_text(target), target.index, None);
+        }
+        if crate::js_edits::unterminated(statement, self.source) {
+            self.edits.terminate(span.end);
+        }
+        self.edits.close_statement(span.end, start, "}");
         let original = statement.take_in(self.ast.allocator);
         let mut body = self.ast.vec_with_capacity(ids.len() + 1);
         body.extend(ids.iter().map(|target| self.probe(target)));
@@ -7431,13 +7623,40 @@ impl<'a> VisitMut<'a> for StatementProbeTransformer<'a> {
     fn visit_statements(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
         let original = statements.take_in(self.ast.allocator);
         let mut instrumented = self.ast.vec_with_capacity(original.len() * 2);
+        // Where the author's statement before ends without its `;`.
+        let mut previous_unterminated = self.directive_end.take();
+        let expression_body = std::mem::take(&mut self.expression_body);
         for mut statement in original {
             let ids = self.take_statement_ids(&statement);
             self.visit_statement(&mut statement);
+            if !ids.is_empty() {
+                if crate::js_edits::is_supercovs(statement.span()) || expression_body {
+                    self.edits
+                        .unrecorded("a probe before Supercov's statement or in an expression body");
+                }
+                let start = crate::js_edits::statement_start(&statement);
+                for target in &ids {
+                    let text = self.probe_text(target);
+                    self.edits
+                        .probe(start, text, target.index, previous_unterminated);
+                }
+            }
+            previous_unterminated = crate::js_edits::unterminated(&statement, self.source)
+                .then_some(statement.span().end);
             instrumented.extend(ids.iter().map(|target| self.probe(target)));
             instrumented.push(statement);
         }
         *statements = instrumented;
+    }
+
+    fn visit_program(&mut self, program: &mut Program<'a>) {
+        self.directive_end = crate::js_edits::directives_end(&program.directives, self.source);
+        walk_mut::walk_program(self, program);
+    }
+
+    fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
+        self.directive_end = crate::js_edits::directives_end(&body.directives, self.source);
+        walk_mut::walk_function_body(self, body);
     }
 
     fn visit_function(&mut self, function: &mut Function<'a>, flags: ScopeFlags) {
@@ -7458,7 +7677,9 @@ impl<'a> VisitMut<'a> for StatementProbeTransformer<'a> {
             return;
         }
         self.within(0, |this| {
+            this.expression_body = function.expression;
             walk_mut::walk_arrow_function_expression(this, function);
+            this.expression_body = false;
         });
     }
 
@@ -7529,6 +7750,7 @@ struct RenderedExpressionTransformer<'a> {
     probe_file_v2: String,
     targets: HashMap<SpanKey, PointTarget>,
     source_sensitive_functions: HashSet<SpanKey>,
+    edits: crate::js_edits::Edits,
 }
 
 impl<'a> RenderedExpressionTransformer<'a> {
@@ -7571,6 +7793,18 @@ impl<'a> VisitMut<'a> for RenderedExpressionTransformer<'a> {
         let Some(target) = self.targets.remove(&span_key(span)) else {
             return;
         };
+        self.edits.wrap(
+            span.start,
+            span.end,
+            &format!(
+                "{}({},{},",
+                self.rendered_value_v2,
+                self.probe_file_v2,
+                crate::js_edits::number(target.index)
+            ),
+            ")",
+            true,
+        );
         let inner = container
             .expression
             .take_in(self.ast.allocator)
@@ -7584,9 +7818,35 @@ struct FunctionProbeTransformer<'a> {
     coverage_hit_v2: String,
     targets: HashMap<SpanKey, PointTarget>,
     source_sensitive_functions: HashSet<SpanKey>,
+    source: &'a str,
+    edits: crate::js_edits::Edits,
+    /// The `{` of each arrow whose expression body becomes a block.
+    blocks: crate::js_edits::Edits,
 }
 
 impl<'a> FunctionProbeTransformer<'a> {
+    /// The probe's text, as the code generator prints it.
+    fn probe_text(&self, target: &PointTarget) -> String {
+        format!(
+            "{}({});",
+            self.coverage_hit_v2,
+            crate::js_edits::number(target.index)
+        )
+    }
+
+    /// The probe's edit at the top of a body of statements: before the
+    /// author's first statement, or before the body's `}` where it has none.
+    fn record_entry(&mut self, body: &FunctionBody<'a>, target: &PointTarget) {
+        let first = body
+            .statements
+            .iter()
+            .find(|statement| !crate::js_edits::is_supercovs(statement.span()));
+        let at = first.map_or(body.span.end - 1, crate::js_edits::statement_start);
+        let after = crate::js_edits::directives_end(&body.directives, self.source);
+        let text = self.probe_text(target);
+        self.edits.probe(at, text, target.index, after);
+    }
+
     /// A function's entry runs once per call, never in a loop of its own.
     fn probe(&self, target: &PointTarget) -> Statement<'a> {
         self.ast.statement_expression(
@@ -7606,12 +7866,12 @@ impl<'a> VisitMut<'a> for FunctionProbeTransformer<'a> {
         }
         // A function is given a point only where it has a body.
         if let Some(target) = self.targets.remove(&span_key(function.span)) {
-            function
+            let body = function
                 .body
                 .as_mut()
-                .expect("a function with a point has a body")
-                .statements
-                .insert(0, self.probe(&target));
+                .expect("a function with a point has a body");
+            self.record_entry(body, &target);
+            body.statements.insert(0, self.probe(&target));
         }
         walk_mut::walk_function(self, function, flags);
     }
@@ -7629,6 +7889,12 @@ impl<'a> VisitMut<'a> for FunctionProbeTransformer<'a> {
             // probe and a return of that expression.
             match (function.expression, function.body.statements.as_mut_slice()) {
                 (true, [Statement::ExpressionStatement(statement)]) => {
+                    let span = statement.expression.span();
+                    let text = self.probe_text(&target);
+                    self.edits.open_statement(span.start, span.end, "{");
+                    self.edits.probe(span.start, text, target.index, None);
+                    self.edits.open_expression(span.start, span.end, "return ");
+                    self.edits.close_expression(span.end, span.start, ";}");
                     let expression = statement.expression.take_in(self.ast.allocator);
                     function.expression = false;
                     function.body.statements.clear();
@@ -7638,7 +7904,10 @@ impl<'a> VisitMut<'a> for FunctionProbeTransformer<'a> {
                         .statements
                         .push(self.ast.statement_return(Span::default(), Some(expression)));
                 }
-                _ => function.body.statements.insert(0, probe),
+                _ => {
+                    self.record_entry(&function.body, &target);
+                    function.body.statements.insert(0, probe);
+                }
             }
         }
         walk_mut::walk_arrow_function_expression(self, function);
@@ -7655,6 +7924,7 @@ struct OptionalMemberTransformer<'a> {
     /// For a target right after an optional call, that call's frame.
     call_frames: HashMap<SpanKey, String>,
     source_sensitive_functions: HashSet<SpanKey>,
+    edits: crate::js_edits::Edits,
 }
 
 impl<'a> OptionalMemberTransformer<'a> {
@@ -7720,6 +7990,40 @@ impl<'a> OptionalMemberTransformer<'a> {
             Expression::ThisExpression(this) => Some(self.ast.expression_this(this.span)),
             _ => None,
         };
+        // A name or `this` read again is the author's text; the operand the
+        // helper records is a copy of it, printed as Supercov's.
+        let mut arguments = String::new();
+        if links != 0 {
+            arguments.push(',');
+            arguments.push_str(&crate::js_edits::number(usize::from(links)));
+        }
+        if let Some(frame) = &call_frame {
+            arguments.push(',');
+            arguments.push_str(frame);
+        }
+        let head = format!(
+            "{}({},{},",
+            self.optional_select_v2,
+            self.probe_file_v2,
+            crate::js_edits::number(first)
+        );
+        let object_span = object.span();
+        match &again {
+            Some(again) => {
+                let name = match again {
+                    Expression::Identifier(identifier) => identifier.name.as_str(),
+                    _ => "this",
+                };
+                self.edits
+                    .open(object_span.start, &format!("({head}{name}{arguments}),"));
+                self.edits.close(object_span.start, object_span.end, ")");
+            }
+            None => {
+                self.edits.open(object_span.start, &head);
+                self.edits
+                    .close(object_span.start, object_span.end, &format!("{arguments})"));
+            }
+        }
         let mut operand = object.take_in(self.ast.allocator);
         if again.is_some() {
             *operand.span_mut() = Span::default();
@@ -7793,7 +8097,17 @@ struct OptionalCallTransformer<'a, 's> {
     sites: HashMap<SpanKey, OptionalCallSiteRuntime>,
     roots: HashMap<SpanKey, Vec<SpanKey>>,
     source_sensitive_functions: HashSet<SpanKey>,
-    _source: std::marker::PhantomData<&'s str>,
+    source: &'s str,
+    /// Where each open scope's temporaries go, and the `;` its directives
+    /// leave out.
+    scope_tops: Vec<(u32, Option<u32>)>,
+    /// The calls whose commas are already Supercov's.
+    separated: HashSet<SpanKey>,
+    edits: crate::js_edits::Edits,
+    temporaries: crate::js_edits::Edits,
+    callee_markers: crate::js_edits::Edits,
+    markers: crate::js_edits::Edits,
+    root_edits: crate::js_edits::Edits,
 }
 
 impl<'a, 's> OptionalCallTransformer<'a, 's> {
@@ -7832,8 +8146,107 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
             sites,
             roots,
             source_sensitive_functions,
-            _source: std::marker::PhantomData,
+            source,
+            scope_tops: Vec::new(),
+            separated: HashSet::default(),
+            edits: crate::js_edits::Edits::new(crate::js_edits::Stage::OptionalCall),
+            temporaries: crate::js_edits::Edits::new(
+                crate::js_edits::Stage::OptionalCallTemporaries,
+            ),
+            callee_markers: crate::js_edits::Edits::new(
+                crate::js_edits::Stage::OptionalCallCalleeMarker,
+            ),
+            markers: crate::js_edits::Edits::new(crate::js_edits::Stage::OptionalCallMarker),
+            root_edits: crate::js_edits::Edits::new(crate::js_edits::Stage::OptionalCallRoot),
         }
+    }
+
+    /// `(T = 1, ` and `)` around the author's text at `span`.
+    fn record_reached(&mut self, frame: &str, span: Span) {
+        self.edits.open(span.start, &format!("(({frame}=1),"));
+        self.edits.close(span.start, span.end, ")");
+    }
+
+    /// `(T = 1, ` and `)` around whatever holds the text at `span`: the
+    /// optional member's helper around a private field's object (`q?.#p`),
+    /// or an inner optional call's own wrapper (`(a?.b?.())?.()`), included.
+    fn record_reached_slot(&mut self, frame: &str, span: Span) {
+        self.edits
+            .wrap(span.start, span.end, &format!("(({frame}=1),"), ")", true);
+    }
+
+    /// The text a callee becomes, as `instrument_callee` changes it.
+    fn record_callee(&mut self, callee: &Expression<'a>, site: &OptionalCallSiteRuntime) {
+        let frame = site.frame.as_str();
+        let static_member = |edits: &mut crate::js_edits::Edits,
+                             member: &StaticMemberExpression<'a>| {
+            edits.replace(
+                member.object.span().end,
+                member.span.end,
+                &format!(
+                    "{}[({frame}=1,`{}`)]",
+                    if member.optional { "?." } else { "" },
+                    member.property.name
+                ),
+            );
+        };
+        match callee {
+            Expression::ComputedMemberExpression(member) => {
+                self.record_reached(frame, member.expression.span());
+            }
+            Expression::StaticMemberExpression(member) => static_member(&mut self.edits, member),
+            Expression::PrivateFieldExpression(member) => {
+                self.record_reached_slot(frame, member.object.span());
+            }
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::ComputedMemberExpression(member) => {
+                    self.record_reached(frame, member.expression.span());
+                }
+                ChainElement::StaticMemberExpression(member) => {
+                    static_member(&mut self.edits, member);
+                }
+                ChainElement::PrivateFieldExpression(member) => {
+                    self.record_reached_slot(frame, member.object.span());
+                }
+                ChainElement::CallExpression(_) | ChainElement::TSNonNullExpression(_) => {
+                    self.record_reached_slot(frame, chain.span);
+                }
+            },
+            Expression::ParenthesizedExpression(wrapped) => {
+                self.record_callee(&wrapped.expression, site);
+            }
+            Expression::TSAsExpression(wrapped) => self.record_callee(&wrapped.expression, site),
+            Expression::TSSatisfiesExpression(wrapped) => {
+                self.record_callee(&wrapped.expression, site);
+            }
+            Expression::TSTypeAssertion(wrapped) => self.record_callee(&wrapped.expression, site),
+            Expression::TSNonNullExpression(wrapped) => {
+                self.record_callee(&wrapped.expression, site);
+            }
+            Expression::CallExpression(call) => {
+                self.record_separators(call);
+                let more =
+                    !call.arguments.is_empty() || self.sites.contains_key(&span_key(call.span));
+                let at = Self::arguments_start(call);
+                self.callee_markers.open(
+                    at,
+                    &format!(
+                        "...({frame}=1,{}.none){}",
+                        self.probe_file_v2,
+                        if more { "," } else { "" }
+                    ),
+                );
+            }
+            other => self.record_reached(frame, other.span()),
+        }
+    }
+
+    /// Where a call's first argument goes: before the author's first, or
+    /// before its `)`.
+    fn arguments_start(call: &CallExpression<'a>) -> u32 {
+        call.arguments
+            .first()
+            .map_or(call.span.end - 1, |argument| argument.span().start)
     }
 
     fn identifier(&self, name: &str) -> Expression<'a> {
@@ -7862,8 +8275,9 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
         )
     }
 
-    fn enter_scope(&mut self) {
+    fn enter_scope(&mut self, top: (u32, Option<u32>)) {
         self.scope_declarations.push(Vec::new());
+        self.scope_tops.push(top);
     }
 
     fn leave_scope(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
@@ -7871,9 +8285,18 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
             .scope_declarations
             .pop()
             .expect("optional-call scope stack must remain balanced");
+        let (at, after) = self
+            .scope_tops
+            .pop()
+            .expect("optional-call scope stack must remain balanced");
         if names.is_empty() {
             return;
         }
+        if let Some(end) = after {
+            self.temporaries.terminate(end);
+        }
+        self.temporaries
+            .statement(at, temporaries_text(&names, self.typescript));
         statements.insert(0, probe_temporaries(self.ast, names, self.typescript));
     }
 
@@ -7976,10 +8399,94 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
         }
     }
 
+    /// The text an optional call site gains, read off the author's tree
+    /// before any transformer changed it.
+    fn record_call(&mut self, call: &CallExpression<'a>, site: &OptionalCallSiteRuntime) {
+        if let Expression::StaticMemberExpression(member) = &call.callee {
+            return self.record_reprinted_call(call, member, site);
+        }
+        self.record_callee(&call.callee, site);
+        self.markers.open(
+            Self::arguments_start(call),
+            &format!(
+                "...({}=2,{}.none){}",
+                site.frame,
+                self.probe_file_v2,
+                if call.arguments.is_empty() { "" } else { "," }
+            ),
+        );
+        self.record_separators(call);
+    }
+
+    /// A call that gains an argument of Supercov's is printed with its own
+    /// commas between the author's arguments.
+    fn record_separators(&mut self, call: &CallExpression<'a>) {
+        // Once, when it is both a site and a site's callee.
+        if !self.separated.insert(span_key(call.span)) {
+            return;
+        }
+        for pair in call.arguments.windows(2) {
+            self.edits
+                .replace(pair[0].span().end, pair[1].span().start, ",");
+        }
+        // And without the author's trailing comma, nor the space around it.
+        if let Some(last) = call.arguments.last() {
+            let end = last.span().end as usize;
+            let next = |from: usize| {
+                from + self.source[from..]
+                    .bytes()
+                    .position(|byte| !byte.is_ascii_whitespace())
+                    .unwrap_or(self.source.len() - from)
+            };
+            let comma = next(end);
+            if self.source.as_bytes().get(comma) == Some(&b',') {
+                self.edits.replace(end as u32, next(comma + 1) as u32, "");
+            }
+        }
+    }
+
     fn instrument_call(&self, call: &mut CallExpression<'a>, site: &OptionalCallSiteRuntime) {
         let callee = call.callee.take_in(self.ast.allocator);
         call.callee = self.instrument_callee(callee, site);
         call.arguments.insert(0, self.marker_spread(&site.frame, 2));
+    }
+
+    /// A call whose callee `a.b` becomes `a[(T = 1, "b")]` is printed anew
+    /// around the author's object and arguments: its own `(`, `,` and `)`
+    /// are Supercov's.
+    fn record_reprinted_call(
+        &mut self,
+        call: &CallExpression<'a>,
+        member: &StaticMemberExpression<'a>,
+        site: &OptionalCallSiteRuntime,
+    ) {
+        let frame = &site.frame;
+        let opened = format!(
+            "{}[({frame}=1,`{}`)]{}(",
+            if member.optional { "?." } else { "" },
+            member.property.name,
+            if call.optional { "?." } else { "" },
+        );
+        // The marker first in the arguments, where an outer call whose
+        // callee this call is puts its own before it (`a?.b?.()?.()`).
+        let start = Self::arguments_start(call);
+        self.edits.replace(member.object.span().end, start, &opened);
+        self.markers.open(
+            start,
+            &format!(
+                "...({frame}=2,{}.none){}",
+                self.probe_file_v2,
+                if call.arguments.is_empty() { "" } else { "," }
+            ),
+        );
+        let mut from = start;
+        for argument in &call.arguments {
+            if from != start {
+                self.edits.replace(from, argument.span().start, ",");
+            }
+            from = argument.span().end;
+        }
+        self.edits.replace(from, call.span.end, ")");
     }
 
     /// `...(T = value, file.none)`: runs only when the call goes ahead, before
@@ -8002,6 +8509,41 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
             ]),
         );
         Argument::SpreadElement(self.ast.alloc_spread_element(Span::default(), marked))
+    }
+
+    /// Supercov's sequence around the author's chain at `span`.
+    fn record_root(&mut self, span: Span, site_keys: &[SpanKey]) {
+        let sites = site_keys
+            .iter()
+            .map(|key| {
+                self.sites
+                    .get(key)
+                    .expect("optional-call root must reference a known site")
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        // Supercov's sequence around the author's chain: in parentheses,
+        // and each assignment in its own, as the copy prints a node of
+        // Supercov's that holds the author's.
+        let mut opened = String::from("(");
+        for site in &sites {
+            opened.push_str(&format!("({}=0),", site.frame));
+        }
+        for site in &sites {
+            opened.push_str(&format!(
+                "{}({},{},",
+                self.optional_call_end_v2,
+                self.probe_file_v2,
+                crate::js_edits::number(site.first)
+            ));
+        }
+        let mut closed = String::new();
+        for site in sites.iter().rev() {
+            closed.push_str(&format!(",{})", site.frame));
+        }
+        closed.push(')');
+        self.root_edits.open(span.start, &opened);
+        self.root_edits.close(span.start, span.end, &closed);
     }
 
     fn wrap_root(&mut self, expression: &mut Expression<'a>, site_keys: &[SpanKey]) {
@@ -8044,15 +8586,67 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
     }
 }
 
+/// Reads where an optional call's text goes off the author's tree, before
+/// the members' helpers wrap the objects in it.
+struct OptionalCallRecorder<'t, 'a, 's>(&'t mut OptionalCallTransformer<'a, 's>);
+
+impl<'a> Visit<'a> for OptionalCallRecorder<'_, 'a, '_> {
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        if !self
+            .0
+            .source_sensitive_functions
+            .contains(&span_key(function.span))
+        {
+            walk::walk_function(self, function, flags);
+        }
+    }
+
+    fn visit_arrow_function_expression(&mut self, function: &ArrowFunctionExpression<'a>) {
+        if !self
+            .0
+            .source_sensitive_functions
+            .contains(&span_key(function.span))
+        {
+            walk::walk_arrow_function_expression(self, function);
+        }
+    }
+
+    fn visit_with_statement(&mut self, _statement: &WithStatement<'a>) {}
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if let Some(site) = self.0.sites.get(&span_key(call.span)).cloned() {
+            self.0.record_call(call, &site);
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_expression(&mut self, expression: &Expression<'a>) {
+        if let Some(site_keys) = self.0.roots.get(&span_key(expression.span())).cloned() {
+            self.0.record_root(expression.span(), &site_keys);
+        }
+        walk::walk_expression(self, expression);
+    }
+}
+
 impl<'a> VisitMut<'a> for OptionalCallTransformer<'a, '_> {
     fn visit_program(&mut self, program: &mut Program<'a>) {
-        self.enter_scope();
+        self.enter_scope(scope_top(
+            &program.body,
+            &program.directives,
+            program.span.end,
+            self.source,
+        ));
         walk_mut::walk_program(self, program);
         self.leave_scope(&mut program.body);
     }
 
     fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
-        self.enter_scope();
+        self.enter_scope(scope_top(
+            &body.statements,
+            &body.directives,
+            body.span.end - 1,
+            self.source,
+        ));
         walk_mut::walk_function_body(self, body);
         self.leave_scope(&mut body.statements);
     }
@@ -8119,6 +8713,13 @@ struct DefaultTransformer<'a> {
     parameter_pattern_depth: usize,
     source_sensitive_functions: HashSet<SpanKey>,
     typescript: bool,
+    source: &'a str,
+    /// Where Supercov's statements go after the last of each open list's
+    /// statements.
+    tails: Vec<u32>,
+    edits: crate::js_edits::Edits,
+    entries_edits: crate::js_edits::Edits,
+    blocks: crate::js_edits::Edits,
 }
 
 impl<'a> DefaultTransformer<'a> {
@@ -8211,6 +8812,50 @@ impl<'a> DefaultTransformer<'a> {
         )
     }
 
+    /// A statement of Supercov's as the copy prints it.
+    fn printed_entry(&mut self, entry: &Statement<'a>) -> String {
+        crate::js_copy::print_statement(entry).expect("a default's entry is a call")
+    }
+
+    /// The entries at the top of a function's body.
+    fn record_function_entries(&mut self, body: &FunctionBody<'a>, entries: &[Statement<'a>]) {
+        if entries.is_empty() {
+            return;
+        }
+        let (at, after) = scope_top(
+            &body.statements,
+            &body.directives,
+            body.span.end - 1,
+            self.source,
+        );
+        if let Some(end) = after {
+            self.entries_edits.terminate(end);
+        }
+        for entry in entries {
+            let text = self.printed_entry(entry);
+            self.entries_edits.statement(at, text);
+        }
+    }
+
+    /// `selected` around the author's value at `span`.
+    fn record_selected(&mut self, span: Span, target: &DefaultTarget) {
+        let slot = self.slot(target).slot;
+        self.edits.open(
+            span.start,
+            &format!(
+                "{}({},{},",
+                self.default_selected_v2,
+                self.probe_file_v2,
+                crate::js_edits::number(slot)
+            ),
+        );
+        let close = match &target.inferred_name {
+            Some(name) => format!(",`{name}`)"),
+            None => ")".to_owned(),
+        };
+        self.edits.close(span.start, span.end, &close);
+    }
+
     /// `defaultEnteredV2(file, slot, defaultPoint, providedPoint)`, once the
     /// parameters or the declaration are bound.
     fn entered(&self, target: &DefaultTarget) -> Statement<'a> {
@@ -8253,7 +8898,34 @@ impl<'a> DefaultTransformer<'a> {
 
     /// `entries` is never empty: a declaration has entries only once one is
     /// pushed.
-    fn prepend_entries(&self, body: &mut Statement<'a>, entries: Vec<Statement<'a>>) {
+    fn prepend_entries(&mut self, body: &mut Statement<'a>, entries: Vec<Statement<'a>>) {
+        let texts = entries
+            .iter()
+            .map(|entry| self.printed_entry(entry))
+            .collect::<Vec<_>>();
+        if let Statement::BlockStatement(block) = &*body {
+            let at = block
+                .body
+                .iter()
+                .find(|statement| !crate::js_edits::is_supercovs(statement.span()))
+                .map_or(block.span.end - 1, crate::js_edits::statement_start);
+            for text in texts {
+                self.entries_edits.statement(at, text);
+            }
+        } else {
+            let span = body.span();
+            self.blocks
+                .open(crate::js_edits::statement_start(body), "{");
+            for text in texts {
+                self.entries_edits
+                    .statement(crate::js_edits::statement_start(body), text);
+            }
+            if crate::js_edits::unterminated(body, self.source) {
+                self.entries_edits.terminate(span.end);
+            }
+            self.blocks
+                .close(crate::js_edits::statement_start(body), span.end, "}");
+        }
         if let Statement::BlockStatement(block) = body {
             entries
                 .into_iter()
@@ -8293,18 +8965,71 @@ impl<'a> DefaultTransformer<'a> {
 impl<'a> VisitMut<'a> for DefaultTransformer<'a> {
     fn visit_statements(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
         let original = statements.take_in(self.ast.allocator);
+        // Where an entry after each statement goes: before the author's next
+        // statement, or after the list's last.
+        let tail = self.tails.last().copied().unwrap_or(0);
+        let mut next = tail;
+        let mut following = vec![0; original.len()];
+        for (index, statement) in original.iter().enumerate().rev() {
+            following[index] = next;
+            if !crate::js_edits::is_supercovs(statement.span()) {
+                next = crate::js_edits::statement_start(statement);
+            }
+        }
         let mut instrumented = self.ast.vec_with_capacity(original.len() * 2);
-        for mut statement in original {
+        for (index, mut statement) in original.into_iter().enumerate() {
             let declaration = Self::variable_span(&statement);
             self.visit_statement(&mut statement);
-            instrumented.push(statement);
             if let Some(declaration) = declaration
                 && let Some(entries) = self.declaration_entries.remove(&declaration)
             {
+                if crate::js_edits::unterminated(&statement, self.source) {
+                    self.entries_edits.terminate(statement.span().end);
+                }
+                let texts = entries
+                    .iter()
+                    .map(|entry| self.printed_entry(entry))
+                    .collect::<Vec<_>>();
+                for text in texts {
+                    self.entries_edits.statement(following[index], text);
+                }
+                instrumented.push(statement);
                 instrumented.extend(entries);
+            } else {
+                instrumented.push(statement);
             }
         }
         *statements = instrumented;
+    }
+
+    fn visit_program(&mut self, program: &mut Program<'a>) {
+        self.tails.push(program.span.end);
+        walk_mut::walk_program(self, program);
+        self.tails.pop();
+    }
+
+    fn visit_block_statement(&mut self, block: &mut oxc_ast::ast::BlockStatement<'a>) {
+        self.tails.push(block.span.end.saturating_sub(1));
+        walk_mut::walk_block_statement(self, block);
+        self.tails.pop();
+    }
+
+    fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
+        self.tails.push(body.span.end.saturating_sub(1));
+        walk_mut::walk_function_body(self, body);
+        self.tails.pop();
+    }
+
+    fn visit_static_block(&mut self, block: &mut oxc_ast::ast::StaticBlock<'a>) {
+        self.tails.push(block.span.end.saturating_sub(1));
+        walk_mut::walk_static_block(self, block);
+        self.tails.pop();
+    }
+
+    fn visit_switch_case(&mut self, case: &mut oxc_ast::ast::SwitchCase<'a>) {
+        self.tails.push(case.span.end);
+        walk_mut::walk_switch_case(self, case);
+        self.tails.pop();
     }
 
     fn visit_function(&mut self, function: &mut Function<'a>, flags: ScopeFlags) {
@@ -8321,6 +9046,7 @@ impl<'a> VisitMut<'a> for DefaultTransformer<'a> {
             .pop()
             .expect("default function-entry stack must remain balanced");
         if let Some(body) = &mut function.body {
+            self.record_function_entries(body, &entries);
             for (index, entry) in entries.into_iter().enumerate() {
                 body.statements.insert(index, entry);
             }
@@ -8340,6 +9066,7 @@ impl<'a> VisitMut<'a> for DefaultTransformer<'a> {
             .function_entries
             .pop()
             .expect("default arrow-entry stack must remain balanced");
+        self.record_function_entries(&function.body, &entries);
         for (index, entry) in entries.into_iter().enumerate() {
             function.body.statements.insert(index, entry);
         }
@@ -8369,12 +9096,20 @@ impl<'a> VisitMut<'a> for DefaultTransformer<'a> {
             {
                 let named = self.default_type(initializer);
                 if let Some(named) = named {
-                    parameter.type_annotation =
-                        Some(self.ast.alloc_ts_type_annotation(Span::default(), named));
+                    let annotation = self.ast.alloc_ts_type_annotation(Span::default(), named);
+                    // After the name, before the default.
+                    self.edits.close(
+                        parameter.pattern.span().start,
+                        parameter.pattern.span().end,
+                        &crate::js_copy::print_type_annotation(&annotation),
+                    );
+                    parameter.type_annotation = Some(annotation);
                 }
             }
             self.visit_expression(initializer);
             if let Some(target) = outer {
+                let span = authored_span(initializer).expect("a default's value is the author's");
+                self.record_selected(span, &target);
                 let value = initializer.take_in(self.ast.allocator);
                 **initializer = self.selected(value, &target);
             }
@@ -8392,6 +9127,8 @@ impl<'a> VisitMut<'a> for DefaultTransformer<'a> {
         }
         walk_mut::walk_assignment_pattern(self, assignment);
         if let Some(target) = target {
+            let span = authored_span(&assignment.right).expect("a default's value is the author's");
+            self.record_selected(span, &target);
             let value = assignment.right.take_in(self.ast.allocator);
             assignment.right = self.selected(value, &target);
         }
@@ -8441,7 +9178,8 @@ fn unlabelled<'a, 'b>(statement: &'b mut Statement<'a>) -> &'b mut Statement<'a>
 
 /// What an instrumented `try` or loop is wrapped in, once walked.
 enum Wrap<'a> {
-    Try(Statement<'a>),
+    /// The flag's reset, and the `finally` the `try` gains, if it had none.
+    Try(Statement<'a>, Option<(Span, String)>),
     Loop([Statement<'a>; 2]),
 }
 
@@ -8458,16 +9196,68 @@ struct ExtendedTransformer<'a, 's> {
     names: CandidateNames<'s>,
     scope_declarations: Vec<Vec<String>>,
     source_sensitive_functions: HashSet<SpanKey>,
+    source: &'s str,
+    scope_tops: Vec<(u32, Option<u32>)>,
+    temporaries: crate::js_edits::Edits,
+    entries: crate::js_edits::Edits,
+    blocks: crate::js_edits::Edits,
+    wraps: crate::js_edits::Edits,
+    /// Where the author's statement before the one being visited ends
+    /// without its `;`.
+    previous_unterminated: Option<u32>,
 }
 
 impl<'a> ExtendedTransformer<'a, '_> {
+    /// A statement of Supercov's as the copy prints it.
+    fn printed(&mut self, statement: &Statement<'a>) -> String {
+        crate::js_copy::print_statement(statement)
+            .expect("a try or loop statement is an expression, a declaration or a block")
+    }
+
+    /// `entry` at the top of a block, or a block made of `body` around it.
+    fn record_prepend(&mut self, body: &Statement<'a>, entry: &Statement<'a>) {
+        let text = self.printed(entry);
+        if let Statement::BlockStatement(block) = body {
+            let at = block
+                .body
+                .iter()
+                .find(|statement| !crate::js_edits::is_supercovs(statement.span()))
+                .map_or(block.span.end - 1, crate::js_edits::statement_start);
+            self.entries.statement(at, text);
+        } else {
+            let start = crate::js_edits::statement_start(body);
+            let end = body.span().end;
+            self.blocks.open(start, "{");
+            self.entries.statement(start, text);
+            if crate::js_edits::unterminated(body, self.source) {
+                self.entries.terminate(end);
+            }
+            self.blocks.close(start, end, "}");
+        }
+    }
+
+    /// `entry` at the top of a block of the author's.
+    fn record_block_top(
+        &mut self,
+        block: &oxc_ast::ast::BlockStatement<'a>,
+        entry: &Statement<'a>,
+    ) {
+        let text = self.printed(entry);
+        let at = block
+            .body
+            .iter()
+            .find(|statement| !crate::js_edits::is_supercovs(statement.span()))
+            .map_or(block.span.end - 1, crate::js_edits::statement_start);
+        self.entries.statement(at, text);
+    }
     fn identifier(&self, name: &str) -> Expression<'a> {
         self.ast
             .expression_identifier(Span::default(), self.ast.ident(name))
     }
 
-    fn enter_scope(&mut self) {
+    fn enter_scope(&mut self, top: (u32, Option<u32>)) {
         self.scope_declarations.push(Vec::new());
+        self.scope_tops.push(top);
     }
 
     fn leave_scope(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
@@ -8475,9 +9265,18 @@ impl<'a> ExtendedTransformer<'a, '_> {
             .scope_declarations
             .pop()
             .expect("extended scope stack must remain balanced");
+        let (at, after) = self
+            .scope_tops
+            .pop()
+            .expect("extended scope stack must remain balanced");
         if names.is_empty() {
             return;
         }
+        if let Some(end) = after {
+            self.temporaries.terminate(end);
+        }
+        self.temporaries
+            .statement(at, temporaries_text(&names, self.typescript));
         statements.insert(0, probe_temporaries(self.ast, names, self.typescript));
     }
 
@@ -8554,12 +9353,18 @@ impl<'a> ExtendedTransformer<'a, '_> {
         node: &mut TryStatement<'a>,
         span: Span,
         first: usize,
-    ) -> Statement<'a> {
+    ) -> (Statement<'a>, Option<(Span, String)>) {
+        let mut added_finally = None;
         let flag = self.scratch("_scTry");
         let reset = self.reset(&flag);
         // Recorded the moment the catch starts, not when the construct is
         // left: `process.exit()` in a catch skips the `finally`.
         let caught = self.first_time(&flag, first + 1);
+        let handler = node
+            .handler
+            .as_ref()
+            .expect("try coverage requires a catch handler");
+        self.record_block_top(&handler.body, &caught);
         node.handler
             .as_mut()
             .expect("try coverage requires a catch handler")
@@ -8567,6 +9372,17 @@ impl<'a> ExtendedTransformer<'a, '_> {
             .body
             .insert(0, caught);
         let end = self.otherwise(&flag, first);
+        if let Some(finalizer) = &node.finalizer {
+            self.record_block_top(finalizer, &end);
+        } else {
+            let block = self.ast.statement_block(
+                Span::default(),
+                self.ast.vec1(end.clone_in(self.ast.allocator)),
+            );
+            let text = self.printed(&block);
+            // Recorded once the block around the `try` is: inside it.
+            added_finally = Some((node.span, text));
+        }
         if let Some(finalizer) = &mut node.finalizer {
             finalizer.body.insert(0, end);
         } else {
@@ -8578,7 +9394,7 @@ impl<'a> ExtendedTransformer<'a, '_> {
                     .alloc_block_statement(Span::new(span.end - 1, span.end), self.ast.vec1(end)),
             );
         }
-        reset
+        (reset, added_finally)
     }
 
     /// Records an enumeration loop's entry in its body; the statements that
@@ -8587,12 +9403,28 @@ impl<'a> ExtendedTransformer<'a, '_> {
         let flag = self.scratch("_scLoop");
         let reset = self.reset(&flag);
         let entered = self.first_time(&flag, first + 1);
+        self.record_prepend(body, &entered);
         Self::prepend(body, entered, self.ast);
         [reset, self.otherwise(&flag, first)]
     }
 
     /// The block a `try` is wrapped in: its flag reset, then the construct.
-    fn wrap_try(&self, statement: &mut Statement<'a>, span: Span, reset: Statement<'a>) {
+    fn wrap_try(
+        &mut self,
+        statement: &mut Statement<'a>,
+        span: Span,
+        reset: Statement<'a>,
+        added_finally: Option<(Span, String)>,
+    ) {
+        let text = self.printed(&reset);
+        let start = crate::js_edits::statement_start(statement);
+        self.wraps.open(start, "{");
+        self.wraps.statement(start, text);
+        self.wraps.close(start, span.end, "}");
+        if let Some((node, text)) = added_finally {
+            self.wraps.close_statement_with(node.end, node.start, text);
+            self.wraps.close(node.start, node.end, "finally");
+        }
         let original = statement.take_in(self.ast.allocator);
         *statement = self
             .ast
@@ -8602,11 +9434,28 @@ impl<'a> ExtendedTransformer<'a, '_> {
     /// The block a loop is wrapped in: its flag reset, then the loop in a
     /// `try` whose `finally` records its end.
     fn wrap_loop(
-        &self,
+        &mut self,
         statement: &mut Statement<'a>,
         span: Span,
         [reset, end]: [Statement<'a>; 2],
     ) {
+        let reset_text = self.printed(&reset);
+        let block = self.ast.statement_block(
+            Span::default(),
+            self.ast.vec1(end.clone_in(self.ast.allocator)),
+        );
+        let finally_text = self.printed(&block);
+        let start = crate::js_edits::statement_start(statement);
+        self.wraps.open(start, "{");
+        self.wraps.statement(start, reset_text);
+        self.wraps.open(start, "try{");
+        // Outermost first: the block around both, the `finally`'s block, the
+        // keyword, the `try`'s block.
+        self.wraps.close(start, span.end, "}");
+        self.wraps
+            .close_statement_with(span.end, start, finally_text);
+        self.wraps.close(start, span.end, "finally");
+        self.wraps.close(start, span.end, "}");
         let original = statement.take_in(self.ast.allocator);
         // Only the outer block takes the loop's span: the `try` inside it
         // mapped to the same start would take that mapping from the loop.
@@ -8628,13 +9477,23 @@ impl<'a> ExtendedTransformer<'a, '_> {
 
 impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
     fn visit_program(&mut self, program: &mut Program<'a>) {
-        self.enter_scope();
+        self.enter_scope(scope_top(
+            &program.body,
+            &program.directives,
+            program.span.end,
+            self.source,
+        ));
         walk_mut::walk_program(self, program);
         self.leave_scope(&mut program.body);
     }
 
     fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
-        self.enter_scope();
+        self.enter_scope(scope_top(
+            &body.statements,
+            &body.directives,
+            body.span.end - 1,
+            self.source,
+        ));
         walk_mut::walk_function_body(self, body);
         self.leave_scope(&mut body.statements);
     }
@@ -8663,7 +9522,25 @@ impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
     // intercept probe identifiers (see `enter_with_statement`).
     fn visit_with_statement(&mut self, _statement: &mut WithStatement<'a>) {}
 
+    fn visit_statements(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
+        let mut previous = None;
+        for statement in statements.iter_mut() {
+            let authors = !crate::js_edits::is_supercovs(statement.span());
+            let unterminated = authors && crate::js_edits::unterminated(statement, self.source);
+            let end = statement.span().end;
+            self.previous_unterminated = previous;
+            self.visit_statement(statement);
+            if authors {
+                previous = unterminated.then_some(end);
+            }
+        }
+        self.previous_unterminated = None;
+    }
+
     fn visit_statement(&mut self, statement: &mut Statement<'a>) {
+        // The author's statement before, where it leaves out its `;`: the
+        // block a wrap makes of this one needs it.
+        let previous = self.previous_unterminated.take();
         // What Supercov adds around the statement takes its span (see
         // `wrap_bare`), so its braces map to the statement's own ends. The
         // construct is instrumented as it is found, before the walk below
@@ -8671,10 +9548,12 @@ impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
         // statements of their own the walk passes over.
         let span = statement.span();
         let wrap = match unlabelled(statement) {
-            Statement::TryStatement(node) => self
-                .try_targets
-                .remove(&span_key(node.span))
-                .map(|first| Wrap::Try(self.instrument_try(node, span, first))),
+            Statement::TryStatement(node) => {
+                self.try_targets.remove(&span_key(node.span)).map(|first| {
+                    let (reset, added_finally) = self.instrument_try(node, span, first);
+                    Wrap::Try(reset, added_finally)
+                })
+            }
             Statement::ForInStatement(node) => self
                 .loop_targets
                 .remove(&span_key(node.span))
@@ -8685,9 +9564,16 @@ impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
                 .map(|first| Wrap::Loop(self.instrument_loop(&mut node.body, first))),
             _ => None,
         };
+        if wrap.is_some()
+            && let Some(end) = previous
+        {
+            self.wraps.terminate(end);
+        }
         walk_mut::walk_statement(self, statement);
         match wrap {
-            Some(Wrap::Try(reset)) => self.wrap_try(statement, span, reset),
+            Some(Wrap::Try(reset, added_finally)) => {
+                self.wrap_try(statement, span, reset, added_finally);
+            }
             Some(Wrap::Loop(statements)) => self.wrap_loop(statement, span, statements),
             None => {}
         }
@@ -8818,9 +9704,101 @@ struct LogicalValueTransformer<'a, 's> {
     /// The same four points for `||=`, `&&=` and `??=`.
     assignment_targets: HashMap<SpanKey, usize>,
     source_sensitive_functions: HashSet<SpanKey>,
+    source: &'a str,
+    /// The text of the selections' records, and of their temporaries'
+    /// declarations, which go first in their body.
+    edits: crate::js_edits::Edits,
+    temporaries: crate::js_edits::Edits,
+    /// The text of `after_declaration`, and where it goes before the next
+    /// statement: inserted after that statement's probe was.
+    after_declaration_text: Vec<String>,
+    after_declarations: crate::js_edits::Edits,
+    /// The expression of the arrow whose body is about to be walked, where
+    /// the function probe made `{probe;return expression;}` of it.
+    arrow_body: Option<Span>,
+    /// The expressions the decisions run in a function of Supercov's, and
+    /// the selections' `let` that goes first in each.
+    decision_frames: HashSet<SpanKey>,
+    frame_temporaries: HashMap<SpanKey, String>,
+    /// As the decisions' `wrappers` and `bound`.
+    wrappers: crate::js_edits::Wrappers,
+    bound: u32,
+}
+
+/// Where a body's temporaries go that is a block Supercov made: the function
+/// probe's of an arrow's expression, or a decision's frame around one.
+#[derive(Clone, Copy)]
+enum MadeBody {
+    Arrow(Span),
+    Frame(Span),
 }
 
 impl<'a> LogicalValueTransformer<'a, '_> {
+    /// Whether `instrument_assignment` takes the place of the item.
+    fn assigned(&self, item: Option<&Expression<'a>>) -> bool {
+        matches!(item, Some(Expression::AssignmentExpression(assignment))
+            if self.assignment_targets.contains_key(&span_key(assignment.span)))
+    }
+
+    /// The text `leave_scope` puts first in a body: before the decisions'
+    /// temporaries there, inside a block or a frame Supercov made of it.
+    fn record_temporaries(
+        &mut self,
+        names: &[String],
+        statements: &oxc_allocator::Vec<'a, Statement<'a>>,
+        directives: &[oxc_ast::ast::Directive<'a>],
+        end: u32,
+        frame: Option<MadeBody>,
+    ) {
+        let typed = if self.typescript { ":any" } else { "" };
+        let mut text = String::from("let ");
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(name);
+            text.push_str(typed);
+        }
+        text.push(';');
+        match frame {
+            Some(MadeBody::Arrow(span)) => {
+                self.temporaries.statement(span.start, text);
+                return;
+            }
+            Some(MadeBody::Frame(span)) => {
+                self.frame_temporaries.insert(span_key(span), text);
+                return;
+            }
+            None => {}
+        }
+        if let Some(directive) = crate::js_edits::directives_end(directives, self.source) {
+            self.temporaries.terminate(directive);
+        }
+        let at = statements
+            .iter()
+            .find_map(authored_statement)
+            .map_or(end, crate::js_edits::statement_start);
+        self.temporaries.statement(at, text);
+    }
+
+    /// Where the author's text of a selection's operand is, before or after
+    /// an earlier transformer wrapped it: outside what wrapped it, inside
+    /// whatever is around the author's own expression.
+    fn record_operand(&mut self, operand: &Expression<'a>, open: &str, close: &str) {
+        let slot = crate::js_edits::is_supercovs(operand.span());
+        let span = authored_span(operand).unwrap_or_else(|| {
+            self.edits
+                .unrecorded("a selection operand of Supercov's alone");
+            Span::default()
+        });
+        let end = if slot {
+            self.wrappers.extent(span.start, span.end, self.bound)
+        } else {
+            span.end
+        };
+        self.edits.wrap(span.start, end, open, close, slot);
+    }
+
     fn identifier(&self, name: &str) -> Expression<'a> {
         self.ast
             .expression_identifier(Span::default(), self.ast.ident(name))
@@ -8858,7 +9836,13 @@ impl<'a> LogicalValueTransformer<'a, '_> {
         self.scope_declarations.push(Vec::new());
     }
 
-    fn leave_scope(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
+    fn leave_scope(
+        &mut self,
+        statements: &mut oxc_allocator::Vec<'a, Statement<'a>>,
+        directives: &[oxc_ast::ast::Directive<'a>],
+        end: u32,
+        frame: Option<MadeBody>,
+    ) {
         let names = self
             .scope_declarations
             .pop()
@@ -8866,6 +9850,7 @@ impl<'a> LogicalValueTransformer<'a, '_> {
         if names.is_empty() {
             return;
         }
+        self.record_temporaries(&names, statements, directives, end, frame);
         statements.insert(0, probe_temporaries(self.ast, names, self.typescript));
     }
 
@@ -8914,8 +9899,12 @@ impl<'a> LogicalValueTransformer<'a, '_> {
         left_path.extend_from_slice(path);
         let mut right_path = vec![first * 4 + 3];
         right_path.extend_from_slice(path);
+        let (left, right) = operand_bounds(logical, self.bound);
+        let outer = std::mem::replace(&mut self.bound, left);
         self.instrument_operand(&mut logical.left, &left_path);
+        self.bound = right;
         self.instrument_operand(&mut logical.right, &right_path);
+        self.bound = outer;
     }
 
     fn instrument_operand(&mut self, operand: &mut Expression<'a>, path: &[usize]) {
@@ -8931,6 +9920,38 @@ impl<'a> LogicalValueTransformer<'a, '_> {
             self.instrument_tree(logical, path);
             return;
         }
+        let number = crate::js_edits::number;
+        let (open, close) = match *path {
+            [step] if step % 4 == 3 => (
+                format!(
+                    "{}({},{},",
+                    self.select_right_v2,
+                    self.probe_file_v2,
+                    number(step / 4)
+                ),
+                ")".to_owned(),
+            ),
+            [step] => (
+                format!(
+                    "{}({},{},",
+                    self.select_short_v2,
+                    self.probe_file_v2,
+                    number(step / 4)
+                ),
+                format!(",{})", number(step % 4)),
+            ),
+            _ => (
+                format!("{}({},", self.select_path_v2, self.probe_file_v2),
+                format!(
+                    ",{})",
+                    path.iter()
+                        .map(|step| number(*step))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            ),
+        };
+        self.record_operand(operand, &open, &close);
         self.visit_expression(operand);
         let value = operand.take_in(self.ast.allocator);
         *operand = match *path {
@@ -9036,6 +10057,46 @@ impl<'a> LogicalValueTransformer<'a, '_> {
         }
     }
 
+    /// `recorded_before`, as the code generator prints it.
+    fn recorded_before_text(
+        &self,
+        frame: &str,
+        tree: Option<usize>,
+        leaf: usize,
+        deciders: &[(usize, Vec<usize>)],
+    ) -> Option<String> {
+        if deciders.iter().all(|(_, points)| points.is_empty()) {
+            return None;
+        }
+        let number = crate::js_edits::number;
+        if let [(_, points)] = deciders {
+            let hits = points
+                .iter()
+                .map(|point| {
+                    format!(
+                        "{}({},{})",
+                        self.coverage_hit_v2,
+                        self.probe_file_v2,
+                        number(*point)
+                    )
+                })
+                .collect::<Vec<_>>();
+            return Some(if hits.len() == 1 {
+                hits.into_iter().next().expect("one hit")
+            } else {
+                format!("({})", hits.join(","))
+            });
+        }
+        let tree = tree.expect("a tree with a choice of leaves has a table");
+        Some(format!(
+            "{}({},{},{frame},{})",
+            self.select_next_v2,
+            self.probe_file_v2,
+            number(tree),
+            number(leaf)
+        ))
+    }
+
     /// What the leaf evaluated before this one decided. Where only one leaf
     /// can come before, its points are hit there. Where several can, the
     /// frame says which, and the runtime reads its points from the tree's
@@ -9081,12 +10142,23 @@ impl<'a> LogicalValueTransformer<'a, '_> {
             inner = &mut parenthesized.expression;
         }
         if let Expression::LogicalExpression(logical) = inner {
+            let (left, right) = operand_bounds(logical, self.bound);
+            let outer = std::mem::replace(&mut self.bound, left);
             self.name_leaves(&mut logical.left, next_leaf, frame, tree, before);
+            self.bound = right;
             self.name_leaves(&mut logical.right, next_leaf, frame, tree, before);
+            self.bound = outer;
             return;
         }
         let leaf = *next_leaf;
         *next_leaf += 1;
+        let mut open = String::from("(");
+        if let Some(before) = self.recorded_before_text(frame, tree, leaf, &before[leaf]) {
+            open.push_str(&before);
+            open.push(',');
+        }
+        open.push_str(&format!("({frame}={}),", crate::js_edits::number(leaf)));
+        self.record_operand(expression, &open, ")");
         self.visit_expression(expression);
         let value = expression.take_in(self.ast.allocator);
         let mut steps = self.ast.vec_with_capacity(3);
@@ -9159,8 +10231,12 @@ impl<'a> LogicalValueTransformer<'a, '_> {
             self.trees.len() - 1
         });
         let mut next_leaf = 0;
+        let (left, right) = operand_bounds(logical, self.bound);
+        let outer = std::mem::replace(&mut self.bound, left);
         self.name_leaves(&mut logical.left, &mut next_leaf, &frame, tree, &before);
+        self.bound = right;
         self.name_leaves(&mut logical.right, &mut next_leaf, &frame, tree, &before);
+        self.bound = outer;
         let (helper, index) = match tree {
             Some(tree) => (self.select_end_v2.clone(), tree),
             None => (self.select_end2_v2.clone(), first),
@@ -9187,6 +10263,37 @@ impl<'a> LogicalValueTransformer<'a, '_> {
             _ => None,
         };
         let right_evaluated = self.scratch("_scAR");
+        let number = crate::js_edits::number;
+        // Inside a decision's condition the assignment is; outside a
+        // decision's record of the value assigned.
+        self.edits.wrap(
+            assignment.span.start,
+            assignment.span.end,
+            &format!(
+                "(({right_evaluated}=0),{}({},{},(",
+                self.select_assign_end_v2,
+                self.probe_file_v2,
+                number(first)
+            ),
+            &format!("),{right_evaluated}))"),
+            false,
+        );
+        let helper = if inferred_name.is_some() {
+            &self.select_named_right_v2
+        } else {
+            &self.select_right_v2
+        };
+        let open = format!("{helper}({},{},", self.probe_file_v2, number(first));
+        let name = inferred_name
+            .as_ref()
+            .map_or(String::new(), |name| format!(",`{name}`"));
+        let outer = std::mem::replace(&mut self.bound, assignment.span.end);
+        self.record_operand(
+            &assignment.right,
+            &open,
+            &format!("{name},({right_evaluated}=1))"),
+        );
+        self.bound = outer;
         let set = |value| {
             self.ast.expression_assignment(
                 Span::default(),
@@ -9234,14 +10341,47 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
     fn visit_program(&mut self, program: &mut Program<'a>) {
         self.enter_scope();
         walk_mut::walk_program(self, program);
-        self.leave_scope(&mut program.body);
+        self.leave_scope(
+            &mut program.body,
+            &program.directives,
+            program.span.end,
+            None,
+        );
     }
 
     fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
         let frameless = std::mem::take(&mut self.frameless);
+        // Where the body is a block Supercov made: the function probe's of
+        // an arrow's expression, or a decision's frame around an expression.
+        let frame = match self.arrow_body.take() {
+            Some(span) => Some(MadeBody::Arrow(span)),
+            None if crate::js_edits::is_supercovs(body.span) => {
+                let returned = body
+                    .statements
+                    .iter()
+                    .find_map(|statement| match statement {
+                        Statement::ReturnStatement(returned) => {
+                            returned.argument.as_ref().and_then(authored_span)
+                        }
+                        _ => None,
+                    });
+                match returned {
+                    Some(span) if self.decision_frames.contains(&span_key(span)) => {
+                        Some(MadeBody::Frame(span))
+                    }
+                    _ => {
+                        self.edits
+                            .unrecorded("a selection's temporaries in a function of Supercov's");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         self.enter_scope();
         walk_mut::walk_function_body(self, body);
-        self.leave_scope(&mut body.statements);
+        let end = body.span.end.saturating_sub(1);
+        self.leave_scope(&mut body.statements, &body.directives, end, frame);
         self.frameless = frameless;
     }
 
@@ -9262,6 +10402,30 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
             );
             self.visit_statement(&mut statements[index]);
             self.aliasing = aliasing;
+            let texts = std::mem::take(&mut self.after_declaration_text);
+            if !texts.is_empty() {
+                let statement = &statements[index];
+                let span = statement.span();
+                if crate::js_edits::unterminated(statement, self.source) {
+                    self.edits.terminate(span.end);
+                }
+                // Before the author's next statement, and its probe; after the
+                // declaration where it is the last.
+                let next = statements[index + 1..]
+                    .iter()
+                    .find_map(authored_statement)
+                    .map(crate::js_edits::statement_start);
+                let start = crate::js_edits::statement_start(statement);
+                match next {
+                    Some(at) => texts
+                        .into_iter()
+                        .for_each(|text| self.after_declarations.statement(at, text)),
+                    // A later statement after it is printed first.
+                    None => texts.into_iter().rev().for_each(|text| {
+                        self.edits.close_statement_with(span.end, start, text);
+                    }),
+                }
+            }
             for recorded in std::mem::take(&mut self.after_declaration) {
                 index += 1;
                 statements.insert(
@@ -9293,6 +10457,14 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
             if let Expression::LogicalExpression(logical) = tree {
                 assert_planned(&self.logical_targets, logical.span);
                 let site = self.name_tree(logical);
+                self.after_declaration_text.push(format!(
+                    "{}({},{},{},{});",
+                    site.helper,
+                    self.probe_file_v2,
+                    crate::js_edits::number(site.index),
+                    name.name,
+                    site.frame
+                ));
                 let recorded = self.record_tree(&site, self.identifier(&name.name));
                 self.after_declaration.push(recorded);
                 self.aliasing = aliasing;
@@ -9338,12 +10510,65 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
         {
             return;
         }
+        let statements = &function.body.statements;
+        self.arrow_body = if !crate::js_edits::is_supercovs(function.span)
+            && statements
+                .iter()
+                .all(|statement| crate::js_edits::is_supercovs(statement.span()))
+            && let Some(Statement::ReturnStatement(returned)) = statements.last()
+            && let Some(argument) = &returned.argument
+        {
+            authored_span(argument)
+        } else {
+            None
+        };
         walk_mut::walk_arrow_function_expression(self, function);
     }
 
     // A with body is left uninstrumented: its object environment can
     // intercept probe identifiers (see `enter_with_statement`).
     fn visit_with_statement(&mut self, _statement: &mut WithStatement<'a>) {}
+
+    // An item `instrument_assignment` takes the place of: the copy prints
+    // the list again.
+    fn visit_call_expression(&mut self, call: &mut CallExpression<'a>) {
+        if call
+            .arguments
+            .iter()
+            .any(|argument| self.assigned(argument.as_expression()))
+        {
+            self.edits.reprint_call(call, self.source);
+        }
+        walk_mut::walk_call_expression(self, call);
+    }
+
+    fn visit_new_expression(&mut self, new: &mut NewExpression<'a>) {
+        if new
+            .arguments
+            .iter()
+            .any(|argument| self.assigned(argument.as_expression()))
+        {
+            self.edits.reprint_new(new);
+        }
+        walk_mut::walk_new_expression(self, new);
+    }
+
+    fn visit_array_expression(&mut self, array: &mut oxc_ast::ast::ArrayExpression<'a>) {
+        if array
+            .elements
+            .iter()
+            .any(|element| self.assigned(element.as_expression()))
+        {
+            self.edits.reprint_array(array);
+        }
+        walk_mut::walk_array_expression(self, array);
+    }
+
+    fn visit_computed_member_expression(&mut self, member: &mut ComputedMemberExpression<'a>) {
+        let property = rebuilt_member_property(member);
+        walk_mut::walk_computed_member_expression(self, member);
+        record_rebuilt_member(&mut self.edits, member, property, self.source);
+    }
 
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
         let key = span_key(expression.span());
@@ -9355,7 +10580,20 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
             } else {
                 // The tree's value, recorded by a call around it; see
                 // `name_leaves`.
+                let span = logical.span;
                 let site = self.name_tree(logical);
+                self.edits.wrap(
+                    span.start,
+                    span.end,
+                    &format!(
+                        "{}({},{},",
+                        site.helper,
+                        self.probe_file_v2,
+                        crate::js_edits::number(site.index)
+                    ),
+                    &format!(",{})", site.frame),
+                    false,
+                );
                 let tree = expression.take_in(self.ast.allocator);
                 *expression = self.record_tree(&site, tree);
             }
@@ -9377,9 +10615,20 @@ struct SwitchTransformer<'a, 's> {
     targets: HashMap<SpanKey, SwitchTarget>,
     names: CandidateNames<'s>,
     source_sensitive_functions: HashSet<SpanKey>,
+    source: &'s str,
+    entries: crate::js_edits::Edits,
+    wraps: crate::js_edits::Edits,
+    /// Where the author's statement before the one being visited ends
+    /// without its `;`.
+    previous_unterminated: Option<u32>,
 }
 
 impl<'a> SwitchTransformer<'a, '_> {
+    /// A statement of Supercov's as the copy prints it.
+    fn printed(&mut self, statement: &Statement<'a>) -> String {
+        crate::js_copy::print_statement(statement)
+            .expect("a switch statement is an expression, a declaration or an if")
+    }
     fn identifier(&self, name: &str) -> Expression<'a> {
         self.ast
             .expression_identifier(Span::default(), self.ast.ident(name))
@@ -9454,7 +10703,19 @@ impl<'a> SwitchTransformer<'a, '_> {
                 probe,
                 None,
             );
-            case.consequent.insert(0, self.entered_assignment(&entered));
+            let entered_assignment = self.entered_assignment(&entered);
+            // The author's first statement, inside a decision's block around
+            // it.
+            let at = case
+                .consequent
+                .iter()
+                .find_map(authored_statement)
+                .map_or(case.span.end, crate::js_edits::statement_start);
+            let texts = [self.printed(&selected), self.printed(&entered_assignment)];
+            for text in texts {
+                self.entries.statement(at, text);
+            }
+            case.consequent.insert(0, entered_assignment);
             case.consequent.insert(0, selected);
         }
         entered
@@ -9480,10 +10741,17 @@ impl<'a> SwitchTransformer<'a, '_> {
                 )),
                 false,
             ));
+        let start = crate::js_edits::statement_start(statement);
+        let end = statement.span().end;
+        let declared = self.printed(&declaration);
+        self.wraps.open(start, "{");
+        self.wraps.statement(start, declared);
+        // Outermost first: the block's `}`, then what follows the switch.
+        self.wraps.close(start, end, "}");
         let original = statement.take_in(self.ast.allocator);
         let mut body = self.ast.vec_from_array([declaration, original]);
         if let Some(no_match_id) = &target.no_match_id {
-            body.push(self.ast.statement_if(
+            let unmatched = self.ast.statement_if(
                 Span::default(),
                 self.ast.expression_unary(
                     Span::default(),
@@ -9492,7 +10760,10 @@ impl<'a> SwitchTransformer<'a, '_> {
                 ),
                 self.probe(no_match_id),
                 None,
-            ));
+            );
+            let text = self.printed(&unmatched);
+            self.wraps.close_statement_with(end, start, text);
+            body.push(unmatched);
         }
         *statement = self.ast.statement_block(Span::default(), body);
     }
@@ -9523,7 +10794,23 @@ impl<'a> VisitMut<'a> for SwitchTransformer<'a, '_> {
     // intercept probe identifiers (see `enter_with_statement`).
     fn visit_with_statement(&mut self, _statement: &mut WithStatement<'a>) {}
 
+    fn visit_statements(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
+        let mut previous = None;
+        for statement in statements.iter_mut() {
+            let authors = !crate::js_edits::is_supercovs(statement.span());
+            let unterminated = authors && crate::js_edits::unterminated(statement, self.source);
+            let end = statement.span().end;
+            self.previous_unterminated = previous;
+            self.visit_statement(statement);
+            if authors {
+                previous = unterminated.then_some(end);
+            }
+        }
+        self.previous_unterminated = None;
+    }
+
     fn visit_statement(&mut self, statement: &mut Statement<'a>) {
+        let previous = self.previous_unterminated.take();
         let found = match unlabelled(statement) {
             Statement::SwitchStatement(node) => self
                 .targets
@@ -9532,6 +10819,9 @@ impl<'a> VisitMut<'a> for SwitchTransformer<'a, '_> {
             _ => None,
         };
         if let Some((entered, target)) = found {
+            if let Some(end) = previous {
+                self.wraps.terminate(end);
+            }
             self.wrap(statement, &entered, &target);
         }
         // The switch now sits in a block of its own; its target is spent, so
@@ -9546,6 +10836,14 @@ struct RouteRequestPhaseTransformer<'a, 's> {
     with_request_phase: String,
     used: bool,
     names: CandidateNames<'s>,
+    source: &'s str,
+    edits: crate::js_edits::Edits,
+    /// The statements this pass adds, by their place in the new body, with
+    /// their text.
+    added: Vec<(usize, Vec<crate::js_copy::Piece>)>,
+    /// Where the header goes when a statement of Supercov's that holds the
+    /// author's text comes before the author's first statement left.
+    top: Option<u32>,
 }
 
 impl<'a> RouteRequestPhaseTransformer<'a, '_> {
@@ -9594,6 +10892,26 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
     fn identifier(&self, name: &str) -> Expression<'a> {
         self.ast
             .expression_identifier(Span::default(), self.ast.ident(name))
+    }
+
+    /// The wrapper's text around an author's value.
+    fn record_wrap(&mut self, span: Span) {
+        if span.is_unspanned() {
+            self.edits.unrecorded("a handler of Supercov's wrapped");
+        }
+        self.edits.wrap(
+            span.start,
+            span.end,
+            &format!("{}(", self.with_request_phase),
+            ")",
+            true,
+        );
+    }
+
+    /// A statement this pass adds, next in the new body.
+    fn add(&mut self, output: &oxc_allocator::Vec<'a, Statement<'a>>, text: String) {
+        self.added
+            .push((output.len(), vec![crate::js_copy::Piece::Statement(text)]));
     }
 
     fn wrap_expression(&self, expression: Expression<'a>) -> Expression<'a> {
@@ -9647,6 +10965,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                     return;
                 }
                 if let Some(initializer) = &mut declarator.init {
+                    self.record_wrap(initializer.span());
                     let original = initializer.take_in(self.ast.allocator);
                     *initializer = self.wrap_expression(original);
                     self.used = true;
@@ -9656,6 +10975,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             return;
         }
 
+        let export_start = export.span.start;
         if let Some(Declaration::FunctionDeclaration(function)) = &mut export.declaration {
             let exported_name = function
                 .id
@@ -9670,12 +10990,22 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             let original_name = self
                 .names
                 .allocate(&format!("__supercov{exported_name}CoverageOriginal"));
+            // `export` comes off, the function takes the new name, and the
+            // export of its wrapper follows.
+            self.edits.replace(export_start, function.span.start, "");
+            let id = function.id.as_ref().expect("checked above").span;
+            self.edits.replace(id.start, id.end, &original_name);
             function.id = Some(
                 self.ast
                     .binding_identifier(Span::default(), self.ast.ident(&original_name)),
             );
             let function = self.ast.alloc(function.take_in(self.ast.allocator));
             output.push(Statement::FunctionDeclaration(function));
+            let text = format!(
+                "export const {exported_name}={}({original_name});",
+                self.with_request_phase
+            );
+            self.add(output, text);
             output.push(self.wrapped_named_export(&exported_name, &original_name));
             self.used = true;
             return;
@@ -9712,6 +11042,22 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             output.push(Statement::ExportNamedDeclaration(export));
             return;
         }
+        let untouched_empty = untouched.is_empty();
+        if untouched_empty {
+            // The first handler's import takes the statement's place below.
+            if handlers.len() > 1 {
+                self.edits.replace(export.span.start, export.span.end, "");
+            }
+        } else {
+            for (_, specifier) in &handlers {
+                let (start, end) = crate::js_copy::with_separator(
+                    self.source,
+                    specifier.span.start,
+                    specifier.span.end,
+                );
+                self.edits.replace(start, end, "");
+            }
+        }
         if !untouched.is_empty() {
             output.push(Statement::ExportNamedDeclaration(
                 self.ast.alloc_export_named_declaration(
@@ -9725,12 +11071,16 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             ));
         }
         // There are handlers: none returned above.
+        let mut module_free = untouched_empty;
+        let handlers_count = handlers.len();
+        let export_span = export.span;
         handlers.into_iter().for_each(|(exported_name, specifier)| {
             let original_name = self
                 .names
                 .allocate(&format!("__supercov{exported_name}CoverageOriginal"));
-            output.push(Statement::ImportDeclaration(
-                self.ast.alloc_import_declaration(
+            let local = specifier.local.span();
+            let import =
+                Statement::ImportDeclaration(self.ast.alloc_import_declaration(
                     Span::default(),
                     Some(self.ast.vec1(
                         self.ast.import_declaration_specifier_import_specifier(
@@ -9747,8 +11097,63 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                     None,
                     NONE,
                     ImportOrExportKind::Value,
-                ),
-            ));
+                ));
+            // The copy prints the statement around the author's name,
+            // and the author's module where no export of the author's keeps
+            // it, in double quotes where one does.
+            if module_free {
+                // The import holds the author's text of the statement it
+                // replaces, so the copy prints it in that statement's
+                // place, the header before it.
+                module_free = false;
+                if handlers_count > 1 {
+                    self.edits
+                        .unrecorded("a re-export of more than one handler");
+                }
+                self.edits
+                    .replace(export_span.start, local.start, "import {");
+                self.edits.replace(
+                    local.end,
+                    source.span.start,
+                    &format!(" as {original_name}}} from "),
+                );
+                // Its `;` is the one a probe after an export without one
+                // puts there.
+                if source.span.end == export_span.end {
+                    self.edits.terminate(export_span.end);
+                } else {
+                    self.edits.replace(source.span.end, export_span.end, ";");
+                }
+                self.top = Some(
+                    self.top
+                        .map_or(export_span.start, |top| top.min(export_span.start)),
+                );
+                output.push(import);
+            } else {
+                if source
+                    .value
+                    .bytes()
+                    .any(|byte| byte < 0x20 || b"\"\\".contains(&byte))
+                {
+                    self.edits
+                        .unrecorded("a handler's module that needs escapes");
+                }
+                let pieces = vec![
+                    crate::js_copy::Piece::Inserted("import {".into()),
+                    crate::js_copy::Piece::Source(local.start, local.end),
+                    crate::js_copy::Piece::Inserted(format!(
+                        " as {original_name}}} from \"{}\";",
+                        source.value
+                    )),
+                ];
+                self.added.push((output.len(), pieces));
+                output.push(import);
+            }
+            let text = format!(
+                "export const {exported_name}={}({original_name});",
+                self.with_request_phase
+            );
+            self.add(output, text);
             output.push(self.wrapped_named_export(&exported_name, &original_name));
         });
         self.used = true;
@@ -9762,17 +11167,40 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
         // Looked at before it is taken: taking it leaves a placeholder `null`,
         // and a server entry that exported its handler by name (`export
         // default handleRequest;`) exported `withRequestPhase(null)`.
+        let export_start = export.span.start;
         if let ExportDefaultDeclarationKind::FunctionDeclaration(function) = &mut export.declaration
         {
             let original_name = self
                 .names
                 .allocate("__supercovHandleRequestCoverageOriginal");
+            self.edits.replace(export_start, function.span.start, "");
+            match &function.id {
+                Some(id) => self
+                    .edits
+                    .replace(id.span.start, id.span.end, &original_name),
+                // Where the name goes in `function (…)`: before the type
+                // parameters, or the parameters.
+                None => {
+                    let at = function
+                        .type_parameters
+                        .as_ref()
+                        .map_or(function.params.span.start, |parameters| {
+                            parameters.span.start
+                        });
+                    self.edits.replace(at, at, &original_name);
+                }
+            }
             function.id = Some(
                 self.ast
                     .binding_identifier(Span::default(), self.ast.ident(&original_name)),
             );
             let function = self.ast.alloc(function.take_in(self.ast.allocator));
             output.push(Statement::FunctionDeclaration(function));
+            let text = format!(
+                "export default {}({original_name});",
+                self.with_request_phase
+            );
+            self.add(output, text);
             output.push(Statement::ExportDefaultDeclaration(
                 self.ast.alloc_export_default_declaration(
                     Span::default(),
@@ -9785,6 +11213,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             return;
         }
         if export.declaration.is_expression() {
+            self.record_wrap(export.declaration.span());
             let original = export
                 .declaration
                 .take_in(self.ast.allocator)
@@ -9815,6 +11244,24 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                 statement => output.push(statement),
             }
         }
+        // Each statement added goes where the copy puts a statement of
+        // Supercov's: before the author's next statement, or at the end,
+        // after a `;` the author's statement before it leaves out.
+        for (place, pieces) in std::mem::take(&mut self.added) {
+            if let Some(before) = output[..place]
+                .iter()
+                .rev()
+                .find(|statement| !crate::js_edits::is_supercovs(statement.span()))
+                && crate::js_edits::unterminated(before, self.source)
+            {
+                self.edits.terminate(before.span().end);
+            }
+            let at = output[place..]
+                .iter()
+                .find(|statement| !crate::js_edits::is_supercovs(statement.span()))
+                .map_or(program.span.end, crate::js_edits::statement_start);
+            self.edits.statement_pieces(at, pieces);
+        }
         program.body = output;
     }
 }
@@ -9828,6 +11275,7 @@ struct RequestPhaseTransformer<'a> {
     /// name each statement point, for `merge_adjacent_probes`, including in
     /// what it does not rewrite.
     named: PlacesNamed,
+    edits: crate::js_edits::Edits,
 }
 
 impl<'a> RequestPhaseTransformer<'a> {
@@ -9864,6 +11312,21 @@ impl<'a> RequestPhaseTransformer<'a> {
             return;
         }
         let expression = argument.to_expression_mut();
+        let span = expression.span();
+        if span.is_unspanned() {
+            self.edits
+                .unrecorded("a request callback of Supercov's wrapped");
+        }
+        self.edits.wrap(
+            span.start,
+            span.end,
+            &format!("{}(", self.with_request_phase),
+            &match event {
+                Some(name) => format!(",{})", crate::js_edits::string(name)),
+                None => ")".to_owned(),
+            },
+            true,
+        );
         let original = expression.take_in(self.ast.allocator);
         *expression = self.ast.expression_call(
             Span::default(),
@@ -9962,11 +11425,25 @@ impl<'s> CandidateNames<'s> {
     }
 
     fn within(source: &'s str, namespace: &str) -> Self {
-        let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-        let underscored = source
-            .split(|c: char| !identifier(c))
-            .filter(|word| word.starts_with('_'))
-            .collect();
+        // Each word (a run of ASCII letters, digits, `_` and `$`) that begins
+        // with `_`, found from one `_` to the next rather than by splitting
+        // the whole file into words: any other byte, a non-ASCII one too,
+        // ends a word.
+        let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
+        let bytes = source.as_bytes();
+        let mut underscored = HashSet::default();
+        let mut from = 0;
+        while let Some(found) = bytes[from..].iter().position(|byte| *byte == b'_') {
+            let start = from + found;
+            let length = bytes[start..]
+                .iter()
+                .position(|byte| !identifier(*byte))
+                .unwrap_or(bytes.len() - start);
+            if start == 0 || !identifier(bytes[start - 1]) {
+                underscored.insert(&source[start..start + length]);
+            }
+            from = start + length.max(1);
+        }
         Self {
             source,
             underscored,
@@ -9998,12 +11475,16 @@ impl<'s> CandidateNames<'s> {
     }
 
     fn allocate(&mut self, base: &str) -> String {
+        let mut number = itoa_buffer();
         loop {
-            let candidate = if self.suffix == 0 {
-                format!("{base}{}", self.namespace)
-            } else {
-                format!("{base}{}{}", self.suffix, self.namespace)
-            };
+            let mut candidate = String::with_capacity(base.len() + 4 + self.namespace.len());
+            candidate.push_str(base);
+            if self.suffix != 0 {
+                candidate.push_str(
+                    std::str::from_utf8(decimal(&mut number, self.suffix)).expect("digits"),
+                );
+            }
+            candidate.push_str(&self.namespace);
             self.suffix += 1;
             if !self.taken(&candidate) {
                 self.allocated.insert(candidate.clone());
@@ -10037,6 +11518,8 @@ struct ControlProbeV2Transformer<'a, 's> {
     /// it: the statement that records it, and for a `do … while` one before
     /// the loop.
     after_statement: Option<(Option<Statement<'a>>, Statement<'a>)>,
+    /// Their text: the statement before, if any, and the one after.
+    after_text: Option<(Option<String>, String)>,
     /// The statement being visited is the body of a label, which has to stay
     /// on it: what goes after the statement goes after the label.
     label_body: bool,
@@ -10046,6 +11529,112 @@ struct ControlProbeV2Transformer<'a, 's> {
     /// The temporaries of a decision inside a parameter default, for the
     /// arrow that has to declare them around its conditional expression.
     inline_names: Option<Vec<String>>,
+    source: &'a str,
+    /// The text of the decisions' records: their temporaries' declarations,
+    /// which go first in their body; their outcomes at the top of a branch
+    /// or a loop's body; the block around a decided statement; and around
+    /// an expression, a branch's record, a value's, a condition's.
+    temporaries: crate::js_edits::Edits,
+    entries: crate::js_edits::Edits,
+    /// The braces of a block made of a branch's statement and its record.
+    blocks: crate::js_edits::Edits,
+    wraps: crate::js_edits::Edits,
+    branches: crate::js_edits::Edits,
+    values: crate::js_edits::Edits,
+    conditions: crate::js_edits::Edits,
+    /// The expressions a function of Supercov's runs in, with the
+    /// temporaries it declares: its text waits for the selections' own
+    /// temporaries there, which go first in it.
+    frames: Vec<(Span, Vec<String>)>,
+    /// The earlier transformers' wrappers, and how far the author's text of
+    /// the expression being wrapped can reach: a wrapper of an earlier
+    /// one's node in its place wraps the whole of that one's text.
+    wrappers: crate::js_edits::Wrappers,
+    bound: u32,
+    /// The statement probe's block being walked, which holds one statement
+    /// of the author's: a block of this transformer's around that statement
+    /// goes inside it.
+    probe_block: Option<Span>,
+    /// The expression of the arrow whose body is about to be walked, where
+    /// the function probe made `{probe;return expression;}` of it.
+    arrow_body: Option<Span>,
+    /// Where the author's statement before the one about to be visited ends
+    /// without its `;`: a block made around the next one needs it.
+    unterminated_before: Option<u32>,
+}
+
+/// A statement of the author's inside what this transformer and the
+/// statement probe put in its place: itself, or the statement in a block
+/// of Supercov's.
+fn authored_statement<'s, 'a>(statement: &'s Statement<'a>) -> Option<&'s Statement<'a>> {
+    if !crate::js_edits::is_supercovs(statement.span()) {
+        return Some(statement);
+    }
+    match statement {
+        Statement::BlockStatement(block) => block.body.iter().find_map(authored_statement),
+        _ => None,
+    }
+}
+
+/// The author's property of an optional member whose object an earlier
+/// transformer put in a helper, before it is wrapped.
+fn rebuilt_member_property(member: &ComputedMemberExpression<'_>) -> Option<Span> {
+    (member.optional
+        && crate::js_edits::is_supercovs(member.object.span())
+        && !crate::js_edits::is_supercovs(member.expression.span()))
+    .then(|| member.expression.span())
+}
+
+/// The copy prints such a member again once its author's property is
+/// replaced rather than wrapped: `?.[` and `]` its own, the
+/// author's space around the property gone.
+fn record_rebuilt_member(
+    edits: &mut crate::js_edits::Edits,
+    member: &ComputedMemberExpression<'_>,
+    property: Option<Span>,
+    source: &str,
+) {
+    let Some(property) = property else {
+        return;
+    };
+    if !crate::js_edits::is_supercovs(member.expression.span()) {
+        return;
+    }
+    let (Some(object), Some(close)) = (
+        authored_span(&member.object),
+        source[property.end as usize..].find(']'),
+    ) else {
+        edits.unrecorded("a member of Supercov's printed again");
+        return;
+    };
+    let open = if member.optional { "?.[" } else { "[" };
+    edits.replace(object.end, property.start, open);
+    edits.replace(property.end, property.end + close as u32 + 1, "]");
+}
+
+/// How far the author's text of each operand of `logical` can reach, inside
+/// `bound`: the left one's to where the right one starts, the right one's to
+/// where the expression ends.
+fn operand_bounds(logical: &LogicalExpression<'_>, bound: u32) -> (u32, u32) {
+    let right = if crate::js_edits::is_supercovs(logical.span) {
+        bound
+    } else {
+        bound.min(logical.span.end)
+    };
+    let left = authored_span(&logical.right).map_or(right, |span| span.start.min(right));
+    (left, right)
+}
+
+/// How the code generator parenthesizes a decision's outcome read back from
+/// its temporaries: `&` binds tighter than `^`, `^` than `|`, and an operand
+/// on the right of its own operator keeps its parentheses.
+fn shape_precedence(shape: &ValueShape) -> u8 {
+    match shape {
+        ValueShape::Condition(_) => 4,
+        ValueShape::And(..) => 3,
+        ValueShape::Not(_) => 2,
+        ValueShape::Or(..) => 1,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -10155,6 +11744,34 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             .expression_call(Span::default(), arrow, NONE, self.ast.vec(), false)
     }
 
+    /// The text `wrap_inline_frame` puts around the expression at `span`:
+    /// outside every other wrapper of the same text.
+    fn record_inline_frame(&mut self, span: Span, names: &[String]) {
+        self.frames.push((span, names.to_vec()));
+    }
+
+    /// The text `prepend_declarations` puts first in a body.
+    fn record_declarations(
+        &mut self,
+        names: &[String],
+        statements: &oxc_allocator::Vec<'a, Statement<'a>>,
+        directives: &[oxc_ast::ast::Directive<'a>],
+        end: u32,
+    ) {
+        if names.is_empty() {
+            return;
+        }
+        if let Some(directive) = crate::js_edits::directives_end(directives, self.source) {
+            self.temporaries.terminate(directive);
+        }
+        let text = format!("let {};", names.join(","));
+        let at = statements
+            .iter()
+            .find_map(authored_statement)
+            .map_or(end, crate::js_edits::statement_start);
+        self.temporaries.statement(at, text);
+    }
+
     fn prepend_declarations(
         &self,
         names: Vec<String>,
@@ -10238,11 +11855,15 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     /// conditions' temporaries are cleared, so one that is not evaluated adds
     /// nothing when the outcome is recorded.
     fn instrument_condition(
-        &self,
+        &mut self,
         expression: Expression<'a>,
         applied: &AppliedDecision,
         index: usize,
     ) -> Expression<'a> {
+        // An earlier transformer's sequence is printed in its own.
+        let (span, slot) = self.authored(&expression);
+        let sequence = !slot && matches!(expression, Expression::SequenceExpression(_));
+        self.record_condition(span, slot, sequence, applied, index);
         let mut steps = self.ast.vec();
         // A decision whose every vector is known from its outcome keeps no
         // values: its one condition sets the frame, if anything reads it, and
@@ -10277,7 +11898,7 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     }
 
     fn instrument_conditions(
-        &self,
+        &mut self,
         expression: &mut Expression<'a>,
         applied: &AppliedDecision,
         next_index: &mut usize,
@@ -10289,8 +11910,12 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             Expression::LogicalExpression(logical)
                 if matches!(logical.operator, LogicalOperator::And | LogicalOperator::Or) =>
             {
+                let (left, right) = operand_bounds(logical, self.bound);
+                let outer = std::mem::replace(&mut self.bound, left);
                 self.instrument_conditions(&mut logical.left, applied, next_index);
+                self.bound = right;
                 self.instrument_conditions(&mut logical.right, applied, next_index);
+                self.bound = outer;
             }
             Expression::UnaryExpression(unary)
                 if unary.operator.is_not() && has_compound_boolean_decision(&unary.argument) =>
@@ -10304,6 +11929,175 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
                 *expression = self.instrument_condition(original, applied, index);
             }
         }
+    }
+
+    /// The text `instrument_condition` puts around a condition.
+    fn record_condition(
+        &mut self,
+        span: Span,
+        slot: bool,
+        sequence: bool,
+        applied: &AppliedDecision,
+        index: usize,
+    ) {
+        // A comma expression is the one condition an operand of a comma or
+        // an assignment's value keeps its parentheses around.
+        let (left, right) = if sequence { ("(", ")") } else { ("", "") };
+        let Some(value) = applied.values.get(index) else {
+            if !applied.frame.is_empty() {
+                self.conditions.wrap(
+                    span.start,
+                    span.end,
+                    &format!("(({}=1),{left}", applied.frame),
+                    &format!("{right})"),
+                    slot,
+                );
+            }
+            return;
+        };
+        let mut open = String::from("((");
+        if index == 0 {
+            open.push_str(&applied.frame);
+            open.push_str("=1),");
+            for name in &applied.values[1..] {
+                open.push('(');
+                open.push_str(name);
+                open.push_str("=0),");
+            }
+        } else {
+            open.push_str(&applied.frame);
+            open.push_str("+=");
+            open.push_str(&crate::js_edits::number(3_usize.pow(index as u32)));
+            open.push_str("),");
+        }
+        open.push('(');
+        open.push_str(value);
+        open.push('=');
+        open.push_str(left);
+        self.conditions
+            .wrap(span.start, span.end, &open, &format!("{right}))"), slot);
+    }
+
+    /// `encoded`, as the code generator prints it.
+    fn encoded_text(&self, applied: &AppliedDecision) -> String {
+        let mut text = applied.frame.clone();
+        for (index, name) in applied.values.iter().enumerate() {
+            if index == 0 {
+                text.push_str("+ +!!");
+            } else {
+                text.push('+');
+                text.push_str(&crate::js_edits::number(3_usize.pow(index as u32)));
+                text.push_str("*+!!");
+            }
+            text.push_str(name);
+        }
+        text
+    }
+
+    /// `shape_bits`, as the code generator prints it.
+    fn shape_text(&self, shape: &ValueShape, applied: &AppliedDecision) -> String {
+        let operand = |inner: &ValueShape, right: bool, outer: u8| {
+            let text = self.shape_text(inner, applied);
+            let precedence = shape_precedence(inner);
+            if precedence < outer || (right && precedence == outer) {
+                format!("({text})")
+            } else {
+                text
+            }
+        };
+        match shape {
+            ValueShape::Condition(index) => format!("+!!{}", applied.values[*index]),
+            ValueShape::And(left, right) => {
+                format!("{}&{}", operand(left, false, 3), operand(right, true, 3))
+            }
+            ValueShape::Or(left, right) => {
+                format!("{}|{}", operand(left, false, 1), operand(right, true, 1))
+            }
+            ValueShape::Not(inner) => format!("1^{}", operand(inner, true, 2)),
+        }
+    }
+
+    /// `outcome`, as the code generator prints it.
+    fn outcome_text(&self, applied: &AppliedDecision, outcome: bool) -> String {
+        let vector = match applied.forced[usize::from(outcome)] {
+            Some(vector) => crate::js_edits::number(vector as usize),
+            None => self.encoded_text(applied),
+        };
+        format!(
+            "{}({},{vector}{})",
+            self.probe_end_v2,
+            crate::js_edits::number(applied.index),
+            if outcome { ",1" } else { "" }
+        )
+    }
+
+    /// `settled`, as the code generator prints it.
+    fn settled_text(&self, applied: &AppliedDecision) -> String {
+        format!("{},{}=0", self.outcome_text(applied, true), applied.frame)
+    }
+
+    /// The author's text an expression is, and whether it is a node of an
+    /// earlier transformer's there, which a wrapper then goes outside of.
+    fn authored(&mut self, expression: &Expression<'a>) -> (Span, bool) {
+        let slot = crate::js_edits::is_supercovs(expression.span());
+        let span = authored_span(expression).unwrap_or_else(|| {
+            self.conditions
+                .unrecorded("a decision's expression of Supercov's alone");
+            Span::default()
+        });
+        if !slot {
+            return (span, false);
+        }
+        let end = self.wrappers.extent(span.start, span.end, self.bound);
+        (Span::new(span.start, end), true)
+    }
+
+    /// The text `prepend_statement` puts at the head of `body`.
+    fn record_prepend(&mut self, body: &Statement<'a>, text: String) {
+        use crate::js_edits::statement_start;
+        let Statement::BlockStatement(block) = body else {
+            // Made a block of the two, around the probes' too.
+            let start = statement_start(body);
+            let end = body.span().end;
+            self.blocks.open(start, "{");
+            self.entries.statement(start, text);
+            if crate::js_edits::unterminated(body, self.source) {
+                self.blocks.terminate(end);
+            }
+            self.blocks.close(start, end, "}");
+            return;
+        };
+        let authors = !crate::js_edits::is_supercovs(block.span)
+            && self.source.as_bytes().get(block.span.start as usize) == Some(&b'{');
+        let first = block.body.iter().find_map(authored_statement);
+        // In the author's block, or the statement probe's or this
+        // transformer's around one statement: before what was there.
+        let Some(first) = first else {
+            if authors {
+                self.entries.statement(block.span.end - 1, text);
+            } else {
+                self.entries
+                    .unrecorded("a decision's record in a block of nothing");
+            }
+            return;
+        };
+        self.entries.statement(statement_start(first), text);
+    }
+
+    /// The block `visit_statement` makes around a decided statement: inside
+    /// the statement probe's block around the same statement.
+    fn record_around(&mut self, statement: &Statement<'a>, before: Option<String>, after: String) {
+        let span = statement.span();
+        let start = crate::js_edits::statement_start(statement);
+        self.wraps.open(start, "{");
+        if let Some(before) = before {
+            self.wraps.statement(start, before);
+        }
+        if crate::js_edits::unterminated(statement, self.source) {
+            self.wraps.terminate(span.end);
+        }
+        self.wraps.close(start, span.end, "}");
+        self.wraps.close_statement_with(span.end, start, after);
     }
 
     /// The decision's vector in base 3, from its temporaries: nothing for a
@@ -10363,6 +12157,34 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     ) {
         let inline = pending.iter().any(|(applied, _)| applied.inline);
         let result = self.scratch_for("_scR", inline);
+        let (span, slot) = self.authored(expression);
+        let mut open = String::from("((");
+        let mut close = String::from(")");
+        for (applied, shape) in &pending {
+            open.push('(');
+            open.push_str(&applied.frame);
+            open.push_str("=0),");
+            for name in &applied.values {
+                open.push('(');
+                open.push_str(name);
+                open.push_str("=0),");
+            }
+            close.push(',');
+            close.push_str(&format!(
+                "{}({},{},{})",
+                self.probe_end_v2,
+                crate::js_edits::number(applied.index),
+                self.encoded_text(applied),
+                self.shape_text(shape, applied)
+            ));
+        }
+        open.push('(');
+        open.push_str(&result);
+        open.push('=');
+        close.push(',');
+        close.push_str(&result);
+        close.push_str("))");
+        self.values.wrap(span.start, span.end, &open, &close, slot);
         // The decision that left the tree pending, at least, each with a
         // condition at least.
         let mut steps = self
@@ -10394,6 +12216,7 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         );
         *expression = if inline {
             names.push(result);
+            self.record_inline_frame(span, &names);
             self.wrap_inline_frame(observed, &names)
         } else {
             observed
@@ -10480,7 +12303,8 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
 
     /// Put `first` at the head of a branch or a loop body, making it a block
     /// if it is a single statement.
-    fn prepend_statement(&self, body: &mut Statement<'a>, first: Statement<'a>) {
+    fn prepend_statement(&mut self, body: &mut Statement<'a>, first: Statement<'a>, text: String) {
+        self.record_prepend(body, text);
         if let Statement::BlockStatement(block) = body {
             block.body.insert(0, first);
             return;
@@ -10525,6 +12349,10 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     /// leaves a loop from its body, where the outcome is already recorded.
     fn record_false_after(&mut self, applied: &AppliedDecision, before: Option<Statement<'a>>) {
         let after = self.when_unsettled(applied, self.outcome(applied, false));
+        self.after_text = Some((
+            before.is_some().then(|| format!("{}=0;", applied.frame)),
+            format!("{}&&{};", applied.frame, self.outcome_text(applied, false)),
+        ));
         self.after_statement = Some((before, after));
     }
 
@@ -10539,7 +12367,8 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             let entered = self
                 .ast
                 .statement_expression(Span::default(), self.settled(applied));
-            self.prepend_statement(body, entered);
+            let text = format!("{};", self.settled_text(applied));
+            self.prepend_statement(body, entered, text);
             self.record_false_after(applied, None);
             return;
         }
@@ -10547,7 +12376,8 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         // test came before this iteration. It is cleared before the loop,
         // because a test that threw the last time the loop ran left it set.
         let entered = self.when_unsettled(applied, self.settled(applied));
-        self.prepend_statement(body, entered);
+        let text = format!("{}&&({});", applied.frame, self.settled_text(applied));
+        self.prepend_statement(body, entered, text);
         let before = self
             .ast
             .statement_expression(Span::default(), self.assign(&applied.frame, self.number(0)));
@@ -10574,7 +12404,7 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     }
 
     fn instrument_conditions_v1(
-        &self,
+        &mut self,
         expression: &mut Expression<'a>,
         frame_name: &str,
         next_index: &mut usize,
@@ -10586,8 +12416,12 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             Expression::LogicalExpression(logical)
                 if matches!(logical.operator, LogicalOperator::And | LogicalOperator::Or) =>
             {
+                let (left, right) = operand_bounds(logical, self.bound);
+                let outer = std::mem::replace(&mut self.bound, left);
                 self.instrument_conditions_v1(&mut logical.left, frame_name, next_index);
+                self.bound = right;
                 self.instrument_conditions_v1(&mut logical.right, frame_name, next_index);
+                self.bound = outer;
             }
             Expression::UnaryExpression(unary)
                 if unary.operator.is_not() && has_compound_boolean_decision(&unary.argument) =>
@@ -10597,6 +12431,22 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             _ => {
                 let index = *next_index;
                 *next_index += 1;
+                // `mcdcCondition(frame, index, condition)`: a comma
+                // expression of the author's is an argument in parentheses.
+                let (span, slot) = self.authored(expression);
+                let sequence = !slot && matches!(expression, Expression::SequenceExpression(_));
+                let (left, right) = if sequence { ("(", ")") } else { ("", "") };
+                self.conditions.wrap(
+                    span.start,
+                    span.end,
+                    &format!(
+                        "{}({frame_name},{},{left}",
+                        self.mcdc_condition,
+                        crate::js_edits::number(index)
+                    ),
+                    &format!("{right})"),
+                    slot,
+                );
                 let original = expression.take_in(self.ast.allocator);
                 *expression = self.instrument_condition_v1(original, frame_name, index);
             }
@@ -10626,10 +12476,27 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     ) -> Option<AppliedDecision> {
         if plan.condition_count > 32 {
             let frame_name = self.scratch_for("_scF", plan.inline_frame);
+            // The test's own place, before its conditions are wrapped.
+            let (span, slot) = self.authored(test);
             let mut next_index = 0;
             self.instrument_conditions_v1(test, &frame_name, &mut next_index);
             debug_assert_eq!(next_index, plan.condition_count);
 
+            let decision = &self.decisions[plan.index];
+            // In parentheses wherever it is: a comma in a test is the one
+            // that needs them, and around the others they change nothing.
+            let open = format!(
+                "(({frame_name}={}({},{})),{}({frame_name},",
+                self.mcdc_begin,
+                crate::js_edits::string(&decision.id),
+                crate::js_edits::number(decision.conditions.len()),
+                self.mcdc_end,
+            );
+            self.conditions
+                .wrap(span.start, span.end, &open, "))", slot);
+            if plan.inline_frame {
+                self.record_inline_frame(span, std::slice::from_ref(&frame_name));
+            }
             let decision = &self.decisions[plan.index];
             let begin = self.ast.expression_call(
                 Span::default(),
@@ -10716,13 +12583,34 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         self.enter_declaration_scope();
         walk_mut::walk_program(self, program);
         let declarations = self.leave_declaration_scope();
+        self.record_declarations(
+            &declarations,
+            &program.body,
+            &program.directives,
+            program.span.end,
+        );
         self.prepend_declarations(declarations, &mut program.body);
     }
 
     fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
+        let arrow_body = self.arrow_body.take();
         self.enter_declaration_scope();
         walk_mut::walk_function_body(self, body);
         let declarations = self.leave_declaration_scope();
+        if let Some(span) = arrow_body
+            && !declarations.is_empty()
+        {
+            // In the function probe's block, before its probe.
+            self.temporaries
+                .statement(span.start, format!("let {};", declarations.join(",")));
+        } else {
+            self.record_declarations(
+                &declarations,
+                &body.statements,
+                &body.directives,
+                body.span.end - 1,
+            );
+        }
         self.prepend_declarations(declarations, &mut body.statements);
     }
 
@@ -10748,6 +12636,18 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         }
         let outer_parameter_depth = self.parameter_depth;
         self.parameter_depth = 0;
+        let statements = &function.body.statements;
+        self.arrow_body = if statements
+            .iter()
+            .all(|statement| crate::js_edits::is_supercovs(statement.span()))
+            && let Some(Statement::ReturnStatement(returned)) = statements.last()
+            && let Some(argument) = &returned.argument
+            && !crate::js_edits::is_supercovs(argument.span())
+        {
+            Some(argument.span())
+        } else {
+            None
+        };
         walk_mut::walk_arrow_function_expression(self, function);
         self.parameter_depth = outer_parameter_depth;
     }
@@ -10766,7 +12666,27 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
     // of the two, so it can stand wherever one statement can. A label stays
     // on its statement, where `break` and `continue` look for it, and the
     // block goes around the outermost label.
+    fn visit_statements(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
+        let mut previous = None;
+        for statement in statements.iter_mut() {
+            self.unterminated_before = previous;
+            self.visit_statement(statement);
+            // A probe between them may be merged away: the statement before
+            // is the author's before it.
+            if crate::js_edits::is_supercovs(statement.span())
+                && matches!(statement, Statement::ExpressionStatement(_))
+            {
+                continue;
+            }
+            previous = (!crate::js_edits::is_supercovs(statement.span())
+                && crate::js_edits::unterminated(statement, self.source))
+            .then(|| statement.span().end);
+        }
+        self.unterminated_before = None;
+    }
+
     fn visit_statement(&mut self, statement: &mut Statement<'a>) {
+        let unterminated_before = self.unterminated_before.take();
         let label_body = self.label_body;
         self.label_body = matches!(statement, Statement::LabeledStatement(_));
         self.labelled = label_body;
@@ -10776,6 +12696,14 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
             return;
         }
         if let Some((before, after)) = self.after_statement.take() {
+            let (before_text, after_text) = self
+                .after_text
+                .take()
+                .expect("the text of what goes around a decided statement");
+            if let Some(end) = unterminated_before {
+                self.wraps.terminate(end);
+            }
+            self.record_around(statement, before_text, after_text);
             let decided = statement.take_in(self.ast.allocator);
             let mut recorded = self.ast.vec_with_capacity(3);
             recorded.extend(before);
@@ -10783,6 +12711,14 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
             recorded.push(after);
             *statement = self.ast.statement_block(Span::default(), recorded);
         }
+    }
+
+    fn visit_block_statement(&mut self, block: &mut oxc_ast::ast::BlockStatement<'a>) {
+        let probes = !crate::js_edits::is_supercovs(block.span)
+            && self.source.as_bytes().get(block.span.start as usize) != Some(&b'{');
+        let outer = std::mem::replace(&mut self.probe_block, probes.then_some(block.span));
+        walk_mut::walk_block_statement(self, block);
+        self.probe_block = outer;
     }
 
     // A static block is a scope of its own for the temporaries: inside a
@@ -10794,12 +12730,20 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         self.enter_declaration_scope();
         walk_mut::walk_static_block(self, block);
         let declarations = self.leave_declaration_scope();
+        self.record_declarations(&declarations, &block.body, &[], block.span.end - 1);
         self.prepend_declarations(declarations, &mut block.body);
         self.parameter_depth = outer_parameter_depth;
     }
 
+    fn visit_computed_member_expression(&mut self, member: &mut ComputedMemberExpression<'a>) {
+        let property = rebuilt_member_property(member);
+        walk_mut::walk_computed_member_expression(self, member);
+        record_rebuilt_member(&mut self.values, member, property, self.source);
+    }
+
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
-        let key = span_key(expression.span());
+        let span = expression.span();
+        let key = span_key(span);
         let value = self.value_decisions.get(&key).copied().map(|root| {
             let mut next = 0;
             (
@@ -10813,6 +12757,7 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         // Only `visit_conditional_expression` sets the names, at its end, and
         // only `walk_expression` calls it: the expression is that conditional.
         if let Some(names) = self.inline_names.take() {
+            self.record_inline_frame(span, &names);
             let conditional = expression.take_in(self.ast.allocator);
             *expression = self.wrap_inline_frame(conditional, &names);
         }
@@ -10863,11 +12808,13 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
             let taken = self
                 .ast
                 .statement_expression(Span::default(), self.outcome(&applied, true));
-            self.prepend_statement(&mut statement.consequent, taken);
+            let text = format!("{};", self.outcome_text(&applied, true));
+            self.prepend_statement(&mut statement.consequent, taken, text);
             // The call alone: V8 gives the right operand of `1 && …` a range
             // of its own, which ended the range of what follows the guard
             // there, so Node's and c8's reports counted the rest of the
             // function as often as the function ran.
+            self.after_text = Some((None, format!("{};", self.outcome_text(&applied, false))));
             let skipped = self
                 .ast
                 .statement_expression(Span::default(), self.outcome(&applied, false));
@@ -10878,18 +12825,21 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
             let taken = self
                 .ast
                 .statement_expression(Span::default(), self.settled(&applied));
-            self.prepend_statement(&mut statement.consequent, taken);
+            let text = format!("{};", self.settled_text(&applied));
+            self.prepend_statement(&mut statement.consequent, taken, text);
             self.record_false_after(&applied, None);
             return;
         };
         let skipped = self
             .ast
             .statement_expression(Span::default(), self.outcome(&applied, false));
-        self.prepend_statement(alternate, skipped);
+        let text = format!("{};", self.outcome_text(&applied, false));
+        self.prepend_statement(alternate, skipped, text);
         let taken = self
             .ast
             .statement_expression(Span::default(), self.outcome(&applied, true));
-        self.prepend_statement(&mut statement.consequent, taken);
+        let text = format!("{};", self.outcome_text(&applied, true));
+        self.prepend_statement(&mut statement.consequent, taken, text);
     }
 
     fn visit_conditional_expression(&mut self, expression: &mut ConditionalExpression<'a>) {
@@ -10899,6 +12849,17 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         let applied = plan.and_then(|plan| {
             self.apply_decision(&mut expression.test, plan, DecisionReads::Nothing)
         });
+        let outer = self.bound;
+        self.bound = authored_span(&expression.alternate).map_or(outer, |span| span.start);
+        let consequent = self.authored(&expression.consequent);
+        self.bound = if crate::js_edits::is_supercovs(expression.span) {
+            outer
+        } else {
+            outer.min(expression.span.end)
+        };
+        let alternate = self.authored(&expression.alternate);
+        self.bound = outer;
+        let spans = [consequent, alternate];
         self.visit_expression(&mut expression.consequent);
         self.visit_expression(&mut expression.alternate);
         let Some(applied) = applied else {
@@ -10908,12 +12869,22 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         // source map, and the printer maps neither a sequence nor a call:
         // the branch started at whatever token came before it. `void` is
         // mapped, and here it is mapped to the branch's own start.
-        for (branch, outcome) in [
+        for ((branch, outcome), span) in [
             (&mut expression.consequent, true),
             (&mut expression.alternate, false),
-        ] {
+        ]
+        .into_iter()
+        .zip(spans)
+        {
             let value = branch.take_in(self.ast.allocator);
             let start = value.span().start;
+            self.branches.wrap(
+                span.0.start,
+                span.0.end,
+                &format!("((void {}),", self.outcome_text(&applied, outcome)),
+                ")",
+                span.1,
+            );
             let record = self.ast.expression_unary(
                 Span::new(start, start + 1),
                 UnaryOperator::Void,
@@ -11423,25 +13394,6 @@ impl<'a> Traverse<'a, ()> for SwitchCollector<'_> {
     }
 }
 
-fn collect_switch_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> SwitchAnalysis {
-    let mut collector = SwitchCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: SwitchAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
-}
-
 struct ExtendedCollector<'s> {
     source: &'s str,
     file: &'s str,
@@ -11651,13 +13603,12 @@ impl<'a> Traverse<'a, ()> for ExtendedCollector<'_> {
 /// asserted (`as Foo`) or optimistic (`xs[0]` is `T`, and `[][0]` is
 /// `undefined`), and an obligation dropped on a wrong answer is a branch that
 /// runs and is never reported again. Over-asking is recoverable; this is not.
-fn provably_entered_loops(program: &Program<'_>) -> HashSet<SpanKey> {
-    let semantic = SemanticBuilder::new().build(program).semantic;
+fn provably_entered_loops(semantic: &oxc_semantic::Semantic<'_>) -> HashSet<SpanKey> {
     semantic
         .nodes()
         .iter()
         .filter_map(|node| match node.kind() {
-            AstKind::ForOfStatement(loop_node) if never_empty(&loop_node.right, &semantic) => {
+            AstKind::ForOfStatement(loop_node) if never_empty(&loop_node.right, semantic) => {
                 Some(span_key(loop_node.span))
             }
             _ => None,
@@ -11705,27 +13656,6 @@ fn has_definite_element(array: &oxc_ast::ast::ArrayExpression<'_>) -> bool {
         .elements
         .iter()
         .any(|element| !matches!(element, ArrayExpressionElement::SpreadElement(_)))
-}
-
-fn collect_extended_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> ExtendedAnalysis {
-    let entered_loops = provably_entered_loops(program);
-    let mut collector = ExtendedCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        entered_loops,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: ExtendedAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
 }
 
 struct DefaultCollector<'s> {
@@ -11971,25 +13901,6 @@ impl<'a> Traverse<'a, ()> for DefaultCollector<'_> {
     }
 }
 
-fn collect_default_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> DefaultAnalysis {
-    let mut collector = DefaultCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: DefaultAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
-}
-
 struct OptionalCallCollector<'s> {
     source: &'s str,
     file: &'s str,
@@ -12131,26 +14042,6 @@ impl<'a> Traverse<'a, ()> for OptionalCallCollector<'_> {
             ],
         });
     }
-}
-
-fn collect_optional_call_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> OptionalCallAnalysis {
-    let mut collector = OptionalCallCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        chain_roots: Vec::new(),
-        analysis: OptionalCallAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
 }
 
 struct OptionalMemberCollector<'s> {
@@ -12300,25 +14191,6 @@ impl<'a> Traverse<'a, ()> for OptionalMemberCollector<'_> {
     }
 }
 
-fn collect_optional_member_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> OptionalMemberAnalysis {
-    let mut collector = OptionalMemberCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: OptionalMemberAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
-}
-
 struct LogicalAssignmentCollector<'s> {
     source: &'s str,
     file: &'s str,
@@ -12435,25 +14307,6 @@ impl<'a> Traverse<'a, ()> for LogicalAssignmentCollector<'_> {
     }
 }
 
-fn collect_logical_assignment_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> LogicalAssignmentAnalysis {
-    let mut collector = LogicalAssignmentCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: LogicalAssignmentAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
-}
-
 struct LogicalBranchCollector<'s> {
     source: &'s str,
     file: &'s str,
@@ -12565,27 +14418,6 @@ impl<'a> Traverse<'a, ()> for LogicalBranchCollector<'_> {
             ],
         });
     }
-}
-
-fn collect_logical_value_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    decision_logical_nodes: &HashSet<SpanKey>,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> LogicalBranchAnalysis {
-    let mut collector = LogicalBranchCollector {
-        source,
-        file,
-        decision_logical_nodes,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: LogicalBranchAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
 }
 
 impl<'a> Visit<'a> for DecisionCollector<'_> {
@@ -12839,7 +14671,10 @@ fn source_slice(source: &str, span: Span) -> &str {
 struct SourcePositions {
     address: usize,
     length: usize,
-    sample: u64,
+    /// The source's first and last 64 bytes, which tell it from another
+    /// string a later file put at the same address.
+    head: Vec<u8>,
+    tail: Vec<u8>,
     line_starts: Vec<usize>,
     utf16_before_line: Vec<usize>,
     /// Per line: `None` when ASCII, otherwise `(byte offset, utf16 column)`
@@ -12849,17 +14684,6 @@ struct SourcePositions {
 }
 
 impl SourcePositions {
-    fn sample(source: &str) -> u64 {
-        let bytes = source.as_bytes();
-        let head = &bytes[..bytes.len().min(64)];
-        let tail = &bytes[bytes.len().saturating_sub(64)..];
-        head.iter()
-            .chain(tail)
-            .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-            })
-    }
-
     fn new(source: &str) -> Self {
         let mut line_starts = vec![0];
         let mut utf16_before_line = vec![0];
@@ -12891,7 +14715,8 @@ impl SourcePositions {
         Self {
             address: source.as_ptr() as usize,
             length: source.len(),
-            sample: Self::sample(source),
+            head: Self::head(source).to_vec(),
+            tail: Self::tail(source).to_vec(),
             line_starts,
             utf16_before_line,
             checkpoints,
@@ -12901,7 +14726,16 @@ impl SourcePositions {
     fn describes(&self, source: &str) -> bool {
         self.address == source.as_ptr() as usize
             && self.length == source.len()
-            && self.sample == Self::sample(source)
+            && self.head == Self::head(source)
+            && self.tail == Self::tail(source)
+    }
+
+    fn head(source: &str) -> &[u8] {
+        &source.as_bytes()[..source.len().min(64)]
+    }
+
+    fn tail(source: &str) -> &[u8] {
+        &source.as_bytes()[source.len().saturating_sub(64)..]
     }
 
     /// Zero-based line, and the UTF-16 units from that line's start.
@@ -12993,16 +14827,497 @@ pub(crate) fn line_and_utf16_column(source: &str, offset: usize) -> (usize, usiz
 pub(crate) fn stable_id(source: &str, file: &str, kind: &str, span: Span, suffix: &str) -> String {
     let start = utf16_offset(source, span.start as usize);
     let end = utf16_offset(source, span.end as usize);
-    let digest = Sha256::digest(format!("{file}:{kind}:{start}:{end}:{suffix}").as_bytes());
-    digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    // The digest of `{file}:{kind}:{start}:{end}:{suffix}`, fed in parts,
+    // and its first eight bytes in lowercase hex: a point's id, made once
+    // per point of every file without a string to format it in.
+    let mut hasher = Sha256::new();
+    let mut number = itoa_buffer();
+    hasher.update(file.as_bytes());
+    hasher.update(b":");
+    hasher.update(kind.as_bytes());
+    hasher.update(b":");
+    hasher.update(decimal(&mut number, start));
+    hasher.update(b":");
+    hasher.update(decimal(&mut number, end));
+    hasher.update(b":");
+    hasher.update(suffix.as_bytes());
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(16);
+    for byte in &digest[..8] {
+        id.push(char::from(HEX[usize::from(byte >> 4)]));
+        id.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    id
+}
+
+fn itoa_buffer() -> [u8; 20] {
+    [0; 20]
+}
+
+/// `value` in decimal, written into the end of `buffer`.
+fn decimal(buffer: &mut [u8; 20], mut value: usize) -> &[u8] {
+    let mut at = buffer.len();
+    loop {
+        at -= 1;
+        buffer[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buffer[at..];
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// One file instrumented again is the same bytes: the copy, its map and
+    /// every point, decision and branch. Runs side by side (the slices of
+    /// one measurement) merge only what they measured alike.
+    #[test]
+    fn a_file_instrumented_twice_is_the_same_bytes() {
+        let source = "import { helper } from './helper.js';\n\
+            export class Cart {\n  #items = [];\n  @logged add(item, count = 1) {\n    if (!item || count < 1) throw new Error('bad');\n    this.#items.push({ item, count });\n    return this;\n  }\n}\n\
+            export const total = (cart, discount) => cart.items?.reduce((sum, { price, count }) => sum + price * count, 0) * (discount ?? 1);\n\
+            export async function* pages(fetcher, size = 10) {\n  for (let page = 0; ; page++) {\n    const rows = await fetcher(page, size);\n    if (rows.length === 0) return;\n    switch (rows[0]?.kind) {\n      case 'a': yield rows; break;\n      default: yield* rows.map((row) => helper(row) || row);\n    }\n  }\n}\n\
+            label: for (const key in globalThis) { if (key === 'x' && typeof key !== 'string') continue label; }\n";
+        let first = instrument_candidate(source, "src/cart.js").unwrap();
+        for _ in 0..4 {
+            let again = instrument_candidate(source, "src/cart.js").unwrap();
+            assert_eq!(
+                serde_json::to_string(&again).unwrap(),
+                serde_json::to_string(&first).unwrap()
+            );
+        }
+    }
+
+    /// The map as a value is the map its own serializer writes, read back:
+    /// every field, in order, the source's text with what JSON escapes.
+    #[test]
+    fn a_source_map_value_is_the_map_its_serializer_writes() {
+        let source = "const s = \"a\\\"b\";\n\tlet t = `é ${s}`; // \u{2028}</script>\n";
+        let pieces = vec![
+            crate::js_copy::Piece::Source(0, 10),
+            crate::js_copy::Piece::Inserted("(0,".into()),
+            crate::js_copy::Piece::Source(10, source.len() as u32),
+        ];
+        let map = crate::js_copy::identity_map(source, &pieces, "dir/\"quoted\".js");
+        let written: serde_json::Value = serde_json::from_str(&map.to_json_string()).unwrap();
+        let value = source_map_value(&map);
+        assert_eq!(value, written);
+        assert_eq!(value.to_string(), written.to_string());
+    }
+
+    /// The copy as written, parsed and printed again by the code generator:
+    /// what a test reads of a transformation's shape (the probes placed, the
+    /// forms that keep types), whatever layout the copy was written in, the
+    /// author's text with Supercov's code inserted or the generator's own.
+    /// Its source map belongs to the text as written and is left out: a test
+    /// that reads the map reads the copy as written.
+    pub(crate) fn reprinted(
+        output: Result<CandidateOutput, CandidateError>,
+        file: &str,
+    ) -> Result<CandidateOutput, CandidateError> {
+        output.map(|mut output| {
+            output.code = reprinted_text(&output.code, file);
+            output.map = None;
+            output
+        })
+    }
+
+    /// `code`, which parses as `file`, printed again by the code generator.
+    pub(crate) fn reprinted_text(code: &str, file: &str) -> String {
+        let allocator = Allocator::default();
+        let source_type =
+            project_source_type(Path::new(file)).unwrap_or_else(|_| SourceType::mjs());
+        // Parentheses as the generator places them, not as written: the
+        // copy keeps the author's, around a function too.
+        let options = oxc_parser::ParseOptions {
+            preserve_parens: false,
+            ..oxc_parser::ParseOptions::default()
+        };
+        let parsed = Parser::new(&allocator, code, source_type)
+            .with_options(options)
+            .parse();
+        assert!(
+            parsed.errors.is_empty(),
+            "the copy parses: {:?}\n{code}",
+            parsed.errors
+        );
+        let mut program = parsed.program;
+        PlainStrings {
+            ast: AstBuilder::new(&allocator),
+        }
+        .visit_program(&mut program);
+        crate::js_copy::LayoutFlagsCleared.visit_program(&mut program);
+        Codegen::new().build(&program).code
+    }
+
+    /// A template with no substitution, untagged, printed as the string it
+    /// is: one way the copy may write a string Supercov made.
+    struct PlainStrings<'a> {
+        ast: AstBuilder<'a>,
+    }
+
+    impl<'a> VisitMut<'a> for PlainStrings<'a> {
+        fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+            if let Expression::TemplateLiteral(template) = expression
+                && template.expressions.is_empty()
+                && let Some(cooked) = template.quasis.first().and_then(|quasi| quasi.value.cooked)
+            {
+                *expression = self
+                    .ast
+                    .expression_string_literal(template.span, cooked, None);
+                return;
+            }
+            walk_mut::walk_expression(self, expression);
+        }
+    }
+
+    fn instrument_direct_candidate(
+        source: &str,
+        file: &str,
+    ) -> Result<CandidateOutput, CandidateError> {
+        reprinted(super::instrument_direct_candidate(source, file), file)
+    }
+
+    fn instrument_candidate(source: &str, file: &str) -> Result<CandidateOutput, CandidateError> {
+        reprinted(super::instrument_candidate(source, file), file)
+    }
+
+    fn instrument_candidate_with_binding(
+        source: &str,
+        file: &str,
+        runtime_binding: RuntimeBinding,
+        capability_wrapper: Option<&str>,
+        elide_type_imports: bool,
+    ) -> Result<CandidateOutput, CandidateError> {
+        reprinted(
+            super::instrument_candidate_with_binding(
+                source,
+                file,
+                runtime_binding,
+                capability_wrapper,
+                elide_type_imports,
+            ),
+            file,
+        )
+    }
+
+    thread_local! {
+        /// What the last copy was made of, or why it could not be laid out.
+        pub(super) static LAST_COPY: std::cell::RefCell<Option<Result<Vec<crate::js_copy::Piece>, String>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The decisions' and the selections' edits lay out the program the
+    /// transformers built: around a statement probe's block and an arrow's,
+    /// inside an optional call's helper, in a call's list printed again, and
+    /// a default's frame.
+    #[test]
+    fn the_decisions_and_selections_edits_lay_out_the_transformed_program() {
+        let cases = [
+            (
+                "src/decisions.js",
+                "function f(a, b, c) {\n  if (a && b) g();\n  if (a || b) { g(); } else h();\n  if (a && b) return 1\n  while (a && b) g();\n  do { g() } while (a || b)\n  for (let i = 0; a && i < b; i++) g();\n  const x = a && b || c;\n  const y = (a && b) ? 1 : 2;\n  label: if (a && b) g();\n  return x ? y : 0;\n}\nfunction k(p = a && b ? 1 : 2) { return p }\nif (a && !b) g()\nwhile(x) if(a&&b) g()\nconst m = (a, b) => a && b || c;\nswitch (x) { case 1: if (a && b) g(); break; }\n",
+            ),
+            (
+                "src/selections.js",
+                "function f(a, b, c, d) {\n  g(a || b);\n  g(a && b.c);\n  g(a ?? b);\n  g((a || b) && c);\n  g(a || b || c || d);\n  const x = a || b\n  const y = a && b, z = c ?? d;\n  let w = a || b;\n  a ||= b;\n  a.p &&= function () {};\n  c ??= () => 1;\n  h = function () {};\n  return a || b\n}\nfunction k(p = a || b, q = (c && d) || a) { return p }\nclass C { x = a || b; static y = c && d || a; }\nexport const e = a || b;\ng(a || (b, c));\n",
+            ),
+            (
+                "src/optional.js",
+                "v = s?.[a || 'x'];\nv = s.t?.[ a || 'x' ];\nv = q ?? w(s?.[a || 'x']);\nconst r = o.p?.(n) || n;\nif (o?.p() && q) g();\nf(1, x ||= y, 2);\nnew F(x ??= y);\n[x &&= y, 1];\n",
+            ),
+        ];
+        for (file, source) in cases {
+            // `copied` holds the copy to the code generator's program.
+            let (output, _) = copied(source, file);
+            assert!(output.code.contains("__scH"), "{file}: {}", output.code);
+        }
+    }
+
+    /// A capability import's edits lay out the program the transform built:
+    /// the wrapper's import first in the header, each wrapped local renamed
+    /// (shorthand, aliased, default, namespace), and the wrapping `const`
+    /// before the next statement's probe, or at the end after the last
+    /// import's trailing comment.
+    #[test]
+    fn the_capability_imports_edits_lay_out_the_transformed_program() {
+        let cases = [
+            (
+                "src/a.mjs",
+                "import './setup.mjs';\nimport { ImageBuilder, ordinaryHelper } from './sdk.mjs';\nawait ImageBuilder.build({ mounts: [{ source: process.cwd(), target: '/workspace' }] });\nordinaryHelper();\n",
+            ),
+            (
+                "src/b.mjs",
+                "// lead\nimport Def, { X as Y } from \"./sdk.mjs\"\nimport * as NS from './ns.mjs';\nDef.run({ hostPath: 1, guestPath: 2 }); Y.run({ hostRoot: 1, guestRoot: 2 }); NS.go({ hostPath: 1, guestPath: 2 })\n",
+            ),
+            (
+                "src/c.ts",
+                "import type { T } from './t';\nexport function f(x: T) { return Sandbox.create({ mounts: [{ source: 'a', target: 'b' }] }); }\nimport { Sandbox } from './sdk' // last\n",
+            ),
+        ];
+        for (file, source) in cases {
+            let output =
+                super::instrument_with_import_policy(source, file, "../.supercov/w.mjs", false)
+                    .unwrap();
+            assert!(
+                output.code.contains("__supercovRaw"),
+                "{file}: {}",
+                output.code
+            );
+        }
+        // After the last import, past its comment, on a line of its own.
+        let output = super::instrument_with_import_policy(
+            cases[2].1,
+            cases[2].0,
+            "../.supercov/w.mjs",
+            false,
+        )
+        .unwrap();
+        assert!(
+            output.code.ends_with(
+                "from './sdk'; // last\n const Sandbox=__supercovImportedCapability(__supercovRawSandbox1);"
+            ),
+            "{}",
+            output.code
+        );
+    }
+
+    /// An optional call whose callee is another call (`a?.b?.()?.()`),
+    /// parenthesized, asserted or reprinted, or reached through a private
+    /// field the optional member already wraps: each lays out the program
+    /// the transformers built.
+    #[test]
+    fn an_optional_call_on_a_call_or_a_private_field_is_laid_out() {
+        let source = concat!(
+            "class K { #p: any; #hook: any; m(q: K | undefined) { return [(q?.#p)?.(), q?.#p?.(), q!.#p?.(), (q!.#p)?.(), this.#hook?.(), (q?.#p)()]; } }\n",
+            "f = box?.make?.()?.();\n",
+            "f = (box?.make?.())?.();\n",
+            "f = (box?.make!?.())?.();\n",
+            "f = (box?.make?.()!)?.();\n",
+            "f = a.b?.(x, y)?.();\n",
+            "f = a?.b(x, y, )?.(z);\n",
+            "f = a?.b( x , /*c*/ y, )?.();\n",
+            "f = a.b?.(x)?.(y);\n",
+        );
+        let (output, _) = copied(source, "src/calls.ts");
+        assert!(output.code.contains("__scOCE"), "{}", output.code);
+    }
+
+    /// A decision too wide for the encoding keeps the call-based form, laid
+    /// out in each place a decision's test is: a statement's, a
+    /// conditional's, a default's frame, an arrow's, with a comma
+    /// expression among its conditions. `copied` holds each copy to the
+    /// code generator's program.
+    #[test]
+    fn a_decision_too_wide_for_the_encoding_is_laid_out_wherever_it_is() {
+        let wide = (0..34)
+            .map(|i| match i {
+                5 => "(g(), a5)".to_owned(),
+                i if i % 3 == 0 => format!("a{i} || b{i}"),
+                i => format!("a{i}"),
+            })
+            .collect::<Vec<_>>()
+            .join(" && ");
+        for (file, source) in [
+            ("src/if.js", format!("if ({wide}) f();\n")),
+            ("src/conditional.js", format!("x = ({wide}) ? 1 : 2;\n")),
+            (
+                "src/default.js",
+                format!("function f(p = ({wide}) ? 1 : 2) {{ return p }}\n"),
+            ),
+            (
+                "src/loops.js",
+                format!("while ({wide}) f();\ndo f(); while ({wide})\nfor (; {wide};) f();\n"),
+            ),
+            (
+                "src/arrow.js",
+                format!("const k = (p = (({wide}) ? 1 : 2)) => p;\n"),
+            ),
+        ] {
+            let (output, _) = copied(&source, file);
+            assert!(
+                output.code.contains("__supercovMcdcBegin("),
+                "{file}: {}",
+                output.code
+            );
+        }
+    }
+
+    /// `instrument_candidate`'s copy as written to the workspace, and what it
+    /// is made of: the author's text and Supercov's.
+    fn copied(source: &str, file: &str) -> (CandidateOutput, Vec<crate::js_copy::Piece>) {
+        let output = super::instrument_candidate(source, file);
+        let pieces = LAST_COPY
+            .with(|last| last.borrow_mut().take())
+            .expect("the copy was laid out")
+            .unwrap_or_else(|why| panic!("{file}: {why}"));
+        (output.unwrap(), pieces)
+    }
+
+    /// Every shape of code comes out as the author's text, byte for byte, with
+    /// Supercov's code inserted: what is left once the insertions are taken
+    /// out is the source. Supercov's code is on the lines it was inserted at.
+    #[test]
+    fn the_copy_is_the_authors_text_with_supercovs_code_inserted() {
+        let fixtures = [
+            (
+                "src/early.js",
+                "function guard(x) {\n  if (!x) return 'none';\n  const parts = [x];\n  return parts.join(',');\n}\nfunction chain(n) {\n  if (n < 0) {\n    return 'negative';\n  } else if (n === 0) {\n    return 'zero';\n  }\n  return n > 1 ? 'big' : 'small';\n}\nmodule.exports = { guard, chain };\n",
+            ),
+            (
+                "src/loops.js",
+                "export function sum(list) {\n  let total = 0;\n  for (let i = 0; i < list.length; i++) {\n    if (list[i] < 0) continue;\n    total += list[i];\n  }\n  outer: for (const row of list) {\n    for (const cell of row) if (cell) break outer;\n  }\n  do { total += 1 } while (total < 3)\n  for (const key in list) total += key.length\n  return total\n}\n",
+            ),
+            (
+                // Statements that rely on automatic semicolon insertion, and
+                // one that starts with a bracket.
+                "src/asi.js",
+                "let a = 1\nlet b = a\n;[1, 2].forEach((x) => console.log(x))\nconst c = (a + b)\nfunction h() { return a }\nif (a) b = 2\nexport { a, b, c, h }\n",
+            ),
+            (
+                "src/functions.js",
+                "export const one = () => 1\nexport const pair = (x) => ({ x, y: x ? x : 0 })\nexport const block = (x) => { const y = x || 0; return y }\nexport function defaults(a = 1, { b = 2 } = {}, ...rest) { return a + b + rest.length }\nexport const object = { method(a) { return a ? 'yes' : 'no' }, get v() { return 1 } }\nexport class Shape { static count = 0; #s = 1; constructor(w) { this.w = w ?? 1 } get area() { return this.w * this.#s } }\n",
+            ),
+            (
+                "src/text.js",
+                "export const t = (x) => `a ${x ? 'y' : 'n'} b ${x && x.y} c`;\nexport const tagged = (x) => String.raw`${x || 'none'}`;\n",
+            ),
+            (
+                "src/view.jsx",
+                "export function View({ items, title }) {\n  return (\n    <section>\n      {title && <h1>{title}</h1>}\n      {items.length ? items.map((i) => <li key={i}>{i}</li>) : <p>none</p>}\n    </section>\n  );\n}\n",
+            ),
+            (
+                "src/comments.js",
+                "// leading\nexport function f(a /* first */, b) {\n  // inside\n  if (a /* test */ && b) return 1; // after\n  /* before */ return 2;\n}\n/** trailing */\n",
+            ),
+            (
+                "src/typed.ts",
+                "import type { Options } from './options';\nexport interface Box<T> { value: T }\nexport enum Kind { A, B }\nexport function open<T>(box: Box<T> | null, options?: Options): T | undefined {\n  if (!box) return undefined;\n  const value = box.value as T;\n  return options ? value : (value satisfies T);\n}\n",
+            ),
+            (
+                "app/api/items/route.ts",
+                "export async function GET(request: Request) {\n  if (!request) return new Response('no');\n  return Response.json({ ok: true });\n}\n",
+            ),
+        ];
+        for (file, source) in fixtures {
+            let (output, pieces) = copied(source, file);
+            // A route handler is exported by a wrapper of Supercov's under its
+            // own name: the author's `export` and the name are all of the
+            // author's text the copy leaves out.
+            let expected = if file.ends_with("route.ts") {
+                source.replacen("export async function GET", "async function ", 1)
+            } else {
+                source.to_string()
+            };
+            assert_eq!(
+                crate::js_copy::authored_text(source, &pieces),
+                expected,
+                "{file}\n{}",
+                output.code
+            );
+            for piece in &pieces {
+                if let crate::js_copy::Piece::Inserted(text) = piece {
+                    assert!(!text.contains('\n'), "{file}: {text}");
+                }
+            }
+            assert!(
+                output.code.matches('\n').count() >= source.matches('\n').count(),
+                "{file}\n{}",
+                output.code
+            );
+        }
+    }
+
+    /// A route re-export whose handler a request-phase wrapper exports
+    /// instead loses that one specifier and its comma, in either order, and
+    /// keeps the other as the author wrote it (a shorthand specifier is its
+    /// local and its exported name at one place, both the author's).
+    #[test]
+    fn a_route_reexport_loses_the_wrapped_specifier_and_its_comma() {
+        for source in [
+            "export { sharedLoader as loader, extra } from './shared.ts';\n",
+            "export { extra, sharedLoader as loader } from './shared.ts';\n",
+        ] {
+            let (output, _) = copied(source, "app/routes/reexport.ts");
+            assert!(
+                output.code.contains("export { extra } from './shared.ts';"),
+                "{source}\n{}",
+                output.code
+            );
+            assert!(
+                output.code.contains("__supercovloaderCoverageOriginal"),
+                "{source}\n{}",
+                output.code
+            );
+        }
+    }
+
+    /// Supercov's code around the author's expressions is printed as the
+    /// generator prints the program: an optional access Supercov spelled out
+    /// keeps its `?.`, and an author's function in an argument slot gets no
+    /// parens of Supercov's (the printer keeps them, as a hint that it is
+    /// called at once). A sequence in such a slot keeps its own, and a type
+    /// Supercov gives a defaulted parameter follows its name. An arrow's
+    /// expression body stays an expression, a directive and a statement the
+    /// author left to automatic semicolons end before Supercov's text, and
+    /// Supercov's text never runs into the author's word before it.
+    #[test]
+    fn supercovs_code_around_the_authors_expressions_is_the_generators_program() {
+        for (file, source) in [
+            (
+                "src/chain.js",
+                "export function g(o) {\n  return o?.a?.b ?? o?.[\"d\"]?.e;\n}\n",
+            ),
+            (
+                "src/assign.js",
+                "export function f(named, x) {\n  named &&= function () { return x; };\n  named ||= (function () { return 1; });\n  named ??= [function () {}, () => x];\n  return named;\n}\n",
+            ),
+            (
+                "src/with.cjs",
+                "function f(a) {\n  with (a) {\n    return () => x;\n  }\n}\nmodule.exports = f;\n",
+            ),
+            (
+                "src/invoked.js",
+                "export const r = (() => 3)?.();\nexport const s = (function () { return 4; })?.();\n",
+            ),
+            (
+                "src/directive.js",
+                "export function d() {\n  'use something'\n}\nexport const e = function () { \"x\" };\n",
+            ),
+            (
+                "src/asi.js",
+                "export function t(o) {\n  let a = () => a\n  a?.()?.length\n  return a\n}\n",
+            ),
+            (
+                "src/delete.js",
+                "export function del(o) {\n  return delete[1]?.r;\n}\n",
+            ),
+            (
+                "src/label.ts",
+                "export function decode<E extends 'utf8' | 'hex' = 'utf8'>(text: string, encoding = 'utf8' as E): string {\n  return encoding === 'hex' ? text.toUpperCase() : text;\n}\n",
+            ),
+            (
+                "src/defaults.ts",
+                "export const run = async (fn: () => Promise<number>, retries = 2): Promise<number> => {\n  let last = 0;\n  while (retries-- > 0) last = await fn();\n  return last;\n};\nexport function pick(client: { id: number } | null, strict = false, label: string = \"x\") {\n  return strict && client ? client.id : label;\n}\n",
+            ),
+            (
+                "src/sequence.js",
+                "export function s(a, b) {\n  a(), b();\n  for (let i = 0, j = 1; i < 2; i++, j++) a(i, j);\n  const v = (a(), b());\n  return v || (a(), b());\n}\n",
+            ),
+        ] {
+            let (output, pieces) = copied(source, file);
+            assert_eq!(
+                crate::js_copy::authored_text(source, &pieces),
+                source,
+                "{file}\n{}",
+                output.code
+            );
+        }
+    }
 
     /// Shapes the instrumenter has to place probes around: each
     /// instruments (output that does not parse is an error), and a test
@@ -13177,28 +15492,6 @@ mod tests {
         assert!(apply(vec![edit(4, 2, "x")]).contains("overlapping assertion edits"));
         assert!(apply(vec![edit(0, 4, "x(\n9)")]).contains("would move a line"));
         assert!(apply(vec![edit(4, 7, ";")]).contains("would move a line"));
-    }
-
-    #[test]
-    fn line_index_lookups_agree_with_walking_the_line() {
-        let long = "é🚀x".repeat(700);
-        let source = format!("const a = 1;\nconst s = '{long}';\n\nplain ascii line\n{long}");
-        let index = Utf16LineIndex::new(&source);
-        for (line, text) in source.split_inclusive('\n').enumerate() {
-            let start = index.starts[line];
-            let width: usize = text.chars().map(char::len_utf16).sum();
-            for column in 0..=width + 2 {
-                assert_eq!(
-                    index.byte_offset(line, column),
-                    start + utf16_col_to_byte(text, column),
-                    "line {line} column {column}"
-                );
-            }
-            for (offset, _) in text.char_indices() {
-                let walked: usize = text[..offset].chars().map(char::len_utf16).sum();
-                assert_eq!(index.line_col(start + offset), (line as u32, walked as u32));
-            }
-        }
     }
 
     #[test]
@@ -13703,7 +15996,7 @@ export const r = v && w && q;
         // `box.method.toString()` names no binding; any method of that name in
         // the file is taken as the one read, and others keep their probes.
         let source = "export const box = { method(v) { return v  * 2; } };\nexport class Shape { area(w) { return w  * w; } static make = () =>  new Shape(); }\nexport const other = { untouched(v) { return v  + 1; } };\nexport const texts = [box.method.toString(), String(Shape.prototype.area), Shape.make.toString()];\n";
-        let output = instrument_direct_candidate(source, "src/methods.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/methods.js").unwrap();
         for text in [
             "method(v) { return v  * 2; }",
             "area(w) { return w  * w; }",
@@ -13723,7 +16016,7 @@ export const r = v && w && q;
         // Left without probes, it was still printed again: `f.toString()`
         // read `function f() {\n\treturn 1;\n}` under measurement.
         let source = "export function* g() { yield 1; }\nexport const add = (a,  b) =>   a + b;\nexport async function later(x) {\n  // kept\n  if (x) {\n      return x;\n  }\n  return 0;\n}\nexport function counted(n) { return n > 1 ? 'many' : 'one'; }\nexport const shown = () => [g.toString(), String(add), `${later}`];\n";
-        let output = instrument_direct_candidate(source, "src/text.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/text.js").unwrap();
         for text in [
             "function* g() { yield 1; }",
             "(a,  b) =>   a + b",
@@ -13741,7 +16034,7 @@ export const r = v && w && q;
         );
         // Typed source keeps its types as written.
         let typed = "export function twice(value: number): number { return value  * 2; }\nexport const text = twice.toString();\n";
-        let output = instrument_direct_candidate(typed, "src/typed.ts").unwrap();
+        let output = super::instrument_direct_candidate(typed, "src/typed.ts").unwrap();
         assert!(
             output
                 .code
@@ -13756,7 +16049,7 @@ export const r = v && w && q;
     #[test]
     fn a_read_function_keeps_its_nested_functions_as_written() {
         let source = "export function outer(a) {\n  function inner(b) {  return b  * 2; }\n  const arrow = (c) =>  c + 1;\n  return inner(a) + arrow(a);\n}\nexport const text = outer.toString();\n";
-        let output = instrument_direct_candidate(source, "src/outer.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/outer.js").unwrap();
         assert!(
             output
                 .code
@@ -13766,7 +16059,7 @@ export const r = v && w && q;
             output.code
         );
         let plain =
-            instrument_direct_candidate("export function f(a) {  return a; }\n", "src/f.js")
+            super::instrument_direct_candidate("export function f(a) {  return a; }\n", "src/f.js")
                 .unwrap();
         assert!(!plain.code.contains("{  return a; }"), "{}", plain.code);
     }
@@ -13836,7 +16129,7 @@ export const r = v && w && q;
             "export const box = { m1() {  return 1; }, m2() {  return 2; }, m3() {  return 3; }, m4() {  return 4; }, m5() {  return 5; }, m6() {  return 6; } };\n",
             "export const texts = [String(f1 as any), String(f2 satisfies Function), String(<any>f3), String(f4!), (box.m1 as any).toString(), box.m2!.toString(), (c ? box.m3 : box.m4).toString(), (box.m5 || box.m6).toString()];\n",
         );
-        let output = instrument_direct_candidate(source, "src/reads.ts").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/reads.ts").unwrap();
         for text in [
             "f1() {  return 1; }",
             "f2() {  return 2; }",
@@ -13860,7 +16153,7 @@ export const r = v && w && q;
             "export class C { [function c() {  return 3; }] = 1; }\n",
             "export class D { accessor [function d() {  return 4; }] = 1; }\n",
         );
-        let output = instrument_direct_candidate(source, "src/keys.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/keys.js").unwrap();
         for text in [
             "a() {  return 1; }",
             "b() {  return 2; }",
@@ -13954,8 +16247,8 @@ export const r = v && w && q;
             let reparsed = Parser::new(&allocator, &output.code, source_type).parse();
             assert!(reparsed.errors.is_empty(), "{file}:\n{}", output.code);
         }
-        // A function read through a wrapper keeps its text.
-        let output = instrument_direct_candidate(
+        // A function read through a wrapper keeps its text, as written.
+        let output = super::instrument_direct_candidate(
             "declare const c: boolean;\nexport const texts = [String((() =>  1) as any), String(c ? () =>  2 : 0), String((() =>  3) || 0), String(0 || (() =>  4))];\n",
             "src/observed.ts",
         )
@@ -13992,8 +16285,6 @@ export const r = v && w && q;
         }
         let (code, _) = apply_text_edits("abc", Vec::new(), "src/a.js").unwrap();
         assert_eq!(code, "abc");
-        assert_eq!(utf16_col_to_byte("", 3), 0);
-        assert_eq!(utf16_col_to_byte("aé", 2), 3);
     }
 
     #[test]
@@ -14055,27 +16346,24 @@ export const r = v && w && q;
     /// then refused, not measured wrong.
     #[test]
     fn a_step_that_fails_refuses_the_file() {
-        crate::fault::during("reprinted-parse", || {
-            for (file, source) in [
-                ("src/comments.js", "// c\nexport const a = 1;\n"),
-                (
-                    "src/read.js",
-                    "export function f() { return 1; }\nexport const t = f.toString();\n",
-                ),
+        // A copy that is not the program the transformers built is refused.
+        crate::fault::during("copy-check", || {
+            let output = instrument_direct_candidate("export const a = 1;\n", "src/a.js");
+            assert!(
+                matches!(&output, Err(CandidateError::Internal(message)) if message.contains("not the program")),
+                "{output:?}"
+            );
+        });
+        // A copy whose edits cannot be laid out is Supercov's bug, kept to the file.
+        crate::fault::during("edits-unrecorded", || {
+            let source = "// c\nexport const a = 1;\n";
+            for output in [
+                instrument_direct_candidate(source, "src/comments.js"),
+                analyze_candidate(source, "src/comments.js"),
             ] {
                 assert!(
-                    matches!(
-                        instrument_direct_candidate(source, file),
-                        Err(CandidateError::Parse(_))
-                    ),
-                    "{file}"
-                );
-                assert!(
-                    matches!(
-                        analyze_candidate(source, file),
-                        Err(CandidateError::Parse(_))
-                    ),
-                    "{file}"
+                    matches!(&output, Err(CandidateError::Internal(message)) if message.contains("injected")),
+                    "{output:?}"
                 );
             }
         });
@@ -15276,7 +17564,7 @@ export function shapes(n: number): unknown {
     fn preserves_comment_payloads_byte_for_byte() {
         let comment = "/*---\ndescription: >\n  nested indentation is data\ninfo: |\n  first\n    second\n---*/";
         let source = format!("{comment}\nfunction run() {{ return 1; }}\n");
-        let output = instrument_candidate(&source, "app/comments.js").unwrap();
+        let output = super::instrument_candidate(&source, "app/comments.js").unwrap();
         assert!(output.code.contains(comment), "{}", output.code);
     }
 
@@ -15290,10 +17578,13 @@ export function shapes(n: number): unknown {
             .get_tokens()
             .find(|token| token.get_src_line() == 3 && token.get_src_col() == 2)
             .expect("return token mapping");
-        let offset = Utf16LineIndex::new(&output.code).byte_offset(
-            return_token.get_dst_line() as usize,
-            return_token.get_dst_col() as usize,
-        );
+        let offset = output
+            .code
+            .split_inclusive('\n')
+            .take(return_token.get_dst_line() as usize)
+            .map(str::len)
+            .sum::<usize>()
+            + return_token.get_dst_col() as usize;
         assert!(
             output.code[offset..].starts_with("return"),
             "{}",
@@ -15323,7 +17614,7 @@ export function shapes(n: number): unknown {
             // A run of comments, as the reported file had.
             "// one </script>\n// two </script>\n// three\nexport const x = 1;\n",
         ] {
-            let output = instrument_candidate(source, "src/probe.ts")
+            let output = super::instrument_candidate(source, "src/probe.ts")
                 .unwrap_or_else(|error| panic!("{source:?}: {error:?}"));
             let original = source.lines().next().expect("a comment");
             assert!(
@@ -15335,35 +17626,12 @@ export function shapes(n: number): unknown {
         // The escape is the generator's, not the author's: a backslash the
         // author wrote survives as written rather than being collapsed.
         let written = "// author wrote <\\/script>\nexport const x = 1;\n";
-        let output = instrument_candidate(written, "src/probe.ts").expect("instruments");
+        let output = super::instrument_candidate(written, "src/probe.ts").expect("instruments");
         assert!(
             output.code.contains("// author wrote <\\/script>"),
             "{:?}",
             output.code
         );
-        // Only that sequence is normalised. Nothing else a comment may contain
-        // is treated as equal to a different spelling.
-        assert!(!equal_ignoring_whitespace("// a/b", "// a\\/b"));
-        assert!(!equal_ignoring_whitespace("// </div>", "// </span>"));
-        assert!(equal_ignoring_whitespace("// </script>", "// <\\/script>"));
-    }
-
-    #[test]
-    fn a_comment_that_cannot_be_restored_says_which_comment_and_why() {
-        // The counts in this error are usually equal, so reporting them alone
-        // says the opposite of what happened -- nothing was dropped, one
-        // comment was not recognised. The reported 116-vs-112 sent the first
-        // reader looking for four missing comments that were never the cause.
-        let error = CandidateError::CommentPreservation {
-            expected: 116,
-            actual: 112,
-            detail:
-                "no source comment matches the generated comment \"// x\" (matched 97 before it)"
-                    .to_owned(),
-        };
-        let rendered = format!("{error:?}");
-        assert!(rendered.contains("no source comment matches"), "{rendered}");
-        assert!(rendered.contains("matched 97 before it"), "{rendered}");
     }
 
     #[test]
@@ -15460,7 +17728,7 @@ export function shapes(n: number): unknown {
             "// second\n",
             "export type T = number;\n",
         );
-        let output = instrument_candidate(source, "src/annotated.ts").unwrap();
+        let output = super::instrument_candidate(source, "src/annotated.ts").unwrap();
         for comment in [
             "// first",
             "// @__NO_SIDE_EFFECTS__",
@@ -15511,7 +17779,7 @@ export function shapes(n: number): unknown {
             "  return ( /* inline block */ x + 2 )\n",
             "}\n",
         );
-        let output = instrument_direct_candidate(source, "app/components/List.tsx").unwrap();
+        let output = super::instrument_direct_candidate(source, "app/components/List.tsx").unwrap();
         for keyword in ["return ", "throw "] {
             for (index, _) in output.code.match_indices(keyword) {
                 let rest = output.code[index + keyword.len()..].trim_start_matches([' ', '\t']);
@@ -15537,19 +17805,16 @@ export function shapes(n: number): unknown {
                 output.code
             );
         }
+        // Each returns its JSX, as a program: the author's parentheses stay
+        // in the copy as written.
+        let program = reprinted_text(&output.code, "app/components/List.tsx");
         assert!(
-            output
-                .code
-                .contains("return <div aria-expanded={open}>a</div>"),
-            "{}",
-            output.code
+            program.contains("return <div aria-expanded={open}>a</div>"),
+            "{program}"
         );
         assert!(
-            output
-                .code
-                .contains("return <div aria-expanded={open}>b</div>"),
-            "{}",
-            output.code
+            program.contains("return <div aria-expanded={open}>b</div>"),
+            "{program}"
         );
         // The restored output must still parse to the same program shape.
         let allocator = Allocator::default();
@@ -16030,41 +18295,6 @@ export function shapes(n: number): unknown {
     }
 
     #[test]
-    fn a_top_level_declaration_has_a_line_of_its_own_before_it() {
-        // See `separate_top_level_declarations`. An overload signature stays
-        // next to its implementation.
-        let output = instrument_candidate(
-            concat!(
-                "const one = 1;\n",
-                "function plain() { return one; }\n",
-                "class Box {}\n",
-                "function over(value: string): string;\n",
-                "function over(value: number): number;\n",
-                "function over(value: any) { return value; }\n",
-                "export function exported() { return plain(); }\n",
-            ),
-            "src/declarations.ts",
-        )
-        .unwrap();
-        for expected in [
-            "\n;\nfunction plain() {",
-            "\n;\nclass Box {",
-            "\n;\nfunction over(value: string): string;\nfunction over(value: number): number;\nfunction over(value: any) {",
-        ] {
-            assert!(
-                output.code.contains(expected),
-                "{expected}\n{}",
-                output.code
-            );
-        }
-        assert!(
-            !output.code.contains(";\nexport function"),
-            "{}",
-            output.code
-        );
-    }
-
-    #[test]
     fn exposes_the_complete_probe_v2_instrumenter_contract() {
         let output = instrument_candidate(SOURCE, "app/decide.ts").unwrap();
         assert!(output.complete);
@@ -16165,12 +18395,11 @@ export function shapes(n: number): unknown {
         assert!(reexported.excluded_statements.is_empty());
     }
 
-    /// A line's first mapping: `None` for no segment, `Some(None)` for an
+    /// Where the copy's map sends the byte `at` of its code: the last segment
+    /// on that line at or before it (what a tool that looks a position up on
+    /// its own line finds). `None` for no segment, `Some(None)` for an
     /// unmapped one, else the source line and column it names.
-    type FirstMapping = Option<Option<(u32, u32)>>;
-
-    /// The instrumented copy's lines with their first mapping.
-    fn first_mappings(output: &CandidateOutput) -> Vec<(String, FirstMapping)> {
+    fn mapped_at(output: &CandidateOutput, at: usize) -> Option<Option<(u32, u32)>> {
         let map = oxc_sourcemap::SourceMap::from_json_string(
             &output
                 .map
@@ -16179,23 +18408,19 @@ export function shapes(n: number): unknown {
                 .to_string(),
         )
         .unwrap();
-        let tokens = map.get_tokens().collect::<Vec<_>>();
-        output
-            .code
-            .split('\n')
-            .enumerate()
-            .map(|(line, text)| {
-                let first = tokens
-                    .iter()
-                    .find(|token| token.get_dst_line() == line as u32)
-                    .map(|token| {
-                        token
-                            .get_source_id()
-                            .map(|_| (token.get_src_line(), token.get_src_col()))
-                    });
-                (text.trim().to_string(), first)
+        let before = &output.code[..at];
+        let line = before.matches('\n').count() as u32;
+        let column = before[before.rfind('\n').map_or(0, |start| start + 1)..]
+            .encode_utf16()
+            .count() as u32;
+        map.get_tokens()
+            .filter(|token| token.get_dst_line() == line && token.get_dst_col() <= column)
+            .max_by_key(|token| token.get_dst_col())
+            .map(|token| {
+                token
+                    .get_source_id()
+                    .map(|_| (token.get_src_line(), token.get_src_col()))
             })
-            .collect()
     }
 
     #[test]
@@ -16203,45 +18428,52 @@ export function shapes(n: number): unknown {
         // The probes are placed in a run that lists its mutants.
         MUTANTS_FOR_TEST.with(|flag| flag.set(Some(true)));
         let source = "function f(list) {\n  let total = 0;\n  for (const item of list) {\n    if (item > 1) total += item;\n    else if (item === 0) continue;\n    else total -= 1;\n  }\n  return total;\n}\nconst twice = (value) => value * 2;\n";
-        let output = instrument_candidate(source, "app/f.js").unwrap();
-        let lines = first_mappings(&output);
+        // The copy as written, with the map that belongs to it.
+        let output = super::instrument_candidate(source, "app/f.js").unwrap();
         let runtime = output.runtime.as_ref().unwrap();
-        for (text, first) in &lines {
-            // A probe maps to nothing: a coverage tool reading the copy
-            // through its map counts no branch of the user's for its `||`.
-            if text.contains(&format!("{}.e ", runtime.probe_clock_v2))
-                && let Some(first) = first
-            {
-                assert_eq!(*first, None, "{text}");
-            }
+        // A probe maps to nothing: a coverage tool reading the copy through
+        // its map counts no branch of the user's for its `||`.
+        let check = format!("{}.e", runtime.probe_clock_v2);
+        let probes = output.code.match_indices(&check).collect::<Vec<_>>();
+        assert!(!probes.is_empty(), "{}", output.code);
+        for (at, _) in probes {
+            assert!(
+                matches!(mapped_at(&output, at), None | Some(None)),
+                "{}",
+                &output.code[at..]
+            );
         }
         let at = |needle: &str| {
-            lines
-                .iter()
-                .find(|(text, _)| text.starts_with(needle))
-                .unwrap_or_else(|| panic!("{needle} in {}", output.code))
-                .1
+            let at = output
+                .code
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {}", output.code));
+            mapped_at(&output, at)
         };
-        // Each statement after a block Supercov added maps at its own start,
-        // where the block's brace used to take that mapping from it.
+        // Each statement after code Supercov added maps at its own start.
         assert_eq!(at("for (const item of list)"), Some(Some((2, 2))));
         assert_eq!(at("continue;"), Some(Some((4, 25))));
         // The infection probes' calls keep the spans of what they wrap.
-        assert_eq!(at("total -= __supercovAssignV2"), Some(Some((5, 9))));
-        // The arrow's body, made a block, returns what the expression it was
-        // evaluated: the line maps where that expression starts.
-        assert_eq!(at("return __supercovArithV2"), Some(Some((9, 25))));
-        // Every line of the program starting with a closing brace maps where
-        // it starts, so a tool that looks a position up on its own line finds
-        // a mapping.
-        let program = lines
-            .iter()
-            .position(|(text, _)| text.starts_with("function f("))
-            .unwrap();
-        for (text, first) in &lines[program..] {
-            if text.starts_with('}') {
-                assert!(first.is_some(), "{text} in {}", output.code);
+        assert_eq!(at("total -= "), Some(Some((5, 9))));
+        // The arrow's body, recorded by its probe, is the expression it was:
+        // its operand maps where that expression starts.
+        let body = output
+            .code
+            .find("return __supercovArithV2")
+            .and_then(|call| output.code[call..].find("value").map(|value| call + value))
+            .unwrap_or_else(|| panic!("{}", output.code));
+        assert_eq!(mapped_at(&output, body), Some(Some((9, 25))));
+        // Every line of the program starting with a closing brace has a
+        // mapping, so a tool that looks a position up on its own line finds
+        // one.
+        let program = output.code.find("function f(").unwrap();
+        let mut line_start = program;
+        for line in output.code[program..].split_inclusive('\n') {
+            if line.trim_start().starts_with('}') {
+                let brace = line_start + line.find('}').unwrap();
+                assert!(mapped_at(&output, brace).is_some(), "{line}");
             }
+            line_start += line.len();
         }
     }
 
@@ -17130,7 +19362,8 @@ export function shapes(n: number): unknown {
     /// What a classic script prints with `script` run after it, as written
     /// and as instrumented, which must be the same.
     fn printed_alike(source: &str, script: &str) -> String {
-        let instrumented = instrument_direct_candidate(source, "public/a.js").unwrap();
+        // The copy as written is what runs.
+        let instrumented = super::instrument_direct_candidate(source, "public/a.js").unwrap();
         let runtime = include_str!("../runtime-assets/javascript/runtime.mjs");
         let runtime = &runtime[..runtime.rfind("\nexport {").unwrap()];
         let run = |code: &str| {
@@ -17193,12 +19426,6 @@ export function shapes(n: number): unknown {
         assert_eq!(names.allocate("_p"), "_p2");
         // A name the source has is taken, underscored or not.
         assert_eq!(names.allocate("plain"), "plain3");
-    }
-
-    #[test]
-    fn a_last_line_that_is_not_ascii_leaves_generated_statements_unmapped() {
-        assert_eq!(generated_statement_span("a();\n// é"), None);
-        assert_eq!(generated_statement_span("a();\n"), Some(Span::new(6, 7)));
     }
 
     #[test]
@@ -17341,7 +19568,7 @@ export function shapes(n: number): unknown {
         );
         let printed = printed_alike(source, "");
         assert_eq!(printed, "function f() { return 1; }\ntrue\nfalse\n0");
-        let output = instrument_direct_candidate(source, "public/a.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "public/a.js").unwrap();
         for text in ["function g() { return 2; }", "function k() { return 4; }"] {
             assert!(output.code.contains(text), "{text}\n{}", output.code);
         }
@@ -17666,142 +19893,32 @@ export function shapes(n: number): unknown {
         // The printer drops a comment that opens a template's substitution;
         // put back right after `${`, it gets a space of its own.
         let source = "export const s = `\n  ${/* inside */ value}`;\n";
-        let output = instrument_direct_candidate(source, "src/a.js").unwrap();
+        let output = super::instrument_direct_candidate(source, "src/a.js").unwrap();
         assert!(
-            output.code.contains("${ /* inside */ value}"),
+            output.code.contains("${/* inside */ value}"),
             "{}",
             output.code
         );
     }
+
+    /// A class's decorators come before its `export`, outside the
+    /// declaration's own span: a probe goes before them, never between.
+    #[test]
+    fn a_probe_goes_before_an_exported_class_decorators() {
+        let source = "function d(label: string) { return (t: unknown) => t; }\n@d(\"x\")\nexport class C {}\n";
+        let output = super::instrument_direct_candidate(source, "src/a.ts").unwrap();
+        assert!(
+            output.code.contains("@d(\"x\")\nexport class C {}"),
+            "{}",
+            output.code
+        );
+    }
+
     #[test]
     fn an_arrow_that_ends_the_file_still_returns_its_value() {
         // Its body is made a block, whose brace would map past the source.
         let printed = printed_alike("var both = (a, b) => a && b", "print(both(1, 2));");
         assert_eq!(printed, "2");
-    }
-
-    /// A source map from `(generated line, column, source line, column,
-    /// source)` tuples.
-    fn source_map(tokens: &[(u32, u32, u32, u32, Option<u32>)]) -> oxc_sourcemap::SourceMap {
-        oxc_sourcemap::SourceMap::new(
-            None,
-            vec![],
-            None,
-            vec!["a.js".into()],
-            vec![None],
-            tokens
-                .iter()
-                .map(|&(dst_line, dst_col, src_line, src_col, source)| {
-                    oxc_sourcemap::Token::new(dst_line, dst_col, src_line, src_col, source, None)
-                })
-                .collect(),
-            None,
-        )
-    }
-
-    /// `generated` with the comments of `source` put back, by `tokens`.
-    fn restored(
-        source: &str,
-        generated: &str,
-        tokens: &[(u32, u32, u32, u32, Option<u32>)],
-    ) -> Result<String, CandidateError> {
-        let allocator = Allocator::default();
-        let program = Parser::new(&allocator, source, SourceType::mjs())
-            .parse()
-            .program;
-        restore_comment_text(&program, generated, source_map(tokens)).map(|(code, _)| code)
-    }
-
-    #[test]
-    fn comments_go_back_only_into_output_that_parses_and_matches() {
-        assert!(matches!(
-            restored("// c\nf();\n", "f(;\n", &[]),
-            Err(CandidateError::Parse(_))
-        ));
-        // A printed comment no source comment matches, after one that did.
-        let Err(CandidateError::CommentPreservation { detail, .. }) =
-            restored("/*a*/ /*b*/ /*c*/ x;\n", "/*c*/ x; /*z*/\n", &[])
-        else {
-            panic!("an unknown comment was accepted");
-        };
-        assert!(detail.contains("\"/*z*/\""), "{detail}");
-        // A map that sends a dropped comment into a printed one.
-        let Err(CandidateError::CommentPreservation { detail, .. }) = restored(
-            "/* kept */ f(); // gone\n",
-            "/* kept */ f();\n",
-            &[(0, 3, 99, 0, Some(0))],
-        ) else {
-            panic!("overlapping comments were accepted");
-        };
-        assert!(detail.contains("restored comments overlap"), "{detail}");
-    }
-
-    #[test]
-    fn a_line_comment_put_back_mid_line_opens_its_statement_at_its_indentation() {
-        assert_eq!(
-            restored(
-                "a(); b( // c\n);\n",
-                "a(); b(\n);\n",
-                &[(0, 7, 99, 0, Some(0))]
-            )
-            .unwrap(),
-            "a(); // c\nb(\n);\n"
-        );
-        assert_eq!(
-            restored("  b( // c\n);\n", "  b(\n);\n", &[(0, 4, 99, 0, Some(0))]).unwrap(),
-            "  // c\n  b(\n);\n"
-        );
-    }
-
-    #[test]
-    fn a_read_function_is_put_back_once_and_only_where_the_map_says() {
-        let source = "function f() { return 1; }\n";
-        let allocator = Allocator::default();
-        let program = Parser::new(&allocator, source, SourceType::mjs())
-            .parse()
-            .program;
-        let sensitive = HashSet::from_iter([(0, 26)]);
-        let put_back = |generated: &str, tokens: &[(u32, u32, u32, u32, Option<u32>)]| {
-            restore_function_source(&program, &sensitive, generated, source_map(tokens))
-                .map(|(code, _)| code)
-        };
-        assert!(matches!(
-            put_back("f(;\n", &[]),
-            Err(CandidateError::Parse(_))
-        ));
-        let printed = "function f() {\n\treturn 1;\n}\nfunction g() {\n\treturn 1;\n}\n";
-        // Nothing maps into the function: the output stays as printed.
-        assert_eq!(put_back(printed, &[]).unwrap(), printed);
-        // Two printed functions map into it: the first takes its text.
-        assert_eq!(
-            put_back(printed, &[(0, 9, 0, 9, Some(0)), (3, 9, 0, 9, Some(0))]).unwrap(),
-            "function f() { return 1; }\nfunction g() {\n\treturn 1;\n}\n"
-        );
-    }
-
-    /// The `;` line before a top-level declaration maps to the declaration,
-    /// when one starts the next line and has a mapping of its own.
-    #[test]
-    fn a_separator_line_maps_only_to_a_declaration_that_starts_the_next_line() {
-        let separator = |code: &str, tokens: &[(u32, u32, u32, u32, Option<u32>)]| {
-            map_closing_lines(source_map(tokens), code, "x\n")
-                .get_tokens()
-                .find(|token| token.get_dst_line() == 0)
-                .and_then(|token| token.get_source_id())
-        };
-        assert_eq!(
-            separator(";\nx", &[(0, 0, 0, 0, None), (1, 0, 0, 0, Some(0))]),
-            Some(0)
-        );
-        assert_eq!(separator(";", &[(0, 0, 0, 0, None)]), None);
-        assert_eq!(
-            separator(";\n  x", &[(0, 0, 0, 0, None), (1, 2, 0, 0, Some(0))]),
-            None
-        );
-        assert_eq!(
-            separator(";\nx", &[(0, 0, 0, 0, None), (1, 0, 0, 0, None)]),
-            None
-        );
     }
 
     #[test]
@@ -17835,7 +19952,7 @@ export function shapes(n: number): unknown {
             let program = Parser::new(&allocator, source, SourceType::ts())
                 .parse()
                 .program;
-            erased_imports(&program, true).len()
+            erased_imports(&program, &file_semantics(&program).scoping, true).len()
         };
         assert_eq!(erased("import { Foo } from './foo';\nlet x: Foo;\n"), 1);
         assert_eq!(
@@ -17882,7 +19999,7 @@ export function shapes(n: number): unknown {
     fn a_rendered_function_whose_source_is_read_stays_as_written() {
         let function = "function g() { return String(g); }";
         let source = format!("export const C = () => <A>{{{function}}}</A>;\n");
-        let output = instrument_direct_candidate(&source, "app/c.jsx").unwrap();
+        let output = super::instrument_direct_candidate(&source, "app/c.jsx").unwrap();
         assert!(output.code.contains(function), "{}", output.code);
     }
 
@@ -17967,11 +20084,6 @@ export function shapes(n: number): unknown {
             E::UnknownSourceType("a.txt".into()),
             E::Parse(vec!["one".into(), "two".into()]),
             E::Internal("boom".into()),
-            E::CommentPreservation {
-                expected: 2,
-                actual: 1,
-                detail: "lost".into(),
-            },
         ]
         .map(|error| error.to_string());
         assert_eq!(
@@ -17980,7 +20092,6 @@ export function shapes(n: number): unknown {
                 "no JavaScript source type for a.txt",
                 "one; two",
                 "an internal error: boom",
-                "2 comments in the source, 1 after instrumenting: lost",
             ]
         );
     }
@@ -18200,6 +20311,40 @@ export function shapes(n: number): unknown {
         assert!(!strong_mode(strong_mode_code(None), || None));
     }
 
+    /// Each instrumented file is one line of the copy report, a
+    /// reason's tabs and newlines made spaces; with no report named, or one
+    /// that cannot be opened, nothing is written and nothing fails.
+    #[test]
+    fn the_copy_report_has_a_line_per_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "supercov-copy-report-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let report = directory.join("report.tsv");
+        record_copy_outcome(Some(report.as_os_str()), "src/a.js", None);
+        record_copy_outcome(
+            Some(report.as_os_str()),
+            "src/b.ts",
+            Some("a\treason\nsplit"),
+        );
+        record_copy_outcome(None, "src/c.js", None);
+        record_copy_outcome(
+            Some(directory.join("missing/report.tsv").as_os_str()),
+            "src/d.js",
+            None,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&report).unwrap(),
+            "copied\tsrc/a.js\nunmeasured\tsrc/b.ts\ta reason split\n"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     /// `SUPERCOV_STRONG_FILES` names a JSON list of paths; a missing file
     /// or one that holds no such list switches every file.
     #[test]
@@ -18372,7 +20517,7 @@ export function shapes(n: number): unknown {
             *files.borrow_mut() = Some(["src/empty.js".to_owned(), "src/f.js".to_owned()].into());
         });
         let empty = instrument_candidate("export {};\n", "src/empty.js");
-        let failed = crate::fault::during("reprinted-parse", || {
+        let failed = crate::fault::during("edits-unrecorded", || {
             instrument_candidate("// kept\nexport const f = (a, b) => a < b;\n", "src/f.js")
         });
         STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = None);
@@ -18381,7 +20526,7 @@ export function shapes(n: number): unknown {
         assert_eq!(empty.code, "export {};\n");
         assert!(empty.mutants.is_empty());
         assert!(
-            matches!(failed, Err(CandidateError::Parse(_))),
+            matches!(failed, Err(CandidateError::Internal(_))),
             "{failed:?}"
         );
     }
@@ -18548,5 +20693,32 @@ export function shapes(n: number): unknown {
         for text in ["1 as T", "x.f()", "(x.a, f())"] {
             assert!(!wrappable(text), "{text} is not recorded");
         }
+    }
+
+    /// Supercov's call that ends a file's top level is code wherever the file
+    /// ends: after a line comment with no line break after it, the call
+    /// begins a line of its own rather than ending the comment.
+    #[test]
+    fn the_call_that_ends_a_file_follows_its_last_comment() {
+        let instrumented = |on: bool, source: &str| {
+            MUTANTS_FOR_TEST.with(|flag| flag.set(Some(on)));
+            // The copy as written, not reprinted.
+            let output = super::instrument_candidate(source, "src/end.js");
+            MUTANTS_FOR_TEST.with(|flag| flag.set(None));
+            output.unwrap().code
+        };
+        for (source, ending) in [
+            // A statement of Supercov's that begins a line begins one column
+            // in, as everywhere.
+            ("if (a) b();\n// end", "\n// end\n __scF7.loaded();"),
+            ("if (a) b();\n/* end */", "\n/* end */__scF7.loaded();"),
+            ("if (a) b();\n// end\n", "\n// end\n __scF7.loaded();"),
+        ] {
+            let code = instrumented(true, source);
+            assert!(code.ends_with(ending), "{source:?}\n{code}");
+        }
+        // Without mutants nothing follows the comment, and nothing is added.
+        let code = instrumented(false, "if (a) b();\n// end");
+        assert!(code.ends_with("}\n// end"), "{code}");
     }
 }

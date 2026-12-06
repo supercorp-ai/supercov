@@ -184,7 +184,12 @@ jobs:
           SPEED_OUTPUT: ${{ runner.temp }}/speed
           SPEED_DIAGNOSE: ${{ matrix.diagnose }}
           SPEED_ANSWERS: ${{ matrix.answers }}
+          # The app's JavaScript files, and which of them Supercov could not lay
+          # its edits into (a binary that reports them): counted in the next step.
+          SUPERCOV_COPY_REPORT_FILE: ${{ runner.temp }}/copy-report.tsv
         run: node scripts/speed-benchmark.mjs
+      - if: ${{ !cancelled() }}
+        run: node scripts/copy-report.mjs "$RUNNER_TEMP/copy-report.tsv" "Speed ${{ matrix.label }}"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
