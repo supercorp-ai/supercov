@@ -3980,11 +3980,65 @@ function captureShared() {
     writer: void 0,
     sequence: 0,
     stopped: false,
-    flushScheduled: false
+    flushScheduled: false,
+    environment: null
   };
   runtimeGlobal.__SUPERCOV_CAPTURE__ = shared;
   flushOnTermination(() => captureFlush(shared));
+  shared.environment = captureEnvironment(shared);
   return shared;
+}
+// What the process ran with, as the code reads it without a call: written
+// once per process, first, as `{"v":1,"kind":"environment","env":"<id>",
+// "values":{...}}`; each record names it by `"env":"<id>"`, which the query
+// numbers. An environment variable's value is redacted as any value is.
+function captureEnvironment(shared) {
+  const values = [];
+  const add = (name, read) => {
+    try {
+      const value = read();
+      if (value !== void 0)
+        values.push(captureBuiltins.stringify(name) + ":" + captureBuiltins.stringify(value));
+    } catch (e) {
+    }
+  };
+  const proc = typeof process !== "undefined" ? process : void 0;
+  const builtin = (name) => {
+    const getBuiltinModule = proc ? proc.getBuiltinModule : void 0;
+    return getBuiltinModule == null ? void 0 : getBuiltinModule(name);
+  };
+  if (proc) {
+    add("process.platform", () => proc.platform);
+    add("process.arch", () => proc.arch);
+    add("process.version", () => proc.version);
+    add("process.versions.node", () => proc.versions && proc.versions.node);
+    add("process.cwd()", () => proc.cwd());
+    add("process.execPath", () => proc.execPath);
+  }
+  add("os.EOL", () => builtin("node:os").EOL);
+  add("os.homedir()", () => builtin("node:os").homedir());
+  add("os.tmpdir()", () => builtin("node:os").tmpdir());
+  add("path.sep", () => builtin("node:path").sep);
+  try {
+    const env = proc && proc.env ? proc.env : {};
+    const names = Object.keys(env).sort();
+    const entries = [];
+    for (const name of names) {
+      if (name.indexOf("SUPERCOV_") === 0)
+        continue;
+      const value = env[name];
+      if (typeof value !== "string")
+        continue;
+      const secret = shared.config.secretNames[name] || CAPTURE_SECRET_NAME.test(name) || captureSecret(shared, value);
+      entries.push(captureBuiltins.stringify(name) + ":" + (secret ? '{"$":"redacted"}' : captureBuiltins.stringify(value)));
+    }
+    values.push('"process.env":{' + entries.join(",") + "}");
+  } catch (e) {
+  }
+  const text = "{" + values.join(",") + "}";
+  const id = captureHash(text);
+  captureAppend(shared, '{"v":1,"kind":"environment","env":' + captureBuiltins.stringify(id) + ',"values":' + text + "}\n");
+  return id;
 }
 function captureSecret(shared, text) {
   if (text.length < 8)
@@ -4486,7 +4540,7 @@ function captureFile(file, sites) {
   const registered = { file, sites: [] };
   for (let index = 0; index < sites.length; index += 1) {
     const site = sites[index];
-    const prefix = '{"v":1,"file":' + captureBuiltins.stringify(file) + ',"fn":' + captureBuiltins.stringify(site[0]) + ',"line":' + site[1] + ',"export":' + captureBuiltins.stringify(site[2]) + ',"test":';
+    const prefix = '{"v":1,"env":' + captureBuiltins.stringify(shared.environment) + ',"file":' + captureBuiltins.stringify(file) + ',"fn":' + captureBuiltins.stringify(site[0]) + ',"line":' + site[1] + ',"export":' + captureBuiltins.stringify(site[2]) + ',"test":';
     const previous = known && known.sites[index];
     registered.sites.push({ prefix, async: site[3] === 1, tests: previous && previous.prefix === prefix ? previous.tests : /* @__PURE__ */ new Map() });
   }

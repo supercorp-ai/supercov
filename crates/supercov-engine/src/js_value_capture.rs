@@ -2062,5 +2062,49 @@ pub fn recorded_values(evidence: &std::path::Path) -> Result<Option<Vec<String>>
     }
     let mut seen = HashSet::default();
     lines.retain(|line| seen.insert(line.clone()));
-    Ok(Some(lines))
+    Ok(Some(numbered_environments(lines)))
+}
+
+const ENVIRONMENT: &str = "{\"v\":1,\"kind\":\"environment\",\"env\":";
+const RECORD_ENVIRONMENT: &str = "{\"v\":1,\"env\":";
+
+/// The `"env":"<id>"` string a line starts with, its range in the line.
+fn environment_id(line: &str, prefix: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix(prefix)?.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let start = prefix.len();
+    Some((start, start + end + 2))
+}
+
+/// Each distinct environment first, numbered from 0 in the order the run
+/// met them, and each call record naming its environment by that number
+/// (`null` where its process wrote none).
+fn numbered_environments(lines: Vec<String>) -> Vec<String> {
+    let mut numbers: HashMap<String, usize> = HashMap::default();
+    let mut environments = Vec::new();
+    let mut records = Vec::with_capacity(lines.len());
+    for mut line in lines {
+        if let Some((start, end)) = environment_id(&line, ENVIRONMENT) {
+            let id = line[start..end].to_owned();
+            if numbers.contains_key(&id) {
+                continue;
+            }
+            let number = environments.len();
+            numbers.insert(id, number);
+            line.replace_range(start..end, &number.to_string());
+            environments.push(line);
+        } else {
+            records.push(line);
+        }
+    }
+    for line in &mut records {
+        if let Some((start, end)) = environment_id(line, RECORD_ENVIRONMENT) {
+            let number = numbers
+                .get(&line[start..end])
+                .map_or("null".to_owned(), ToString::to_string);
+            line.replace_range(start..end, &number);
+        }
+    }
+    environments.extend(records);
+    environments
 }

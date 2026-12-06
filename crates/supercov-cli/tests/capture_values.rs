@@ -235,13 +235,14 @@ fn records(project: &Project, filter: &[&str]) -> Vec<Value> {
         .collect()
 }
 
-/// Everything but the test's id, which is a digest of where the test is.
+/// Everything but the test's id, which is a digest of where the test is,
+/// and the environment's number, checked on its own.
 fn without_test(mut record: Value) -> Value {
-    let test = record
-        .as_object_mut()
-        .unwrap()
-        .remove("test")
-        .expect("every record names its test");
+    let object = record.as_object_mut().unwrap();
+    object
+        .remove("env")
+        .expect("every record names its environment");
+    let test = object.remove("test").expect("every record names its test");
     assert!(test.is_string(), "a record with no test: {record}");
     record
 }
@@ -293,11 +294,58 @@ fn calls_are_recorded_with_their_values_and_effects() {
         )
         .succeeds();
     assert!(kept_source(&project, "src/lib.js").contains("captureEnter"));
-    let all = records(&project, &[]);
+    let mut all = records(&project, &[]);
+    // The environments first, each once, numbered; then the calls, each
+    // naming its environment.
+    let environments = all
+        .iter()
+        .take_while(|record| record["kind"] == "environment")
+        .cloned()
+        .collect::<Vec<_>>();
+    all.drain(..environments.len());
+    assert!(!environments.is_empty(), "no environment: {all:?}");
+    for (number, environment) in environments.iter().enumerate() {
+        assert_eq!(environment["v"], 1, "{environment}");
+        assert_eq!(environment["env"], number, "{environment}");
+        let values = &environment["values"];
+        assert_eq!(
+            values["process.platform"],
+            std::env::consts::OS
+                .replace("macos", "darwin")
+                .replace("windows", "win32")
+                .as_str(),
+            "{environment}"
+        );
+        assert!(
+            values["process.version"]
+                .as_str()
+                .is_some_and(|v| v.starts_with('v')),
+            "{environment}"
+        );
+        assert!(values["process.cwd()"].is_string(), "{environment}");
+        assert!(values["os.EOL"].is_string(), "{environment}");
+        assert!(values["path.sep"].is_string(), "{environment}");
+        assert_eq!(
+            values["process.env"]["FIXTURE_API_TOKEN"],
+            json!({"$":"redacted"}),
+            "{environment}"
+        );
+        assert!(
+            values["process.env"]
+                .get("SUPERCOV_CAPTURE_CALLS")
+                .is_none(),
+            "{environment}"
+        );
+    }
     for record in &all {
         assert_eq!(record["v"], 1, "{record}");
         assert_eq!(record["file"], "src/lib.js", "{record}");
+        let env = record["env"].as_u64().expect("an environment") as usize;
+        assert!(env < environments.len(), "{record}");
     }
+    // Filtering keeps the environments.
+    let filtered = records(&project, &["--fn", "double"]);
+    assert_eq!(filtered[..environments.len()], environments[..]);
 
     // Arguments snapshot at entry, before the function changes them; the
     // result at exit, its cycle a reference to the id its first occurrence
@@ -460,7 +508,10 @@ fn calls_are_recorded_with_their_values_and_effects() {
         "{secrets}"
     );
     // A read of the environment is a call outside the code.
-    let keys = records(&project, &["--fn", "apiKeysOf"]);
+    let keys = records(&project, &["--fn", "apiKeysOf"])
+        .into_iter()
+        .filter(|record| record["kind"] != "environment")
+        .collect::<Vec<_>>();
     let read = keys
         .iter()
         .flat_map(|record| record["effects"].as_array().unwrap())
@@ -480,8 +531,14 @@ fn calls_are_recorded_with_their_values_and_effects() {
     assert!(child["test"].is_string(), "{child}");
     assert_ne!(child["test"], parent["test"]);
     // Filters.
-    assert!(records(&project, &["--file", "src/other.js"]).is_empty());
+    let calls = |filter: &[&str]| {
+        records(&project, filter)
+            .into_iter()
+            .filter(|record| record["kind"] != "environment")
+            .collect::<Vec<_>>()
+    };
+    assert!(calls(&["--file", "src/other.js"]).is_empty());
     let test = parent["test"].as_str().unwrap();
-    let of_test = records(&project, &["--test", test]);
+    let of_test = calls(&["--test", test]);
     assert_eq!(of_test.len(), 2, "{of_test:?}");
 }
