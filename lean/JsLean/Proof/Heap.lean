@@ -1,4 +1,5 @@
 import JsLean
+import JsLean.Proof.Attr
 /-!
 # The heap's Braun tree: a read after an allocation
 
@@ -158,5 +159,15 @@ theorem lt_of_getIn {t : Objs} (hw : t.WF) {objs : Array Obj} {a : Nat} {o : Obj
     refine Nat.lt_of_not_le fun hc => ?_
     rw [ObjTree.get?_none hw (by omega)] at ha
     cases ha
+
+/-! A run from a concrete heap keeps its tree in constructor form: an allocation onto a literal
+tree is evaluated (along one path, `log n` nodes), so reads (`Heap.get?`, decided by the kernel)
+never re-evaluate the allocations before them. A symbolic tree (`h.tree`) is left as it is. -/
+@[js_simp] theorem Objs.push_mk (n : Nat) (t : ObjTree) (o : Obj) :
+    (Objs.mk n t).push o = ⟨n + 1, t.snoc n o⟩ := rfl
+@[js_simp] theorem ObjTree.snoc_nil (n : Nat) (x : Obj) : ObjTree.nil.snoc n x = .node x .nil .nil := rfl
+@[js_simp] theorem ObjTree.snoc_node (o : Obj) (l r : ObjTree) (n : Nat) (x : Obj) :
+    (ObjTree.node o l r).snoc n x =
+      cond (n % 2 == 1) (.node o (l.snoc (n / 2) x) r) (.node o l (r.snoc (n / 2 - 1) x)) := rfl
 
 end JsLean
