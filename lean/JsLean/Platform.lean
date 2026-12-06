@@ -48,10 +48,18 @@ def canonName (n : String) : JS String := do
     if n.startsWith (l ++ ".") then return c ++ (n.drop l.length).toString
   return n
 
+/-- Node builtins that may be imported without the `node:` prefix. -/
+def bareBuiltins : List String :=
+  ["path", "path/posix", "os", "url", "util", "fs", "fs/promises", "crypto", "events", "stream",
+   "http", "https", "net", "tls", "child_process", "process", "buffer", "string_decoder", "zlib",
+   "assert", "querystring", "readline", "timers", "timers/promises", "dns", "worker_threads"]
+
 def platformName (n : String) : JS String := do
   let n ← canonName n
   -- The shims reach the models of a module they replace as `lean:model/<module>`.
   if n.startsWith "lean:model/" then return "node:" ++ (n.drop 11).toString
+  -- A builtin imported by its bare name (`from "path"`) is the `node:` module.
+  if bareBuiltins.any (fun b => n.startsWith (b ++ "#")) then return "node:" ++ n
   return n
 
 /-- Ask the caller's `Ext` directly. -/
@@ -169,6 +177,7 @@ implement. Anything else (`process.env.X`, an unknown package's export) may be a
 def extNotPrimitive (ext : String) : JS Bool := do
   let name ← platformName ext
   return name.endsWith "#*" || name == "global:process.env" || name == "global:process.versions" ||
+  name.startsWith "global:Array.prototype." || name.startsWith "global:Promise.prototype." ||
   (name.startsWith "global:" && globalObjects.contains (name.drop 7).toString) ||
   (Node.platformCall? name .undef #[]).isSome ||
   (Node.platformCall? name .undef #[.str (Str.ofString "")]).isSome
@@ -331,6 +340,34 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     newArray h.uncaught
   | "lean:prim#pendingTimers" => some do
     return .num ((← get).timers.filter (·.refd)).size.toFloat
+  -- `Object.defineProperty(o, k, { get, set, enumerable })`: an own accessor. An enumerable one
+  -- makes enumerating the object outside the model, as an object literal's accessor does.
+  | "lean:prim#defineAccessor" => some do
+    let o := a0
+    let k := args.getD 1 .undef
+    let g := args.getD 2 .undef
+    let s := args.getD 3 .undef
+    let enumerable := truthy (args.getD 4 .undef)
+    let .ref a := o | typeError "Object.defineProperty called on non-object"
+    let before := (← load a).enumAccessors
+    defineLiteralAccessor o k g s
+    if !enumerable then
+      let ob ← load a
+      store a { ob with enumAccessors := before }
+    return o
+  -- CreateDataProperty: an own enumerable data property, even under a name `o[k] = v` would
+  -- not create (`__proto__`).
+  | "lean:prim#defineData" => some do
+    let .ref a := a0 | typeError "Object.defineProperty called on non-object"
+    let k ← toKey (args.getD 1 .undef)
+    let x := args.getD 2 .undef
+    let o ← load a
+    if !(o.kind matches .plain) then unsup "defining a property of a built-in object"
+    if o.hidden.any (·.1 == k) then unsup "redefining a non-enumerable property"
+    match o.props.findIdx? (·.1 == k) with
+    | some i => store a { o with props := o.props.set! i (k, x) }
+    | none => store a { o with props := o.props.push (k, x) }
+    return a0
   -- A shim reaching what it does not model: the run is outside the model.
   | "lean:prim#outside" => some do unsup (← toStr (args.getD 0 .undef)).toString
   | _ => none
@@ -431,6 +468,35 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
         !args.any (fun a => match a with | .str p => p.size > 0 && p[0]! == '/'.toNat.toUInt16 | _ => false) then
       let cwd ← callExt "env:process.cwd()" .undef #[]
       if let some run := Node.platformCall? name this (#[cwd] ++ args) then return ← run
+    -- `path.relative` of relative paths: both sides resolved against the working directory first.
+    if name == "node:path#relative" && args.size ≥ 2 && args.all (· matches .str _) then
+      let cwd ← callExt "env:process.cwd()" .undef #[]
+      let mut abs : Array Val := #[]
+      for a in args.extract 0 2 do
+        match Node.platformCall? "node:path#resolve" .undef #[cwd, a] with
+        | some run => abs := abs.push (← run)
+        | none => abs := abs.push a
+      if let some run := Node.platformCall? name this abs then return ← run
+    -- An `Array.prototype` method called with an explicit `this` (`[].slice.call(xs, 1)`).
+    if name.startsWith "global:Promise.prototype." then
+      let viaCall := name.endsWith ".call"
+      let m := ((name.drop 25).toString.replace ".call" "")
+      let (this, args) := if viaCall then (args.getD 0 .undef, args.extract 1 args.size) else (this, args)
+      if let .ref a := this then
+        if (← load a).kind matches .promise .. then return ← callMethod d this m args
+    if name.startsWith "global:Array.prototype." then
+      let viaCall := name.endsWith ".call"
+      let m := ((name.drop 23).toString.replace ".call" "")
+      let (this, args) := if viaCall then (args.getD 0 .undef, args.extract 1 args.size) else (this, args)
+      match this with
+      | .ref a =>
+        if (← load a).kind matches .array then return ← callMethod d this m args
+      | .num _ | .bool _ =>
+        -- A primitive `this` is an object with no `length`: a read-only method sees no elements.
+        if ["slice", "map", "filter", "join", "indexOf", "includes", "some", "every", "find",
+            "findIndex"].contains m then
+          return ← callMethod d (← newArray #[]) m args
+      | _ => pure ()
     if name == "global:JSON.stringify" && args.size > 1 then return ← jsonStringifyWith d args
     -- `Error(msg, { cause })` called without `new` makes an error all the same.
     if ["global:Error", "global:TypeError", "global:RangeError", "global:SyntaxError",
@@ -466,6 +532,15 @@ def constructP (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
         | .undef => pure "(?:)"
         | v => do pure (← toStr v).toString
       return ← regexNew src ((flags.map (·.toString)).getD "")
+    -- `new Array(...)`: elements as given; one number makes that many holes, which the model
+    -- holds only until `.fill(v)` makes them elements (`new Array(n).fill(0)`).
+    if name == "global:Array" then
+      match args with
+      | #[.num n] =>
+        if n < 0 || n.floor != n || n > 4294967295.0 then throw (.throw (← newError "RangeError" (.str (Str.ofString "Invalid array length"))))
+        if n == 0 then return ← newArray #[]
+        return .ref (← alloc { kind := .native "arrayHoles" #[.num n], props := #[] })
+      | _ => return ← newArray args
     let builtin := name == "global:Promise" ||
       (name.startsWith "global:" && newBuiltinNames.contains (name.drop 7).toString)
     if !builtin then
@@ -493,8 +568,42 @@ def getPropP (d : Dispatch) (v : Val) (k : Key) : JS Val := do
 
 def getVP (d : Dispatch) (v k : Val) : JS Val := do getPropP d v (← toKey k)
 
-/-- `o[k] = x`: an untranslated value the shims or a mock define is written as that object. -/
-def putVP (d : Dispatch) (v k x : Val) : JS Unit := do putVD d (← resolveExt v) k x
+/-- The URL setters for `search`, `username` and `password` (WHATWG URL); `false`: not one of them. -/
+def urlSet (a : Ref) (k : String) (x : Val) : JS Bool := do
+  let o ← load a
+  let some ("URL", ud) := Node.isHost o | return false
+  unless ["search", "username", "password"].contains k do return false
+  let input ← toStr x
+  let cps := (Node.codePoints input).map fun c => if Node.isSurrogate c then 0xFFFD else c
+  let u := Node.urlOfData ud
+  let params := ud[10]!
+  match k with
+  | "search" =>
+    let q : Option Str :=
+      if input.isEmpty then none
+      else
+        let cps := if cps[0]? == some 63 then cps.extract 1 cps.size else cps
+        some (Node.pctEncodeAll cps (if Node.isSpecial u.scheme then Node.inSpecialQuerySet else Node.inQuerySet))
+    let u := { u with query := q }
+    Node.hostSet a (Node.urlData u params)
+    if let .ref pa := params then
+      Node.hostSet pa (Node.paramsData (.ref a) (Node.formParse (q.getD #[])))
+  | _ =>
+    -- A URL with no host (or an empty one) or a file: URL has no credentials to set.
+    if u.host.isNone || u.host == some #[] || u.scheme == Str.ofString "file" then return true
+    let enc := Node.pctEncodeAll cps Node.inUserinfoSet
+    let u := if k == "username" then { u with username := enc } else { u with password := enc }
+    Node.hostSet a (Node.urlData u params)
+  return true
+
+/-- `o[k] = x`: an untranslated value the shims or a mock define is written as that object; a
+URL's `search`, `username` and `password` go through their setters. -/
+def putVP (d : Dispatch) (v k x : Val) : JS Unit := do
+  let v ← resolveExt v
+  if let .ref a := v then
+    if let .str ks := k then
+      if ← urlSet a ks.toString x then return
+  putVD d v k x
 
 def builtinGetP (d : Dispatch) (v : Val) (k : String) : JS Val := do
   if let some r ← regexGetter? d v k then return r
@@ -503,7 +612,13 @@ def builtinGetP (d : Dispatch) (v : Val) (k : String) : JS Val := do
 
 def callMethodP (d : Dispatch) (recv : Val) (m : String) (args : Array Val) : JS Val := do
   match recv with
-  | .ref _ =>
+  | .ref a =>
+    if let .native "arrayHoles" #[.num n] := (← load a).kind then
+      if m == "fill" && args.size ≤ 1 then
+        let o ← load a
+        store a { o with kind := .array, props := (Array.replicate n.toUInt64.toNat (arg args 0)).mapIdx fun i v => (keyOfNat i, v) }
+        return recv
+      unsup s!"method {m} of an array with holes"
     if let some (a, o) ← platformHost? recv then
       match o.kind with
       | .native "host:Timeout" #[.num f] | .native "host:Immediate" #[.num f] =>
@@ -516,6 +631,11 @@ def callMethodP (d : Dispatch) (recv : Val) (m : String) (args : Array Val) : JS
       match Node.platformMethod? a o m args with
       | some run => return ← run
       | none => unsup s!"method {m} of a platform object"
+    -- An object holding an import (`{ path: { relative } }`): call it as the import it is.
+    if let .ref a := recv then
+      if (← load a).kind matches .plain then
+        if let .ext n ← getPropD noGetters recv (Str.ofString m) then
+          return ← callValP d (.ext n) recv args
     callMethod d recv m args
   | .num x =>
     match Node.numberMethod? x m args with

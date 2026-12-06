@@ -1,9 +1,10 @@
 // The globals of a program run in Lean: `process`, `Date.now`, `performance.now`,
 // `structuredClone`. Evaluated before the program's own modules.
-import { defineGlobal, now, env, outside, queueMicrotask as primQueueMicrotask } from 'lean:prim'
+import { defineGlobal, now, env, outside, defineAccessor, defineData, queueMicrotask as primQueueMicrotask } from 'lean:prim'
 import { EventEmitter } from './events.mjs'
 import { fetch, Headers, Response } from './fetch.mjs'
 import * as childProcess from './child_process.mjs'
+import { Readable, Writable } from './stream.mjs'
 
 // The virtual clock starts at a fixed instant.
 const epoch = 1767225600000
@@ -22,6 +23,28 @@ class Process extends EventEmitter {
     this.versions = { node: '24.0.0' }
     this.version = 'v24.0.0'
     this.arch = 'arm64'
+    // The test process's own output is kept, not compared: Node's reporter owns the real one.
+    this.output = { stdout: [], stderr: [] }
+    const sink = (name) => {
+      const w = new Writable({
+        write: (chunk, _encoding, callback) => {
+          this.output[name].push(typeof chunk === 'string' ? chunk : String(chunk))
+          callback()
+        },
+      })
+      w.isTTY = false
+      w.fd = name === 'stdout' ? 1 : 2
+      return w
+    }
+    this.stdout = sink('stdout')
+    this.stderr = sink('stderr')
+    this.stdin = new Readable()
+    this.stdin.isTTY = false
+    this.stdin.fd = 0
+  }
+  emitWarning(warning, type) {
+    const text = typeof warning === 'string' ? warning : warning.message
+    this.stderr.write(`(node:${this.pid}) ${type === undefined ? 'Warning' : type}: ${text}\n`)
   }
   cwd() {
     return env('cwd()')
@@ -81,7 +104,7 @@ defineGlobal('Array.from', (source, map) => {
 })
 defineGlobal('Object.fromEntries', (entries) => {
   const out = {}
-  for (const [k, v] of entries) out[k] = v
+  for (const [k, v] of entries) defineData(out, k, v)
   return out
 })
 defineGlobal('Object.assign', (target, ...sources) => {
@@ -155,7 +178,11 @@ defineGlobal('Object.getOwnPropertyDescriptor', (o, k) => {
 })
 defineGlobal('Object.defineProperty', (o, k, desc) => {
   if ((typeof o !== 'object' && typeof o !== 'function') || o === null) throw new TypeError('Object.defineProperty called on non-object')
-  if (desc.get !== undefined || desc.set !== undefined) outside('Object.defineProperty with an accessor')
+  if (desc.get !== undefined || desc.set !== undefined) {
+    if ('value' in desc || 'writable' in desc) throw new TypeError('Invalid property descriptor. Cannot both specify accessors and a value or writable attribute')
+    if (desc.configurable === false) outside('Object.defineProperty of a fixed accessor')
+    return defineAccessor(o, k, desc.get, desc.set, desc.enumerable === true)
+  }
   const exists = ownKeys(o).includes(String(k))
   if (desc.writable === false || desc.configurable === false || desc.enumerable === false || (!exists && desc.enumerable !== true))
     outside('Object.defineProperty of a non-enumerable, read-only or fixed property')
@@ -171,9 +198,12 @@ defineGlobal('Object.freeze', (o) => {
 })
 defineGlobal('Object.isFrozen', (o) => (typeof o !== 'object' && typeof o !== 'function') || o === null || frozen.has(o))
 defineGlobal('Object.prototype.hasOwnProperty.call', (o, k) => ownKeys(o).includes(String(k)))
-// Registered symbols (`Symbol.for`) as property keys: a reserved string per key, the same for
-// the same key. Not modelled: `typeof` (it says "string"), and their absence from `Object.keys`.
+// Symbols as property keys: a reserved string, the same for the same registered key
+// (`Symbol.for`), a new one per `Symbol()` call. Not modelled: `typeof` (it says "string"), and
+// their absence from `Object.keys` and JSON.
 defineGlobal('Symbol.for', (key) => `@@Symbol.for(${String(key)})`)
+let symbols = 0
+defineGlobal('Symbol', (description) => `@@Symbol(${description === undefined ? '' : String(description)})#${++symbols}`)
 // `crypto.randomInt(min, max)`: a fixed sequence through the range (a stride prime to most
 // ranges), so a run is deterministic and successive draws differ.
 let draws = 0
@@ -185,4 +215,11 @@ defineGlobal('crypto.randomInt', (min, max) => {
   const span = max - min
   draws++
   return min + ((draws * 7919) % span)
+})
+// `Object.create(null)`: an object with no prototype, used as a dictionary. The model's plain
+// objects inherit nothing it reads as own data, so it is an empty object here.
+defineGlobal('Object.create', (proto, properties) => {
+  if (proto !== null) outside('Object.create with a prototype')
+  if (properties !== undefined) outside('Object.create with property descriptors')
+  return {}
 })

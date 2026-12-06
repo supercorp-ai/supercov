@@ -30,9 +30,16 @@ for _spec, _rel in list(ALIASES.items()):
     if _spec.startswith('node:'):
         ALIASES.setdefault(_spec[5:], _rel)
 
+# Directories of `module` builds (their .js files are ES modules though the package is not typed).
+esm_dirs = set()
+
+
 def esm_file(path):
-    """Whether a package file is an ES module: .mjs, or .js under a package.json of type module."""
+    """Whether a package file is an ES module: .mjs, .js under a package.json of type module, or
+    .js in a package's `module` build."""
     if path.endswith('.mjs'):
+        return True
+    if path.endswith('.js') and any(path.startswith(d + '/') for d in esm_dirs):
         return True
     if not path.endswith('.js'):
         return False
@@ -104,9 +111,14 @@ def resolve_package(frm, spec):
         target = sub
     if not target:
         return None
+    # A `module` entry is the package's ES-module build (the same API as its `main`), whatever
+    # the package type says.
+    module_entry = not sub and exports is None and target == meta.get('module')
     path = os.path.normpath(os.path.join(pkg, target))
     for c in [path, path + '.js', path + '.mjs', os.path.join(path, 'index.js')]:
         if os.path.isfile(os.path.join(root, c)):
+            if module_entry:
+                esm_dirs.add(os.path.dirname(c))
             return c if esm_file(c) else None
     return None
 
@@ -153,9 +165,11 @@ def closure(skip):
 
 packages = {}
 # Packages translated with the project: the MCP SDK and the event-stream parsers its HTTP
-# transports use. Others stay untranslated imports (calls into them are outside the model):
+# transports use, yargs and its ES-module helpers, uuid. Others stay untranslated imports (calls into them are outside the model):
 # bundles too large to compile per test file, or CommonJS behind an ES-module face.
-FOLLOWED = {'@modelcontextprotocol/sdk', 'eventsource', 'eventsource-parser'}
+FOLLOWED = {'@modelcontextprotocol/sdk', 'eventsource', 'eventsource-parser', 'yargs', 'yargs-parser', 'cliui',
+            'y18n', 'escalade', 'uuid', 'string-width', 'strip-ansi', 'wrap-ansi', 'ansi-regex', 'ansi-styles', 'emoji-regex',
+            'jsonc-parser'}
 
 
 def bare_ok(spec):

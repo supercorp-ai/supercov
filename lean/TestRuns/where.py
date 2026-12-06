@@ -7,7 +7,15 @@ prog = open(os.path.join(gen, 'Generated', 'Program.lean')).read()
 bases = sorted((int(b), m) for m, b in re.findall(r'(M_\w+)\.dispatchL ⟨progDispatch fuel, mods\[\d+\]!, (\d+)⟩', prog))
 
 
+mods = [m for m, _ in re.findall(r'(M_\w+)\.dispatchL ⟨progDispatch fuel, mods\[(\d+)\]!', prog)]
+order = {int(i): m for m, i in re.findall(r'(M_\w+)\.dispatchL ⟨progDispatch fuel, mods\[(\d+)\]!', prog)}
+MODULE_BODY = 1000000000
+
+
 def name(gid):
+    if gid >= MODULE_BODY:
+        m = order.get(gid - MODULE_BODY)
+        return f'module {m[2:] if m else gid - MODULE_BODY} (top-level code)'
     mod, base = None, 0
     for b, m in bases:
         if b <= gid:

@@ -751,6 +751,14 @@ impl<'s> Ctx<'s> {
                 "undefined" => "(pure Val.undef)".into(),
                 "NaN" => "(pure (Val.num (0.0/0.0)))".into(),
                 "Infinity" => "(pure (Val.num (1.0/0.0)))".into(),
+                // A function's `arguments`: a fresh array of the arguments it was called with
+                // (writes to it do not reach the parameters, as in strict mode).
+                "arguments" => {
+                    if self.frames.last().is_none_or(|f| f.is_arrow) {
+                        return refuse("arguments outside a non-arrow function");
+                    }
+                    "(newArray args)".into()
+                }
                 // Resolved on read: a global the platform shims define (`process`), else an
                 // untranslated value.
                 _ => format!(
@@ -799,7 +807,10 @@ impl<'s> Ctx<'s> {
     /// `a.b.c` as a dotted global name, when it is one (`Object.keys`, `console.log`).
     fn dotted_global(&self, e: &Expression) -> Option<String> {
         match e {
-            Expression::Identifier(id) if self.lookup(&id.name).is_none() => {
+            // `arguments` is the function's own, not a global.
+            Expression::Identifier(id)
+                if self.lookup(&id.name).is_none() && id.name != "arguments" =>
+            {
                 Some(id.name.to_string())
             }
             Expression::StaticMemberExpression(m) if !m.optional => Some(format!(
@@ -1508,7 +1519,17 @@ impl<'s> Ctx<'s> {
         let mut pre = Vec::new();
         let place = match a.left.as_simple_assignment_target() {
             Some(t) => self.place_simple(t, &mut pre)?,
-            None => return refuse("destructuring assignment"),
+            None => {
+                // `[a, b] = xs`, `({ k: this.x } = o)`: the right side once, then each target in
+                // order; the expression's value is the right side.
+                if a.operator != AssignmentOperator::Assign {
+                    return refuse("compound destructuring assignment");
+                }
+                let v = self.fresh("av");
+                pre.push(format!("let {v} ← {}", self.expr(&a.right)?));
+                self.assign_target(&a.left, &v, &mut pre, in_expr)?;
+                return Ok((pre, v));
+            }
         };
         let v = self.fresh("av");
         let op = match a.operator {
@@ -1567,6 +1588,112 @@ impl<'s> Ctx<'s> {
         }
         pre.push(self.place_write(&place, &v, in_expr)?);
         Ok((pre, v))
+    }
+
+    /// Destructuring assignment of the value `v` (a pure Lean term or `(← …)`) to a target.
+    fn assign_target(
+        &mut self,
+        t: &AssignmentTarget,
+        v: &str,
+        pre: &mut Vec<String>,
+        in_expr: bool,
+    ) -> R<()> {
+        if let Some(st) = t.as_simple_assignment_target() {
+            let place = self.place_simple(st, pre)?;
+            let x = self.fresh("dv");
+            pre.push(format!("let {x} := {v}"));
+            pre.push(self.place_write(&place, &x, in_expr)?);
+            return Ok(());
+        }
+        match t {
+            AssignmentTarget::ArrayAssignmentTarget(a) => {
+                let it = self.fresh("d");
+                pre.push(format!("let {it} ← iterate {v}"));
+                for (i, el) in a.elements.iter().enumerate() {
+                    if let Some(el) = el {
+                        let x = format!("(({it}[{i}]?).getD Val.undef)");
+                        self.assign_maybe_default(el, &x, pre, in_expr)?;
+                    }
+                }
+                if let Some(rest) = &a.rest {
+                    let n = a.elements.len();
+                    let r = format!("(← newArray ({it}.extract {n} {it}.size))");
+                    self.assign_target(&rest.target, &r, pre, in_expr)?;
+                }
+            }
+            AssignmentTarget::ObjectAssignmentTarget(o) => {
+                let src = self.fresh("d");
+                pre.push(format!("let {src} := {v}"));
+                // Destructuring null or undefined throws, even with no properties.
+                pre.push(format!(
+                    "(if {src} matches .undef | .null then (typeError \"Cannot destructure undefined or null\" : JS Unit) else pure ())"
+                ));
+                let mut keys = Vec::new();
+                for prop in &o.properties {
+                    match prop {
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                            let name = p.binding.name.to_string();
+                            keys.push(format!("(Str.ofString {})", lean_str(&name)));
+                            let get = format!("(← builtinGetP d {src} {})", lean_str(&name));
+                            let x = self.fresh("dv");
+                            pre.push(format!("let {x} := {get}"));
+                            let val = match &p.init {
+                                Some(init) => {
+                                    let dflt = self.expr(init)?;
+                                    format!("(← if {x} matches .undef then {dflt} else pure {x})")
+                                }
+                                None => x,
+                            };
+                            let y = self.fresh("dv");
+                            pre.push(format!("let {y} := {val}"));
+                            pre.push(self.place_write(&Place::Name(name), &y, in_expr)?);
+                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                            let get = if p.computed {
+                                let ke = p.name.as_expression().ok_or("computed key")?;
+                                let k = self.fresh("dk");
+                                pre.push(format!("let {k} ← toKey (← {})", self.expr(ke)?));
+                                keys.push(k.clone());
+                                format!("(← getPropP d {src} {k})")
+                            } else {
+                                let key = p.name.static_name().ok_or("pattern key")?.to_string();
+                                keys.push(format!("(Str.ofString {})", lean_str(&key)));
+                                format!("(← builtinGetP d {src} {})", lean_str(&key))
+                            };
+                            self.assign_maybe_default(&p.binding, &get, pre, in_expr)?;
+                        }
+                    }
+                }
+                if let Some(rest) = &o.rest {
+                    let r = format!("(← objectRest {src} #[{}])", keys.join(", "));
+                    self.assign_target(&rest.target, &r, pre, in_expr)?;
+                }
+            }
+            _ => return refuse("assignment target"),
+        }
+        Ok(())
+    }
+
+    fn assign_maybe_default(
+        &mut self,
+        t: &AssignmentTargetMaybeDefault,
+        v: &str,
+        pre: &mut Vec<String>,
+        in_expr: bool,
+    ) -> R<()> {
+        match t {
+            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                let x = self.fresh("dv");
+                pre.push(format!("let {x} := {v}"));
+                let dflt = self.expr(&d.init)?;
+                let w = format!("(← if {x} matches .undef then {dflt} else pure {x})");
+                self.assign_target(&d.binding, &w, pre, in_expr)
+            }
+            other => {
+                let t = other.as_assignment_target().ok_or("assignment target")?;
+                self.assign_target(t, v, pre, in_expr)
+            }
+        }
     }
 
     /// `++x` / `x--`: ToNumeric of the old value, the new value written; the expression's value
@@ -2676,13 +2803,16 @@ impl<'s> Ctx<'s> {
                 let _ = writeln!(out, "{ind}throwVal (← {})", self.expr(&t.argument)?);
             }
             Statement::WhileStatement(w) => {
-                self.looped(None, Some(&w.test), None, &w.body, out, ind, false)?
+                self.looped(&[], Some(&w.test), None, &w.body, out, ind, false)?
             }
             Statement::DoWhileStatement(w) => {
-                self.looped(None, Some(&w.test), None, &w.body, out, ind, true)?
+                self.looped(&[], Some(&w.test), None, &w.body, out, ind, true)?
             }
             Statement::ForStatement(f) => {
                 self.frame().scope.push(BTreeMap::new());
+                // `let` variables a closure captures: one cell per iteration, copied forward
+                // before the update (CreatePerIterationEnvironment).
+                let mut per_iter: Vec<String> = Vec::new();
                 let r: R<()> = (|| {
                     if let Some(init) = &f.init {
                         match init {
@@ -2693,16 +2823,46 @@ impl<'s> Ctx<'s> {
                                     return refuse("const in a for loop head");
                                 }
                                 for d in &v.declarations {
-                                    if self.frames.last().unwrap().info.captured.iter().any(|c| {
-                                        matches!(&d.id, BindingPattern::BindingIdentifier(id) if id.name == c.as_str())
-                                    }) {
-                                        return refuse("for-loop variable captured by a closure (per-iteration binding)");
-                                    }
+                                    let captured = match &d.id {
+                                        BindingPattern::BindingIdentifier(id) => self
+                                            .frames
+                                            .last()
+                                            .unwrap()
+                                            .info
+                                            .captured
+                                            .iter()
+                                            .any(|c| id.name == c.as_str())
+                                            .then(|| id.name.to_string()),
+                                        _ => None,
+                                    };
                                     let val = match &d.init {
                                         Some(e) => format!("(← {})", self.expr(e)?),
                                         None => "Val.undef".into(),
                                     };
-                                    self.bind_pattern(&d.id, &val, out, ind, true)?;
+                                    match captured {
+                                        Some(name) if v.kind == VariableDeclarationKind::Let => {
+                                            if !matches!(self.declare(&name), Binding::Cell) {
+                                                return refuse(
+                                                    "for-loop variable captured by a closure (per-iteration binding)",
+                                                );
+                                            }
+                                            // Its own Lean name: the loop rebinds it, and a
+                                            // sibling loop's variable of the same name is another.
+                                            self.tmp += 1;
+                                            let l = format!("{}_s{}", ident(&name), self.tmp);
+                                            let depth = self.frames.len();
+                                            let at = self.frame().scope.len() - 1;
+                                            self.shadow_names
+                                                .insert((depth, at, name.clone()), l.clone());
+                                            let _ =
+                                                writeln!(out, "{ind}let mut {l} ← cellNew {val}");
+                                            per_iter.push(l);
+                                        }
+                                        Some(_) => {
+                                            return refuse("for-loop var captured by a closure");
+                                        }
+                                        None => self.bind_pattern(&d.id, &val, out, ind, true)?,
+                                    }
                                 }
                             }
                             other => {
@@ -2712,7 +2872,7 @@ impl<'s> Ctx<'s> {
                         }
                     }
                     self.looped(
-                        None,
+                        &per_iter,
                         f.test.as_ref(),
                         f.update.as_ref(),
                         &f.body,
@@ -3002,7 +3162,7 @@ impl<'s> Ctx<'s> {
     #[allow(clippy::too_many_arguments)]
     fn looped(
         &mut self,
-        _init: Option<()>,
+        per_iter: &[String],
         test: Option<&Expression>,
         update: Option<&Expression>,
         body: &Statement,
@@ -3017,11 +3177,17 @@ impl<'s> Ctx<'s> {
         let _ = writeln!(out, "{ind}let mut {first} := true");
         let _ = writeln!(out, "{ind}for _ in [0:loopBound] do");
         let _ = writeln!(out, "{inner}tick");
-        if let Some(u) = update {
+        if update.is_some() || !per_iter.is_empty() {
             let mut us = String::new();
-            self.expr_stmt(u, &mut us, &format!("{inner}  "))?;
-            let _ = writeln!(out, "{inner}if !{first} then");
-            out.push_str(&us);
+            for l in per_iter {
+                let _ = writeln!(out, "{inner}if !{first} then");
+                let _ = writeln!(out, "{inner}  {l} ← cellNew (← cellGet {l})");
+            }
+            if let Some(u) = update {
+                self.expr_stmt(u, &mut us, &format!("{inner}  "))?;
+                let _ = writeln!(out, "{inner}if !{first} then");
+                out.push_str(&us);
+            }
         }
         if let Some(t) = test {
             let tv = self.expr(t)?;

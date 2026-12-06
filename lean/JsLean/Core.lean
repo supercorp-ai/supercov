@@ -462,6 +462,31 @@ def arrayElems (o : Obj) : Array Val := o.props.filterMap fun (k, v) =>
 
 def strLen (s : Str) : Val := .num s.size.toFloat
 
+/-- Members of `String.prototype` (read as values they are outside the model). -/
+def stringProtoNames : List String :=
+  ["length", "at", "charAt", "charCodeAt", "codePointAt", "concat", "endsWith", "includes", "indexOf",
+   "lastIndexOf", "localeCompare", "match", "matchAll", "normalize", "padEnd", "padStart", "repeat",
+   "replace", "replaceAll", "search", "slice", "split", "startsWith", "substring", "substr",
+   "toLocaleLowerCase", "toLocaleUpperCase", "toLowerCase", "toUpperCase", "toWellFormed",
+   "isWellFormed", "trim", "trimStart", "trimEnd", "trimLeft", "trimRight", "anchor", "big", "blink",
+   "bold", "fixed", "fontcolor", "fontsize", "italics", "link", "small", "strike", "sub", "sup"]
+
+/-- Members of `Number.prototype` and `Boolean.prototype`. -/
+def numberProtoNames : List String :=
+  ["toExponential", "toFixed", "toPrecision"]
+
+/-- `Array.prototype` methods that may be read off an array as values (`[].slice.call(x)`). -/
+def arrayMethodNames : List String :=
+  ["slice", "map", "filter", "forEach", "join", "indexOf", "includes", "concat", "some", "every",
+   "reduce", "find", "findIndex", "push", "pop", "shift", "unshift", "splice", "reverse", "sort"]
+
+/-- Every member of `Array.prototype` (those not in `arrayMethodNames` are outside the model as values). -/
+def arrayProtoNames : List String :=
+  ["at", "concat", "copyWithin", "entries", "every", "fill", "filter", "find", "findIndex", "findLast",
+   "findLastIndex", "flat", "flatMap", "forEach", "includes", "indexOf", "join", "keys", "lastIndexOf",
+   "map", "pop", "push", "reduce", "reduceRight", "reverse", "shift", "slice", "some", "sort", "splice",
+   "toReversed", "toSorted", "toSpliced", "unshift", "values", "with"]
+
 /-- Members of `Function.prototype`, which the library does not implement. -/
 def fnProtoNames : List String := ["call", "apply", "bind", "name", "length", "toString", "caller", "arguments"]
 
@@ -488,9 +513,14 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
   match v with
   | .str s =>
     if k == Str.ofString "length" then return strLen s
-    match strToNum k with
-    | .ok f => if f.floor == f && f ≥ 0 && f < s.size.toFloat then return .str #[s[f.toUInt64.toNat]!] else unsup "string property"
-    | .error _ => unsup s!"string property {k.toString}"
+    if let .ok f := strToNum k then
+      if f.floor == f && f ≥ 0 && f < s.size.toFloat && numToStrS f == k then return .str #[s[f.toUInt64.toNat]!]
+    -- `String.prototype`'s members as values are not modelled; any other name is absent.
+    if stringProtoNames.contains k.toString || protoNames.contains k.toString then unsup s!"string property {k.toString}"
+    return .undef
+  | .num _ | .bool _ =>
+    if numberProtoNames.contains k.toString || protoNames.contains k.toString then unsup s!"property {k.toString} of a primitive"
+    return .undef
   | .ref a =>
     match ← lookupSlot a k with
     | some (.data x) => return x
@@ -504,7 +534,15 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
       if protoNames.contains k.toString then unsup s!"prototype property {k.toString}"
       match o.kind with
       | .plain => return .undef
-      | .array => if k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then return .undef else unsup s!"array property {k.toString}"
+      | .array =>
+        if k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then return .undef
+        -- `[].slice` read as a value: the prototype method, called later with its own `this`.
+        else if arrayMethodNames.contains k.toString then return .ext ("global:Array.prototype." ++ k.toString)
+        -- A canonical numeric key that is not an index (`xs[-1]`, `xs[1.5]`): no such property.
+        else if (match strToNum k with | .ok f => numToStrS f == k | .error _ => false) then return .undef
+        else if arrayProtoNames.contains k.toString then unsup s!"array property {k.toString}"
+        -- Not a member of `Array.prototype` (`xs.then`): absent.
+        else return .undef
       | .error n =>
         if k == Str.ofString "message" then return .str #[]
         else if k == Str.ofString "name" then return .str n
@@ -524,10 +562,13 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
         match parent with
         | .ext n => return .ext (n ++ "." ++ k.toString)
         | _ => return .undef
+      | .promise .. =>
+        if ["then", "catch", "finally"].contains k.toString then return .ext ("global:Promise.prototype." ++ k.toString)
+        else if protoNames.contains k.toString then unsup s!"property {k.toString} of a promise"
+        else return .undef
       | _ => unsup s!"property {k.toString} of a built-in object"
   | .undef | .null => throw (.throw (.str (Str.ofString "TypeError")))
   | .ext n => return .ext (n ++ "." ++ k.toString)
-  | _ => unsup s!"property {k.toString} of a primitive"
 
 def getProp (v : Val) (k : Key) : JS Val := getPropWith (fun _ _ => unsup "a getter called without dispatch") v k
 

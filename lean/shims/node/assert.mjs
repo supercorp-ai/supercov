@@ -170,6 +170,15 @@ export const strictEqual = assert.equal
 export const deepStrictEqual = assert.deepEqual
 export const match = assert.match
 export const throws = assert.throws
+export const notStrictEqual = assert.notStrictEqual
+export const notDeepEqual = assert.notDeepEqual
+export const notDeepStrictEqual = assert.notDeepStrictEqual
+export const doesNotMatch = assert.doesNotMatch
+export const doesNotThrow = assert.doesNotThrow
+export const doesNotReject = assert.doesNotReject
+const assertFail = assert.fail
+export { assertFail as fail }
+export const ifError = assert.ifError
 export const rejects = assert.rejects
 export { ok }
 export default assert

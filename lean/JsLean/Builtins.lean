@@ -110,6 +110,15 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
       | "Object.keys" => newArray (o.props.map (.str ·.1))
       | "Object.values" => newArray (o.props.map (·.2))
       | _ => do newArray (← o.props.mapM fun (k, v) => newArray #[.str k, v])
+    | .undef | .null => typeError "Cannot convert undefined or null to object"
+    -- A string's own enumerable keys are its indices; a number's or boolean's are none.
+    | .str s =>
+      let ks := (List.range s.size).toArray.map fun i => Str.ofString (toString i)
+      match name with
+      | "Object.keys" => newArray (ks.map .str)
+      | "Object.values" => newArray (s.map fun u => .str #[u])
+      | _ => do newArray (← (ks.zip s).mapM fun (k, u) => newArray #[.str k, .str #[u]])
+    | .num _ | .bool _ => newArray #[]
     | _ => unsup s!"{name} of a primitive"
   | "Array.isArray" => some do
     match a0 with
@@ -148,6 +157,12 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
   | "Number.isInteger" => some do match a0 with | .num f => return .bool (!f.isInf && !f.isNaN && f.floor == f) | _ => return .bool false
   | "Number.isFinite" => some do match a0 with | .num f => return .bool (!f.isInf && !f.isNaN) | _ => return .bool false
   | "Number.isNaN" => some do match a0 with | .num f => return .bool f.isNaN | _ => return .bool false
+  | "isNaN" => some do return .bool (← toNum a0).isNaN
+  | "isFinite" => some do let f ← toNum a0; return .bool (!f.isNaN && !f.isInf)
+  | "Number.isSafeInteger" => some do
+    match a0 with
+    | .num f => return .bool (!f.isInf && !f.isNaN && f.floor == f && f.abs ≤ 9007199254740991.0)
+    | _ => return .bool false
   | _ => none
 
 /-! ## Calling -/
@@ -951,6 +966,9 @@ def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
     { h with modules := mods, modState := st }
   return fresh
 
+/-- `Heap.running` while module `m`'s top-level code runs: this plus `m`. -/
+def moduleBodyRunning : Nat := 1000000000
+
 /-- Evaluate module `mi` after the modules it requests, depth first in request order, each once;
 a module already being evaluated (a cycle) is skipped, as in ECMA-262 InnerModuleEvaluation. -/
 def evaluateModules (requests : Array (Array Nat)) (run : Nat → JS Unit) (mi : Nat) : JS Unit := do
@@ -976,7 +994,10 @@ def evaluateModules (requests : Array (Array Nat)) (run : Nat → JS Unit) (mi :
       else
         stack := stack.pop
         tick
+        -- While a module's top-level code runs, `running` names the module (diagnostics).
+        modify fun h => { h with running := moduleBodyRunning + m }
         run m
+        modify fun h => { h with running := 0 }
         setState m 2
 
 end JsLean

@@ -55,7 +55,8 @@ def main : IO Unit := do
     | .unsup w => return s!"OUTSIDE {w} AT {at_}"
     | .fuel => return s!"FUEL AT {at_}"
     | .throw v =>
-      let m ← tryCatch (do toStr (← getProp v (Str.ofString "message"))) fun _ => pure (Str.ofString "?")
+      let m ← tryCatch (do toStr (← getProp v (Str.ofString "message"))) fun _ =>
+        tryCatch (do pure (Str.ofString (← toJson 8 v).compress)) fun _ => pure (Str.ofString "?")
       return s!"LEAN THREW {m.toString} AT {at_}"
   match runJS ext run with
   | .ok (out, _) => IO.println out
