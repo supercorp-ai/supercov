@@ -1,185 +1,185 @@
-{"decl":12326.895014,"eval":25.95027,"eval_ok":true,"file":"tests/browserGuard.test.ts","i":3,"kernel_ok":true,"native":0.86019,"native_ok":true,"tactic":12434.123079}
-{"decl":5807.165119,"eval":18.08571,"eval_ok":true,"file":"tests/cancellableRequests.test.ts","i":2,"kernel_ok":true,"native":0.84782,"native_ok":true,"tactic":5759.173543}
-{"file": "tests/configFile.test.ts", "i": 17, "kernel": "killed", "ms": 47000.0}
-{"file": "tests/configFile.test.ts", "i": 23, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 29, "kernel": "killed", "ms": 43000.0}
-{"file": "tests/configFile.test.ts", "i": 35, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 41, "kernel": "killed", "ms": 43000.0}
-{"file": "tests/configFile.test.ts", "i": 47, "kernel": "killed", "ms": 43000.0}
-{"file": "tests/configFile.test.ts", "i": 54, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 60, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 66, "kernel": "killed", "ms": 43000.0}
-{"decl":9273.687221,"eval":177.126733,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":3,"kernel_ok":true,"native":11.040169,"native_ok":true,"tactic":9003.741272}
-{"decl":7592.960545,"eval":23.357681,"eval_ok":true,"file":"tests/clientMessageRelay.test.ts","i":4,"kernel_ok":true,"native":0.949038,"native_ok":true,"tactic":7740.991599}
-{"decl":9844.859831,"eval":26.043738,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":9,"kernel_ok":true,"native":0.908421,"native_ok":true,"tactic":9713.835394}
-{"decl":9661.884861,"eval":29.230442,"eval_ok":true,"file":"tests/modernHeaders.test.ts","i":0,"kernel_ok":true,"native":0.915795,"native_ok":true,"tactic":9609.629208}
-{"decl":13822.599387,"eval":51.17093,"eval_ok":true,"file":"tests/toolNames.test.ts","i":0,"kernel_ok":true,"native":0.86391,"native_ok":true,"tactic":13883.330188}
-{"decl":16721.424732,"eval":29.83715,"eval_ok":true,"file":"tests/toolNames.test.ts","i":6,"kernel_ok":true,"native":0.849883,"native_ok":true,"tactic":16594.448708}
-{"decl":31682.935512,"eval":38.708353,"eval_ok":true,"file":"tests/toolNames.test.ts","i":12,"kernel_ok":true,"native":0.873858,"native_ok":true,"tactic":27182.495813}
-{"decl":27062.066944,"eval":31.930948,"eval_ok":true,"file":"tests/toolNames.test.ts","i":18,"kernel_ok":true,"native":0.891872,"native_ok":true,"tactic":23721.69003}
-{"decl":30238.437947,"eval":33.297102,"eval_ok":true,"file":"tests/toolNames.test.ts","i":24,"kernel_ok":true,"native":0.859393,"native_ok":true,"tactic":27084.576637}
-{"decl":22944.361144,"eval":22.481097,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":2,"kernel_ok":true,"native":0.92234,"native_ok":true,"tactic":20777.35205}
-{"decl":32933.028608,"eval":22.834536,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":8,"kernel_ok":true,"native":0.91169,"native_ok":true,"tactic":28992.810807}
-{"file": "tests/websocketOrigin.test.ts", "i": 1, "kernel": "killed", "ms": 42000.0}
-{"decl":13329.312132,"eval":101.59396,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":7,"kernel_ok":false,"native":0.84274,"native_ok":true,"tactic":13368.145644}
-{"decl":13515.328082,"eval":45.252301,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":14,"kernel_ok":false,"native":0.914315,"native_ok":true,"tactic":13497.107329}
-{"decl":13520.795902,"eval":61.516954,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":26,"kernel_ok":false,"native":0.960473,"native_ok":true,"tactic":13424.507826}
-{"decl":19224.961403,"eval":380.211619,"eval_ok":true,"file":"tests/configCli.test.ts","i":18,"kernel_ok":false,"native":0.920527,"native_ok":true,"tactic":18221.924531}
-{"decl":19594.278513,"eval":335.732524,"eval_ok":true,"file":"tests/configCli.test.ts","i":28,"kernel_ok":false,"native":0.927611,"native_ok":true,"tactic":18211.811361}
-{"decl":19425.63333,"eval":335.665392,"eval_ok":true,"file":"tests/configCli.test.ts","i":35,"kernel_ok":false,"native":0.891162,"native_ok":true,"tactic":18380.59434}
-{"file": "tests/configFile.test.ts", "i": 6, "kernel": "killed", "ms": 44000.0}
-{"decl":5250.78864,"eval":17.332431,"eval_ok":true,"file":"tests/accessCountInvariant.test.ts","i":0,"kernel_ok":true,"native":0.940092,"native_ok":true,"tactic":5169.001146}
-{"decl":12426.383329,"eval":25.629832,"eval_ok":true,"file":"tests/browserGuard.test.ts","i":4,"kernel_ok":true,"native":0.947601,"native_ok":true,"tactic":12414.759309}
-{"file": "tests/configFile.test.ts", "i": 7, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 18, "kernel": "killed", "ms": 43000.0}
-{"file": "tests/configFile.test.ts", "i": 24, "kernel": "killed", "ms": 41000.0}
-{"file": "tests/configFile.test.ts", "i": 30, "kernel": "killed", "ms": 41000.0}
-{"file": "tests/configFile.test.ts", "i": 36, "kernel": "killed", "ms": 41000.0}
-{"file": "tests/configFile.test.ts", "i": 42, "kernel": "killed", "ms": 41000.0}
-{"file": "tests/configFile.test.ts", "i": 48, "kernel": "killed", "ms": 42000.0}
-{"file": "tests/configFile.test.ts", "i": 55, "kernel": "killed", "ms": 42000.0}
-{"file": "tests/configFile.test.ts", "i": 61, "kernel": "killed", "ms": 40000.0}
-{"decl":16912.358979,"eval":156.804668,"eval_ok":true,"file":"tests/configurationValues.test.ts","i":0,"kernel_ok":true,"native":9.308327,"native_ok":true,"tactic":16419.816544}
-{"decl":12777.415152,"eval":26.410051,"eval_ok":true,"file":"tests/childHandoff.test.ts","i":10,"kernel_ok":true,"native":0.876376,"native_ok":true,"tactic":12374.233849}
-{"decl":10022.098623,"eval":25.169907,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":4,"kernel_ok":true,"native":0.921142,"native_ok":true,"tactic":10044.487067}
-{"decl":10102.549105,"eval":24.816813,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":10,"kernel_ok":true,"native":0.917006,"native_ok":true,"tactic":10209.699723}
-{"decl":18385.268456,"eval":31.813389,"eval_ok":true,"file":"tests/redirects.test.ts","i":7,"kernel_ok":true,"native":0.87252,"native_ok":true,"tactic":16068.141299}
-{"decl":17287.888586,"eval":45.876503,"eval_ok":true,"file":"tests/toolNames.test.ts","i":1,"kernel_ok":true,"native":0.895785,"native_ok":true,"tactic":16401.682821}
-{"decl":25577.39891,"eval":30.050566,"eval_ok":true,"file":"tests/toolNames.test.ts","i":7,"kernel_ok":true,"native":0.878048,"native_ok":true,"tactic":22366.93025}
-{"decl":35487.981711,"eval":51.462019,"eval_ok":true,"file":"tests/toolNames.test.ts","i":13,"kernel_ok":true,"native":0.869195,"native_ok":true,"tactic":30173.508666}
-{"decl":13336.501557,"eval":23.667638,"eval_ok":true,"file":"tests/toolNames.test.ts","i":19,"kernel_ok":true,"native":0.866249,"native_ok":true,"tactic":13648.959944}
-{"decl":14391.251257,"eval":29.532246,"eval_ok":true,"file":"tests/toolNames.test.ts","i":27,"kernel_ok":true,"native":0.916876,"native_ok":true,"tactic":14391.716876}
-{"decl":24894.259371,"eval":22.042344,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":3,"kernel_ok":true,"native":0.89957,"native_ok":true,"tactic":21299.500944}
-{"decl":10088.46721,"eval":39.494849,"eval_ok":true,"file":"tests/upstreamModernChild.test.ts","i":9,"kernel_ok":false,"native":0.892609,"native_ok":true,"tactic":9895.47255}
-{"decl":13915.449921,"eval":61.40954,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":2,"kernel_ok":false,"native":0.872299,"native_ok":true,"tactic":13772.116575}
-{"file": "tests/websocketOrigin.test.ts", "i": 2, "kernel": "killed", "ms": 40000.0}
-{"decl":14009.363954,"eval":63.511981,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":8,"kernel_ok":false,"native":0.880021,"native_ok":true,"tactic":14006.033213}
-{"decl":13861.119289,"eval":42.728898,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":17,"kernel_ok":false,"native":0.975462,"native_ok":true,"tactic":13670.442562}
-{"decl":12561.277048,"eval":65.361087,"eval_ok":true,"file":"tests/combinedPeer.test.ts","i":33,"kernel_ok":false,"native":0.847003,"native_ok":true,"tactic":12657.788498}
-{"decl":19582.946649,"eval":254.734434,"eval_ok":true,"file":"tests/configCli.test.ts","i":19,"kernel_ok":false,"native":0.868855,"native_ok":true,"tactic":18326.837859}
-{"decl":19331.684062,"eval":149.850931,"eval_ok":true,"file":"tests/configCli.test.ts","i":29,"kernel_ok":false,"native":0.864278,"native_ok":true,"tactic":18487.268347}
-{"file": "tests/configFile.test.ts", "i": 0, "kernel": "killed", "ms": 39000.0}
-{"decl":5057.305062,"eval":13.884898,"eval_ok":true,"file":"tests/anyResult.test.ts","i":0,"kernel_ok":true,"native":0.922963,"native_ok":true,"tactic":5217.110852}
-{"file": "tests/browserGuard.test.ts", "i": 5, "kernel": "killed", "ms": 35000.0}
-{"file": "tests/configFile.test.ts", "i": 12, "kernel": "killed", "ms": 34000.0}
-{"file": "tests/configFile.test.ts", "i": 19, "kernel": "killed", "ms": 33000.0}
-{"file": "tests/configFile.test.ts", "i": 25, "kernel": "killed", "ms": 34000.0}
-{"file": "tests/configFile.test.ts", "i": 31, "kernel": "killed", "ms": 34000.0}
-{"file": "tests/configFile.test.ts", "i": 37, "kernel": "killed", "ms": 34000.0}
-{"file": "tests/configFile.test.ts", "i": 43, "kernel": "killed", "ms": 35000.0}
-{"file": "tests/configFile.test.ts", "i": 49, "kernel": "killed", "ms": 34000.0}
-{"file": "tests/configFile.test.ts", "i": 56, "kernel": "killed", "ms": 34000.0}
-{"file": "tests/configFile.test.ts", "i": 62, "kernel": "killed", "ms": 34000.0}
-{"decl":20274.83382,"eval":161.058554,"eval_ok":true,"file":"tests/configurationValues.test.ts","i":1,"kernel_ok":true,"native":10.845679,"native_ok":true,"tactic":17299.376813}
-{"decl":6756.249171,"eval":19.044472,"eval_ok":true,"file":"tests/clientMessageRelay.test.ts","i":0,"kernel_ok":true,"native":0.973638,"native_ok":true,"tactic":6766.972768}
-{"decl":8428.85466,"eval":21.43652,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":5,"kernel_ok":true,"native":1.009973,"native_ok":true,"tactic":8542.185991}
-{"decl":12542.524802,"eval":22.805946,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":11,"kernel_ok":true,"native":0.972917,"native_ok":true,"tactic":11532.561076}
-{"decl":10484.210126,"eval":22.249887,"eval_ok":true,"file":"tests/retainedChildren.test.ts","i":11,"kernel_ok":true,"native":0.948951,"native_ok":true,"tactic":10040.976258}
-{"decl":20949.410233,"eval":46.191685,"eval_ok":true,"file":"tests/toolNames.test.ts","i":2,"kernel_ok":true,"native":0.972417,"native_ok":true,"tactic":18392.035202}
-{"decl":18891.109714,"eval":23.770071,"eval_ok":true,"file":"tests/toolNames.test.ts","i":8,"kernel_ok":true,"native":0.985777,"native_ok":true,"tactic":16409.646943}
-{"decl":27110.875803,"eval":29.198689,"eval_ok":true,"file":"tests/toolNames.test.ts","i":14,"kernel_ok":true,"native":0.955412,"native_ok":true,"tactic":24105.173881}
-{"decl":22962.784255,"eval":22.841224,"eval_ok":true,"file":"tests/toolNames.test.ts","i":20,"kernel_ok":true,"native":0.910284,"native_ok":true,"tactic":20909.863095}
-{"decl":33148.344717,"eval":28.362619,"eval_ok":true,"file":"tests/toolNames.test.ts","i":28,"kernel_ok":true,"native":0.997245,"native_ok":true,"tactic":27437.372343}
-{"decl":15531.480956,"eval":19.578878,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":4,"kernel_ok":true,"native":0.945577,"native_ok":true,"tactic":14515.568805}
-{"decl":9082.272805,"eval":38.380111,"eval_ok":true,"file":"tests/upstreamModernChild.test.ts","i":10,"kernel_ok":false,"native":0.978917,"native_ok":true,"tactic":8973.915706}
-{"decl":12129.442415,"eval":67.394753,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":3,"kernel_ok":false,"native":0.925716,"native_ok":true,"tactic":11901.361978}
-{"decl":14267.466405,"eval":37.018011,"eval_ok":true,"file":"tests/websocketOrigin.test.ts","i":3,"kernel_ok":false,"native":0.96767,"native_ok":true,"tactic":13399.121579}
-{"decl":11963.339163,"eval":56.523897,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":9,"kernel_ok":false,"native":0.953729,"native_ok":true,"tactic":11824.999459}
-{"decl":11676.307632,"eval":34.025031,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":22,"kernel_ok":false,"native":0.911785,"native_ok":true,"tactic":11790.537636}
-{"decl":16434.292533,"eval":130.407116,"eval_ok":true,"file":"tests/configCli.test.ts","i":1,"kernel_ok":false,"native":0.968882,"native_ok":true,"tactic":16099.074089}
-{"decl":16310.851489,"eval":120.763133,"eval_ok":true,"file":"tests/configCli.test.ts","i":20,"kernel_ok":false,"native":0.966598,"native_ok":true,"tactic":16097.601337}
-{"decl":16651.519286,"eval":68.218609,"eval_ok":true,"file":"tests/configCli.test.ts","i":30,"kernel_ok":false,"native":0.959037,"native_ok":true,"tactic":15974.217467}
-{"file": "tests/configFile.test.ts", "i": 2, "kernel": "killed", "ms": 34000.0}
-{"decl":4897.30847,"eval":16.191809,"eval_ok":true,"file":"tests/anyResult.test.ts","i":1,"kernel_ok":true,"native":0.977777,"native_ok":true,"tactic":4882.99723}
-{"file": "tests/browserGuard.test.ts", "i": 7, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 13, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 20, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 26, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 32, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 38, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 44, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 50, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 57, "kernel": "killed", "ms": 44000.0}
-{"file": "tests/configFile.test.ts", "i": 63, "kernel": "killed", "ms": 44000.0}
-{"decl":7643.114445,"eval":279.751928,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":0,"kernel_ok":true,"native":14.159249,"native_ok":true,"tactic":7652.269711}
-{"decl":8249.761175,"eval":22.280347,"eval_ok":true,"file":"tests/clientMessageRelay.test.ts","i":1,"kernel_ok":true,"native":0.907723,"native_ok":true,"tactic":8196.53032}
-{"decl":10528.719556,"eval":25.447727,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":6,"kernel_ok":true,"native":0.926209,"native_ok":true,"tactic":10558.23248}
-{"decl":8078.740018,"eval":26.768104,"eval_ok":true,"file":"tests/jsonRpcError.test.ts","i":7,"kernel_ok":true,"native":0.89123,"native_ok":true,"tactic":8123.17856}
-{"decl":7389.191073,"eval":39.668347,"eval_ok":true,"file":"tests/serverHealth.test.ts","i":8,"kernel_ok":false,"native":0.893949,"native_ok":true,"tactic":7395.716073}
-{"decl":20038.564195,"eval":53.020347,"eval_ok":true,"file":"tests/toolNames.test.ts","i":3,"kernel_ok":true,"native":0.900867,"native_ok":true,"tactic":19219.930742}
-{"decl":15036.036816,"eval":24.887225,"eval_ok":true,"file":"tests/toolNames.test.ts","i":9,"kernel_ok":true,"native":0.876965,"native_ok":true,"tactic":14938.495763}
-{"decl":20168.030065,"eval":27.527755,"eval_ok":true,"file":"tests/toolNames.test.ts","i":15,"kernel_ok":true,"native":0.881731,"native_ok":true,"tactic":19442.71289}
-{"decl":35696.528831,"eval":44.520308,"eval_ok":true,"file":"tests/toolNames.test.ts","i":21,"kernel_ok":true,"native":0.883244,"native_ok":true,"tactic":33374.587707}
-{"decl":17236.308175,"eval":31.741798,"eval_ok":true,"file":"tests/toolNames.test.ts","i":29,"kernel_ok":true,"native":0.887852,"native_ok":true,"tactic":17128.954266}
-{"decl":18178.846958,"eval":21.902255,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":5,"kernel_ok":true,"native":0.937939,"native_ok":true,"tactic":17163.962205}
-{"decl":8112.855814,"eval":21.744211,"eval_ok":true,"file":"tests/urlCredentials.test.ts","i":3,"kernel_ok":true,"native":0.953195,"native_ok":true,"tactic":8232.127392}
-{"decl":14286.923746,"eval":108.735542,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":4,"kernel_ok":false,"native":0.917083,"native_ok":true,"tactic":14173.720664}
-{"decl":18938.931768,"eval":34.371802,"eval_ok":true,"file":"tests/websocketOrigin.test.ts","i":4,"kernel_ok":true,"native":0.938049,"native_ok":true,"tactic":18541.574421}
-{"decl":14160.303845,"eval":130.464182,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":10,"kernel_ok":false,"native":0.912052,"native_ok":true,"tactic":14181.488423}
-{"decl":14297.284971,"eval":45.240676,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":23,"kernel_ok":false,"native":0.993862,"native_ok":true,"tactic":14212.477008}
-{"decl":20151.525252,"eval":219.575076,"eval_ok":true,"file":"tests/configCli.test.ts","i":2,"kernel_ok":false,"native":0.930544,"native_ok":true,"tactic":19217.955474}
-{"decl":20378.098372,"eval":164.267948,"eval_ok":true,"file":"tests/configCli.test.ts","i":23,"kernel_ok":false,"native":0.92415,"native_ok":true,"tactic":19293.180658}
-{"decl":20226.378899,"eval":92.228133,"eval_ok":true,"file":"tests/configCli.test.ts","i":31,"kernel_ok":false,"native":0.910937,"native_ok":true,"tactic":19326.908394}
-{"file": "tests/configFile.test.ts", "i": 3, "kernel": "killed", "ms": 44000.0}
-{"decl":15345.67275,"eval":25.165276,"eval_ok":true,"file":"tests/browserGuard.test.ts","i":0,"kernel_ok":true,"native":0.836428,"native_ok":true,"tactic":14356.295462}
-{"file": "tests/browserGuard.test.ts", "i": 8, "kernel": "killed", "ms": 40000.0}
-{"file": "tests/configFile.test.ts", "i": 14, "kernel": "killed", "ms": 40000.0}
-{"file": "tests/configFile.test.ts", "i": 21, "kernel": "killed", "ms": 39000.0}
-{"file": "tests/configFile.test.ts", "i": 27, "kernel": "killed", "ms": 40000.0}
-{"file": "tests/configFile.test.ts", "i": 33, "kernel": "killed", "ms": 40000.0}
-{"file": "tests/configFile.test.ts", "i": 39, "kernel": "killed", "ms": 40000.0}
-{"file": "tests/configFile.test.ts", "i": 45, "kernel": "killed", "ms": 39000.0}
-{"file": "tests/configFile.test.ts", "i": 51, "kernel": "killed", "ms": 40000.0}
-{"file": "tests/configFile.test.ts", "i": 58, "kernel": "killed", "ms": 40000.0}
-{"file": "tests/configFile.test.ts", "i": 64, "kernel": "killed", "ms": 40000.0}
-{"decl":8673.05086,"eval":201.87378,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":1,"kernel_ok":true,"native":11.701152,"native_ok":true,"tactic":8651.162372}
-{"decl":6762.623503,"eval":21.617512,"eval_ok":true,"file":"tests/clientMessageRelay.test.ts","i":2,"kernel_ok":true,"native":0.842688,"native_ok":true,"tactic":6732.87529}
-{"decl":9710.458004,"eval":23.332933,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":7,"kernel_ok":true,"native":0.87812,"native_ok":true,"tactic":9647.979888}
-{"decl":8152.128304,"eval":21.616008,"eval_ok":true,"file":"tests/lineSplitter.test.ts","i":0,"kernel_ok":true,"native":0.877019,"native_ok":true,"tactic":8118.853862}
-{"decl":6902.515852,"eval":30.758221,"eval_ok":true,"file":"tests/serverHealth.test.ts","i":11,"kernel_ok":false,"native":0.895226,"native_ok":true,"tactic":6884.804888}
-{"decl":20801.94513,"eval":54.912995,"eval_ok":true,"file":"tests/toolNames.test.ts","i":4,"kernel_ok":true,"native":0.89718,"native_ok":true,"tactic":18164.193561}
-{"decl":48211.398117,"eval":70.024034,"eval_ok":true,"file":"tests/toolNames.test.ts","i":10,"kernel_ok":true,"native":78.019522,"native_ok":true,"tactic":39460.886054}
-{"decl":50581.623848,"eval":102.687662,"eval_ok":true,"file":"tests/toolNames.test.ts","i":16,"kernel_ok":true,"native":0.885182,"native_ok":true,"tactic":40221.779085}
-{"decl":21688.348028,"eval":25.040014,"eval_ok":true,"file":"tests/toolNames.test.ts","i":22,"kernel_ok":true,"native":0.868316,"native_ok":true,"tactic":18774.670739}
-{"decl":8288.262361,"eval":52.804837,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":0,"kernel_ok":false,"native":0.821405,"native_ok":true,"tactic":8390.036814}
-{"decl":32687.667558,"eval":20.947679,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":6,"kernel_ok":true,"native":0.881365,"native_ok":true,"tactic":26210.359406}
-{"decl":5713.640181,"eval":17.395914,"eval_ok":true,"file":"tests/webCrypto.test.ts","i":1,"kernel_ok":true,"native":0.896369,"native_ok":true,"tactic":5637.270481}
-{"decl":12975.742737,"eval":200.886712,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":5,"kernel_ok":false,"native":1.055517,"native_ok":true,"tactic":12907.259864}
-{"decl":50745.637695,"eval":44.656467,"eval_ok":true,"file":"tests/websocketOrigin.test.ts","i":5,"kernel_ok":true,"native":0.840094,"native_ok":true,"tactic":40826.751729}
-{"decl":12964.344375,"eval":85.982985,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":11,"kernel_ok":false,"native":0.876478,"native_ok":true,"tactic":12946.831184}
-{"decl":13032.25331,"eval":70.267054,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":24,"kernel_ok":false,"native":0.84428,"native_ok":true,"tactic":12994.713751}
-{"decl":19102.091812,"eval":360.523839,"eval_ok":true,"file":"tests/configCli.test.ts","i":16,"kernel_ok":false,"native":0.905923,"native_ok":true,"tactic":17887.227472}
-{"decl":18938.968151,"eval":369.204055,"eval_ok":true,"file":"tests/configCli.test.ts","i":26,"kernel_ok":false,"native":0.871321,"native_ok":true,"tactic":17900.958337}
-{"decl":19137.612057,"eval":92.22173,"eval_ok":true,"file":"tests/configCli.test.ts","i":32,"kernel_ok":false,"native":0.991181,"native_ok":true,"tactic":17888.462855}
-{"file": "tests/configFile.test.ts", "i": 4, "kernel": "killed", "ms": 39000.0}
-{"file": "tests/browserGuard.test.ts", "i": 1, "kernel": "killed", "ms": 34000.0}
-{"decl":13290.678479,"eval":157.942852,"eval_ok":true,"file":"tests/browserGuard.test.ts","i":9,"kernel_ok":true,"native":10.506171,"native_ok":true,"tactic":12937.727046}
-{"file": "tests/configFile.test.ts", "i": 16, "kernel": "killed", "ms": 33000.0}
+{"decl":6777.151798,"eval":18.985755,"eval_ok":true,"file":"tests/browserGuard.test.ts","i":3,"kernel_ok":true,"native":0.946101,"native_ok":true,"tactic":6856.650154}
+{"decl":3591.659763,"eval":14.494786,"eval_ok":true,"file":"tests/cancellableRequests.test.ts","i":2,"kernel_ok":true,"native":0.930048,"native_ok":true,"tactic":3575.349034}
+{"file": "tests/configFile.test.ts", "i": 17, "kernel": "killed", "ms": 36000.0}
+{"file": "tests/configFile.test.ts", "i": 23, "kernel": "killed", "ms": 35000.0}
+{"file": "tests/configFile.test.ts", "i": 29, "kernel": "killed", "ms": 32000.0}
+{"file": "tests/configFile.test.ts", "i": 35, "kernel": "killed", "ms": 32000.0}
+{"file": "tests/configFile.test.ts", "i": 41, "kernel": "killed", "ms": 33000.0}
+{"file": "tests/configFile.test.ts", "i": 47, "kernel": "killed", "ms": 34000.0}
+{"file": "tests/configFile.test.ts", "i": 54, "kernel": "killed", "ms": 34000.0}
+{"file": "tests/configFile.test.ts", "i": 60, "kernel": "killed", "ms": 33000.0}
+{"file": "tests/configFile.test.ts", "i": 66, "kernel": "killed", "ms": 34000.0}
+{"decl":5659.396529,"eval":189.526499,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":3,"kernel_ok":true,"native":12.9898,"native_ok":true,"tactic":5765.988426}
+{"decl":5002.855363,"eval":19.18103,"eval_ok":true,"file":"tests/clientMessageRelay.test.ts","i":4,"kernel_ok":true,"native":0.973704,"native_ok":true,"tactic":5080.932801}
+{"decl":5984.404781,"eval":19.534953,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":9,"kernel_ok":true,"native":0.907791,"native_ok":true,"tactic":6231.5727}
+{"decl":6170.635019,"eval":22.291816,"eval_ok":true,"file":"tests/modernHeaders.test.ts","i":0,"kernel_ok":true,"native":0.929393,"native_ok":true,"tactic":6221.727571}
+{"decl":6628.000549,"eval":44.841407,"eval_ok":true,"file":"tests/toolNames.test.ts","i":0,"kernel_ok":true,"native":0.983598,"native_ok":true,"tactic":6536.566157}
+{"decl":7058.603477,"eval":23.400619,"eval_ok":true,"file":"tests/toolNames.test.ts","i":6,"kernel_ok":true,"native":0.884112,"native_ok":true,"tactic":7018.892722}
+{"decl":9983.112812,"eval":30.308027,"eval_ok":true,"file":"tests/toolNames.test.ts","i":12,"kernel_ok":true,"native":0.955157,"native_ok":true,"tactic":9843.690339}
+{"decl":8434.804292,"eval":26.736026,"eval_ok":true,"file":"tests/toolNames.test.ts","i":18,"kernel_ok":true,"native":0.987604,"native_ok":true,"tactic":8356.268102}
+{"decl":12355.175614,"eval":27.52969,"eval_ok":true,"file":"tests/toolNames.test.ts","i":24,"kernel_ok":true,"native":1.016388,"native_ok":true,"tactic":11809.375212}
+{"decl":18214.67472,"eval":19.237892,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":2,"kernel_ok":true,"native":0.903857,"native_ok":true,"tactic":15950.360794}
+{"decl":26788.304082,"eval":18.628323,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":8,"kernel_ok":true,"native":0.963118,"native_ok":true,"tactic":23440.439162}
+{"file": "tests/websocketOrigin.test.ts", "i": 1, "kernel": "killed", "ms": 31000.0}
+{"decl":22450.747567,"eval":97.760627,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":7,"kernel_ok":false,"native":0.941595,"native_ok":true,"tactic":20250.849468}
+{"decl":17471.232577,"eval":36.237288,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":14,"kernel_ok":true,"native":0.989436,"native_ok":true,"tactic":16114.707555}
+{"decl":20854.004365,"eval":48.834957,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":26,"kernel_ok":false,"native":0.91167,"native_ok":true,"tactic":19482.160355}
+{"file": "tests/configCli.test.ts", "i": 18, "kernel": "killed", "ms": 33000.0}
+{"file": "tests/configCli.test.ts", "i": 28, "kernel": "killed", "ms": 33000.0}
+{"file": "tests/configCli.test.ts", "i": 35, "kernel": "killed", "ms": 33000.0}
+{"file": "tests/configFile.test.ts", "i": 6, "kernel": "killed", "ms": 32000.0}
+{"decl":3690.099612,"eval":15.857864,"eval_ok":true,"file":"tests/anyResult.test.ts","i":1,"kernel_ok":true,"native":0.84719,"native_ok":true,"tactic":3676.007081}
+{"file": "tests/browserGuard.test.ts", "i": 7, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 13, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configFile.test.ts", "i": 20, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 26, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 32, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configFile.test.ts", "i": 38, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 44, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configFile.test.ts", "i": 50, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 57, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configFile.test.ts", "i": 63, "kernel": "killed", "ms": 38000.0}
+{"decl":4894.670209,"eval":149.685866,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":0,"kernel_ok":true,"native":15.76741,"native_ok":true,"tactic":4825.683341}
+{"decl":5351.462462,"eval":22.079476,"eval_ok":true,"file":"tests/clientMessageRelay.test.ts","i":1,"kernel_ok":true,"native":0.849323,"native_ok":true,"tactic":5364.539145}
+{"decl":6656.333123,"eval":24.046072,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":6,"kernel_ok":true,"native":0.815451,"native_ok":true,"tactic":6663.339556}
+{"decl":5294.007714,"eval":22.925794,"eval_ok":true,"file":"tests/jsonRpcError.test.ts","i":7,"kernel_ok":true,"native":0.813527,"native_ok":true,"tactic":5297.037375}
+{"decl":12659.666316,"eval":38.752517,"eval_ok":true,"file":"tests/serverHealth.test.ts","i":8,"kernel_ok":true,"native":0.87489,"native_ok":true,"tactic":12607.867114}
+{"decl":11247.23562,"eval":65.688859,"eval_ok":true,"file":"tests/toolNames.test.ts","i":3,"kernel_ok":true,"native":0.834931,"native_ok":true,"tactic":11182.592363}
+{"decl":7545.949234,"eval":25.237339,"eval_ok":true,"file":"tests/toolNames.test.ts","i":9,"kernel_ok":true,"native":0.860569,"native_ok":true,"tactic":7576.759674}
+{"decl":8419.449893,"eval":28.006973,"eval_ok":true,"file":"tests/toolNames.test.ts","i":15,"kernel_ok":true,"native":0.832186,"native_ok":true,"tactic":8250.016434}
+{"decl":11788.504227,"eval":35.290263,"eval_ok":true,"file":"tests/toolNames.test.ts","i":21,"kernel_ok":true,"native":0.829002,"native_ok":true,"tactic":11664.739423}
+{"decl":9125.337101,"eval":25.377015,"eval_ok":true,"file":"tests/toolNames.test.ts","i":29,"kernel_ok":true,"native":0.842822,"native_ok":true,"tactic":9167.367104}
+{"decl":12802.438808,"eval":21.193061,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":5,"kernel_ok":true,"native":0.824985,"native_ok":true,"tactic":12811.63426}
+{"decl":5957.700227,"eval":22.540058,"eval_ok":true,"file":"tests/urlCredentials.test.ts","i":3,"kernel_ok":true,"native":0.813018,"native_ok":true,"tactic":5910.726883}
+{"decl":31136.464679,"eval":130.04177,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":4,"kernel_ok":true,"native":0.823904,"native_ok":true,"tactic":29356.738191}
+{"decl":8152.631881,"eval":31.172736,"eval_ok":true,"file":"tests/websocketOrigin.test.ts","i":4,"kernel_ok":true,"native":0.810354,"native_ok":true,"tactic":8120.391453}
+{"decl":62032.753088,"eval":270.099487,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":10,"kernel_ok":true,"native":0.869854,"native_ok":true,"tactic":49805.926506}
+{"decl":23284.245798,"eval":95.716903,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":23,"kernel_ok":true,"native":0.827159,"native_ok":true,"tactic":19643.679942}
+{"file": "tests/configCli.test.ts", "i": 2, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configCli.test.ts", "i": 23, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configCli.test.ts", "i": 31, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configFile.test.ts", "i": 3, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/browserGuard.test.ts", "i": 1, "kernel": "killed", "ms": 32000.0}
+{"decl":6898.213346,"eval":163.007049,"eval_ok":true,"file":"tests/browserGuard.test.ts","i":9,"kernel_ok":true,"native":11.218034,"native_ok":true,"tactic":6888.851129}
+{"file": "tests/configFile.test.ts", "i": 16, "kernel": "killed", "ms": 32000.0}
 {"file": "tests/configFile.test.ts", "i": 22, "kernel": "killed", "ms": 33000.0}
-{"file": "tests/configFile.test.ts", "i": 28, "kernel": "killed", "ms": 34000.0}
-{"file": "tests/configFile.test.ts", "i": 34, "kernel": "killed", "ms": 33000.0}
-{"file": "tests/configFile.test.ts", "i": 40, "kernel": "killed", "ms": 33000.0}
-{"file": "tests/configFile.test.ts", "i": 46, "kernel": "killed", "ms": 33000.0}
+{"file": "tests/configFile.test.ts", "i": 28, "kernel": "killed", "ms": 32000.0}
+{"file": "tests/configFile.test.ts", "i": 34, "kernel": "killed", "ms": 32000.0}
+{"file": "tests/configFile.test.ts", "i": 40, "kernel": "killed", "ms": 32000.0}
+{"file": "tests/configFile.test.ts", "i": 46, "kernel": "killed", "ms": 31000.0}
 {"file": "tests/configFile.test.ts", "i": 52, "kernel": "killed", "ms": 32000.0}
-{"file": "tests/configFile.test.ts", "i": 59, "kernel": "killed", "ms": 32000.0}
-{"file": "tests/configFile.test.ts", "i": 65, "kernel": "killed", "ms": 33000.0}
-{"decl":6782.292326,"eval":20.343536,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":2,"kernel_ok":true,"native":0.948333,"native_ok":true,"tactic":6520.464497}
-{"decl":5542.166877,"eval":17.170757,"eval_ok":true,"file":"tests/clientMessageRelay.test.ts","i":3,"kernel_ok":true,"native":0.871467,"native_ok":true,"tactic":5533.295317}
-{"decl":7952.733386,"eval":18.519298,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":8,"kernel_ok":true,"native":0.914531,"native_ok":true,"tactic":7808.237588}
+{"file": "tests/configFile.test.ts", "i": 59, "kernel": "killed", "ms": 31000.0}
+{"file": "tests/configFile.test.ts", "i": 65, "kernel": "killed", "ms": 32000.0}
+{"decl":5006.28389,"eval":142.360367,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":2,"kernel_ok":true,"native":9.875654,"native_ok":true,"tactic":4997.716855}
+{"decl":4553.882817,"eval":16.810818,"eval_ok":true,"file":"tests/clientMessageRelay.test.ts","i":3,"kernel_ok":true,"native":0.868685,"native_ok":true,"tactic":4563.060577}
+{"decl":5460.93453,"eval":19.255143,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":8,"kernel_ok":true,"native":0.88564,"native_ok":true,"tactic":5726.094142}
 {"file": "tests/lineSplitter.test.ts", "i": 1, "kernel": "timeout", "ms": 300000.0}
-{"decl":6298.535359,"eval":25.195302,"eval_ok":true,"file":"tests/serverHealth.test.ts","i":14,"kernel_ok":false,"native":1.025119,"native_ok":true,"tactic":6192.581312}
-{"decl":39845.646679,"eval":50.010921,"eval_ok":true,"file":"tests/toolNames.test.ts","i":5,"kernel_ok":true,"native":0.91279,"native_ok":true,"tactic":35265.909943}
-{"decl":31121.62921,"eval":31.744861,"eval_ok":true,"file":"tests/toolNames.test.ts","i":11,"kernel_ok":true,"native":0.949174,"native_ok":true,"tactic":26980.078328}
-{"decl":21067.34172,"eval":21.25586,"eval_ok":true,"file":"tests/toolNames.test.ts","i":17,"kernel_ok":true,"native":0.896344,"native_ok":true,"tactic":18461.776865}
-{"decl":29915.545183,"eval":25.613522,"eval_ok":true,"file":"tests/toolNames.test.ts","i":23,"kernel_ok":true,"native":0.89943,"native_ok":true,"tactic":27203.965795}
-{"decl":7156.590282,"eval":32.758803,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":1,"kernel_ok":false,"native":0.898468,"native_ok":true,"tactic":7100.50667}
-{"decl":20950.040737,"eval":16.600908,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":7,"kernel_ok":true,"native":0.887461,"native_ok":true,"tactic":18483.650355}
-{"decl":26305.759706,"eval":90.666226,"eval_ok":true,"file":"tests/websocketOrigin.test.ts","i":0,"kernel_ok":true,"native":0.899946,"native_ok":true,"tactic":22972.531241}
-{"decl":10959.944421,"eval":64.448879,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":6,"kernel_ok":false,"native":0.91448,"native_ok":true,"tactic":11100.477015}
-{"decl":15612.15816,"eval":32.778976,"eval_ok":true,"file":"tests/websocketOrigin.test.ts","i":6,"kernel_ok":false,"native":0.871814,"native_ok":true,"tactic":14955.241189}
-{"decl":11202.872247,"eval":42.883905,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":13,"kernel_ok":false,"native":0.996032,"native_ok":true,"tactic":11069.215356}
-{"decl":11193.145348,"eval":30.035502,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":25,"kernel_ok":false,"native":0.884832,"native_ok":true,"tactic":11102.201756}
-{"decl":15645.55041,"eval":173.500659,"eval_ok":true,"file":"tests/configCli.test.ts","i":17,"kernel_ok":false,"native":0.92344,"native_ok":true,"tactic":15129.376697}
-{"decl":16376.220684,"eval":106.440635,"eval_ok":true,"file":"tests/configCli.test.ts","i":27,"kernel_ok":false,"native":1.346406,"native_ok":true,"tactic":15506.13212}
-{"decl":17447.831765,"eval":75.480329,"eval_ok":true,"file":"tests/configCli.test.ts","i":33,"kernel_ok":false,"native":1.012594,"native_ok":true,"tactic":15950.848195}
-{"file": "tests/configFile.test.ts", "i": 5, "kernel": "killed", "ms": 36000.0}
+{"decl":7490.338738,"eval":24.503957,"eval_ok":true,"file":"tests/serverHealth.test.ts","i":14,"kernel_ok":true,"native":0.893713,"native_ok":true,"tactic":7501.562508}
+{"decl":11196.77255,"eval":53.403049,"eval_ok":true,"file":"tests/toolNames.test.ts","i":5,"kernel_ok":true,"native":0.928555,"native_ok":true,"tactic":11478.958262}
+{"decl":10572.126927,"eval":32.24836,"eval_ok":true,"file":"tests/toolNames.test.ts","i":11,"kernel_ok":true,"native":0.899751,"native_ok":true,"tactic":10912.308104}
+{"decl":7793.382302,"eval":22.951374,"eval_ok":true,"file":"tests/toolNames.test.ts","i":17,"kernel_ok":true,"native":0.869797,"native_ok":true,"tactic":7820.017943}
+{"decl":10819.051942,"eval":28.630925,"eval_ok":true,"file":"tests/toolNames.test.ts","i":23,"kernel_ok":true,"native":0.907274,"native_ok":true,"tactic":10807.580514}
+{"decl":5035.355678,"eval":33.541733,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":1,"kernel_ok":false,"native":0.880843,"native_ok":true,"tactic":5033.742497}
+{"decl":18374.239236,"eval":17.21387,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":7,"kernel_ok":true,"native":0.915862,"native_ok":true,"tactic":16205.539359}
+{"decl":10616.22527,"eval":28.780892,"eval_ok":true,"file":"tests/websocketOrigin.test.ts","i":0,"kernel_ok":true,"native":0.892284,"native_ok":true,"tactic":10775.038999}
+{"decl":28687.936865,"eval":73.137183,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":6,"kernel_ok":true,"native":0.936701,"native_ok":true,"tactic":25939.282119}
+{"decl":7225.617798,"eval":37.205954,"eval_ok":true,"file":"tests/websocketOrigin.test.ts","i":6,"kernel_ok":false,"native":0.884663,"native_ok":true,"tactic":7324.894683}
+{"decl":22650.463824,"eval":62.966814,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":13,"kernel_ok":false,"native":0.852343,"native_ok":true,"tactic":20740.589527}
+{"decl":15877.428415,"eval":34.560977,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":25,"kernel_ok":true,"native":0.908177,"native_ok":true,"tactic":14954.281306}
+{"file": "tests/configCli.test.ts", "i": 17, "kernel": "killed", "ms": 32000.0}
+{"file": "tests/configCli.test.ts", "i": 27, "kernel": "killed", "ms": 32000.0}
+{"file": "tests/configCli.test.ts", "i": 33, "kernel": "killed", "ms": 32000.0}
+{"file": "tests/configFile.test.ts", "i": 5, "kernel": "killed", "ms": 31000.0}
+{"decl":7441.136304,"eval":26.488458,"eval_ok":true,"file":"tests/browserGuard.test.ts","i":0,"kernel_ok":true,"native":0.828991,"native_ok":true,"tactic":7447.684581}
+{"file": "tests/browserGuard.test.ts", "i": 8, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 14, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 21, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configFile.test.ts", "i": 27, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 33, "kernel": "killed", "ms": 40000.0}
+{"file": "tests/configFile.test.ts", "i": 39, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configFile.test.ts", "i": 45, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 51, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 58, "kernel": "killed", "ms": 39000.0}
+{"file": "tests/configFile.test.ts", "i": 64, "kernel": "killed", "ms": 39000.0}
+{"decl":6337.118304,"eval":211.345122,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":1,"kernel_ok":true,"native":9.39025,"native_ok":true,"tactic":6267.432188}
+{"decl":4675.956478,"eval":21.407571,"eval_ok":true,"file":"tests/clientMessageRelay.test.ts","i":2,"kernel_ok":true,"native":0.84206,"native_ok":true,"tactic":4635.036993}
+{"decl":6836.482536,"eval":24.090373,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":7,"kernel_ok":true,"native":0.833358,"native_ok":true,"tactic":6823.619616}
+{"decl":5975.007988,"eval":21.194707,"eval_ok":true,"file":"tests/lineSplitter.test.ts","i":0,"kernel_ok":true,"native":0.822281,"native_ok":true,"tactic":5971.319183}
+{"decl":8754.748931,"eval":39.644172,"eval_ok":true,"file":"tests/serverHealth.test.ts","i":11,"kernel_ok":true,"native":0.832867,"native_ok":true,"tactic":8704.034037}
+{"decl":8942.861608,"eval":46.56523,"eval_ok":true,"file":"tests/toolNames.test.ts","i":4,"kernel_ok":true,"native":0.825245,"native_ok":true,"tactic":8924.663777}
+{"decl":28086.818698,"eval":35.005178,"eval_ok":true,"file":"tests/toolNames.test.ts","i":10,"kernel_ok":true,"native":0.81482,"native_ok":true,"tactic":24273.187752}
+{"decl":15612.661184,"eval":42.440776,"eval_ok":true,"file":"tests/toolNames.test.ts","i":16,"kernel_ok":true,"native":0.807459,"native_ok":true,"tactic":14685.31123}
+{"decl":8436.989091,"eval":28.310368,"eval_ok":true,"file":"tests/toolNames.test.ts","i":22,"kernel_ok":true,"native":0.865534,"native_ok":true,"tactic":8400.407303}
+{"decl":5600.344182,"eval":40.905661,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":0,"kernel_ok":false,"native":0.830974,"native_ok":true,"tactic":5645.82583}
+{"decl":26875.632078,"eval":20.092143,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":6,"kernel_ok":true,"native":0.796333,"native_ok":true,"tactic":22771.027786}
+{"decl":4421.033691,"eval":17.154544,"eval_ok":true,"file":"tests/webCrypto.test.ts","i":1,"kernel_ok":true,"native":0.810223,"native_ok":true,"tactic":4445.127279}
+{"decl":44548.996934,"eval":191.660858,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":5,"kernel_ok":true,"native":0.849771,"native_ok":true,"tactic":37379.965174}
+{"decl":17250.96489,"eval":43.537107,"eval_ok":true,"file":"tests/websocketOrigin.test.ts","i":5,"kernel_ok":true,"native":0.8142,"native_ok":true,"tactic":15814.522918}
+{"decl":47009.723027,"eval":149.006518,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":11,"kernel_ok":true,"native":0.90355,"native_ok":true,"tactic":38707.614372}
+{"decl":31714.862683,"eval":77.955073,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":24,"kernel_ok":true,"native":0.850954,"native_ok":true,"tactic":27497.879795}
+{"file": "tests/configCli.test.ts", "i": 16, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configCli.test.ts", "i": 26, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configCli.test.ts", "i": 32, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 4, "kernel": "killed", "ms": 38000.0}
+{"decl":3817.976138,"eval":15.75818,"eval_ok":true,"file":"tests/accessCountInvariant.test.ts","i":0,"kernel_ok":true,"native":0.86598,"native_ok":true,"tactic":3842.729728}
+{"decl":6645.448687,"eval":22.448007,"eval_ok":true,"file":"tests/browserGuard.test.ts","i":4,"kernel_ok":true,"native":0.832401,"native_ok":true,"tactic":6648.34983}
+{"file": "tests/configFile.test.ts", "i": 7, "kernel": "killed", "ms": 40000.0}
+{"file": "tests/configFile.test.ts", "i": 18, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configFile.test.ts", "i": 24, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configFile.test.ts", "i": 30, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configFile.test.ts", "i": 36, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 42, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 48, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 55, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configFile.test.ts", "i": 61, "kernel": "killed", "ms": 37000.0}
+{"decl":7994.076528,"eval":265.169983,"eval_ok":true,"file":"tests/configurationValues.test.ts","i":0,"kernel_ok":true,"native":18.27398,"native_ok":true,"tactic":7986.209361}
+{"decl":5945.020838,"eval":32.147925,"eval_ok":true,"file":"tests/childHandoff.test.ts","i":10,"kernel_ok":true,"native":0.835685,"native_ok":true,"tactic":5903.000199}
+{"decl":6446.844808,"eval":24.254139,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":4,"kernel_ok":true,"native":0.843176,"native_ok":true,"tactic":6392.357284}
+{"decl":6383.721128,"eval":21.695893,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":10,"kernel_ok":true,"native":0.804169,"native_ok":true,"tactic":6394.880667}
+{"decl":9100.760087,"eval":29.828992,"eval_ok":true,"file":"tests/redirects.test.ts","i":7,"kernel_ok":true,"native":0.800303,"native_ok":true,"tactic":9095.726121}
+{"decl":7925.528424,"eval":69.482154,"eval_ok":true,"file":"tests/toolNames.test.ts","i":1,"kernel_ok":true,"native":0.814373,"native_ok":true,"tactic":7872.287818}
+{"decl":9243.740555,"eval":30.639297,"eval_ok":true,"file":"tests/toolNames.test.ts","i":7,"kernel_ok":true,"native":0.8113,"native_ok":true,"tactic":9172.535152}
+{"decl":10938.918634,"eval":34.082896,"eval_ok":true,"file":"tests/toolNames.test.ts","i":13,"kernel_ok":true,"native":0.808205,"native_ok":true,"tactic":10816.106167}
+{"decl":7078.616673,"eval":23.538782,"eval_ok":true,"file":"tests/toolNames.test.ts","i":19,"kernel_ok":true,"native":0.876706,"native_ok":true,"tactic":7037.05242}
+{"decl":7169.217079,"eval":23.288191,"eval_ok":true,"file":"tests/toolNames.test.ts","i":27,"kernel_ok":true,"native":0.81927,"native_ok":true,"tactic":7160.633959}
+{"decl":17833.982775,"eval":25.80401,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":3,"kernel_ok":true,"native":0.863136,"native_ok":true,"tactic":16325.58547}
+{"decl":14023.03655,"eval":51.63482,"eval_ok":true,"file":"tests/upstreamModernChild.test.ts","i":9,"kernel_ok":true,"native":0.856456,"native_ok":true,"tactic":13347.490673}
+{"decl":20723.518688,"eval":67.992769,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":2,"kernel_ok":true,"native":0.847192,"native_ok":true,"tactic":17968.854208}
+{"file": "tests/websocketOrigin.test.ts", "i": 2, "kernel": "killed", "ms": 35000.0}
+{"decl":25709.916273,"eval":129.301337,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":8,"kernel_ok":false,"native":0.817238,"native_ok":true,"tactic":23322.868767}
+{"decl":19094.958987,"eval":42.187957,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":17,"kernel_ok":true,"native":1.059115,"native_ok":true,"tactic":16699.869636}
+{"decl":21112.408063,"eval":72.955745,"eval_ok":true,"file":"tests/combinedPeer.test.ts","i":33,"kernel_ok":true,"native":0.815395,"native_ok":true,"tactic":18259.879586}
+{"file": "tests/configCli.test.ts", "i": 19, "kernel": "killed", "ms": 37000.0}
+{"file": "tests/configCli.test.ts", "i": 29, "kernel": "killed", "ms": 38000.0}
+{"file": "tests/configFile.test.ts", "i": 0, "kernel": "killed", "ms": 37000.0}
+{"decl":5161.763217,"eval":20.438328,"eval_ok":true,"file":"tests/anyResult.test.ts","i":0,"kernel_ok":true,"native":0.906058,"native_ok":true,"tactic":4732.179216}
+{"file": "tests/browserGuard.test.ts", "i": 5, "kernel": "killed", "ms": 44000.0}
+{"file": "tests/configFile.test.ts", "i": 12, "kernel": "killed", "ms": 44000.0}
+{"file": "tests/configFile.test.ts", "i": 19, "kernel": "killed", "ms": 44000.0}
+{"file": "tests/configFile.test.ts", "i": 25, "kernel": "killed", "ms": 44000.0}
+{"file": "tests/configFile.test.ts", "i": 31, "kernel": "killed", "ms": 43000.0}
+{"file": "tests/configFile.test.ts", "i": 37, "kernel": "killed", "ms": 44000.0}
+{"file": "tests/configFile.test.ts", "i": 43, "kernel": "killed", "ms": 45000.0}
+{"file": "tests/configFile.test.ts", "i": 49, "kernel": "killed", "ms": 44000.0}
+{"file": "tests/configFile.test.ts", "i": 56, "kernel": "killed", "ms": 44000.0}
+{"file": "tests/configFile.test.ts", "i": 62, "kernel": "killed", "ms": 44000.0}
+{"decl":12295.026646,"eval":209.570648,"eval_ok":true,"file":"tests/configurationValues.test.ts","i":1,"kernel_ok":true,"native":11.430645,"native_ok":true,"tactic":12374.89809}
+{"decl":6236.973879,"eval":25.396431,"eval_ok":true,"file":"tests/clientMessageRelay.test.ts","i":0,"kernel_ok":true,"native":0.876824,"native_ok":true,"tactic":6293.408864}
+{"decl":7318.517557,"eval":30.360577,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":5,"kernel_ok":true,"native":0.923131,"native_ok":true,"tactic":7279.794085}
+{"decl":8610.292303,"eval":32.485776,"eval_ok":true,"file":"tests/headerRedaction.test.ts","i":11,"kernel_ok":true,"native":0.898174,"native_ok":true,"tactic":8690.688657}
+{"decl":7072.755054,"eval":30.863506,"eval_ok":true,"file":"tests/retainedChildren.test.ts","i":11,"kernel_ok":true,"native":0.942985,"native_ok":true,"tactic":7027.687567}
+{"decl":9775.672175,"eval":59.416965,"eval_ok":true,"file":"tests/toolNames.test.ts","i":2,"kernel_ok":true,"native":0.929762,"native_ok":true,"tactic":9701.671408}
+{"decl":9699.763581,"eval":33.779736,"eval_ok":true,"file":"tests/toolNames.test.ts","i":8,"kernel_ok":true,"native":0.878808,"native_ok":true,"tactic":9841.552307}
+{"decl":12503.646232,"eval":39.759988,"eval_ok":true,"file":"tests/toolNames.test.ts","i":14,"kernel_ok":true,"native":0.911268,"native_ok":true,"tactic":12663.199896}
+{"decl":10824.528457,"eval":36.330691,"eval_ok":true,"file":"tests/toolNames.test.ts","i":20,"kernel_ok":true,"native":0.842733,"native_ok":true,"tactic":10921.543062}
+{"decl":12512.570457,"eval":41.281416,"eval_ok":true,"file":"tests/toolNames.test.ts","i":28,"kernel_ok":true,"native":0.854854,"native_ok":true,"tactic":12492.517467}
+{"decl":15027.806379,"eval":25.634234,"eval_ok":true,"file":"tests/unauthenticatedWarning.test.ts","i":4,"kernel_ok":true,"native":1.005094,"native_ok":true,"tactic":14027.662973}
+{"decl":15464.459841,"eval":54.709534,"eval_ok":true,"file":"tests/upstreamModernChild.test.ts","i":10,"kernel_ok":true,"native":0.906991,"native_ok":true,"tactic":15206.141828}
+{"decl":31531.887398,"eval":121.394403,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":3,"kernel_ok":true,"native":0.857259,"native_ok":true,"tactic":29488.924486}
+{"decl":8848.007689,"eval":57.548468,"eval_ok":true,"file":"tests/websocketOrigin.test.ts","i":3,"kernel_ok":false,"native":0.916469,"native_ok":true,"tactic":8708.022788}
+{"decl":37935.715722,"eval":249.603714,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":9,"kernel_ok":true,"native":0.921756,"native_ok":true,"tactic":33110.804991}
+{"decl":21159.062004,"eval":55.980378,"eval_ok":true,"file":"tests/combinedModernChild.test.ts","i":22,"kernel_ok":true,"native":0.964118,"native_ok":true,"tactic":19484.160555}
+{"file": "tests/configCli.test.ts", "i": 1, "kernel": "killed", "ms": 44000.0}
+{"file": "tests/configCli.test.ts", "i": 20, "kernel": "killed", "ms": 45000.0}
+{"file": "tests/configCli.test.ts", "i": 30, "kernel": "killed", "ms": 45000.0}
+{"file": "tests/configFile.test.ts", "i": 2, "kernel": "killed", "ms": 44000.0}
