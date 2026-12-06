@@ -426,6 +426,40 @@ fn patch_says_what_a_test_still_needs_on_each_changed_line() {
     // A line no test ran needs only that: what is inside it follows.
     assert_eq!(needs[1]["needs"], serde_json::json!([]), "{json}");
 
+    // Two conditions of one decision that one test would show are named
+    // once, each fact before the test that would show it.
+    project.git(&["checkout", "--", "src/cart.js"]);
+    project.edit(
+        "src/cart.js",
+        "  return Math.round(sum * 100) / 100;",
+        "  if (coupon && coupon.percent > 100) {\n    sum = 0;\n  }\n  return Math.round(sum * 100) / 100;",
+    );
+    project.measure(&[]);
+    let json = project
+        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
+        .json();
+    assert_eq!(json["data"]["needs"][0]["line"], 9, "{json}");
+    let needs = json["data"]["needs"][0]["needs"].as_array().unwrap();
+    let words = needs
+        .iter()
+        .map(|need| need.as_str().unwrap())
+        .collect::<Vec<_>>();
+    let once = words.iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(once.len(), words.len(), "{json}");
+    let tests = words
+        .iter()
+        .position(|need| need.starts_with("needs "))
+        .unwrap();
+    assert!(
+        words[..tests].iter().all(|need| !need.contains("needs ")),
+        "{json}"
+    );
+    assert_eq!(
+        words[tests..],
+        ["needs `coupon` true, `coupon.percent > 100` true, decision true"],
+        "{json}"
+    );
+
     // A change every test runs all of leaves nothing to say.
     project.git(&["checkout", "--", "src/cart.js"]);
     project.edit("src/cart.js", "  let sum = 0;", "  let sum = 0 * 1;");
@@ -438,6 +472,61 @@ fn patch_says_what_a_test_still_needs_on_each_changed_line() {
         .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
         .json();
     assert_eq!(covered["data"]["needs"], serde_json::json!([]), "{covered}");
+}
+
+/// A JVM run counts statements as its lines, so a changed `if` is no line
+/// of its own; a patch still lists what a test needs on it.
+#[test]
+fn a_patch_lists_what_a_changed_jvm_decision_needs() {
+    let maven = std::process::Command::new("mvn")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !maven {
+        return;
+    }
+    let project = Project::empty("patch-needs-jvm");
+    project.write("pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>example</groupId>\n  <artifactId>shipping</artifactId>\n  <version>1.0</version>\n  <properties>\n    <maven.compiler.source>17</maven.compiler.source>\n    <maven.compiler.target>17</maven.compiler.target>\n    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>\n  </properties>\n  <dependencies>\n    <dependency>\n      <groupId>org.junit.jupiter</groupId>\n      <artifactId>junit-jupiter</artifactId>\n      <version>5.10.2</version>\n      <scope>test</scope>\n    </dependency>\n  </dependencies>\n  <build>\n    <plugins>\n      <plugin>\n        <groupId>org.apache.maven.plugins</groupId>\n        <artifactId>maven-surefire-plugin</artifactId>\n        <version>3.2.5</version>\n      </plugin>\n    </plugins>\n  </build>\n</project>\n");
+    project.write(
+        "src/main/java/shop/Shipping.java",
+        "package shop;\n\npublic final class Shipping {\n    public static int cost(int weight, boolean express, boolean member) {\n        int cost = 5 + weight * 2;\n        if (express) {\n            cost *= 2;\n        }\n        return cost;\n    }\n}\n",
+    );
+    project.write("src/test/java/shop/ShippingTest.java", "package shop;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass ShippingTest {\n    @Test\n    void standard() {\n        assertEquals(9, Shipping.cost(2, false, false));\n    }\n\n    @Test\n    void members() {\n        assertEquals(9, Shipping.cost(2, false, true));\n    }\n}\n");
+    project.git(&["init", "-q"]);
+    project.commit("shipping");
+    project.edit(
+        "src/main/java/shop/Shipping.java",
+        "        return cost;",
+        "        if (member && express) {\n            cost -= 3;\n        }\n        return cost;",
+    );
+    project.supercov(&["test"]).succeeds();
+    let json = project
+        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
+        .json();
+    let needs = json["data"]["needs"].as_array().unwrap();
+    let decision = needs
+        .iter()
+        .find(|need| need["source"] == "if (member && express) {")
+        .unwrap_or_else(|| panic!("{json}"));
+    assert_eq!(decision["line"], 9, "{json}");
+    assert_eq!(decision["state"], "part", "{json}");
+    // The JVM reports the decision never true once per condition: said once.
+    assert_eq!(
+        decision["needs"],
+        serde_json::json!([
+            "decision never true",
+            "`member` was seen both ways but never deciding the result alone",
+            "`express` was never true",
+            "needs `member` true, `express` true, decision true"
+        ]),
+        "{json}"
+    );
+    assert!(
+        needs
+            .iter()
+            .any(|need| need["source"] == "cost -= 3;" && need["state"] == "missing"),
+        "{json}"
+    );
 }
 
 /// A line whose only gap is code outside measurement needs no test, so a
