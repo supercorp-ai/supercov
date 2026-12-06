@@ -2097,13 +2097,22 @@ fn instrument_source(
     // stack traces show the user's real path and line numbers instead
     // of instrumented workspace positions -- Supercov stays invisible
     // in errors. Without this the map was generated and then dropped.
-    let code = inline_instrumentation_map(
-        &output.code,
-        output.map.as_ref(),
-        &project.root.join(file),
-        &source,
-    )
-    .expect("the instrumenter gives every file a whole source map");
+    // Diagnostic only (Speed): what the build pays for, one part at a time.
+    let variant = std::env::var("SUPERCOV_DIAG_BUILD_VARIANT").unwrap_or_default();
+    if variant == "comments" {
+        output.code = diag_comment_probes(&output.code);
+    }
+    let code = match variant.as_str() {
+        "noinstr" => source.clone(),
+        "nomaps" => format!("{}\n", output.code),
+        _ => inline_instrumentation_map(
+            &output.code,
+            output.map.as_ref(),
+            &project.root.join(file),
+            &source,
+        )
+        .expect("the instrumenter gives every file a whole source map"),
+    };
     write_authored(workspace, file, &source)?;
     atomic_write(&path, code.as_bytes())?;
     Ok(InstrumentedSource::Measured(Box::new(output)))
@@ -2350,6 +2359,94 @@ const RUNTIME_DECLARATIONS_HEAD: &str = concat!(
     "export declare function resumeV2<T>(file: unknown, value: T): T;\n",
     "export declare function strongSlot(file: string): { a: number; h(): void };\n",
 );
+
+/// Diagnostic only (Speed): every statement made of Supercov's names alone
+/// (a probe, an outcome call, a frame's reset) written as a comment of the
+/// same length: the same bytes for the bundler, none of its syntax.
+fn diag_comment_probes(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut out = code.as_bytes().to_vec();
+    let allowed = |segment: &str| {
+        let mut ours = false;
+        let mut index = 0;
+        let chars = segment.as_bytes();
+        while index < chars.len() {
+            let c = chars[index];
+            if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+                let start = index;
+                while index < chars.len()
+                    && (chars[index].is_ascii_alphanumeric()
+                        || chars[index] == b'_'
+                        || chars[index] == b'$')
+                {
+                    index += 1;
+                }
+                let word = &segment[start..index];
+                let after_dot = start > 0 && chars[start - 1] == b'.';
+                if word.starts_with("__sc") || word.starts_with("_sc") {
+                    ours = true;
+                } else if !(after_dot && word == "e") {
+                    return false;
+                }
+                continue;
+            }
+            if !(c.is_ascii_digit() || b",()[]=|&!+*. ".contains(&c)) {
+                return false;
+            }
+            index += 1;
+        }
+        ours
+    };
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let c = bytes[index];
+        if c == b';' || c == b'{' || c == b'}' || c == b'\n' {
+            if c == b';' && index > start {
+                let segment = &code[start..index];
+                let trimmed = segment.trim_start();
+                let at = start + (segment.len() - trimmed.len());
+                let length = index + 1 - at;
+                let boundary = code[..at]
+                    .trim_end()
+                    .bytes()
+                    .last()
+                    .is_none_or(|before| b";{}".contains(&before));
+                let balanced = |open: char, close: char| {
+                    let mut depth = 0i32;
+                    for c in trimmed.chars() {
+                        if c == open {
+                            depth += 1;
+                        } else if c == close {
+                            depth -= 1;
+                            if depth < 0 {
+                                return false;
+                            }
+                        }
+                    }
+                    depth == 0
+                };
+                if length >= 4
+                    && boundary
+                    && balanced('(', ')')
+                    && balanced('[', ']')
+                    && allowed(trimmed)
+                {
+                    out[at] = b'/';
+                    out[at + 1] = b'*';
+                    for byte in &mut out[at + 2..index - 1] {
+                        *byte = b' ';
+                    }
+                    out[index - 1] = b'*';
+                    out[index] = b'/';
+                }
+            }
+            start = index + 1;
+        }
+        index += 1;
+    }
+    String::from_utf8(out).expect("only ASCII bytes were replaced")
+}
 
 #[cfg(test)]
 mod tests {
