@@ -5915,6 +5915,11 @@ fn instrument_candidate_with_binding(
     // since keep it.
     set_registration_key(ast, &mut parsed.program, &probe_file_v2, &probe_table.key)
         .expect("the module holds the registration it was given");
+    if std::env::var_os("SUPERCOV_DIAG_COMPACT").is_some() {
+        let mut keyed = registration.clone();
+        keyed["key"] = serde_json::json!(probe_table.key);
+        diag_registration_as_string(ast, &mut parsed.program, &probe_file_v2, &keyed.to_string());
+    }
     // The first helper stays whatever the file calls: the loaders the
     // JavaScript frontend adds find the declarations by it.
     prune_unused_runtime_helpers(
@@ -6501,7 +6506,7 @@ struct StatementProbeTransformer<'a> {
 
 impl<'a> StatementProbeTransformer<'a> {
     fn probe(&self, target: &PointTarget) -> Statement<'a> {
-        if self.loop_depth > 0 {
+        if self.loop_depth > 0 && std::env::var_os("SUPERCOV_DIAG_COMPACT").is_none() {
             probe_v2_hit(
                 self.ast,
                 &self.coverage_hit_v2,
@@ -9815,8 +9820,9 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         let forced = [shape.forced_vector(false), shape.forced_vector(true)];
         // Both outcomes forced: one condition, whose value is the outcome.
         // Nothing reads its value, and the frame only where the caller does.
-        let keeps_values = reads == DecisionReads::Values || forced.contains(&None);
-        let frame = if keeps_values || reads == DecisionReads::Frame {
+        let keeps_values_real = reads == DecisionReads::Values || forced.contains(&None);
+        let keeps_values = keeps_values_real && std::env::var_os("SUPERCOV_DIAG_COMPACT").is_none();
+        let frame = if keeps_values_real || reads == DecisionReads::Frame {
             self.scratch_for("_scF", plan.inline_frame)
         } else {
             String::new()
@@ -17814,5 +17820,38 @@ export function shapes(n: number): unknown {
         for text in ["1 as T", "x.f()", "(x.a, f())"] {
             assert!(!wrappable(text), "{text} is not recorded");
         }
+    }
+}
+
+/// Diagnostic only (Speed): the registration object written as one JSON
+/// string, which the runtime parses.
+fn diag_registration_as_string<'a>(
+    ast: AstBuilder<'a>,
+    program: &mut Program<'a>,
+    probe_file: &str,
+    json: &str,
+) {
+    for statement in program.body.iter_mut() {
+        let Statement::VariableDeclaration(declaration) = statement else {
+            continue;
+        };
+        let Some(declarator) = declaration.declarations.first_mut() else {
+            continue;
+        };
+        if declarator
+            .id
+            .get_binding_identifier()
+            .is_none_or(|binding| binding.name != probe_file)
+        {
+            continue;
+        }
+        let Some(Expression::CallExpression(call)) = declarator.init.as_mut() else {
+            continue;
+        };
+        if let Some(argument) = call.arguments.first_mut() {
+            *argument =
+                Argument::from(ast.expression_string_literal(Span::default(), ast.str(json), None));
+        }
+        return;
     }
 }

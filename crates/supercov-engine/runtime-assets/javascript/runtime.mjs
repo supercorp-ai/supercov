@@ -2554,6 +2554,8 @@ function probeDecisionName(file, place) {
 }
 function registerProbeV2(definition) {
   var _a8, _b;
+  if (typeof definition === "string")
+    definition = JSON.parse(definition);
   const pointCount = definition.points;
   const file = {
     key: definition.key,

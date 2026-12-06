@@ -31,6 +31,8 @@ const binaries = (process.env.SUPERCOV_BINARIES ?? '')
     return { name, path: resolve(path) };
   });
 assert.ok(binaries.length > 0, 'SUPERCOV_BINARIES names no binary');
+// Diagnostic branch only: compact probe text (build size; evidence not exact).
+process.env.SUPERCOV_DIAG_COMPACT = '1';
 const rounds = Number(process.env.SPEED_ROUNDS ?? 3);
 const repeat = Number(process.env.SPEED_REPEAT ?? 10);
 const output =
