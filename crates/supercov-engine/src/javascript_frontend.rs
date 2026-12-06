@@ -52,6 +52,7 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "jest.config.mjs",
     "jestReporter.mjs",
     "jestRuntime.cjs",
+    "jestTransform.cjs",
     "launchSupervisor.mjs",
     "mocha.mjs",
     "nodeAssert.mjs",
