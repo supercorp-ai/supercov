@@ -69,7 +69,7 @@ node_run() { # <dir> <tests from> <log>
   cp "$repo/tsconfig.json" "$1/" 2>/dev/null || true
   local have=""; for t in $files; do [ -f "$1/$t" ] && have="$have $t"; done
   (cd "$1" && SG_CLASSIFY_LOG="$3" NODE_OPTIONS="--import $here/classify/preload.mjs" \
-     timeout 1800 node --import tsx --test --test-concurrency=1 --test-timeout=120000 --test-reporter=dot $have > /dev/null 2>&1 || true)
+     timeout 1800 node --import tsx --test --test-concurrency=1 --test-timeout=120000 --experimental-test-module-mocks --test-reporter=dot $have > /dev/null 2>&1 || true)
 }
 node_run "$work/c" "$repo" "$work/node-pinned.jsonl"
 mkdir -p "$work/own"; git -C "$repo" archive "$c" tests | tar -x -C "$work/own" 2>/dev/null || true
@@ -86,7 +86,7 @@ screen = {(r['file'], r.get('i')): r for r in rows(f'{w}/screen-c.jsonl')}
 kern = {(r['file'], r['i']): r for r in rows(f'{w}/kernel.jsonl')}
 def node(f):
     d = {}
-    for r in rows(f + '.done.jsonl'): d[(r['file'], r['test'], r['n'])] = r
+    for r in rows(f.replace('.jsonl', '.done.jsonl')): d[(r['file'], r['test'], r['n'])] = r
     return d
 pinned, own = node(f'{w}/node-pinned.jsonl'), node(f'{w}/node-own.jsonl')
 per = []
