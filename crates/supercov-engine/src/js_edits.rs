@@ -844,23 +844,14 @@ pub(crate) fn lay_out(
         {
             header.terminate(end);
         }
-        // After the author's last text, comments included. A line comment
-        // that runs to the end of the file would take the call into it.
-        let at = program.span.end;
-        let mut pieces = Vec::with_capacity(2);
-        if program
-            .comments
-            .last()
-            .is_some_and(|comment| comment.is_line() && comment.span.end == at)
-        {
-            pieces.push(Piece::Inserted("\n".into()));
-        }
-        pieces.push(Piece::Statement(
+        // After the author's last text, comments included; `finish` starts
+        // it on a line of its own after a line comment that ends the file.
+        let mut trailer = Edits::new(Stage::Trailer);
+        trailer.statement(
+            program.span.end,
             crate::js_reconcile::print_statement(last)
                 .ok_or("a trailer the printer does not know")?,
-        ));
-        let mut trailer = Edits::new(Stage::Trailer);
-        trailer.statement_pieces(at, pieces);
+        );
         plan.list.add(trailer);
     }
     plan.list.add(header);
@@ -943,7 +934,7 @@ mod tests {
             .next()
             .unwrap();
         for (source, expected) in [
-            ("x();\n// end", "x();\n// end\nf.loaded();"),
+            ("x();\n// end", "x();\n// end\n f.loaded();"),
             ("x();\n// end\n", "x();\n// end\n f.loaded();"),
             ("x(); /* end */", "x(); /* end */f.loaded();"),
         ] {
