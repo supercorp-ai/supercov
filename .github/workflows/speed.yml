@@ -184,7 +184,12 @@ jobs:
           SPEED_OUTPUT: ${{ runner.temp }}/speed
           SPEED_DIAGNOSE: ${{ matrix.diagnose }}
           SPEED_ANSWERS: ${{ matrix.answers }}
+          # The app's JavaScript files, and which of them the code generator
+          # printed (a binary that reports them): counted in the next step.
+          SUPERCOV_RECONCILE_REPORT_FILE: ${{ runner.temp }}/reconcile-report.tsv
         run: node scripts/speed-benchmark.mjs
+      - if: ${{ !cancelled() }}
+        run: node scripts/reconcile-report.mjs "$RUNNER_TEMP/reconcile-report.tsv" "Speed ${{ matrix.label }}"
       - if: always()
         uses: actions/upload-artifact@v4
         with:

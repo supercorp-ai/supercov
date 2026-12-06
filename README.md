@@ -18,6 +18,12 @@ Supported languages: [JavaScript](https://supercov.com/docs/javascript) · [Type
 
 In Claude Code, Codex and Gemini CLI you can also [install it as a plugin](#give-supercov-a-job).
 
+**On pull requests:** one GitHub Actions step runs your tests and comments with each changed line a test still needs, and what it needs: a line no test ran, a branch never taken, a condition that never decided. No account or token. [More](#comment-on-pull-requests).
+
+```yaml
+- uses: supercorp-ai/supercov@v4
+```
+
 Supported by [Supercorp](https://supercorp.ai).
 
 [Agent workflow](https://supercov.com/docs/agent-loop): ask your coding agent
@@ -375,8 +381,11 @@ Collections accept `--limit` and `--offset` and print a copyable next-page comma
 
 ## Comment on pull requests
 
-In GitHub Actions, one step runs your tests and tells the pull request which
-changed lines no test ran:
+In GitHub Actions, one step runs your tests and tells the pull request what a
+test still needs on each changed line: a line no test ran, a branch never
+taken, a condition that never decided the result. Each is a checklist item
+linked to the line, written so a person or a coding agent can write the test
+from it:
 
 ```yaml
 permissions:
@@ -387,12 +396,13 @@ steps:
   - uses: actions/checkout@v6
   - run: npm ci
   - uses: supercorp-ai/supercov@v4
-    with:
-      command: npm test
 ```
 
-It works with every supported language, keeps one comment up to date, marks the
-lines in the diff, and can fail the job below a floor (`min-changed-lines: 90`).
+Without `command` it measures what `supercov test` finds: the `package.json`
+test script, `cargo test`, `go test ./...`, Maven, Gradle, pytest, RSpec, Rails
+or Rake. It works with every supported language, keeps one comment up to date,
+marks the lines in the diff, and can fail the job below a floor
+(`min-changed-lines: 90`).
 No account, no upload token and no server: the report never leaves the runner.
 See [Comment on a pull request](docs/cli.md#comment-on-a-pull-request).
 

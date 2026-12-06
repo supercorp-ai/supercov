@@ -12,7 +12,8 @@ npx supercov --help
 
 | Goal | Command |
 | --- | --- |
-| Measure a suite | `npx supercov -- <test command>` |
+| Measure the project's tests | `npx supercov test` |
+| Measure a suite you name | `npx supercov -- <test command>` |
 | List recent runs | `npx supercov runs` |
 | Read the newest run | `npx supercov runs latest` |
 | Find useful gaps | `npx supercov runs latest gaps` |
@@ -123,6 +124,36 @@ npx supercov -- cargo nextest run
 
 Use the complete command you rely on before merging or deploying. A coverage run
 preserves the wrapped command's exit status, so it can remain a CI gate.
+
+### Let Supercov find the command
+
+```sh supercov
+npx supercov test
+npx supercov test --plan               # print the command, measure nothing
+npx supercov test -- --runInBand       # words after -- go to the tests
+```
+
+`supercov test` reads the test command from the files in the current
+directory and says which it chose and why:
+
+| Found | Measures |
+| --- | --- |
+| A `test` script in `package.json` | `npm test`, `pnpm test`, `yarn test` or `bun run test`, as the `packageManager` field or the lockfile says |
+| `Cargo.toml` | `cargo test`; `cargo test --workspace` for a package that is also a workspace without `default-members` |
+| `go.mod` | `go test ./...` |
+| `pom.xml` | `./mvnw test`, or `mvn test` without the wrapper |
+| `build.gradle`, `settings.gradle` (or `.kts`) | `./gradlew test`, or `gradle test` without the wrapper |
+| pytest's settings (`pytest.ini`, `conftest.py`, `[tool.pytest...]`, `[tool:pytest]`, tox's `[pytest]`) or pytest in a requirement | `pytest`; `uv run pytest` with `uv.lock`, `poetry run pytest` with `poetry.lock` |
+| `test*.py` files or a `test` package, no pytest | `python -m unittest` |
+| A Gemfile, gemspec or Rakefile, with `spec/` or `.rspec` | `bundle exec rspec`, or `rspec` without a Gemfile |
+| ... with `test/` | `bin/rails test`, or `bundle exec rake test` |
+
+npm's own placeholder script (`echo "Error: no test specified"`) is not a
+suite. Where two languages each name a command, or a language's files leave its
+runner open (Maven and Gradle, `spec/` and `test/`, a Django `manage.py`
+without pytest), it measures nothing and lists what it found: give the command
+with `supercov -- <test command>`. `--exact-attribution` goes before it:
+`supercov --exact-attribution test`.
 
 Some launchers drop the `--` before Supercov sees it: Bun when it runs the
 script (`[run] bun = true`, `bun --bun run`, `bun run supercov`), Yarn 1's
@@ -675,8 +706,26 @@ and `--json` gives `result: "error"` with the reasons: a gate over a failed
 suite cannot pass. A run whose source has changed since is refused, because
 its lines no longer map onto the checkout.
 
+Then it says what a test still needs on each changed line, as `file` says it:
+a line no test ran, and a line a test ran without all of it, with the branch
+outcomes, conditions and functions no test reached there:
+
+```
+What a test still needs on the changed lines:
+  src/cart.js:13  partly run   if (express || sum < 40) {
+      decision never true
+  src/cart.js:14  not run      return express ? 16 : 5;
+```
+
+A line no test ran is listed alone: what is inside it follows from running it.
+Each shows the changed line as the checkout has it. `--json` gives the same as
+`needs`: each with `file`, `line`, `state` (`missing` or `part`), `source` and
+the `needs` sentences. A line whose only
+gap is one Supercov cannot measure needs no test, so is not listed.
+
 `--kind`, `--runner`, `--tag`, `--title` and `--test-file` ask whether some of
-the tests reach the change: the E2E tests, or the tests of one file.
+the tests reach the change: the E2E tests, or the tests of one file. The needs
+are read under the same filter.
 
 `--annotate github` prints workflow-command annotations on stdout, combining
 adjacent misses into one range and capping the total (`--max-annotations`). It
@@ -701,25 +750,30 @@ jobs:
       - uses: actions/checkout@v6
       - run: npm ci
       - uses: supercorp-ai/supercov@v4
-        with:
-          command: npm test
 ```
 
 `command` is the test command in any supported language: `pytest`,
-`cargo test`, `go test ./...`, `bundle exec rspec`, `mvn test`. The step takes
+`cargo test`, `go test ./...`, `bundle exec rspec`, `mvn test`. Left out, it is
+the one [`supercov test`](#let-supercov-find-the-command) finds in the working
+directory; where it finds none, or more than one, the step fails and names
+them. The step takes
 the place of the one that ran the tests, and fails when they fail. It needs no
 account and no server: the comment is written with the workflow's own token,
 and everything else stays on the runner.
 
-The comment gives the coverage of the changed lines, the run's line, branch and
-MC/DC coverage, and each changed file with the lines no test ran, linked to the
-commit. A later push rewrites the same comment. The job summary holds the same
+The comment says how many changed lines need a test, then lists each as a
+checklist item linked to the line at the commit: a line no test ran, or a line
+a test ran without all of it, with what is left there in the words of
+[`patch`](#check-the-lines-a-change-touches) (a branch never taken, a
+condition that never decided). Under them is the run's line, branch and MC/DC
+coverage. The diff marks the same lines: "Not covered" for lines no test ran,
+"Partly tested" with what is left. A later push rewrites the same comment. The job summary holds the same
 report, which is what a pull request from a fork gets: its token cannot write a
 comment.
 
 | Input | Default | |
 | --- | --- | --- |
-| `command` | required | The test command. One command; put several in a script. |
+| `command` | what `supercov test` finds | The test command. One command; put several in a script. |
 | `working-directory` | `.` | Where to run it. |
 | `min-changed-lines` | none | Fail below this percentage of changed lines covered. |
 | `min-lines`, `min-branches`, `min-mcdc` | none | Fail below this percentage for the whole run. |

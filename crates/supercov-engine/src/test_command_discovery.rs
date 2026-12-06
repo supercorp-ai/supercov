@@ -1,0 +1,301 @@
+//! The test command a project runs, read from the files in its directory, for
+//! `supercov test`: the command someone would type there to run every test.
+//!
+//! Each language has one way to say it, checked in this directory alone (a
+//! parent's or child's files belong to another project). Where two languages
+//! each have one, which is this project's suite is not something the files
+//! say, so none is chosen and both are named.
+
+use std::fs;
+use std::path::Path;
+
+/// A command found, and what in the directory says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub command: Vec<String>,
+    /// The files that decided it, for the line that says what was chosen.
+    pub because: String,
+    /// npm passes words after `npm test` to itself unless a `--` comes first.
+    separate_extra: bool,
+}
+
+impl Found {
+    /// The command with words to pass on to the tests.
+    pub fn with(&self, extra: &[String]) -> Vec<String> {
+        let mut command = self.command.clone();
+        if self.separate_extra && !extra.is_empty() {
+            command.push("--".into());
+        }
+        command.extend(extra.iter().cloned());
+        command
+    }
+}
+
+/// Why no command was chosen: nothing here says how the tests run when
+/// both are empty, otherwise every command and doubt found, none of which
+/// can be the answer alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotFound {
+    pub commands: Vec<Found>,
+    /// A language whose files are here without saying which runner it uses.
+    pub doubts: Vec<String>,
+}
+
+/// What `npm init` writes as the test script: a placeholder, not a suite.
+const NPM_PLACEHOLDER: &str = "no test specified";
+
+#[cfg(windows)]
+const MAVEN_WRAPPER: &str = "mvnw.cmd";
+#[cfg(not(windows))]
+const MAVEN_WRAPPER: &str = "./mvnw";
+#[cfg(windows)]
+const GRADLE_WRAPPER: &str = "gradlew.bat";
+#[cfg(not(windows))]
+const GRADLE_WRAPPER: &str = "./gradlew";
+
+pub fn discover(root: &Path) -> Result<Found, NotFound> {
+    let mut commands = Vec::new();
+    let mut doubts = Vec::new();
+    for answer in [javascript, rust, go, java, python, ruby]
+        .into_iter()
+        .filter_map(|language| language(root))
+    {
+        match answer {
+            Ok(command) => commands.push(command),
+            Err(doubt) => doubts.push(doubt),
+        }
+    }
+    if commands.len() == 1 && doubts.is_empty() {
+        return Ok(commands.remove(0));
+    }
+    Err(NotFound { commands, doubts })
+}
+
+fn read(root: &Path, file: &str) -> Option<String> {
+    fs::read_to_string(root.join(file)).ok()
+}
+
+fn exists(root: &Path, file: &str) -> bool {
+    root.join(file).exists()
+}
+
+fn words(command: &[&str]) -> Vec<String> {
+    command.iter().map(|word| (*word).to_owned()).collect()
+}
+
+fn found(command: &[&str], because: String) -> Option<Result<Found, String>> {
+    Some(Ok(Found {
+        command: words(command),
+        because,
+        separate_extra: false,
+    }))
+}
+
+fn javascript(root: &Path) -> Option<Result<Found, String>> {
+    let manifest: serde_json::Value = serde_json::from_str(&read(root, "package.json")?).ok()?;
+    let script = manifest.pointer("/scripts/test")?.as_str()?;
+    if script.contains(NPM_PLACEHOLDER) {
+        return None;
+    }
+    // The package manager the project says it uses, or the one whose lockfile
+    // it keeps; npm where neither says.
+    let declared = manifest
+        .get("packageManager")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| value.split('@').next())
+        .filter(|name| matches!(*name, "npm" | "pnpm" | "yarn" | "bun"))
+        .map(|name| (name, "the packageManager field".to_owned()));
+    let locked = || {
+        [
+            ("bun", "bun.lock"),
+            ("bun", "bun.lockb"),
+            ("pnpm", "pnpm-lock.yaml"),
+            ("yarn", "yarn.lock"),
+            ("npm", "package-lock.json"),
+        ]
+        .into_iter()
+        .find(|(_, lockfile)| exists(root, lockfile))
+        .map(|(name, lockfile)| (name, lockfile.to_owned()))
+    };
+    let (manager, how) = declared
+        .or_else(locked)
+        .unwrap_or(("npm", "no lockfile".to_owned()));
+    // `bun test` is Bun's own runner, not the package's script.
+    let command = match manager {
+        "bun" => words(&["bun", "run", "test"]),
+        other => words(&[other, "test"]),
+    };
+    Some(Ok(Found {
+        command,
+        because: format!("the test script in package.json, run with {manager} ({how})"),
+        separate_extra: manager == "npm",
+    }))
+}
+
+fn rust(root: &Path) -> Option<Result<Found, String>> {
+    let manifest: toml::Table = read(root, "Cargo.toml")?.parse().ok()?;
+    // A package that is also a workspace tests itself alone unless asked for
+    // its members too; `default-members` says the workspace chose for itself.
+    let workspace = manifest.get("workspace").and_then(toml::Value::as_table);
+    let every_member = manifest.contains_key("package")
+        && workspace.is_some_and(|workspace| !workspace.contains_key("default-members"));
+    if every_member {
+        return found(
+            &["cargo", "test", "--workspace"],
+            "Cargo.toml, a package that is also a workspace".into(),
+        );
+    }
+    found(&["cargo", "test"], "Cargo.toml".into())
+}
+
+fn go(root: &Path) -> Option<Result<Found, String>> {
+    exists(root, "go.mod").then_some(())?;
+    found(&["go", "test", "./..."], "go.mod".into())
+}
+
+fn java(root: &Path) -> Option<Result<Found, String>> {
+    let maven = exists(root, "pom.xml");
+    let gradle = [
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    ]
+    .into_iter()
+    .find(|file| exists(root, file));
+    match (maven, gradle) {
+        (true, Some(file)) => Some(Err(format!(
+            "pom.xml and {file} are both here, so Maven and Gradle could each be the build"
+        ))),
+        (true, None) if exists(root, MAVEN_WRAPPER) => found(
+            &[MAVEN_WRAPPER, "test"],
+            "pom.xml and the Maven wrapper".into(),
+        ),
+        (true, None) => found(&["mvn", "test"], "pom.xml".into()),
+        (false, Some(file)) if exists(root, GRADLE_WRAPPER) => found(
+            &[GRADLE_WRAPPER, "test"],
+            format!("{file} and the Gradle wrapper"),
+        ),
+        (false, Some(file)) => found(&["gradle", "test"], file.into()),
+        (false, None) => None,
+    }
+}
+
+/// A requirement naming pytest itself: `pytest`, `pytest>=8`, `pytest[psutil]`,
+/// not `pytest-cov`.
+fn names_pytest(requirement: &str) -> bool {
+    let name = requirement
+        .trim_start()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
+        .next()
+        .unwrap_or_default();
+    name.eq_ignore_ascii_case("pytest")
+}
+
+/// Whether a parsed pyproject.toml mentions pytest anywhere: its settings,
+/// or a dependency in any of the places the build tools keep them.
+fn toml_mentions_pytest(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::String(text) => names_pytest(text),
+        toml::Value::Array(items) => items.iter().any(toml_mentions_pytest),
+        toml::Value::Table(table) => table
+            .iter()
+            .any(|(key, value)| names_pytest(key) || toml_mentions_pytest(value)),
+        _ => false,
+    }
+}
+
+fn python(root: &Path) -> Option<Result<Found, String>> {
+    let pyproject = read(root, "pyproject.toml")
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .map(toml::Value::Table);
+    let in_settings = |file: &str, section: &str| {
+        read(root, file).is_some_and(|text| text.lines().any(|line| line.trim() == section))
+    };
+    let requirement_files = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name.starts_with("requirements") && name.ends_with(".txt")) || name == "Pipfile"
+        })
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .collect::<Vec<_>>();
+    let pytest = exists(root, "pytest.ini")
+        || exists(root, "conftest.py")
+        || in_settings("setup.cfg", "[tool:pytest]")
+        || in_settings("tox.ini", "[pytest]")
+        || pyproject.as_ref().is_some_and(toml_mentions_pytest)
+        || requirement_files
+            .iter()
+            .any(|text| text.lines().any(names_pytest));
+    if pytest {
+        // A project uv or Poetry manages runs its tools in the environment
+        // they keep.
+        let (prefix, how): (&[&str], &str) = if exists(root, "uv.lock") {
+            (&["uv", "run"], ", run with uv (uv.lock)")
+        } else if exists(root, "poetry.lock") {
+            (&["poetry", "run"], ", run with Poetry (poetry.lock)")
+        } else {
+            (&[], "")
+        };
+        let command = [prefix, &["pytest"]].concat();
+        return found(&command, format!("pytest's settings or requirement{how}"));
+    }
+    if exists(root, "manage.py") {
+        return Some(Err(
+            "manage.py is here: a Django project, whose tests need its settings".into(),
+        ));
+    }
+    // unittest finds test*.py here, and in the test packages below.
+    let unittest = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("test")
+                && (name.ends_with(".py") || entry.path().join("__init__.py").exists())
+        });
+    if unittest {
+        return found(
+            &["python", "-m", "unittest"],
+            "test files and no pytest".into(),
+        );
+    }
+    None
+}
+
+fn ruby(root: &Path) -> Option<Result<Found, String>> {
+    // `spec/` and `test/` are common in other languages' projects too.
+    let gemspec = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().ends_with(".gemspec"));
+    (exists(root, "Gemfile") || gemspec || exists(root, "Rakefile")).then_some(())?;
+    let bundled = exists(root, "Gemfile");
+    let rspec = exists(root, ".rspec") || exists(root, "spec");
+    let minitest = exists(root, "test");
+    let run = |command: &[&'static str]| -> Vec<&'static str> {
+        if bundled {
+            [&["bundle", "exec"], command].concat()
+        } else {
+            command.to_vec()
+        }
+    };
+    match (rspec, minitest) {
+        (true, true) => Some(Err(
+            "spec/ and test/ are both here, so RSpec and Minitest could each be the suite".into(),
+        )),
+        (true, false) => found(&run(&["rspec"]), "spec/ or .rspec".into()),
+        (false, true) if exists(root, "bin/rails") => {
+            found(&["bin/rails", "test"], "test/ and bin/rails".into())
+        }
+        (false, true) if exists(root, "Rakefile") => {
+            found(&run(&["rake", "test"]), "test/ and a Rakefile".into())
+        }
+        _ => None,
+    }
+}

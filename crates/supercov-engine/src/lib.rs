@@ -55,6 +55,7 @@ pub mod js_compiled_equivalence;
 pub mod js_instrumenter;
 mod js_mutant_links;
 mod js_mutants;
+mod js_reconcile;
 mod js_regex_mutants;
 mod js_schemata;
 mod js_static_mutants;
@@ -139,6 +140,7 @@ pub mod strong_reach;
 pub mod strong_tiers;
 pub mod strong_verdicts;
 pub mod support_reach;
+pub mod test_command_discovery;
 #[cfg(test)]
 mod test_directory;
 pub mod test_kind;

@@ -52,6 +52,7 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "jest.config.mjs",
     "jestReporter.mjs",
     "jestRuntime.cjs",
+    "jestTransform.cjs",
     "launchSupervisor.mjs",
     "mocha.mjs",
     "nodeAssert.mjs",
@@ -1221,15 +1222,20 @@ fn compact_runtime(runtime_source: &str) -> String {
 /// <global>.mcdcBegin`, or, in TypeScript, `<name>: typeof import("…")
 /// .mcdcBegin = <global>.mcdcBegin`. With `typed` false, only the first.
 fn helper_declaration(code: &str, name: &str, global: &str, typed: bool) -> Option<usize> {
-    let value = format!("= {global}.mcdcBegin");
+    // Spaced as the code generator prints it or as the copy of the author's
+    // text inserts it, on one line: `h = g.mcdcBegin` or `h=g.mcdcBegin`.
+    let value = format!("={global}.mcdcBegin");
+    let unspaced = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
     let mut from = 0;
     while let Some(found) = code[from..].find(name) {
         let at = from + found;
         let rest = &code[at + name.len()..];
-        let declared = rest.split([',', ';', '\n']).next().unwrap_or_default();
-        if declared.trim() == value
-            || (typed && declared.starts_with(": ") && declared.trim_end().ends_with(&value))
-        {
+        let declared = unspaced(rest.split([',', ';', '\n']).next().unwrap_or_default());
+        if declared == value || (typed && declared.starts_with(':') && declared.ends_with(&value)) {
             return Some(at);
         }
         from = at + name.len();
@@ -1330,11 +1336,24 @@ fn is_es_module(path: &Path, code: &str) -> bool {
     match path.extension().and_then(|value| value.to_str()) {
         Some("mjs" | "mts") => true,
         Some("cjs" | "cts") => false,
-        // The code as the instrumenter printed it, which spaces every
-        // `import` and `export` the same way.
-        _ => code.lines().any(|line| {
+        // A statement that starts with an `import` or `export` declaration,
+        // at a line's start or after Supercov's statements inserted before
+        // the author's first (`var h=g.mcdcBegin;import{one}from"./one"`),
+        // spaced as the author wrote it or not. `import(` and `import.meta`
+        // are expressions.
+        _ => code.lines().flat_map(|line| line.split(';')).any(|line| {
             let line = line.trim_start();
-            line.starts_with("import ") || line.starts_with("export ")
+            ["import", "export"].iter().any(|keyword| {
+                line.strip_prefix(keyword).is_some_and(|rest| {
+                    rest.chars().next().is_some_and(|next| {
+                        !(next.is_alphanumeric()
+                            || next == '_'
+                            || next == '$'
+                            || next == '('
+                            || next == '.')
+                    })
+                })
+            })
         }),
     }
 }
@@ -2684,6 +2703,33 @@ mod tests {
         assert_eq!(untouched.code, before);
     }
 
+    /// Module syntax at a line's start, spaced or not, makes a module; an
+    /// `import(...)` call or `import.meta` does not.
+    #[test]
+    fn a_module_is_told_by_its_declarations_however_spaced() {
+        let path = Path::new("src/a.js");
+        for module in [
+            "import x from 'y';\n",
+            "import{h as h1}from\"r\";const a = 1;\n",
+            "  export const a = 1;\n",
+            "export{a};\n",
+            "import\"./side.js\";\n",
+            "export*from\"./b.js\";\n",
+            "var h_1=globalThis.__supercovRuntime.mcdcBegin;import{one}from\"./one.mjs\"\n",
+        ] {
+            assert!(is_es_module(path, module), "{module}");
+        }
+        for script in [
+            "import('./lazy.js');\n",
+            "const url = import.meta.url;\n",
+            "importer();\nexported = 1;\n",
+        ] {
+            assert!(!is_es_module(path, script), "{script}");
+        }
+        assert!(is_es_module(Path::new("a.mjs"), ""));
+        assert!(!is_es_module(Path::new("a.cjs"), "export const a = 1;"));
+    }
+
     // A TypeScript file's helpers are declared with their types.
     #[test]
     fn a_helper_declaration_is_found_with_or_without_its_type() {
@@ -2691,6 +2737,15 @@ mod tests {
         let untyped =
             "var x = 1;\nvar h_1 = globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin, c_1 = 2;";
         assert_eq!(helper_declaration(untyped, "h_1", global, false), Some(15));
+        // As the copy of the author's text inserts it: on one line, unspaced.
+        let inserted =
+            "var h_1=globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin,c_1=2;const a = 1;";
+        assert_eq!(helper_declaration(inserted, "h_1", global, false), Some(4));
+        let typed_inserted = "var h_1:typeof import(\"./r.mjs\").mcdcBegin=globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin;";
+        assert_eq!(
+            helper_declaration(typed_inserted, "h_1", global, true),
+            Some(4)
+        );
         let typed = "var h_1: typeof import(\"./r.mjs\").mcdcBegin = globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin, c_1 = 2;";
         assert_eq!(helper_declaration(typed, "h_1", global, true), Some(4));
         assert_eq!(helper_declaration(typed, "h_1", global, false), None);
@@ -3969,7 +4024,11 @@ mod tests {
             "app/checked.mjs",
             "web/lib/util.mjs",
         ] {
-            assert!(shared(file), "{file}");
+            assert!(
+                shared(file),
+                "{file}\n{}",
+                fs::read_to_string(workspace.join(file)).unwrap()
+            );
         }
         for file in [
             "app/legacy.cjs",

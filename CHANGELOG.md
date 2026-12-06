@@ -1,5 +1,81 @@
 # Changelog
 
+## 4.34.0
+
+**Added**
+
+- `runs <id> patch` says what a test still needs on each changed line, as
+  `file` says it: a line no test ran, and a line a test ran without all of
+  it, with the branch outcomes, conditions and functions no test reached.
+  `--json` gives them as `needs`, under the same test filter.
+- `supercov test` finds the project's test command and measures it: a
+  `package.json` test script (with npm, pnpm, yarn or bun, as the project
+  says), `cargo test`, `go test ./...`, Maven, Gradle, pytest (through uv or
+  Poetry where they keep the environment), `python -m unittest`, RSpec, Rails
+  or Rake. It says which it chose and why; `--plan` prints it and measures
+  nothing. Where two languages each name a command, or a language's files
+  leave its runner open, it chooses none and lists them. `supercov mutants`
+  with no run and no command measures what it finds.
+
+**Changed**
+
+- The pull request comment Action lists what a test still needs on each
+  changed line, as a checklist linked to the line: a line no test ran, or a
+  line a test ran without all of it, with the branch outcomes and conditions
+  left. The diff marks lines run in part too. `command` is optional: left
+  out, the Action measures what `supercov test` finds. Its name on GitHub
+  Marketplace is Supercov Coverage Comment.
+- The npm package's description now says "code coverage" and "test coverage", the phrases npm search matches: it ranked 173rd for "coverage" and outside the first 250 for "code coverage" and "test coverage". Its keywords add testing, unit-testing, e2e-testing, mutation-testing, JUnit and the languages Supercov measures.
+- The Claude plugin manifest classifies the plugin for the Claude plugin directory's categories: it acts on code and pull requests, for engineering, in software and SaaS.
+- The plugin's /supercov:quality, /supercov:security and /supercov:review commands no longer pre-approve their `npx supercov` commands, so Claude Code asks before running them, as it does for /supercov:coverage. The Claude plugin directory lists only plugins whose commands pre-approve no more than Read, Grep, Glob and LS. The plugin's eval cases moved to `evals/plugin/`, since the directory refuses shell scripts inside a plugin, and `.claude-plugin/icon.png` is the plugin's icon.
+- The plugin's description in every plugin manifest and marketplace now leads with test coverage and names the runners: "Test coverage for coding agents: finds the code your tests miss and which test covers each line, in Vitest, Jest, pytest, Playwright, Go, Rust, Java and more." Plugin search matches the name and description. The manifests' keywords add the testing, runner and language terms people search for, and the Claude plugin manifest names the documentation, support, privacy policy and terms of service pages the Claude plugin directory shows.
+
+## 4.33.0
+
+**Changed**
+
+- A Node process of a JavaScript run starts faster: it no longer looks at
+  every measured file when it starts. The lengths of the files' text, which a
+  `vm` call needs, are worked out once per run by the first process and read
+  by the rest from one file. Every Vitest test file in a jsdom environment
+  paid a stat and two path joins per measured file: Rallly's Vitest run went
+  from 1.077x to 1.044x the instructions of a plain run. The answers are the
+  same.
+- A probe's hit stays small enough for V8 to inline where code runs hot: its
+  rare first-hit path is called apart. Excalidraw's Vitest run went from
+  1.23x to 1.22x the instructions of a plain run, its slowest test file
+  from about 7.2 s to 5.1 s. The answers are the same.
+- Playwright under Chromium: each action gives an app host on https or localhost one copy of Supercov's scope and phase cookies, the Secure site copy, instead of that and a Lax copy with the same values. Servers read either. Fewer cookie writes per action for every open browser context.
+- Reading a run whose skipped tests recorded nothing is faster: the passed
+  view is the whole view without those tests, rather than built again. On
+  Excalidraw's Vitest run Supercov's own CPU after the tests went from about
+  30 s to 23 s.
+- A `require` under Supercov resolves the way it does without it. While a
+  module resolve hook is registered, Node resolves each `require` by way of
+  URLs, the parent's path and the result converted there and back, and
+  Supercov's hook passes every `require` on as it came. The hook is now off
+  while a `require` resolves and back before any module code runs, so an
+  `import` still finds it: files the copy lacks are noted as before, by
+  `require` and by `import`. The answers are the same.
+- A run in a shallow clone, as most CI checkouts are, sets up its workspace
+  faster: the workspace's repository borrows the project's Git objects
+  instead of packing a copy of them. On Excalidraw the workspace step went
+  from about 0.55 s to 0.09 s a run, and its build from 1.30x to 1.27x the
+  instructions of a plain build.
+- Instrumented JavaScript is smaller, so a bundler has less to parse: the
+  probes' bindings have short names, a guard records its false outcome
+  without a call frame, and statement probes merge across statements that
+  always complete. Excalidraw's Vite build went from 1.27x to 1.25x plain.
+  The answers are the same.
+
+**Fixed**
+
+- Tailwind CSS v4 in a run's workspace builds the same CSS as without
+  Supercov. Its automatic source scan read the workspace's own `.supercov`
+  folder (Supercov's runtime and cache), and added rules for words found
+  there; on Rallly that was four extra rules. The folder is now ignored by
+  such scans, as the project's own `.supercov` is.
+
 ## 4.32.0
 
 **Added**

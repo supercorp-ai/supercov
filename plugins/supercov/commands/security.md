@@ -2,7 +2,6 @@
 description: Scan the repository, or a change, for security vulnerabilities with Supercov.
 argument-hint: "[patch] [path] [--base ref]"
 disable-model-invocation: true
-allowed-tools: Bash(npx supercov security:*) Bash(npx supercov docs:*)
 ---
 
 Run `npx supercov security $ARGUMENTS`. With no arguments it checks every source file; `patch` limits it to what a change introduced. Report each finding with its file, line and CWE class, most severe first.

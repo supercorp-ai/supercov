@@ -448,15 +448,27 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
         before.derived_from = Some(source.id.clone());
         before.failed_tests.clone_from(failed);
     } else if !valued || own_run {
-        let Some(command) = given
+        // With no command given or recorded, the one `supercov test` finds.
+        let command = match given
             .clone()
             .or_else(|| latest.as_ref().and_then(|run| test_command_of(run).ok()))
             .filter(|command| !command.is_empty())
-        else {
-            eprintln!(
-                "[supercov] No run to read mutants from: give the test command, supercov mutants -- <test command>"
-            );
-            return ExitCode::from(2);
+        {
+            Some(command) => command,
+            None => match crate::test_command::discovered(&root) {
+                Ok(found) => {
+                    eprintln!(
+                        "[supercov] measuring `{}`: {}",
+                        found.command.join(" "),
+                        found.because
+                    );
+                    found.command
+                }
+                Err(why) => {
+                    eprint!("[supercov] No run to read mutants from.\n{why}");
+                    return ExitCode::from(2);
+                }
+            },
         };
         eprintln!(
             "[supercov] measuring first ({}): {}",

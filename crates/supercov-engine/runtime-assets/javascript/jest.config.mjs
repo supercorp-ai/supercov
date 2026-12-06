@@ -80,6 +80,27 @@ function strongJobFiles(config) {
     return { testPathIgnorePatterns: [...asList(config.testPathIgnorePatterns ?? "/node_modules/"), ...left] };
 }
 
+// Each of the project's transformers, with Supercov's in front (jestTransform.cjs):
+// it gives Jest's coverage a map of the copy with each line's end, which only
+// Jest reads that way. Jest's own default when the project names none.
+function transforms(config) {
+    let jestConfigPath;
+    try {
+        jestConfigPath = jestConfig().path;
+    } catch {}
+    const rootDir = config.rootDir ?? process.cwd();
+    const own = config.transform ?? { "\\.[jt]sx?$": "babel-jest" };
+    return Object.fromEntries(Object.entries(own).map(([pattern, entry]) => {
+        const [delegate, options] = Array.isArray(entry) ? entry : [entry, {}];
+        return [pattern, [here("jestTransform.cjs"), {
+            delegate: String(delegate).replaceAll("<rootDir>", rootDir),
+            options,
+            rootDir,
+            jestConfigPath,
+        }]];
+    }));
+}
+
 export default async function supercovJestConfig() {
     let config = { rootDir: process.cwd() };
     try {
@@ -105,6 +126,7 @@ export default async function supercovJestConfig() {
         ...strongJobFiles(own),
         // Concurrent tests in one file would share the worker's scope.
         maxConcurrency: 1,
+        transform: transforms(config),
         setupFiles: [here("jestRuntime.cjs"), ...asList(config.setupFiles)],
         // Babel-based presets (including React Native) lower the runtime
         // side-effect import in instrumented tests to require(). Jest cannot

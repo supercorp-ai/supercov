@@ -90,6 +90,7 @@ const mappings = [
     "jest.config.mjs",
     "jestReporter.mjs",
     "jestRuntime.cjs",
+    "jestTransform.cjs",
     "vitestReporter.mjs",
     "vitestStrong.mjs",
     "vitestStrongReporter.mjs",
