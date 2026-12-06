@@ -2771,9 +2771,11 @@ fn type_only_import(statement: &Statement<'_>) -> bool {
 
 /// Local binding classification, not dependency/taint analysis. The caller
 /// enables implicit elision only for a recognized compiler configuration.
-fn erased_imports(program: &Program<'_>, elide_type_imports: bool) -> HashSet<SpanKey> {
-    let semantic = SemanticBuilder::new().build(program).semantic;
-    let scoping = semantic.scoping();
+fn erased_imports(
+    program: &Program<'_>,
+    scoping: &oxc_semantic::Scoping,
+    elide_type_imports: bool,
+) -> HashSet<SpanKey> {
     program
         .body
         .iter()
@@ -3066,39 +3068,191 @@ fn rendered_expression_is_measurable(expression: &Expression<'_>) -> bool {
     }
 }
 
-fn collect_points<'a>(
+/// What the read-only collectors find, in one walk of the program: each
+/// hook goes to every collector in turn, and each keeps its own state, so
+/// what one finds is what it would find walking alone.
+struct Analyses {
+    points: PointAnalysis,
+    optional: OptionalMemberAnalysis,
+    call: OptionalCallAnalysis,
+    assignment: LogicalAssignmentAnalysis,
+    default: DefaultAnalysis,
+    extended: ExtendedAnalysis,
+    logical: LogicalBranchAnalysis,
+    switch: SwitchAnalysis,
+}
+
+struct AnalysisCollectors<'s> {
+    statements: PointCollector<'s>,
+    functions: PointCollector<'s>,
+    optional: OptionalMemberCollector<'s>,
+    call: OptionalCallCollector<'s>,
+    assignment: LogicalAssignmentCollector<'s>,
+    default: DefaultCollector<'s>,
+    extended: ExtendedCollector<'s>,
+    logical: LogicalBranchCollector<'s>,
+    switch: SwitchCollector<'s>,
+}
+
+macro_rules! forward_hooks {
+    ($($hook:ident: $node:ident),* $(,)?) => {
+        $(
+            fn $hook(&mut self, node: &mut $node<'a>, context: &mut TraverseCtx<'a, ()>) {
+                Traverse::$hook(&mut self.statements, node, context);
+                Traverse::$hook(&mut self.functions, node, context);
+                Traverse::$hook(&mut self.optional, node, context);
+                Traverse::$hook(&mut self.call, node, context);
+                Traverse::$hook(&mut self.assignment, node, context);
+                Traverse::$hook(&mut self.default, node, context);
+                Traverse::$hook(&mut self.extended, node, context);
+                Traverse::$hook(&mut self.logical, node, context);
+                Traverse::$hook(&mut self.switch, node, context);
+            }
+        )*
+    };
+}
+
+impl<'a> Traverse<'a, ()> for AnalysisCollectors<'_> {
+    forward_hooks! {
+        enter_statement: Statement,
+        enter_expression: Expression,
+        enter_declaration: Declaration,
+        enter_class: Class,
+        enter_function: Function,
+        exit_function: Function,
+        enter_arrow_function_expression: ArrowFunctionExpression,
+        exit_arrow_function_expression: ArrowFunctionExpression,
+        enter_with_statement: WithStatement,
+        exit_with_statement: WithStatement,
+        enter_ts_global_declaration: TSGlobalDeclaration,
+        exit_ts_global_declaration: TSGlobalDeclaration,
+        enter_ts_module_declaration: TSModuleDeclaration,
+        exit_ts_module_declaration: TSModuleDeclaration,
+        enter_switch_statement: SwitchStatement,
+        enter_try_statement: TryStatement,
+        exit_try_statement: TryStatement,
+        enter_for_in_statement: ForInStatement,
+        exit_for_in_statement: ForInStatement,
+        enter_for_of_statement: ForOfStatement,
+        exit_for_of_statement: ForOfStatement,
+        enter_variable_declaration: VariableDeclaration,
+        enter_chain_expression: ChainExpression,
+        exit_chain_expression: ChainExpression,
+        enter_call_expression: CallExpression,
+        enter_computed_member_expression: ComputedMemberExpression,
+        enter_static_member_expression: StaticMemberExpression,
+        enter_private_field_expression: PrivateFieldExpression,
+        exit_assignment_expression: AssignmentExpression,
+        exit_logical_expression: LogicalExpression,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_analyses<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source: &str,
     file: &str,
     source_sensitive_functions: &HashSet<SpanKey>,
     erased_imports: &HashSet<SpanKey>,
-) -> PointAnalysis {
-    let mut analysis = PointAnalysis::default();
-    for pass in [PointPass::Statements, PointPass::Functions] {
-        let mut collector = PointCollector {
+    entered_loops: HashSet<SpanKey>,
+    decision_logical_nodes: &HashSet<SpanKey>,
+) -> Analyses {
+    let points = |pass| PointCollector {
+        source,
+        file,
+        pass,
+        points: Vec::new(),
+        statement_targets: HashMap::default(),
+        function_targets: HashMap::default(),
+        rendered_targets: HashMap::default(),
+        source_sensitive_functions,
+        erased_imports,
+        unsafe_function_depth: 0,
+        with_depth: 0,
+        ambient_depth: 0,
+    };
+    let mut collectors = AnalysisCollectors {
+        statements: points(PointPass::Statements),
+        functions: points(PointPass::Functions),
+        optional: OptionalMemberCollector {
             source,
             file,
-            pass,
-            points: Vec::new(),
-            statement_targets: HashMap::default(),
-            function_targets: HashMap::default(),
-            rendered_targets: HashMap::default(),
             source_sensitive_functions,
-            erased_imports,
             unsafe_function_depth: 0,
             with_depth: 0,
-            ambient_depth: 0,
-        };
-        traverse_mut(&mut collector, allocator, program, Default::default(), ());
-        analysis.points.extend(collector.points);
-        analysis
-            .statement_targets
-            .extend(collector.statement_targets);
-        analysis.function_targets.extend(collector.function_targets);
-        analysis.rendered_targets.extend(collector.rendered_targets);
+            analysis: OptionalMemberAnalysis::default(),
+        },
+        call: OptionalCallCollector {
+            source,
+            file,
+            source_sensitive_functions,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            chain_roots: Vec::new(),
+            analysis: OptionalCallAnalysis::default(),
+        },
+        assignment: LogicalAssignmentCollector {
+            source,
+            file,
+            source_sensitive_functions,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            analysis: LogicalAssignmentAnalysis::default(),
+        },
+        default: DefaultCollector {
+            source,
+            file,
+            source_sensitive_functions,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            analysis: DefaultAnalysis::default(),
+        },
+        extended: ExtendedCollector {
+            source,
+            file,
+            source_sensitive_functions,
+            entered_loops,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            analysis: ExtendedAnalysis::default(),
+        },
+        logical: LogicalBranchCollector {
+            source,
+            file,
+            decision_logical_nodes,
+            source_sensitive_functions,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            analysis: LogicalBranchAnalysis::default(),
+        },
+        switch: SwitchCollector {
+            source,
+            file,
+            source_sensitive_functions,
+            unsafe_function_depth: 0,
+            with_depth: 0,
+            analysis: SwitchAnalysis::default(),
+        },
+    };
+    traverse_mut(&mut collectors, allocator, program, Default::default(), ());
+    let mut points = PointAnalysis::default();
+    for collector in [collectors.statements, collectors.functions] {
+        points.points.extend(collector.points);
+        points.statement_targets.extend(collector.statement_targets);
+        points.function_targets.extend(collector.function_targets);
+        points.rendered_targets.extend(collector.rendered_targets);
     }
-    analysis
+    Analyses {
+        points,
+        optional: collectors.optional.analysis,
+        call: collectors.call.analysis,
+        assignment: collectors.assignment.analysis,
+        default: collectors.default.analysis,
+        extended: collectors.extended.analysis,
+        logical: collectors.logical.analysis,
+        switch: collectors.switch.analysis,
+    }
 }
 
 impl<'s> SafetyScanner<'s> {
@@ -3268,25 +3422,38 @@ impl<'a> Traverse<'a, ()> for SafetyScanner<'_> {
     }
 }
 
+/// The file's one semantic build, read by every analysis that needs its
+/// bindings. oxc_traverse uses resolved lexical scope IDs while walking
+/// ancestry; building semantics initializes those IDs without changing the
+/// AST.
+struct FileSemantics {
+    scoping: oxc_semantic::Scoping,
+    entered_loops: HashSet<SpanKey>,
+}
+
+fn file_semantics(program: &Program<'_>) -> FileSemantics {
+    let semantic = SemanticBuilder::new().build(program).semantic;
+    let entered_loops = provably_entered_loops(&semantic);
+    FileSemantics {
+        scoping: semantic.into_scoping(),
+        entered_loops,
+    }
+}
+
 fn analyze_safety<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source: &str,
     file: &str,
+    scoping: &oxc_semantic::Scoping,
 ) -> SafetyAnalysis {
-    // oxc_traverse uses resolved lexical scope IDs while walking ancestry.
-    // Building semantics here initializes those IDs without changing the AST.
-    let scoping = SemanticBuilder::new()
-        .build(program)
-        .semantic
-        .into_scoping();
     let mut reads = SourceReads {
-        scoping: &scoping,
+        scoping,
         symbols: HashSet::default(),
         properties: HashSet::default(),
     };
     reads.visit_program(program);
-    let mut scanner = SafetyScanner::new(source, file, &scoping);
+    let mut scanner = SafetyScanner::new(source, file, scoping);
     scanner.source_reads = reads.symbols;
     scanner.source_read_properties = reads.properties;
     traverse_mut(&mut scanner, allocator, program, Default::default(), ());
@@ -5488,8 +5655,15 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
         ));
     }
 
-    let safety = analyze_safety(&allocator, &mut parsed.program, source, file);
-    let erased = erased_imports(&parsed.program, elide_type_imports);
+    let semantics = file_semantics(&parsed.program);
+    let safety = analyze_safety(
+        &allocator,
+        &mut parsed.program,
+        source,
+        file,
+        &semantics.scoping,
+    );
+    let erased = erased_imports(&parsed.program, &semantics.scoping, elide_type_imports);
     let excluded_statements = parsed
         .program
         .body
@@ -5509,14 +5683,6 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
             }
         })
         .collect();
-    let point_analysis = collect_points(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-        &erased,
-    );
     let mut collector = DecisionCollector {
         source,
         file,
@@ -5528,55 +5694,24 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
         value_logical_nodes: HashSet::default(),
     };
     collector.visit_program(&parsed.program);
-    let optional_analysis = collect_optional_member_branches(
+    let Analyses {
+        points: point_analysis,
+        optional: optional_analysis,
+        call: call_analysis,
+        assignment: assignment_analysis,
+        default: default_analysis,
+        extended: extended_analysis,
+        logical: logical_analysis,
+        switch: switch_analysis,
+    } = collect_analyses(
         &allocator,
         &mut parsed.program,
         source,
         file,
         &safety.source_sensitive_functions,
-    );
-    let call_analysis = collect_optional_call_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let assignment_analysis = collect_logical_assignment_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let default_analysis = collect_default_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let extended_analysis = collect_extended_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let logical_analysis = collect_logical_value_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
+        &erased,
+        semantics.entered_loops,
         &collector.decision_logical_nodes,
-        &safety.source_sensitive_functions,
-    );
-    let switch_analysis = collect_switch_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
     );
     let mut branches = optional_analysis.branches;
     branches.extend(call_analysis.branches);
@@ -5753,8 +5888,15 @@ fn instrument_candidate_with_binding(
             capability_wrapper,
         );
     }
-    let safety = analyze_safety(&allocator, &mut parsed.program, source, file);
-    let erased = erased_imports(&parsed.program, elide_type_imports);
+    let semantics = file_semantics(&parsed.program);
+    let safety = analyze_safety(
+        &allocator,
+        &mut parsed.program,
+        source,
+        file,
+        &semantics.scoping,
+    );
+    let erased = erased_imports(&parsed.program, &semantics.scoping, elide_type_imports);
     let excluded_statements = parsed
         .program
         .body
@@ -5774,14 +5916,6 @@ fn instrument_candidate_with_binding(
             }
         })
         .collect();
-    let point_analysis = collect_points(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-        &erased,
-    );
     let mut collector = DecisionCollector {
         source,
         file,
@@ -5823,55 +5957,24 @@ fn instrument_candidate_with_binding(
     };
     let top_level_awaits =
         probes_enabled() && crate::js_value_reads::awaits_at_top_level(&parsed.program);
-    let optional_analysis = collect_optional_member_branches(
+    let Analyses {
+        points: point_analysis,
+        optional: optional_analysis,
+        call: call_analysis,
+        assignment: assignment_analysis,
+        default: default_analysis,
+        extended: extended_analysis,
+        logical: logical_analysis,
+        switch: switch_analysis,
+    } = collect_analyses(
         &allocator,
         &mut parsed.program,
         source,
         file,
         &safety.source_sensitive_functions,
-    );
-    let call_analysis = collect_optional_call_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let assignment_analysis = collect_logical_assignment_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let default_analysis = collect_default_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let extended_analysis = collect_extended_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
-    );
-    let logical_analysis = collect_logical_value_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
+        &erased,
+        semantics.entered_loops,
         &collector.decision_logical_nodes,
-        &safety.source_sensitive_functions,
-    );
-    let switch_analysis = collect_switch_branches(
-        &allocator,
-        &mut parsed.program,
-        source,
-        file,
-        &safety.source_sensitive_functions,
     );
     let mut branches = optional_analysis.branches;
     branches.extend(call_analysis.branches.clone());
@@ -6832,7 +6935,8 @@ fn instrument_strong<'a>(
     if strong_files().is_some_and(|files| !files.contains(file)) {
         return Ok(written_as_is(source, file, Vec::new()));
     }
-    let safety = analyze_safety(allocator, program, source, file);
+    let semantics = file_semantics(program);
+    let safety = analyze_safety(allocator, program, source, file, &semantics.scoping);
     let ledger = crate::js_mutants::enumerate(program, source);
     let facts = crate::js_mutant_links::MutantFacts::collect(program, source, &[]);
     let module_syntax = program.body.iter().any(|statement| {
@@ -13292,25 +13396,6 @@ impl<'a> Traverse<'a, ()> for SwitchCollector<'_> {
     }
 }
 
-fn collect_switch_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> SwitchAnalysis {
-    let mut collector = SwitchCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: SwitchAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
-}
-
 struct ExtendedCollector<'s> {
     source: &'s str,
     file: &'s str,
@@ -13520,13 +13605,12 @@ impl<'a> Traverse<'a, ()> for ExtendedCollector<'_> {
 /// asserted (`as Foo`) or optimistic (`xs[0]` is `T`, and `[][0]` is
 /// `undefined`), and an obligation dropped on a wrong answer is a branch that
 /// runs and is never reported again. Over-asking is recoverable; this is not.
-fn provably_entered_loops(program: &Program<'_>) -> HashSet<SpanKey> {
-    let semantic = SemanticBuilder::new().build(program).semantic;
+fn provably_entered_loops(semantic: &oxc_semantic::Semantic<'_>) -> HashSet<SpanKey> {
     semantic
         .nodes()
         .iter()
         .filter_map(|node| match node.kind() {
-            AstKind::ForOfStatement(loop_node) if never_empty(&loop_node.right, &semantic) => {
+            AstKind::ForOfStatement(loop_node) if never_empty(&loop_node.right, semantic) => {
                 Some(span_key(loop_node.span))
             }
             _ => None,
@@ -13574,27 +13658,6 @@ fn has_definite_element(array: &oxc_ast::ast::ArrayExpression<'_>) -> bool {
         .elements
         .iter()
         .any(|element| !matches!(element, ArrayExpressionElement::SpreadElement(_)))
-}
-
-fn collect_extended_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> ExtendedAnalysis {
-    let entered_loops = provably_entered_loops(program);
-    let mut collector = ExtendedCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        entered_loops,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: ExtendedAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
 }
 
 struct DefaultCollector<'s> {
@@ -13840,25 +13903,6 @@ impl<'a> Traverse<'a, ()> for DefaultCollector<'_> {
     }
 }
 
-fn collect_default_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> DefaultAnalysis {
-    let mut collector = DefaultCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: DefaultAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
-}
-
 struct OptionalCallCollector<'s> {
     source: &'s str,
     file: &'s str,
@@ -14000,26 +14044,6 @@ impl<'a> Traverse<'a, ()> for OptionalCallCollector<'_> {
             ],
         });
     }
-}
-
-fn collect_optional_call_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> OptionalCallAnalysis {
-    let mut collector = OptionalCallCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        chain_roots: Vec::new(),
-        analysis: OptionalCallAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
 }
 
 struct OptionalMemberCollector<'s> {
@@ -14169,25 +14193,6 @@ impl<'a> Traverse<'a, ()> for OptionalMemberCollector<'_> {
     }
 }
 
-fn collect_optional_member_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> OptionalMemberAnalysis {
-    let mut collector = OptionalMemberCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: OptionalMemberAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
-}
-
 struct LogicalAssignmentCollector<'s> {
     source: &'s str,
     file: &'s str,
@@ -14304,25 +14309,6 @@ impl<'a> Traverse<'a, ()> for LogicalAssignmentCollector<'_> {
     }
 }
 
-fn collect_logical_assignment_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> LogicalAssignmentAnalysis {
-    let mut collector = LogicalAssignmentCollector {
-        source,
-        file,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: LogicalAssignmentAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
-}
-
 struct LogicalBranchCollector<'s> {
     source: &'s str,
     file: &'s str,
@@ -14434,27 +14420,6 @@ impl<'a> Traverse<'a, ()> for LogicalBranchCollector<'_> {
             ],
         });
     }
-}
-
-fn collect_logical_value_branches<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    source: &str,
-    file: &str,
-    decision_logical_nodes: &HashSet<SpanKey>,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> LogicalBranchAnalysis {
-    let mut collector = LogicalBranchCollector {
-        source,
-        file,
-        decision_logical_nodes,
-        source_sensitive_functions,
-        unsafe_function_depth: 0,
-        with_depth: 0,
-        analysis: LogicalBranchAnalysis::default(),
-    };
-    traverse_mut(&mut collector, allocator, program, Default::default(), ());
-    collector.analysis
 }
 
 impl<'a> Visit<'a> for DecisionCollector<'_> {
@@ -19989,7 +19954,7 @@ export function shapes(n: number): unknown {
             let program = Parser::new(&allocator, source, SourceType::ts())
                 .parse()
                 .program;
-            erased_imports(&program, true).len()
+            erased_imports(&program, &file_semantics(&program).scoping, true).len()
         };
         assert_eq!(erased("import { Foo } from './foo';\nlet x: Foo;\n"), 1);
         assert_eq!(
