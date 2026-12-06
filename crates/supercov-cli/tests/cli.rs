@@ -9721,6 +9721,130 @@ fn a_command_is_watched_stopped_and_passed_through_whole() {
     assert!(long.contains(&"x".repeat(70000)), "{} bytes", long.len());
 }
 
+/// A module added since the last run is measured on the next, though the
+/// target still holds the earlier build's record of what it compiled: what
+/// counts as compiled is read once the run's own build has happened, by
+/// rustdoc for doctests alone and by nextest for itself. A module whose
+/// `#[cfg]` is off stays out, as no build compiled it.
+#[test]
+fn a_module_added_since_the_last_run_is_measured() {
+    let project = Project::empty("rust-grown-module");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"grown\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "/// ```\n/// assert_eq!(grown::a::one(), 1);\n/// ```\npub mod a;\n#[cfg(feature = \"never\")]\npub mod off;\n",
+    );
+    project.write("src/a.rs", "pub fn one() -> u32 { 1 }\n");
+    project.write("src/off.rs", "pub fn off() -> u32 { 0 }\n");
+    project.git(&["init", "-q"]);
+    project.commit("one module");
+    let scope = |project: &Project| {
+        project
+            .supercov(&["runs", "latest", "scope", "--files"])
+            .succeeds()
+    };
+    project
+        .supercov(&["--", "cargo", "test", "--doc"])
+        .succeeds();
+    assert!(
+        scope(&project).contains("EXCLUDED  src/off.rs  not compiled by this build"),
+        "{}",
+        scope(&project)
+    );
+
+    let grow = |module: &str, value: u32| {
+        let lib = std::fs::read_to_string(project.root.join("src/lib.rs")).unwrap();
+        project.write(
+            "src/lib.rs",
+            &format!("{lib}/// ```\n/// assert_eq!(grown::{module}::get(), {value});\n/// ```\npub mod {module};\n"),
+        );
+        project.write(
+            &format!("src/{module}.rs"),
+            &format!("pub fn get() -> u32 {{ {value} }}\n"),
+        );
+        project.commit(module);
+    };
+    grow("b", 2);
+    let doc = project.supercov(&["--", "cargo", "test", "--doc"]);
+    let said = format!("{}{}", doc.stdout(), doc.stderr());
+    assert_eq!(doc.code(), 0, "{said}");
+    assert!(!said.contains("not compiled"), "{said}");
+    let files = scope(&project);
+    contains_all(
+        &files,
+        &[
+            "INCLUDED  src/a.rs",
+            "INCLUDED  src/b.rs",
+            "EXCLUDED  src/off.rs  not compiled by this build",
+        ],
+    );
+
+    if nextest_installed() {
+        project.write(
+            "tests/c.rs",
+            "#[test]\nfn three() {\n    assert_eq!(grown::c::get(), 3);\n}\n",
+        );
+        grow("c", 3);
+        let nextest = project.supercov(&["--", "cargo", "nextest", "run"]);
+        let said = format!("{}{}", nextest.stdout(), nextest.stderr());
+        assert_eq!(nextest.code(), 0, "{said}");
+        let files = scope(&project);
+        contains_all(
+            &files,
+            &[
+                "INCLUDED  src/c.rs",
+                "EXCLUDED  src/off.rs  not compiled by this build",
+            ],
+        );
+    }
+}
+
+/// A linked worktree inside the project (`git worktree add`, as an agent's
+/// `.claude/worktrees`) is another checkout, left out of the instrumented
+/// copy; a submodule is the project's and is copied.
+#[test]
+fn a_worktree_inside_the_project_is_not_copied() {
+    let library = Project::empty("worktree-submodule-source");
+    library.write("index.js", "module.exports = 1;\n");
+    library.git(&["init", "-q"]);
+    library.commit("library");
+
+    let project = Project::empty("worktree-inside");
+    project.write(
+        "src/one.js",
+        "module.exports = (x) => (x ? require('../vendor/lib') : 0);\n",
+    );
+    // The test runs in the copy: it sees the submodule and the rest of
+    // `.claude`, and no worktree.
+    project.write(
+        "test/one.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\nconst { existsSync } = require('node:fs');\ntest('one', () => {\n  assert.equal(require('../src/one')(true), 1);\n  assert.ok(existsSync('.claude/settings.json'), 'the rest of .claude');\n  assert.ok(!existsSync('.claude/worktrees/side'), 'the worktree');\n});\n",
+    );
+    project.write(".claude/settings.json", "{}\n");
+    project.write(".gitignore", ".claude/worktrees/\n");
+    project.git(&["init", "-q"]);
+    project.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        library.root.to_str().unwrap(),
+        "vendor/lib",
+    ]);
+    project.commit("one");
+    project.git(&["worktree", "add", "-q", ".claude/worktrees/side"]);
+    project.write(".claude/worktrees/side/target/big.bin", "build output\n");
+
+    let ran = project.supercov(&["--", "node", "--test"]);
+    let said = format!("{}{}", ran.stdout(), ran.stderr());
+    assert_eq!(ran.code(), 0, "{said}");
+    assert!(said.contains("pass 1"), "{said}");
+}
+
 #[test]
 fn cargo_reached_in_every_form_runs_what_it_was_asked() {
     let project = Project::empty("cargo-forms");
@@ -17482,13 +17606,13 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.canonicalize#13",
             "fs.canonicalize#14",
             "fs.create_dir#2",
-            "fs.read_dir#9",
+            "fs.read_dir#8",
             // The doctest runner: Supercov's own path resolved, the packages
             // it recorded listed and read, a doctest's evidence listed.
             "fs.canonicalize#15",
-            "fs.read_dir#10",
+            "fs.read_dir#9",
             "fs.read#9 => rust-owned-doctests.run-doctests.read-file",
-            "fs.read_dir#9@2",
+            "fs.read_dir#8@2",
             // The processes the run starts: Cargo's metadata, the test
             // build, rustc's libdir and sysroot, a test binary's listing,
             // the test processes and the doctests'.
@@ -17530,9 +17654,9 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 "fs.create_dir_all#8",
                 "fs.canonicalize#12",
                 "fs.canonicalize#5@3",
-                "fs.read_dir#9",
+                "fs.read_dir#8",
                 "fs.read#7",
-                "fs.read_dir#10",
+                "fs.read_dir#9",
                 // nextest's version, rustc through Cargo's configuration,
                 // the test list, Cargo's metadata, the run.
                 "spawn#rust-owned-nextest.run-nextest.launch-output-1 => rust-owned-nextest.run-nextest.launch-output-1",
