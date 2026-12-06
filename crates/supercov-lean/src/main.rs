@@ -93,6 +93,8 @@ fn main() {
     let mut out = None;
     let mut root = None;
     let mut files = vec![];
+    // Link the modules into one program (imports bound across them) as Generated/Program.lean.
+    let mut link = false;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -103,6 +105,10 @@ fn main() {
             "--root" => {
                 root = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--link" => {
+                link = true;
+                i += 1;
             }
             f => {
                 files.push(f.to_string());
@@ -116,6 +122,7 @@ fn main() {
     std::fs::create_dir_all(&gen_dir).expect("create output dir");
     let started = Instant::now();
     let mut modules = vec![];
+    let mut inputs = vec![];
     for f in &files {
         let src = std::fs::read_to_string(f).expect("read source");
         let rel = Path::new(f)
@@ -126,6 +133,13 @@ fn main() {
         let name = module_name(&rel);
         let t = Instant::now();
         let report = supercov_lean::translate(&rel, &src, &name);
+        if link && report.parse_error.is_none() {
+            inputs.push(supercov_lean::LinkInput {
+                path: rel.clone(),
+                module: name.clone(),
+                link: report.link.clone(),
+            });
+        }
         let micros = t.elapsed().as_micros();
         if let Some(e) = &report.parse_error {
             println!(
@@ -161,6 +175,18 @@ fn main() {
                 .map(json_str)
                 .unwrap_or_else(|| "null".into()),
             micros
+        );
+    }
+    if link {
+        let program = supercov_lean::link_program("Program", "Generated", &inputs);
+        std::fs::write(gen_dir.join("Program.lean"), &program.lean).expect("write program");
+        modules.push("Program".to_string());
+        eprintln!(
+            "linked {} modules: {} imports bound, {} untranslated, {} unresolved",
+            inputs.len(),
+            program.linked_imports,
+            program.external_imports,
+            program.unresolved.len()
         );
     }
     let mut index = String::new();

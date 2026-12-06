@@ -56,6 +56,9 @@ jobs:
       - name: Build JsLean
         working-directory: lean
         run: lake build JsLean
+      - name: Theorems over translated code
+        working-directory: lean
+        run: lake build Theorems
       - name: Async and classes against Node
         working-directory: lean
         run: Tests/run.sh
