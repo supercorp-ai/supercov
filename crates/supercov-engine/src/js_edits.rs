@@ -701,3 +701,69 @@ pub(crate) fn number(value: usize) -> String {
         text
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    /// A comment between an operator's operands stays where the author put
+    /// it, without parentheses: the reconciler read it as a changed operator
+    /// and printed the expression again without it.
+    #[test]
+    fn a_comment_between_operands_is_copied_as_written() {
+        let source = "x = a && /* c */ b;\ny = a + // d\n  b;\n";
+        let allocator = Allocator::default();
+        let program = Parser::new(&allocator, source, SourceType::mjs())
+            .parse()
+            .program;
+        let mut edits = Edits::new(Stage::StatementProbe);
+        edits.probe(0, "hit(0);".into(), 0, None);
+        edits.probe(20, "hit(1);".into(), 1, None);
+        let mut plan = Plan::default();
+        plan.list.add(edits);
+        let pieces = lay_out(plan, &program, source).unwrap();
+        let copy = crate::js_reconcile::finish(pieces, program.span, source, &program);
+        assert_eq!(
+            copy.code,
+            " hit(0);x = a && /* c */ b;\n hit(1);y = a + // d\n  b;\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    /// A replacement drops the author's text it covers, inside what opens at
+    /// its start and outside what closes at its end; an edit inside the
+    /// dropped text cannot be laid out.
+    #[test]
+    fn a_replacement_takes_the_place_of_the_author_text() {
+        let mut outer = Edits::new(Stage::AssignmentNameSafety);
+        outer.wrap(2, 4, "(", ")", false);
+        let mut inner = Edits::new(Stage::StatementProbe);
+        inner.replace(2, 4, "[`b`]");
+        let mut list = EditList::default();
+        list.add(outer);
+        list.add(inner);
+        assert_eq!(
+            list.lay_out(0, 6, &[]).unwrap(),
+            vec![
+                Piece::Source(0, 2),
+                Piece::Inserted("(".into()),
+                Piece::Inserted("[`b`]".into()),
+                Piece::Inserted(")".into()),
+                Piece::Source(4, 6),
+            ]
+        );
+        let mut overlapping = Edits::new(Stage::StatementProbe);
+        overlapping.replace(1, 4, "x");
+        overlapping.open_expression(2, 3, "y");
+        let mut list = EditList::default();
+        list.add(overlapping);
+        assert!(list.lay_out(0, 6, &[]).is_err());
+    }
+}
