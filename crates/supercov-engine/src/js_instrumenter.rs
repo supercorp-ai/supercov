@@ -17934,4 +17934,31 @@ export function shapes(n: number): unknown {
             assert!(!wrappable(text), "{text} is not recorded");
         }
     }
+
+    /// Supercov's call that ends a file's top level is code wherever the file
+    /// ends: after a line comment with no line break after it, the call
+    /// begins a line of its own rather than ending the comment.
+    #[test]
+    fn the_call_that_ends_a_file_follows_its_last_comment() {
+        let instrumented = |on: bool, source: &str| {
+            MUTANTS_FOR_TEST.with(|flag| flag.set(Some(on)));
+            // The copy as written, not reprinted.
+            let output = super::instrument_candidate(source, "src/end.js");
+            MUTANTS_FOR_TEST.with(|flag| flag.set(None));
+            output.unwrap().code
+        };
+        for (source, ending) in [
+            // A statement of Supercov's that begins a line begins one column
+            // in, as everywhere.
+            ("if (a) b();\n// end", "\n// end\n __scF7.loaded();"),
+            ("if (a) b();\n/* end */", "\n/* end */__scF7.loaded();"),
+            ("if (a) b();\n// end\n", "\n// end\n __scF7.loaded();"),
+        ] {
+            let code = instrumented(true, source);
+            assert!(code.ends_with(ending), "{source:?}\n{code}");
+        }
+        // Without mutants nothing follows the comment, and nothing is added.
+        let code = instrumented(false, "if (a) b();\n// end");
+        assert!(code.ends_with("}\n// end"), "{code}");
+    }
 }
