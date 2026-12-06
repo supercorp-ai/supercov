@@ -131,7 +131,7 @@ def pickFid (fns : List (String × Nat × Nat)) (name : String) (line : Nat) : O
     | some (bl, _) => if dist l < dist bl then some (l, f) else best
     | none => some (l, f)) none |>.map (·.2)
 
-def runTarget (t : Target) (record : Json) : Outcome :=
+def runTarget (t : Target) (record : Json) (env : Json := .null) : Outcome :=
   let name := (record.getObjValAs? String "fn").toOption.getD ""
   let line := (record.getObjValAs? Nat "line").toOption.getD 0
   let args := match record.getObjVal? "args" with | .ok (.arr xs) => xs | _ => #[]
@@ -155,7 +155,7 @@ def runTarget (t : Target) (record : Json) : Outcome :=
       | .promise .pending _ => unsup "promise still pending after the job queue"
       | _ => toV 32 r
     | _ => toV 32 r
-  match runReplay effects prog with
+  match runReplay effects prog env with
   | (.ok v, _) => .ret (normalize v)
   | (.error (.throw v), h) =>
     match runWith noExt h (toV 32 v) with
@@ -164,9 +164,9 @@ def runTarget (t : Target) (record : Json) : Outcome :=
   | (.error (.unsup w), _) => .outside w
   | (.error .fuel, _) => .outside "fuel"
 
-def checkTargets (base head : Target) (record : Json) (againstRecording : Bool) : String × Json :=
-  let b := runTarget base record
-  let h := runTarget head record
+def checkTargets (base head : Target) (record : Json) (againstRecording : Bool) (env : Json := .null) : String × Json :=
+  let b := runTarget base record env
+  let h := runTarget head record env
   let rec_ := if againstRecording then recorded record else none
   let verdict :=
     match b, h with

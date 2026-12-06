@@ -267,16 +267,32 @@ fn record_fn(line: &str) -> Option<&str> {
 /// The record without its `"test"` attribution, for telling repeated calls apart.
 fn call_key(line: &str) -> u64 {
     let mut h = DefaultHasher::new();
-    match line.find("\"test\"") {
-        Some(i) => {
-            let rest = &line[i..];
-            // Skip to the next top-level field after the test id (`,"` following its value).
-            let end = rest.find(",\"").map(|j| i + j).unwrap_or(line.len());
-            (&line[..i], &line[end..]).hash(&mut h);
-        }
+    match test_field(line) {
+        Some((start, end)) => (&line[..start], &line[end..]).hash(&mut h),
         None => line.hash(&mut h),
     }
     h.finish()
+}
+
+/// The byte range of the `"test": <value>` field (a string or null), when there is one.
+fn test_field(line: &str) -> Option<(usize, usize)> {
+    let start = line.find("\"test\"")?;
+    let after = &line[start + 6..];
+    let colon = after.find(':')?;
+    let value = after[colon + 1..].trim_start();
+    let value_at = line.len() - value.len();
+    let len = if let Some(body) = value.strip_prefix('"') {
+        let mut escaped = false;
+        let close = body.char_indices().find(|&(_, c)| {
+            let done = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            done
+        })?;
+        close.0 + 2
+    } else {
+        value.find([',', '}'])?
+    };
+    Some((start, value_at + len))
 }
 
 /// Copy the records of `files` from `from` to `to`, a line at a time: each distinct call once
@@ -299,6 +315,12 @@ fn filter_records(
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
+        if text.contains("\"kind\":\"environment\"") || text.contains("\"kind\": \"environment\"") {
+            out.write_all(&line)
+                .and_then(|_| out.write_all(b"\n"))
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
         let Some(file) = record_file(text).filter(|f| files.contains(*f)) else {
             continue;
         };
@@ -315,4 +337,20 @@ fn filter_records(
     }
     out.flush().map_err(|e| e.to_string())?;
     Ok(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{call_key, record_file, record_fn};
+
+    #[test]
+    fn repeated_calls_from_different_tests_are_one_call() {
+        let a = r#"{"v":1,"file":"src/a.ts","fn":"f","test":"t1","args":[1]}"#;
+        let b = r#"{"v":1,"file":"src/a.ts","fn":"f","test":"t \"2\"","args":[1]}"#;
+        let c = r#"{"v": 1, "file": "src/a.ts", "fn": "f", "test": null, "args": [2]}"#;
+        assert_eq!(call_key(a), call_key(b));
+        assert_ne!(call_key(a), call_key(c));
+        assert_eq!(record_file(c), Some("src/a.ts"));
+        assert_eq!(record_fn(a), Some("f"));
+    }
 }

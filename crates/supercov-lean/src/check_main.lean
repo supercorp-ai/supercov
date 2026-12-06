@@ -5,11 +5,15 @@ def main (args : List String) : IO UInt32 := do
   let mut shown : Std.HashMap String Nat := {}
   let mut calls : Nat := 0
   let mut reasons : Std.HashMap String Nat := {}
+  let mut env : Json := .null
   let h ← IO.FS.Handle.mk (args.headD "/dev/stdin") .read
   repeat
     let line ← h.getLine
     if line.isEmpty then break
     let .ok j := Json.parse line | continue
+    if (j.getObjValAs? String "kind").toOption == some "environment" then
+      env := j
+      continue
     let file := (j.getObjValAs? String "file").toOption.getD ""
     let some (b?, h?) := table.lookup file | continue
     let fnName := (j.getObjValAs? String "fn").toOption.getD "?"
@@ -22,7 +26,7 @@ def main (args : List String) : IO UInt32 := do
         continue
     calls := calls + 1
     let (verdict, detail) := match b?, h? with
-      | some b, some h => checkTargets b h j againstRecording
+      | some b, some h => checkTargets b h j againstRecording env
       | none, _ => ("model", Json.str "module not in the base revision")
       | _, none => ("outside", Json.str "module removed or not translatable")
     counts := counts.insert verdict (counts.getD verdict 0 + 1)

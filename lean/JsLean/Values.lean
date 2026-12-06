@@ -154,7 +154,16 @@ def noExt : Ext := fun _ _ _ h => (.error (.unsup "nested call"), h)
 the recorded result (or throw) of the k-th recorded call to `name`. Calls the library computes
 itself (recorded too, as calls to globals) are simply never asked for. A call the recording has
 no k-th entry for is outside the recording. -/
-def replayExt (effects : Array Json) : Ext := fun name _this _args h =>
+def replayExt (effects : Array Json) (env : Json := .null) : Ext := fun name _this _args h =>
+  -- Facts about the recorded process (`process.platform`, `process.env`), from its environment record.
+  if name.startsWith "env:" then
+    match (env.getObjVal? "values").toOption.bind (fun vs => (vs.getObjVal? (name.drop 4).toString).toOption) with
+    | some v =>
+      match runWith noExt h ((ofV v).run #[]) with
+      | (.ok (x, _), h') => (.ok x, h')
+      | (.error err, h') => (.error err, h')
+    | none => (.error (.unsup s!"{name} not in the recording's environment"), h)
+  else
   -- Object 0 of the heap counts the calls answered so far, per callee.
   let counters := match h.objs[0]? with | some o => o.props | none => #[]
   let key := Str.ofString name
@@ -181,7 +190,7 @@ def replayExt (effects : Array Json) : Ext := fun name _this _args h =>
     | _, _ => (.error (.unsup "effect without a result"), h)
 
 /-- Run `m` with a fresh heap whose first object is the replay counter. -/
-def runReplay (effects : Array Json) (m : JS α) : Except Abrupt α × Heap :=
-  runWith (replayExt effects) { objs := #[{ kind := .cell, props := #[] }] } m
+def runReplay (effects : Array Json) (m : JS α) (env : Json := .null) : Except Abrupt α × Heap :=
+  runWith (replayExt effects env) { objs := #[{ kind := .cell, props := #[] }] } m
 
 end JsLean
