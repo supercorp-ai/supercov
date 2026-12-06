@@ -34,7 +34,7 @@ def protoChainHas (x : Val) (proto : Ref) : JS Bool := do
   match x with
   | .ref a =>
     let mut cur := (← load a).proto
-    for _ in [0:(← get).objs.size + 1] do
+    for _ in [0:(← get).count + 1] do
       match cur with
       | none => return false
       | some p =>

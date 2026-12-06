@@ -158,8 +158,49 @@ structure Timer where
   refd : Bool := true
   deriving Inhabited, Repr
 
+/-- The heap's objects by reference: a Braun tree (index 0 at the root, odd `i` in the left
+subtree at `i / 2`, even `i > 0` in the right at `i / 2 - 1`), so a read, a write or an
+allocation walks `log n` nodes. The kernel sees an `Array` as a list, where every read of the
+heap walks it from the start (and appends rebuild it): that made checking a program's run by
+evaluation quadratic in the objects it allocates. -/
+inductive ObjTree where
+  | nil
+  | node (o : Obj) (l r : ObjTree)
+  deriving Inhabited
+
+def ObjTree.get? : ObjTree → Nat → Option Obj
+  | .nil, _ => none
+  | .node o l r, i => cond (i == 0) (some o) (cond (i % 2 == 1) (l.get? (i / 2)) (r.get? (i / 2 - 1)))
+
+/-- `t` with object `i` replaced by `f` of it (unchanged if there is none). -/
+def ObjTree.modify : ObjTree → Nat → (Obj → Obj) → ObjTree
+  | .nil, _, _ => .nil
+  | .node o l r, i, f => cond (i == 0) (.node (f o) l r)
+      (cond (i % 2 == 1) (.node o (l.modify (i / 2) f) r) (.node o l (r.modify (i / 2 - 1) f)))
+
+/-- `t`, which holds objects `0 … n-1`, with `x` as object `n`. -/
+def ObjTree.snoc : ObjTree → Nat → Obj → ObjTree
+  | .nil, _, x => .node x .nil .nil
+  | .node o l r, n, x => cond (n % 2 == 1) (.node o (l.snoc (n / 2) x) r) (.node o l (r.snoc (n / 2 - 1) x))
+
+/-- Objects `0 … size-1` in a Braun tree. -/
+structure Objs where
+  size : Nat := 0
+  tree : ObjTree := .nil
+  deriving Inhabited
+
+def Objs.push (xs : Objs) (o : Obj) : Objs := ⟨xs.size + 1, xs.tree.snoc xs.size o⟩
+
+/-- References of the objects `alloc` makes start here: `treeBase + i` is object `i` of
+`Heap.tree`. Below it are `Heap.objs`, the objects made outside the monad (`Ext`
+implementations, a replay counter at 0). -/
+def treeBase : Nat := 1099511627776
+
 structure Heap where
+  /-- Objects made outside the monad, by reference `0 …` (see `treeBase`). -/
   objs : Array Obj := #[]
+  /-- The objects the run allocates, by reference `treeBase + i`. -/
+  tree : Objs := ⟨0, .nil⟩
   /-- The microtask queue (FIFO). -/
   jobs : Array Job := #[]
   /-- The next suspended `async` function's id. -/
@@ -254,16 +295,24 @@ def unsup {α} (why : String) : JS α := throw (.unsup why)
 
 def alloc (o : Obj) : JS Ref := do
   let h ← get
-  set { h with objs := h.objs.push o }
-  return h.objs.size
+  set { h with tree := h.tree.push o }
+  return treeBase + h.tree.size
+
+/-- The object at reference `a`. -/
+def Heap.get? (h : Heap) (a : Ref) : Option Obj :=
+  cond (Nat.blt a treeBase) h.objs[a]? (h.tree.tree.get? (a - treeBase))
+
+/-- How many objects the heap holds (a bound on prototype chains). -/
+def Heap.count (h : Heap) : Nat := h.objs.size + h.tree.size
 
 def load (a : Ref) : JS Obj := do
-  match (← get).objs[a]? with
+  match (← get).get? a with
   | some o => return o
   | none => unsup "dangling reference"
 
 def store (a : Ref) (o : Obj) : JS Unit :=
-  modify fun h => { h with objs := h.objs.set! a o }
+  modify fun h => cond (Nat.blt a treeBase) { h with objs := h.objs.set! a o }
+    { h with tree := ⟨h.tree.size, h.tree.tree.modify (a - treeBase) fun _ => o⟩ }
 
 /-! ## Cells: variables captured by closures -/
 
@@ -494,7 +543,7 @@ def ownSlot (o : Obj) (k : Key) : Option Slot :=
 construction; the bound only keeps the definition total. -/
 def lookupSlot (a : Ref) (k : Key) : JS (Option Slot) := do
   let mut cur := a
-  for _ in [0:(← get).objs.size + 1] do
+  for _ in [0:(← get).count + 1] do
     let o ← load cur
     if let some s := ownSlot o k then return some s
     match o.proto with

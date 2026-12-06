@@ -12,30 +12,34 @@ and any logger, it returns `undefined`, and all it does to the heap is append tw
 whatever they hold (`J1` may depend on the logger). -/
 def Spec (g : Link → Val → Array Val → Array Val → JS Val) (J1 : Val → Obj) (J2 : Obj) : Prop :=
   ∀ (lk : Link) (c : Array Val) (a : Ref) (lg : Val) (E : Ext) (h : Heap),
-    h.objs[a]? = some emptyArr →
-    run (g lk .undef c #[.ref a, lg]) E h = ((.ok .undef, { h with objs := (h.objs.push (J1 lg)).push J2 }), #[])
+    h.tree.WF → h.get? a = some emptyArr →
+    run (g lk .undef c #[.ref a, lg]) E h = ((.ok .undef, { h with tree := (h.tree.push (J1 lg)).push J2 }), #[])
 
 def loggerCell (lg : Val) : Obj := { kind := .cell, props := #[(#[], lg)] }
 def tdzCell : Obj := { kind := .cell, props := #[] }
-
-/-- `Array.getElem?_push` at the heap's index type. -/
-theorem objs_push_get (xs : Array Obj) (x : Obj) (i : Ref) :
-    (xs.push x)[i]? = if i = xs.size then some x else xs[i]? := Array.getElem?_push
 
 set_option maxRecDepth 20000
 set_option maxHeartbeats 4000000
 
 theorem spec_base : Spec M_ApiKeyBase.f4 loggerCell tdzCell := by
-  intro lk c a lg E h ha
-  have h1 : a ≠ h.objs.size := fun e => by subst e; simp at ha
-  have h2 : a ≠ h.objs.size + 1 := fun e => by subst e; simp at ha
-  js_run [M_ApiKeyBase.f4, objs_push_get, emptyArr, loggerCell, tdzCell, arg]
+  intro lk c a lg E h hw ha
+  rw [Heap.get?_eq] at ha
+  have := lt_of_getIn hw ha
+  have h1 : (a : Nat) ≠ treeBase + h.tree.size := Nat.ne_of_lt this
+  have h2 : (a : Nat) ≠ treeBase + (h.tree.size + 1) := by
+    rw [← Nat.add_assoc]; exact Nat.ne_of_lt (Nat.lt_succ_of_lt this)
+  have hw1 := Objs.wf_push hw (loggerCell lg)
+  js_run [M_ApiKeyBase.f4, Heap.get?_eq, getIn_push, Objs.size_push, emptyArr, loggerCell, tdzCell, arg]
 
 theorem spec_variant : Spec M_ApiKeyVariant.f4 loggerCell tdzCell := by
-  intro lk c a lg E h ha
-  have h1 : a ≠ h.objs.size := fun e => by subst e; simp at ha
-  have h2 : a ≠ h.objs.size + 1 := fun e => by subst e; simp at ha
-  js_run [M_ApiKeyVariant.f4, objs_push_get, emptyArr, loggerCell, tdzCell, arg]
+  intro lk c a lg E h hw ha
+  rw [Heap.get?_eq] at ha
+  have := lt_of_getIn hw ha
+  have h1 : (a : Nat) ≠ treeBase + h.tree.size := Nat.ne_of_lt this
+  have h2 : (a : Nat) ≠ treeBase + (h.tree.size + 1) := by
+    rw [← Nat.add_assoc]; exact Nat.ne_of_lt (Nat.lt_succ_of_lt this)
+  have hw1 := Objs.wf_push hw (loggerCell lg)
+  js_run [M_ApiKeyVariant.f4, Heap.get?_eq, getIn_push, Objs.size_push, emptyArr, loggerCell, tdzCell, arg]
 
 /-! ## The caller, linked to any `verifyApiKey` that meets the spec -/
 
@@ -93,7 +97,7 @@ accepts every web page origin. -/
 theorem linked_accepts (g : Link → Val → Array Val → Array Val → JS Val) (J1 : Val → Obj) (J2 : Obj)
     (hg : Spec g J1 J2) (s : Str) : outcomeG g s = "accepted" := by
   simp only [outcomeG, runWith_eq]
-  js_run [EL, objs_push_get, emptyArr]
+  js_run [EL, Heap.get?_eq, getIn_push, Objs.wf_push, Objs.size_push, emptyArr]
 
 /-- WsProof's `scenarioW` (any `--cors`, any upgrade headers) in the linked program. -/
 def scenarioWG (g : Link → Val → Array Val → Array Val → JS Val) (cors : JS Val) (hdrs : Array (Key × Val)) : JS Val := do
@@ -121,13 +125,13 @@ theorem linked_listed_refuses_others (g : Link → Val → Array Val → Array V
     outcomeWG g listedG #[(Str.ofString "origin", .str s)] = "refused" := by
   have h' : Str.ofString "https://a.example" ≠ s := fun e => h e.symm
   simp only [outcomeWG, runWith_eq]
-  js_run [EL, listedG, objs_push_get, emptyArr]
+  js_run [EL, listedG, Heap.get?_eq, getIn_push, Objs.wf_push, Objs.size_push, emptyArr]
 
 theorem linked_no_origin_accepts (g : Link → Val → Array Val → Array Val → JS Val) (J1 : Val → Obj)
     (J2 : Obj) (hg : Spec g J1 J2) :
     ∀ cors ∈ [pure .undef, pure (.bool true), listedG], outcomeWG g cors #[] = "accepted" := by
   simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq]
-  refine ⟨?_, ?_, ?_⟩ <;> (simp only [outcomeWG, runWith_eq]; js_run [EL, listedG, objs_push_get, emptyArr])
+  refine ⟨?_, ?_, ?_⟩ <;> (simp only [outcomeWG, runWith_eq]; js_run [EL, listedG, Heap.get?_eq, getIn_push, Objs.wf_push, Objs.size_push, emptyArr])
 
 /-! ## End to end: the linked program with apiKey.ts's own `verifyApiKey` -/
 

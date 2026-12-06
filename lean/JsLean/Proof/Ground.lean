@@ -54,7 +54,7 @@ by the kernel to their head constructor (`none`, `some …`), user data or not. 
 def groundHeads : List Name := [`JsLean.Node.platformValue?, `JsLean.Node.platformCall?,
   `JsLean.Node.platformMethod?, `JsLean.Node.platformGet?, `JsLean.Node.numberMethod?,
   `JsLean.Node.splitName, `JsLean.Node.moduleCall?, `JsLean.pureGlobal?, `JsLean.promiseGlobal?,
-  `JsLean.envFact?, `JsLean.arrayElems, `JsLean.arg, `JsLean.keyOfNat]
+  `JsLean.envFact?, `JsLean.arrayElems, `JsLean.arg, `JsLean.keyOfNat, `JsLean.Heap.get?]
 
 /-- Atoms of kernel normalisation: string literals stay `Str.ofString "…"` (so hypotheses about
 them still match), numbers stay as written, user data stays a variable. -/
@@ -80,7 +80,7 @@ partial def kernelNf (e : Expr) (fuel : Nat := 64) : MetaM Expr := do
 /-- Heads that return data (not programs): normalised through their constructor fields. Program
 returning lookups only go to their head constructor, so the program stays as the library wrote it. -/
 def dataHeads : List Name := [`JsLean.Node.platformValue?, `JsLean.Node.splitName,
-  `JsLean.envFact?, `JsLean.arrayElems, `JsLean.arg, `JsLean.keyOfNat]
+  `JsLean.envFact?, `JsLean.arrayElems, `JsLean.arg, `JsLean.keyOfNat, `JsLean.Heap.get?]
 
 def groundHead (e : Expr) : SimpM Step := do
   let r ← if dataHeads.contains e.getAppFn.constName! then kernelNf e
