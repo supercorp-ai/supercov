@@ -100,6 +100,17 @@ pub(crate) enum Stage {
     /// A switch case's statements at the top of its consequent: placed
     /// last, so printed first.
     SwitchEntries,
+    /// The selections' temporaries' `let`, at the top of their scope or of
+    /// a decision's frame: placed after the decisions', so printed before.
+    SelectionTemporaries,
+    /// A selection tree's record after the declaration it initializes,
+    /// before the next statement's probes.
+    SelectionRecords,
+    /// The decisions' temporaries' `let`, at the top of their scope.
+    DecisionTemporaries,
+    /// A decision's outcomes at the top of a branch or a loop's body: placed
+    /// after the try and loop flags' statements there, so printed before.
+    DecisionEntries,
     /// The `try` and loop flags' `let`, at the top of their scope.
     ExtendedTemporaries,
     /// A `try`'s and a loop's statements at the top of its catch, finally
@@ -118,6 +129,9 @@ pub(crate) enum Stage {
     /// The block around a `try` or a loop that resets its flag: inside the
     /// statement's probe.
     ExtendedWrap,
+    /// The block a decision puts around its statement, holding the
+    /// statements before and after it.
+    DecisionWrap,
     /// The block around a switch that declares its flag.
     SwitchWrap,
     /// A JSX expression's rendered value.
@@ -135,6 +149,18 @@ pub(crate) enum Stage {
     OptionalMember,
     /// What an optional call's callee position records it reached.
     OptionalCall,
+    /// The record of the branch a conditional's value takes.
+    DecisionBranch,
+    /// A function a decision's value runs in where it has no statement to
+    /// declare its temporaries before.
+    DecisionFrame,
+    /// A decision's value, kept to record its outcome.
+    DecisionValue,
+    /// A decision's conditions, each kept in its temporary.
+    DecisionCondition,
+    /// A selection's records around its leaves and its tree: outside the
+    /// decision's where it holds what a decision put in an operand's place.
+    Selection,
     /// A relational or equality comparison's operands, read by the
     /// mutants' comparison probe.
     Comparison,
@@ -274,7 +300,7 @@ impl Edits {
     /// Supercov's statement before the author's text that starts at `at`.
     pub(crate) fn statement(&mut self, at: u32, text: String) {
         let group = match self.stage {
-            Stage::ExtendedWrap | Stage::SwitchWrap => Group::Wrap,
+            Stage::ExtendedWrap | Stage::DecisionWrap | Stage::SwitchWrap => Group::Wrap,
             _ => Group::Statement,
         };
         self.push(at, group, Piece::Statement(text));
@@ -320,6 +346,12 @@ impl Edits {
     pub(crate) fn open_expression(&mut self, at: u32, extent: u32, text: &str) {
         self.push(at, Group::OpenExpression, Piece::Inserted(text.into()))
             .extent = extent;
+    }
+
+    /// A piece of `open_expression`'s, in the order recorded: a statement
+    /// in a function Supercov runs the expression in.
+    pub(crate) fn open_expression_with(&mut self, at: u32, extent: u32, piece: Piece) {
+        self.push(at, Group::OpenExpression, piece).extent = extent;
     }
 
     /// The closing counterpart of `open_expression`, after the author's
@@ -388,7 +420,9 @@ impl Edits {
     fn sides(&self) -> (Group, Group) {
         match self.stage {
             Stage::Block => (Group::OpenStatement, Group::CloseStatement),
-            Stage::ExtendedWrap | Stage::SwitchWrap => (Group::Wrap, Group::CloseStatement),
+            Stage::ExtendedWrap | Stage::DecisionWrap | Stage::SwitchWrap => {
+                (Group::Wrap, Group::CloseStatement)
+            }
             _ => (Group::OpenExpression, Group::CloseExpression),
         }
     }
@@ -405,6 +439,9 @@ impl Edits {
     /// closing the latest `open` at `start` that nothing closed yet.
     pub(crate) fn close(&mut self, start: u32, end: u32, text: &str) {
         let (open, close) = self.sides();
+        // A wrapper, its opening and closing paired as `wrap`'s.
+        let pair = Some((self.stage, self.pairs));
+        self.pairs += 1;
         if let Some(opened) = self
             .items
             .iter_mut()
@@ -412,8 +449,11 @@ impl Edits {
             .find(|edit| edit.at == start && edit.group == open && edit.extent == u32::MAX)
         {
             opened.extent = end;
+            opened.pair = pair;
         }
-        self.push(end, close, Piece::Inserted(text.into())).extent = start;
+        let closed = self.push(end, close, Piece::Inserted(text.into()));
+        closed.extent = start;
+        closed.pair = pair;
     }
 
     /// Supercov's statement after the author's statement from `extent` to
@@ -430,6 +470,29 @@ impl Edits {
     }
 }
 
+/// The earlier transformers' wrappers of the author's expressions: where
+/// each opens, and where it ends.
+#[derive(Debug, Default)]
+pub(crate) struct Wrappers(rustc_hash::FxHashMap<u32, Vec<u32>>);
+
+impl Wrappers {
+    /// Where the text a wrapper opened at `at` ends: the widest such
+    /// wrapper's, reaching `end` but not past `bound`, or `end` where there
+    /// is none. A later transformer finds that wrapper's node in the place
+    /// of the author's expression, with only part of the author's text left
+    /// in it, and wraps all of it.
+    pub(crate) fn extent(&self, at: u32, end: u32, bound: u32) -> u32 {
+        self.0
+            .get(&at)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|extent| (end..=bound).contains(extent))
+            .max()
+            .unwrap_or(end)
+    }
+}
+
 /// Every transformer's edits.
 #[derive(Debug, Default)]
 pub(crate) struct EditList {
@@ -443,6 +506,17 @@ impl EditList {
         if let Some(why) = edits.unrecorded {
             self.unrecorded.get_or_insert(why);
         }
+    }
+
+    /// Where the wrappers recorded so far end, by where they open.
+    pub(crate) fn wrappers(&self) -> Wrappers {
+        let mut ends = rustc_hash::FxHashMap::<u32, Vec<u32>>::default();
+        for edit in &self.items {
+            if edit.group == Group::OpenExpression && edit.pair.is_some() {
+                ends.entry(edit.at).or_default().push(edit.extent);
+            }
+        }
+        Wrappers(ends)
     }
 
     /// Something changed the program in a way no edit records.
