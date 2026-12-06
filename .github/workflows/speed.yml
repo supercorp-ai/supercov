@@ -70,7 +70,7 @@ jobs:
             label: excalidraw
             node: 22
             rounds: 1
-            diagnose: 1
+            diagnose: 0
             answers: 0
             suites: build
             binaries: new=binaries/supercov-new/supercov

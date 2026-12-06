@@ -43,6 +43,13 @@ def kind(comm, cmd):
         # Which script, by the last two parts of its path.
         args = [part for part in cmd.split(' ')[1:] if part and not part.startswith('-')]
         script = '/'.join(args[0].split('/')[-2:]) if args else '?'
+        if script == '?':
+            # Diagnostic branch only: what the unnamed Node processes run.
+            try:
+                with open(os.path.join(os.path.dirname(out), 'logs', os.path.basename(out) + '.unnamed.txt'), 'a') as handle:
+                    handle.write(f'{comm}\t{cmd[:400]}\n')
+            except Exception:
+                pass
         return f'node other {script}'
     if comm.startswith('supercov'):
         return 'supercov'
