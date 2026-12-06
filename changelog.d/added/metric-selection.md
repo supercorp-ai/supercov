@@ -5,3 +5,6 @@
   A kind left out is no obligation in any view or export, and `merge` combines
   runs that measured different kinds kind by kind. The pull-request Action
   takes a `metric` input, one kind a line.
+  In JavaScript and TypeScript a run without branches places no branch probe,
+  so its tests and builds run with less overhead; the probes that stay record
+  as in a run of every kind.
