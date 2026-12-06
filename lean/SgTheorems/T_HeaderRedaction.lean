@@ -7,6 +7,21 @@ set_option maxHeartbeats 0
 
 namespace JsLean.Sg.T_HeaderRedaction
 
+/-- no configured headers reads as none -/
+theorem t0 : outcome "tests/headerRedaction.test.ts" 0 = "pass" := by kernel_decide
+
+/-- ordinary headers keep their values -/
+theorem t1 : outcome "tests/headerRedaction.test.ts" 1 = "pass" := by kernel_decide
+
+/-- a header named length is reported like any other -/
+theorem t2 : outcome "tests/headerRedaction.test.ts" 2 = "pass" := by kernel_decide
+
+/-- credential values are redacted, and their names are not -/
+theorem t3 : outcome "tests/headerRedaction.test.ts" 3 = "pass" := by kernel_decide
+
+/-- X-ApiKey is independently recognized and redacted -/
+theorem t4 : outcome "tests/headerRedaction.test.ts" 4 = "pass" := by kernel_decide
+
 /-- X-Auth is independently recognized and redacted -/
 theorem t5 : outcome "tests/headerRedaction.test.ts" 5 = "pass" := by kernel_decide
 

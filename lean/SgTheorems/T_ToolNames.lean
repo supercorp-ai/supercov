@@ -7,11 +7,29 @@ set_option maxHeartbeats 0
 
 namespace JsLean.Sg.T_ToolNames
 
+/-- neither option set rewrites nothing at all -/
+theorem t0 : outcome "tests/toolNames.test.ts" 0 = "pass" := by kernel_decide
+
+/-- an empty list of tools is a list: none of them -/
+theorem t1 : outcome "tests/toolNames.test.ts" 1 = "pass" := by kernel_decide
+
+/-- the startup listing names what is set -/
+theorem t2 : outcome "tests/toolNames.test.ts" 2 = "pass" := by kernel_decide
+
 /-- a prefix a tool name cannot carry is warned about at start -/
 theorem t3 : outcome "tests/toolNames.test.ts" 3 = "pass" := by kernel_decide
 
 /-- a call by the listed name reaches the server under its own -/
 theorem t4 : outcome "tests/toolNames.test.ts" 4 = "pass" := by kernel_decide
+
+/-- a call the client cannot see is answered with the unknown-tool error -/
+theorem t5 : outcome "tests/toolNames.test.ts" 5 = "pass" := by kernel_decide
+
+/-- everything but a tools/call request passes as it is -/
+theorem t6 : outcome "tests/toolNames.test.ts" 6 = "pass" := by kernel_decide
+
+/-- a list shows the allowed tools, prefixed, and keeps everything else -/
+theorem t7 : outcome "tests/toolNames.test.ts" 7 = "pass" := by kernel_decide
 
 /-- without a filter, every tool is listed; one without a name as it is -/
 theorem t8 : outcome "tests/toolNames.test.ts" 8 = "pass" := by kernel_decide
@@ -19,8 +37,56 @@ theorem t8 : outcome "tests/toolNames.test.ts" 8 = "pass" := by kernel_decide
 /-- a result without a list of tools is left alone -/
 theorem t9 : outcome "tests/toolNames.test.ts" 9 = "pass" := by kernel_decide
 
+/-- a prefixed name too long for clients is warned about once -/
+theorem t10 : outcome "tests/toolNames.test.ts" 10 = "pass" := by kernel_decide
+
+/-- a peer rewrites the answers to the tools/list requests it was sent -/
+theorem t11 : outcome "tests/toolNames.test.ts" 11 = "pass" := by kernel_decide
+
+/-- a server's own request under the id of a list still unanswered is not that list's answer -/
+theorem t12 : outcome "tests/toolNames.test.ts" 12 = "pass" := by kernel_decide
+
+/-- a peer passes everything else from the server as it is -/
+theorem t13 : outcome "tests/toolNames.test.ts" 13 = "pass" := by kernel_decide
+
+/-- a peer answers a refused call itself, after write returns -/
+theorem t14 : outcome "tests/toolNames.test.ts" 14 = "pass" := by kernel_decide
+
+/-- a peer ends, stops and goes as the server does -/
+theorem t15 : outcome "tests/toolNames.test.ts" 15 = "pass" := by kernel_decide
+
+/-- a batch is taken message by message, and stays a batch -/
+theorem t16 : outcome "tests/toolNames.test.ts" 16 = "pass" := by kernel_decide
+
+/-- a batch with nothing to change passes as it is, the same object -/
+theorem t17 : outcome "tests/toolNames.test.ts" 17 = "pass" := by kernel_decide
+
+/-- a batch of refused calls sends the server nothing -/
+theorem t18 : outcome "tests/toolNames.test.ts" 18 = "pass" := by kernel_decide
+
 /-- an empty toolNames renames nothing at all -/
 theorem t19 : outcome "tests/toolNames.test.ts" 19 = "pass" := by kernel_decide
+
+/-- a renamed tool is listed and called by its new name only; the rest are as they were -/
+theorem t20 : outcome "tests/toolNames.test.ts" 20 = "pass" := by kernel_decide
+
+/-- a new name is used exactly as given: the prefix goes on the other tools only -/
+theorem t21 : outcome "tests/toolNames.test.ts" 21 = "pass" := by kernel_decide
+
+/-- two tools can swap names -/
+theorem t22 : outcome "tests/toolNames.test.ts" 22 = "pass" := by kernel_decide
+
+/-- a tool whose name is another's new name is left out, once warned; the name calls the renamed one -/
+theorem t23 : outcome "tests/toolNames.test.ts" 23 = "pass" := by kernel_decide
+
+/-- tools filters by the server's own names, renamed or not -/
+theorem t24 : outcome "tests/toolNames.test.ts" 24 = "pass" := by kernel_decide
+
+/-- a whole list is the first page with no next one -/
+theorem t27 : outcome "tests/toolNames.test.ts" 27 = "pass" := by kernel_decide
+
+/-- a peer tells a missing rename from a whole list only -/
+theorem t28 : outcome "tests/toolNames.test.ts" 28 = "pass" := by kernel_decide
 
 /-- a clash names the hidden server's own name for the tool -/
 theorem t29 : outcome "tests/toolNames.test.ts" 29 = "pass" := by kernel_decide

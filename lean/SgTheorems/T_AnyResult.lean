@@ -10,4 +10,7 @@ namespace JsLean.Sg.T_AnyResult
 /-- anyResult hands back the result itself, through either SDK call -/
 theorem t0 : outcome "tests/anyResult.test.ts" 0 = "pass" := by kernel_decide
 
+/-- anyResult is not a zod 4 schema, so every SDK takes the plain path -/
+theorem t1 : outcome "tests/anyResult.test.ts" 1 = "pass" := by kernel_decide
+
 end JsLean.Sg.T_AnyResult
