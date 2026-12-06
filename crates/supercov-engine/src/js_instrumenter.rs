@@ -681,6 +681,19 @@ fn generate_output(
             Err(unsupported) => Err(unsupported.0.clone()),
         });
     });
+    #[cfg(test)]
+    let plan = {
+        tests::LAST_EDITED.with(|last| {
+            *last.borrow_mut() = plan.map(|plan| {
+                crate::js_edits::lay_out(plan, program, source)
+                    .map(|pieces| {
+                        crate::js_reconcile::finish(pieces, program.span, source, program).pieces
+                    })
+                    .map_err(str::to_owned)
+            });
+        });
+        None::<crate::js_edits::Plan>
+    };
     if let (Some(plan), Ok(reconciled), Some(check)) =
         (plan, &reconciled, std::env::var_os("SUPERCOV_EDITS_CHECK"))
     {
@@ -3726,14 +3739,6 @@ pub(crate) fn strong_enabled() -> bool {
 
 /// Whether the mutants' probes are placed: the comparison probe and those
 /// of arithmetic, compound assignment, method calls and concise arrows.
-/// `SUPERCOV_EDITS_CHECK`: run only the transformers that record their
-/// edits, and write beside each file whether the copy laid out from them is
-/// the reconciler's.
-fn edits_check() -> bool {
-    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CHECK.get_or_init(|| std::env::var_os("SUPERCOV_EDITS_CHECK").is_some())
-}
-
 fn probes_enabled() -> bool {
     if !PROBES_FOR_TEST.with(std::cell::Cell::get) {
         return false;
@@ -4826,7 +4831,19 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
                 };
                 let assign_v2 = helper_mark("assignV2");
                 let site = self.site(assignment.span, "assign");
-                let right = assignment.right.span();
+                // What a decision or a selection put in the value's place
+                // reaches to the assignment's end.
+                let right = match authored_span(&assignment.right) {
+                    Some(right) if crate::js_edits::is_supercovs(assignment.right.span()) => {
+                        Span::new(right.start, assignment.span.end)
+                    }
+                    Some(right) => right,
+                    None => {
+                        self.edits
+                            .unrecorded("an assignment probe's value of Supercov's");
+                        Span::default()
+                    }
+                };
                 self.edits.wrap(
                     right.start,
                     right.end,
@@ -5036,7 +5053,15 @@ impl<'a> VisitMut<'a> for InfectionProbeTransformer<'a, '_> {
                 Some(Statement::ReturnStatement(statement)) => statement.argument.as_ref(),
                 _ => arrow.get_expression(),
             };
-            match value.map(GetSpan::span) {
+            // What a decision or a selection put in the concise body's
+            // place reaches to the arrow's end.
+            let authored = value.and_then(|value| match authored_span(value) {
+                Some(span) if crate::js_edits::is_supercovs(value.span()) => {
+                    Some(Span::new(span.start, arrow.span.end))
+                }
+                span => span,
+            });
+            match authored {
                 Some(span) if !span.is_unspanned() => {
                     let value_v2 = helper_mark("valueV2");
                     let site = self.site(arrow.span, "arrow");
@@ -5726,6 +5751,8 @@ fn instrument_candidate_with_binding(
     capability_wrapper: Option<&str>,
     elide_type_imports: bool,
 ) -> Result<CandidateOutput, CandidateError> {
+    use crate::js_edits::{Edits, Stage};
+    use crate::js_reconcile::Piece;
     let _positions = PositionScope::enter();
     let source_type =
         project_source_type(Path::new(file)).map_err(CandidateError::UnknownSourceType)?;
@@ -5966,9 +5993,6 @@ fn instrument_candidate_with_binding(
     let default_entered_v2 = names.allocate("__scDE");
     let typescript = parsed.program.source_type.is_typescript();
     let ast = AstBuilder::new(&allocator);
-    // Only the transformers that record their edits, to check the copy laid
-    // out from the edits against the reconciler's.
-    let edits_only = edits_check();
     let mut plan = crate::js_edits::Plan::default();
     let mut assignment_name_safety = AssignmentNameSafetyTransformer {
         ast,
@@ -6240,13 +6264,49 @@ fn instrument_candidate_with_binding(
         parameter_depth: 0,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         after_statement: None,
+        after_text: None,
         label_body: false,
         labelled: false,
         inline_names: None,
+        source,
+        temporaries: Edits::new(Stage::DecisionTemporaries),
+        entries: Edits::new(Stage::DecisionEntries),
+        blocks: Edits::new(Stage::Block),
+        wraps: Edits::new(Stage::DecisionWrap),
+        branches: Edits::new(Stage::DecisionBranch),
+        values: Edits::new(Stage::DecisionValue),
+        conditions: Edits::new(Stage::DecisionCondition),
+        frames: Vec::new(),
+        wrappers: plan.list.wrappers(),
+        bound: u32::MAX,
+        probe_block: None,
+        arrow_body: None,
+        unterminated_before: None,
     };
-    if !edits_only {
-        transformer.visit_program(&mut parsed.program);
+    transformer.visit_program(&mut parsed.program);
+    for stage in [
+        Stage::DecisionTemporaries,
+        Stage::DecisionEntries,
+        Stage::DecisionWrap,
+        Stage::DecisionBranch,
+        Stage::DecisionValue,
+        Stage::DecisionCondition,
+    ] {
+        let edits = match stage {
+            Stage::DecisionTemporaries => &mut transformer.temporaries,
+            Stage::DecisionEntries => &mut transformer.entries,
+            Stage::DecisionWrap => &mut transformer.wraps,
+            Stage::DecisionBranch => &mut transformer.branches,
+            Stage::DecisionValue => &mut transformer.values,
+            _ => &mut transformer.conditions,
+        };
+        plan.list.add(std::mem::replace(edits, Edits::new(stage)));
     }
+    plan.list.add(std::mem::replace(
+        &mut transformer.blocks,
+        Edits::new(Stage::Block),
+    ));
+    let decision_frames = std::mem::take(&mut transformer.frames);
     let mut logical_transformer = LogicalValueTransformer {
         ast,
         select_short_v2: select_short_v2.clone(),
@@ -6269,10 +6329,51 @@ fn instrument_candidate_with_binding(
         logical_targets: selection_targets,
         assignment_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
+        source,
+        edits: Edits::new(Stage::Selection),
+        temporaries: Edits::new(Stage::SelectionTemporaries),
+        frame_temporaries: HashMap::default(),
+        after_declaration_text: Vec::new(),
+        after_declarations: Edits::new(Stage::SelectionRecords),
+        arrow_body: None,
+        decision_frames: decision_frames
+            .iter()
+            .map(|(span, _)| span_key(*span))
+            .collect(),
+        wrappers: plan.list.wrappers(),
+        bound: u32::MAX,
     };
-    if !edits_only {
-        logical_transformer.visit_program(&mut parsed.program);
+    logical_transformer.visit_program(&mut parsed.program);
+    plan.list.add(std::mem::replace(
+        &mut logical_transformer.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::Selection),
+    ));
+    plan.list.add(std::mem::replace(
+        &mut logical_transformer.after_declarations,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::SelectionRecords),
+    ));
+    plan.list.add(std::mem::replace(
+        &mut logical_transformer.temporaries,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::SelectionTemporaries),
+    ));
+    // A decision's frame: `(()=>{let ..;return value;})()`, the selections'
+    // `let` first.
+    let mut frames = Edits::new(Stage::DecisionFrame);
+    for (span, names) in decision_frames {
+        let (start, end) = (span.start, span.end);
+        frames.open_expression(start, end, "(()=>{");
+        if let Some(selections) = logical_transformer
+            .frame_temporaries
+            .remove(&span_key(span))
+        {
+            frames.open_expression_with(start, end, Piece::Statement(selections));
+        }
+        let own = format!("let {};", names.join(","));
+        frames.open_expression_with(start, end, Piece::Statement(own));
+        frames.open_expression(start, end, "return ");
+        frames.close_expression(end, start, ";})()");
     }
+    plan.list.add(frames);
     let mut switch_transformer = SwitchTransformer {
         ast,
         coverage_hit: coverage_hit.clone(),
@@ -7216,6 +7317,10 @@ pub(crate) fn authored_span(expression: &Expression<'_>) -> Option<Span> {
             authored_span(&parenthesized.expression)
                 .into_iter()
                 .collect()
+        }
+        // A decision's condition kept in its temporary.
+        Expression::AssignmentExpression(assignment) => {
+            authored_span(&assignment.right).into_iter().collect()
         }
         _ => Vec::new(),
     };
@@ -9511,9 +9616,101 @@ struct LogicalValueTransformer<'a, 's> {
     /// The same four points for `||=`, `&&=` and `??=`.
     assignment_targets: HashMap<SpanKey, usize>,
     source_sensitive_functions: HashSet<SpanKey>,
+    source: &'a str,
+    /// The text of the selections' records, and of their temporaries'
+    /// declarations, which go first in their body.
+    edits: crate::js_edits::Edits,
+    temporaries: crate::js_edits::Edits,
+    /// The text of `after_declaration`, and where it goes before the next
+    /// statement: inserted after that statement's probe was.
+    after_declaration_text: Vec<String>,
+    after_declarations: crate::js_edits::Edits,
+    /// The expression of the arrow whose body is about to be walked, where
+    /// the function probe made `{probe;return expression;}` of it.
+    arrow_body: Option<Span>,
+    /// The expressions the decisions run in a function of Supercov's, and
+    /// the selections' `let` that goes first in each.
+    decision_frames: HashSet<SpanKey>,
+    frame_temporaries: HashMap<SpanKey, String>,
+    /// As the decisions' `wrappers` and `bound`.
+    wrappers: crate::js_edits::Wrappers,
+    bound: u32,
+}
+
+/// Where a body's temporaries go that is a block Supercov made: the function
+/// probe's of an arrow's expression, or a decision's frame around one.
+#[derive(Clone, Copy)]
+enum MadeBody {
+    Arrow(Span),
+    Frame(Span),
 }
 
 impl<'a> LogicalValueTransformer<'a, '_> {
+    /// Whether `instrument_assignment` takes the place of the item.
+    fn assigned(&self, item: Option<&Expression<'a>>) -> bool {
+        matches!(item, Some(Expression::AssignmentExpression(assignment))
+            if self.assignment_targets.contains_key(&span_key(assignment.span)))
+    }
+
+    /// The text `leave_scope` puts first in a body: before the decisions'
+    /// temporaries there, inside a block or a frame Supercov made of it.
+    fn record_temporaries(
+        &mut self,
+        names: &[String],
+        statements: &oxc_allocator::Vec<'a, Statement<'a>>,
+        directives: &[oxc_ast::ast::Directive<'a>],
+        end: u32,
+        frame: Option<MadeBody>,
+    ) {
+        let typed = if self.typescript { ":any" } else { "" };
+        let mut text = String::from("let ");
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(name);
+            text.push_str(typed);
+        }
+        text.push(';');
+        match frame {
+            Some(MadeBody::Arrow(span)) => {
+                self.temporaries.statement(span.start, text);
+                return;
+            }
+            Some(MadeBody::Frame(span)) => {
+                self.frame_temporaries.insert(span_key(span), text);
+                return;
+            }
+            None => {}
+        }
+        if let Some(directive) = crate::js_edits::directives_end(directives, self.source) {
+            self.temporaries.terminate(directive);
+        }
+        let at = statements
+            .iter()
+            .find_map(authored_statement)
+            .map_or(end, crate::js_edits::statement_start);
+        self.temporaries.statement(at, text);
+    }
+
+    /// Where the author's text of a selection's operand is, before or after
+    /// an earlier transformer wrapped it: outside what wrapped it, inside
+    /// whatever is around the author's own expression.
+    fn record_operand(&mut self, operand: &Expression<'a>, open: &str, close: &str) {
+        let slot = crate::js_edits::is_supercovs(operand.span());
+        let span = authored_span(operand).unwrap_or_else(|| {
+            self.edits
+                .unrecorded("a selection operand of Supercov's alone");
+            Span::default()
+        });
+        let end = if slot {
+            self.wrappers.extent(span.start, span.end, self.bound)
+        } else {
+            span.end
+        };
+        self.edits.wrap(span.start, end, open, close, slot);
+    }
+
     fn identifier(&self, name: &str) -> Expression<'a> {
         self.ast
             .expression_identifier(Span::default(), self.ast.ident(name))
@@ -9551,7 +9748,13 @@ impl<'a> LogicalValueTransformer<'a, '_> {
         self.scope_declarations.push(Vec::new());
     }
 
-    fn leave_scope(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
+    fn leave_scope(
+        &mut self,
+        statements: &mut oxc_allocator::Vec<'a, Statement<'a>>,
+        directives: &[oxc_ast::ast::Directive<'a>],
+        end: u32,
+        frame: Option<MadeBody>,
+    ) {
         let names = self
             .scope_declarations
             .pop()
@@ -9559,6 +9762,7 @@ impl<'a> LogicalValueTransformer<'a, '_> {
         if names.is_empty() {
             return;
         }
+        self.record_temporaries(&names, statements, directives, end, frame);
         statements.insert(0, probe_temporaries(self.ast, names, self.typescript));
     }
 
@@ -9607,8 +9811,12 @@ impl<'a> LogicalValueTransformer<'a, '_> {
         left_path.extend_from_slice(path);
         let mut right_path = vec![first * 4 + 3];
         right_path.extend_from_slice(path);
+        let (left, right) = operand_bounds(logical, self.bound);
+        let outer = std::mem::replace(&mut self.bound, left);
         self.instrument_operand(&mut logical.left, &left_path);
+        self.bound = right;
         self.instrument_operand(&mut logical.right, &right_path);
+        self.bound = outer;
     }
 
     fn instrument_operand(&mut self, operand: &mut Expression<'a>, path: &[usize]) {
@@ -9624,6 +9832,38 @@ impl<'a> LogicalValueTransformer<'a, '_> {
             self.instrument_tree(logical, path);
             return;
         }
+        let number = crate::js_edits::number;
+        let (open, close) = match *path {
+            [step] if step % 4 == 3 => (
+                format!(
+                    "{}({},{},",
+                    self.select_right_v2,
+                    self.probe_file_v2,
+                    number(step / 4)
+                ),
+                ")".to_owned(),
+            ),
+            [step] => (
+                format!(
+                    "{}({},{},",
+                    self.select_short_v2,
+                    self.probe_file_v2,
+                    number(step / 4)
+                ),
+                format!(",{})", number(step % 4)),
+            ),
+            _ => (
+                format!("{}({},", self.select_path_v2, self.probe_file_v2),
+                format!(
+                    ",{})",
+                    path.iter()
+                        .map(|step| number(*step))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            ),
+        };
+        self.record_operand(operand, &open, &close);
         self.visit_expression(operand);
         let value = operand.take_in(self.ast.allocator);
         *operand = match *path {
@@ -9729,6 +9969,46 @@ impl<'a> LogicalValueTransformer<'a, '_> {
         }
     }
 
+    /// `recorded_before`, as the code generator prints it.
+    fn recorded_before_text(
+        &self,
+        frame: &str,
+        tree: Option<usize>,
+        leaf: usize,
+        deciders: &[(usize, Vec<usize>)],
+    ) -> Option<String> {
+        if deciders.iter().all(|(_, points)| points.is_empty()) {
+            return None;
+        }
+        let number = crate::js_edits::number;
+        if let [(_, points)] = deciders {
+            let hits = points
+                .iter()
+                .map(|point| {
+                    format!(
+                        "{}({},{})",
+                        self.coverage_hit_v2,
+                        self.probe_file_v2,
+                        number(*point)
+                    )
+                })
+                .collect::<Vec<_>>();
+            return Some(if hits.len() == 1 {
+                hits.into_iter().next().expect("one hit")
+            } else {
+                format!("({})", hits.join(","))
+            });
+        }
+        let tree = tree.expect("a tree with a choice of leaves has a table");
+        Some(format!(
+            "{}({},{},{frame},{})",
+            self.select_next_v2,
+            self.probe_file_v2,
+            number(tree),
+            number(leaf)
+        ))
+    }
+
     /// What the leaf evaluated before this one decided. Where only one leaf
     /// can come before, its points are hit there. Where several can, the
     /// frame says which, and the runtime reads its points from the tree's
@@ -9774,12 +10054,23 @@ impl<'a> LogicalValueTransformer<'a, '_> {
             inner = &mut parenthesized.expression;
         }
         if let Expression::LogicalExpression(logical) = inner {
+            let (left, right) = operand_bounds(logical, self.bound);
+            let outer = std::mem::replace(&mut self.bound, left);
             self.name_leaves(&mut logical.left, next_leaf, frame, tree, before);
+            self.bound = right;
             self.name_leaves(&mut logical.right, next_leaf, frame, tree, before);
+            self.bound = outer;
             return;
         }
         let leaf = *next_leaf;
         *next_leaf += 1;
+        let mut open = String::from("(");
+        if let Some(before) = self.recorded_before_text(frame, tree, leaf, &before[leaf]) {
+            open.push_str(&before);
+            open.push(',');
+        }
+        open.push_str(&format!("({frame}={}),", crate::js_edits::number(leaf)));
+        self.record_operand(expression, &open, ")");
         self.visit_expression(expression);
         let value = expression.take_in(self.ast.allocator);
         let mut steps = self.ast.vec_with_capacity(3);
@@ -9852,8 +10143,12 @@ impl<'a> LogicalValueTransformer<'a, '_> {
             self.trees.len() - 1
         });
         let mut next_leaf = 0;
+        let (left, right) = operand_bounds(logical, self.bound);
+        let outer = std::mem::replace(&mut self.bound, left);
         self.name_leaves(&mut logical.left, &mut next_leaf, &frame, tree, &before);
+        self.bound = right;
         self.name_leaves(&mut logical.right, &mut next_leaf, &frame, tree, &before);
+        self.bound = outer;
         let (helper, index) = match tree {
             Some(tree) => (self.select_end_v2.clone(), tree),
             None => (self.select_end2_v2.clone(), first),
@@ -9880,6 +10175,37 @@ impl<'a> LogicalValueTransformer<'a, '_> {
             _ => None,
         };
         let right_evaluated = self.scratch("_scAR");
+        let number = crate::js_edits::number;
+        // Inside a decision's condition the assignment is; outside a
+        // decision's record of the value assigned.
+        self.edits.wrap(
+            assignment.span.start,
+            assignment.span.end,
+            &format!(
+                "(({right_evaluated}=0),{}({},{},(",
+                self.select_assign_end_v2,
+                self.probe_file_v2,
+                number(first)
+            ),
+            &format!("),{right_evaluated}))"),
+            false,
+        );
+        let helper = if inferred_name.is_some() {
+            &self.select_named_right_v2
+        } else {
+            &self.select_right_v2
+        };
+        let open = format!("{helper}({},{},", self.probe_file_v2, number(first));
+        let name = inferred_name
+            .as_ref()
+            .map_or(String::new(), |name| format!(",`{name}`"));
+        let outer = std::mem::replace(&mut self.bound, assignment.span.end);
+        self.record_operand(
+            &assignment.right,
+            &open,
+            &format!("{name},({right_evaluated}=1))"),
+        );
+        self.bound = outer;
         let set = |value| {
             self.ast.expression_assignment(
                 Span::default(),
@@ -9927,14 +10253,47 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
     fn visit_program(&mut self, program: &mut Program<'a>) {
         self.enter_scope();
         walk_mut::walk_program(self, program);
-        self.leave_scope(&mut program.body);
+        self.leave_scope(
+            &mut program.body,
+            &program.directives,
+            program.span.end,
+            None,
+        );
     }
 
     fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
         let frameless = std::mem::take(&mut self.frameless);
+        // Where the body is a block Supercov made: the function probe's of
+        // an arrow's expression, or a decision's frame around an expression.
+        let frame = match self.arrow_body.take() {
+            Some(span) => Some(MadeBody::Arrow(span)),
+            None if crate::js_edits::is_supercovs(body.span) => {
+                let returned = body
+                    .statements
+                    .iter()
+                    .find_map(|statement| match statement {
+                        Statement::ReturnStatement(returned) => {
+                            returned.argument.as_ref().and_then(authored_span)
+                        }
+                        _ => None,
+                    });
+                match returned {
+                    Some(span) if self.decision_frames.contains(&span_key(span)) => {
+                        Some(MadeBody::Frame(span))
+                    }
+                    _ => {
+                        self.edits
+                            .unrecorded("a selection's temporaries in a function of Supercov's");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         self.enter_scope();
         walk_mut::walk_function_body(self, body);
-        self.leave_scope(&mut body.statements);
+        let end = body.span.end.saturating_sub(1);
+        self.leave_scope(&mut body.statements, &body.directives, end, frame);
         self.frameless = frameless;
     }
 
@@ -9955,6 +10314,30 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
             );
             self.visit_statement(&mut statements[index]);
             self.aliasing = aliasing;
+            let texts = std::mem::take(&mut self.after_declaration_text);
+            if !texts.is_empty() {
+                let statement = &statements[index];
+                let span = statement.span();
+                if crate::js_edits::unterminated(statement, self.source) {
+                    self.edits.terminate(span.end);
+                }
+                // Before the author's next statement, and its probe; after the
+                // declaration where it is the last.
+                let next = statements[index + 1..]
+                    .iter()
+                    .find_map(authored_statement)
+                    .map(crate::js_edits::statement_start);
+                let start = crate::js_edits::statement_start(statement);
+                match next {
+                    Some(at) => texts
+                        .into_iter()
+                        .for_each(|text| self.after_declarations.statement(at, text)),
+                    // A later statement after it is printed first.
+                    None => texts.into_iter().rev().for_each(|text| {
+                        self.edits.close_statement_with(span.end, start, text);
+                    }),
+                }
+            }
             for recorded in std::mem::take(&mut self.after_declaration) {
                 index += 1;
                 statements.insert(
@@ -9986,6 +10369,14 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
             if let Expression::LogicalExpression(logical) = tree {
                 assert_planned(&self.logical_targets, logical.span);
                 let site = self.name_tree(logical);
+                self.after_declaration_text.push(format!(
+                    "{}({},{},{},{});",
+                    site.helper,
+                    self.probe_file_v2,
+                    crate::js_edits::number(site.index),
+                    name.name,
+                    site.frame
+                ));
                 let recorded = self.record_tree(&site, self.identifier(&name.name));
                 self.after_declaration.push(recorded);
                 self.aliasing = aliasing;
@@ -10031,12 +10422,65 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
         {
             return;
         }
+        let statements = &function.body.statements;
+        self.arrow_body = if !crate::js_edits::is_supercovs(function.span)
+            && statements
+                .iter()
+                .all(|statement| crate::js_edits::is_supercovs(statement.span()))
+            && let Some(Statement::ReturnStatement(returned)) = statements.last()
+            && let Some(argument) = &returned.argument
+        {
+            authored_span(argument)
+        } else {
+            None
+        };
         walk_mut::walk_arrow_function_expression(self, function);
     }
 
     // A with body is left uninstrumented: its object environment can
     // intercept probe identifiers (see `enter_with_statement`).
     fn visit_with_statement(&mut self, _statement: &mut WithStatement<'a>) {}
+
+    // An item `instrument_assignment` takes the place of: the reconciler
+    // prints the list again.
+    fn visit_call_expression(&mut self, call: &mut CallExpression<'a>) {
+        if call
+            .arguments
+            .iter()
+            .any(|argument| self.assigned(argument.as_expression()))
+        {
+            self.edits.reprint_call(call, self.source);
+        }
+        walk_mut::walk_call_expression(self, call);
+    }
+
+    fn visit_new_expression(&mut self, new: &mut NewExpression<'a>) {
+        if new
+            .arguments
+            .iter()
+            .any(|argument| self.assigned(argument.as_expression()))
+        {
+            self.edits.reprint_new(new);
+        }
+        walk_mut::walk_new_expression(self, new);
+    }
+
+    fn visit_array_expression(&mut self, array: &mut oxc_ast::ast::ArrayExpression<'a>) {
+        if array
+            .elements
+            .iter()
+            .any(|element| self.assigned(element.as_expression()))
+        {
+            self.edits.reprint_array(array);
+        }
+        walk_mut::walk_array_expression(self, array);
+    }
+
+    fn visit_computed_member_expression(&mut self, member: &mut ComputedMemberExpression<'a>) {
+        let property = rebuilt_member_property(member);
+        walk_mut::walk_computed_member_expression(self, member);
+        record_rebuilt_member(&mut self.edits, member, property, self.source);
+    }
 
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
         let key = span_key(expression.span());
@@ -10048,7 +10492,20 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
             } else {
                 // The tree's value, recorded by a call around it; see
                 // `name_leaves`.
+                let span = logical.span;
                 let site = self.name_tree(logical);
+                self.edits.wrap(
+                    span.start,
+                    span.end,
+                    &format!(
+                        "{}({},{},",
+                        site.helper,
+                        self.probe_file_v2,
+                        crate::js_edits::number(site.index)
+                    ),
+                    &format!(",{})", site.frame),
+                    false,
+                );
                 let tree = expression.take_in(self.ast.allocator);
                 *expression = self.record_tree(&site, tree);
             }
@@ -10159,10 +10616,12 @@ impl<'a> SwitchTransformer<'a, '_> {
                 None,
             );
             let entered_assignment = self.entered_assignment(&entered);
+            // The author's first statement, inside a decision's block around
+            // it.
             let at = case
                 .consequent
                 .iter()
-                .find(|statement| !crate::js_edits::is_supercovs(statement.span()))
+                .find_map(authored_statement)
                 .map_or(case.span.end, crate::js_edits::statement_start);
             let texts = [self.printed(&selected), self.printed(&entered_assignment)];
             for text in texts {
@@ -10973,6 +11432,8 @@ struct ControlProbeV2Transformer<'a, 's> {
     /// it: the statement that records it, and for a `do … while` one before
     /// the loop.
     after_statement: Option<(Option<Statement<'a>>, Statement<'a>)>,
+    /// Their text: the statement before, if any, and the one after.
+    after_text: Option<(Option<String>, String)>,
     /// The statement being visited is the body of a label, which has to stay
     /// on it: what goes after the statement goes after the label.
     label_body: bool,
@@ -10982,6 +11443,112 @@ struct ControlProbeV2Transformer<'a, 's> {
     /// The temporaries of a decision inside a parameter default, for the
     /// arrow that has to declare them around its conditional expression.
     inline_names: Option<Vec<String>>,
+    source: &'a str,
+    /// The text of the decisions' records: their temporaries' declarations,
+    /// which go first in their body; their outcomes at the top of a branch
+    /// or a loop's body; the block around a decided statement; and around
+    /// an expression, a branch's record, a value's, a condition's.
+    temporaries: crate::js_edits::Edits,
+    entries: crate::js_edits::Edits,
+    /// The braces of a block made of a branch's statement and its record.
+    blocks: crate::js_edits::Edits,
+    wraps: crate::js_edits::Edits,
+    branches: crate::js_edits::Edits,
+    values: crate::js_edits::Edits,
+    conditions: crate::js_edits::Edits,
+    /// The expressions a function of Supercov's runs in, with the
+    /// temporaries it declares: its text waits for the selections' own
+    /// temporaries there, which go first in it.
+    frames: Vec<(Span, Vec<String>)>,
+    /// The earlier transformers' wrappers, and how far the author's text of
+    /// the expression being wrapped can reach: a wrapper of an earlier
+    /// one's node in its place wraps the whole of that one's text.
+    wrappers: crate::js_edits::Wrappers,
+    bound: u32,
+    /// The statement probe's block being walked, which holds one statement
+    /// of the author's: a block of this transformer's around that statement
+    /// goes inside it.
+    probe_block: Option<Span>,
+    /// The expression of the arrow whose body is about to be walked, where
+    /// the function probe made `{probe;return expression;}` of it.
+    arrow_body: Option<Span>,
+    /// Where the author's statement before the one about to be visited ends
+    /// without its `;`: a block made around the next one needs it.
+    unterminated_before: Option<u32>,
+}
+
+/// A statement of the author's inside what this transformer and the
+/// statement probe put in its place: itself, or the statement in a block
+/// of Supercov's.
+fn authored_statement<'s, 'a>(statement: &'s Statement<'a>) -> Option<&'s Statement<'a>> {
+    if !crate::js_edits::is_supercovs(statement.span()) {
+        return Some(statement);
+    }
+    match statement {
+        Statement::BlockStatement(block) => block.body.iter().find_map(authored_statement),
+        _ => None,
+    }
+}
+
+/// The author's property of an optional member whose object an earlier
+/// transformer put in a helper, before it is wrapped.
+fn rebuilt_member_property(member: &ComputedMemberExpression<'_>) -> Option<Span> {
+    (member.optional
+        && crate::js_edits::is_supercovs(member.object.span())
+        && !crate::js_edits::is_supercovs(member.expression.span()))
+    .then(|| member.expression.span())
+}
+
+/// The reconciler prints such a member again once its author's property is
+/// replaced rather than wrapped: `?.[` and `]` its own, the
+/// author's space around the property gone.
+fn record_rebuilt_member(
+    edits: &mut crate::js_edits::Edits,
+    member: &ComputedMemberExpression<'_>,
+    property: Option<Span>,
+    source: &str,
+) {
+    let Some(property) = property else {
+        return;
+    };
+    if !crate::js_edits::is_supercovs(member.expression.span()) {
+        return;
+    }
+    let (Some(object), Some(close)) = (
+        authored_span(&member.object),
+        source[property.end as usize..].find(']'),
+    ) else {
+        edits.unrecorded("a member of Supercov's printed again");
+        return;
+    };
+    let open = if member.optional { "?.[" } else { "[" };
+    edits.replace(object.end, property.start, open);
+    edits.replace(property.end, property.end + close as u32 + 1, "]");
+}
+
+/// How far the author's text of each operand of `logical` can reach, inside
+/// `bound`: the left one's to where the right one starts, the right one's to
+/// where the expression ends.
+fn operand_bounds(logical: &LogicalExpression<'_>, bound: u32) -> (u32, u32) {
+    let right = if crate::js_edits::is_supercovs(logical.span) {
+        bound
+    } else {
+        bound.min(logical.span.end)
+    };
+    let left = authored_span(&logical.right).map_or(right, |span| span.start.min(right));
+    (left, right)
+}
+
+/// How the code generator parenthesizes a decision's outcome read back from
+/// its temporaries: `&` binds tighter than `^`, `^` than `|`, and an operand
+/// on the right of its own operator keeps its parentheses.
+fn shape_precedence(shape: &ValueShape) -> u8 {
+    match shape {
+        ValueShape::Condition(_) => 4,
+        ValueShape::And(..) => 3,
+        ValueShape::Not(_) => 2,
+        ValueShape::Or(..) => 1,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -11091,6 +11658,34 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             .expression_call(Span::default(), arrow, NONE, self.ast.vec(), false)
     }
 
+    /// The text `wrap_inline_frame` puts around the expression at `span`:
+    /// outside every other wrapper of the same text.
+    fn record_inline_frame(&mut self, span: Span, names: &[String]) {
+        self.frames.push((span, names.to_vec()));
+    }
+
+    /// The text `prepend_declarations` puts first in a body.
+    fn record_declarations(
+        &mut self,
+        names: &[String],
+        statements: &oxc_allocator::Vec<'a, Statement<'a>>,
+        directives: &[oxc_ast::ast::Directive<'a>],
+        end: u32,
+    ) {
+        if names.is_empty() {
+            return;
+        }
+        if let Some(directive) = crate::js_edits::directives_end(directives, self.source) {
+            self.temporaries.terminate(directive);
+        }
+        let text = format!("let {};", names.join(","));
+        let at = statements
+            .iter()
+            .find_map(authored_statement)
+            .map_or(end, crate::js_edits::statement_start);
+        self.temporaries.statement(at, text);
+    }
+
     fn prepend_declarations(
         &self,
         names: Vec<String>,
@@ -11174,11 +11769,15 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     /// conditions' temporaries are cleared, so one that is not evaluated adds
     /// nothing when the outcome is recorded.
     fn instrument_condition(
-        &self,
+        &mut self,
         expression: Expression<'a>,
         applied: &AppliedDecision,
         index: usize,
     ) -> Expression<'a> {
+        // An earlier transformer's sequence is printed in its own.
+        let (span, slot) = self.authored(&expression);
+        let sequence = !slot && matches!(expression, Expression::SequenceExpression(_));
+        self.record_condition(span, slot, sequence, applied, index);
         let mut steps = self.ast.vec();
         // A decision whose every vector is known from its outcome keeps no
         // values: its one condition sets the frame, if anything reads it, and
@@ -11213,7 +11812,7 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     }
 
     fn instrument_conditions(
-        &self,
+        &mut self,
         expression: &mut Expression<'a>,
         applied: &AppliedDecision,
         next_index: &mut usize,
@@ -11225,8 +11824,12 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             Expression::LogicalExpression(logical)
                 if matches!(logical.operator, LogicalOperator::And | LogicalOperator::Or) =>
             {
+                let (left, right) = operand_bounds(logical, self.bound);
+                let outer = std::mem::replace(&mut self.bound, left);
                 self.instrument_conditions(&mut logical.left, applied, next_index);
+                self.bound = right;
                 self.instrument_conditions(&mut logical.right, applied, next_index);
+                self.bound = outer;
             }
             Expression::UnaryExpression(unary)
                 if unary.operator.is_not() && has_compound_boolean_decision(&unary.argument) =>
@@ -11240,6 +11843,175 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
                 *expression = self.instrument_condition(original, applied, index);
             }
         }
+    }
+
+    /// The text `instrument_condition` puts around a condition.
+    fn record_condition(
+        &mut self,
+        span: Span,
+        slot: bool,
+        sequence: bool,
+        applied: &AppliedDecision,
+        index: usize,
+    ) {
+        // A comma expression is the one condition an operand of a comma or
+        // an assignment's value keeps its parentheses around.
+        let (left, right) = if sequence { ("(", ")") } else { ("", "") };
+        let Some(value) = applied.values.get(index) else {
+            if !applied.frame.is_empty() {
+                self.conditions.wrap(
+                    span.start,
+                    span.end,
+                    &format!("(({}=1),{left}", applied.frame),
+                    &format!("{right})"),
+                    slot,
+                );
+            }
+            return;
+        };
+        let mut open = String::from("((");
+        if index == 0 {
+            open.push_str(&applied.frame);
+            open.push_str("=1),");
+            for name in &applied.values[1..] {
+                open.push('(');
+                open.push_str(name);
+                open.push_str("=0),");
+            }
+        } else {
+            open.push_str(&applied.frame);
+            open.push_str("+=");
+            open.push_str(&crate::js_edits::number(3_usize.pow(index as u32)));
+            open.push_str("),");
+        }
+        open.push('(');
+        open.push_str(value);
+        open.push('=');
+        open.push_str(left);
+        self.conditions
+            .wrap(span.start, span.end, &open, &format!("{right}))"), slot);
+    }
+
+    /// `encoded`, as the code generator prints it.
+    fn encoded_text(&self, applied: &AppliedDecision) -> String {
+        let mut text = applied.frame.clone();
+        for (index, name) in applied.values.iter().enumerate() {
+            if index == 0 {
+                text.push_str("+ +!!");
+            } else {
+                text.push('+');
+                text.push_str(&crate::js_edits::number(3_usize.pow(index as u32)));
+                text.push_str("*+!!");
+            }
+            text.push_str(name);
+        }
+        text
+    }
+
+    /// `shape_bits`, as the code generator prints it.
+    fn shape_text(&self, shape: &ValueShape, applied: &AppliedDecision) -> String {
+        let operand = |inner: &ValueShape, right: bool, outer: u8| {
+            let text = self.shape_text(inner, applied);
+            let precedence = shape_precedence(inner);
+            if precedence < outer || (right && precedence == outer) {
+                format!("({text})")
+            } else {
+                text
+            }
+        };
+        match shape {
+            ValueShape::Condition(index) => format!("+!!{}", applied.values[*index]),
+            ValueShape::And(left, right) => {
+                format!("{}&{}", operand(left, false, 3), operand(right, true, 3))
+            }
+            ValueShape::Or(left, right) => {
+                format!("{}|{}", operand(left, false, 1), operand(right, true, 1))
+            }
+            ValueShape::Not(inner) => format!("1^{}", operand(inner, true, 2)),
+        }
+    }
+
+    /// `outcome`, as the code generator prints it.
+    fn outcome_text(&self, applied: &AppliedDecision, outcome: bool) -> String {
+        let vector = match applied.forced[usize::from(outcome)] {
+            Some(vector) => crate::js_edits::number(vector as usize),
+            None => self.encoded_text(applied),
+        };
+        format!(
+            "{}({},{vector}{})",
+            self.probe_end_v2,
+            crate::js_edits::number(applied.index),
+            if outcome { ",1" } else { "" }
+        )
+    }
+
+    /// `settled`, as the code generator prints it.
+    fn settled_text(&self, applied: &AppliedDecision) -> String {
+        format!("{},{}=0", self.outcome_text(applied, true), applied.frame)
+    }
+
+    /// The author's text an expression is, and whether it is a node of an
+    /// earlier transformer's there, which a wrapper then goes outside of.
+    fn authored(&mut self, expression: &Expression<'a>) -> (Span, bool) {
+        let slot = crate::js_edits::is_supercovs(expression.span());
+        let span = authored_span(expression).unwrap_or_else(|| {
+            self.conditions
+                .unrecorded("a decision's expression of Supercov's alone");
+            Span::default()
+        });
+        if !slot {
+            return (span, false);
+        }
+        let end = self.wrappers.extent(span.start, span.end, self.bound);
+        (Span::new(span.start, end), true)
+    }
+
+    /// The text `prepend_statement` puts at the head of `body`.
+    fn record_prepend(&mut self, body: &Statement<'a>, text: String) {
+        use crate::js_edits::statement_start;
+        let Statement::BlockStatement(block) = body else {
+            // Made a block of the two, around the probes' too.
+            let start = statement_start(body);
+            let end = body.span().end;
+            self.blocks.open(start, "{");
+            self.entries.statement(start, text);
+            if crate::js_edits::unterminated(body, self.source) {
+                self.blocks.terminate(end);
+            }
+            self.blocks.close(start, end, "}");
+            return;
+        };
+        let authors = !crate::js_edits::is_supercovs(block.span)
+            && self.source.as_bytes().get(block.span.start as usize) == Some(&b'{');
+        let first = block.body.iter().find_map(authored_statement);
+        // In the author's block, or the statement probe's or this
+        // transformer's around one statement: before what was there.
+        let Some(first) = first else {
+            if authors {
+                self.entries.statement(block.span.end - 1, text);
+            } else {
+                self.entries
+                    .unrecorded("a decision's record in a block of nothing");
+            }
+            return;
+        };
+        self.entries.statement(statement_start(first), text);
+    }
+
+    /// The block `visit_statement` makes around a decided statement: inside
+    /// the statement probe's block around the same statement.
+    fn record_around(&mut self, statement: &Statement<'a>, before: Option<String>, after: String) {
+        let span = statement.span();
+        let start = crate::js_edits::statement_start(statement);
+        self.wraps.open(start, "{");
+        if let Some(before) = before {
+            self.wraps.statement(start, before);
+        }
+        if crate::js_edits::unterminated(statement, self.source) {
+            self.wraps.terminate(span.end);
+        }
+        self.wraps.close(start, span.end, "}");
+        self.wraps.close_statement_with(span.end, start, after);
     }
 
     /// The decision's vector in base 3, from its temporaries: nothing for a
@@ -11299,6 +12071,34 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     ) {
         let inline = pending.iter().any(|(applied, _)| applied.inline);
         let result = self.scratch_for("_scR", inline);
+        let (span, slot) = self.authored(expression);
+        let mut open = String::from("((");
+        let mut close = String::from(")");
+        for (applied, shape) in &pending {
+            open.push('(');
+            open.push_str(&applied.frame);
+            open.push_str("=0),");
+            for name in &applied.values {
+                open.push('(');
+                open.push_str(name);
+                open.push_str("=0),");
+            }
+            close.push(',');
+            close.push_str(&format!(
+                "{}({},{},{})",
+                self.probe_end_v2,
+                crate::js_edits::number(applied.index),
+                self.encoded_text(applied),
+                self.shape_text(shape, applied)
+            ));
+        }
+        open.push('(');
+        open.push_str(&result);
+        open.push('=');
+        close.push(',');
+        close.push_str(&result);
+        close.push_str("))");
+        self.values.wrap(span.start, span.end, &open, &close, slot);
         // The decision that left the tree pending, at least, each with a
         // condition at least.
         let mut steps = self
@@ -11330,6 +12130,7 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         );
         *expression = if inline {
             names.push(result);
+            self.record_inline_frame(span, &names);
             self.wrap_inline_frame(observed, &names)
         } else {
             observed
@@ -11416,7 +12217,8 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
 
     /// Put `first` at the head of a branch or a loop body, making it a block
     /// if it is a single statement.
-    fn prepend_statement(&self, body: &mut Statement<'a>, first: Statement<'a>) {
+    fn prepend_statement(&mut self, body: &mut Statement<'a>, first: Statement<'a>, text: String) {
+        self.record_prepend(body, text);
         if let Statement::BlockStatement(block) = body {
             block.body.insert(0, first);
             return;
@@ -11461,6 +12263,10 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     /// leaves a loop from its body, where the outcome is already recorded.
     fn record_false_after(&mut self, applied: &AppliedDecision, before: Option<Statement<'a>>) {
         let after = self.when_unsettled(applied, self.outcome(applied, false));
+        self.after_text = Some((
+            before.is_some().then(|| format!("{}=0;", applied.frame)),
+            format!("{}&&{};", applied.frame, self.outcome_text(applied, false)),
+        ));
         self.after_statement = Some((before, after));
     }
 
@@ -11475,7 +12281,8 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             let entered = self
                 .ast
                 .statement_expression(Span::default(), self.settled(applied));
-            self.prepend_statement(body, entered);
+            let text = format!("{};", self.settled_text(applied));
+            self.prepend_statement(body, entered, text);
             self.record_false_after(applied, None);
             return;
         }
@@ -11483,7 +12290,8 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         // test came before this iteration. It is cleared before the loop,
         // because a test that threw the last time the loop ran left it set.
         let entered = self.when_unsettled(applied, self.settled(applied));
-        self.prepend_statement(body, entered);
+        let text = format!("{}&&({});", applied.frame, self.settled_text(applied));
+        self.prepend_statement(body, entered, text);
         let before = self
             .ast
             .statement_expression(Span::default(), self.assign(&applied.frame, self.number(0)));
@@ -11561,6 +12369,8 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         reads: DecisionReads,
     ) -> Option<AppliedDecision> {
         if plan.condition_count > 32 {
+            self.conditions
+                .unrecorded("a decision too wide for the encoding");
             let frame_name = self.scratch_for("_scF", plan.inline_frame);
             let mut next_index = 0;
             self.instrument_conditions_v1(test, &frame_name, &mut next_index);
@@ -11652,13 +12462,34 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         self.enter_declaration_scope();
         walk_mut::walk_program(self, program);
         let declarations = self.leave_declaration_scope();
+        self.record_declarations(
+            &declarations,
+            &program.body,
+            &program.directives,
+            program.span.end,
+        );
         self.prepend_declarations(declarations, &mut program.body);
     }
 
     fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
+        let arrow_body = self.arrow_body.take();
         self.enter_declaration_scope();
         walk_mut::walk_function_body(self, body);
         let declarations = self.leave_declaration_scope();
+        if let Some(span) = arrow_body
+            && !declarations.is_empty()
+        {
+            // In the function probe's block, before its probe.
+            self.temporaries
+                .statement(span.start, format!("let {};", declarations.join(",")));
+        } else {
+            self.record_declarations(
+                &declarations,
+                &body.statements,
+                &body.directives,
+                body.span.end - 1,
+            );
+        }
         self.prepend_declarations(declarations, &mut body.statements);
     }
 
@@ -11684,6 +12515,18 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         }
         let outer_parameter_depth = self.parameter_depth;
         self.parameter_depth = 0;
+        let statements = &function.body.statements;
+        self.arrow_body = if statements
+            .iter()
+            .all(|statement| crate::js_edits::is_supercovs(statement.span()))
+            && let Some(Statement::ReturnStatement(returned)) = statements.last()
+            && let Some(argument) = &returned.argument
+            && !crate::js_edits::is_supercovs(argument.span())
+        {
+            Some(argument.span())
+        } else {
+            None
+        };
         walk_mut::walk_arrow_function_expression(self, function);
         self.parameter_depth = outer_parameter_depth;
     }
@@ -11702,7 +12545,27 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
     // of the two, so it can stand wherever one statement can. A label stays
     // on its statement, where `break` and `continue` look for it, and the
     // block goes around the outermost label.
+    fn visit_statements(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
+        let mut previous = None;
+        for statement in statements.iter_mut() {
+            self.unterminated_before = previous;
+            self.visit_statement(statement);
+            // A probe between them may be merged away: the statement before
+            // is the author's before it.
+            if crate::js_edits::is_supercovs(statement.span())
+                && matches!(statement, Statement::ExpressionStatement(_))
+            {
+                continue;
+            }
+            previous = (!crate::js_edits::is_supercovs(statement.span())
+                && crate::js_edits::unterminated(statement, self.source))
+            .then(|| statement.span().end);
+        }
+        self.unterminated_before = None;
+    }
+
     fn visit_statement(&mut self, statement: &mut Statement<'a>) {
+        let unterminated_before = self.unterminated_before.take();
         let label_body = self.label_body;
         self.label_body = matches!(statement, Statement::LabeledStatement(_));
         self.labelled = label_body;
@@ -11712,6 +12575,14 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
             return;
         }
         if let Some((before, after)) = self.after_statement.take() {
+            let (before_text, after_text) = self
+                .after_text
+                .take()
+                .expect("the text of what goes around a decided statement");
+            if let Some(end) = unterminated_before {
+                self.wraps.terminate(end);
+            }
+            self.record_around(statement, before_text, after_text);
             let decided = statement.take_in(self.ast.allocator);
             let mut recorded = self.ast.vec_with_capacity(3);
             recorded.extend(before);
@@ -11719,6 +12590,14 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
             recorded.push(after);
             *statement = self.ast.statement_block(Span::default(), recorded);
         }
+    }
+
+    fn visit_block_statement(&mut self, block: &mut oxc_ast::ast::BlockStatement<'a>) {
+        let probes = !crate::js_edits::is_supercovs(block.span)
+            && self.source.as_bytes().get(block.span.start as usize) != Some(&b'{');
+        let outer = std::mem::replace(&mut self.probe_block, probes.then_some(block.span));
+        walk_mut::walk_block_statement(self, block);
+        self.probe_block = outer;
     }
 
     // A static block is a scope of its own for the temporaries: inside a
@@ -11730,12 +12609,20 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         self.enter_declaration_scope();
         walk_mut::walk_static_block(self, block);
         let declarations = self.leave_declaration_scope();
+        self.record_declarations(&declarations, &block.body, &[], block.span.end - 1);
         self.prepend_declarations(declarations, &mut block.body);
         self.parameter_depth = outer_parameter_depth;
     }
 
+    fn visit_computed_member_expression(&mut self, member: &mut ComputedMemberExpression<'a>) {
+        let property = rebuilt_member_property(member);
+        walk_mut::walk_computed_member_expression(self, member);
+        record_rebuilt_member(&mut self.values, member, property, self.source);
+    }
+
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
-        let key = span_key(expression.span());
+        let span = expression.span();
+        let key = span_key(span);
         let value = self.value_decisions.get(&key).copied().map(|root| {
             let mut next = 0;
             (
@@ -11749,6 +12636,7 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         // Only `visit_conditional_expression` sets the names, at its end, and
         // only `walk_expression` calls it: the expression is that conditional.
         if let Some(names) = self.inline_names.take() {
+            self.record_inline_frame(span, &names);
             let conditional = expression.take_in(self.ast.allocator);
             *expression = self.wrap_inline_frame(conditional, &names);
         }
@@ -11799,7 +12687,9 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
             let taken = self
                 .ast
                 .statement_expression(Span::default(), self.outcome(&applied, true));
-            self.prepend_statement(&mut statement.consequent, taken);
+            let text = format!("{};", self.outcome_text(&applied, true));
+            self.prepend_statement(&mut statement.consequent, taken, text);
+            self.after_text = Some((None, format!("1&&{};", self.outcome_text(&applied, false))));
             let skipped = self.ast.statement_expression(
                 Span::default(),
                 self.ast.expression_logical(
@@ -11816,18 +12706,21 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
             let taken = self
                 .ast
                 .statement_expression(Span::default(), self.settled(&applied));
-            self.prepend_statement(&mut statement.consequent, taken);
+            let text = format!("{};", self.settled_text(&applied));
+            self.prepend_statement(&mut statement.consequent, taken, text);
             self.record_false_after(&applied, None);
             return;
         };
         let skipped = self
             .ast
             .statement_expression(Span::default(), self.outcome(&applied, false));
-        self.prepend_statement(alternate, skipped);
+        let text = format!("{};", self.outcome_text(&applied, false));
+        self.prepend_statement(alternate, skipped, text);
         let taken = self
             .ast
             .statement_expression(Span::default(), self.outcome(&applied, true));
-        self.prepend_statement(&mut statement.consequent, taken);
+        let text = format!("{};", self.outcome_text(&applied, true));
+        self.prepend_statement(&mut statement.consequent, taken, text);
     }
 
     fn visit_conditional_expression(&mut self, expression: &mut ConditionalExpression<'a>) {
@@ -11837,6 +12730,17 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         let applied = plan.and_then(|plan| {
             self.apply_decision(&mut expression.test, plan, DecisionReads::Nothing)
         });
+        let outer = self.bound;
+        self.bound = authored_span(&expression.alternate).map_or(outer, |span| span.start);
+        let consequent = self.authored(&expression.consequent);
+        self.bound = if crate::js_edits::is_supercovs(expression.span) {
+            outer
+        } else {
+            outer.min(expression.span.end)
+        };
+        let alternate = self.authored(&expression.alternate);
+        self.bound = outer;
+        let spans = [consequent, alternate];
         self.visit_expression(&mut expression.consequent);
         self.visit_expression(&mut expression.alternate);
         let Some(applied) = applied else {
@@ -11846,12 +12750,22 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
         // source map, and the printer maps neither a sequence nor a call:
         // the branch started at whatever token came before it. `void` is
         // mapped, and here it is mapped to the branch's own start.
-        for (branch, outcome) in [
+        for ((branch, outcome), span) in [
             (&mut expression.consequent, true),
             (&mut expression.alternate, false),
-        ] {
+        ]
+        .into_iter()
+        .zip(spans)
+        {
             let value = branch.take_in(self.ast.allocator);
             let start = value.span().start;
+            self.branches.wrap(
+                span.0.start,
+                span.0.end,
+                &format!("((void {}),", self.outcome_text(&applied, outcome)),
+                ")",
+                span.1,
+            );
             let record = self.ast.expression_unary(
                 Span::new(start, start + 1),
                 UnaryOperator::Void,
@@ -14115,6 +15029,40 @@ pub(crate) mod tests {
         /// What the last copy was made of, or why the code generator printed it.
         pub(super) static LAST_RECONCILED: std::cell::RefCell<Option<Result<Vec<crate::js_reconcile::Piece>, String>>> =
             const { std::cell::RefCell::new(None) };
+        /// What the last copy laid out from the transformers' edits was made
+        /// of, or why it could not be laid out.
+        pub(super) static LAST_EDITED: std::cell::RefCell<Option<Result<Vec<crate::js_reconcile::Piece>, String>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The decisions' and the selections' text, recorded as edits, is the
+    /// reconciler's copy piece for piece: around a statement probe's block
+    /// and an arrow's, inside an optional call's helper, in a call's list
+    /// the reconciler prints again, and a default's frame.
+    #[test]
+    fn the_decisions_and_selections_edits_lay_out_the_reconcilers_copy() {
+        let cases = [
+            (
+                "src/decisions.js",
+                "function f(a, b, c) {\n  if (a && b) g();\n  if (a || b) { g(); } else h();\n  if (a && b) return 1\n  while (a && b) g();\n  do { g() } while (a || b)\n  for (let i = 0; a && i < b; i++) g();\n  const x = a && b || c;\n  const y = (a && b) ? 1 : 2;\n  label: if (a && b) g();\n  return x ? y : 0;\n}\nfunction k(p = a && b ? 1 : 2) { return p }\nif (a && !b) g()\nwhile(x) if(a&&b) g()\nconst m = (a, b) => a && b || c;\nswitch (x) { case 1: if (a && b) g(); break; }\n",
+            ),
+            (
+                "src/selections.js",
+                "function f(a, b, c, d) {\n  g(a || b);\n  g(a && b.c);\n  g(a ?? b);\n  g((a || b) && c);\n  g(a || b || c || d);\n  const x = a || b\n  const y = a && b, z = c ?? d;\n  let w = a || b;\n  a ||= b;\n  a.p &&= function () {};\n  c ??= () => 1;\n  h = function () {};\n  return a || b\n}\nfunction k(p = a || b, q = (c && d) || a) { return p }\nclass C { x = a || b; static y = c && d || a; }\nexport const e = a || b;\ng(a || (b, c));\n",
+            ),
+            (
+                "src/optional.js",
+                "v = s?.[a || 'x'];\nv = s.t?.[ a || 'x' ];\nv = q ?? w(s?.[a || 'x']);\nconst r = o.p?.(n) || n;\nif (o?.p() && q) g();\nf(1, x ||= y, 2);\nnew F(x ??= y);\n[x &&= y, 1];\n",
+            ),
+        ];
+        for (file, source) in cases {
+            let (_, pieces) = reconciled(source, file);
+            let edited = LAST_EDITED
+                .with(|last| last.borrow_mut().take())
+                .expect("the edits were laid out")
+                .unwrap_or_else(|why| panic!("{file}: {why}"));
+            assert_eq!(edited, pieces, "{file}");
+        }
     }
 
     /// `instrument_candidate`'s copy as written to the workspace, and what it
