@@ -41,7 +41,7 @@ function ofJ(slots, j) {
   if ('$slot' in j) return slots[j.$slot]
   if ('$u' in j) return undefined
   if ('$f' in j) { f64.setBigUint64(0, BigInt('0x' + j.$f)); return f64.getFloat64(0) }
-  if ('$o' in j) { const o = {}; for (const [k, v] of Object.entries(j.$o)) o[k] = ofJ(slots, v); return o }
+  if ('$o' in j) { const o = {}; for (const [k, v] of (Array.isArray(j.$o) ? j.$o : Object.entries(j.$o))) Object.defineProperty(o, k, { value: ofJ(slots, v), enumerable: true, writable: true, configurable: true }); return o }
   throw new Error('argument form')
 }
 
@@ -50,7 +50,7 @@ function resolve(name) {
   if (name.startsWith('new:')) { isNew = true; name = name.slice(4) }
   let root, path
   if (name.startsWith('global:')) { root = globalThis; path = name.slice(7) }
-  else { const [m, p] = name.split('#'); root = require(m); path = p.replace(/^default\./, '') }
+  else { const [m, p] = name.split('#'); root = require(m); path = p.replace(/^(default|\*)\./, '') }
   const parts = path.split('.')
   let thisV = root, f = root
   for (const p of parts) { thisV = f; f = f[p] }
@@ -70,6 +70,8 @@ export function runCase(c) {
     } else if (st[0] === 'method') {
       const r = slots[st[1]]
       v = caught(() => r[st[2]](...args))
+    } else if (st[0] === 'value') {
+      v = resolve(st[1]).f
     } else if (st[0] === 'get') {
       v = caught(() => slots[st[1]][st[2]])
     }

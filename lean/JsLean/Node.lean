@@ -3,6 +3,7 @@ import JsLean.Node.Text
 import JsLean.Node.Hash
 import JsLean.Node.Url
 import JsLean.Node.Net
+import JsLean.Node.Inspect
 /-!
 # Node platform models
 
@@ -15,8 +16,15 @@ Node built-ins that translated code calls, modelled so they need no recording:
   `TextEncoder`, `TextDecoder` (UTF-8)
 * `JSON.parse`, `encodeURI(Component)`, `decodeURI(Component)`, `parseInt`, `parseFloat`,
   `Number.prototype.toString(radix)` and `Number::toString` for every number
+* `node:path` (POSIX): `join`, `resolve`, `normalize`, `isAbsolute`, `dirname`, `basename`, `extname`,
+  `relative`, `parse`, `format`, `toNamespacedPath`, `sep`, `delimiter`
+* `node:url`: `fileURLToPath`, `pathToFileURL` (POSIX), `format`, and the `URL`/`URLSearchParams`
+  re-exports
+* `node:util` `format` and `inspect` (default options; primitives, plain objects, arrays), `node:os` `EOL`
 
-Effects (`randomUUID`, `randomBytes`, clocks) return `none`, so they come from recordings.
+Effects (`randomUUID`, `randomBytes`, clocks, `process.cwd()`) return `none`, so they come from
+recordings: `path.resolve`, `path.relative` and `url.pathToFileURL` return `none` exactly when they
+would read the working directory.
 
 Entry points:
 * `platformCall? name this args`: a call by the name the translator emits (`global:URL`,
@@ -26,6 +34,9 @@ Entry points:
   objects this module creates. They are `Kind.native "host:<Class>" data`; `isHost` tells them apart
   from built-in functions.
 * `numberMethod? x m args` (`toString`) and `numberToStr` (`Number::toString`).
+* `platformValue? name`: imported values that are not functions (`node:path#sep`, `node:os#EOL`).
+
+Module names may carry `node:` or not, and members may be named directly, as `default.X` or as `*.X`.
 -/
 namespace JsLean.Node
 
@@ -216,7 +227,11 @@ def splitName (name : String) : String × String × Bool :=
     match rest.splitOn "#" with
     | [m, p] =>
       let m := if m.startsWith "node:" then (m.drop 5).toString else m
-      let p := if p.startsWith "default." then (p.drop 8).toString else p
+      let p := if p.startsWith "default." then (p.drop 8).toString
+        else if p.startsWith "*." then (p.drop 2).toString else p
+      -- `path` is `path.posix` on POSIX; `path/posix` is the same module
+      let m := if m == "path/posix" then "path" else m
+      let p := if m == "path" && p.startsWith "posix." then (p.drop 6).toString else p
       (m, p, isNew)
     | _ => ("", rest, isNew)
 
@@ -529,6 +544,280 @@ def bufferStatic (p : String) (args : Array Val) : Option (JS Val) :=
     | _ => argType "length"
   | _ => none
 
+/-! ## `node:path`, `node:url` helpers, `node:util`, `node:os` -/
+
+def strType {α} (what : String) : JS α :=
+  nodeError "TypeError" "ERR_INVALID_ARG_TYPE" s!"The \"{what}\" argument must be of type string"
+
+def pathStr (v : Val) (what : String) : JS Str := do
+  match v with
+  | .str s => return s
+  | _ => strType what
+
+/-- `path.resolve`: `none` when no argument is absolute (that reads `process.cwd()`). -/
+def resolveCall (args : Array Val) : Option (JS Val) := Id.run do
+  if args.isEmpty then return none
+  if args.size == 1 && (match args[0]! with | .str s => s.isEmpty || s == #[dotU] | _ => false) then return none
+  let mut strs : Array Str := #[]
+  let mut i := args.size
+  for _ in [0:args.size] do
+    i := i - 1
+    match args[i]! with
+    | .str p =>
+      strs := #[p] ++ strs
+      if isAbsPath p then return some (pure (.str ((resolveAbs strs).getD #[])))
+    | _ => return some (strType s!"paths[{i}]")
+  return none
+
+/-- A `path.format` field: a string, or empty for a falsy value. -/
+def fieldStr (o : Val) (k : String) : JS Str := do
+  match ← getProp o (S k) with
+  | .str s => return s
+  | .undef | .null | .bool false => return #[]
+  | .num f => if f == 0 || f.isNaN then return #[] else unsup s!"a number in {k}"
+  | _ => unsup s!"a non-string {k}"
+
+def isPlainObjArg (v : Val) : JS Bool := do
+  match v with
+  | .ref a =>
+    let o ← load a
+    return (o.kind matches .plain) || (o.kind matches .error _) || (isHost o).isSome
+  | _ => return false
+
+def pathCall? (p : String) (args : Array Val) : Option (JS Val) :=
+  let a0 := arg args 0
+  let one := fun (f : Str → Str) => some (do return .str (f (← pathStr a0 "path")))
+  match p with
+  | "join" => some do
+    let mut ss : Array Str := #[]
+    for v in args do ss := ss.push (← pathStr v "path")
+    return .str (pathJoin ss)
+  | "resolve" => resolveCall args
+  | "normalize" => one pathNormalize
+  | "isAbsolute" => some do return .bool (isAbsPath (← pathStr a0 "path"))
+  | "dirname" => one pathDirname
+  | "extname" => one pathExtname
+  | "basename" => some do
+    let suf ← match arg args 1 with
+      | .undef => pure none
+      | v => some <$> pathStr v "suffix"
+    return .str (pathBasename (← pathStr a0 "path") suf)
+  | "relative" =>
+    match a0, arg args 1 with
+    | .str f, .str t => (pathRelative f t).map fun r => pure (.str r)
+    | .str _, _ => some (strType "to")
+    | _, _ => some (strType "from")
+  | "toNamespacedPath" => some (pure a0)
+  | "parse" => some do
+    let (root, dir, base, ext, name) := pathParse (← pathStr a0 "path")
+    newObject #[(S "root", .str root), (S "dir", .str dir), (S "base", .str base), (S "ext", .str ext), (S "name", .str name)]
+  | "format" => some do
+    let isObj ← match a0 with
+      | .ref a => do
+        let o ← load a
+        pure !((o.kind matches .array) || (o.kind matches .closure ..) || (o.kind matches .classCtor ..))
+      | _ => pure false
+    if !isObj then nodeError "TypeError" "ERR_INVALID_ARG_TYPE" "The \"pathObject\" argument must be of type object"
+    let dir ← fieldStr a0 "dir"
+    let root ← fieldStr a0 "root"
+    let base ← fieldStr a0 "base"
+    let name ← if base.isEmpty then fieldStr a0 "name" else pure #[]
+    let ext ← if base.isEmpty then fieldStr a0 "ext" else pure #[]
+    return .str (pathFormat dir root base name ext)
+  | _ => none
+
+/-- `url.fileURLToPath` (POSIX). -/
+def fileURLToPathCall (args : Array Val) : JS Val := do
+  if let .ref _ := arg args 1 then
+    if truthy (← getProp (arg args 1) (S "windows")) then unsup "fileURLToPath with windows"
+  let u ← match arg args 0 with
+    | .str s => do
+      match ← parseUrl s none with
+      | some u => pure u
+      | none => invalidUrl s
+    | .ref a => do
+      match isHost (← load a) with
+      | some ("URL", d) => pure (urlOfData d)
+      | _ =>
+        if truthy (← getProp (.ref a) (S "href")) then unsup "fileURLToPath of a URL-like object"
+        nodeError "TypeError" "ERR_INVALID_ARG_TYPE" "The \"path\" argument must be of type string or an instance of URL"
+    | _ => nodeError "TypeError" "ERR_INVALID_ARG_TYPE" "The \"path\" argument must be of type string or an instance of URL"
+  if u.scheme.toString != "file" then nodeError "TypeError" "ERR_INVALID_URL_SCHEME" "The URL must be of scheme file"
+  if !(u.host.getD #[]).isEmpty then nodeError "TypeError" "ERR_INVALID_FILE_URL_HOST" "File URL host must be \"localhost\" or empty on linux"
+  let p := u.pathname
+  for h : n in [0:p.size] do
+    if p[n] == 37 then
+      let third := (p[n + 2]?.getD 0).toNat ||| 0x20
+      if p[n + 1]? == some 50 && third == 102 then
+        nodeError "TypeError" "ERR_INVALID_FILE_URL_PATH" "File URL path must not include encoded / characters"
+  if p.contains 37 then return .str (← uriDecode p "") else return .str p
+
+/-- The characters `pathToFileURL` escapes before parsing (`node_url.cc`). -/
+def fileUrlEscape (c : UInt16) : Option String :=
+  match c.toNat with
+  | 0 => "%00" | 9 => "%09" | 10 => "%0A" | 13 => "%0D" | 32 => "%20" | 34 => "%22" | 35 => "%23"
+  | 37 => "%25" | 63 => "%3F" | 91 => "%5B" | 92 => "%5C" | 93 => "%5D" | 94 => "%5E" | 124 => "%7C"
+  | 126 => "%7E"
+  | _ => none
+
+/-- `url.pathToFileURL` (POSIX); `none` for a relative path (it reads `process.cwd()`). -/
+def pathToFileURLCall? (args : Array Val) : Option (JS Val) :=
+  match arg args 0 with
+  | .str fp =>
+    match resolveAbs #[fp] with
+    | none => none
+    | some r => some do
+      if let .ref _ := arg args 1 then
+        if truthy (← getProp (arg args 1) (S "windows")) then unsup "pathToFileURL with windows"
+      let r := if fp.back? == some slashU && r.back? != some slashU then r.push slashU else r
+      let esc := r.foldl (fun acc c => match fileUrlEscape c with | some e => acc ++ S e | none => acc.push c) #[]
+      match basicParse (S "file://" ++ esc) none with
+      | .ok u => newUrl u
+      | .error (.unsup w) => unsup w
+      | .error .fail => invalidUrl r
+  | _ => some (strType "paths[0]")
+
+def noEscapeAuth (c : Nat) : Bool :=
+  (48 ≤ c && c ≤ 58) || (65 ≤ c && c ≤ 90) || (97 ≤ c && c ≤ 122) ||
+  c == 33 || (39 ≤ c && c ≤ 42) || c == 45 || c == 46 || c == 95 || c == 126
+
+def pctHex (b : Nat) : Str := #[37, hexUpper (b / 16), hexUpper (b % 16)]
+
+/-- `encodeStr(auth, noEscapeAuth, hexTable)` from `internal/querystring`. -/
+def encodeAuth (s : Str) : JS Str := do
+  let mut out : Str := #[]
+  let mut i := 0
+  for _ in [0:s.size] do
+    if i ≥ s.size then break
+    let c := s[i]!.toNat
+    if c < 0x80 then
+      out := if noEscapeAuth c then out.push s[i]! else out ++ pctHex c
+    else if c < 0x800 then
+      out := out ++ pctHex (0xC0 ||| (c >>> 6)) ++ pctHex (0x80 ||| (c &&& 0x3F))
+    else if c < 0xD800 || c ≥ 0xE000 then
+      out := out ++ pctHex (0xE0 ||| (c >>> 12)) ++ pctHex (0x80 ||| ((c >>> 6) &&& 0x3F)) ++ pctHex (0x80 ||| (c &&& 0x3F))
+    else
+      i := i + 1
+      if i ≥ s.size then nodeError "URIError" "ERR_INVALID_URI" "URI malformed"
+      let c2 := s[i]!.toNat &&& 0x3FF
+      let cp := 0x10000 + (((c &&& 0x3FF) <<< 10) ||| c2)
+      out := out ++ pctHex (0xF0 ||| (cp >>> 18)) ++ pctHex (0x80 ||| ((cp >>> 12) &&& 0x3F)) ++
+        pctHex (0x80 ||| ((cp >>> 6) &&& 0x3F)) ++ pctHex (0x80 ||| (cp &&& 0x3F))
+    i := i + 1
+  return out
+
+/-- A legacy `Url` field read with `||` semantics: a string, `#[]` for falsy, a number's text. -/
+def legacyField (o : Val) (k : String) : JS Str := do
+  match ← getProp o (S k) with
+  | .str s => return s
+  | .undef | .null | .bool false => return #[]
+  | .num f => if f == 0 || f.isNaN then return #[] else return numberToStr f
+  | _ => unsup s!"url.format with a non-string {k}"
+
+def slashedProtocols : List String :=
+  ["http", "http:", "https", "https:", "ftp", "ftp:", "gopher", "gopher:", "file", "file:", "ws", "ws:", "wss", "wss:"]
+
+/-- `Url.prototype.format` on a plain object. -/
+def legacyUrlFormat (o : Val) : JS Str := do
+  let mut auth ← legacyField o "auth"
+  if !auth.isEmpty then auth := (← encodeAuth auth).push 64
+  let mut protocol ← legacyField o "protocol"
+  if !protocol.isEmpty && protocol.back? != some 58 then protocol := protocol.push 58
+  let mut pathname ← legacyField o "pathname"
+  let mut hash ← legacyField o "hash"
+  let mut host : Str := #[]
+  let mut query : Str := #[]
+  let hostF ← legacyField o "host"
+  if !hostF.isEmpty then host := auth ++ hostF
+  else
+    let hostname ← legacyField o "hostname"
+    if !hostname.isEmpty then
+      let v6 := hostname[0]! == 91 && hostname.back? == some 93
+      host := auth ++ (if hostname.contains 58 && !v6 then #[91] ++ hostname ++ #[93] else hostname)
+      let port ← legacyField o "port"
+      if !port.isEmpty then host := (host.push 58) ++ port
+  let queryV ← getProp o (S "query")
+  let searchF ← legacyField o "search"
+  if let .ref _ := queryV then
+    if searchF.isEmpty then unsup "url.format with a query object (querystring.stringify)"
+  let _ := query
+  let mut search := searchF
+  if pathname.contains 35 || pathname.contains 63 then
+    pathname := pathname.foldl (fun acc c => if c == 35 then acc ++ S "%23" else if c == 63 then acc ++ S "%3F" else acc.push c) #[]
+  let slashes := truthy (← getProp o (S "slashes"))
+  if slashes || slashedProtocols.contains protocol.toString then
+    if slashes || !host.isEmpty then
+      if !pathname.isEmpty && pathname[0]! != 47 then pathname := #[47] ++ pathname
+      host := S "//" ++ host
+    else if protocol.size ≥ 4 && protocol.extract 0 4 == S "file" then
+      host := S "//"
+  if search.contains 35 then search := search.foldl (fun acc c => if c == 35 then acc ++ S "%23" else acc.push c) #[]
+  if !hash.isEmpty && hash[0]! != 35 then hash := #[35] ++ hash
+  if !search.isEmpty && search[0]! != 63 then search := #[63] ++ search
+  return protocol ++ host ++ pathname ++ search ++ hash
+
+def urlFormatCall (args : Array Val) : JS Val := do
+  match arg args 0 with
+  | .str _ => unsup "url.format of a string (legacy url.parse)"
+  | .ref a =>
+    match isHost (← load a) with
+    | some ("URL", d) =>
+      let opts := arg args 1
+      let mut fragment := true
+      let mut unicode := false
+      let mut search := true
+      let mut auth := true
+      if truthy opts then
+        let ok ← match opts with
+          | .ref oa => do let oo ← load oa; pure !((oo.kind matches .array) || (oo.kind matches .closure ..))
+          | _ => pure false
+        if !ok then nodeError "TypeError" "ERR_INVALID_ARG_TYPE" "The \"options\" argument must be of type object"
+        let rd := fun (k : String) => do
+          let v ← getProp opts (S k)
+          pure (if v matches .undef || v matches .null then none else some (truthy v))
+        if let some b ← rd "fragment" then fragment := b
+        if let some b ← rd "unicode" then unicode := b
+        if let some b ← rd "search" then search := b
+        if let some b ← rd "auth" then auth := b
+      let u := urlOfData d
+      if unicode then
+        if let some h := u.host then
+          if (h.toString.toLower.splitOn "xn--").length > 1 then unsup "url.format with unicode (IDNA)"
+      let u := if fragment then u else { u with fragment := none }
+      let u := if search then u else { u with query := none }
+      let u := if auth then u else { u with username := #[], password := #[] }
+      return .str u.href
+    | some _ => unsup "url.format of a host object"
+    | none =>
+      let o ← load a
+      if !((o.kind matches .plain)) then unsup "url.format of this object"
+      return .str (← legacyUrlFormat (.ref a))
+  | _ => nodeError "TypeError" "ERR_INVALID_ARG_TYPE" "The \"urlObject\" argument must be one of type object or string"
+
+/-- Calls into `node:path`, `node:url`, `node:util` and `node:os` by module and member. -/
+def moduleCall? (m p : String) (isNew : Bool) (args : Array Val) : Option (JS Val) :=
+  if isNew then none else
+  match m, p with
+  | "path", p => pathCall? p args
+  | "url", "fileURLToPath" => some (fileURLToPathCall args)
+  | "url", "pathToFileURL" => pathToFileURLCall? args
+  | "url", "format" => some (urlFormatCall args)
+  | "util", "format" => some do return .str (← utilFormat args)
+  | "util", "inspect" => some do
+    if !(arg args 1 matches .undef) then unsup "util.inspect with options"
+    return .str (← inspectWith (arg args 0) 2 false)
+  | _, _ => none
+
+/-- A non-function value an import names (`node:path#sep`, `node:os#EOL`); `none` when not modelled. -/
+def platformValue? (name : String) : Option Val :=
+  let (m, p, _) := splitName name
+  match m, p with
+  | "path", "sep" => some (.str (S "/"))
+  | "path", "delimiter" => some (.str (S ":"))
+  | "os", "EOL" => some (.str (S "\n"))
+  | "os", "devNull" => some (.str (S "/dev/null"))
+  | _, _ => none
+
 /-- A call by the name the translator emits; `none` when not modelled. -/
 def platformCall? (name : String) (_this : Val) (args : Array Val) : Option (JS Val) :=
   let (m, p, isNew) := splitName name
@@ -633,6 +922,6 @@ def platformCall? (name : String) (_this : Val) (args : Array Val) : Option (JS 
     match arg args 0 with
     | .ref a => return .bool (match isHost (← load a) with | some ("BlockList", _) => true | _ => false)
     | _ => return .bool false
-  | _, _, _ => none
+  | m, p, isNew => moduleCall? m p isNew args
 
 end JsLean.Node

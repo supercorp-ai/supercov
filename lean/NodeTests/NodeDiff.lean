@@ -68,9 +68,11 @@ partial def ofJ (slots : Array Val) (j : Json) : JS Val := do
     if let .ok _ := j.getObjVal? "$u" then return .undef
     if let .ok b := j.getObjValAs? String "$f" then
       return .num (Float.ofBits (b.foldl (fun a c => a * 16 + (Regex.hexVal c.toNat).toUInt64) 0))
-    if let .ok (.obj kvs) := j.getObjVal? "$o" then
+    if let .ok (.arr kvs) := j.getObjVal? "$o" then
       let mut ps := #[]
-      for (k, v) in kvs.toArray do ps := ps.push (Str.ofString k, ← ofJ slots v)
+      for kv in kvs do
+        let .arr #[.str k, v] := kv | unsup "argument form"
+        ps := ps.push (Str.ofString k, ← ofJ slots v)
       return .ref (← alloc { kind := .plain, props := ps })
     unsup "argument form"
 
@@ -102,6 +104,10 @@ def runStep (slots : Array Val) (st : Json) : JS Val := do
       | some m => catchT m
       | none => unsup s!"number method {s 2}"
     | _ => unsup "method receiver"
+  | "value" =>
+    match platformValue? (s 1) with
+    | some v => return v
+    | none => unsup s!"value not modelled: {s 1}"
   | "get" =>
     let recv := match xs[1]? with | some (.num n) => slots[n.toFloat.toUInt64.toNat]! | _ => .undef
     match recv with

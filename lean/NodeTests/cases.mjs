@@ -200,9 +200,132 @@ function* urls(r, n, wpt) {
     ['call', 'new:global:URL', ['/q', slot(2)]], ['method', 2, 'toJSON', []], ['call', 'new:global:URL', ['http://ex ample.com']]] }
 }
 
+
+function* paths(r, n) {
+  const pick = (a) => a[Math.floor(r() * a.length)]
+  const parts = ['', '/', '//', '.', '..', 'a', 'b', '.x', 'x.y', 'a.b.c', '...', '.. ', 'é', '\\', ' ', 'foo.', '.git', 'node_modules', 'x.', '.d.ts', '😀', '%2f']
+  const rp = () => Array.from({ length: Math.floor(r() * 7) }, () => pick(parts)).join(pick(['', '/', '/', '//']))
+  const names = ['node:path#', 'path#', 'path#default.', 'node:path#*.', 'path#posix.', 'path/posix#']
+  const fn = (f) => pick(names) + f
+  for (let i = 0; i < n; i++) {
+    const p = rp(), q = rp()
+    const abs = '/' + p, abs2 = pick(['/', '/a', '/a/b']) + q
+    yield { g: 'path', steps: [['call', fn('normalize'), [S(p)]], ['call', fn('isAbsolute'), [S(p)]], ['call', fn('dirname'), [S(p)]],
+      ['call', fn('basename'), [S(p)]], ['call', fn('basename'), [S(p), S(pick(['', '.js', 'b', 'x.y', '.', 'a', '.ts', 'git', p]))]], ['call', fn('extname'), [S(p)]],
+      ['call', fn('parse'), [S(p)]], ['call', fn('join'), [S(p), S(q)]], ['call', fn('join'), [S(q), S(p), S(rp())]], ['call', fn('join'), []],
+      ['call', fn('resolve'), [S(abs), S(q)]], ['call', fn('resolve'), [S(p), S(abs2), S(q)]], ['call', fn('relative'), [S(abs), S(abs2)]],
+      ['call', fn('relative'), [S(abs2), S(abs)]], ['call', fn('normalize'), [S(abs)]], ['call', fn('toNamespacedPath'), [S(p)]]] }
+    const obj = {}
+    for (const k of ['root', 'dir', 'base', 'name', 'ext']) if (r() < 0.6) obj[k] = pick(['', '/', 'a', '/x/y', '.js', 'js', 'f.txt', 'n', p, undefined, null, 0])
+    const o = {}; for (const [k, v] of Object.entries(obj)) o[k] = v === undefined ? U : (typeof v === 'string' ? S(v) : v)
+    yield { g: 'path', steps: [['call', fn('format'), [{ $o: o }]]] }
+  }
+  // resolve that needs process.cwd() is left to recordings
+  yield { g: 'path', steps: [['call', 'node:path#resolve', ['a']]] }
+  yield { g: 'path', steps: [['call', 'node:path#relative', ['a', 'a']], ['call', 'node:path#relative', ['/x', '/x/']], ['call', 'node:path#relative', ['/', '/']]] }
+  for (const bad of [[1], ['a', 2], [null], [U]]) {
+    for (const f of ['join', 'normalize', 'dirname', 'basename', 'extname', 'isAbsolute', 'parse'])
+      yield { g: 'path', steps: [['call', 'node:path#' + f, bad]] }
+    yield { g: 'path', steps: [['call', 'node:path#resolve', ['/a', ...bad]]] }
+    yield { g: 'path', steps: [['call', 'node:path#relative', ['/a', ...bad]]] }
+  }
+  yield { g: 'path', steps: [['call', 'node:path#basename', ['/a/b.js', 5]]] }
+  for (const bad of [null, 'x', 5, [['a']], U]) yield { g: 'path', steps: [['call', 'node:path#format', [bad]]] }
+  for (const v of ['node:path#sep', 'path#delimiter', 'node:os#EOL', 'os#default.EOL', 'node:path#*.sep'])
+    yield { g: 'path', steps: [['value', v]] }
+}
+
+function* urlHelpers(r, n) {
+  const pick = (a) => a[Math.floor(r() * a.length)]
+  const fileUrls = ['file:///a/b', 'file:///a%20b', 'file:///a%2fb', 'file:///a%2Fb', 'file:///a%2', 'file:///%', 'file:///%2', 'file://localhost/x', 'file://host/x',
+    'http://x/y', 'file:///%E9', 'file:///%C3%A9', 'file:///a?q#h', 'file:', 'file:x', 'notaurl', 'file:///C:/x', 'file:///a/%2e%2e/b', 'file:///a/./b/../c',
+    'FILE:///UP', 'file:///é', 'file:///%25', 'file://127.0.0.1/x', 'file:///\u0000', 'file:///a%5cb', 'file:////x', 'file:///%F0%9F%98%80']
+  const segs = ['a', 'b c', '%20', '%2f', '%2F', 'é', '..', '.', '%2e', '%E9', '?', '#', '%', '%%', 'x%2', '😀', '\\', '|', 'C:']
+  for (let i = 0; i < n / 2; i++) fileUrls.push('file://' + pick(['', '', 'localhost', 'h']) + '/' + Array.from({ length: 1 + Math.floor(r() * 4) }, () => pick(segs)).join('/'))
+  for (const u of fileUrls) {
+    yield { g: 'url-path', steps: [['call', pick(['node:url#fileURLToPath', 'url#fileURLToPath', 'url#default.fileURLToPath', 'node:url#*.fileURLToPath']), [S(u)]]] }
+    yield { g: 'url-path', steps: [['call', 'global:URL.parse', [S(u)]], ['call', 'node:url#fileURLToPath', [slot(0)]], ['call', 'node:url#fileURLToPath', [S(u), { $o: { windows: false } }]]] }
+  }
+  for (const bad of [5, null, U, { $o: {} }, { $o: { href: '' } }]) yield { g: 'url-path', steps: [['call', 'node:url#fileURLToPath', [bad]]] }
+  // pathToFileURL: every ASCII character, then random paths
+  const ps = ['/', '/a/', '/a/../b', '/a/./b/', '//x', '///y/', '/a b', '/é', '/😀', '/\ud800', '/a%2fb', '/a?b#c', '/C:/x', '/x/C|', '/~user', '/[1]', '/\u007f']
+  for (let c = 0; c < 128; c++) ps.push('/a' + String.fromCharCode(c) + 'b')
+  for (let i = 0; i < n / 2; i++) ps.push('/' + Array.from({ length: 1 + Math.floor(r() * 4) }, () => pick(segs)).join(pick(['/', '/', '//'])) + pick(['', '/']))
+  for (const p of ps) {
+    yield { g: 'url-path', steps: [['call', pick(['node:url#pathToFileURL', 'url#pathToFileURL', 'url#default.pathToFileURL']), [S(p)]], ['get', 0, 'pathname'],
+      ['call', 'node:url#fileURLToPath', [slot(0)]]] }
+  }
+  yield { g: 'url-path', steps: [['call', 'node:url#pathToFileURL', ['rel/x']]] }
+  yield { g: 'url-path', steps: [['call', 'node:url#pathToFileURL', [5]]] }
+  // url.format of URL objects
+  const urls = ['http://u:p@h.test:8080/p/q?x=1#frag', 'https://h/', 'file:///a', 'foo://x/y?#', 'http://h/?', 'mailto:a@b', 'http://[::1]/', 'http://xn--nxasmq6b.com/', 'ws://u@h/']
+  for (const u of urls) {
+    for (let k = 0; k < 4; k++) {
+      const o = {}
+      for (const f of ['fragment', 'unicode', 'search', 'auth']) if (r() < 0.5) o[f] = pick([true, false, 0, 1, null, U, 'x', ''])
+      yield { g: 'url-format', steps: [['call', 'new:global:URL', [u]], ['call', pick(['node:url#format', 'url#format']), [slot(0), { $o: o }]], ['call', 'node:url#format', [slot(0)]]] }
+    }
+    yield { g: 'url-format', steps: [['call', 'new:global:URL', [u]], ['call', 'node:url#format', [slot(0), 'str']]] }
+  }
+  // url.format of legacy objects
+  const vals = { protocol: ['http', 'http:', 'https:', 'file', 'mailto:', 'foo', 'FILE:', ''], slashes: [true, false, U],
+    auth: ['u', 'u:p', 'a b@c', 'é', 'x/y?z', ''], host: ['h.test', 'h:80', ''], hostname: ['h', '::1', '[::1]', 'a:b', ''], port: ['8080', 80, '', 0],
+    pathname: ['/p', 'p', '/a#b?c', '', '/x y'], search: ['?q=1', 'q=1', '?a#b', ''], hash: ['#h', 'h', ''], query: [{ $o: { a: '1' } }, 'a=1', U] }
+  for (let i = 0; i < n; i++) {
+    const o = {}
+    for (const [k, vs] of Object.entries(vals)) if (r() < 0.5) { const v = pick(vs); o[k] = typeof v === 'string' ? S(v) : v }
+    yield { g: 'url-format', steps: [['call', 'node:url#format', [{ $o: o }]]] }
+  }
+  for (const bad of [5, null, U]) yield { g: 'url-format', steps: [['call', 'node:url#format', [bad]]] }
+}
+
+function randVal(r, d) {
+  const pick = (a) => a[Math.floor(r() * a.length)]
+  const k = r()
+  if (d > 4 || k < 0.45) return pick([0, F(-0), 1, -1.5, 1e21, 1e-7, F(NaN), F(Infinity), 'x', '', "it's", 'say "hi"', "both ' and \"", "all ' \" `", 'a\nb', 'tab\there', '\\', 'é😀',
+    { $s: [0xd800] }, '\u0001\u007f\u0085', 'a'.repeat(30), 'line one\nline two\nline three that is long enough to wrap the output', true, false, null, U])
+  if (k < 0.7) return Array.from({ length: Math.floor(r() * (r() < 0.1 ? 9 : 5)) }, () => randVal(r, d + 1))
+  const o = {}
+  for (let i = 0; i < Math.floor(r() * 5); i++) o[pick(['a', 'b', '1', '0', '10', 'x_y', 'with space', '__proto__', 'é', '$', 'A1', '1a', 'key-dash', 'aVeryLongPropertyNameForWrapping'])] = randVal(r, d + 1)
+  return { $o: o }
+}
+
+function* utils(r, n) {
+  const pick = (a) => a[Math.floor(r() * a.length)]
+  for (let i = 0; i < n * 2; i++) {
+    const v = randVal(r, 0)
+    yield { g: 'util', steps: [['call', pick(['node:util#inspect', 'util#inspect', 'util#default.inspect']), [v]]] }
+  }
+  const fmts = ['', '%', '%%', '%s', '%d', '%i', '%f', '%j', '%o', '%O', '%c', '%x', 'a %s b %s', '%s%s', '%%s', '%s %%', '100%', 'n=%d i=%i f=%f', '%j and %s', 'trailing %']
+  for (let i = 0; i < n * 2; i++) {
+    const args = Array.from({ length: Math.floor(r() * 4) }, () => randVal(r, 2))
+    const f = r() < 0.85 ? S(Array.from({ length: 1 + Math.floor(r() * 3) }, () => pick(fmts)).join(pick(['', ' ', ':']))) : randVal(r, 2)
+    yield { g: 'util', steps: [['call', pick(['node:util#format', 'util#format']), [f, ...args]]] }
+  }
+  for (let i = 0; i < n / 2; i++) {
+    // arrays long enough to be grouped into columns
+    const len = 7 + Math.floor(r() * (r() < 0.5 ? 20 : 90))
+    const kind = r()
+    const xs = Array.from({ length: len }, (_, j) => kind < 0.4 ? Math.floor((r() - 0.3) * 10 ** Math.floor(r() * 6))
+      : kind < 0.6 ? pick(['a', 'bb', 'ccc', 'x'.repeat(Math.floor(r() * 20)), "it's"]) : kind < 0.8 ? pick([1, 'two', null, U, [1, 2], { $o: { k: j } }, F(-0)]) : j)
+    yield { g: 'util', steps: [['call', 'node:util#inspect', [xs]], ['call', 'node:util#inspect', [{ $o: { list: xs, more: { $o: { nested: xs.slice(0, 8) } } } }]],
+      ['call', 'node:util#format', ['%o|%O|%s|%d|%i|%f', xs, xs, xs, xs.slice(0, 1), xs, xs]]] }
+  }
+  for (const a of [['%d', '0x10'], ['%i', '12.9px'], ['%f', '1e3x'], ['%d', ''], ['%i', true], ['%d', null], ['%s', F(-0)], ['%d', F(-0)], ['%s'], ['%s', 'a', 'b', 1], ['%d', [5]], ['%d', [[7]]], ['%i', [1, 2]], ['%f', { $o: {} }], ['%d', { $o: { valueOf: 1 } }], ['%s', { $o: { toString: 'x' } }]])
+    yield { g: 'util', steps: [['call', 'node:util#format', a]] }
+}
+
+// object arguments travel as ordered [key, value] pairs (Lean's JSON objects sort their keys)
+function pairs(j) {
+  if (j === null || typeof j !== 'object') return j
+  if (Array.isArray(j)) return j.map(pairs)
+  if ('$o' in j && !Array.isArray(j.$o)) return { $o: Object.entries(j.$o).map(([k, v]) => [k, pairs(v)]) }
+  return j
+}
+
 export function* allCases({ seed = 1, n = 400, wpt } = {}) {
   const r = rng(seed)
   let id = 0
-  for (const gen of [numbers(r, n), json(r, n), uri(r, n), buffers(r, n), hashes(r, n), nets(r, n), urls(r, n, wpt)])
-    for (const c of gen) yield { id: id++, ...c }
+  for (const gen of [numbers(r, n), json(r, n), uri(r, n), buffers(r, n), hashes(r, n), nets(r, n), urls(r, n, wpt), paths(r, n), urlHelpers(r, n), utils(r, n)])
+    for (const c of gen) yield { id: id++, ...c, steps: pairs(c.steps) }
 }
