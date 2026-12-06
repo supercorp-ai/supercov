@@ -2861,7 +2861,32 @@ impl<'s> Ctx<'s> {
                                         Some(_) => {
                                             return refuse("for-loop var captured by a closure");
                                         }
-                                        None => self.bind_pattern(&d.id, &val, out, ind, true)?,
+                                        None => match &d.id {
+                                            // Its own Lean name: a sibling loop's variable of the
+                                            // same name is another `let mut`.
+                                            BindingPattern::BindingIdentifier(id)
+                                                if v.kind == VariableDeclarationKind::Let =>
+                                            {
+                                                let name = id.name.to_string();
+                                                let b = self.declare(&name);
+                                                self.tmp += 1;
+                                                let l = format!("{}_s{}", ident(&name), self.tmp);
+                                                let depth = self.frames.len();
+                                                let at = self.frame().scope.len() - 1;
+                                                self.shadow_names
+                                                    .insert((depth, at, name.clone()), l.clone());
+                                                if matches!(b, Binding::Cell) {
+                                                    let _ = writeln!(
+                                                        out,
+                                                        "{ind}let {l} ← cellNew {val}"
+                                                    );
+                                                } else {
+                                                    let _ =
+                                                        writeln!(out, "{ind}let mut {l} := {val}");
+                                                }
+                                            }
+                                            _ => self.bind_pattern(&d.id, &val, out, ind, true)?,
+                                        },
                                     }
                                 }
                             }

@@ -505,6 +505,17 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
 def setElems (a : Ref) (o : Obj) (xs : Array Val) : JS Unit :=
   store a { o with props := xs.mapIdx fun i v => (keyOfNat i, v) }
 
+/-- `push` onto an array holding only its elements (its last key is its last index): appended in
+place, without rebuilding the element list. `none`: not such an array. The object is loaded
+here, not passed in, so no caller keeps it shared while it grows. -/
+def arrayPush? (a : Ref) (args : Array Val) : JS (Option Val) := do
+  let o ← load a
+  let n := o.props.size
+  let ok := o.kind matches .array && (n == 0 || o.props[n - 1]!.1 == keyOfNat (n - 1))
+  if !ok then return none
+  modifyObj a fun o => { o with props := args.foldl (fun ps v => ps.push (keyOfNat ps.size, v)) o.props }
+  return some (.num (n + args.size).toFloat)
+
 def arrMethod (d : Dispatch) (a : Ref) (o : Obj) (m : String) (args : Array Val) : JS Val := do
   let xs := arrayElems o
   let a0 := arg args 0; let a1 := arg args 1

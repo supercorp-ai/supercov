@@ -610,15 +610,32 @@ def builtinGetP (d : Dispatch) (v : Val) (k : String) : JS Val := do
   if (← platformHost? v).isSome then return ← getPropP d v (Str.ofString k)
   resolveExt (← builtinGetD d v k)
 
+/-- Methods on a translated object the platform answers first: an array's in-place `push`,
+`new Array(n).fill(v)`, and a plain object's property that holds an import (`shim.path.relative`).
+`none`: the ordinary method call. -/
+def objectMethod? (d : Dispatch) (a : Ref) (m : String) (args : Array Val) : JS (Option Val) := do
+  if m == "push" then
+    if let some r ← arrayPush? a args then return some r
+  let o ← load a
+  match o.kind with
+  | .native k data =>
+    if k == "arrayHoles" then
+      let n := match data[0]? with | some (Val.num n) => n.toUInt64.toNat | _ => 0
+      if m == "fill" && args.size ≤ 1 then
+        store a { o with kind := .array, props := (Array.replicate n (arg args 0)).mapIdx fun i v => (keyOfNat i, v) }
+        return some (.ref a)
+      unsup s!"method {m} of an array with holes"
+    return none
+  | .plain =>
+    if let .ext n ← getPropD noGetters (.ref a) (Str.ofString m) then
+      return some (← callValP d (.ext n) (.ref a) args)
+    return none
+  | _ => return none
+
 def callMethodP (d : Dispatch) (recv : Val) (m : String) (args : Array Val) : JS Val := do
   match recv with
   | .ref a =>
-    if let .native "arrayHoles" #[.num n] := (← load a).kind then
-      if m == "fill" && args.size ≤ 1 then
-        let o ← load a
-        store a { o with kind := .array, props := (Array.replicate n.toUInt64.toNat (arg args 0)).mapIdx fun i v => (keyOfNat i, v) }
-        return recv
-      unsup s!"method {m} of an array with holes"
+    if let some r ← objectMethod? d a m args then return r
     if let some (a, o) ← platformHost? recv then
       match o.kind with
       | .native "host:Timeout" #[.num f] | .native "host:Immediate" #[.num f] =>
@@ -631,11 +648,6 @@ def callMethodP (d : Dispatch) (recv : Val) (m : String) (args : Array Val) : JS
       match Node.platformMethod? a o m args with
       | some run => return ← run
       | none => unsup s!"method {m} of a platform object"
-    -- An object holding an import (`{ path: { relative } }`): call it as the import it is.
-    if let .ref a := recv then
-      if (← load a).kind matches .plain then
-        if let .ext n ← getPropD noGetters recv (Str.ofString m) then
-          return ← callValP d (.ext n) recv args
     callMethod d recv m args
   | .num x =>
     match Node.numberMethod? x m args with

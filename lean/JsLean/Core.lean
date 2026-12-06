@@ -252,9 +252,11 @@ def Coro.resume : Coro → Except Val Val → JS Unit | .mk _ k => k
 def unsup {α} (why : String) : JS α := throw (.unsup why)
 
 def alloc (o : Obj) : JS Ref := do
-  let h ← get
-  set { h with objs := h.objs.push o }
-  return h.objs.size
+  -- The size is read first and the heap updated by `modify`, where it is unshared, so the push
+  -- does not copy it.
+  let n := (← get).objs.size
+  modify fun h => { h with objs := h.objs.push o }
+  return n
 
 def load (a : Ref) : JS Obj := do
   match (← get).objs[a]? with
@@ -263,6 +265,11 @@ def load (a : Ref) : JS Obj := do
 
 def store (a : Ref) (o : Obj) : JS Unit :=
   modify fun h => { h with objs := h.objs.set! a o }
+
+/-- Update object `a` in place (`Array.modify` takes it out of the heap first, so a property
+array the update grows is not copied). -/
+def modifyObj (a : Ref) (f : Obj → Obj) : JS Unit :=
+  modify fun h => { h with objs := h.objs.modify a f }
 
 /-! ## Cells: variables captured by closures -/
 
@@ -582,7 +589,7 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
     let o ← load a
     if o.kind.isHost then unsup s!"writing {k.toString} of a platform object"
     match o.props.findIdx? (·.1 == k) with
-    | some i => store a { o with props := o.props.set! i (k, x) }
+    | some i => modifyObj a fun o => { o with props := o.props.set! i (k, x) }
     | none =>
     match o.hidden.findIdx? (·.1 == k) with
     | some i =>
@@ -597,7 +604,7 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
       | some (.accessor _ s) => if s matches .undef then throw (.throw (.str (Str.ofString "TypeError"))) else callSetter s v x
       | _ =>
         if protoNames.contains k.toString then unsup "setting a prototype name"
-        store a { o with props := o.props.push (k, x) }
+        modifyObj a fun o => { o with props := o.props.push (k, x) }
   | .undef | .null => throw (.throw (.str (Str.ofString "TypeError")))
   | _ => unsup "setting a property of a primitive"
 
