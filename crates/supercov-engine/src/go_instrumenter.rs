@@ -1459,6 +1459,7 @@ pub fn build_go_obligations_valued(
     }
     Ok(GoFileObligations {
         manifest: CoverageManifest {
+            metrics: None,
             decisions: collector.decisions,
             points: collector.points,
             branches: collector.branches,

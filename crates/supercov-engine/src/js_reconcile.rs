@@ -1903,6 +1903,22 @@ pub(crate) fn finish(
     // Once over the whole program: a space Supercov's text needs beside the
     // author's is the same wherever the two meet.
     pieces.extend(separate_tokens(source, emitted));
+    // A line comment that ends the program, with no line break after it,
+    // would take in Supercov's text after it (`// end __scF7.loaded();`):
+    // that text begins a line of its own. The comment is the author's last
+    // text, so Supercov's after it is what follows the last author's piece.
+    let after_authors = pieces
+        .iter()
+        .rposition(|piece| matches!(piece, Piece::Source(..)))
+        .map_or(0, |at| at + 1);
+    if program
+        .comments
+        .last()
+        .is_some_and(|comment| comment.is_line() && comment.span.end == span.end)
+        && after_authors < pieces.len()
+    {
+        pieces.insert(after_authors, Piece::Inserted("\n".into()));
+    }
     if (span.end as usize) < source.len() {
         pieces.push(Piece::Source(span.end, source.len() as u32));
     }

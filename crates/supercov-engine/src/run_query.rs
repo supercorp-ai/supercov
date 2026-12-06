@@ -75,11 +75,13 @@ pub fn run_list_query(
                     index.projection(view, None, None)?.tests,
                 ))
             });
+            // A kind the run left out (`--metric`) has no number.
+            let set = crate::metric_selection::MetricSet::recorded(run.metadata.metrics.as_deref());
             let (lines, branches, mcdc, tests, coverage_error) = match summary {
                 Ok((summary, tests)) => (
                     Some(summary.lines.percentage),
-                    Some(summary.branches.percentage),
-                    Some(summary.condition_coverage_pct),
+                    set.branches.then_some(summary.branches.percentage),
+                    set.mcdc.then_some(summary.condition_coverage_pct),
                     Some(tests),
                     None,
                 ),

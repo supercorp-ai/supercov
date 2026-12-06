@@ -336,6 +336,10 @@ pub struct CoverageSummaryData {
     /// For a merge made with `--allow-changed`: what differed between its runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged_across: Vec<String>,
+    /// The coverage kinds the run left out (`--metric`): their numbers are
+    /// not the run's. Empty where it measured every kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_measured: Vec<String>,
     /// Runs the same command published beside this one (servers', a browser's).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub companions: Vec<crate::run_store::CompanionRun>,
@@ -3382,6 +3386,7 @@ pub fn coverage_summary_query(
         run: options.run.into(),
         command: Vec::new(),
         merged_across: Vec::new(),
+        not_measured: Vec::new(),
         companions: Vec::new(),
         hints: Vec::new(),
         workspace: None,
@@ -5175,6 +5180,7 @@ mod tests {
         analyze_coverage_results(&CoverageReportRequest {
             run_id: "run".into(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: vec![decision()],
                 points: Vec::new(),
@@ -5773,6 +5779,7 @@ mod tests {
         CoverageReportRequest {
             run_id: "run".into(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: vec![decision()],
                 points: vec![
@@ -6677,6 +6684,7 @@ mod tests {
         let report = analyze_coverage_results(&CoverageReportRequest {
             run_id: "run".into(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: Vec::new(),
                 points: covering

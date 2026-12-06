@@ -125,6 +125,42 @@ npx supercov -- cargo nextest run
 Use the complete command you rely on before merging or deploying. A coverage run
 preserves the wrapped command's exit status, so it can remain a CI gate.
 
+### Measure only some coverage kinds
+
+Every run measures lines, statements, functions, branches and MC/DC. To
+measure fewer, name each kind with its own `--metric`, before the command:
+
+```sh supercov
+npx supercov --metric lines -- npm test
+npx supercov --metric lines --metric branches -- npm test
+```
+
+The names are the ones queries take: `all` (the default), `lines`,
+`statements`, `functions`, `branches` and `mcdc`. Lines, statements and
+functions are always measured, because every test's attribution is read from
+them; `mcdc` brings the branch outcomes it needs. Repeat the flag for each
+kind: a comma list (`--metric lines,branches`) is refused before the command
+runs, as is a name that is no kind.
+
+A run that leaves a kind out says so on its first line, for example
+`Measuring lines, statements, functions (branches and MC/DC off: not measured
+in this run)`, and again in `runs latest`. Its summary reads `not measured in
+this run` for that kind, never 0%, `runs` lists no number for it, and
+`runs check --min-branches` or `--min-mcdc` on it exits 2 with how to measure
+it.
+
+A kind left out is no obligation anywhere in the run: no file, line or test
+reads as missing a branch nobody measured, `runs <id> decision` says decisions
+were not measured, and the HTML report says "not measured in this run". Exports
+leave the kind out where their format allows: LCOV writes no `BRF`/`BRH`, and
+JaCoCo no `BRANCH` counter. Cobertura's `branch-rate` attribute and Istanbul's
+`coverage-summary.json` `branches` entry are required by their formats and read
+as they do for code with no branches.
+
+`merge` combines runs kind by kind: the merged run measures every kind one of
+them did, and says which runs left each out. A run that left out a kind
+another measured is counted there from what it recorded.
+
 ### Let Supercov find the command
 
 ```sh supercov

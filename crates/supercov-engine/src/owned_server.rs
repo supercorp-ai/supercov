@@ -538,6 +538,7 @@ mod tests {
         ));
         let root = crate::test_directory::TestDirectory::adopt(root);
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: Vec::new(),
             points: Vec::new(),

@@ -55,6 +55,20 @@ export function percentage(covered, total) {
 }
 
 const count = (covered, total) => `${percentage(covered, total)} (${covered} of ${total})`;
+/// A kind the run left out (`--metric`) has no number: not measured.
+const measuredCount = (summary, kind, covered, total) =>
+  (summary.notMeasured ?? []).includes(kind) ? 'not measured' : count(covered, total);
+
+/// The `metric` input, one coverage kind a line, as the `--metric` options of
+/// the measured run. A line that is no plain name is refused here, before a
+/// shell reads it; the CLI refuses a name that is no kind.
+export function metricOptions(value) {
+  const names = value.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+  for (const name of names) {
+    if (!/^[a-z]+$/.test(name)) throw new Error(`metric: ${JSON.stringify(name)} is no coverage kind; give one kind a line, such as lines or branches`);
+  }
+  return names.map((name) => `--metric ${name} `).join('');
+}
 
 /// The hidden first line that lets a later run find its own comment.
 export const marker = (title) => `<!-- supercov-coverage-comment: ${title} -->`;
@@ -139,7 +153,7 @@ function measured(lines, { summary, patch, needs, patchError, links, base, limit
   }
   lines.push('| Lines | Branches | MC/DC | Tests |', '| --- | --- | --- | --- |');
   lines.push(
-    `| ${count(coverage.lines.covered, coverage.lines.total)} | ${count(coverage.branches.covered, coverage.branches.total)} | ${count(coverage.coveredConditions, coverage.conditions)} | ${summary.tests} |`,
+    `| ${count(coverage.lines.covered, coverage.lines.total)} | ${measuredCount(summary, 'branches', coverage.branches.covered, coverage.branches.total)} | ${measuredCount(summary, 'mcdc', coverage.coveredConditions, coverage.conditions)} | ${summary.tests} |`,
   );
 }
 

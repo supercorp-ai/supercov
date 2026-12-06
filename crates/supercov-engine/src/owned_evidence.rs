@@ -1116,6 +1116,7 @@ mod tests {
             ..OwnedEvidence::default()
         };
         let manifest = CoverageManifest {
+            metrics: None,
             decisions: Vec::new(),
             points: vec![crate::coverage_report::PointMeta {
                 id: "go:statement:one".into(),
@@ -1247,6 +1248,7 @@ mod tests {
         // failure the run-wide label exists to prevent: it must take no hits
         // at all and say why, while the test beside it keeps its own.
         let manifest = CoverageManifest {
+            metrics: None,
             decisions: Vec::new(),
             points: vec![
                 crate::coverage_report::PointMeta {
@@ -1406,6 +1408,7 @@ mod tests {
         // Dropping it would make the suite look smaller than it is, and a test
         // that reached no measured line is a fact worth seeing.
         let manifest = CoverageManifest {
+            metrics: None,
             decisions: Vec::new(),
             points: Vec::new(),
             branches: Vec::new(),
@@ -1447,6 +1450,7 @@ mod tests {
         // A test saw the operands apart (`lt`), an Example nobody can claim
         // saw them equal: the run-wide record holds the `eq`.
         let manifest = CoverageManifest {
+            metrics: None,
             decisions: Vec::new(),
             points: Vec::new(),
             branches: Vec::new(),
@@ -1513,6 +1517,7 @@ mod tests {
         // `simplelru`: keyed by name alone, one took the other's probes, and
         // the root package's code read as run by no test.
         let manifest = CoverageManifest {
+            metrics: None,
             decisions: Vec::new(),
             points: Vec::new(),
             branches: Vec::new(),

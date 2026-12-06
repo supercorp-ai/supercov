@@ -387,6 +387,7 @@ pub fn prepare_go_project(
         );
     }
     let mut manifest = CoverageManifest {
+        metrics: None,
         decisions: Vec::new(),
         points: Vec::new(),
         branches: Vec::new(),

@@ -70,6 +70,7 @@ pub mod jvm_schemata;
 pub mod jvm_strong;
 mod kotlin_grammar;
 pub mod lifecycle;
+pub mod metric_selection;
 pub mod mutant_list;
 pub mod mutants_query;
 pub mod mutation_report;

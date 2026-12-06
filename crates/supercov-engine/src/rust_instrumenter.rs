@@ -779,6 +779,7 @@ impl<'a> RustObligationCollector<'a> {
             file,
             locations: SourceLocations::new(source),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: Vec::new(),
                 points: Vec::new(),
