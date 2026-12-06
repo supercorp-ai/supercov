@@ -401,12 +401,22 @@ pub(crate) fn print_statement(statement: &Statement<'_>) -> Option<String> {
             p.print_str(";");
         }),
         Statement::ImportDeclaration(node) => printed(|p| node.print(p, ctx)),
+        Statement::BlockStatement(node) => printed(|p| node.print(p, ctx)),
+        Statement::IfStatement(node) => printed(|p| node.print(p, ctx)),
         _ => return None,
     };
     if !text.ends_with(';') && !text.ends_with('}') {
         text.push(';');
     }
     Some(text)
+}
+
+/// A type annotation of Supercov's (`: string`) as the copy prints it.
+pub(crate) fn print_type_annotation(annotation: &TSTypeAnnotation<'_>) -> String {
+    format!(
+        ":{}",
+        printed(|p| annotation.type_annotation.print(p, Context::default()))
+    )
 }
 
 fn printed(print: impl FnOnce(&mut Codegen)) -> String {

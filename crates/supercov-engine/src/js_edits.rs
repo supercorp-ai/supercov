@@ -6,9 +6,10 @@
 //! that ends the author's statement before Supercov's comes first, then text
 //! that closes around the author's text before the offset (innermost first),
 //! then text that opens before the author's text after it (outermost first).
-//! Of two edits that open at one offset, the one recorded first, by an
-//! earlier transformer or earlier by the same one, is the outer; of two that
-//! close, the one recorded first is the outer, so it comes last.
+//! Of two edits that open at one offset, the one of the earlier stage, or
+//! recorded first in one stage, is the outer. Of two that close, the one
+//! around more of the author's text, from an earlier offset, is the outer and
+//! comes last; around the same text, the stages decide as they do opening.
 
 use crate::js_reconcile::Piece;
 use oxc_ast::AstKind;
@@ -25,11 +26,51 @@ pub(crate) enum Stage {
     /// The runtime's bindings and the registration at the top, and the
     /// `loaded()` call at the end.
     Header,
+    /// A default's value, through the helper that counts it: outside a
+    /// function's own text when the value is a function.
+    DefaultValue,
+    /// The braces of a block Supercov makes of an arrow's expression body or
+    /// of a statement it probes: around every statement any transformer
+    /// puts at the top of that block.
+    Block,
+    /// A switch case's statements at the top of its consequent: placed
+    /// last, so printed first.
+    SwitchEntries,
+    /// The `try` and loop flags' `let`, at the top of their scope.
+    ExtendedTemporaries,
+    /// A `try`'s and a loop's statements at the top of its catch, finally
+    /// or body: placed after the defaults' and the probes there.
+    ExtendedEntries,
+    /// A default's entry statements, at the top of a body or a loop's body
+    /// or after a declaration: placed after the statement and function
+    /// probes there, so printed before them.
+    DefaultEntries,
+    /// The optional-call temporaries' `let`, at the top of their scope:
+    /// placed after the function probe, so printed before it.
+    OptionalCallTemporaries,
     /// A function's entry probe, before its first statement's probes.
     FunctionProbe,
     StatementProbe,
+    /// The block around a `try` or a loop that resets its flag: inside the
+    /// statement's probe.
+    ExtendedWrap,
+    /// The block around a switch that declares its flag.
+    SwitchWrap,
     /// A JSX expression's rendered value.
     RenderedExpression,
+    /// The marker an optional call puts first in the arguments of the call
+    /// that is its callee (`a?.b()?.()`), before that call's own.
+    OptionalCallCalleeMarker,
+    /// The marker an optional call puts first in its own arguments.
+    OptionalCallMarker,
+    /// The chain an optional call is in, through the helper that reads its
+    /// frame: outside the members' helpers at the same place.
+    OptionalCallRoot,
+    /// The object of `a?.b`, through the helper that records whether it
+    /// was nullish.
+    OptionalMember,
+    /// What an optional call's callee position records it reached.
+    OptionalCall,
 }
 
 /// Where at its offset an edit goes.
@@ -43,8 +84,6 @@ enum Side {
     Open,
     /// Text in place of the author's text from here to the edit's `end`,
     /// inside whatever opens here.
-    // Group B's first caller removes this allow.
-    #[allow(dead_code)]
     Replace,
 }
 
@@ -61,16 +100,18 @@ struct Edit {
     /// The statement point a probe is for: the merge of adjacent probes may
     /// drop it, and with it the `;` it needed before it.
     place: Option<usize>,
+    /// For text that closes: where the author's text it closes around starts.
+    from: u32,
 }
 
 impl Edit {
     /// The order at one offset: an outer edit's opening first, its closing
     /// last.
-    fn order(&self) -> (u32, Side, i64, i64) {
+    fn order(&self) -> (u32, Side, i64, i64, i64) {
         let (stage, sequence) = (self.stage as i64, i64::from(self.sequence));
         match self.side {
-            Side::Close => (self.at, self.side, -stage, -sequence),
-            _ => (self.at, self.side, stage, sequence),
+            Side::Close => (self.at, self.side, -i64::from(self.from), -stage, -sequence),
+            _ => (self.at, self.side, 0, stage, sequence),
         }
     }
 }
@@ -113,6 +154,7 @@ impl Edits {
             sequence,
             piece,
             place,
+            from: 0,
         });
     }
 
@@ -141,15 +183,22 @@ impl Edits {
         self.push(at, Side::Open, Piece::Inserted(text.into()));
     }
 
-    /// Supercov's text after the author's text that ends at `at`.
-    pub(crate) fn close(&mut self, at: u32, text: &str) {
-        self.push(at, Side::Close, Piece::Inserted(text.into()));
+    /// Supercov's text after the author's text from `start` to `end`.
+    pub(crate) fn close(&mut self, start: u32, end: u32, text: &str) {
+        self.push(end, Side::Close, Piece::Inserted(text.into()));
+        self.items.last_mut().expect("just pushed").from = start;
+    }
+
+    /// Supercov's statement after the author's text from `start` to `end`:
+    /// the block of a `finally` it adds.
+    pub(crate) fn close_statement(&mut self, start: u32, end: u32, text: String) {
+        self.push(end, Side::Close, Piece::Statement(text));
+        self.items.last_mut().expect("just pushed").from = start;
     }
 
     /// Supercov's text in place of the author's from `start` to `end`. No
-    /// other edit may fall inside what it drops.
-    // Group B's first caller removes this allow.
-    #[allow(dead_code)]
+    /// other edit may fall inside what it drops. With no text it only
+    /// deletes.
     pub(crate) fn replace(&mut self, start: u32, end: u32, text: &str) {
         self.push(start, Side::Replace, Piece::Inserted(text.into()));
         if let Some(edit) = self.items.last_mut() {
@@ -210,13 +259,19 @@ impl EditList {
                 terminated = Some(edit.at);
             }
             if edit.at < cursor {
+                if std::env::var_os("SUPERCOV_EDITS_TRACE").is_some() {
+                    eprintln!("inside replaced: {edit:?} cursor {cursor}");
+                }
                 return Err("an edit inside text another edit replaced");
             }
             if edit.at > cursor {
                 pieces.push(Piece::Source(cursor, edit.at));
             }
             cursor = edit.end;
-            pieces.push(edit.piece);
+            // A replacement with nothing in it only deletes.
+            if !matches!(&edit.piece, Piece::Inserted(text) if text.is_empty()) {
+                pieces.push(edit.piece);
+            }
         }
         if cursor < end {
             pieces.push(Piece::Source(cursor, end));
@@ -245,6 +300,25 @@ pub(crate) fn statement_start(statement: &Statement<'_>) -> u32 {
     decorators
         .and_then(|decorators| decorators.first())
         .map_or(start, |decorator| decorator.span.start.min(start))
+}
+
+/// Where the author's text in a statement starts and ends: its own, or that
+/// of the author's statements in a block of Supercov's around them.
+fn authored_bounds(statement: &Statement<'_>) -> Option<(u32, u32)> {
+    if !is_supercovs(statement.span()) {
+        return Some((statement_start(statement), statement.span().end));
+    }
+    let Statement::BlockStatement(block) = statement else {
+        return None;
+    };
+    let first = block.body.iter().find_map(authored_bounds)?;
+    let last = block
+        .body
+        .iter()
+        .rev()
+        .find_map(authored_bounds)
+        .unwrap_or(first);
+    Some((first.0, last.1))
 }
 
 /// Whether the author's statement leaves out the `;` its grammar ends in.
@@ -302,11 +376,12 @@ pub(crate) fn lay_out(
     }
     let body = &program.body;
     let mut header = Edits::new(Stage::Header);
-    let authors = || {
-        body.iter()
-            .filter(|statement| !is_supercovs(statement.span()))
-    };
-    let top = authors().next().map_or(program.span.end, statement_start);
+    // The author's statements, and the blocks of Supercov's around them (a
+    // switch's), by where the author's text in them starts and ends.
+    let authors = || body.iter().filter_map(authored_bounds);
+    let top = authors()
+        .next()
+        .map_or(program.span.end, |(start, _)| start);
     if plan.header > 0
         && let Some(end) = directives_end(&program.directives, source)
     {
@@ -324,12 +399,16 @@ pub(crate) fn lay_out(
     }
     if plan.trailer {
         let last = body.last().ok_or("no trailer")?;
-        let at = match authors().next_back() {
-            Some(author) => {
-                if unterminated(author, source) {
-                    header.terminate(author.span().end);
+        let at = match body
+            .iter()
+            .rev()
+            .find_map(|statement| authored_bounds(statement).map(|bounds| (statement, bounds)))
+        {
+            Some((author, (_, end))) => {
+                if !is_supercovs(author.span()) && unterminated(author, source) {
+                    header.terminate(end);
                 }
-                author.span().end
+                end
             }
             None => top,
         };
@@ -404,7 +483,7 @@ mod replace_tests {
     fn a_replacement_takes_the_place_of_the_author_text() {
         let mut outer = Edits::new(Stage::AssignmentNameSafety);
         outer.open(2, "(");
-        outer.close(4, ")");
+        outer.close(2, 4, ")");
         let mut inner = Edits::new(Stage::StatementProbe);
         inner.replace(2, 4, "[`b`]");
         let mut list = EditList::default();
