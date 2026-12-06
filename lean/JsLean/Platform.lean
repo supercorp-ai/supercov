@@ -18,6 +18,8 @@ reaches the platform models through these entry points, which the translator emi
   imports the models know to their values (`node:path#sep` is `"/"`) and record each import's
   platform name (`platformName`): recordings call `import * as path from "node:path"`
   `node:path#path`, the models `node:path#*`.
+* Environment facts (`process.platform`, `process.env.X`, `process.cwd()`, …) are asked of the
+  caller's `Ext` as `env:<path>` (`envFact?`); it answers from the recording's environment.
 * `typeOfP`: `typeof` of imports known to be namespaces or functions.
 * `strictEqP` / `seqP` / `sneP` / `leqP` / `lneP`: equality where an import is known not to be a
   primitive (a modelled function, a namespace, a built-in global object), so `f === undefined` is
@@ -46,10 +48,34 @@ def platformName (n : String) : JS String := do
     if n.startsWith (l ++ ".") then return c ++ (n.drop l.length).toString
   return n
 
-/-- Resolve an `.ext` that a property read produced (`os.EOL` from `import os from "node:os"`). -/
+/-- Ask the caller's `Ext` directly. -/
+def callExt (name : String) (this : Val) (args : Array Val) : JS Val := do
+  let ext ← read
+  let (r, h') := ext name this args (← get)
+  set h'
+  match r with
+  | .ok v => return v
+  | .error e => throw e
+
+/-- Facts about the environment the code ran in, which the caller's `Ext` answers as
+`env:<path>` (`env:process.platform`, `env:process.env.HOME`). `process.env` and
+`process.versions` themselves stay untranslated values, so each variable read is its own fact. -/
+def envFact? (name : String) : Option String :=
+  if !name.startsWith "global:process." then none else
+  let p := (name.drop 7).toString
+  if ["process.platform", "process.arch", "process.version", "process.pid"].contains p ||
+      p.startsWith "process.env." || p.startsWith "process.versions." then
+    some ("env:" ++ p)
+  else none
+
+/-- Resolve an `.ext` that a property read produced: an environment fact (`process.platform`),
+or a value the models know (`os.EOL` from `import os from "node:os"`). -/
 def resolveExt (v : Val) : JS Val := do
   match v with
-  | .ext n => return (Node.platformValue? (← platformName n)).getD v
+  | .ext n =>
+    let name ← platformName n
+    if let some fact := envFact? name then return ← callExt fact .undef #[]
+    return (Node.platformValue? name).getD v
   | _ => return v
 
 /-- Built-in globals that are objects or functions, never primitives. -/
@@ -71,7 +97,7 @@ def globalObjects : List String :=
 implement. Anything else (`process.env.X`, an unknown package's export) may be a primitive. -/
 def extNotPrimitive (ext : String) : JS Bool := do
   let name ← platformName ext
-  return name.endsWith "#*" ||
+  return name.endsWith "#*" || name == "global:process.env" || name == "global:process.versions" ||
   (name.startsWith "global:" && globalObjects.contains (name.drop 7).toString) ||
   (Node.platformCall? name .undef #[]).isSome ||
   (Node.platformCall? name .undef #[.str (Str.ofString "")]).isSome
@@ -113,7 +139,8 @@ def typeOfP (v : Val) : JS Val := do
   | .ext n =>
     let name ← platformName n
     let g := if name.startsWith "global:" then some (name.drop 7).toString else none
-    if name.endsWith "#*" || g.any globalNonFunctions.contains then
+    if name.endsWith "#*" || g.any globalNonFunctions.contains ||
+        name == "global:process.env" || name == "global:process.versions" then
       return .str (Str.ofString "object")
     if ← extNotPrimitive n then return .str (Str.ofString "function")
     typeOf (.ext n)
@@ -126,7 +153,9 @@ def lneP (a b : Val) : JS Val := return .bool !(← looseEqP a b)
 
 def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   if let .ext name := f then
-    if let some run := Node.platformCall? (← platformName name) this args then return ← run
+    let name ← platformName name
+    if name == "global:process.cwd" then return ← callExt "env:process.cwd()" .undef #[]
+    if let some run := Node.platformCall? name this args then return ← run
   callVal d f this args
 
 def constructP (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
