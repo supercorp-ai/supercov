@@ -1119,6 +1119,65 @@ fn edit_mappings(map: &mut Option<serde_json::Value>, edit: impl FnOnce(&str) ->
     }
 }
 
+/// Every `from` in the copy written `to`, the map's later positions on each
+/// such line moved by the difference: the helpers share their line with the
+/// author's first code, which kept its columns only while the text before it
+/// kept its length.
+fn replace_keeping_map(output: &mut crate::js_instrumenter::CandidateOutput, from: &str, to: &str) {
+    let delta = to.encode_utf16().count() as i64 - from.encode_utf16().count() as i64;
+    // Per line of the copy, each replacement's column, in UTF-16 units.
+    let mut moves: Vec<(u32, u32)> = Vec::new();
+    for (line, text) in output.code.split('\n').enumerate() {
+        let mut column = 0;
+        let mut rest = text;
+        while let Some(at) = rest.find(from) {
+            column += rest[..at].encode_utf16().count() as u32;
+            moves.push((line as u32, column));
+            column += from.encode_utf16().count() as u32;
+            rest = &rest[at + from.len()..];
+        }
+    }
+    output.code = output.code.replace(from, to);
+    let map = output
+        .map
+        .as_ref()
+        .expect("the instrumenter maps every file it writes");
+    let parsed = oxc_sourcemap::SourceMap::from_json_string(&map.to_string())
+        .expect("the instrumenter's map parses");
+    let tokens = parsed
+        .get_tokens()
+        .map(|token| {
+            let (line, column) = (token.get_dst_line(), token.get_dst_col());
+            let before = moves
+                .iter()
+                .filter(|(at_line, at)| *at_line == line && *at < column)
+                .count() as i64;
+            oxc_sourcemap::Token::new(
+                line,
+                (column as i64 + before * delta) as u32,
+                token.get_src_line(),
+                token.get_src_col(),
+                token.get_source_id(),
+                token.get_name_id(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let moved = oxc_sourcemap::SourceMap::new(
+        parsed.get_file().cloned(),
+        parsed.get_names().cloned().collect(),
+        parsed.get_source_root().map(str::to_string),
+        parsed.get_sources().cloned().collect(),
+        parsed
+            .get_source_contents()
+            .map(|content| content.cloned())
+            .collect(),
+        tokens.into_boxed_slice(),
+        None,
+    );
+    output.map =
+        Some(serde_json::from_str(&moved.to_json_string()).expect("a source map serializes"));
+}
+
 /// Sprockets reads a file's `//= require` and `//= link` directives only from
 /// the comments it opens with, and stops at the first line of code. The
 /// runtime and its bindings went above them, so a Rails app's
@@ -2001,9 +2060,11 @@ fn instrument_source(
         .code
         .contains(crate::js_instrumenter::RUNTIME_TYPES_MODULE)
     {
-        output.code = output.code.replace(
+        let specifier = runtime_specifier(relative, "runtime.mjs");
+        replace_keeping_map(
+            &mut output,
             crate::js_instrumenter::RUNTIME_TYPES_MODULE,
-            &runtime_specifier(relative, "runtime.mjs"),
+            &specifier,
         );
     }
     // Host processes need the settings-aware loader first; browser pages
@@ -2696,6 +2757,40 @@ mod tests {
         let before = untouched.code.clone();
         keep_directives_first("x();\n//= not a directive\n", &mut untouched);
         assert_eq!(untouched.code, before);
+    }
+
+    /// The helpers' type specifier written longer moves the map with it: the
+    /// author's first code shares their line and still maps to its own place.
+    #[test]
+    fn a_longer_helper_type_specifier_moves_the_authors_columns_with_it() {
+        let source = "export const a = 1;\n";
+        let mut output =
+            crate::js_instrumenter::instrument_direct_candidate(source, "src/a.ts").unwrap();
+        let from = crate::js_instrumenter::RUNTIME_TYPES_MODULE;
+        assert!(output.code.matches(from).count() >= 1, "{}", output.code);
+        replace_keeping_map(&mut output, from, "../.supercov/node_modules/runtime.mjs");
+        assert!(!output.code.contains(from));
+        let map =
+            oxc_sourcemap::SourceMap::from_json_string(&output.map.as_ref().unwrap().to_string())
+                .unwrap();
+        let (line, text) = output
+            .code
+            .split('\n')
+            .enumerate()
+            .find(|(_, text)| text.contains("export const a"))
+            .unwrap();
+        let column = text[..text.find("export const a").unwrap()]
+            .encode_utf16()
+            .count() as u32;
+        assert!(
+            map.get_tokens()
+                .any(|token| token.get_dst_line() == line as u32
+                    && token.get_dst_col() == column
+                    && token.get_src_line() == 0
+                    && token.get_src_col() == 0),
+            "{}",
+            output.code
+        );
     }
 
     /// Module syntax at a line's start, spaced or not, makes a module; an

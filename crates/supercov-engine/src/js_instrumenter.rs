@@ -17058,6 +17058,19 @@ export function shapes(n: number): unknown {
         );
     }
 
+    /// A class's decorators come before its `export`, outside the
+    /// declaration's own span: a probe goes before them, never between.
+    #[test]
+    fn a_probe_goes_before_an_exported_class_decorators() {
+        let source = "function d(label: string) { return (t: unknown) => t; }\n@d(\"x\")\nexport class C {}\n";
+        let output = super::instrument_direct_candidate(source, "src/a.ts").unwrap();
+        assert!(
+            output.code.contains("@d(\"x\")\nexport class C {}"),
+            "{}",
+            output.code
+        );
+    }
+
     #[test]
     fn an_arrow_that_ends_the_file_still_returns_its_value() {
         // Its body is made a block, whose brace would map past the source.
