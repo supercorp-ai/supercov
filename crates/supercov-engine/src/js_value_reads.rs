@@ -707,8 +707,7 @@ impl<'a> VisitMut<'a> for ResumeTransformer<'a, '_> {
         }
         let body = statement.body.span();
         if body.is_unspanned() {
-            self.loops
-                .unrecorded("a `for await` body of Supercov's");
+            self.loops.unrecorded("a `for await` body of Supercov's");
         }
         // The block opens with the call, outside a probe's block in it.
         self.loops.open_statement(body.start, body.end, "{");

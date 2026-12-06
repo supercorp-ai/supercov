@@ -54,6 +54,8 @@ pub(crate) enum Stage {
     /// A server's request callbacks, wrapped to run in their request's
     /// phase.
     RequestPhase,
+    /// A type assertion taken off an assignment's target.
+    AssertedTarget,
     /// The `loaded()` call at the end, after any statement of Supercov's
     /// there.
     Trailer,
@@ -193,7 +195,8 @@ impl Edits {
             self.push(end, Group::Terminate, Piece::Inserted(";".into()))
                 .place = Some(place);
         }
-        self.push(at, Group::Statement, Piece::Statement(text)).place = Some(place);
+        self.push(at, Group::Statement, Piece::Statement(text))
+            .place = Some(place);
     }
 
     /// Supercov's text around the author's expression from `start` to
@@ -440,7 +443,7 @@ impl Edits {
 
     /// The items, from the `,` between the first and the second on, and
     /// the `...` of a spread; where the first starts and the last ends.
-    fn items<'i>(
+    fn items(
         &mut self,
         items: impl Iterator<Item = (Span, Option<Span>)>,
     ) -> Option<(u32, u32)> {
@@ -490,7 +493,11 @@ impl Edits {
                 }
             }
             None => {
-                self.replace(callee, first, &format!("{}{open}", types.unwrap_or_default()));
+                self.replace(
+                    callee,
+                    first,
+                    &format!("{}{open}", types.unwrap_or_default()),
+                );
                 self.replace(last, call.span.end, ")");
             }
         }

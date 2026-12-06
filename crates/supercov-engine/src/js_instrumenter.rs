@@ -714,9 +714,15 @@ fn generate_output(
                                     )
                             });
                     if let Some(full) = std::env::var_os("SUPERCOV_EDITS_CHECK_FULL") {
-                        let line = format!("{}\t{:?}\t{:?}\n", file, edited.pieces, reconciled.pieces);
-                        let _ = std::fs::OpenOptions::new().create(true).append(true).open(full)
-                            .and_then(|mut out| std::io::Write::write_all(&mut out, line.as_bytes()));
+                        let line =
+                            format!("{}\t{:?}\t{:?}\n", file, edited.pieces, reconciled.pieces);
+                        let _ = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(full)
+                            .and_then(|mut out| {
+                                std::io::Write::write_all(&mut out, line.as_bytes())
+                            });
                     }
                     format!(
                         "{}\t{at}\tedits {}\treconciler {}",
@@ -3369,11 +3375,61 @@ struct AssertedTargetTransformer<'a> {
     referenced: Vec<&'a str>,
     /// Adjacent statement probes are merged on this walk too.
     merger: Option<AdjacentProbeMerger>,
-    /// An assertion was taken off a target.
-    stripped: bool,
+    /// The assertions' text taken off.
+    edits: crate::js_edits::Edits,
+    /// The target of the assignment last printed again around it.
+    reprinted: Option<Span>,
 }
 
 impl<'a> AssertedTargetTransformer<'a> {
+    /// Where the target is once every assertion and parenthesis around it
+    /// is taken off, as `target` takes them.
+    /// Whether it is a non-null assertion, too.
+    fn stripped(mut expression: &Expression<'a>) -> (Span, bool) {
+        loop {
+            expression = match expression {
+                Expression::TSAsExpression(asserted) => &asserted.expression,
+                Expression::TSSatisfiesExpression(asserted) => &asserted.expression,
+                Expression::ParenthesizedExpression(parenthesized) => &parenthesized.expression,
+                _ => {
+                    return (
+                        expression.span(),
+                        matches!(expression, Expression::TSNonNullExpression(_)),
+                    );
+                }
+            };
+        }
+    }
+
+    fn record_reprint(
+        &mut self,
+        assignment: &oxc_ast::ast::AssignmentExpression<'a>,
+        outer: Span,
+        (inner, non_null): (Span, bool),
+    ) {
+        let right = assignment.right.span();
+        if [outer, inner, right, assignment.span]
+            .into_iter()
+            .any(crate::js_edits::is_supercovs)
+        {
+            self.edits
+                .unrecorded("an assertion taken off a target of Supercov's");
+        }
+        self.reprinted = Some(outer);
+        self.edits.replace(assignment.span.start, inner.start, "(");
+        // After a non-null target the printer puts a space, as it keeps
+        // `!=` from forming.
+        let operator = assignment.operator.as_str();
+        let spaced = if non_null {
+            format!(" {operator}")
+        } else {
+            operator.to_owned()
+        };
+        self.edits.replace(inner.end, right.start, &spaced);
+        self.edits
+            .close_expression(right.end, assignment.span.start, ")");
+    }
+
     /// The target an assertion wraps. The parser allows only targets there
     /// (`(f() as T) = v` is a syntax error): a name, a member, a wrapper or
     /// parentheses.
@@ -3423,10 +3479,36 @@ impl<'a> VisitMut<'a> for AssertedTargetTransformer<'a> {
         }
     }
 
+    fn visit_assignment_expression(
+        &mut self,
+        assignment: &mut oxc_ast::ast::AssignmentExpression<'a>,
+    ) {
+        // The reconciler prints an assignment whose target loses its
+        // assertion again: `(target=value)`, the author's target and value
+        // in it.
+        if let Some(simple) = assignment.left.as_simple_assignment_target() {
+            let outer = simple.span();
+            let inner = match simple {
+                oxc_ast::ast::SimpleAssignmentTarget::TSAsExpression(asserted) => {
+                    Some(Self::stripped(&asserted.expression))
+                }
+                oxc_ast::ast::SimpleAssignmentTarget::TSSatisfiesExpression(asserted) => {
+                    Some(Self::stripped(&asserted.expression))
+                }
+                _ => None,
+            };
+            if let Some(inner) = inner {
+                self.record_reprint(assignment, outer, inner);
+            }
+        }
+        walk_mut::walk_assignment_expression(self, assignment);
+    }
+
     fn visit_simple_assignment_target(
         &mut self,
         target: &mut oxc_ast::ast::SimpleAssignmentTarget<'a>,
     ) {
+        let outer = target.span();
         loop {
             let inner = match target {
                 oxc_ast::ast::SimpleAssignmentTarget::TSAsExpression(asserted) => {
@@ -3437,8 +3519,16 @@ impl<'a> VisitMut<'a> for AssertedTargetTransformer<'a> {
                 }
                 _ => break,
             };
-            self.stripped = true;
             *target = Self::target(inner.take_in(self.ast.allocator));
+        }
+        if target.span() != outer && self.reprinted != Some(outer) {
+            let inner = target.span();
+            if crate::js_edits::is_supercovs(inner) || crate::js_edits::is_supercovs(outer) {
+                self.edits
+                    .unrecorded("an assertion taken off a target of Supercov's");
+            }
+            self.edits.replace(outer.start, inner.start, "");
+            self.edits.replace(inner.end, outer.end, "");
         }
         walk_mut::walk_simple_assignment_target(self, target);
     }
@@ -4681,15 +4771,14 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
                 (matches!(
                     assignment.left,
                     AssignmentTarget::AssignmentTargetIdentifier(_)
-                ) && !(assignment.span.is_unspanned()
-                    || Self::string_typed(&assignment.right)))
+                ) && !(assignment.span.is_unspanned() || Self::string_typed(&assignment.right)))
                 .then_some(InfectionPlan::Assign(code))
             }
-            Expression::CallExpression(call) => (matches!(
-                call.callee,
-                Expression::StaticMemberExpression(_)
-            ) && self.sites.methods.contains_key(&span_key(call.span)))
-            .then_some(InfectionPlan::Method),
+            Expression::CallExpression(call) => {
+                (matches!(call.callee, Expression::StaticMemberExpression(_))
+                    && self.sites.methods.contains_key(&span_key(call.span)))
+                .then_some(InfectionPlan::Method)
+            }
             Expression::ChainExpression(chain) => match &chain.expression {
                 ChainElement::CallExpression(call)
                     if self
@@ -4807,12 +4896,16 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
                     _ => unreachable!("an optional method's receiver reaches its link"),
                 };
             }
-            (link.object.span(), Some((link.property.span.end, link.property.name)))
+            (
+                link.object.span(),
+                Some((link.property.span.end, link.property.name)),
+            )
         };
         self.edits
             .wrap(chain.span.start, chain.span.end, "(((", ")", false);
         if base.start != chain.span.start {
-            self.edits.unrecorded("an optional method's chain before its base");
+            self.edits
+                .unrecorded("an optional method's chain before its base");
         }
         let (at, mut text) = test(base.end);
         match middle {
@@ -4921,7 +5014,8 @@ impl<'a> VisitMut<'a> for InfectionProbeTransformer<'a, '_> {
         {
             return;
         }
-        let wrapped = !arrow.span.is_unspanned() && self.sites.arrows.contains(&span_key(arrow.span));
+        let wrapped =
+            !arrow.span.is_unspanned() && self.sites.arrows.contains(&span_key(arrow.span));
         if wrapped {
             // The concise body's text, inside the block a function probe
             // may have given it.
@@ -4941,7 +5035,9 @@ impl<'a> VisitMut<'a> for InfectionProbeTransformer<'a, '_> {
                         true,
                     );
                 }
-                _ => self.edits.unrecorded("an arrow probe's value of Supercov's"),
+                _ => self
+                    .edits
+                    .unrecorded("an arrow probe's value of Supercov's"),
             }
         }
         walk_mut::walk_arrow_function_expression(self, arrow);
@@ -5492,7 +5588,8 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
         ast: AstBuilder::new(&allocator),
         referenced: Vec::new(),
         merger: None,
-        stripped: false,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssertedTarget),
+        reprinted: None,
     }
     .visit_program(&mut parsed.program);
     let (generated, map) = generate_output(&parsed.program, file, source, &originals, None)?;
@@ -6492,7 +6589,8 @@ fn instrument_candidate_with_binding(
         ast: AstBuilder::new(&allocator),
         referenced: Vec::new(),
         merger: Some(merger),
-        stripped: false,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssertedTarget),
+        reprinted: None,
     };
     asserted_targets.visit_program(&mut parsed.program);
     let mut follows = asserted_targets
@@ -6507,9 +6605,10 @@ fn instrument_candidate_with_binding(
     if capability {
         plan.list.unrecorded("capability imports");
     }
-    if asserted_targets.stripped {
-        plan.list.unrecorded("an assertion taken off a target");
-    }
+    plan.list.add(std::mem::replace(
+        &mut asserted_targets.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::AssertedTarget),
+    ));
     let probe_table = ProbeTable::new(file, point_ids, decision_ids, follows);
     // The registration was written at the top of this module, as the walks
     // since keep it.
@@ -9483,8 +9582,10 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
 
     /// A statement this pass adds, next in the new body.
     fn add(&mut self, output: &oxc_allocator::Vec<'a, Statement<'a>>, text: String) {
-        self.added
-            .push((output.len(), vec![crate::js_reconcile::Piece::Statement(text)]));
+        self.added.push((
+            output.len(),
+            vec![crate::js_reconcile::Piece::Statement(text)],
+        ));
     }
 
     fn wrap_expression(&self, expression: Expression<'a>) -> Expression<'a> {
@@ -9565,8 +9666,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                 .allocate(&format!("__supercov{exported_name}CoverageOriginal"));
             // `export` comes off, the function takes the new name, and the
             // export of its wrapper follows.
-            self.edits
-                .replace(export_start, function.span.start, "");
+            self.edits.replace(export_start, function.span.start, "");
             let id = function.id.as_ref().expect("checked above").span;
             self.edits.replace(id.start, id.end, &original_name);
             function.id = Some(
@@ -9653,8 +9753,8 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                 .names
                 .allocate(&format!("__supercov{exported_name}CoverageOriginal"));
             let local = specifier.local.span();
-            let import = Statement::ImportDeclaration(
-                self.ast.alloc_import_declaration(
+            let import =
+                Statement::ImportDeclaration(self.ast.alloc_import_declaration(
                     Span::default(),
                     Some(self.ast.vec1(
                         self.ast.import_declaration_specifier_import_specifier(
@@ -9671,8 +9771,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                     None,
                     NONE,
                     ImportOrExportKind::Value,
-                ),
-            );
+                ));
             // The reconciler prints the statement around the author's name,
             // and the author's module where no export of the author's keeps
             // it, in double quotes where one does.
@@ -9682,7 +9781,8 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                 // place, the header before it.
                 module_free = false;
                 if handlers_count > 1 {
-                    self.edits.unrecorded("a re-export of more than one handler");
+                    self.edits
+                        .unrecorded("a re-export of more than one handler");
                 }
                 self.edits
                     .replace(export_span.start, local.start, "import {");
@@ -9696,14 +9796,21 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                 if source.span.end == export_span.end {
                     self.edits.terminate(export_span.end);
                 } else {
-                    self.edits
-                        .replace(source.span.end, export_span.end, ";");
+                    self.edits.replace(source.span.end, export_span.end, ";");
                 }
-                self.top = Some(self.top.map_or(export_span.start, |top| top.min(export_span.start)));
+                self.top = Some(
+                    self.top
+                        .map_or(export_span.start, |top| top.min(export_span.start)),
+                );
                 output.push(import);
             } else {
-                if source.value.bytes().any(|byte| byte < 0x20 || b"\"\\".contains(&byte)) {
-                    self.edits.unrecorded("a handler's module that needs escapes");
+                if source
+                    .value
+                    .bytes()
+                    .any(|byte| byte < 0x20 || b"\"\\".contains(&byte))
+                {
+                    self.edits
+                        .unrecorded("a handler's module that needs escapes");
                 }
                 let pieces = vec![
                     crate::js_reconcile::Piece::Inserted("import {".into()),
@@ -9740,17 +9847,20 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             let original_name = self
                 .names
                 .allocate("__supercovHandleRequestCoverageOriginal");
-            self.edits
-                .replace(export_start, function.span.start, "");
+            self.edits.replace(export_start, function.span.start, "");
             match &function.id {
-                Some(id) => self.edits.replace(id.span.start, id.span.end, &original_name),
+                Some(id) => self
+                    .edits
+                    .replace(id.span.start, id.span.end, &original_name),
                 // Where the name goes in `function (…)`: before the type
                 // parameters, or the parameters.
                 None => {
                     let at = function
                         .type_parameters
                         .as_ref()
-                        .map_or(function.params.span.start, |parameters| parameters.span.start);
+                        .map_or(function.params.span.start, |parameters| {
+                            parameters.span.start
+                        });
                     self.edits.replace(at, at, &original_name);
                 }
             }
