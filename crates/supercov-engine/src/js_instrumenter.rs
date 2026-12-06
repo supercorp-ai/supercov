@@ -12150,6 +12150,39 @@ pub(crate) fn stable_id(source: &str, file: &str, kind: &str, span: Span, suffix
         .collect()
 }
 
+/// Diagnostic only (Speed): the registration object written as one JSON
+/// string, which the runtime parses.
+fn diag_registration_as_string<'a>(
+    ast: AstBuilder<'a>,
+    program: &mut Program<'a>,
+    probe_file: &str,
+    json: &str,
+) {
+    for statement in program.body.iter_mut() {
+        let Statement::VariableDeclaration(declaration) = statement else {
+            continue;
+        };
+        let Some(declarator) = declaration.declarations.first_mut() else {
+            continue;
+        };
+        if declarator
+            .id
+            .get_binding_identifier()
+            .is_none_or(|binding| binding.name != probe_file)
+        {
+            continue;
+        }
+        let Some(Expression::CallExpression(call)) = declarator.init.as_mut() else {
+            continue;
+        };
+        if let Some(argument) = call.arguments.first_mut() {
+            *argument =
+                Argument::from(ast.expression_string_literal(Span::default(), ast.str(json), None));
+        }
+        return;
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -17822,38 +17855,5 @@ export function shapes(n: number): unknown {
         for text in ["1 as T", "x.f()", "(x.a, f())"] {
             assert!(!wrappable(text), "{text} is not recorded");
         }
-    }
-}
-
-/// Diagnostic only (Speed): the registration object written as one JSON
-/// string, which the runtime parses.
-fn diag_registration_as_string<'a>(
-    ast: AstBuilder<'a>,
-    program: &mut Program<'a>,
-    probe_file: &str,
-    json: &str,
-) {
-    for statement in program.body.iter_mut() {
-        let Statement::VariableDeclaration(declaration) = statement else {
-            continue;
-        };
-        let Some(declarator) = declaration.declarations.first_mut() else {
-            continue;
-        };
-        if declarator
-            .id
-            .get_binding_identifier()
-            .is_none_or(|binding| binding.name != probe_file)
-        {
-            continue;
-        }
-        let Some(Expression::CallExpression(call)) = declarator.init.as_mut() else {
-            continue;
-        };
-        if let Some(argument) = call.arguments.first_mut() {
-            *argument =
-                Argument::from(ast.expression_string_literal(Span::default(), ast.str(json), None));
-        }
-        return;
     }
 }
