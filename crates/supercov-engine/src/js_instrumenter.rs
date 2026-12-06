@@ -11981,7 +11981,10 @@ fn source_slice(source: &str, span: Span) -> &str {
 struct SourcePositions {
     address: usize,
     length: usize,
-    sample: u64,
+    /// The source's first and last 64 bytes, which tell it from another
+    /// string a later file put at the same address.
+    head: Vec<u8>,
+    tail: Vec<u8>,
     line_starts: Vec<usize>,
     utf16_before_line: Vec<usize>,
     /// Per line: `None` when ASCII, otherwise `(byte offset, utf16 column)`
@@ -11991,17 +11994,6 @@ struct SourcePositions {
 }
 
 impl SourcePositions {
-    fn sample(source: &str) -> u64 {
-        let bytes = source.as_bytes();
-        let head = &bytes[..bytes.len().min(64)];
-        let tail = &bytes[bytes.len().saturating_sub(64)..];
-        head.iter()
-            .chain(tail)
-            .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-            })
-    }
-
     fn new(source: &str) -> Self {
         let mut line_starts = vec![0];
         let mut utf16_before_line = vec![0];
@@ -12033,7 +12025,8 @@ impl SourcePositions {
         Self {
             address: source.as_ptr() as usize,
             length: source.len(),
-            sample: Self::sample(source),
+            head: Self::head(source).to_vec(),
+            tail: Self::tail(source).to_vec(),
             line_starts,
             utf16_before_line,
             checkpoints,
@@ -12043,7 +12036,16 @@ impl SourcePositions {
     fn describes(&self, source: &str) -> bool {
         self.address == source.as_ptr() as usize
             && self.length == source.len()
-            && self.sample == Self::sample(source)
+            && self.head == Self::head(source)
+            && self.tail == Self::tail(source)
+    }
+
+    fn head(source: &str) -> &[u8] {
+        &source.as_bytes()[..source.len().min(64)]
+    }
+
+    fn tail(source: &str) -> &[u8] {
+        &source.as_bytes()[source.len().saturating_sub(64)..]
     }
 
     /// Zero-based line, and the UTF-16 units from that line's start.

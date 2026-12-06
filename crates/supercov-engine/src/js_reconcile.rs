@@ -231,16 +231,13 @@ fn separate_tokens(source: &str, pieces: Vec<Piece>) -> Vec<Piece> {
             || (left == '+' && right == '+')
             || (left == '-' && right == '-')
     };
-    let text = |piece: &Piece| -> String {
-        match piece {
-            Piece::Source(start, end) => source[*start as usize..*end as usize].to_string(),
-            Piece::Inserted(text) | Piece::Statement(text) => text.clone(),
-        }
-    };
     let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
     let mut last: Option<(char, bool)> = None;
     for piece in pieces {
-        let piece_text = text(&piece);
+        let piece_text = match &piece {
+            Piece::Source(start, end) => &source[*start as usize..*end as usize],
+            Piece::Inserted(text) | Piece::Statement(text) => text.as_str(),
+        };
         let inserted = !matches!(piece, Piece::Source(..));
         if let (Some((left, left_inserted)), Some(right)) = (last, piece_text.chars().next())
             && (left_inserted || inserted)
@@ -248,7 +245,7 @@ fn separate_tokens(source: &str, pieces: Vec<Piece>) -> Vec<Piece> {
         {
             out.push(Piece::Inserted(" ".into()));
         }
-        if let Some(c) = piece_text.chars().last() {
+        if let Some(c) = piece_text.chars().next_back() {
             last = Some((c, inserted));
         }
         out.push(piece);
@@ -743,7 +740,7 @@ impl<'a> Printer<'a, '_> {
         if cursor < end {
             pieces.push(Piece::Source(cursor, end));
         }
-        Ok(separate_tokens(self.source, pieces))
+        Ok(pieces)
     }
 
     /// A list item's range with the comma that separates it from the next
@@ -1652,7 +1649,9 @@ pub(crate) fn reconcile(
     if span.start > 0 {
         pieces.push(Piece::Source(0, span.start));
     }
-    pieces.extend(printer.emit(root)?);
+    // Once over the whole program: a space Supercov's text needs beside the
+    // author's is the same wherever the two meet.
+    pieces.extend(separate_tokens(source, printer.emit(root)?));
     if (span.end as usize) < source.len() {
         pieces.push(Piece::Source(span.end, source.len() as u32));
     }
@@ -1669,11 +1668,15 @@ pub(crate) fn reconcile(
                 }
             }
             Piece::Inserted(text) => {
-                *text = spaced_blocks(text);
+                if text.contains('{') {
+                    *text = spaced_blocks(text);
+                }
                 line_start &= text.is_empty();
             }
             Piece::Statement(text) => {
-                *text = spaced_blocks(text);
+                if text.contains('{') {
+                    *text = spaced_blocks(text);
+                }
                 if line_start {
                     text.insert(0, ' ');
                 }
