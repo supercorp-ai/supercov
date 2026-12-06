@@ -60,6 +60,9 @@ fn is_source(path: &str) -> bool {
         })
 }
 
+/// The translator's own source: a generated module is reused only if it came from the same one.
+const TRANSLATOR: &str = include_str!("lib.rs");
+
 struct Revision {
     /// Path → Lean module (content-named) of every translated file.
     modules: BTreeMap<String, String>,
@@ -87,7 +90,7 @@ fn revision(a: &CheckArgs, rev: &str, tag: &str, dir: &Path) -> Result<Revision,
     for path in &paths {
         let src = git(&a.repo, &["show", &format!("{rev}:{path}")])?;
         let mut h = DefaultHasher::new();
-        (path, &src, env!("CARGO_PKG_VERSION")).hash(&mut h);
+        (path, &src, TRANSLATOR).hash(&mut h);
         let name = format!("C{:016x}_{}", h.finish(), module_name(path));
         let report = translate(path, &src, &name);
         if report.parse_error.is_some() {

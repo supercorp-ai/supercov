@@ -136,11 +136,12 @@ partial def toV (depth : Nat) (v : Val) : JS Json := do
         return .arr #[← toV (depth - 1) k, ← toV (depth - 1) x]))]
     | .set es => return Json.mkObj [("$", "set"), ("items", .arr (← es.mapM (toV (depth - 1))))]
     | .regex s f => return Json.mkObj [("$", "regexp"), ("source", .str s), ("flags", .str f)]
-    | .closure fid _ => return Json.mkObj [("$", "fn"), ("fid", .num fid)]
+    -- Function ids are positions in a translation; they change between revisions.
+    | .closure _ _ => return Json.mkObj [("$", "fn")]
     | .cell => return Json.mkObj [("$", "cell")]
     | .promise _ _ => return Json.mkObj [("$", "promise")]
     | .native n _ => return Json.mkObj [("$", "fn"), ("native", .str n)]
-    | .classCtor fid _ _ _ => return Json.mkObj [("$", "fn"), ("class", .num fid)]
+    | .classCtor .. => return Json.mkObj [("$", "fn"), ("class", .bool true)]
 
 /-! ## Answering untranslated calls from a recording -/
 
