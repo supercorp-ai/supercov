@@ -1987,16 +1987,19 @@ fn unsettled_cfg_gates(
         .collect()
 }
 
-/// The outer attributes of an item, or of one inside an `impl` or a trait,
-/// each as its meta text with whitespace removed: `cfg(test)`, `test`.
+/// The attributes of a node that carries them (an item, one inside an `impl`
+/// or a trait, a statement, a match arm), each as its meta text with
+/// whitespace removed: `cfg(test)`, `test`.
 fn item_attributes(node: &ra_ap_syntax::SyntaxNode) -> Vec<String> {
-    // Every kind an `impl` or a trait holds -- `fn`, `const`, `type`, a
-    // macro call -- is an `Item` as well, so `Item` alone reads them all.
-    let attributes = if let Some(item) = ast::Item::cast(node.clone()) {
-        item.attrs().collect::<Vec<_>>()
-    } else {
+    // An item, or anything else that carries attributes: a statement, a
+    // match arm, a field. A statement `#[cfg(test)]` gates in a function
+    // that is not a test's is test code too: counted, it was the author's
+    // code in the builds that compile tests and compiled out in the others,
+    // and two runs of one project disagreed on what they measure.
+    let Some(attributes) = ast::AnyHasAttrs::cast(node.clone()) else {
         return Vec::new();
     };
+    let attributes = attributes.attrs().collect::<Vec<_>>();
     attributes
         .iter()
         .filter_map(|attribute| attribute.meta())
@@ -2072,7 +2075,14 @@ fn test_code_ranges(root: &ra_ap_syntax::SyntaxNode, test_file: bool) -> Vec<Tex
     }
     root.descendants()
         .filter(test_item)
-        .map(|node| node.text_range())
+        // An expression statement's attributes are its expression's, and the
+        // `;` after it goes with it.
+        .map(|node| {
+            node.parent()
+                .filter(|parent| ast::ExprStmt::can_cast(parent.kind()))
+                .unwrap_or(node)
+                .text_range()
+        })
         .collect()
 }
 
@@ -3994,6 +4004,48 @@ fn main() {
         let instrumented =
             instrument_rust_file("src/c.rs", constant, "crate::rt", false, Some(&cfg)).unwrap();
         assert!(instrumented.manifest.points.is_empty());
+    }
+
+    /// What `#[cfg(test)]` gates inside a function that is not a test's is
+    /// test code, as a `#[cfg(test)]` item is: left out alike by the build
+    /// that compiles tests and by the one that does not, and by the manifest
+    /// read from the source. Counted only where tests compile it, the
+    /// slices of one run measured different denominators and would not
+    /// merge.
+    #[test]
+    fn a_statement_cfg_test_gates_is_test_code_in_every_build() {
+        let source = "pub fn a(v: &[u8]) -> u8 {\n    let n = v.len();\n    #[cfg(test)]\n    remember(|last| {\n        *last = n;\n    });\n    #[cfg(test)]\n    let checked = n > 0;\n    match n {\n        #[cfg(test)]\n        0 => 2,\n        _ => 1,\n    }\n}\n";
+        let lines = |cfg: Option<&TargetCfg>| {
+            let instrumented =
+                instrument_rust_file("src/lib.rs", source, "crate::rt", false, cfg).unwrap();
+            (
+                instrumented
+                    .manifest
+                    .points
+                    .iter()
+                    .map(|p| p.line)
+                    .collect::<BTreeSet<_>>(),
+                instrumented
+                    .manifest
+                    .branches
+                    .iter()
+                    .map(|b| b.line)
+                    .collect::<BTreeSet<_>>(),
+            )
+        };
+        let with_tests = TargetCfg::new(&["test".parse::<cargo_platform::Cfg>().unwrap()]);
+        let without_tests = TargetCfg::new(&["unix".parse::<cargo_platform::Cfg>().unwrap()]);
+        let tested = lines(Some(&with_tests));
+        assert_eq!(tested.0, BTreeSet::from([1, 2, 9]), "{tested:?}");
+        assert_eq!(lines(Some(&without_tests)), tested);
+        assert_eq!(lines(None), tested);
+        let manifest = build_rust_manifest("src/lib.rs", source).unwrap();
+        let from_source = manifest
+            .points
+            .iter()
+            .map(|point| point.line)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(from_source, tested.0);
     }
 
     #[test]
