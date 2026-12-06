@@ -12810,14 +12810,16 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
                 .statement_expression(Span::default(), self.outcome(&applied, true));
             let text = format!("{};", self.outcome_text(&applied, true));
             self.prepend_statement(&mut statement.consequent, taken, text);
-            // The call alone: V8 gives the right operand of `1 && …` a range
-            // of its own, which ended the range of what follows the guard
-            // there, so Node's and c8's reports counted the rest of the
-            // function as often as the function ran.
-            self.after_text = Some((None, format!("{};", self.outcome_text(&applied, false))));
-            let skipped = self
-                .ast
-                .statement_expression(Span::default(), self.outcome(&applied, false));
+            self.after_text = Some((None, format!("1&&{};", self.outcome_text(&applied, false))));
+            let skipped = self.ast.statement_expression(
+                Span::default(),
+                self.ast.expression_logical(
+                    Span::default(),
+                    self.number(1),
+                    LogicalOperator::And,
+                    self.outcome(&applied, false),
+                ),
+            );
             self.after_statement = Some((None, skipped));
             return;
         }
@@ -18103,7 +18105,7 @@ export function shapes(n: number): unknown {
             // a coverage tool the tests run: it is recorded after the `if`.
             // A guard's consequent never runs to its end, so the statement
             // after it runs only when the test was false: no frame says so.
-            "\t\t}\n\t\tEND(0, t0 + +!!t1 + 3 * +!!t2);\n\t}",
+            "\t\t}\n\t\t1 && END(0, t0 + +!!t1 + 3 * +!!t2);\n\t}",
             // Any other `if`: when the frame says it has not been.
             "if ((t3 = 1, t5 = 0, t4 = client) && (t3 += 3, t5 = strict)) {\n\t\t\tEND(1, 8, 1), t3 = 0;",
             "\t\t}\n\t\tt3 && END(1, t3 + +!!t4 + 3 * +!!t5);\n\t}",
@@ -18141,15 +18143,15 @@ export function shapes(n: number): unknown {
         );
         for expected in [
             "if (item < 0) {\n\t\t\t\t\t\tEND(0, 2, 1);",
-            "continue;\n\t\t\t\t\t}\n\t\t\t\t\tEND(0, 1);",
+            "continue;\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(0, 1);",
             "if (item > 9) {\n\t\t\t\t\t\tEND(1, 2, 1);",
-            "break;\n\t\t\t\t\t}\n\t\t\t\t\tEND(1, 1);",
+            "break;\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(1, 1);",
             // Its last statement is an `if`, which may run to its end.
             "if (t0 = 1, item === 5) {\n\t\t\t\t\t\tEND(2, 2, 1), t0 = 0;",
             "t0 && END(2, 1);",
             "if (n) {\n\t\t\t\t\t\t\t\tEND(3, 2, 1);",
-            "return n;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\tEND(3, 1);",
-            "throw new Error(\"seven\");\n\t\t\t\t\t}\n\t\t\t\t\tEND(4, 1);",
+            "return n;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\t1 && END(3, 1);",
+            "throw new Error(\"seven\");\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(4, 1);",
             "done: if (t1 = 1, n > 3) {\n\t\t\tEND(5, 2, 1), t1 = 0;",
             "\t\t}\n\t\tt1 && END(5, 1);",
         ] {
