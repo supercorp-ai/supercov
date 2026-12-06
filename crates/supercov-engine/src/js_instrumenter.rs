@@ -12007,8 +12007,8 @@ fn source_slice(source: &str, span: Span) -> &str {
 struct SourcePositions {
     address: usize,
     length: usize,
-    /// The source's first and last 64 bytes, compared on every lookup: a
-    /// hash of them was most of what a position cost.
+    /// The source's first and last 64 bytes, which tell it from another
+    /// string a later file put at the same address.
     head: Vec<u8>,
     tail: Vec<u8>,
     line_starts: Vec<usize>,
@@ -12020,14 +12020,6 @@ struct SourcePositions {
 }
 
 impl SourcePositions {
-    fn ends(source: &str) -> (&[u8], &[u8]) {
-        let bytes = source.as_bytes();
-        (
-            &bytes[..bytes.len().min(64)],
-            &bytes[bytes.len().saturating_sub(64)..],
-        )
-    }
-
     fn new(source: &str) -> Self {
         let mut line_starts = vec![0];
         let mut utf16_before_line = vec![0];
@@ -12059,8 +12051,8 @@ impl SourcePositions {
         Self {
             address: source.as_ptr() as usize,
             length: source.len(),
-            head: Self::ends(source).0.to_vec(),
-            tail: Self::ends(source).1.to_vec(),
+            head: Self::head(source).to_vec(),
+            tail: Self::tail(source).to_vec(),
             line_starts,
             utf16_before_line,
             checkpoints,
@@ -12070,7 +12062,16 @@ impl SourcePositions {
     fn describes(&self, source: &str) -> bool {
         self.address == source.as_ptr() as usize
             && self.length == source.len()
-            && Self::ends(source) == (self.head.as_slice(), self.tail.as_slice())
+            && self.head == Self::head(source)
+            && self.tail == Self::tail(source)
+    }
+
+    fn head(source: &str) -> &[u8] {
+        &source.as_bytes()[..source.len().min(64)]
+    }
+
+    fn tail(source: &str) -> &[u8] {
+        &source.as_bytes()[source.len().saturating_sub(64)..]
     }
 
     /// Zero-based line, and the UTF-16 units from that line's start.

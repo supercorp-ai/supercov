@@ -100,7 +100,6 @@ struct TreeBuilder<'a, 'o> {
     originals: &'o OriginalNodes,
     nodes: Vec<TreeNode<'a>>,
     stack: Vec<usize>,
-    by_address: HashMap<Address, usize>,
 }
 
 impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
@@ -119,7 +118,6 @@ impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
         if let Some(parent) = self.stack.last() {
             self.nodes[*parent].children.push(index);
         }
-        self.by_address.insert(kind.address(), index);
         self.stack.push(index);
     }
 
@@ -135,20 +133,30 @@ impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
 /// without such a parent, the first met.
 fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes) {
     let key = |node: &TreeNode<'_>| (node.kind.ty(), node.span.start, node.span.end);
-    let mut seen: HashMap<NodeKey, Vec<usize>> = HashMap::default();
+    // Where each of the author's nodes was first met; only one met again
+    // gets a list.
+    let mut first: HashMap<NodeKey, usize> =
+        HashMap::with_capacity_and_hasher(originals.keys.len(), Default::default());
+    let mut repeated: HashMap<NodeKey, Vec<usize>> = HashMap::default();
     for (index, node) in nodes.iter().enumerate() {
         if node.original {
-            seen.entry(key(node)).or_default().push(index);
+            let node_key = key(node);
+            match first.entry(node_key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(index);
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => repeated
+                    .entry(node_key)
+                    .or_insert_with(|| vec![*entry.get()])
+                    .push(index),
+            }
         }
     }
     // Outermost first, in source order: a group's choice clears `original`
     // on the copies it does not keep, which an inner group reads to find its
     // own parent. In a map's order the same file was printed one way on one
     // run and fell back to the code generator on the next.
-    let mut groups: Vec<(NodeKey, Vec<usize>)> = seen
-        .into_iter()
-        .filter(|(_, indices)| indices.len() > 1)
-        .collect();
+    let mut groups: Vec<(NodeKey, Vec<usize>)> = repeated.into_iter().collect();
     groups.sort_by_key(|((_, start, end), indices)| (*start, std::cmp::Reverse(*end), indices[0]));
     for (node_key, indices) in groups {
         let parent_key = originals.parents.get(&node_key);
@@ -231,16 +239,13 @@ fn separate_tokens(source: &str, pieces: Vec<Piece>) -> Vec<Piece> {
             || (left == '+' && right == '+')
             || (left == '-' && right == '-')
     };
-    let text = |piece: &Piece| -> String {
-        match piece {
-            Piece::Source(start, end) => source[*start as usize..*end as usize].to_string(),
-            Piece::Inserted(text) | Piece::Statement(text) => text.clone(),
-        }
-    };
     let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
     let mut last: Option<(char, bool)> = None;
     for piece in pieces {
-        let piece_text = text(&piece);
+        let piece_text = match &piece {
+            Piece::Source(start, end) => &source[*start as usize..*end as usize],
+            Piece::Inserted(text) | Piece::Statement(text) => text.as_str(),
+        };
         let inserted = !matches!(piece, Piece::Source(..));
         if let (Some((left, left_inserted)), Some(right)) = (last, piece_text.chars().next())
             && (left_inserted || inserted)
@@ -248,7 +253,7 @@ fn separate_tokens(source: &str, pieces: Vec<Piece>) -> Vec<Piece> {
         {
             out.push(Piece::Inserted(" ".into()));
         }
-        if let Some(c) = piece_text.chars().last() {
+        if let Some(c) = piece_text.chars().next_back() {
             last = Some((c, inserted));
         }
         out.push(piece);
@@ -267,6 +272,9 @@ struct Printer<'a, 'o> {
     by_address: HashMap<Address, usize>,
     /// Per node, where the first of the author's nodes under it starts.
     earliest: Vec<Option<u32>>,
+    /// Per node, whether it and everything under it is the author's as
+    /// written: its copy is its own text, without a look at each node in it.
+    clean: Vec<bool>,
 }
 
 /// An edit to an author's node, at a range of its text.
@@ -296,12 +304,31 @@ impl<'a> Printer<'a, '_> {
             .ok_or_else(|| Unsupported("a node the walk did not visit".into()))
     }
 
+    /// Whether the node is the author's, unchanged, with each of the author's
+    /// children it had still under it and each of its children clean: its
+    /// copy would splice nothing into its text.
+    fn is_clean(&self, index: usize, clean: &[bool]) -> bool {
+        let node = &self.nodes[index];
+        if !node.original || !node.children.iter().all(|child| clean[*child]) {
+            return false;
+        }
+        let key = (node.kind.ty(), node.span.start, node.span.end);
+        let had = self
+            .originals
+            .children
+            .get(&key)
+            .map_or(&[][..], Vec::as_slice);
+        had.len() == node.children.len()
+            && node.children.iter().all(|child| {
+                let child = &self.nodes[*child];
+                had.contains(&(child.kind.ty(), child.span.start, child.span.end))
+            })
+            && !self.shape_changed(index)
+    }
+
     /// Whether any of the author's nodes is under this one.
     fn holds_original(&self, index: usize) -> bool {
-        self.nodes[index]
-            .children
-            .iter()
-            .any(|child| self.nodes[*child].original || self.holds_original(*child))
+        self.earliest[index].is_some()
     }
 
     /// Where the first of the author's nodes under this one starts.
@@ -337,6 +364,10 @@ impl<'a> Printer<'a, '_> {
     }
 
     fn emit(&self, index: usize) -> Result<Vec<Piece>, Unsupported> {
+        if self.clean[index] {
+            let span = self.nodes[index].span;
+            return Ok(vec![Piece::Source(span.start, span.end)]);
+        }
         if self.nodes[index].original && !self.shape_changed(index) {
             self.copy(index)
         } else {
@@ -743,7 +774,7 @@ impl<'a> Printer<'a, '_> {
         if cursor < end {
             pieces.push(Piece::Source(cursor, end));
         }
-        Ok(separate_tokens(self.source, pieces))
+        Ok(pieces)
     }
 
     /// A list item's range with the comma that separates it from the next
@@ -1612,7 +1643,6 @@ pub(crate) fn reconcile(
         originals,
         nodes: Vec::with_capacity(expected),
         stack: Vec::new(),
-        by_address: HashMap::with_capacity_and_hasher(expected, Default::default()),
     };
     builder.visit_program(program);
     keep_one_original_each(&mut builder.nodes, originals);
@@ -1631,13 +1661,41 @@ pub(crate) fn reconcile(
             })
             .min();
     }
-    let printer = Printer {
+    let mut printer = Printer {
         source,
         originals,
         nodes: builder.nodes,
-        by_address: builder.by_address,
+        by_address: HashMap::default(),
         earliest,
+        clean: Vec::new(),
     };
+    // Children come after their parent, so each child is judged first.
+    let mut clean = vec![false; printer.nodes.len()];
+    for index in (0..printer.nodes.len()).rev() {
+        clean[index] = printer.is_clean(index, &clean);
+    }
+    // A node is looked up by its address only from a node of Supercov's or
+    // a changed one, at most three levels above it: under three clean levels
+    // it is never asked for.
+    let mut by_address = HashMap::with_capacity_and_hasher(printer.nodes.len(), Default::default());
+    for (index, node) in printer.nodes.iter().enumerate() {
+        let mut ancestor = node.parent;
+        let mut asked = true;
+        for _ in 0..2 {
+            match ancestor {
+                Some(at) => ancestor = printer.nodes[at].parent,
+                None => break,
+            }
+        }
+        if let Some(at) = ancestor {
+            asked = !clean[at];
+        }
+        if asked {
+            by_address.insert(node.kind.address(), index);
+        }
+    }
+    printer.by_address = by_address;
+    printer.clean = clean;
     let root = 0;
     if !printer
         .nodes
@@ -1652,7 +1710,9 @@ pub(crate) fn reconcile(
     if span.start > 0 {
         pieces.push(Piece::Source(0, span.start));
     }
-    pieces.extend(printer.emit(root)?);
+    // Once over the whole program: a space Supercov's text needs beside the
+    // author's is the same wherever the two meet.
+    pieces.extend(separate_tokens(source, printer.emit(root)?));
     if (span.end as usize) < source.len() {
         pieces.push(Piece::Source(span.end, source.len() as u32));
     }
@@ -1669,11 +1729,15 @@ pub(crate) fn reconcile(
                 }
             }
             Piece::Inserted(text) => {
-                *text = spaced_blocks(text);
+                if text.contains('{') {
+                    *text = spaced_blocks(text);
+                }
                 line_start &= text.is_empty();
             }
             Piece::Statement(text) => {
-                *text = spaced_blocks(text);
+                if text.contains('{') {
+                    *text = spaced_blocks(text);
+                }
                 if line_start {
                     text.insert(0, ' ');
                 }
