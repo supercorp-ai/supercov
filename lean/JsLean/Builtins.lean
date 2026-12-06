@@ -665,11 +665,28 @@ def construct (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
 def ownCells (tdz : Array Bool) : JS (Array Val) :=
   tdz.mapM fun t => if t then cellNewTDZ else cellNew .undef
 
-/-- A module run on its own: imports are untranslated values named `<specifier>#<local>`, or what
-`extVal` makes of the name (the platform's value of `node:path#sep`). -/
-def standaloneCells (tdz : Array Bool) (imports : Array String)
-    (extVal : String → Val := Val.ext) : JS (Array Val) := do
-  return (← ownCells tdz) ++ (← imports.mapM fun n => cellNew (extVal n))
+/-- Record that the untranslated import `name` is `canon` to the platform models. -/
+def addExtAlias (name canon : String) : JS Unit :=
+  if name == canon then pure () else
+  modify fun h => if h.extAliases.any (·.1 == name) then h
+    else { h with extAliases := h.extAliases.push (name, canon) }
+
+/-- An untranslated import's cell: the platform's value of `canon` (`node:path#sep` is `"/"`)
+when `value?` models it, else `.ext name`. -/
+def extCell (value? : String → Option Val) (name canon : String) : JS Val := do
+  addExtAlias name canon
+  cellNew ((value? canon).getD (.ext name))
+
+/-- A module run on its own: imports are untranslated values named `<specifier>#<local>` (with
+`canon`, their `<specifier>#<imported>` names), or the platform's values (`value?`). -/
+def standaloneCells (tdz : Array Bool) (imports : Array String) (canon : Array String := #[])
+    (value? : String → Option Val := fun _ => none) : JS (Array Val) := do
+  let own ← ownCells tdz
+  let mut cells := #[]
+  for h : i in [0:imports.size] do
+    let n := imports[i]
+    cells := cells.push (← extCell value? n (canon[i]?.getD n))
+  return own ++ cells
 
 /-- A module namespace object: each export a getter reading the exporter's cell (live). -/
 def newNamespace (entries : Array (String × Val)) : JS Val := do
@@ -683,15 +700,15 @@ def newNamespace (entries : Array (String × Val)) : JS Val := do
 cell, or with `s` past its own cells, its namespace cell), or an untranslated value. -/
 inductive Bound where
   | cell (k s : Nat)
-  | ext (name : String)
+  | ext (name : String) (canon : String := name)
 
 /-- Create the environments of module `mi` and the modules it requests, transitively, that do
 not have one yet: own cells, namespace objects, import slots bound to the exporters' cells
-(`Heap.modules`, one entry per module, empty until linked), untranslated imports to `extVal name`.
+(`Heap.modules`, one entry per module, empty until linked), untranslated imports as `extCell` makes them.
 Returns the modules linked now. -/
 def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
     (namespaces : Array (Array (String × Bound))) (requests : Array (Array Nat)) (mi : Nat)
-    (extVal : String → Val := Val.ext) : JS (Array Nat) := do
+    (value? : String → Option Val := fun _ => none) : JS (Array Nat) := do
   let n := tdzs.size
   let h ← get
   let mods := if h.modules.size == n then h.modules else Array.replicate n #[]
@@ -724,7 +741,7 @@ def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
         let m := mods[k]?.getD #[]
         let own := tdzs[k]?.getD #[]
         if s < own.size then return m[s]?.getD .undef else return m.back?.getD .undef
-    | .ext name => cellNew (extVal name)
+    | .ext name canon => extCell value? name canon
   for k in fresh do
     let es ← ((namespaces[k]?).getD #[]).mapM fun (nm, b) => do return (nm, ← bound b)
     cellSet (nss[k]?.getD .undef) (← newNamespace es)

@@ -836,7 +836,7 @@ impl<'s> Ctx<'s> {
                         Expression::Identifier(id) if self.lookup(&id.name).is_none() => {
                             format!("(typeOfGlobal {})", lean_str(&id.name))
                         }
-                        _ => format!("(do typeOf (← {a}))"),
+                        _ => format!("(do typeOfP (← {a}))"),
                     },
                     UnaryOperator::Void => format!("(do discard {a}; pure Val.undef)"),
                     UnaryOperator::BitwiseNot => format!("(do bitNot (← {a}))"),
@@ -3233,6 +3233,16 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         "/-- Import slots, as untranslated values when the module runs on its own. -/\ndef importNames : Array String := #[{}]\n",
         names.join(", ")
     );
+    let canon: Vec<String> = link
+        .imports
+        .iter()
+        .map(|i| lean_str(&format!("{}#{}", i.specifier, i.imported)))
+        .collect();
+    let _ = writeln!(
+        lean,
+        "/-- The same imports as the platform models name them: `<specifier>#<imported>`, `#*` for a\nnamespace, `#default`. -/\ndef importCanon : Array String := #[{}]\n",
+        canon.join(", ")
+    );
     let _ = writeln!(
         lean,
         "/-- Function declarations are initialised before any module code runs. -/\ndef instantiate (lk : Link) : JS Unit := do\n    let mod := lk.mod\n    let _ := mod\n{instantiate}    pure ()\n"
@@ -3254,7 +3264,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
     }
     let _ = writeln!(
         lean,
-        "/-- The module run on its own: cells, function declarations, top-level code. -/\ndef init (fuel : Nat) : JS (Array Val) := do\n  let mod ← standaloneCells tdz importNames importValue\n  let lk : Link := ⟨localDispatch fuel mod, mod, 0⟩\n  instantiate lk\n  body lk\n  return mod\n"
+        "/-- The module run on its own: cells, function declarations, top-level code. -/\ndef init (fuel : Nat) : JS (Array Val) := do\n  let mod ← standaloneCells tdz importNames importCanon Node.platformValue?\n  let lk : Link := ⟨localDispatch fuel mod, mod, 0⟩\n  instantiate lk\n  body lk\n  return mod\n"
     );
     cx.callable.sort_by_key(|c| c.2);
     let table: Vec<String> = cx
@@ -3810,7 +3820,7 @@ pub fn link_program(ns: &str, import_prefix: &str, mods: &[LinkInput]) -> Linked
     }
     let _ = writeln!(
         out,
-        "  | _ => unsup \"no such module\"\n\n/-- Link module `mi` and what it imports (those not linked yet: environments, then function\ndeclarations). -/\ndef link (fuel : Nat) (mi : Nat) : JS Unit := do\n  for k in ← linkModules tdzs bindings namespaces requests mi importValue do instantiateOne fuel k\n\n/-- Link and evaluate module `mi` with what it imports. -/\ndef evaluate (fuel : Nat) (mi : Nat) : JS Unit := do\n  link fuel mi\n  evaluateModules requests (runBody fuel) mi\n"
+        "  | _ => unsup \"no such module\"\n\n/-- Link module `mi` and what it imports (those not linked yet: environments, then function\ndeclarations). -/\ndef link (fuel : Nat) (mi : Nat) : JS Unit := do\n  for k in ← linkModules tdzs bindings namespaces requests mi Node.platformValue? do instantiateOne fuel k\n\n/-- Link and evaluate module `mi` with what it imports. -/\ndef evaluate (fuel : Nat) (mi : Nat) : JS Unit := do\n  link fuel mi\n  evaluateModules requests (runBody fuel) mi\n"
     );
     let _ = writeln!(
         out,
@@ -3906,8 +3916,9 @@ fn bound_term(lk: &Linker, k: usize, s: usize) -> String {
     } else {
         let imp = &link.imports[s - link.own_slots];
         format!(
-            "Bound.ext {}",
-            lean_str(&format!("{}#{}", imp.specifier, imp.local))
+            "Bound.ext {} {}",
+            lean_str(&format!("{}#{}", imp.specifier, imp.local)),
+            lean_str(&format!("{}#{}", imp.specifier, imp.imported))
         )
     }
 }

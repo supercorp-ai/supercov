@@ -147,6 +147,9 @@ structure Heap where
   modules : Array (Array Val) := #[]
   /-- Per module: 0 not evaluated, 1 evaluating, 2 evaluated (ES module evaluation). -/
   modState : Array Nat := #[]
+  /-- Untranslated imports' platform names: `<specifier>#<local>` (what recordings call an import)
+  ↦ `<specifier>#<imported>` (`#*` for a namespace, `#default`), when they differ. -/
+  extAliases : Array (String × String) := #[]
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
