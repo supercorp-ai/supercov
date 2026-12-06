@@ -148,13 +148,9 @@ fn counted(counter: &AtomicU64) -> u64 {
 /// The error a test injects in place of instrumenting a file: a broken
 /// invariant of Supercov's own, which stops the run.
 fn injected_instrumentation_error<T>() -> Result<T, crate::js_instrumenter::CandidateError> {
-    Err(
-        crate::js_instrumenter::CandidateError::CommentPreservation {
-            expected: 0,
-            actual: 0,
-            detail: "injected".into(),
-        },
-    )
+    Err(crate::js_instrumenter::CandidateError::UnknownSourceType(
+        "injected".into(),
+    ))
 }
 
 fn timed<T>(counter: &AtomicU64, operation: impl FnOnce() -> T) -> T {

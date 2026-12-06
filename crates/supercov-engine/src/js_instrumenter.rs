@@ -6,7 +6,7 @@
 //! transport, and attribution behavior are defined by Supercov's frozen contracts.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use oxc_allocator::{Allocator, CloneIn, TakeIn};
@@ -15,11 +15,11 @@ use oxc_ast::{
     ast::{
         Argument, ArrayExpressionElement, ArrowFunctionExpression, AssignmentExpression,
         AssignmentPattern, AssignmentTarget, BindingPattern, CallExpression, CatchClause,
-        ChainElement, ChainExpression, Class, Comment, ComputedMemberExpression,
-        ConditionalExpression, Declaration, DoWhileStatement, ExportDefaultDeclarationKind,
-        Expression, ExpressionStatement, ForInStatement, ForOfStatement, ForStatement,
-        ForStatementLeft, FormalParameter, FormalParameterKind, FormalParameters, Function,
-        FunctionBody, IfStatement, ImportDeclarationSpecifier, ImportOrExportKind, JSXExpression,
+        ChainElement, ChainExpression, Class, ComputedMemberExpression, ConditionalExpression,
+        Declaration, DoWhileStatement, ExportDefaultDeclarationKind, Expression,
+        ExpressionStatement, ForInStatement, ForOfStatement, ForStatement, ForStatementLeft,
+        FormalParameter, FormalParameterKind, FormalParameters, Function, FunctionBody,
+        IfStatement, ImportDeclarationSpecifier, ImportOrExportKind, JSXExpression,
         JSXExpressionContainer, LogicalExpression, NewExpression, PrivateFieldExpression, Program,
         PropertyKey, PropertyKind, Statement, StaticMemberExpression, SwitchStatement,
         TSGlobalDeclaration, TSModuleDeclaration, TryStatement, VariableDeclaration,
@@ -27,7 +27,7 @@ use oxc_ast::{
     },
 };
 use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
-use oxc_codegen::{Codegen, CodegenOptions};
+use oxc_codegen::Codegen;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, GetSpanMut, SourceType, Span};
@@ -584,733 +584,7 @@ fn repeated_places(ids: &[String]) -> Vec<usize> {
     repeated
 }
 
-fn restore_comment_text(
-    program: &Program<'_>,
-    generated: &str,
-    map: oxc_sourcemap::SourceMap,
-) -> Result<(String, oxc_sourcemap::SourceMap), CandidateError> {
-    if program.comments.is_empty() {
-        return Ok((generated.to_string(), map));
-    }
-    let allocator = Allocator::default();
-    // A fault prints text that does not parse, as a printer bug would.
-    let printed = crate::fault::or("reprinted-parse", || "(", || generated);
-    let reparsed = Parser::new(&allocator, printed, program.source_type).parse();
-    if !reparsed.errors.is_empty() {
-        return Err(CandidateError::Parse(
-            reparsed
-                .errors
-                .into_iter()
-                .map(|error| error.to_string())
-                .collect(),
-        ));
-    }
-    let mut matched = vec![false; program.comments.len()];
-    let mut original_index = 0;
-    let mut edits = Vec::<(usize, usize, String)>::new();
-    for emitted in &reparsed.program.comments {
-        let emitted_text = emitted.span.source_text(generated);
-        let same = |index: usize| {
-            let original = &program.comments[index];
-            original.kind == emitted.kind
-                && equal_ignoring_whitespace(
-                    original.span.source_text(program.source_text),
-                    emitted_text,
-                )
-        };
-        // Comments come out in source order, with one exception: the printer
-        // writes a `@__NO_SIDE_EFFECTS__` annotation after the documentation
-        // comment it stood before. Looking only forward gave up there, and
-        // zod's `v4/core/api.ts` could not be instrumented at all. A comment
-        // the forward scan stepped over is still waiting behind it.
-        let index = match (original_index..program.comments.len()).find(|index| same(*index)) {
-            Some(index) => {
-                original_index = index + 1;
-                index
-            }
-            None => match (0..original_index).find(|index| !matched[*index] && same(*index)) {
-                Some(index) => index,
-                // The counts are usually equal here, so reporting them alone
-                // says the opposite of what happened: nothing was dropped, one
-                // comment was not recognised. Name it.
-                None => {
-                    return Err(CandidateError::CommentPreservation {
-                        expected: program.comments.len(),
-                        actual: reparsed.program.comments.len(),
-                        detail: format!(
-                            "no source comment matches the generated comment {emitted_text:?}                          (matched {} before it)",
-                            edits.len()
-                        ),
-                    });
-                }
-            },
-        };
-        let original = &program.comments[index];
-        matched[index] = true;
-        edits.push((
-            emitted.span.start as usize,
-            emitted.span.end as usize,
-            original.span.source_text(program.source_text).to_string(),
-        ));
-    }
-
-    let source_lines = Utf16LineIndex::new(program.source_text);
-    let generated_lines = Utf16LineIndex::new(generated);
-    let mut mappings = map
-        .get_tokens()
-        .filter_map(|token| {
-            token.get_source_id()?;
-            Some((
-                source_lines
-                    .byte_offset(token.get_src_line() as usize, token.get_src_col() as usize),
-                generated_lines
-                    .byte_offset(token.get_dst_line() as usize, token.get_dst_col() as usize),
-            ))
-        })
-        .collect::<Vec<_>>();
-    mappings.sort_unstable_by_key(|(source, destination)| (*source, *destination));
-    let statements = statement_spans(&reparsed.program);
-    // The file has comments here, so this runs at least once.
-    program
-        .comments
-        .iter()
-        .enumerate()
-        .for_each(|(index, original)| {
-            if matched[index] {
-                return;
-            }
-            let anchor = if original.attached_to > 0 {
-                original.attached_to as usize
-            } else {
-                original.span.end as usize
-            };
-            let mapping_index = mappings.partition_point(|(source, _)| *source < anchor);
-            let mapped = mappings
-                .get(mapping_index)
-                .map_or(generated.len(), |(_, destination)| *destination);
-            let (destination, text) = place_restored_comment(
-                generated,
-                &statements,
-                mapped,
-                original,
-                original.span.source_text(program.source_text),
-            );
-            edits.push((destination, destination, text));
-        });
-    edits.sort_by_key(|(start, end, _)| (*start, *end));
-    let restored_len = edits
-        .iter()
-        .fold(generated.len(), |length, (start, end, text)| {
-            length + text.len() - (end - start)
-        });
-    let mut restored = String::with_capacity(restored_len);
-    let mut cursor = 0;
-    // Each comment, kept by the printer or not, is one edit, and there are
-    // comments: a program with none returned above.
-    edits.iter().try_for_each(|(start, end, replacement)| {
-        if *start < cursor {
-            return Err(CandidateError::CommentPreservation {
-                expected: program.comments.len(),
-                actual: reparsed.program.comments.len(),
-                detail: format!(
-                    "restored comments overlap: {replacement:?} would be placed at byte {start},                      behind byte {cursor} already written"
-                ),
-            });
-        }
-        restored.push_str(&generated[cursor..*start]);
-        restored.push_str(replacement);
-        cursor = *end;
-        Ok(())
-    })?;
-    restored.push_str(&generated[cursor..]);
-    let map = shift_source_map(map, generated, &restored, &edits);
-    Ok((restored, map))
-}
-
-/// Every statement span in a program, so a restored comment can be anchored
-/// to a statement boundary.
-fn statement_spans(program: &Program<'_>) -> Vec<Span> {
-    struct Spans(Vec<Span>);
-    impl<'a> Visit<'a> for Spans {
-        fn visit_statement(&mut self, statement: &Statement<'a>) {
-            self.0.push(statement.span());
-            walk::walk_statement(self, statement);
-        }
-    }
-    let mut spans = Spans(Vec::new());
-    spans.visit_program(program);
-    spans.0
-}
-
-/// Where a comment the generator dropped goes back in, and with what
-/// whitespace around it.
-///
-/// The mapped position is only a hint: it is where the node the comment was
-/// attached to landed, and that can be mid-line. A comment that carries a
-/// line break must not be dropped there. After `return`, `throw`, `break`,
-/// `continue` or `yield` the break lets automatic semicolon insertion end the
-/// statement early -- `return` + newline + JSX parsed as `return;` with the
-/// JSX unreachable, and the bundler then removed the whole tree, so a React
-/// component rendered nothing under measurement while passing plainly. A `//`
-/// comment inserted before more code on the same line comments that code out.
-/// Such a comment moves to the start of the innermost statement containing
-/// the position, where a line break is always inert. A single-line block
-/// comment is inert wherever it sits, so mid-line it stays inline.
-fn place_restored_comment(
-    generated: &str,
-    statements: &[Span],
-    mapped: usize,
-    comment: &Comment,
-    text: &str,
-) -> (usize, String) {
-    let line_prefix = |offset: usize| generated[..offset].rsplit('\n').next().unwrap_or("");
-    let at_line_start = line_prefix(mapped)
-        .chars()
-        .all(|character| character == ' ' || character == '\t');
-    if at_line_start {
-        let mut placed = String::new();
-        placed.push(if comment.preceded_by_newline() {
-            '\n'
-        } else {
-            ' '
-        });
-        placed.push_str(text);
-        placed.push(if comment.is_line() || comment.followed_by_newline() {
-            '\n'
-        } else {
-            ' '
-        });
-        return (mapped, placed);
-    }
-    if !comment.is_line() && !text.contains('\n') {
-        let leading = if generated[..mapped].ends_with([' ', '\t']) {
-            ""
-        } else {
-            " "
-        };
-        return (mapped, format!("{leading}{text} "));
-    }
-    let Some(statement) = statements
-        .iter()
-        .filter(|span| span.start as usize <= mapped && mapped < span.end as usize)
-        .max_by_key(|span| span.start)
-    else {
-        return (mapped, format!("\n{text}\n"));
-    };
-    let start = statement.start as usize;
-    let indentation: String = line_prefix(start)
-        .chars()
-        .take_while(|character| *character == ' ' || *character == '\t')
-        .collect();
-    (start, format!("{text}\n{indentation}"))
-}
-
-/// Whether two comments are the same comment, ignoring how they were laid out
-/// and the one escape a JavaScript code generator introduces into them.
-///
-/// A comment has no escape semantics -- its bytes are its text -- but codegen
-/// still rewrites `</script` to `<\/script` inside one, so the output can sit
-/// inside an HTML `<script>` element without closing it early. Measured
-/// against oxc: that sequence and no other. `</div`, `</style`, `<!--`, `-->`
-/// and a bare `/` are all emitted unchanged, as is a `<\/` the author wrote.
-///
-/// Comparing the two spellings as different text cost the whole file: the
-/// matcher below walks originals in order, so one comment it cannot recognise
-/// consumes every remaining original and fails the run.
-fn equal_ignoring_whitespace(left: &str, right: &str) -> bool {
-    fn significant(text: &str) -> impl Iterator<Item = char> + '_ {
-        let mut rest = text.char_indices();
-        std::iter::from_fn(move || {
-            loop {
-                let (index, character) = rest.next()?;
-                // Normalise both sides, so a `<\/` the author wrote still matches
-                // itself and only the codegen artefact is collapsed.
-                if character == '\\'
-                    && text[index + 1..].starts_with('/')
-                    && text[..index].ends_with('<')
-                {
-                    continue;
-                }
-                if !character.is_whitespace() {
-                    return Some(character);
-                }
-            }
-        })
-    }
-    significant(left).eq(significant(right))
-}
-
-/// Line starts, and for each line how to turn a UTF-16 column into bytes
-/// without walking the line from its start.
-///
-/// Every source-map token is converted, and walking the line made a file with
-/// long lines cost the product of its tokens and its line length: recording
-/// Actual stopped for more than half an hour inside one such file. An ASCII
-/// line's column is its byte offset; a line that is not keeps a checkpoint
-/// every `CHECKPOINT` UTF-16 units, so a lookup walks at most that far.
-struct Utf16LineIndex<'s> {
-    source: &'s str,
-    starts: Vec<usize>,
-    /// Per line: `None` when ASCII, otherwise `(utf16 column, byte offset)`
-    /// checkpoints from the line's start, the first being `(0, 0)`.
-    checkpoints: Vec<Option<Vec<(usize, usize)>>>,
-}
-
 const CHECKPOINT: usize = 256;
-
-impl<'s> Utf16LineIndex<'s> {
-    fn new(source: &'s str) -> Self {
-        let mut starts = Vec::with_capacity(source.lines().count() + 1);
-        starts.push(0);
-        starts.extend(
-            source
-                .char_indices()
-                .filter_map(|(offset, character)| (character == '\n').then_some(offset + 1)),
-        );
-        let checkpoints = (0..starts.len())
-            .map(|line| {
-                let end = starts.get(line + 1).copied().unwrap_or(source.len());
-                let text = &source[starts[line]..end];
-                if text.is_ascii() {
-                    return None;
-                }
-                let mut marks = vec![(0, 0)];
-                let mut column = 0;
-                // A line that is not ASCII has characters.
-                text.char_indices().for_each(|(offset, character)| {
-                    if column >= marks.last().expect("a first mark").0 + CHECKPOINT {
-                        marks.push((column, offset));
-                    }
-                    column += character.len_utf16();
-                });
-                Some(marks)
-            })
-            .collect();
-        Self {
-            source,
-            starts,
-            checkpoints,
-        }
-    }
-
-    fn line_end(&self, line: usize) -> usize {
-        self.starts
-            .get(line + 1)
-            .copied()
-            .unwrap_or(self.source.len())
-    }
-
-    fn byte_offset(&self, target_line: usize, target_utf16_col: usize) -> usize {
-        let Some(&start) = self.starts.get(target_line) else {
-            return self.source.len();
-        };
-        let end = self.line_end(target_line);
-        match &self.checkpoints[target_line] {
-            None => start + target_utf16_col.min(end - start),
-            Some(marks) => {
-                let at = marks.partition_point(|(column, _)| *column <= target_utf16_col) - 1;
-                let (column, offset) = marks[at];
-                start
-                    + offset
-                    + utf16_col_to_byte(
-                        &self.source[start + offset..end],
-                        target_utf16_col - column,
-                    )
-            }
-        }
-    }
-
-    fn line_col(&self, byte_offset: usize) -> (u32, u32) {
-        let byte_offset = byte_offset.min(self.source.len());
-        let line = self.starts.partition_point(|start| *start <= byte_offset) - 1;
-        let start = self.starts[line];
-        let column = match &self.checkpoints[line] {
-            None => byte_offset - start,
-            Some(marks) => {
-                let at = marks.partition_point(|(_, offset)| *offset <= byte_offset - start) - 1;
-                let (column, offset) = marks[at];
-                column
-                    + self.source[start + offset..byte_offset]
-                        .chars()
-                        .map(char::len_utf16)
-                        .sum::<usize>()
-            }
-        };
-        (line as u32, column as u32)
-    }
-}
-
-fn utf16_col_to_byte(line: &str, target_utf16_col: usize) -> usize {
-    let mut column = 0;
-    for (offset, character) in line.char_indices() {
-        if column >= target_utf16_col {
-            return offset;
-        }
-        column += character.len_utf16();
-    }
-    line.len()
-}
-
-fn shift_source_map(
-    map: oxc_sourcemap::SourceMap,
-    generated: &str,
-    restored: &str,
-    edits: &[(usize, usize, String)],
-) -> oxc_sourcemap::SourceMap {
-    let generated_lines = Utf16LineIndex::new(generated);
-    let restored_lines = Utf16LineIndex::new(restored);
-    let mut edit_index = 0;
-    let mut shift = 0isize;
-    let tokens = map
-        .get_tokens()
-        .map(|token| {
-            let original_offset = generated_lines
-                .byte_offset(token.get_dst_line() as usize, token.get_dst_col() as usize);
-            while let Some((start, end, replacement)) = edits.get(edit_index) {
-                if *end > original_offset {
-                    break;
-                }
-                shift += replacement.len() as isize - (*end - *start) as isize;
-                edit_index += 1;
-            }
-            // Every edit is a comment, and no token of the code is inside
-            // one: each moves by the edits before it.
-            let shifted_offset = original_offset.saturating_add_signed(shift);
-            let (dst_line, dst_col) = restored_lines.line_col(shifted_offset);
-            oxc_sourcemap::Token::new(
-                dst_line,
-                dst_col,
-                token.get_src_line(),
-                token.get_src_col(),
-                token.get_source_id(),
-                token.get_name_id(),
-            )
-        })
-        .collect::<Vec<_>>();
-    oxc_sourcemap::SourceMap::new(
-        map.get_file().cloned(),
-        map.get_names().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_root().map(str::to_string),
-        map.get_sources().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_contents()
-            .map(|content| content.cloned())
-            .collect::<Vec<Option<Arc<str>>>>(),
-        tokens.into_boxed_slice(),
-        None,
-    )
-}
-
-/// Puts back, as written, every function whose source text the program reads.
-///
-/// Such a function is left without probes, but the whole file is printed
-/// again from its tree, and the printer lays a function out its own way:
-/// `function f() { return 1; }` came back as `function f() {\n\treturn 1;\n}`,
-/// so `f.toString()` differed under measurement. A function of the output is
-/// matched to its source by the first position inside it the source map says
-/// was printed from somewhere (an arrow's is a parameter, not its start).
-/// Inside a restored function each line maps to its own line of the source.
-fn restore_function_source(
-    program: &Program<'_>,
-    sensitive: &HashSet<SpanKey>,
-    generated: &str,
-    map: oxc_sourcemap::SourceMap,
-) -> Result<(String, oxc_sourcemap::SourceMap), CandidateError> {
-    if sensitive.is_empty() {
-        return Ok((generated.to_string(), map));
-    }
-    let allocator = Allocator::default();
-    // A fault prints text that does not parse, as a printer bug would.
-    let printed = crate::fault::or("reprinted-parse", || "(", || generated);
-    let reparsed = Parser::new(&allocator, printed, program.source_type).parse();
-    if !reparsed.errors.is_empty() {
-        return Err(CandidateError::Parse(
-            reparsed
-                .errors
-                .into_iter()
-                .map(|error| error.to_string())
-                .collect(),
-        ));
-    }
-    struct Functions(Vec<Span>);
-    impl<'a> Visit<'a> for Functions {
-        fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-            self.0.push(function.span);
-            walk::walk_function(self, function, flags);
-        }
-        fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
-            self.0.push(arrow.span);
-            walk::walk_arrow_function_expression(self, arrow);
-        }
-    }
-    let mut functions = Functions(Vec::new());
-    functions.visit_program(&reparsed.program);
-    functions.0.sort_by_key(|span| span.start);
-
-    let source_lines = Utf16LineIndex::new(program.source_text);
-    let generated_lines = Utf16LineIndex::new(generated);
-    let mut printed_from = map
-        .get_tokens()
-        .filter_map(|token| {
-            token.get_source_id()?;
-            Some((
-                generated_lines
-                    .byte_offset(token.get_dst_line() as usize, token.get_dst_col() as usize),
-                source_lines
-                    .byte_offset(token.get_src_line() as usize, token.get_src_col() as usize),
-            ))
-        })
-        .collect::<Vec<_>>();
-    printed_from.sort_unstable();
-    let mut used = HashSet::default();
-    // (generated start, generated end, source start, source end)
-    let mut edits = Vec::<(usize, usize, usize, usize)>::new();
-    // The output holds the functions whose source is read.
-    functions.0.iter().for_each(|span| {
-        let (start, end) = (span.start as usize, span.end as usize);
-        if edits.last().is_some_and(|edit| start < edit.1) {
-            return;
-        }
-        let first = printed_from.partition_point(|(generated, _)| *generated < start);
-        let Some(&(_, source)) = printed_from
-            .get(first)
-            .filter(|(generated, _)| *generated < end)
-        else {
-            return;
-        };
-        // The innermost source-read function holding that position.
-        let Some(&(source_start, source_end)) = sensitive
-            .iter()
-            .filter(|(from, to)| *from as usize <= source && source < *to as usize)
-            .min_by_key(|(from, to)| to - from)
-        else {
-            return;
-        };
-        if !used.insert((source_start, source_end)) {
-            return;
-        }
-        edits.push((start, end, source_start as usize, source_end as usize));
-    });
-    if edits.is_empty() {
-        return Ok((generated.to_string(), map));
-    }
-
-    let mut restored = String::with_capacity(generated.len());
-    let mut cursor = 0;
-    // Where each edit landed in the restored text.
-    let mut placed = Vec::with_capacity(edits.len());
-    edits
-        .iter()
-        .for_each(|(start, end, source_start, source_end)| {
-            restored.push_str(&generated[cursor..*start]);
-            placed.push(restored.len());
-            restored.push_str(&program.source_text[*source_start..*source_end]);
-            cursor = *end;
-        });
-    restored.push_str(&generated[cursor..]);
-
-    let restored_lines = Utf16LineIndex::new(&restored);
-    let shifted = |offset: usize| {
-        let before = edits.partition_point(|edit| edit.1 <= offset);
-        let shift = edits[..before]
-            .iter()
-            .map(|(start, end, source_start, source_end)| {
-                (source_end - source_start) as isize - (end - start) as isize
-            })
-            .sum::<isize>();
-        offset.saturating_add_signed(shift)
-    };
-    let mut tokens = Vec::new();
-    map.get_tokens().for_each(|token| {
-        let offset = generated_lines
-            .byte_offset(token.get_dst_line() as usize, token.get_dst_col() as usize);
-        // What the printer wrote inside a restored function is gone.
-        if edits
-            .iter()
-            .any(|(start, end, _, _)| *start < offset && offset < *end)
-        {
-            return;
-        }
-        let (dst_line, dst_col) = restored_lines.line_col(shifted(offset));
-        tokens.push(oxc_sourcemap::Token::new(
-            dst_line,
-            dst_col,
-            token.get_src_line(),
-            token.get_src_col(),
-            token.get_source_id(),
-            token.get_name_id(),
-        ));
-    });
-    let source_id = map.get_tokens().find_map(|token| token.get_source_id());
-    edits
-        .iter()
-        .zip(&placed)
-        .for_each(|((_, _, source_start, source_end), at)| {
-            let text = &program.source_text[*source_start..*source_end];
-            let mut line_start = 0;
-            // A function's text has at least one line.
-            text.split_inclusive('\n').for_each(|line| {
-                if line_start > 0 {
-                    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-                    let (dst_line, dst_col) = restored_lines.line_col(at + line_start + indent);
-                    let (src_line, src_col) =
-                        source_lines.line_col(source_start + line_start + indent);
-                    tokens.push(oxc_sourcemap::Token::new(
-                        dst_line, dst_col, src_line, src_col, source_id, None,
-                    ));
-                }
-                line_start += line.len();
-            });
-        });
-    tokens.sort_by_key(|token| (token.get_dst_line(), token.get_dst_col()));
-    let map = oxc_sourcemap::SourceMap::new(
-        map.get_file().cloned(),
-        map.get_names().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_root().map(str::to_string),
-        map.get_sources().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_contents()
-            .map(|content| content.cloned())
-            .collect::<Vec<Option<Arc<str>>>>(),
-        tokens.into_boxed_slice(),
-        None,
-    );
-    Ok((restored, map))
-}
-
-/// Where a statement Supercov generated inside a function or block starts, in
-/// the source map: past the source's end, where no node of the program starts
-/// and no comment is attached (a comment ending the file is attached to its
-/// length, and oxc prints a comment where its position is printed), rewritten
-/// to an unmapped segment once the code is out. `None` when the source's last
-/// line has non-ASCII text, where oxc's column table has no entry that far;
-/// those files keep the generated statements unmapped-by-omission, as before.
-fn generated_statement_span(source: &str) -> Option<Span> {
-    let last_line = source.rfind('\n').map_or(0, |newline| newline + 1);
-    // oxc parses no source of 4 GiB, so the length fits.
-    let length = source.len() as u32;
-    source[last_line..]
-        .is_ascii()
-        .then(|| Span::new(length.saturating_add(1), length.saturating_add(2)))
-}
-
-/// A coverage tool the tests run itself (c8, nyc, Node's `--test-coverage`,
-/// Jest, Vitest) reads the instrumented copy through its source map. oxc maps
-/// a node only when its start differs from the last one it mapped, and gives a
-/// generated node none, so a probe inherited the mapping before it: V8 counted
-/// a probe's `||` as a branch of the user's line, and the statement after a
-/// block Supercov added (whose brace took the statement's own start) lost its
-/// mapping, and with it its place in istanbul's report. Each such statement
-/// now starts at `generated_statement_span`, which this makes unmapped: the
-/// probe maps to nothing, and the user's statement after it maps again.
-///
-/// A block Supercov wraps around a statement takes that statement's span, so
-/// its closing brace maps to the statement's last character, where the
-/// statement's own last token or an inner block's brace often already mapped:
-/// the brace then went unmapped, and the enclosing `if` or function, ending
-/// there, left istanbul's report. An empty statement at the unmapped span
-/// before the brace lets it map again.
-struct GeneratedStatementSpans<'a, 's> {
-    ast: AstBuilder<'a>,
-    source: &'s str,
-    span: Span,
-    depth: usize,
-}
-
-impl GeneratedStatementSpans<'_, '_> {
-    /// A block or body Supercov made around the user's code, rather than one
-    /// the user wrote: its span starts somewhere other than a `{`.
-    fn borrowed(&self, span: Span) -> bool {
-        !span.is_empty()
-            && span != self.span
-            && self.source.as_bytes().get(span.start as usize) != Some(&b'{')
-    }
-}
-
-impl<'a> VisitMut<'a> for GeneratedStatementSpans<'a, '_> {
-    fn visit_statement(&mut self, statement: &mut Statement<'a>) {
-        // Top-level ones stay unmapped by omission: the file's first mapping
-        // is then the user's, which Node's coverage takes for a range starting
-        // at the top of the file.
-        if self.depth > 0 && statement.span().is_empty() {
-            *statement.span_mut() = self.span;
-        }
-        self.depth += 1;
-        walk_mut::walk_statement(self, statement);
-        self.depth -= 1;
-    }
-
-    fn visit_block_statement(&mut self, block: &mut oxc_ast::ast::BlockStatement<'a>) {
-        // Every block is inside a statement, so never at the top level.
-        if block.span.is_empty() {
-            block.span = self.span;
-        } else if self.borrowed(block.span)
-            // Not after a jump: `allowUnreachableCode: false` would reject it
-            // in a TypeScript build of the instrumented copy.
-            && !matches!(
-                block.body.last(),
-                Some(
-                    Statement::ReturnStatement(_)
-                        | Statement::ThrowStatement(_)
-                        | Statement::BreakStatement(_)
-                        | Statement::ContinueStatement(_)
-                )
-            )
-        {
-            block.body.push(self.ast.statement_empty(self.span));
-        }
-        walk_mut::walk_block_statement(self, block);
-    }
-
-    fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
-        // An arrow's expression body made a block: its brace maps just past
-        // the expression, where nothing inside it mapped.
-        if self.borrowed(body.span) && (body.span.end as usize) < self.source.len() {
-            body.span.end += 1;
-        }
-        self.depth += 1;
-        walk_mut::walk_function_body(self, body);
-        self.depth -= 1;
-    }
-}
-
-/// Node's own coverage looks a range's start up on the wrong line half the
-/// time when the range starts a line: with a source map, a line of the
-/// generated file ends, for it, where the next one starts, and its search
-/// takes whichever of the two it reaches first, which the length of the file
-/// decides. From the line before, it reads one column past that line's end,
-/// which gives the mapping before it: a top-level function was reported a
-/// line early, or lost its range and with it a branch, where the same file a
-/// line longer or shorter was reported right.
-///
-/// Only a function or class declaration at the top level starts a range at
-/// column 0. Each gets an empty statement on the line before it, which
-/// `map_closing_lines` maps to where the declaration starts: both lines then
-/// give the same answer, and nothing else is ever looked up on a line that
-/// holds only `;`.
-fn separate_top_level_declarations<'a>(ast: AstBuilder<'a>, program: &mut Program<'a>, span: Span) {
-    let starts_a_range = |statement: &Statement<'a>| match statement {
-        Statement::FunctionDeclaration(function) => !function.declare,
-        Statement::ClassDeclaration(class) => !class.declare,
-        _ => false,
-    };
-    // Overload signatures stay next to their implementation.
-    let signature = |statement: &Statement<'a>| matches!(statement, Statement::FunctionDeclaration(function) if function.body.is_none());
-    let mut separated = ast.vec_with_capacity(program.body.len());
-    let mut after_signature = false;
-    // A program with nothing in it was left as it was before this: there
-    // are statements.
-    program
-        .body
-        .take_in(ast.allocator)
-        .into_iter()
-        .for_each(|statement| {
-            if starts_a_range(&statement) && !after_signature {
-                separated.push(ast.statement_empty(span));
-            }
-            after_signature = signature(&statement);
-            separated.push(statement);
-        });
-    program.body = separated;
-}
 
 /// Bind only the runtime helpers the instrumented program calls. Every file
 /// bound all twenty of them, each with its type where TypeScript reads it:
@@ -1359,239 +633,46 @@ fn prune_unused_runtime_helpers(
     }
 }
 
-fn mark_generated_statements<'a>(ast: AstBuilder<'a>, program: &mut Program<'a>) {
-    let Some(span) = generated_statement_span(program.source_text) else {
-        return;
-    };
-    separate_top_level_declarations(ast, program, span);
-    GeneratedStatementSpans {
-        ast,
-        source: program.source_text,
-        span,
-        depth: 0,
-    }
-    .visit_program(program);
-}
-
-fn unmap_generated_statements(
-    map: oxc_sourcemap::SourceMap,
-    source: &str,
-) -> oxc_sourcemap::SourceMap {
-    let Some(span) = generated_statement_span(source) else {
-        return map;
-    };
-    let line = source.matches('\n').count() as u32;
-    let column = span.start - source.rfind('\n').map_or(0, |newline| newline as u32 + 1);
-    let is_generated = |token: &oxc_sourcemap::Token| {
-        token.get_src_line() == line && token.get_src_col() == column
-    };
-    if !map.get_tokens().any(|token| is_generated(&token)) {
-        return map;
-    }
-    let tokens = map
-        .get_tokens()
-        .map(|token| {
-            if is_generated(&token) {
-                oxc_sourcemap::Token::new(
-                    token.get_dst_line(),
-                    token.get_dst_col(),
-                    0,
-                    0,
-                    None,
-                    None,
-                )
-            } else {
-                token
-            }
-        })
-        .collect::<Vec<_>>();
-    oxc_sourcemap::SourceMap::new(
-        map.get_file().cloned(),
-        map.get_names().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_root().map(str::to_string),
-        map.get_sources().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_contents()
-            .map(|content| content.cloned())
-            .collect::<Vec<Option<Arc<str>>>>(),
-        tokens.into_boxed_slice(),
-        None,
-    )
-}
-
-/// A line of the instrumented copy starting with a closing brace Supercov
-/// added (a wrapper's `try` block, `} finally {`) has no mapping at that
-/// brace, and istanbul, c8 and v8-to-istanbul look a position up on its own
-/// line only: a V8 range or a statement ending there was dropped from their
-/// reports. Node's own coverage takes the nearest mapping before it instead;
-/// so does each such brace now, with a copy of that mapping, unmapped if it
-/// was.
-///
-/// oxc maps where a node starts, never a statement's closing `;`, so a range
-/// ending with `break;` ended, for Node's own coverage, at the `b`: the line
-/// was no longer inside the range of the `case` no test reached, and read as
-/// covered. When the text after a line's last mapping is the source's own
-/// text after that position, ending in `;`, the `;` maps to the source's.
-fn map_closing_lines(
-    map: oxc_sourcemap::SourceMap,
-    code: &str,
-    source: &str,
-) -> oxc_sourcemap::SourceMap {
-    let source_lines = source.split('\n').collect::<Vec<_>>();
-    let tokens = map.get_tokens().collect::<Vec<_>>();
-    let mut patched = Vec::with_capacity(tokens.len());
-    let mut next = 0;
-    let mut previous: Option<oxc_sourcemap::Token> = None;
-    let mut added = false;
-    for (line, text) in code.split('\n').enumerate() {
-        let line = line as u32;
-        let first = next;
-        while next < tokens.len() && tokens[next].get_dst_line() == line {
-            next += 1;
-        }
-        // The line `separate_top_level_declarations` put before a
-        // declaration maps to where that declaration starts.
-        if text == ";"
-            && next == first + 1
-            && tokens[first].get_source_id().is_none()
-            && let Some(declaration) = tokens.get(next)
-            && declaration.get_dst_col() == 0
-            && declaration.get_source_id().is_some()
-        {
-            let separator = oxc_sourcemap::Token::new(
-                line,
-                0,
-                declaration.get_src_line(),
-                declaration.get_src_col(),
-                declaration.get_source_id(),
-                None,
-            );
-            patched.push(separator);
-            previous = Some(separator);
-            added = true;
-            continue;
-        }
-        let column = (text.len() - text.trim_start().len()) as u32;
-        if text.trim_start().starts_with(['}', ')', ']'])
-            && (first == next || tokens[first].get_dst_col() > column)
-            && let Some(previous) = &previous
-        {
-            patched.push(oxc_sourcemap::Token::new(
-                line,
-                column,
-                previous.get_src_line(),
-                previous.get_src_col(),
-                previous.get_source_id(),
-                None,
-            ));
-            added = true;
-        }
-        patched.extend_from_slice(&tokens[first..next]);
-        if next > first {
-            let last = tokens[next - 1];
-            previous = Some(last);
-            if let (Some(_), Some(original)) = (
-                last.get_source_id(),
-                source_lines.get(last.get_src_line() as usize),
-            ) && text.is_ascii()
-                && original.is_ascii()
-            {
-                let generated_rest = text
-                    .get(last.get_dst_col() as usize..)
-                    .unwrap_or("")
-                    .trim_end();
-                let original_rest = original
-                    .get(last.get_src_col() as usize..)
-                    .unwrap_or("")
-                    .trim_end();
-                if generated_rest.len() > 1
-                    && generated_rest.ends_with(';')
-                    && original_rest.starts_with(generated_rest)
-                {
-                    let offset = (generated_rest.len() - 1) as u32;
-                    let end = oxc_sourcemap::Token::new(
-                        line,
-                        last.get_dst_col() + offset,
-                        last.get_src_line(),
-                        last.get_src_col() + offset,
-                        last.get_source_id(),
-                        None,
-                    );
-                    patched.push(end);
-                    previous = Some(end);
-                    added = true;
-                }
-            }
-        }
-    }
-    patched.extend_from_slice(&tokens[next..]);
-    if !added {
-        return map;
-    }
-    oxc_sourcemap::SourceMap::new(
-        map.get_file().cloned(),
-        map.get_names().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_root().map(str::to_string),
-        map.get_sources().cloned().collect::<Vec<Arc<str>>>(),
-        map.get_source_contents()
-            .map(|content| content.cloned())
-            .collect::<Vec<Option<Arc<str>>>>(),
-        patched.into_boxed_slice(),
-        None,
-    )
-}
-
-fn generate_candidate(
-    program: &Program<'_>,
-    file: &str,
-    source_sensitive_functions: &HashSet<SpanKey>,
-) -> Result<(String, Option<serde_json::Value>), CandidateError> {
-    let options = CodegenOptions {
-        source_map_path: Some(Path::new(file).to_path_buf()),
-        ..CodegenOptions::default()
-    };
-    let generated = Codegen::new().with_options(options).build(program);
-    // Unmapped before comments are restored: a restored comment goes where
-    // the first mapping at or after it in the source was printed, and the
-    // generated statements' placeholder is past every comment.
-    let map = unmap_generated_statements(
-        generated.map.expect("source maps are enabled"),
-        program.source_text,
-    );
-    let (code, map) = restore_comment_text(program, &generated.code, map)?;
-    let (code, map) = restore_function_source(program, source_sensitive_functions, &code, map)?;
-    let map = map_closing_lines(map, &code, program.source_text);
-    let map = Some({
-        serde_json::from_str(&map.to_json_string())
-            .expect("oxc must serialize its own generated source map")
-    });
-    Ok((code, map))
-}
-
 /// The instrumented copy: the author's text with Supercov's code inserted
-/// (`js_reconcile`), where that is the program the code generator prints;
-/// the generator's output otherwise, saying why where
-/// `SUPERCOV_RECONCILE_REPORT` asks.
+/// (`js_reconcile`), and its map. A program the reconciler cannot print is a
+/// bug of Supercov's, kept to that file: it runs as written, unmeasured.
+///
+/// Tests, and CI where `SUPERCOV_RECONCILE_CHECK` asks, also check that the
+/// copy is the program the code generator prints from the same tree, ignoring
+/// layout: a copy that differs would run something other than what the
+/// transformers built.
 fn generate_output(
     program: &Program<'_>,
     file: &str,
     source: &str,
     originals: &crate::js_reconcile::OriginalNodes,
-    source_sensitive_functions: &HashSet<SpanKey>,
 ) -> Result<(String, Option<serde_json::Value>), CandidateError> {
-    let (generated, map) = generate_candidate(program, file, source_sensitive_functions)?;
-    let reconciled =
-        crate::js_reconcile::reconcile(program, source, originals).and_then(|reconciled| {
-            let ours = crate::js_reconcile::normalized(&reconciled.code, program.source_type);
-            let theirs = crate::js_reconcile::normalized(&generated, program.source_type);
-            let same = ours.is_some() && ours == theirs;
-            if same {
-                Ok(reconciled)
-            } else {
-                Err(crate::js_reconcile::Unsupported(
-                    "not the program the generator prints".into(),
-                ))
-            }
-        });
+    // fault-site: js-instrumenter.reconcile-unsupported
+    let reconciled = crate::fault::or(
+        "reconcile-unsupported",
+        || Err(crate::js_reconcile::Unsupported("injected".into())),
+        || crate::js_reconcile::reconcile(program, source, originals),
+    )
+    .and_then(|reconciled| {
+        if !(cfg!(test) || std::env::var_os("SUPERCOV_RECONCILE_CHECK").is_some()) {
+            return Ok(reconciled);
+        }
+        // fault-site: js-instrumenter.reconcile-check
+        let generated = crate::fault::or(
+            "reconcile-check",
+            || "0".to_owned(),
+            || Codegen::new().build(program).code,
+        );
+        let ours = crate::js_reconcile::normalized(&reconciled.code, program.source_type);
+        let theirs = crate::js_reconcile::normalized(&generated, program.source_type);
+        if ours.is_some() && ours == theirs {
+            Ok(reconciled)
+        } else {
+            Err(crate::js_reconcile::Unsupported(
+                "not the program the code generator prints".into(),
+            ))
+        }
+    });
     #[cfg(test)]
     tests::LAST_RECONCILED.with(|last| {
         *last.borrow_mut() = Some(match &reconciled {
@@ -1609,17 +690,16 @@ fn generate_output(
         }
         Err(crate::js_reconcile::Unsupported(reason)) => {
             record_reconcile_outcome(report.as_deref(), file, Some(&reason));
-            if std::env::var_os("SUPERCOV_RECONCILE_REPORT").is_some() {
-                eprintln!("[supercov] {file}: printed by the code generator: {reason}");
-            }
-            Ok((generated, map))
+            Err(CandidateError::Internal(format!(
+                "the instrumented copy could not be printed: {reason}"
+            )))
         }
     }
 }
 
 /// One line per instrumented file, where `SUPERCOV_RECONCILE_REPORT_FILE`
 /// names a file: `reconciled\t<file>`, or `generator\t<file>\t<reason>` for a
-/// copy the code generator printed. CI sums them over every process a job
+/// file whose copy could not be printed. CI sums them over every process a job
 /// runs (`scripts/reconcile-report.mjs`); a line is one append, so processes
 /// writing at once do not interleave. Nothing is recorded where it cannot be.
 fn record_reconcile_outcome(report: Option<&std::ffi::OsStr>, file: &str, reason: Option<&str>) {
@@ -1691,11 +771,6 @@ pub enum CandidateError {
     /// Supercov broke one of its own invariants on this file: a bug, with
     /// the message it panicked with.
     Internal(String),
-    CommentPreservation {
-        expected: usize,
-        actual: usize,
-        detail: String,
-    },
 }
 
 impl std::fmt::Display for CandidateError {
@@ -1706,14 +781,6 @@ impl std::fmt::Display for CandidateError {
             }
             Self::Parse(messages) => write!(formatter, "{}", messages.join("; ")),
             Self::Internal(message) => write!(formatter, "an internal error: {message}"),
-            Self::CommentPreservation {
-                expected,
-                actual,
-                detail,
-            } => write!(
-                formatter,
-                "{expected} comments in the source, {actual} after instrumenting: {detail}"
-            ),
         }
     }
 }
@@ -5823,6 +4890,7 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
         ));
     }
 
+    let originals = crate::js_reconcile::record_original(&parsed.program);
     let safety = analyze_safety(&allocator, &mut parsed.program, source, file);
     let erased = erased_imports(&parsed.program, elide_type_imports);
     let excluded_statements = parsed
@@ -5926,8 +4994,7 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
         merger: None,
     }
     .visit_program(&mut parsed.program);
-    let (generated, map) =
-        generate_candidate(&parsed.program, file, &safety.source_sensitive_functions)?;
+    let (generated, map) = generate_output(&parsed.program, file, source, &originals)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: false,
@@ -6831,7 +5898,6 @@ fn instrument_candidate_with_binding(
         transform_capability_imports(&allocator, &mut parsed.program, source, wrapper);
     }
     let limitations = Vec::new();
-    mark_generated_statements(ast, &mut parsed.program);
     let mut asserted_targets = AssertedTargetTransformer {
         ast: AstBuilder::new(&allocator),
         referenced: Vec::new(),
@@ -6857,13 +5923,7 @@ fn instrument_candidate_with_binding(
         &mcdc_begin,
         &asserted_targets.referenced,
     );
-    let (code, map) = generate_output(
-        &parsed.program,
-        file,
-        source,
-        &originals,
-        &safety.source_sensitive_functions,
-    )?;
+    let (code, map) = generate_output(&parsed.program, file, source, &originals)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -7095,14 +6155,7 @@ fn instrument_strong<'a>(
     if let Some(wrapper) = capability_wrapper {
         transform_capability_imports(allocator, program, source, wrapper);
     }
-    mark_generated_statements(ast, program);
-    let (code, map) = generate_output(
-        program,
-        file,
-        source,
-        originals,
-        &safety.source_sensitive_functions,
-    )?;
+    let (code, map) = generate_output(program, file, source, originals)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -13115,7 +12168,15 @@ pub(crate) mod tests {
         let allocator = Allocator::default();
         let source_type =
             project_source_type(Path::new(file)).unwrap_or_else(|_| SourceType::mjs());
-        let parsed = Parser::new(&allocator, code, source_type).parse();
+        // Parentheses as the generator places them, not as written: the
+        // copy keeps the author's, around a function too.
+        let options = oxc_parser::ParseOptions {
+            preserve_parens: false,
+            ..oxc_parser::ParseOptions::default()
+        };
+        let parsed = Parser::new(&allocator, code, source_type)
+            .with_options(options)
+            .parse();
         assert!(
             parsed.errors.is_empty(),
             "the copy parses: {:?}\n{code}",
@@ -13126,6 +12187,7 @@ pub(crate) mod tests {
             ast: AstBuilder::new(&allocator),
         }
         .visit_program(&mut program);
+        crate::js_reconcile::LayoutFlagsCleared.visit_program(&mut program);
         Codegen::new().build(&program).code
     }
 
@@ -13531,28 +12593,6 @@ pub(crate) mod tests {
         assert!(apply(vec![edit(4, 2, "x")]).contains("overlapping assertion edits"));
         assert!(apply(vec![edit(0, 4, "x(\n9)")]).contains("would move a line"));
         assert!(apply(vec![edit(4, 7, ";")]).contains("would move a line"));
-    }
-
-    #[test]
-    fn line_index_lookups_agree_with_walking_the_line() {
-        let long = "é🚀x".repeat(700);
-        let source = format!("const a = 1;\nconst s = '{long}';\n\nplain ascii line\n{long}");
-        let index = Utf16LineIndex::new(&source);
-        for (line, text) in source.split_inclusive('\n').enumerate() {
-            let start = index.starts[line];
-            let width: usize = text.chars().map(char::len_utf16).sum();
-            for column in 0..=width + 2 {
-                assert_eq!(
-                    index.byte_offset(line, column),
-                    start + utf16_col_to_byte(text, column),
-                    "line {line} column {column}"
-                );
-            }
-            for (offset, _) in text.char_indices() {
-                let walked: usize = text[..offset].chars().map(char::len_utf16).sum();
-                assert_eq!(index.line_col(start + offset), (line as u32, walked as u32));
-            }
-        }
     }
 
     #[test]
@@ -14346,8 +13386,6 @@ export const r = v && w && q;
         }
         let (code, _) = apply_text_edits("abc", Vec::new(), "src/a.js").unwrap();
         assert_eq!(code, "abc");
-        assert_eq!(utf16_col_to_byte("", 3), 0);
-        assert_eq!(utf16_col_to_byte("aé", 2), 3);
     }
 
     #[test]
@@ -14409,27 +13447,24 @@ export const r = v && w && q;
     /// then refused, not measured wrong.
     #[test]
     fn a_step_that_fails_refuses_the_file() {
-        crate::fault::during("reprinted-parse", || {
-            for (file, source) in [
-                ("src/comments.js", "// c\nexport const a = 1;\n"),
-                (
-                    "src/read.js",
-                    "export function f() { return 1; }\nexport const t = f.toString();\n",
-                ),
+        // A copy that is not the program the transformers built is refused.
+        crate::fault::during("reconcile-check", || {
+            let output = instrument_direct_candidate("export const a = 1;\n", "src/a.js");
+            assert!(
+                matches!(&output, Err(CandidateError::Internal(message)) if message.contains("not the program")),
+                "{output:?}"
+            );
+        });
+        // A copy the reconciler cannot print is Supercov's bug, kept to the file.
+        crate::fault::during("reconcile-unsupported", || {
+            let source = "// c\nexport const a = 1;\n";
+            for output in [
+                instrument_direct_candidate(source, "src/comments.js"),
+                analyze_candidate(source, "src/comments.js"),
             ] {
                 assert!(
-                    matches!(
-                        instrument_direct_candidate(source, file),
-                        Err(CandidateError::Parse(_))
-                    ),
-                    "{file}"
-                );
-                assert!(
-                    matches!(
-                        analyze_candidate(source, file),
-                        Err(CandidateError::Parse(_))
-                    ),
-                    "{file}"
+                    matches!(&output, Err(CandidateError::Internal(message)) if message.contains("injected")),
+                    "{output:?}"
                 );
             }
         });
@@ -15644,10 +14679,13 @@ export function shapes(n: number): unknown {
             .get_tokens()
             .find(|token| token.get_src_line() == 3 && token.get_src_col() == 2)
             .expect("return token mapping");
-        let offset = Utf16LineIndex::new(&output.code).byte_offset(
-            return_token.get_dst_line() as usize,
-            return_token.get_dst_col() as usize,
-        );
+        let offset = output
+            .code
+            .split_inclusive('\n')
+            .take(return_token.get_dst_line() as usize)
+            .map(str::len)
+            .sum::<usize>()
+            + return_token.get_dst_col() as usize;
         assert!(
             output.code[offset..].starts_with("return"),
             "{}",
@@ -15695,29 +14733,6 @@ export function shapes(n: number): unknown {
             "{:?}",
             output.code
         );
-        // Only that sequence is normalised. Nothing else a comment may contain
-        // is treated as equal to a different spelling.
-        assert!(!equal_ignoring_whitespace("// a/b", "// a\\/b"));
-        assert!(!equal_ignoring_whitespace("// </div>", "// </span>"));
-        assert!(equal_ignoring_whitespace("// </script>", "// <\\/script>"));
-    }
-
-    #[test]
-    fn a_comment_that_cannot_be_restored_says_which_comment_and_why() {
-        // The counts in this error are usually equal, so reporting them alone
-        // says the opposite of what happened -- nothing was dropped, one
-        // comment was not recognised. The reported 116-vs-112 sent the first
-        // reader looking for four missing comments that were never the cause.
-        let error = CandidateError::CommentPreservation {
-            expected: 116,
-            actual: 112,
-            detail:
-                "no source comment matches the generated comment \"// x\" (matched 97 before it)"
-                    .to_owned(),
-        };
-        let rendered = format!("{error:?}");
-        assert!(rendered.contains("no source comment matches"), "{rendered}");
-        assert!(rendered.contains("matched 97 before it"), "{rendered}");
     }
 
     #[test]
@@ -16378,41 +15393,6 @@ export function shapes(n: number): unknown {
         ] {
             assert!(shaped.contains(expected), "{expected}\n{shaped}");
         }
-    }
-
-    #[test]
-    fn a_top_level_declaration_has_a_line_of_its_own_before_it() {
-        // See `separate_top_level_declarations`. An overload signature stays
-        // next to its implementation.
-        let output = instrument_candidate(
-            concat!(
-                "const one = 1;\n",
-                "function plain() { return one; }\n",
-                "class Box {}\n",
-                "function over(value: string): string;\n",
-                "function over(value: number): number;\n",
-                "function over(value: any) { return value; }\n",
-                "export function exported() { return plain(); }\n",
-            ),
-            "src/declarations.ts",
-        )
-        .unwrap();
-        for expected in [
-            "\n;\nfunction plain() {",
-            "\n;\nclass Box {",
-            "\n;\nfunction over(value: string): string;\nfunction over(value: number): number;\nfunction over(value: any) {",
-        ] {
-            assert!(
-                output.code.contains(expected),
-                "{expected}\n{}",
-                output.code
-            );
-        }
-        assert!(
-            !output.code.contains(";\nexport function"),
-            "{}",
-            output.code
-        );
     }
 
     #[test]
@@ -17550,12 +16530,6 @@ export function shapes(n: number): unknown {
     }
 
     #[test]
-    fn a_last_line_that_is_not_ascii_leaves_generated_statements_unmapped() {
-        assert_eq!(generated_statement_span("a();\n// é"), None);
-        assert_eq!(generated_statement_span("a();\n"), Some(Span::new(6, 7)));
-    }
-
-    #[test]
     fn capability_imports_wrap_only_imported_roots_in_a_test_file() {
         let wrap = |source: &str, file: &str| {
             instrument_node_assertion_phases_with_runtime_hooks(
@@ -18027,135 +17001,12 @@ export function shapes(n: number): unknown {
             output.code
         );
     }
+
     #[test]
     fn an_arrow_that_ends_the_file_still_returns_its_value() {
         // Its body is made a block, whose brace would map past the source.
         let printed = printed_alike("var both = (a, b) => a && b", "print(both(1, 2));");
         assert_eq!(printed, "2");
-    }
-
-    /// A source map from `(generated line, column, source line, column,
-    /// source)` tuples.
-    fn source_map(tokens: &[(u32, u32, u32, u32, Option<u32>)]) -> oxc_sourcemap::SourceMap {
-        oxc_sourcemap::SourceMap::new(
-            None,
-            vec![],
-            None,
-            vec!["a.js".into()],
-            vec![None],
-            tokens
-                .iter()
-                .map(|&(dst_line, dst_col, src_line, src_col, source)| {
-                    oxc_sourcemap::Token::new(dst_line, dst_col, src_line, src_col, source, None)
-                })
-                .collect(),
-            None,
-        )
-    }
-
-    /// `generated` with the comments of `source` put back, by `tokens`.
-    fn restored(
-        source: &str,
-        generated: &str,
-        tokens: &[(u32, u32, u32, u32, Option<u32>)],
-    ) -> Result<String, CandidateError> {
-        let allocator = Allocator::default();
-        let program = Parser::new(&allocator, source, SourceType::mjs())
-            .parse()
-            .program;
-        restore_comment_text(&program, generated, source_map(tokens)).map(|(code, _)| code)
-    }
-
-    #[test]
-    fn comments_go_back_only_into_output_that_parses_and_matches() {
-        assert!(matches!(
-            restored("// c\nf();\n", "f(;\n", &[]),
-            Err(CandidateError::Parse(_))
-        ));
-        // A printed comment no source comment matches, after one that did.
-        let Err(CandidateError::CommentPreservation { detail, .. }) =
-            restored("/*a*/ /*b*/ /*c*/ x;\n", "/*c*/ x; /*z*/\n", &[])
-        else {
-            panic!("an unknown comment was accepted");
-        };
-        assert!(detail.contains("\"/*z*/\""), "{detail}");
-        // A map that sends a dropped comment into a printed one.
-        let Err(CandidateError::CommentPreservation { detail, .. }) = restored(
-            "/* kept */ f(); // gone\n",
-            "/* kept */ f();\n",
-            &[(0, 3, 99, 0, Some(0))],
-        ) else {
-            panic!("overlapping comments were accepted");
-        };
-        assert!(detail.contains("restored comments overlap"), "{detail}");
-    }
-
-    #[test]
-    fn a_line_comment_put_back_mid_line_opens_its_statement_at_its_indentation() {
-        assert_eq!(
-            restored(
-                "a(); b( // c\n);\n",
-                "a(); b(\n);\n",
-                &[(0, 7, 99, 0, Some(0))]
-            )
-            .unwrap(),
-            "a(); // c\nb(\n);\n"
-        );
-        assert_eq!(
-            restored("  b( // c\n);\n", "  b(\n);\n", &[(0, 4, 99, 0, Some(0))]).unwrap(),
-            "  // c\n  b(\n);\n"
-        );
-    }
-
-    #[test]
-    fn a_read_function_is_put_back_once_and_only_where_the_map_says() {
-        let source = "function f() { return 1; }\n";
-        let allocator = Allocator::default();
-        let program = Parser::new(&allocator, source, SourceType::mjs())
-            .parse()
-            .program;
-        let sensitive = HashSet::from_iter([(0, 26)]);
-        let put_back = |generated: &str, tokens: &[(u32, u32, u32, u32, Option<u32>)]| {
-            restore_function_source(&program, &sensitive, generated, source_map(tokens))
-                .map(|(code, _)| code)
-        };
-        assert!(matches!(
-            put_back("f(;\n", &[]),
-            Err(CandidateError::Parse(_))
-        ));
-        let printed = "function f() {\n\treturn 1;\n}\nfunction g() {\n\treturn 1;\n}\n";
-        // Nothing maps into the function: the output stays as printed.
-        assert_eq!(put_back(printed, &[]).unwrap(), printed);
-        // Two printed functions map into it: the first takes its text.
-        assert_eq!(
-            put_back(printed, &[(0, 9, 0, 9, Some(0)), (3, 9, 0, 9, Some(0))]).unwrap(),
-            "function f() { return 1; }\nfunction g() {\n\treturn 1;\n}\n"
-        );
-    }
-
-    /// The `;` line before a top-level declaration maps to the declaration,
-    /// when one starts the next line and has a mapping of its own.
-    #[test]
-    fn a_separator_line_maps_only_to_a_declaration_that_starts_the_next_line() {
-        let separator = |code: &str, tokens: &[(u32, u32, u32, u32, Option<u32>)]| {
-            map_closing_lines(source_map(tokens), code, "x\n")
-                .get_tokens()
-                .find(|token| token.get_dst_line() == 0)
-                .and_then(|token| token.get_source_id())
-        };
-        assert_eq!(
-            separator(";\nx", &[(0, 0, 0, 0, None), (1, 0, 0, 0, Some(0))]),
-            Some(0)
-        );
-        assert_eq!(separator(";", &[(0, 0, 0, 0, None)]), None);
-        assert_eq!(
-            separator(";\n  x", &[(0, 0, 0, 0, None), (1, 2, 0, 0, Some(0))]),
-            None
-        );
-        assert_eq!(
-            separator(";\nx", &[(0, 0, 0, 0, None), (1, 0, 0, 0, None)]),
-            None
-        );
     }
 
     #[test]
@@ -18321,11 +17172,6 @@ export function shapes(n: number): unknown {
             E::UnknownSourceType("a.txt".into()),
             E::Parse(vec!["one".into(), "two".into()]),
             E::Internal("boom".into()),
-            E::CommentPreservation {
-                expected: 2,
-                actual: 1,
-                detail: "lost".into(),
-            },
         ]
         .map(|error| error.to_string());
         assert_eq!(
@@ -18334,7 +17180,6 @@ export function shapes(n: number): unknown {
                 "no JavaScript source type for a.txt",
                 "one; two",
                 "an internal error: boom",
-                "2 comments in the source, 1 after instrumenting: lost",
             ]
         );
     }
@@ -18760,7 +17605,7 @@ export function shapes(n: number): unknown {
             *files.borrow_mut() = Some(["src/empty.js".to_owned(), "src/f.js".to_owned()].into());
         });
         let empty = instrument_candidate("export {};\n", "src/empty.js");
-        let failed = crate::fault::during("reprinted-parse", || {
+        let failed = crate::fault::during("reconcile-unsupported", || {
             instrument_candidate("// kept\nexport const f = (a, b) => a < b;\n", "src/f.js")
         });
         STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = None);
@@ -18769,7 +17614,7 @@ export function shapes(n: number): unknown {
         assert_eq!(empty.code, "export {};\n");
         assert!(empty.mutants.is_empty());
         assert!(
-            matches!(failed, Err(CandidateError::Parse(_))),
+            matches!(failed, Err(CandidateError::Internal(_))),
             "{failed:?}"
         );
     }
