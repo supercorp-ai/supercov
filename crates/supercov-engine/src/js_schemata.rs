@@ -2398,10 +2398,22 @@ mod tests {
         STRONG_FOR_TEST.with(|flag| flag.set(Some(true)));
         let _ = instrument_candidate(source, file);
         STRONG_FOR_TEST.with(|flag| flag.set(None));
-        let (edited, generated) = crate::js_instrumenter::tests::LAST_EDITED
+        let edited: String = crate::js_instrumenter::tests::LAST_EDITED
             .with(|last| last.borrow_mut().take())
             .expect("a copy laid out from the edits")
-            .unwrap_or_else(|why| panic!("{file}: {why}"));
+            .unwrap_or_else(|why| panic!("{file}: {why}"))
+            .into_iter()
+            .map(|piece| match piece {
+                crate::js_reconcile::Piece::Source(start, end) => {
+                    source[start as usize..end as usize].to_owned()
+                }
+                crate::js_reconcile::Piece::Inserted(text)
+                | crate::js_reconcile::Piece::Statement(text) => text,
+            })
+            .collect();
+        let generated = crate::js_instrumenter::tests::LAST_GENERATED
+            .with(|last| last.borrow_mut().take())
+            .expect("the code generator's print");
         assert!(
             edited.contains("__supercovStrong.a==="),
             "{file}: no switch"
