@@ -4,6 +4,7 @@ def main (args : List String) : IO UInt32 := do
   let mut counts : Std.HashMap String Nat := {}
   let mut shown : Std.HashMap String Nat := {}
   let mut calls : Nat := 0
+  let mut reasons : Std.HashMap String Nat := {}
   let h ← IO.FS.Handle.mk (args.headD "/dev/stdin") .read
   repeat
     let line ← h.getLine
@@ -25,11 +26,21 @@ def main (args : List String) : IO UInt32 := do
       | none, _ => ("model", Json.str "module not in the base revision")
       | _, none => ("outside", Json.str "module removed or not translatable")
     counts := counts.insert verdict (counts.getD verdict 0 + 1)
+    -- Why calls fall outside: the model's (or the recording's) missing piece, by message.
+    if verdict == "model" || verdict == "outside" then
+      let side := if verdict == "model" then "base" else "head"
+      let why := match detail.getObjVal? side with
+        | .ok o => (o.getObjValAs? String "outside").toOption.getD "(disagrees with the recording)"
+        | _ => (detail.getStr?.toOption.getD "?")
+      let why := (why.splitOn " near line").headD why
+      reasons := reasons.insert why (reasons.getD why 0 + 1)
     let key := s!"{verdict}:{file}:{fnName}"
     if verdict != "same" && shown.getD key 0 < 2 then
       shown := shown.insert key (shown.getD key 0 + 1)
       IO.println (Json.mkObj [("file", .str file), ("fn", .str fnName), ("test", (j.getObjVal? "test").toOption.getD .null), ("detail", detail)]).compress
   IO.println s!"recorded calls into affected modules: {calls}; {counts.toList}"
+  for (w, n) in (reasons.toList.toArray.qsort (fun a b => a.2 > b.2)).toList.take 15 do
+    IO.println s!"  outside: {n} × {w}"
   IO.println (Json.mkObj [("summary", Json.mkObj ([("calls", Json.num (JsonNumber.fromNat calls))] ++
     counts.toList.map fun (k, n) => (k, Json.num (JsonNumber.fromNat n))))]).compress
   return 0

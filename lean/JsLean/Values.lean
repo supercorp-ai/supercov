@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import JsLean.Ops
+import JsLean.Platform
 /-!
 # Recorded values (Supercov capture format, version 1)
 
@@ -63,6 +64,22 @@ partial def ofV (j : Json) : StateT (Array (Nat × Val)) JS Val := do
       let src := (j.getObjValAs? String "source").toOption.getD ""
       let fl := (j.getObjValAs? String "flags").toOption.getD ""
       remember (← regexNew src fl)
+    | some "array" => do
+      -- A shared or cyclic array: its items, under the id later references use.
+      let a ← alloc { kind := .array, props := #[] }
+      let v ← remember (.ref a)
+      if let .ok (.arr xs) := j.getObjVal? "items" then
+        for h : i in [0:xs.size] do
+          let x ← ofV xs[i]
+          let o ← load a
+          store a { o with props := o.props.push (keyOfNat i, x) }
+      return v
+    | some "bytes" => do
+      -- A Buffer: rebuilt through the platform model of `Buffer.from(base64, "base64")`.
+      let b64 := (j.getObjValAs? String "b64").toOption.getD ""
+      match Node.platformCall? "global:Buffer.from" .undef #[.str (Str.ofString b64), .str (Str.ofString "base64")] with
+      | some mk => remember (← mk)
+      | none => unsup "recorded bytes"
     | some "ext" => return .ext ((j.getObjValAs? String "name").toOption.getD "?")
     | some "class" => do
       -- An instance of a class the recording names (the module namespace for top-level calls):

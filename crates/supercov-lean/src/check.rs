@@ -28,6 +28,8 @@ pub struct CheckArgs {
     pub inputs_only: bool,
     /// The source directory inside the repository.
     pub src: String,
+    /// Distinct recorded calls checked per function (the first ones in the recording).
+    pub per_function: usize,
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
@@ -211,7 +213,7 @@ pub fn run(a: &CheckArgs) -> Result<(), String> {
     // code needs far more memory and time than checking takes.
     // Only the records of affected modules, streamed: a whole recording can be gigabytes.
     let relevant = dir.join("records.jsonl");
-    let kept = filter_records(&a.records, &touched, &relevant)?;
+    let kept = filter_records(&a.records, &touched, &relevant, a.per_function)?;
     let mut cmd = Command::new("lake");
     cmd.args(["env", "lean", "--run", "CheckGen/Run.lean"])
         .current_dir(&a.lean);
@@ -248,23 +250,65 @@ fn record_file(line: &str) -> Option<&str> {
     Some(&after[..after.find('"')?])
 }
 
-/// Copy the records of `files` from `from` to `to`, a line at a time; returns how many.
-fn filter_records(from: &Path, files: &BTreeSet<String>, to: &Path) -> Result<usize, String> {
+/// The `"fn"` of a capture record, read the same way.
+fn record_fn(line: &str) -> Option<&str> {
+    let after = &line[line.find("\"fn\"")? + 4..];
+    let after = after
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    Some(&after[..after.find('"')?])
+}
+
+/// The record without its `"test"` attribution, for telling repeated calls apart.
+fn call_key(line: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    match line.find("\"test\"") {
+        Some(i) => {
+            let rest = &line[i..];
+            // Skip to the next top-level field after the test id (`,"` following its value).
+            let end = rest.find(",\"").map(|j| i + j).unwrap_or(line.len());
+            (&line[..i], &line[end..]).hash(&mut h);
+        }
+        None => line.hash(&mut h),
+    }
+    h.finish()
+}
+
+/// Copy the records of `files` from `from` to `to`, a line at a time: each distinct call once
+/// (tests repeat calls), at most `per_function` per function. Returns how many were kept.
+fn filter_records(
+    from: &Path,
+    files: &BTreeSet<String>,
+    to: &Path,
+    per_function: usize,
+) -> Result<usize, String> {
+    use std::collections::{HashMap, HashSet};
     use std::io::{BufRead, BufReader, BufWriter, Write};
     let input = BufReader::new(std::fs::File::open(from).map_err(|e| e.to_string())?);
     let mut out = BufWriter::new(std::fs::File::create(to).map_err(|e| e.to_string())?);
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut per_fn: HashMap<(String, String), usize> = HashMap::new();
     let mut kept = 0;
     for line in input.split(b'\n') {
         let line = line.map_err(|e| e.to_string())?;
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
-        if record_file(text).is_some_and(|f| files.contains(f)) {
-            out.write_all(&line)
-                .and_then(|_| out.write_all(b"\n"))
-                .map_err(|e| e.to_string())?;
-            kept += 1;
+        let Some(file) = record_file(text).filter(|f| files.contains(*f)) else {
+            continue;
+        };
+        let key = (file.to_string(), record_fn(text).unwrap_or("").to_string());
+        let n = per_fn.entry(key).or_insert(0);
+        if *n >= per_function || !seen.insert(call_key(text)) {
+            continue;
         }
+        *n += 1;
+        out.write_all(&line)
+            .and_then(|_| out.write_all(b"\n"))
+            .map_err(|e| e.to_string())?;
+        kept += 1;
     }
     out.flush().map_err(|e| e.to_string())?;
     Ok(kept)

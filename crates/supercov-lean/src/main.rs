@@ -58,6 +58,7 @@ fn main() {
             lean: PathBuf::from("lean"),
             inputs_only: false,
             src: "src".into(),
+            per_function: 50,
         };
         let mut i = 2;
         while i < args.len() {
@@ -74,6 +75,7 @@ fn main() {
                 "--records" => a.records = v.into(),
                 "--lean" => a.lean = v.into(),
                 "--src" => a.src = v,
+                "--per-function" => a.per_function = v.parse().expect("--per-function N"),
                 other => panic!("unknown flag {other}"),
             }
             i += 2;
