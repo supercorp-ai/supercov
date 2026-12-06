@@ -267,6 +267,13 @@ def clearTimer (v : Val) : JS Unit := do
 def setRef (id : Nat) (r : Bool) : JS Unit :=
   modify fun h => { h with timers := h.timers.map fun t => if t.id == id then { t with refd := r } else t }
 
+/-- Whether `loopPrim?` may answer `name`: a closed test, so evaluating a call to anything else
+(in a proof, too) never unfolds the event loop's primitives. -/
+def isLoopPrim (name : String) : Bool :=
+  name.startsWith "lean:prim#" ||
+    ["global:setTimeout", "global:setInterval", "global:setImmediate", "global:clearTimeout",
+     "global:clearInterval", "global:clearImmediate", "global:queueMicrotask"].contains name
+
 /-- The timer and loop primitives: `setTimeout` and friends, `queueMicrotask`, and the shims'
 `lean:prim#…` functions. `none`: not one of them. -/
 def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val) :=
@@ -415,7 +422,8 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
     if name.startsWith "global:" then
       if let some (g, recv) ← definedGlobal? (name.drop 7).toString then
         return ← callVal d g (if this matches .undef then recv else this) args
-    if let some run := loopPrim? d name args then return ← run
+    if isLoopPrim name then
+      if let some run := loopPrim? d name args then return ← run
     if name == "global:process.cwd" then return ← callExt "env:process.cwd()" .undef #[]
     -- Randomness the shims make deterministic (`crypto.randomUUID`, a counter).
     if name == "node:crypto#randomUUID" || name == "crypto#randomUUID" then
