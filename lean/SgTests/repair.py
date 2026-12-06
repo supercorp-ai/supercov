@@ -28,7 +28,8 @@ PRICES = {'claude-opus-5-5': (4.0, 20.0, 5.0, 0.20), 'claude-sonnet-5-5': (2.0, 
           'claude-fable-5-2': (8.0, 40.0, 10.0, 0.20), 'claude-opus-4-8': (5.0, 25.0, 6.25, 0.50)}
 
 hist = json.load(open(hist_f))
-todo = [t for t in hist['tests'] if t['state'] == 'broken' and t.get('node_own') is True]
+# REPAIR_ALL_BROKEN=1 (synthetic changes, no own tests): every broken theorem, the change taken as intended
+todo = [t for t in hist['tests'] if t['state'] == 'broken' and (t.get('node_own') is True or os.environ.get('REPAIR_ALL_BROKEN'))]
 if not todo:
     sys.exit(0)
 
@@ -42,9 +43,15 @@ pinned = os.environ.get('SUPERGATEWAY_SHA', '0e25afeeefe4000b2ef99a1b7aa38675464
 work = tempfile.mkdtemp()
 stage = os.path.join(work, 'c')
 os.makedirs(stage)
-subprocess.run(f"git -C '{repo}' archive {commit} src package.json | tar -x -C '{stage}'", shell=True, check=True)
+# REPAIR_SRC_DIR + REPAIR_DIFF: a revision that is not a commit (a synthetic change), its src/ and diff
+if os.environ.get('REPAIR_SRC_DIR'):
+    shutil.copytree(os.path.join(os.environ['REPAIR_SRC_DIR'], 'src'), os.path.join(stage, 'src'))
+    shutil.copy(os.path.join(os.environ['REPAIR_SRC_DIR'], 'package.json'), stage)
+    src_diff = open(os.environ['REPAIR_DIFF']).read()
+else:
+    subprocess.run(f"git -C '{repo}' archive {commit} src package.json | tar -x -C '{stage}'", shell=True, check=True)
+    src_diff = git('diff', f'{commit}^', commit, '--', 'src')
 os.symlink(os.path.join(repo, 'node_modules'), os.path.join(stage, 'node_modules'))
-src_diff = git('diff', f'{commit}^', commit, '--', 'src')
 
 def tests_dir(file, text):
     """A tests tree with the pinned helpers and `file` replaced by `text`."""
@@ -100,7 +107,7 @@ def model_repair(t, pinned_text, why0):
     import anthropic
     client = anthropic.Anthropic()
     msgs = [{'role': 'user', 'content': [
-        {'type': 'text', 'text': f"Commit {commit[:7]}: its diff of src/\n\n```diff\n{src_diff}\n```",
+        {'type': 'text', 'text': f"Change {commit[:12]}: its diff of src/\n\n```diff\n{src_diff}\n```",
          'cache_control': {'type': 'ephemeral'}},
         {'type': 'text', 'text': f"Test file {t['file']} (pinned version):\n\n```ts\n{pinned_text}\n```\n\n"
          f"The theorem for the test \"{t['test']}\" fails at this commit: {why0}\n\n"
@@ -150,12 +157,13 @@ with open(out_f, 'a') as out:
         # mechanical: the commit's own test file
         t0 = time.time()
         try:
+            if os.environ.get('REPAIR_SRC_DIR'): raise subprocess.CalledProcessError(1, 'no commit')
             own = git('show', f"{commit}:{t['file']}")
             ok, why = check(t['file'], t['test'], t.get('n', 0), own)
             r['mechanical'] = {'ok': ok, 'why': why[:500], 'lines_changed': changed(pinned_text, own),
                                'minutes': round((time.time() - t0) / 60, 2)}
         except subprocess.CalledProcessError:
-            r['mechanical'] = {'ok': False, 'why': 'the commit has no such test file'}
+            r['mechanical'] = {'ok': False, 'why': 'no own test file (no commit, or the commit has none)'}
         if os.environ.get('ANTHROPIC_API_KEY'):
             t0 = time.time()
             r['repair'] = model_repair(t, pinned_text, t.get('outcome') or 'the run does not pass')

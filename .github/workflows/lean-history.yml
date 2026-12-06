@@ -1,8 +1,10 @@
 name: Lean theorem history
 
 # What each supergateway commit after the pinned one costs in proof work: the pure tests'
-# theorems (lean/SgTests) checked against every commit, each against its first parent
-# (lean/SgTests/history.sh), in shards; one table at the end.
+# theorems (lean/SgTests) carried along the history one commit after another, as a CI loop would
+# (lean/SgTests/history-seq.sh: re-check only what changed since a theorem was last checked), and
+# synthetic behaviour changes (lean/SgTests/mutations.sh): detection, and repair through the
+# Claude API. One table each.
 # (A push trigger: workflow_dispatch needs the workflow on the default branch, and this stays off it.)
 on:
   push:
@@ -10,6 +12,11 @@ on:
     paths:
       - ".github/workflows/lean-history.yml"
       - "lean/SgTests/history.sh"
+      - "lean/SgTests/history-seq.sh"
+      - "lean/SgTests/check-rev.sh"
+      - "lean/SgTests/baseline.sh"
+      - "lean/SgTests/mutations.sh"
+      - "lean/SgTests/data/mutations-*.jsonl"
       - "lean/SgTests/repair.py"
       - "lean/SgTests/data/routes-*.jsonl"
 
@@ -29,7 +36,7 @@ env:
   SG_SKIP: "tests/configCli.test.ts:36,tests/configFile.test.ts:1"
 
 jobs:
-  shard:
+  run:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
@@ -38,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        part: [history, mutations]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -75,37 +82,21 @@ jobs:
           files=$(python3 -c "import json; print(' '.join(sorted({r['file'] for r in map(json.loads, open('lean/SgTests/data/routes-0e25afe.jsonl')) if r['route'] != 'not'})))")
           lean/SgTests/gen.sh "$sg" $files > /dev/null
           (cd lean && lake build sg-screen SgTheorems.KTime)
-      - name: Commits of this shard
+      - name: History, one commit after another
+        if: matrix.part == 'history'
         run: |
           sg="$RUNNER_TEMP/supergateway"
-          mkdir -p out
-          git -C "$sg" rev-list --reverse --topo-order "$COMMITS" | awk -v k=${{ matrix.shard }} 'NR % 12 == k' > commits.txt
+          git -C "$sg" rev-list --reverse --topo-order "$COMMITS" > commits.txt
           wc -l < commits.txt
-          for c in $(cat commits.txt); do
-            SG_JOBS=4 lean/SgTests/history.sh "$sg" "$c" "out/$c.json" || echo "{\"commit\":\"$c\",\"error\":true}" > "out/$c.json"
-            python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['commit'][:7], {k: d.get(k) for k in ('unaffected','rechecked','broken','kernel_s','error')})" "out/$c.json"
-            # broken theorems whose new behaviour the commit's own tests accept: repaired, with costs
-            python3 lean/SgTests/repair.py "$sg" "$c" "out/$c.json" "out/repairs-$c.jsonl" || echo "repair of $c failed"
-          done
+          lean/SgTests/history-seq.sh "$sg" commits.txt out
+          python3 lean/SgTests/history-table.py out >> "$GITHUB_STEP_SUMMARY"
+      - name: Synthetic behaviour changes
+        if: matrix.part == 'mutations'
+        run: |
+          lean/SgTests/mutations.sh "$RUNNER_TEMP/supergateway" out
+          python3 lean/SgTests/history-table.py out >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: history-${{ matrix.shard }}
-          path: out/
-
-  table:
-    needs: shard
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: history-*
-          path: out
-          merge-multiple: true
-      - name: Table
-        run: python3 lean/SgTests/history-table.py out >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: history
+          name: ${{ matrix.part }}
           path: out/

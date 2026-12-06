@@ -1,0 +1,21 @@
+{"id": "m01", "file": "src/lib/headers.ts", "kind": "constant", "old": "  'token',\n", "new": ""}
+{"id": "m02", "file": "src/lib/headers.ts", "kind": "constant", "old": ".split(/[-_]/)", "new": ".split(/[-]/)"}
+{"id": "m03", "file": "src/lib/headers.ts", "kind": "constant", "old": "if (names.length === 0) return '(none)'", "new": "if (names.length === 0) return '{}'"}
+{"id": "m04", "file": "src/lib/headers.ts", "kind": "branch", "old": "if (!key || !value) {", "new": "if (!key) {"}
+{"id": "m05", "file": "src/lib/toolNames.ts", "kind": "constant", "old": "/^[A-Za-z0-9_.-]{1,128}$/", "new": "/^[A-Za-z0-9_.-]{1,64}$/"}
+{"id": "m06", "file": "src/lib/toolNames.ts", "kind": "constant", "old": "const INVALID_PARAMS = -32602", "new": "const INVALID_PARAMS = -32600"}
+{"id": "m07", "file": "src/lib/toolNames.ts", "kind": "branch", "old": "if (toolPrefix === '' && tools === undefined && renamed.size === 0)", "new": "if (toolPrefix === '' && tools === undefined)"}
+{"id": "m08", "file": "src/lib/toolNames.ts", "kind": "comparison", "old": "return typeof name === 'string' ? name : undefined", "new": "return typeof name === 'string' && name ? name : undefined"}
+{"id": "m09", "file": "src/lib/unauthenticatedWarning.ts", "kind": "constant", "old": "new Set(['0.0.0.0', '::'])", "new": "new Set(['0.0.0.0'])"}
+{"id": "m10", "file": "src/lib/unauthenticatedWarning.ts", "kind": "comparison", "old": "const them = open.length === 1 ? 'it' : 'them'", "new": "const them = open.length > 1 ? 'it' : 'them'"}
+{"id": "m11", "file": "src/lib/unauthenticatedWarning.ts", "kind": "constant", "old": "${all.slice(0, -1).join(', ')} and ", "new": "${all.slice(0, -1).join(', ')}, and "}
+{"id": "m12", "file": "src/lib/relayClientMessage.ts", "kind": "constant", "old": "if (method === 'notifications/initialized') {", "new": "if (method === 'notifications/initialize') {"}
+{"id": "m13", "file": "src/lib/relayClientMessage.ts", "kind": "branch", "old": "if (!send) {", "new": "if (!send && method === undefined) {"}
+{"id": "m14", "file": "src/lib/lineSplitter.ts", "kind": "branch", "old": "line.endsWith('\\r') ? line.slice(0, -1) : line", "new": "line"}
+{"id": "m15", "file": "src/lib/sessionAccessCounter.ts", "kind": "comparison", "old": "if (accessCount <= 0) {", "new": "if (accessCount < 0) {"}
+{"id": "m16", "file": "src/lib/bridgeResponses.ts", "kind": "constant", "old": "(rawCode as number) >= -32768 &&", "new": "(rawCode as number) >= -32700 &&"}
+{"id": "m17", "file": "src/lib/bridgeResponses.ts", "kind": "constant", "old": "typeof fields.message === 'string' ? fields.message : 'Internal error'", "new": "typeof fields.message === 'string' ? fields.message : 'Internal server error'"}
+{"id": "m18", "file": "src/lib/urlCredentials.ts", "kind": "branch", "old": "  if (parsed.password) parsed.password = 'redacted'\n", "new": ""}
+{"id": "m19", "file": "src/lib/modernHeaders.ts", "kind": "constant", "old": "  ['resources/read', 'uri'],\n", "new": ""}
+{"id": "m20", "file": "src/lib/corsOrigin.ts", "kind": "branch", "old": "  if (origins.includes('*')) return '*'\n", "new": ""}
+{"id": "m21", "file": "src/lib/redirects.ts", "kind": "comparison", "old": "response.status !== 307 &&", "new": "response.status !== 301 &&"}
