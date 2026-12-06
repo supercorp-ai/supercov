@@ -14,7 +14,9 @@ t0=$(python3 -c "import time; print(int(time.time()*1000))")
 rootabs=$(cd "$root" && pwd -P)
 nodeflags=${NODE_FLAGS:-}
 [ -z "$nodeflags" ] && [ -d "$root/node_modules/tsx" ] && nodeflags="--import tsx"
-(cd "$root" && node $nodeflags --experimental-test-module-mocks --test --test-concurrency=1 --test-reporter="$here/reporter.mjs" "$test") > "$work/node.jsonl" 2> "$work/node.err"
+# COMPILE_ONLY=<file>: translate and compile only, appending what it cost to <file> (no Node run).
+compile_only=${COMPILE_ONLY:-}
+[ -z "$compile_only" ] && (cd "$root" && node $nodeflags --experimental-test-module-mocks --test --test-concurrency=1 --test-reporter="$here/reporter.mjs" "$test") > "$work/node.jsonl" 2> "$work/node.err"
 t1=$(python3 -c "import time; print(int(time.time()*1000))")
 mkdir -p "$work/src"
 targs=()
@@ -33,6 +35,7 @@ imports=()
 for f in "$work/gen"/Generated/M_*.lean; do
   h=H$(shasum -a 256 "$f" | cut -c1-24)
   imports+=("$h")
+  echo "$h $(basename "$f" .lean) $(wc -c < "$f")" >> "$work/modules"
   if [ ! -f "$cache/build/TRC/$h.olean" ]; then
     { echo "import JsLean"; echo "set_option maxHeartbeats 0"; grep -v '^import ' "$f"; } > "$cache/TRC/$h.lean"
     echo "$h"
@@ -42,7 +45,7 @@ leanpath="$cache/build:$(cd "$lean_dir" && lake env printenv LEAN_PATH)"
 leanbin=$(cd "$lean_dir" && lake env sh -c 'command -v lean')
 # A module that does not compile is left out; the run then reports what it cannot find.
 (cd "$lean_dir" && xargs -P "${TESTRUNS_JOBS:-4}" -I{} sh -c \
-  'LEAN_PATH="$1" "$4" --root="$2" -o "$2/build/TRC/$3.olean.tmp" "$2/TRC/$3.lean" > "$2/TRC/$3.log" 2>&1 && mv "$2/build/TRC/$3.olean.tmp" "$2/build/TRC/$3.olean"' \
+  'now() { python3 -c "import time; print(int(time.time()*1000))"; }; s=$(now); LEAN_PATH="$1" "$4" --root="$2" -o "$2/build/TRC/$3.olean.tmp" "$2/TRC/$3.lean" > "$2/TRC/$3.log" 2>&1 && mv "$2/build/TRC/$3.olean.tmp" "$2/build/TRC/$3.olean"; echo $(( $(now) - s )) > "$2/TRC/$3.ms"' \
   _ "$leanpath" "$cache" {} "$leanbin" < "$work/misses")
 { printf "import JsLean\n"
   for h in "${imports[@]}"; do echo "import TRC.$h"; done
@@ -50,6 +53,25 @@ leanbin=$(cd "$lean_dir" && lake env sh -c 'command -v lean')
   grep -v '^import ' "$work/gen/Generated/Program.lean"
   sed -e "s#GLOBALS#__shims/node/globals.mjs#; s#TESTSHIM#__shims/node/test.mjs#g; s#TESTFILE#$test#; s#PROJECTROOT#$rootabs#" "$here/Run.lean.in" | python3 -c 'import sys; sys.stdout.write(sys.stdin.read().replace("FILES", sys.argv[1]))' "$files"; } > "$work/run.lean"
 t2=$(python3 -c "import time; print(int(time.time()*1000))")
+if [ -n "$compile_only" ]; then
+  # The program that links the modules is elaborated on every run: time it on its own.
+  (cd "$lean_dir" && LEAN_PATH="$leanpath" "$leanbin" "$work/run.lean") > "$work/elab.out" 2>&1
+  t3=$(python3 -c "import time; print(int(time.time()*1000))")
+  python3 - "$test" "$work/modules" "$work/misses" "$cache/TRC" "$(( t2 - t1 ))" "$(( t3 - t2 ))" "$(wc -c < "$work/run.lean")" >> "$compile_only" <<'PY'
+import json, os, sys
+test, modules, misses, trc, compile_ms, program_ms, program_bytes = sys.argv[1:]
+miss = set(open(misses).read().split())
+mods = []
+for line in open(modules):
+    h, name, size = line.split()
+    ms = os.path.join(trc, h + '.ms')
+    mods.append({'hash': h, 'name': name, 'bytes': int(size), 'compiled': h in miss,
+                 'ms': int(open(ms).read()) if h in miss and os.path.exists(ms) else None})
+print(json.dumps({'file': test, 'compile_ms': int(compile_ms), 'program_ms': int(program_ms),
+                  'program_bytes': int(program_bytes), 'modules': mods}))
+PY
+  exit 0
+fi
 # JsLean as native code (its shared library loaded into the interpreter): only the translated
 # modules are interpreted. TESTRUNS_NATIVE=0 interprets JsLean too.
 native=()

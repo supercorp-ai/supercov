@@ -16,10 +16,90 @@ permissions:
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
   SUPERGATEWAY_SHA: 0e25afeeefe4000b2ef99a1b7aa38675464091f4
+  # The next supergateway commit that changes one source file (src/lib/listenHost.ts): what
+  # recompiling costs after a change.
+  SUPERGATEWAY_NEXT: 7a0dfdd
   SHARDS: "24"
+  # Compiled modules live outside lean/.lake (the toolchain cache): the modules job builds them
+  # once and the shards download them.
+  TESTRUNS_CACHE: /tmp/testruns-cache
 
 jobs:
+  # Every translated module compiled once (cold, timed per module), shared with the shards; then
+  # the next commit on that cache: what a one-file change costs to recompile.
+  modules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml') }}
+          restore-keys: lean-
+      - name: Build the translator and JsLean
+        run: |
+          cargo build -p supercov-lean
+          cd lean && lake build JsLean
+      - name: supergateway at the pinned commit
+        run: |
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
+          git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          cd "$RUNNER_TEMP/sg" && npm ci --no-audit --no-fund && npm run build
+      - name: Compile every test file's modules (cold)
+        working-directory: lean
+        run: |
+          cd "$RUNNER_TEMP/sg"
+          files=$(ls tests/*.test.ts | sort)
+          cd "$GITHUB_WORKSPACE/lean"
+          for f in $files; do
+            COMPILE_ONLY="$RUNNER_TEMP/cold.jsonl" timeout 3600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
+          done
+          du -sh "$TESTRUNS_CACHE"
+      - name: Share the module cache
+        run: tar -C /tmp -I 'zstd -T0 -3' -cf "$RUNNER_TEMP/module-cache.tar.zst" testruns-cache
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-cache
+          path: ${{ runner.temp }}/module-cache.tar.zst
+          compression-level: 0
+          retention-days: 3
+      - name: The next commit on the warm cache
+        working-directory: lean
+        run: |
+          git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_NEXT"
+          changed=$(git -C "$RUNNER_TEMP/sg" diff --name-only "$SUPERGATEWAY_SHA" "$SUPERGATEWAY_NEXT" | paste -sd, -)
+          (cd "$RUNNER_TEMP/sg" && npm ci --no-audit --no-fund && npm run build)
+          cd "$RUNNER_TEMP/sg"
+          files=$(ls tests/*.test.ts | sort)
+          cd "$GITHUB_WORKSPACE/lean"
+          for f in $files; do
+            COMPILE_ONLY="$RUNNER_TEMP/warm.jsonl" timeout 3600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
+          done
+          python3 TestRuns/compile_cost.py "$RUNNER_TEMP/cold.jsonl" "$RUNNER_TEMP/warm.jsonl" TestRuns/data/tests-0e25afe.jsonl "$changed" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compile-cost
+          path: |
+            ${{ runner.temp }}/cold.jsonl
+            ${{ runner.temp }}/warm.jsonl
+
   run:
+    needs: modules
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -55,6 +135,14 @@ jobs:
           git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
           git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_SHA"
           cd "$RUNNER_TEMP/sg" && npm ci --no-audit --no-fund && npm run build
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-cache
+          path: ${{ runner.temp }}
+      - name: The shared module cache
+        run: |
+          tar -C /tmp -I zstd -xf "$RUNNER_TEMP/module-cache.tar.zst"
+          rm "$RUNNER_TEMP/module-cache.tar.zst"
       - name: This shard's test files
         working-directory: lean
         run: |
