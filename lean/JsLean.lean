@@ -10,3 +10,4 @@ import JsLean.Values
 import JsLean.Check
 import JsLean.Node
 import JsLean.Platform
+import JsLean.Loop

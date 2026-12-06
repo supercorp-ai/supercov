@@ -62,7 +62,19 @@ def instanceOf (x c : Val) : JS Val := do
       | "global:Set", .set _ => return .bool true
       | "global:Array", .array => return .bool true
       | "global:Map", _ | "global:Set", _ | "global:Array", _ => return .bool false
-      | _, _ => unsup s!"instanceof {name}"
+      | "global:RegExp", k => return .bool (k matches .regex ..)
+      | "global:Promise", k => return .bool (k matches .promise ..)
+      | "global:Object", _ => return .bool true
+      | "global:Function", k => return .bool (k matches .closure .. | .classCtor .. | .native ..)
+      -- A platform object (`host:Buffer`) is an instance of its class (`global:Buffer`).
+      | n, .native h _ =>
+        if h.startsWith "host:" && n.startsWith "global:" then
+          return .bool ((h.drop 5).toString == (n.drop 7).toString ||
+            ((h.drop 5).toString == "Buffer" && (n.drop 7).toString == "Uint8Array"))
+        else unsup s!"instanceof {name}"
+      | n, _ =>
+        if n.startsWith "global:" && ["Buffer", "Uint8Array", "URL", "URLSearchParams"].contains (n.drop 7).toString
+        then return .bool false else unsup s!"instanceof {name}"
     | _ => return .bool false
   | .ref c' =>
     match (← load c').kind with

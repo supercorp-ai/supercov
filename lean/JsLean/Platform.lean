@@ -43,6 +43,8 @@ def platformHost? (v : Val) : JS (Option (Ref × Obj)) := do
 `<specifier>#<local>` prefix becomes `<specifier>#<imported>` (`node:path#path.join` from
 `import * as path` is `node:path#*.join`). Recordings keep the local name. -/
 def platformName (n : String) : JS String := do
+  -- The shims reach the models of a module they replace as `lean:model/<module>`.
+  if n.startsWith "lean:model/" then return "node:" ++ (n.drop 11).toString
   for (l, c) in (← get).extAliases do
     if n == l then return c
     if n.startsWith (l ++ ".") then return c ++ (n.drop l.length).toString
@@ -68,12 +70,41 @@ def envFact? (name : String) : Option String :=
     some ("env:" ++ p)
   else none
 
-/-- Resolve an `.ext` that a property read produced: an environment fact (`process.platform`),
-or a value the models know (`os.EOL` from `import os from "node:os"`). -/
+/-! ## Globals the platform shims define
+
+A program run with the platform shims (`lean/shims`: `node:events`, `node:http`, `node:test`, …)
+defines its globals (`process`, `fetch`, `Date.now`) through `lean:prim#defineGlobal`. Reads and
+calls of an untranslated global (`.ext "global:process.env.HOME"`) look the longest defined
+prefix up first, then go on to its properties. Without shims nothing is defined, and globals are
+the recordings' and the models' as before. -/
+
+/-- Property reads of a shim global's members. Getters on them are not modelled. -/
+def noGetters : Dispatch := fun _ _ _ _ => unsup "a getter on a platform global"
+
+/-- A defined global for a dotted name: the value, and the receiver it was read from. -/
+def definedGlobal? (path : String) : JS (Option (Val × Val)) := do
+  let gs := (← get).globals
+  if gs.isEmpty then return none
+  let parts := path.splitOn "."
+  for n in (List.range parts.length).reverse do
+    let head := ".".intercalate (parts.take (n + 1))
+    if let some (_, v) := gs.find? (·.1 == head) then
+      let mut cur := v
+      let mut recv := Val.undef
+      for k in parts.drop (n + 1) do
+        recv := cur
+        cur ← getPropD noGetters cur (Str.ofString k)
+      return some (cur, recv)
+  return none
+
+/-- Resolve an `.ext` that a property read produced: a global the shims define, an environment
+fact (`process.platform`), or a value the models know (`os.EOL` from `import os from "node:os"`). -/
 def resolveExt (v : Val) : JS Val := do
   match v with
   | .ext n =>
     let name ← platformName n
+    if name.startsWith "global:" then
+      if let some (x, _) ← definedGlobal? (name.drop 7).toString then return x
     if let some fact := envFact? name then return ← callExt fact .undef #[]
     return (Node.platformValue? name).getD v
   | _ => return v
@@ -146,20 +177,205 @@ def typeOfP (v : Val) : JS Val := do
     typeOf (.ext n)
   | v => typeOf v
 
+/-- `typeof x` of a name no scope binds: a global the shims define, else `typeOfGlobal`. -/
+def typeOfGlobalP (name : String) : JS Val := do
+  if let some (v, _) ← definedGlobal? name then return ← typeOfP v
+  if name == "undefined" then return ← typeOfGlobal name
+  typeOfP (.ext ("global:" ++ name))
+
 def seqP (a b : Val) : JS Val := return .bool (← strictEqP a b)
 def sneP (a b : Val) : JS Val := return .bool !(← strictEqP a b)
 def leqP (a b : Val) : JS Val := return .bool (← looseEqP a b)
 def lneP (a b : Val) : JS Val := return .bool !(← looseEqP a b)
 
+/-! ## Timers and the virtual clock -/
+
+/-- Node's timer delay: a number from 1 to 2³¹−1 ms, anything else 1. -/
+def timerDelay (v : Val) : JS Nat := do
+  let f ← match v with
+    | .undef => pure 0
+    | _ => toNum v
+  if f.isNaN || f < 1 || f > 2147483647 then return 1
+  return f.floor.toUInt64.toNat
+
+/-- Queue a macrotask; returns its id. -/
+def schedule (fn : Val) (delay : Nat) (args : Array Val) (every : Option Nat := none) : JS Nat := do
+  let h ← get
+  let id := h.nextTimer
+  set { h with nextTimer := id + 1,
+               timers := h.timers.push { id, due := h.clock + delay, seq := id, fn, args, every } }
+  return id
+
+def timerObject (cls : String) (id : Nat) : JS Val :=
+  return .ref (← alloc { kind := .native ("host:" ++ cls) #[.num id.toFloat], props := #[] })
+
+/-- The timer a `clearTimeout` argument names: a `Timeout`/`Immediate` object or its id. -/
+def timerId? (v : Val) : JS (Option Nat) := do
+  match v with
+  | .num f => return some f.toUInt64.toNat
+  | .ref a =>
+    match (← load a).kind with
+    | .native "host:Timeout" #[.num f] | .native "host:Immediate" #[.num f] =>
+      return some f.toUInt64.toNat
+    | _ => return none
+  | _ => return none
+
+def clearTimer (v : Val) : JS Unit := do
+  if let some id ← timerId? v then
+    modify fun h => { h with timers := h.timers.filter (·.id != id) }
+
+def setRef (id : Nat) (r : Bool) : JS Unit :=
+  modify fun h => { h with timers := h.timers.map fun t => if t.id == id then { t with refd := r } else t }
+
+/-- The timer and loop primitives: `setTimeout` and friends, `queueMicrotask`, and the shims'
+`lean:prim#…` functions. `none`: not one of them. -/
+def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val) :=
+  let a0 := args[0]?.getD .undef
+  -- The shims reach the timer functions as `lean:prim#setTimeout` where their own names shadow them.
+  let name := if name.startsWith "lean:prim#" &&
+      ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval",
+       "clearImmediate", "queueMicrotask"].contains (name.drop 10).toString
+    then "global:" ++ (name.drop 10).toString else name
+  let fnArg : JS Val := do
+    if ← isCallable a0 then pure a0 else typeError "The \"callback\" argument must be of type function"
+  match name with
+  | "global:setTimeout" => some do
+    let f ← fnArg
+    timerObject "Timeout" (← schedule f (← timerDelay (args[1]?.getD .undef)) (args.extract 2 args.size))
+  | "global:setInterval" => some do
+    let f ← fnArg
+    let ms ← timerDelay (args[1]?.getD .undef)
+    timerObject "Timeout" (← schedule f ms (args.extract 2 args.size) (some ms))
+  | "global:setImmediate" => some do
+    let f ← fnArg
+    timerObject "Immediate" (← schedule f 0 (args.extract 1 args.size))
+  | "global:clearTimeout" | "global:clearInterval" | "global:clearImmediate" => some do
+    clearTimer a0; return .undef
+  | "global:queueMicrotask" => some do
+    enqueue (.reaction (.fn (← fnArg)) .undef false none)
+    return .undef
+  -- The shims' primitives.
+  | "lean:prim#defineGlobal" => some do
+    let name ← toStr a0
+    let v := args[1]?.getD .undef
+    -- `undefined` removes the definition.
+    modify fun h =>
+      let gs := h.globals.filter (·.1 != name.toString)
+      { h with globals := if v matches .undef then gs else gs.push (name.toString, v) }
+    return .undef
+  | "lean:prim#getGlobal" => some do
+    let name ← toStr a0
+    return (((← get).globals.find? (·.1 == name.toString)).map (·.2)).getD .undef
+  | "lean:prim#now" => some do return .num (← get).clock.toFloat
+  | "lean:prim#env" => some do callExt ("env:process." ++ (← toStr a0).toString) .undef #[]
+  | "lean:prim#post" => some do
+    let f ← fnArg
+    discard (schedule f 0 (args.extract 1 args.size))
+    return .undef
+  | "lean:prim#takeUncaught" => some do
+    let h ← get
+    set { h with uncaught := #[] }
+    newArray h.uncaught
+  | "lean:prim#pendingTimers" => some do
+    return .num ((← get).timers.filter (·.refd)).size.toFloat
+  | _ => none
+  where discard {α} (m : JS α) : JS Unit := do let _ ← m
+
+/-- Methods of `Timeout` and `Immediate` objects. -/
+def timerMethod? (a : Ref) (id : Nat) (m : String) : Option (JS Val) :=
+  match m with
+  | "ref" => some do setRef id true; return .ref a
+  | "unref" => some do setRef id false; return .ref a
+  | "hasRef" => some do return .bool (((← get).timers.find? (·.id == id)).any (·.refd))
+  | "refresh" => some do
+    modify fun h =>
+      let timers := h.timers.map fun t =>
+        if t.id == id then { t with due := h.clock + (t.every.getD (t.due - h.clock)), seq := h.nextTimer }
+        else t
+      { h with timers, nextTimer := h.nextTimer + 1 }
+    return .ref a
+  | "close" => some do clearTimer (.num id.toFloat); return .ref a
+  | _ => none
+
+/-! ## Buffer methods the event-loop shims and their callers need
+
+`subarray` and `slice` copy (the model has no shared backing store): a write through the view
+does not reach the parent. -/
+
+/-- A relative index into `n` elements (`start`/`end` of `subarray`, `copy`). -/
+def relIndex (v : Val) (n dflt : Nat) : JS Nat := do
+  match v with
+  | .undef => return dflt
+  | v =>
+    let f ← toNum v
+    if f.isNaN then return 0
+    let i : Int := if f.isInf then (if f > 0 then n else -(n : Int)) else
+      (if f < 0 then -((-f).floor.toUInt64.toNat : Int) else (f.floor.toUInt64.toNat : Int))
+    let r := if i < 0 then (n : Int) + i else i
+    return (if r < 0 then 0 else if r > n then n else r.toNat)
+
+def bytesIndexOf (b pat : Array UInt8) (from_ : Nat) : Int := Id.run do
+  if pat.isEmpty then return (if from_ ≤ b.size then from_ else b.size)
+  if pat.size > b.size then return -1
+  for i in [from_:b.size - pat.size + 1] do
+    if (List.range pat.size).all (fun j => b[i + j]! == pat[j]!) then return i
+  return -1
+
+def bufferExtra? (a : Ref) (b : Array UInt8) (m : String) (args : Array Val) : Option (JS Val) :=
+  let a0 := args.getD 0 .undef
+  match m with
+  | "indexOf" | "includes" => some do
+    let pat ← match a0 with
+      | .num f => pure #[(f.toUInt64.toNat % 256).toUInt8]
+      | .str s => pure (Node.utf8Encode s)
+      | v => do
+        match ← Node.bytesOf? v with
+        | some p => pure p
+        | none => unsup "Buffer.indexOf of this value"
+    let from_ ← relIndex (args.getD 1 .undef) b.size 0
+    let i := bytesIndexOf b pat from_
+    return if m == "includes" then .bool (i ≥ 0) else .num (Float.ofInt i)
+  | "subarray" | "slice" => some do
+    let st ← relIndex a0 b.size 0
+    let en ← relIndex (args.getD 1 .undef) b.size b.size
+    Node.newBuffer (if en ≤ st then #[] else b.extract st en)
+  | "readUInt8" | "readUint8" => some do
+    let i ← relIndex a0 b.size 0
+    match b[i]? with
+    | some x => return .num x.toNat.toFloat
+    | none => Node.nodeError "RangeError" "ERR_OUT_OF_RANGE" "The value of \"offset\" is out of range."
+  | "copy" => some do
+    let .ref t := a0 | Node.argType "target"
+    let some tb ← Node.bytesOf? a0 | Node.argType "target"
+    let ts ← relIndex (args.getD 1 .undef) tb.size 0
+    let ss ← relIndex (args.getD 2 .undef) b.size 0
+    let se ← relIndex (args.getD 3 .undef) b.size b.size
+    let src := if se ≤ ss then #[] else b.extract ss se
+    let n := min src.size (tb.size - ts)
+    let mut out := tb
+    for j in [0:n] do out := out.set! (ts + j) src[j]!
+    let _ := a
+    Node.hostSet t #[.str (Node.strOfBytes out)]
+    return .num n.toFloat
+  | _ => none
+
 def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   if let .ext name := f then
     let name ← platformName name
+    if name.startsWith "global:" then
+      if let some (g, recv) ← definedGlobal? (name.drop 7).toString then
+        return ← callVal d g (if this matches .undef then recv else this) args
+    if let some run := loopPrim? d name args then return ← run
     if name == "global:process.cwd" then return ← callExt "env:process.cwd()" .undef #[]
+    if name == "global:Buffer.allocUnsafe" || name == "global:Buffer.allocUnsafeSlow" then
+      if let some run := Node.platformCall? "global:Buffer.alloc" this #[args.getD 0 .undef] then return ← run
     if let some run := Node.platformCall? name this args then return ← run
   callVal d f this args
 
 def constructP (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
   if let .ext name := c then
+    if name.startsWith "global:" then
+      if let some (g, _) ← definedGlobal? (name.drop 7).toString then return ← construct d g args
     let builtin := name == "global:Promise" ||
       (name.startsWith "global:" && newBuiltinNames.contains (name.drop 7).toString)
     if !builtin then
@@ -184,6 +400,14 @@ def callMethodP (d : Dispatch) (recv : Val) (m : String) (args : Array Val) : JS
   match recv with
   | .ref _ =>
     if let some (a, o) ← platformHost? recv then
+      match o.kind with
+      | .native "host:Timeout" #[.num f] | .native "host:Immediate" #[.num f] =>
+        match timerMethod? a f.toUInt64.toNat m with
+        | some run => return ← run
+        | none => unsup s!"method {m} of a timer"
+      | .native "host:Buffer" #[.str s] =>
+        if let some run := bufferExtra? a (Node.bytesOfStr s) m args then return ← run
+      | _ => pure ()
       match Node.platformMethod? a o m args with
       | some run => return ← run
       | none => unsup s!"method {m} of a platform object"

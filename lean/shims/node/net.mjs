@@ -1,0 +1,195 @@
+// node:net for programs run in Lean: servers listening on the in-memory network, and sockets as
+// pairs of Duplex streams.
+import { EventEmitter } from './events.mjs'
+import { Duplex } from './stream.mjs'
+import { listen, unlisten, lookup, io, refused } from './_network.mjs'
+import { queueMicrotask as tickLater } from 'lean:prim'
+import * as model from 'lean:model/net'
+
+export class Socket extends Duplex {
+  constructor(options) {
+    super(options)
+    this.peer = null
+    this.remoteAddress = '127.0.0.1'
+    this.remotePort = 50000
+    this.remoteFamily = 'IPv4'
+    this.localAddress = '127.0.0.1'
+    this.localPort = 0
+    this.connecting = false
+    this.pending = false
+    this.bytesWritten = 0
+    this.bytesRead = 0
+    this.timeout = 0
+  }
+  _write(chunk, encoding, callback) {
+    const peer = this.peer
+    this.bytesWritten += chunk.length
+    if (peer !== null) io(() => peer.push(chunk))
+    callback()
+  }
+  end(chunk, encoding, callback) {
+    const r = super.end(chunk, encoding, callback)
+    const peer = this.peer
+    if (peer !== null) io(() => peer.push(null))
+    return r
+  }
+  destroy(error) {
+    const peer = this.peer
+    if (!this.destroyed && peer !== null && !peer.destroyed) io(() => peer.push(null))
+    return super.destroy(error)
+  }
+  setTimeout(ms, callback) {
+    this.timeout = ms
+    if (callback) this.once('timeout', callback)
+    return this
+  }
+  setNoDelay() {
+    return this
+  }
+  setKeepAlive() {
+    return this
+  }
+  ref() {
+    return this
+  }
+  unref() {
+    return this
+  }
+  address() {
+    return { address: this.localAddress, family: 'IPv4', port: this.localPort }
+  }
+  resetAndDestroy() {
+    return this.destroy()
+  }
+}
+
+export class Server extends EventEmitter {
+  constructor(options, listener) {
+    super()
+    if (typeof options === 'function') listener = options
+    if (listener !== undefined) this.on('connection', listener)
+    this.listening = false
+    this._port = null
+    this._host = '::'
+    this._connections = new Set()
+  }
+  listen(...args) {
+    let port = 0
+    let host
+    let callback
+    for (const a of args) {
+      if (typeof a === 'function') callback = a
+      else if (typeof a === 'number' || (typeof a === 'string' && /^\d+$/.test(a))) port = Number(a)
+      else if (typeof a === 'string') host = a
+      else if (a !== null && typeof a === 'object') {
+        if (a.port !== undefined) port = Number(a.port)
+        if (a.host !== undefined) host = a.host
+      }
+    }
+    if (callback !== undefined) this.once('listening', callback)
+    try {
+      this._port = listen(this, port)
+    } catch (error) {
+      tickLater(() => this.emit('error', error))
+      return this
+    }
+    this._host = host === undefined ? '::' : host
+    this.listening = true
+    tickLater(() => this.emit('listening'))
+    return this
+  }
+  address() {
+    if (!this.listening) return null
+    const v4 = this._host === '127.0.0.1' || this._host === '0.0.0.0' || this._host === 'localhost'
+    return { address: this._host === 'localhost' ? '127.0.0.1' : this._host, family: v4 ? 'IPv4' : 'IPv6', port: this._port }
+  }
+  close(callback) {
+    if (!this.listening) {
+      const error = new Error('Server is not running.')
+      error.code = 'ERR_SERVER_NOT_RUNNING'
+      if (callback) tickLater(() => callback(error))
+      return this
+    }
+    unlisten(this._port)
+    this.listening = false
+    if (callback) this.once('close', callback)
+    this._maybeClosed()
+    return this
+  }
+  _maybeClosed() {
+    if (!this.listening && this._connections.size === 0 && !this._closeEmitted) {
+      this._closeEmitted = true
+      tickLater(() => this.emit('close'))
+    }
+  }
+  getConnections(callback) {
+    callback(null, this._connections.size)
+  }
+  ref() {
+    return this
+  }
+  unref() {
+    return this
+  }
+  // A client connected: the server's end of the socket.
+  _accept(clientSocket) {
+    const serverSocket = new Socket()
+    serverSocket.peer = clientSocket
+    clientSocket.peer = serverSocket
+    serverSocket.localPort = this._port
+    this._connections.add(serverSocket)
+    serverSocket.on('close', () => {
+      this._connections.delete(serverSocket)
+      this._maybeClosed()
+    })
+    this.emit('connection', serverSocket)
+    return serverSocket
+  }
+}
+
+export function createServer(options, listener) {
+  return new Server(options, listener)
+}
+
+export function connect(...args) {
+  let port
+  let host = 'localhost'
+  let callback
+  for (const a of args) {
+    if (typeof a === 'function') callback = a
+    else if (typeof a === 'number') port = a
+    else if (typeof a === 'string') {
+      if (port === undefined && /^\d+$/.test(a)) port = Number(a)
+      else host = a
+    } else if (a !== null && typeof a === 'object') {
+      if (a.port !== undefined) port = Number(a.port)
+      if (a.host !== undefined) host = a.host
+    }
+  }
+  const socket = new Socket()
+  socket.connecting = true
+  socket.remotePort = port
+  if (callback !== undefined) socket.once('connect', callback)
+  io(() => {
+    const server = lookup(port)
+    socket.connecting = false
+    if (server === undefined || !(server instanceof Server)) {
+      socket.destroy(refused(port, host === 'localhost' ? '::1' : host))
+      return
+    }
+    server._accept(socket)
+    socket.emit('connect')
+    socket.emit('ready')
+  })
+  return socket
+}
+
+export const createConnection = connect
+
+// Address parsing and BlockList are the Lean models' (JsLean.Node).
+export const isIP = (input) => model.isIP(input)
+export const isIPv4 = (input) => model.isIPv4(input)
+export const isIPv6 = (input) => model.isIPv6(input)
+export const BlockList = model.BlockList
+
+export default { Server, Socket, createServer, connect, createConnection, isIP, isIPv4, isIPv6, BlockList }

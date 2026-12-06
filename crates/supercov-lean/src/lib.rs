@@ -656,7 +656,12 @@ impl<'s> Ctx<'s> {
                 "undefined" => "(pure Val.undef)".into(),
                 "NaN" => "(pure (Val.num (0.0/0.0)))".into(),
                 "Infinity" => "(pure (Val.num (1.0/0.0)))".into(),
-                _ => format!("(pure (Val.ext {}))", lean_str(&format!("global:{name}"))),
+                // Resolved on read: a global the platform shims define (`process`), else an
+                // untranslated value.
+                _ => format!(
+                    "(resolveExt (Val.ext {}))",
+                    lean_str(&format!("global:{name}"))
+                ),
             },
         })
     }
@@ -834,7 +839,7 @@ impl<'s> Ctx<'s> {
                     UnaryOperator::UnaryPlus => format!("(do pure (Val.num (← toNum (← {a}))))"),
                     UnaryOperator::Typeof => match &u.argument {
                         Expression::Identifier(id) if self.lookup(&id.name).is_none() => {
-                            format!("(typeOfGlobal {})", lean_str(&id.name))
+                            format!("(typeOfGlobalP {})", lean_str(&id.name))
                         }
                         _ => format!("(do typeOfP (← {a}))"),
                     },
@@ -2382,6 +2387,21 @@ impl<'s> Ctx<'s> {
             Statement::VariableDeclaration(v) => {
                 let mutable = v.kind != VariableDeclarationKind::Const;
                 for d in &v.declarations {
+                    // A captured `let`/`const` is in scope (in its dead zone) while its own
+                    // initialiser runs: `const t = setInterval(() => clearInterval(t), 10)`.
+                    if let (BindingPattern::BindingIdentifier(id), Some(_)) = (&d.id, &d.init) {
+                        let n = id.name.to_string();
+                        let depth = self.frames.len();
+                        let f = self.frames.last().ok_or("frame")?;
+                        let scope_depth = f.scope.len();
+                        if f.info.cells.contains(&n)
+                            && !f.scope.last().is_some_and(|m| m.contains_key(&n))
+                        {
+                            self.declare(&n);
+                            let _ = writeln!(out, "{ind}let {} ← cellNewTDZ", ident(&n));
+                            self.precreated.insert((depth, scope_depth, n));
+                        }
+                    }
                     let val = match &d.init {
                         Some(e) => format!("(← {})", self.expr(e)?),
                         None => "Val.undef".into(),
@@ -3565,11 +3585,14 @@ enum Res {
 struct Linker<'a> {
     mods: &'a [LinkInput],
     index: HashMap<String, usize>,
+    /// Bare specifiers bound to input modules (`node:events` to a platform shim).
+    aliases: HashMap<String, usize>,
 }
 
 impl Linker<'_> {
     fn target(&self, m: usize, spec: &str) -> Option<usize> {
         resolve_specifier(&self.mods[m].path, spec, &self.index)
+            .or_else(|| self.aliases.get(spec).copied())
     }
 
     /// The slot after a module's own and import slots: its namespace object's cell.
@@ -3671,12 +3694,37 @@ impl Linker<'_> {
 /// untranslated value. Closures hold program-wide function ids (`base + fid`), and one dispatch
 /// over all modules spends one unit of fuel per call.
 pub fn link_program(ns: &str, import_prefix: &str, mods: &[LinkInput]) -> LinkedProgram {
+    link_program_aliased(ns, import_prefix, mods, &[])
+}
+
+/// `link_program` with bare specifiers bound to input modules: `(specifier, module path)`, as
+/// `("node:events", "shims/node/events.mjs")`. A `node:` specifier also binds its bare form
+/// (`events`), as Node resolves both to the same built-in.
+pub fn link_program_aliased(
+    ns: &str,
+    import_prefix: &str,
+    mods: &[LinkInput],
+    aliases: &[(String, String)],
+) -> LinkedProgram {
     let index: HashMap<String, usize> = mods
         .iter()
         .enumerate()
         .map(|(i, m)| (m.path.clone(), i))
         .collect();
-    let lk = Linker { mods, index };
+    let mut bound = HashMap::new();
+    for (spec, path) in aliases {
+        if let Some(&k) = index.get(path) {
+            bound.insert(spec.clone(), k);
+            if let Some(bare) = spec.strip_prefix("node:") {
+                bound.insert(bare.to_string(), k);
+            }
+        }
+    }
+    let lk = Linker {
+        mods,
+        index,
+        aliases: bound,
+    };
     let mut bases = vec![];
     let mut next = 0;
     for m in mods {

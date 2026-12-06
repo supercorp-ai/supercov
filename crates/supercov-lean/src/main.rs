@@ -95,6 +95,8 @@ fn main() {
     let mut files = vec![];
     // Link the modules into one program (imports bound across them) as Generated/Program.lean.
     let mut link = false;
+    // `--alias <specifier>=<path>`: bind a bare specifier to an input module (a platform shim).
+    let mut aliases: Vec<(String, String)> = vec![];
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -109,6 +111,12 @@ fn main() {
             "--link" => {
                 link = true;
                 i += 1;
+            }
+            "--alias" => {
+                let a = args[i + 1].clone();
+                let (spec, path) = a.split_once('=').expect("--alias <specifier>=<path>");
+                aliases.push((spec.to_string(), path.to_string()));
+                i += 2;
             }
             f => {
                 files.push(f.to_string());
@@ -178,7 +186,7 @@ fn main() {
         );
     }
     if link {
-        let program = supercov_lean::link_program("Program", "Generated", &inputs);
+        let program = supercov_lean::link_program_aliased("Program", "Generated", &inputs, &aliases);
         std::fs::write(gen_dir.join("Program.lean"), &program.lean).expect("write program");
         modules.push("Program".to_string());
         eprintln!(

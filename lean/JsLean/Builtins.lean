@@ -150,6 +150,9 @@ def iterate (v : Val) : JS (Array Val) := do
     | .array => return arrayElems o
     | .set es => return es
     | .map es => es.mapM fun (k, x) => newArray #[k, x]
+    -- a platform Buffer or Uint8Array: its bytes, as numbers
+    | .native "host:Buffer" #[.str s] | .native "host:Uint8Array" #[.str s] =>
+      return s.map (fun u => .num u.toNat.toFloat)
     | _ => typeError "not iterable"
   | _ => typeError "not iterable"
 
@@ -282,6 +285,8 @@ def callVal (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
     match (← load a).kind with
     | .native "thenFinally" #[onFinally] => finallyStep d onFinally (arg args 0) false
     | .native "catchFinally" #[onFinally] => finallyStep d onFinally (arg args 0) true
+    -- `Function.prototype.bind`'s result: target, `this`, bound arguments.
+    | .native "bound" data => callVal0 d (data[0]?.getD .undef) (data[1]?.getD .undef) (data.extract 2 data.size ++ args)
     | _ => callVal0 d f this args
   | .ext name =>
     if name.startsWith "global:" then
@@ -447,6 +452,34 @@ def arrMethod (d : Dispatch) (a : Ref) (o : Obj) (m : String) (args : Array Val)
   | "pop" => if xs.isEmpty then return .undef else do setElems a o xs.pop; return xs.back!
   | "shift" => if xs.isEmpty then return .undef else do setElems a o (xs.extract 1 xs.size); return xs[0]!
   | "unshift" => setElems a o (args ++ xs); return .num (xs.size + args.size).toFloat
+  | "sort" | "toSorted" =>
+    -- Stable (insertion sort); `undefined` last; without a comparator, by string code units.
+    let before (x y : Val) : JS Bool := do
+      match x, y with
+      | .undef, _ => return false
+      | _, .undef => return true
+      | _, _ =>
+        if a0 matches .undef then return (← toStr x) < (← toStr y)
+        let r ← toNum (← callVal d a0 .undef #[x, y])
+        return r < 0
+    let mut out : Array Val := #[]
+    for x in xs do
+      let mut i := out.size
+      for _ in [0:out.size] do
+        if i == 0 then break
+        if ← before x out[i - 1]! then i := i - 1 else break
+      out := out.insertIdx! i x
+    if m == "sort" then
+      setElems a o out
+      return .ref a
+    newArray out
+  | "splice" =>
+    let st ← if a0 matches .undef then pure 0 else do pure (clampIdx (← toNum a0) xs.size)
+    let n ← if args.size < 2 then pure (xs.size - st) else do
+      let c ← toNum a1
+      pure (if c.isNaN || c < 0 then 0 else min (xs.size - st) c.floor.toUInt64.toNat)
+    setElems a o (xs.extract 0 st ++ args.extract 2 args.size ++ xs.extract (st + n) xs.size)
+    newArray (xs.extract st (st + n))
   | "slice" =>
     let st ← if a0 matches .undef then pure (0) else do pure (clampIdx (← toNum a0) xs.size)
     let en ← if a1 matches .undef then pure (xs.size) else do pure (clampIdx (← toNum a1) xs.size)
@@ -590,6 +623,16 @@ def callMethodBase (d : Dispatch) (recv : Val) (m : String) (args : Array Val) :
       | .closure .. | .native .. | .classCtor .. =>
         match m with
         | "call" => callVal d recv (arg args 0) (args.extract 1 args.size)
+        | "apply" =>
+          let xs ← match arg args 1 with
+            | .undef | .null => pure #[]
+            | .ref b => do
+              let o ← load b
+              if o.kind matches .array then pure (arrayElems o) else unsup "apply with an array-like"
+            | _ => typeError "CreateListFromArrayLike called on non-object"
+          callVal d recv (arg args 0) xs
+        | "bind" =>
+          return .ref (← alloc { kind := .native "bound" (#[recv, arg args 0] ++ args.extract 1 args.size), props := #[] })
         | _ => unsup s!"Function.prototype.{m}"
       | _ => if protoNames.contains m then unsup s!"Object.prototype.{m}" else typeError s!"{m} is not a function"
   | .ext n => callVal d (.ext (n ++ "." ++ m)) recv args

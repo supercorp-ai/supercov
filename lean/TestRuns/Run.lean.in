@@ -1,0 +1,45 @@
+
+open Lean JsLean in
+def resultLine (r : Val) : JS String := do
+  let g (k : String) : JS Val := getProp r (Str.ofString k)
+  let name ← toStr (← g "name")
+  let nesting ← toNum (← g "nesting")
+  let ok := truthy (← g "ok")
+  let err ← g "error"
+  let errJ : Json := match err with | .str s => .str s.toString | _ => .null
+  return (Json.mkObj [("name", .str name.toString), ("nesting", .num (JsonNumber.fromNat nesting.toUInt64.toNat)),
+    ("ok", .bool ok), ("skip", .bool (truthy (← g "skip"))), ("todo", .bool (truthy (← g "todo"))),
+    ("error", errJ)]).compress
+
+open Lean JsLean in
+def main : IO Unit := do
+  let platform := if System.Platform.isOSX then "darwin" else if System.Platform.isWindows then "win32" else "linux"
+  let cwd := (← IO.currentDir).toString
+  let ext : Ext := fun name _ _ h =>
+    let s (x : String) := Val.str (Str.ofString x)
+    match name with
+    | "env:process.platform" => (.ok (s platform), h)
+    | "env:process.cwd()" => (.ok (s cwd), h)
+    | _ => (.error (.unsup s!"untranslated call {name}"), h)
+  let fuel := 1000000
+  let d := Program.progDispatch fuel
+  let started ← IO.monoMsNow
+  let run : JS String := do
+    setSteps 50000000
+    let r ← runLoop d do
+      Program.evaluate fuel ((Program.moduleIndex "GLOBALS").getD 0)
+      Program.evaluate fuel ((Program.moduleIndex "TESTFILE").getD 0)
+      Program.callExport fuel "TESTSHIM" "__runTests" .undef #[]
+    let _ := r
+    let results ← Program.callExport fuel "TESTSHIM" "__results" .undef #[]
+    let n ← toNum (← getProp results (Str.ofString "length"))
+    let mut lines := #[]
+    for i in [0:n.toUInt64.toNat] do
+      lines := lines.push (← resultLine (← getProp results (keyOfNat i)))
+    return "\n".intercalate lines.toList
+  match runJS ext run with
+  | .ok (out, _) => IO.println out
+  | .error (.unsup w) => IO.println s!"OUTSIDE {w}"
+  | .error .fuel => IO.println "FUEL"
+  | .error (.throw e) => IO.println s!"LEAN THREW {repr e}"
+  IO.eprintln s!"lean ms {(← IO.monoMsNow) - started}"

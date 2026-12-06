@@ -142,6 +142,21 @@ inductive Abrupt where
   | fuel
   deriving Inhabited, Repr
 
+/-- A macrotask of the event loop (`Loop.lean`): a timer (`setTimeout`, `setInterval`), an
+immediate (`setImmediate`), or an event the platform shims post (`delay` 0). It runs `fn` with
+`args` at virtual time `due`; ties go by `seq`. A loop with no `refd` task left is done (Node's
+process would exit). -/
+structure Timer where
+  id : Nat
+  due : Nat
+  seq : Nat
+  fn : Val
+  args : Array Val := #[]
+  /-- `setInterval`'s period. -/
+  every : Option Nat := none
+  refd : Bool := true
+  deriving Inhabited, Repr
+
 structure Heap where
   objs : Array Obj := #[]
   /-- The microtask queue (FIFO). -/
@@ -159,6 +174,17 @@ structure Heap where
   evaluated takes one step; at 0 the run stops with `.fuel`. The caller sets it per run
   (`setSteps`); `loopBound` and dispatch fuel only bound the definitions structurally. -/
   steps : Nat := 2000000
+  /-- The event loop's virtual clock, in milliseconds since the run started. -/
+  clock : Nat := 0
+  /-- Pending macrotasks. -/
+  timers : Array Timer := #[]
+  /-- The next timer id and ordering number. -/
+  nextTimer : Nat := 1
+  /-- Globals the platform shims define (`process`, `fetch`, `Date.now`), by dotted name; reads
+  and calls of untranslated globals look here first. -/
+  globals : Array (String × Val) := #[]
+  /-- Exceptions macrotasks threw that nothing caught (Node's `uncaughtException`). -/
+  uncaught : Array Val := #[]
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
@@ -474,7 +500,10 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
       | .error n =>
         if k == Str.ofString "message" then return .str #[]
         else if k == Str.ofString "name" then return .str n
-        else unsup s!"error property {k.toString}"
+        -- `stack` and `Error.prototype`'s methods are not modelled; any other missing
+        -- property (`code`, `cause`) is absent.
+        else if ["stack", "toString", "constructor"].contains k.toString then unsup s!"error property {k.toString}"
+        else return .undef
       | .native n _ =>
         if n.startsWith "host:" then unsup s!"property {k.toString} of a platform object"
         else if fnProtoNames.contains k.toString || k == Str.ofString "prototype" then unsup s!"function property {k.toString}"
