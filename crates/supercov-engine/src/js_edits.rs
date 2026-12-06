@@ -334,3 +334,34 @@ pub(crate) fn number(value: usize) -> String {
         text
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    /// A comment between an operator's operands stays where the author put
+    /// it, without parentheses: the reconciler read it as a changed operator
+    /// and printed the expression again without it.
+    #[test]
+    fn a_comment_between_operands_is_copied_as_written() {
+        let source = "x = a && /* c */ b;\ny = a + // d\n  b;\n";
+        let allocator = Allocator::default();
+        let program = Parser::new(&allocator, source, SourceType::mjs())
+            .parse()
+            .program;
+        let mut edits = Edits::new(Stage::StatementProbe);
+        edits.probe(0, "hit(0);".into(), 0, None);
+        edits.probe(20, "hit(1);".into(), 1, None);
+        let mut plan = Plan::default();
+        plan.list.add(edits);
+        let pieces = lay_out(plan, &program, source).unwrap();
+        let copy = crate::js_reconcile::finish(pieces, program.span, source, &program);
+        assert_eq!(
+            copy.code,
+            " hit(0);x = a && /* c */ b;\n hit(1);y = a + // d\n  b;\n"
+        );
+    }
+}
