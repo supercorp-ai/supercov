@@ -409,6 +409,54 @@ pub(crate) fn print_statement(statement: &Statement<'_>) -> Option<String> {
     Some(text)
 }
 
+/// A list item's range with the comma that separates it from the next
+/// item (and the space after that comma), or from the item before it.
+pub(crate) fn with_separator(source: &str, start: u32, end: u32) -> (u32, u32) {
+    let bytes = source.as_bytes();
+    let mut after = end as usize;
+    while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+        after += 1;
+    }
+    if bytes.get(after) == Some(&b',') {
+        let mut through = after + 1;
+        while bytes.get(through).is_some_and(u8::is_ascii_whitespace) {
+            through += 1;
+        }
+        return (start, through as u32);
+    }
+    let mut before = start as usize;
+    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+        before -= 1;
+    }
+    if before > 0 && bytes[before - 1] == b',' {
+        return (before as u32 - 1, end);
+    }
+    (start, end)
+}
+
+/// A call's type arguments, as the reconciler prints them.
+pub(crate) fn print_type_arguments(arguments: &TSTypeParameterInstantiation<'_>) -> String {
+    printed(|p| arguments.print(p, Context::default()))
+}
+
+/// A string literal of Supercov's, as the reconciler prints it.
+pub(crate) fn print_string(value: &str) -> String {
+    let allocator = Allocator::default();
+    let ast = oxc_ast::AstBuilder::new(&allocator);
+    let literal = ast.string_literal(Span::default(), ast.str(value), None);
+    printed(|p| literal.print(p, Context::default()))
+}
+
+/// An expression of Supercov's with none of the author's nodes in it, as
+/// the reconciler prints it on its own.
+pub(crate) fn print_expression(expression: &Expression<'_>) -> String {
+    let text = printed(|p| expression.print_expr(p, Precedence::Lowest, Context::default()));
+    match expression {
+        Expression::ArrowFunctionExpression(_) => format!("({text})"),
+        _ => text,
+    }
+}
+
 fn printed(print: impl FnOnce(&mut Codegen)) -> String {
     let options = CodegenOptions {
         minify: true,
@@ -911,25 +959,7 @@ impl<'a> Printer<'a, '_> {
     /// A list item's range with the comma that separates it from the next
     /// item (and the space after that comma), or from the item before it.
     fn with_separator(&self, (kind, start, end): NodeKey) -> NodeKey {
-        let bytes = self.source.as_bytes();
-        let mut after = end as usize;
-        while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
-            after += 1;
-        }
-        if bytes.get(after) == Some(&b',') {
-            let mut through = after + 1;
-            while bytes.get(through).is_some_and(u8::is_ascii_whitespace) {
-                through += 1;
-            }
-            return (kind, start, through as u32);
-        }
-        let mut before = start as usize;
-        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
-            before -= 1;
-        }
-        if before > 0 && bytes[before - 1] == b',' {
-            return (kind, before as u32 - 1, end);
-        }
+        let (start, end) = with_separator(self.source, start, end);
         (kind, start, end)
     }
 

@@ -2,13 +2,18 @@
 //! is the author's text with these edits laid in, without a walk of the
 //! transformed program to find what changed.
 //!
-//! An edit sits at an offset of the author's source. At one offset, a `;`
-//! that ends the author's statement before Supercov's comes first, then text
-//! that closes around the author's text before the offset (innermost first),
-//! then text that opens before the author's text after it (outermost first).
-//! Of two edits that open at one offset, the one recorded first, by an
-//! earlier transformer or earlier by the same one, is the outer; of two that
-//! close, the one recorded first is the outer, so it comes last.
+//! An edit sits at an offset of the author's source. At one offset come, in
+//! order: the text that closes around expressions of the author's ending
+//! there (innermost first); the `;` that ends the author's statement before
+//! Supercov's; the text that closes around whole statements (a probe's
+//! block); the text that opens around statements; Supercov's own
+//! statements; the text that opens around expressions (outermost first);
+//! and a replacement of the author's text from there.
+//!
+//! Of two wrappers at one offset, the one around the wider text is outside.
+//! Of two around the same text, the earlier transformer's is outside, but
+//! for a wrapper of what a slot holds (`Edits::wrap` with `slot`), which
+//! goes around whatever an earlier transformer put in the slot.
 
 use crate::js_reconcile::Piece;
 use oxc_ast::AstKind;
@@ -17,7 +22,7 @@ use oxc_span::{GetSpan, Span};
 
 /// Each transformer that records its text, in the order they run: an earlier
 /// one's text is outside a later one's at the same place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Stage {
     /// An anonymous function's value, passed through a helper that keeps
     /// the name an assignment gives it.
@@ -25,44 +30,90 @@ pub(crate) enum Stage {
     /// The runtime's bindings and the registration at the top, and the
     /// `loaded()` call at the end.
     Header,
+    /// A route module's handlers and a server entry's default export,
+    /// wrapped to run in their request's phase: its statements go before
+    /// the probes of the author's statement after them, and its wrappers
+    /// around a whole value outside any other.
+    RouteRequestPhase,
+    /// A `for await` body's block, around the statement probe's block.
+    ResumeLoop,
     /// A function's entry probe, before its first statement's probes.
     FunctionProbe,
     StatementProbe,
     /// A JSX expression's rendered value.
     RenderedExpression,
+    /// A relational or equality comparison's operands, read by the
+    /// mutants' comparison probe.
+    Comparison,
+    /// The mutants' arithmetic, assignment, method and arrow probes.
+    InfectionProbe,
+    /// A module-level literal whose reads the mutants' probes track.
+    ValueRead,
+    /// Where the module's top level resumes after an await.
+    Resume,
+    /// A server's request callbacks, wrapped to run in their request's
+    /// phase.
+    RequestPhase,
+    /// The `loaded()` call at the end, after any statement of Supercov's
+    /// there.
+    Trailer,
 }
 
-/// Where at its offset an edit goes.
+/// Where at its offset an edit goes, in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Side {
+enum Group {
+    /// Text that closes around an expression of the author's ending here.
+    CloseExpression,
     /// The `;` an author's statement without one needs before Supercov's.
     Terminate,
-    /// Text that closes around the author's text that ends here.
-    Close,
-    /// Text that opens before the author's text that starts here.
-    Open,
+    /// Text that closes around a statement of the author's.
+    CloseStatement,
+    /// Text that opens around a statement of the author's.
+    OpenStatement,
+    /// Supercov's statements of its own.
+    Statement,
+    /// Text that opens around an expression of the author's starting here.
+    OpenExpression,
+    /// Supercov's text in place of the author's from here to `end`, after
+    /// what opens here (a statement's probes before the `export` a wrapper
+    /// takes off it).
+    Replace,
 }
 
 #[derive(Debug)]
 struct Edit {
     at: u32,
-    side: Side,
+    group: Group,
     stage: Stage,
+    /// The order between edits of one group at one offset, from the stage:
+    /// a slot's wrapper is moved outside the earlier wrappers it holds.
+    rank: i64,
     sequence: u32,
     piece: Piece,
     /// The statement point a probe is for: the merge of adjacent probes may
     /// drop it, and with it the `;` it needed before it.
     place: Option<usize>,
+    /// Where the author's text a replacement stands for ends.
+    end: u32,
+    /// The other end of the text a wrapper is around.
+    extent: u32,
+    /// A wrapper of what a slot holds.
+    slot: bool,
+    /// A wrapper's opening and closing share it.
+    pair: Option<(Stage, u32)>,
 }
 
 impl Edit {
     /// The order at one offset: an outer edit's opening first, its closing
     /// last.
-    fn order(&self) -> (u32, Side, i64, i64) {
-        let (stage, sequence) = (self.stage as i64, i64::from(self.sequence));
-        match self.side {
-            Side::Close => (self.at, self.side, -stage, -sequence),
-            _ => (self.at, self.side, stage, sequence),
+    fn order(&self) -> (u32, Group, i64, i64, i64) {
+        let (rank, sequence) = (self.rank, i64::from(self.sequence));
+        let extent = -i64::from(self.extent);
+        match self.group {
+            Group::CloseExpression | Group::CloseStatement => {
+                (self.at, self.group, extent, -rank, -sequence)
+            }
+            _ => (self.at, self.group, extent, rank, sequence),
         }
     }
 }
@@ -72,6 +123,7 @@ impl Edit {
 pub(crate) struct Edits {
     stage: Stage,
     items: Vec<Edit>,
+    pairs: u32,
     /// Why some of the transformer's change has no edit: the copy is then
     /// the reconciler's.
     unrecorded: Option<&'static str>,
@@ -82,7 +134,18 @@ impl Edits {
         Self {
             stage,
             items: Vec::new(),
+            pairs: 0,
             unrecorded: None,
+        }
+    }
+
+    /// Each of the texts recorded, rewritten by `rewrite`: a name the
+    /// transformer gives only after its walk.
+    pub(crate) fn rewrite(&mut self, mut rewrite: impl FnMut(&mut String)) {
+        for edit in &mut self.items {
+            if let Piece::Inserted(text) | Piece::Statement(text) = &mut edit.piece {
+                rewrite(text);
+            }
         }
     }
 
@@ -91,25 +154,27 @@ impl Edits {
         self.unrecorded.get_or_insert(why);
     }
 
-    fn push(&mut self, at: u32, side: Side, piece: Piece) {
-        self.push_for(at, side, piece, None);
-    }
-
-    fn push_for(&mut self, at: u32, side: Side, piece: Piece, place: Option<usize>) {
+    fn push(&mut self, at: u32, group: Group, piece: Piece) -> &mut Edit {
         let sequence = self.items.len() as u32;
         self.items.push(Edit {
             at,
-            side,
+            group,
             stage: self.stage,
+            rank: self.stage as i64 * 1024,
             sequence,
             piece,
-            place,
+            place: None,
+            end: at,
+            extent: 0,
+            slot: false,
+            pair: None,
         });
+        self.items.last_mut().expect("just pushed")
     }
 
     /// Supercov's statement before the author's text that starts at `at`.
     pub(crate) fn statement(&mut self, at: u32, text: String) {
-        self.push(at, Side::Open, Piece::Statement(text));
+        self.push(at, Group::Statement, Piece::Statement(text));
     }
 
     /// A statement point's probe before the author's text that starts at
@@ -117,30 +182,92 @@ impl Edits {
     /// before it.
     pub(crate) fn probe(&mut self, at: u32, text: String, place: usize, after: Option<u32>) {
         if let Some(end) = after {
-            self.push_for(
-                end,
-                Side::Terminate,
-                Piece::Inserted(";".into()),
-                Some(place),
-            );
+            self.push(end, Group::Terminate, Piece::Inserted(";".into()))
+                .place = Some(place);
         }
-        self.push_for(at, Side::Open, Piece::Statement(text), Some(place));
+        self.push(at, Group::Statement, Piece::Statement(text)).place = Some(place);
     }
 
-    /// Supercov's text before the author's text that starts at `at`.
-    pub(crate) fn open(&mut self, at: u32, text: &str) {
-        self.push(at, Side::Open, Piece::Inserted(text.into()));
+    /// Supercov's text around the author's expression from `start` to
+    /// `end`. A `slot` wrapper wraps whatever is in the expression's place,
+    /// an earlier transformer's wrapper of the same text included; another
+    /// wraps the author's node itself, inside such wrappers.
+    pub(crate) fn wrap(&mut self, start: u32, end: u32, open: &str, close: &str, slot: bool) {
+        self.pair(
+            start,
+            end,
+            (Group::OpenExpression, open),
+            (Group::CloseExpression, close),
+            slot,
+        );
     }
 
-    /// Supercov's text after the author's text that ends at `at`.
-    pub(crate) fn close(&mut self, at: u32, text: &str) {
-        self.push(at, Side::Close, Piece::Inserted(text.into()));
+    /// Supercov's text before the author's expression that starts at `at`
+    /// and ends at `extent`, as part of a statement it puts around it (an
+    /// arrow body's `return`), not a wrapper of what is there.
+    pub(crate) fn open_expression(&mut self, at: u32, extent: u32, text: &str) {
+        self.push(at, Group::OpenExpression, Piece::Inserted(text.into()))
+            .extent = extent;
+    }
+
+    /// The closing counterpart of `open_expression`, after the author's
+    /// expression that ends at `at` and starts at `extent`.
+    pub(crate) fn close_expression(&mut self, at: u32, extent: u32, text: &str) {
+        self.push(at, Group::CloseExpression, Piece::Inserted(text.into()))
+            .extent = extent;
+    }
+
+    /// Supercov's text before the author's statement that starts at `at`
+    /// and ends at `extent`, opening a block whose closing another edit
+    /// puts.
+    pub(crate) fn open_statement(&mut self, at: u32, extent: u32, text: &str) {
+        self.push(at, Group::OpenStatement, Piece::Inserted(text.into()))
+            .extent = extent;
+    }
+
+    /// The closing of `open_statement`'s block, after the author's
+    /// statement that ends at `at` and starts at `extent`.
+    pub(crate) fn close_statement(&mut self, at: u32, extent: u32, text: &str) {
+        self.push(at, Group::CloseStatement, Piece::Inserted(text.into()))
+            .extent = extent;
+    }
+
+    fn pair(
+        &mut self,
+        start: u32,
+        end: u32,
+        (open_group, open): (Group, &str),
+        (close_group, close): (Group, &str),
+        slot: bool,
+    ) {
+        let pair = Some((self.stage, self.pairs));
+        self.pairs += 1;
+        for (at, extent, group, text) in [
+            (start, end, open_group, open),
+            (end, start, close_group, close),
+        ] {
+            if text.is_empty() {
+                continue;
+            }
+            let edit = self.push(at, group, Piece::Inserted(text.into()));
+            edit.extent = extent;
+            edit.slot = slot;
+            edit.pair = pair;
+        }
+    }
+
+    /// Supercov's text in place of the author's between `start` and `end`
+    /// (an operator a probe's call takes the place of, an `export` a
+    /// wrapper takes over), or none.
+    pub(crate) fn replace(&mut self, start: u32, end: u32, text: &str) {
+        self.push(start, Group::Replace, Piece::Inserted(text.into()))
+            .end = end;
     }
 
     /// The `;` the author's statement ending at `at` leaves out, before
     /// Supercov's statement after it. Once at each place, whoever asks.
     pub(crate) fn terminate(&mut self, at: u32) {
-        self.push(at, Side::Terminate, Piece::Inserted(";".into()));
+        self.push(at, Group::Terminate, Piece::Inserted(";".into()));
     }
 }
 
@@ -164,36 +291,240 @@ impl EditList {
         self.unrecorded.get_or_insert(why);
     }
 
+    /// A slot's wrapper goes outside the earlier transformers' wrappers of
+    /// the same text: its rank is moved below theirs, its closing's with it.
+    fn rank_slots(&mut self) {
+        if !self.items.iter().any(|edit| edit.slot) {
+            return;
+        }
+        let mut opens = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, edit)| edit.group == Group::OpenExpression && edit.pair.is_some())
+            .map(|(index, edit)| (edit.at, edit.extent, edit.stage, edit.sequence, index))
+            .collect::<Vec<_>>();
+        opens.sort_unstable();
+        let mut moved = rustc_hash::FxHashMap::default();
+        for run in opens.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            for (position, &(.., index)) in run.iter().enumerate() {
+                if !self.items[index].slot {
+                    continue;
+                }
+                let stage = self.items[index].stage;
+                let outer = run[..position]
+                    .iter()
+                    .filter(|(.., earlier)| self.items[*earlier].stage < stage)
+                    .map(|(.., earlier)| self.items[*earlier].rank)
+                    .min();
+                if let Some(rank) = outer {
+                    self.items[index].rank = rank - 1;
+                    moved.insert(self.items[index].pair, rank - 1);
+                }
+            }
+        }
+        for edit in &mut self.items {
+            if edit.group == Group::CloseExpression
+                && let Some(rank) = moved.get(&edit.pair)
+            {
+                edit.rank = *rank;
+            }
+        }
+    }
+
     /// The program's text between `start` and `end` with the edits laid in,
     /// but for the probes of the places in `dropped` (sorted).
-    fn lay_out(mut self, start: u32, end: u32, dropped: &[usize]) -> Vec<Piece> {
+    fn lay_out(
+        mut self,
+        start: u32,
+        end: u32,
+        dropped: &[usize],
+    ) -> Result<Vec<Piece>, &'static str> {
         if !dropped.is_empty() {
             self.items.retain(|edit| {
                 edit.place
                     .is_none_or(|place| dropped.binary_search(&place).is_err())
             });
         }
+        self.rank_slots();
         self.items.sort_by_key(Edit::order);
         let mut pieces = Vec::with_capacity(self.items.len() * 2 + 1);
         let mut cursor = start;
         let mut terminated = None;
+        let mut replaced: Option<(u32, u32)> = None;
         for edit in self.items {
-            if edit.side == Side::Terminate {
-                if terminated == Some(edit.at) {
-                    continue;
+            match edit.group {
+                Group::Terminate => {
+                    if terminated == Some(edit.at) {
+                        continue;
+                    }
+                    terminated = Some(edit.at);
                 }
-                terminated = Some(edit.at);
+                // Two transformers reprint one list of the author's alike.
+                Group::Replace if replaced == Some((edit.at, edit.end)) => continue,
+                _ => {}
+            }
+            if edit.at < cursor {
+                return Err("an edit inside the author's text another replaced");
             }
             if edit.at > cursor {
                 pieces.push(Piece::Source(cursor, edit.at));
                 cursor = edit.at;
+            }
+            if edit.group == Group::Replace {
+                cursor = edit.end;
+                replaced = Some((edit.at, edit.end));
+                if matches!(&edit.piece, Piece::Inserted(text) if text.is_empty()) {
+                    continue;
+                }
             }
             pieces.push(edit.piece);
         }
         if cursor < end {
             pieces.push(Piece::Source(cursor, end));
         }
-        pieces
+        Ok(pieces)
+    }
+}
+
+/// Whether the reconciler prints the author's expression as an operand
+/// without parentheses of its own (`Printer::expression`).
+fn tight(expression: &Expression<'_>) -> bool {
+    matches!(
+        expression,
+        Expression::Identifier(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::TemplateLiteral(_)
+            | Expression::ThisExpression(_)
+            | Expression::ParenthesizedExpression(_)
+            | Expression::CallExpression(_)
+            | Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::PrivateFieldExpression(_)
+            | Expression::ArrayExpression(_)
+            | Expression::Super(_)
+    )
+}
+
+/// The reconciler prints an author's call, `new` or array afresh once
+/// Supercov takes one of its items' places (the item is then not the
+/// author's): `,` between the items, the author's space and comments
+/// between them gone. These edits make the author's text that print.
+impl Edits {
+    /// A callee or `new`'s class the reconciler parenthesizes.
+    fn operand(&mut self, expression: &Expression<'_>) {
+        if !tight(expression) {
+            let span = expression.span();
+            self.wrap(span.start, span.end, "(", ")", false);
+        }
+    }
+
+    /// The items, from the `,` between the first and the second on, and
+    /// the `...` of a spread; where the first starts and the last ends.
+    fn items<'i>(
+        &mut self,
+        items: impl Iterator<Item = (Span, Option<Span>)>,
+    ) -> Option<(u32, u32)> {
+        let mut range: Option<(u32, u32)> = None;
+        for (item, spread) in items {
+            if let Some((_, end)) = range {
+                self.replace(end, item.start, ",");
+            }
+            if let Some(argument) = spread {
+                self.replace(item.start, argument.start, "...");
+            }
+            range = Some((range.map_or(item.start, |(start, _)| start), item.end));
+        }
+        range
+    }
+
+    pub(crate) fn reprint_call(&mut self, call: &CallExpression<'_>, source: &str) {
+        let Some((first, last)) = self.items(call.arguments.iter().map(argument_spans)) else {
+            return;
+        };
+        self.operand(&call.callee);
+        let callee = call.callee.span().end;
+        let open = if call.optional { "?.(" } else { "(" };
+        let types = call
+            .type_arguments
+            .as_ref()
+            .map(|arguments| crate::js_reconcile::print_type_arguments(arguments));
+        let rest = &source[callee as usize..call.span.end as usize];
+        let own = (types.is_none() && rest.trim_start().starts_with(open))
+            .then(|| callee + (rest.len() - rest.trim_start().len()) as u32);
+        match own {
+            Some(at) => {
+                if at > callee {
+                    self.replace(callee, at, "");
+                }
+                let after = at + open.len() as u32;
+                if first > after {
+                    self.replace(after, first, "");
+                }
+                let end = call.span.end;
+                if source.as_bytes().get(end as usize - 1) == Some(&b')') {
+                    if end - 1 > last {
+                        self.replace(last, end - 1, "");
+                    }
+                } else {
+                    self.replace(last, end, ")");
+                }
+            }
+            None => {
+                self.replace(callee, first, &format!("{}{open}", types.unwrap_or_default()));
+                self.replace(last, call.span.end, ")");
+            }
+        }
+    }
+
+    pub(crate) fn reprint_new(&mut self, new: &NewExpression<'_>) {
+        let Some((first, last)) = self.items(new.arguments.iter().map(argument_spans)) else {
+            return;
+        };
+        let callee = new.callee.span();
+        self.replace(new.span.start, callee.start, "new ");
+        self.operand(&new.callee);
+        self.replace(callee.end, first, "(");
+        self.replace(last, new.span.end, ")");
+    }
+
+    pub(crate) fn reprint_array(&mut self, array: &ArrayExpression<'_>) {
+        let count = array.elements.len();
+        let mut previous: Option<(usize, u32)> = None;
+        for (index, element) in array.elements.iter().enumerate() {
+            let (span, spread) = match element {
+                ArrayExpressionElement::Elision(_) => continue,
+                ArrayExpressionElement::SpreadElement(spread) => {
+                    (spread.span, Some(spread.argument.span()))
+                }
+                element => (element.to_expression().span(), None),
+            };
+            let (from, text) = match previous {
+                None => (array.span.start, format!("[{}", ",".repeat(index))),
+                Some((before, end)) => (end, ",".repeat(index - before)),
+            };
+            self.replace(from, span.start, &text);
+            if let Some(argument) = spread {
+                self.replace(span.start, argument.start, "...");
+            }
+            previous = Some((index, span.end));
+        }
+        if let Some((last, end)) = previous {
+            let trailing = count - 1 - last + usize::from(last + 1 < count);
+            self.replace(end, array.span.end, &format!("{}]", ",".repeat(trailing)));
+        }
+    }
+}
+
+fn argument_spans(argument: &Argument<'_>) -> (Span, Option<Span>) {
+    match argument {
+        Argument::SpreadElement(spread) => (spread.span, Some(spread.argument.span())),
+        argument => (argument.to_expression().span(), None),
     }
 }
 
@@ -301,21 +632,37 @@ pub(crate) fn lay_out(
                 if unterminated(author, source) {
                     header.terminate(author.span().end);
                 }
-                author.span().end
+                // After the program's last text, a comment after its last
+                // statement included.
+                program.span.end
             }
             None => top,
         };
-        header.statement(
+        let mut trailer = Edits::new(Stage::Trailer);
+        trailer.statement(
             at,
             crate::js_reconcile::print_statement(last)
                 .ok_or("a trailer the printer does not know")?,
         );
+        plan.list.add(trailer);
     }
     plan.list.add(header);
     plan.dropped.sort_unstable();
-    Ok(plan
-        .list
-        .lay_out(program.span.start, program.span.end, &plan.dropped))
+    plan.list
+        .lay_out(program.span.start, program.span.end, &plan.dropped)
+}
+
+/// A string as the minifying code generator prints it: in backticks, where
+/// nothing in it needs escaping or another quote.
+pub(crate) fn string(value: &str) -> String {
+    if value
+        .bytes()
+        .all(|byte| (0x20..0x7f).contains(&byte) && !b"`\\$'\"".contains(&byte))
+    {
+        format!("`{value}`")
+    } else {
+        crate::js_reconcile::print_string(value)
+    }
 }
 
 /// A whole number as the minifying code generator prints it: `1e3` for

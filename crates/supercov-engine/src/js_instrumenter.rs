@@ -713,6 +713,11 @@ fn generate_output(
                                         program.source_type,
                                     )
                             });
+                    if let Some(full) = std::env::var_os("SUPERCOV_EDITS_CHECK_FULL") {
+                        let line = format!("{}\t{:?}\t{:?}\n", file, edited.pieces, reconciled.pieces);
+                        let _ = std::fs::OpenOptions::new().create(true).append(true).open(full)
+                            .and_then(|mut out| std::io::Write::write_all(&mut out, line.as_bytes()));
+                    }
                     format!(
                         "{}\t{at}\tedits {}\treconciler {}",
                         if same_program { "program" } else { "differ" },
@@ -3840,6 +3845,39 @@ struct ComparisonTransformer<'a, 'b> {
     /// Each comparison wrapped, with its site: the mutants' `compare` links.
     /// Two comparisons can share a site (`a < b < c`), which the span tells.
     placed: Vec<(Span, String)>,
+    edits: crate::js_edits::Edits,
+}
+
+impl ComparisonTransformer<'_, '_> {
+    /// The probe's code for a comparison it records: the relation, or 4 for
+    /// an equality whose own value is recorded.
+    fn code_of(&self, binary: &oxc_ast::ast::BinaryExpression<'_>) -> Option<u32> {
+        // Every relational comparison here is the source's: no pass
+        // generates one (they generate `+`, `*`, `===`, `&`, `|` and `^`),
+        // and a generated equality's empty span is no equality site.
+        Some(match binary.operator {
+            BinaryOperator::LessThan => 0,
+            BinaryOperator::LessEqualThan => 1,
+            BinaryOperator::GreaterThan => 2,
+            BinaryOperator::GreaterEqualThan => 3,
+            BinaryOperator::StrictEquality
+            | BinaryOperator::StrictInequality
+            | BinaryOperator::Equality
+            | BinaryOperator::Inequality
+                if self.equality_sites.contains(&span_key(binary.span)) =>
+            {
+                4
+            }
+            _ => return None,
+        })
+    }
+
+    fn code(&self, expression: &Expression<'_>) -> Option<u32> {
+        match expression {
+            Expression::BinaryExpression(binary) => self.code_of(binary),
+            _ => None,
+        }
+    }
 }
 
 impl<'a> VisitMut<'a> for ComparisonTransformer<'a, '_> {
@@ -3864,30 +3902,50 @@ impl<'a> VisitMut<'a> for ComparisonTransformer<'a, '_> {
     }
 
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+        let mut edits = std::mem::replace(
+            &mut self.edits,
+            crate::js_edits::Edits::new(crate::js_edits::Stage::Comparison),
+        );
+        // A relation's node is gone, its operands the call's; an
+        // equality stays whole, inside it.
+        reprint_lists(&mut edits, self.source, expression, |item| {
+            self.code(item).is_some_and(|code| code < 4)
+        });
+        self.edits = edits;
+        // Recorded before the walk: a comparison's call opens where its
+        // left operand does, outside any comparison that operand is.
+        let site = self.code(expression).map(|code| {
+            let Expression::BinaryExpression(binary) = &*expression else {
+                unreachable!("only a binary expression has a code");
+            };
+            let (line, column) = line_and_utf16_column(self.source, binary.span.start as usize);
+            let site = format!("{}:{}:{}", self.file, line, column);
+            let compare_v2 = self.helpers.name("compareV2");
+            let open = format!("{compare_v2}({},", crate::js_edits::string(&site));
+            if code == 4 {
+                self.edits
+                    .wrap(binary.span.start, binary.span.end, &open, ",0,4)", false);
+            } else {
+                self.edits.wrap(
+                    binary.span.start,
+                    binary.span.end,
+                    &open,
+                    &format!(",{code})"),
+                    false,
+                );
+                self.edits
+                    .replace(binary.left.span().end, binary.right.span().start, ",");
+            }
+            site
+        });
         walk_mut::walk_expression(self, expression);
-        let Expression::BinaryExpression(binary) = expression else {
+        let Some(site) = site else {
             return;
         };
-        let code = match binary.operator {
-            BinaryOperator::LessThan => 0,
-            BinaryOperator::LessEqualThan => 1,
-            BinaryOperator::GreaterThan => 2,
-            BinaryOperator::GreaterEqualThan => 3,
-            BinaryOperator::StrictEquality
-            | BinaryOperator::StrictInequality
-            | BinaryOperator::Equality
-            | BinaryOperator::Inequality
-                if self.equality_sites.contains(&span_key(binary.span)) =>
-            {
-                4
-            }
-            _ => return,
+        let Expression::BinaryExpression(binary) = expression else {
+            unreachable!("the walk keeps a comparison a comparison");
         };
-        // Every relational comparison here is the source's: no pass
-        // generates one (they generate `+`, `*`, `===`, `&`, `|` and `^`),
-        // and a generated equality's empty span is no equality site.
-        let (line, column) = line_and_utf16_column(self.source, binary.span.start as usize);
-        let site = format!("{}:{}:{}", self.file, line, column);
+        let code = self.code_of(binary).expect("the comparison has its code");
         let span = binary.span;
         self.placed.push((span, site.clone()));
         // An equality's own value is what is recorded: the comparison stays
@@ -4316,6 +4374,15 @@ fn pure_expression(expression: &Expression<'_>) -> bool {
     }
 }
 
+/// Every span in a copy cleared: none of it is the author's text.
+struct SpansCleared;
+
+impl<'a> VisitMut<'a> for SpansCleared {
+    fn visit_span(&mut self, span: &mut Span) {
+        *span = Span::default();
+    }
+}
+
 /// Where the arithmetic, assignment, method and arrow probes go, found on the
 /// source as written (the other passes rewrite bodies with calls of their
 /// own).
@@ -4445,8 +4512,12 @@ impl<'a> Visit<'a> for InfectionSites<'a> {
                     && matches!(method, "some" | "every")
                     && matches!(callback, Expression::ArrowFunctionExpression(arrow) if pure_callback(arrow))
                 {
-                    self.pure_callbacks
-                        .insert(span_key(call.span), callback.clone_in(allocator));
+                    // A copy without the author's spans: Supercov's text,
+                    // which the edits print whole. With them, the copy took
+                    // some of the author's nodes' places in the reconciler.
+                    let mut copy = callback.clone_in(allocator);
+                    SpansCleared.visit_expression(&mut copy);
+                    self.pure_callbacks.insert(span_key(call.span), copy);
                 }
                 self.methods
                     .insert(span_key(call.span), (method.to_string(), arrow));
@@ -4501,6 +4572,63 @@ struct InfectionProbeTransformer<'a, 'b> {
     /// The site of each probe placed, an arrow read by its method's among
     /// them: the mutants' `probe` links.
     placed: Vec<String>,
+    edits: crate::js_edits::Edits,
+    /// Where the source's first `?.` is (see `record`'s method probe).
+    question_dot: Option<usize>,
+}
+
+/// The lists of the author's (a call's arguments, a `new`'s, an array's
+/// elements) one of whose items a pass replaces: the reconciler prints them
+/// afresh, which `replaced` says of an item and these record.
+pub(crate) fn reprint_lists<'a>(
+    edits: &mut crate::js_edits::Edits,
+    source: &str,
+    expression: &Expression<'a>,
+    replaced: impl Fn(&Expression<'a>) -> bool,
+) {
+    let argument = |argument: &Argument<'a>| argument.as_expression().is_some_and(&replaced);
+    // Supercov's own call is printed whole, its items with it.
+    if crate::js_edits::is_supercovs(expression.span()) {
+        return;
+    }
+    match expression {
+        // A probe's call in a comparison's place has the comparison's span
+        // and a callee of Supercov's.
+        Expression::CallExpression(call)
+            if !crate::js_edits::is_supercovs(call.callee.span())
+                && call.arguments.iter().any(argument) =>
+        {
+            edits.reprint_call(call, source);
+        }
+        Expression::NewExpression(new) if new.arguments.iter().any(argument) => {
+            edits.reprint_new(new);
+        }
+        Expression::ArrayExpression(array)
+            if array
+                .elements
+                .iter()
+                .any(|element| element.as_expression().is_some_and(&replaced)) =>
+        {
+            edits.reprint_array(array);
+        }
+        _ => {}
+    }
+}
+
+/// A probe helper's name in recorded text, until the walk has named the
+/// helpers in the order it uses them (`ProbeHelpers`).
+fn helper_mark(export: &'static str) -> String {
+    format!("\u{0}{export}\u{0}")
+}
+
+/// What the infection pass does to an expression, decided before its walk
+/// to record its text, and again after it to make the change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InfectionPlan {
+    Arith(u32),
+    Assign(u32),
+    Method,
+    OptionalMethod,
 }
 
 /// An infection probe's site: the file, the probed expression's span and
@@ -4514,6 +4642,218 @@ pub(crate) fn infection_probe_site(file: &str, source: &str, span: Span, kind: &
 impl<'a> InfectionProbeTransformer<'a, '_> {
     fn site(&self, span: Span, kind: &str) -> String {
         infection_probe_site(self.file, self.source, span, kind)
+    }
+
+    /// What the pass does to `expression`, as its `visit_expression` decides.
+    fn plan(&self, expression: &Expression<'a>) -> Option<InfectionPlan> {
+        match expression {
+            Expression::BinaryExpression(binary) => {
+                let code = match binary.operator {
+                    BinaryOperator::Addition => 0,
+                    BinaryOperator::Subtraction => 1,
+                    BinaryOperator::Multiplication => 2,
+                    BinaryOperator::Division => 3,
+                    BinaryOperator::Remainder => 4,
+                    _ => return None,
+                };
+                let left_operand = match &binary.left {
+                    Expression::BinaryExpression(left) => &left.right,
+                    left => left,
+                };
+                (!(binary.span.is_unspanned()
+                    || Self::string_typed(&binary.right)
+                    || Self::string_typed(left_operand)))
+                .then_some(InfectionPlan::Arith(code))
+            }
+            Expression::AssignmentExpression(assignment) => {
+                let code = match assignment.operator {
+                    AssignmentOperator::Addition => 0,
+                    AssignmentOperator::Subtraction => 1,
+                    AssignmentOperator::Multiplication => 2,
+                    AssignmentOperator::Division => 3,
+                    AssignmentOperator::Remainder => 4,
+                    AssignmentOperator::ShiftLeft => 5,
+                    AssignmentOperator::ShiftRight => 6,
+                    AssignmentOperator::BitwiseAnd => 7,
+                    AssignmentOperator::BitwiseOR => 8,
+                    _ => return None,
+                };
+                (matches!(
+                    assignment.left,
+                    AssignmentTarget::AssignmentTargetIdentifier(_)
+                ) && !(assignment.span.is_unspanned()
+                    || Self::string_typed(&assignment.right)))
+                .then_some(InfectionPlan::Assign(code))
+            }
+            Expression::CallExpression(call) => (matches!(
+                call.callee,
+                Expression::StaticMemberExpression(_)
+            ) && self.sites.methods.contains_key(&span_key(call.span)))
+            .then_some(InfectionPlan::Method),
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::CallExpression(call)
+                    if self
+                        .sites
+                        .optional_methods
+                        .contains_key(&span_key(call.span)) =>
+                {
+                    Some(InfectionPlan::OptionalMethod)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The text of the probe `plan` puts around `expression`.
+    fn record(&mut self, expression: &Expression<'a>, plan: InfectionPlan) {
+        match (plan, expression) {
+            (InfectionPlan::Arith(code), Expression::BinaryExpression(binary)) => {
+                let arith_v2 = helper_mark("arithV2");
+                let site = self.site(binary.span, "arith");
+                self.edits.wrap(
+                    binary.span.start,
+                    binary.span.end,
+                    &format!("{arith_v2}({},", crate::js_edits::string(&site)),
+                    &format!(",{code})"),
+                    false,
+                );
+                self.edits
+                    .replace(binary.left.span().end, binary.right.span().start, ",");
+            }
+            (InfectionPlan::Assign(code), Expression::AssignmentExpression(assignment)) => {
+                let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left else {
+                    unreachable!("an assignment site assigns a name");
+                };
+                let assign_v2 = helper_mark("assignV2");
+                let site = self.site(assignment.span, "assign");
+                let right = assignment.right.span();
+                self.edits.wrap(
+                    right.start,
+                    right.end,
+                    &format!(
+                        "{assign_v2}({},{},",
+                        crate::js_edits::string(&site),
+                        target.name
+                    ),
+                    &format!(",{code})"),
+                    true,
+                );
+            }
+            (InfectionPlan::Method, Expression::CallExpression(call)) => {
+                let Expression::StaticMemberExpression(member) = &call.callee else {
+                    unreachable!("a method site calls a member");
+                };
+                let (open, close) = self.method_text(call.span);
+                let receiver = member.object.span();
+                // The reconciler reprints the member when the file has a
+                // `?.` before its name: it reads the text between the
+                // receiver's span, which a probe's call has none of, and the
+                // name for one.
+                if self
+                    .question_dot
+                    .is_some_and(|at| at + 2 <= member.property.span.start as usize)
+                {
+                    self.edits
+                        .wrap(receiver.start, receiver.end, &open, "", true);
+                    self.edits.replace(
+                        receiver.end,
+                        member.property.span.end,
+                        &format!("{close}.{}", member.property.name),
+                    );
+                } else {
+                    self.edits
+                        .wrap(receiver.start, receiver.end, &open, &close, true);
+                }
+            }
+            (InfectionPlan::OptionalMethod, Expression::ChainExpression(chain)) => {
+                self.record_optional(chain);
+            }
+            _ => unreachable!("a plan is made for its own kind of expression"),
+        }
+    }
+
+    /// `base?.a.method(f)` as the reconciler prints its conditional: the
+    /// test reads the author's `base`, the probe's receiver the base again
+    /// and the members from the link on, the call keeps its own arguments.
+    fn record_optional(&mut self, chain: &ChainExpression<'a>) {
+        let ChainElement::CallExpression(call) = &chain.expression else {
+            unreachable!("an optional method site is a chain's call");
+        };
+        let Expression::StaticMemberExpression(method) = &call.callee else {
+            unreachable!("an optional method site calls a member");
+        };
+        let base_name = self.sites.optional_methods[&span_key(call.span)].clone();
+        let again = base_name.as_deref().unwrap_or("this");
+        let (open, close) = self.method_text(call.span);
+        let test = |base_end: u32| {
+            (
+                base_end,
+                format!(" === null)||({again}===void 0))?(void 0):{open}{again}"),
+            )
+        };
+        // The link: the method's own, or the member of the receiver whose
+        // object is the base.
+        let (base, middle) = if method.optional {
+            (method.object.span(), None)
+        } else {
+            let mut link = match &method.object {
+                Expression::StaticMemberExpression(member) => member,
+                _ => unreachable!("an optional method's receiver is member reads"),
+            };
+            while !link.optional {
+                link = match &link.object {
+                    Expression::StaticMemberExpression(member) => member,
+                    _ => unreachable!("an optional method's receiver reaches its link"),
+                };
+            }
+            (link.object.span(), Some((link.property.span.end, link.property.name)))
+        };
+        self.edits
+            .wrap(chain.span.start, chain.span.end, "(((", ")", false);
+        if base.start != chain.span.start {
+            self.edits.unrecorded("an optional method's chain before its base");
+        }
+        let (at, mut text) = test(base.end);
+        match middle {
+            None => {
+                text.push_str(&close);
+                text.push('.');
+                text.push_str(&method.property.name);
+                self.edits.replace(at, method.property.span.end, &text);
+            }
+            Some((link_end, property)) => {
+                text.push('.');
+                text.push_str(&property);
+                self.edits.replace(at, link_end, &text);
+                self.edits.replace(
+                    method.object.span().end,
+                    method.property.span.end,
+                    &format!("{close}.{}", method.property.name),
+                );
+            }
+        }
+    }
+
+    /// The method probe's text before and after the receiver it reads.
+    fn method_text(&mut self, span: Span) -> (String, String) {
+        let (method, arrow) = self.sites.methods[&span_key(span)].clone();
+        let method_v2 = helper_mark("methodV2");
+        let site = self.site(span, "method");
+        let mut close = format!(",{}", crate::js_edits::string(&method));
+        if let Some(arrow) = arrow {
+            close.push(',');
+            close.push_str(&crate::js_edits::string(&self.site(arrow, "arrow")));
+            if let Some(callback) = self.sites.pure_callbacks.get(&span_key(span)) {
+                close.push(',');
+                close.push_str(&crate::js_reconcile::print_expression(callback));
+            }
+        }
+        close.push(')');
+        (
+            format!("{method_v2}({},", crate::js_edits::string(&site)),
+            close,
+        )
     }
 
     fn string(&self, text: &str) -> Argument<'a> {
@@ -4574,8 +4914,31 @@ impl<'a> VisitMut<'a> for InfectionProbeTransformer<'a, '_> {
         {
             return;
         }
+        let wrapped = !arrow.span.is_unspanned() && self.sites.arrows.contains(&span_key(arrow.span));
+        if wrapped {
+            // The concise body's text, inside the block a function probe
+            // may have given it.
+            let value = match arrow.body.statements.last() {
+                Some(Statement::ReturnStatement(statement)) => statement.argument.as_ref(),
+                _ => arrow.get_expression(),
+            };
+            match value.map(GetSpan::span) {
+                Some(span) if !span.is_unspanned() => {
+                    let value_v2 = helper_mark("valueV2");
+                    let site = self.site(arrow.span, "arrow");
+                    self.edits.wrap(
+                        span.start,
+                        span.end,
+                        &format!("{value_v2}({},", crate::js_edits::string(&site)),
+                        ")",
+                        true,
+                    );
+                }
+                _ => self.edits.unrecorded("an arrow probe's value of Supercov's"),
+            }
+        }
         walk_mut::walk_arrow_function_expression(self, arrow);
-        if arrow.span.is_unspanned() || !self.sites.arrows.contains(&span_key(arrow.span)) {
+        if !wrapped {
             return;
         }
         let site = self.site(arrow.span, "arrow");
@@ -4602,7 +4965,28 @@ impl<'a> VisitMut<'a> for InfectionProbeTransformer<'a, '_> {
     }
 
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+        let mut edits = std::mem::replace(
+            &mut self.edits,
+            crate::js_edits::Edits::new(crate::js_edits::Stage::InfectionProbe),
+        );
+        reprint_lists(&mut edits, self.source, expression, |item| {
+            matches!(
+                self.plan(item),
+                Some(InfectionPlan::Arith(_) | InfectionPlan::OptionalMethod)
+            )
+        });
+        self.edits = edits;
+        // Recorded before the walk: a probe's call opens where the author's
+        // expression does, outside any probe of the expressions in it.
+        let planned = self.plan(expression);
+        if let Some(plan) = planned {
+            self.record(expression, plan);
+        }
         walk_mut::walk_expression(self, expression);
+        if self.plan(expression) != planned {
+            self.edits
+                .unrecorded("an infection probe the walk decided otherwise");
+        }
         match expression {
             Expression::BinaryExpression(binary) => {
                 let code = match binary.operator {
@@ -4845,12 +5229,13 @@ impl<'a> VisitMut<'a> for AssignmentNameSafetyTransformer<'a> {
         }
         self.used = true;
         let span = assignment.right.span();
-        self.edits.open(
+        self.edits.wrap(
             span.start,
+            span.end,
             &format!("{}(", self.parenthesized_assignment_value),
+            &format!(",`{}`)", identifier.name),
+            true,
         );
-        self.edits
-            .close(span.end, &format!(",`{}`)", identifier.name));
         let right = assignment.right.take_in(self.ast.allocator);
         assignment.right = self.ast.expression_call(
             Span::default(),
@@ -5768,10 +6153,15 @@ fn instrument_candidate_with_binding(
         source,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         placed: Vec::new(),
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::Comparison),
     };
-    if probes_enabled() && !edits_only {
+    if probes_enabled() {
         comparison_transformer.visit_program(&mut parsed.program);
     }
+    plan.list.add(std::mem::replace(
+        &mut comparison_transformer.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::Comparison),
+    ));
     let mut infection_transformer = InfectionProbeTransformer {
         ast,
         helpers: comparison_transformer.helpers,
@@ -5780,31 +6170,69 @@ fn instrument_candidate_with_binding(
         source,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         placed: Vec::new(),
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::InfectionProbe),
+        question_dot: source.find("?."),
     };
-    if probes_enabled() && !edits_only {
+    if probes_enabled() {
         infection_transformer.visit_program(&mut parsed.program);
     }
+    let mut infection_edits = std::mem::replace(
+        &mut infection_transformer.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::InfectionProbe),
+    );
+    infection_edits.rewrite(|text| {
+        for (export, name) in &infection_transformer.helpers.named {
+            let mark = helper_mark(export);
+            if text.contains(&mark) {
+                *text = text.replace(&mark, name);
+            }
+        }
+    });
+    plan.list.add(infection_edits);
     let mut helpers = infection_transformer.helpers;
-    if !edits_only && !value_reads.nodes.is_empty() {
+    let mut read_edits = crate::js_edits::Edits::new(crate::js_edits::Stage::ValueRead);
+    if !value_reads.nodes.is_empty() {
         let mut name = |export| helpers.name(export);
-        crate::js_value_reads::ReadTransformer {
+        let mut reads = crate::js_value_reads::ReadTransformer {
             ast,
             file: probe_file_v2.clone(),
             helper: &mut name,
             base: reads_base,
             nodes: &value_reads.nodes,
             done: HashSet::default(),
-        }
-        .visit_program(&mut parsed.program);
+            edits: read_edits,
+            mark: helper_mark,
+        };
+        reads.visit_program(&mut parsed.program);
+        read_edits = reads.edits;
     }
-    if !edits_only && top_level_awaits {
+    let mut resume_edits = crate::js_edits::Edits::new(crate::js_edits::Stage::Resume);
+    let mut loop_edits = crate::js_edits::Edits::new(crate::js_edits::Stage::ResumeLoop);
+    if top_level_awaits {
         let mut name = |export| helpers.name(export);
-        crate::js_value_reads::ResumeTransformer {
+        let mut resume = crate::js_value_reads::ResumeTransformer {
             ast,
             file: probe_file_v2.clone(),
             helper: &mut name,
-        }
-        .visit_program(&mut parsed.program);
+            edits: resume_edits,
+            loops: loop_edits,
+            mark: helper_mark,
+            source,
+        };
+        resume.visit_program(&mut parsed.program);
+        resume_edits = resume.edits;
+        loop_edits = resume.loops;
+    }
+    for mut edits in [read_edits, resume_edits, loop_edits] {
+        edits.rewrite(|text| {
+            for (export, name) in &helpers.named {
+                let mark = helper_mark(export);
+                if text.contains(&mark) {
+                    *text = text.replace(&mark, name);
+                }
+            }
+        });
+        plan.list.add(edits);
     }
     let probe_helpers = helpers.named;
     let mutants = mutant_facts.map_or_else(Vec::new, |(ledger, facts)| {
@@ -5829,10 +6257,15 @@ fn instrument_candidate_with_binding(
         with_request_phase: with_request_phase.clone(),
         used: false,
         names: name_base.fresh(),
+        source,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::RouteRequestPhase),
+        added: Vec::new(),
     };
-    if !edits_only {
-        route_transformer.transform_program(&mut parsed.program);
-    }
+    route_transformer.transform_program(&mut parsed.program);
+    plan.list.add(std::mem::replace(
+        &mut route_transformer.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::RouteRequestPhase),
+    ));
     let mut request_transformer = RequestPhaseTransformer {
         ast,
         with_request_phase: with_request_phase.clone(),
@@ -5850,12 +6283,13 @@ fn instrument_candidate_with_binding(
             ],
             counts: vec![0; point_analysis.points.len()],
         },
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::RequestPhase),
     };
-    if edits_only {
-        request_transformer.named.visit_program(&parsed.program);
-    } else {
-        request_transformer.visit_program(&mut parsed.program);
-    }
+    request_transformer.visit_program(&mut parsed.program);
+    plan.list.add(std::mem::replace(
+        &mut request_transformer.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::RequestPhase),
+    ));
     let uses_request_phase = request_transformer.used;
 
     // Neither ids nor text: a module carries its table's key and the size of
@@ -6745,7 +7179,7 @@ impl<'a> StatementProbeTransformer<'a> {
                 .unrecorded("a probe's block around a block or Supercov's statement");
         }
         let start = crate::js_edits::statement_start(statement);
-        self.edits.open(start, "{");
+        self.edits.open_statement(start, span.end, "{");
         for target in &ids {
             self.edits
                 .probe(start, self.probe_text(target), target.index, None);
@@ -6753,7 +7187,7 @@ impl<'a> StatementProbeTransformer<'a> {
         if crate::js_edits::unterminated(statement, self.source) {
             self.edits.terminate(span.end);
         }
-        self.edits.close(span.end, "}");
+        self.edits.close_statement(span.end, start, "}");
         let original = statement.take_in(self.ast.allocator);
         let mut body = self.ast.vec_with_capacity(ids.len() + 1);
         body.extend(ids.iter().map(|target| self.probe(target)));
@@ -6946,16 +7380,18 @@ impl<'a> VisitMut<'a> for RenderedExpressionTransformer<'a> {
         let Some(target) = self.targets.remove(&span_key(span)) else {
             return;
         };
-        self.edits.open(
+        self.edits.wrap(
             span.start,
+            span.end,
             &format!(
                 "{}({},{},",
                 self.rendered_value_v2,
                 self.probe_file_v2,
                 crate::js_edits::number(target.index)
             ),
+            ")",
+            true,
         );
-        self.edits.close(span.end, ")");
         let inner = container
             .expression
             .take_in(self.ast.allocator)
@@ -7040,10 +7476,10 @@ impl<'a> VisitMut<'a> for FunctionProbeTransformer<'a> {
                 (true, [Statement::ExpressionStatement(statement)]) => {
                     let span = statement.expression.span();
                     let text = self.probe_text(&target);
-                    self.edits.open(span.start, "{");
+                    self.edits.open_statement(span.start, span.end, "{");
                     self.edits.probe(span.start, text, target.index, None);
-                    self.edits.open(span.start, "return ");
-                    self.edits.close(span.end, ";}");
+                    self.edits.open_expression(span.start, span.end, "return ");
+                    self.edits.close_expression(span.end, span.start, ";}");
                     let expression = statement.expression.take_in(self.ast.allocator);
                     function.expression = false;
                     function.body.statements.clear();
@@ -8964,6 +9400,11 @@ struct RouteRequestPhaseTransformer<'a, 's> {
     with_request_phase: String,
     used: bool,
     names: CandidateNames<'s>,
+    source: &'s str,
+    edits: crate::js_edits::Edits,
+    /// The statements this pass adds, by their place in the new body, with
+    /// their text.
+    added: Vec<(usize, String)>,
 }
 
 impl<'a> RouteRequestPhaseTransformer<'a, '_> {
@@ -9012,6 +9453,25 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
     fn identifier(&self, name: &str) -> Expression<'a> {
         self.ast
             .expression_identifier(Span::default(), self.ast.ident(name))
+    }
+
+    /// The wrapper's text around an author's value.
+    fn record_wrap(&mut self, span: Span) {
+        if span.is_unspanned() {
+            self.edits.unrecorded("a handler of Supercov's wrapped");
+        }
+        self.edits.wrap(
+            span.start,
+            span.end,
+            &format!("{}(", self.with_request_phase),
+            ")",
+            true,
+        );
+    }
+
+    /// A statement this pass adds, next in the new body.
+    fn add(&mut self, output: &oxc_allocator::Vec<'a, Statement<'a>>, text: String) {
+        self.added.push((output.len(), text));
     }
 
     fn wrap_expression(&self, expression: Expression<'a>) -> Expression<'a> {
@@ -9065,6 +9525,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                     return;
                 }
                 if let Some(initializer) = &mut declarator.init {
+                    self.record_wrap(initializer.span());
                     let original = initializer.take_in(self.ast.allocator);
                     *initializer = self.wrap_expression(original);
                     self.used = true;
@@ -9074,6 +9535,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             return;
         }
 
+        let export_start = export.span.start;
         if let Some(Declaration::FunctionDeclaration(function)) = &mut export.declaration {
             let exported_name = function
                 .id
@@ -9088,12 +9550,23 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             let original_name = self
                 .names
                 .allocate(&format!("__supercov{exported_name}CoverageOriginal"));
+            // `export` comes off, the function takes the new name, and the
+            // export of its wrapper follows.
+            self.edits
+                .replace(export_start, function.span.start, "");
+            let id = function.id.as_ref().expect("checked above").span;
+            self.edits.replace(id.start, id.end, &original_name);
             function.id = Some(
                 self.ast
                     .binding_identifier(Span::default(), self.ast.ident(&original_name)),
             );
             let function = self.ast.alloc(function.take_in(self.ast.allocator));
             output.push(Statement::FunctionDeclaration(function));
+            let text = format!(
+                "export const {exported_name}={}({original_name});",
+                self.with_request_phase
+            );
+            self.add(output, text);
             output.push(self.wrapped_named_export(&exported_name, &original_name));
             self.used = true;
             return;
@@ -9130,6 +9603,18 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             output.push(Statement::ExportNamedDeclaration(export));
             return;
         }
+        if untouched.is_empty() {
+            self.edits.replace(export.span.start, export.span.end, "");
+        } else {
+            for (_, specifier) in &handlers {
+                let (start, end) = crate::js_reconcile::with_separator(
+                    self.source,
+                    specifier.span.start,
+                    specifier.span.end,
+                );
+                self.edits.replace(start, end, "");
+            }
+        }
         if !untouched.is_empty() {
             output.push(Statement::ExportNamedDeclaration(
                 self.ast.alloc_export_named_declaration(
@@ -9147,7 +9632,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             let original_name = self
                 .names
                 .allocate(&format!("__supercov{exported_name}CoverageOriginal"));
-            output.push(Statement::ImportDeclaration(
+            let import = Statement::ImportDeclaration(
                 self.ast.alloc_import_declaration(
                     Span::default(),
                     Some(self.ast.vec1(
@@ -9166,7 +9651,17 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                     NONE,
                     ImportOrExportKind::Value,
                 ),
-            ));
+            );
+            match crate::js_reconcile::print_statement(&import) {
+                Some(text) => self.add(output, text),
+                None => self.edits.unrecorded("a handler's import"),
+            }
+            output.push(import);
+            let text = format!(
+                "export const {exported_name}={}({original_name});",
+                self.with_request_phase
+            );
+            self.add(output, text);
             output.push(self.wrapped_named_export(&exported_name, &original_name));
         });
         self.used = true;
@@ -9180,17 +9675,37 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
         // Looked at before it is taken: taking it leaves a placeholder `null`,
         // and a server entry that exported its handler by name (`export
         // default handleRequest;`) exported `withRequestPhase(null)`.
+        let export_start = export.span.start;
         if let ExportDefaultDeclarationKind::FunctionDeclaration(function) = &mut export.declaration
         {
             let original_name = self
                 .names
                 .allocate("__supercovHandleRequestCoverageOriginal");
+            self.edits
+                .replace(export_start, function.span.start, "");
+            match &function.id {
+                Some(id) => self.edits.replace(id.span.start, id.span.end, &original_name),
+                // Where the name goes in `function (…)`: before the type
+                // parameters, or the parameters.
+                None => {
+                    let at = function
+                        .type_parameters
+                        .as_ref()
+                        .map_or(function.params.span.start, |parameters| parameters.span.start);
+                    self.edits.replace(at, at, &original_name);
+                }
+            }
             function.id = Some(
                 self.ast
                     .binding_identifier(Span::default(), self.ast.ident(&original_name)),
             );
             let function = self.ast.alloc(function.take_in(self.ast.allocator));
             output.push(Statement::FunctionDeclaration(function));
+            let text = format!(
+                "export default {}({original_name});",
+                self.with_request_phase
+            );
+            self.add(output, text);
             output.push(Statement::ExportDefaultDeclaration(
                 self.ast.alloc_export_default_declaration(
                     Span::default(),
@@ -9203,6 +9718,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             return;
         }
         if export.declaration.is_expression() {
+            self.record_wrap(export.declaration.span());
             let original = export
                 .declaration
                 .take_in(self.ast.allocator)
@@ -9233,6 +9749,24 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                 statement => output.push(statement),
             }
         }
+        // Each statement added goes where the reconciler puts a statement of
+        // Supercov's: before the author's next statement, or at the end,
+        // after a `;` the author's statement before it leaves out.
+        for (place, text) in std::mem::take(&mut self.added) {
+            if let Some(before) = output[..place]
+                .iter()
+                .rev()
+                .find(|statement| !crate::js_edits::is_supercovs(statement.span()))
+                && crate::js_edits::unterminated(before, self.source)
+            {
+                self.edits.terminate(before.span().end);
+            }
+            let at = output[place..]
+                .iter()
+                .find(|statement| !crate::js_edits::is_supercovs(statement.span()))
+                .map_or(program.span.end, crate::js_edits::statement_start);
+            self.edits.statement(at, text);
+        }
         program.body = output;
     }
 }
@@ -9246,6 +9780,7 @@ struct RequestPhaseTransformer<'a> {
     /// name each statement point, for `merge_adjacent_probes`, including in
     /// what it does not rewrite.
     named: PlacesNamed,
+    edits: crate::js_edits::Edits,
 }
 
 impl<'a> RequestPhaseTransformer<'a> {
@@ -9282,6 +9817,21 @@ impl<'a> RequestPhaseTransformer<'a> {
             return;
         }
         let expression = argument.to_expression_mut();
+        let span = expression.span();
+        if span.is_unspanned() {
+            self.edits
+                .unrecorded("a request callback of Supercov's wrapped");
+        }
+        self.edits.wrap(
+            span.start,
+            span.end,
+            &format!("{}(", self.with_request_phase),
+            &match event {
+                Some(name) => format!(",{})", crate::js_edits::string(name)),
+                None => ")".to_owned(),
+            },
+            true,
+        );
         let original = expression.take_in(self.ast.allocator);
         *expression = self.ast.expression_call(
             Span::default(),
