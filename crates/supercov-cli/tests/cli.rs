@@ -9826,13 +9826,16 @@ fn a_worktree_inside_the_project_is_not_copied() {
     project.write(".claude/settings.json", "{}\n");
     project.write(".gitignore", ".claude/worktrees/\n");
     project.git(&["init", "-q"]);
+    // git reads a verbatim Windows path (`\\?\C:\...`) as a host name.
+    let library_root = library.root.to_str().unwrap();
+    let library_root = library_root.strip_prefix(r"\\?\").unwrap_or(library_root);
     project.git(&[
         "-c",
         "protocol.file.allow=always",
         "submodule",
         "add",
         "-q",
-        library.root.to_str().unwrap(),
+        library_root,
         "vendor/lib",
     ]);
     project.commit("one");
