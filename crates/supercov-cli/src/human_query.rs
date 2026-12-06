@@ -21,6 +21,15 @@ fn percentage(value: f64) -> String {
 
 /// A metric's share with its counts, or that the run had nothing of it to
 /// measure: a file with no branches read `Branches 100.00% (0/0)`.
+/// What a summary says of a kind the run left out (`--metric`), and how to
+/// measure it; `None` for a kind it measured.
+fn unless_left_out(not_measured: &[String], kind: &str) -> Option<String> {
+    not_measured
+        .iter()
+        .any(|left_out| left_out == kind)
+        .then(|| format!("not measured in this run (rerun with --metric {kind})"))
+}
+
 fn measured(percent: f64, covered: u64, total: u64) -> String {
     if total == 0 {
         "nothing to measure (0/0)".into()
@@ -1773,6 +1782,14 @@ fn render_coverage(request: &IndexedQueryRequest, output: &IndexedQueryOutput) -
             if !data.command.is_empty() {
                 lines.push(format!("command: {}", data.command.join(" ")));
             }
+            // A run that left kinds out says so where its command is named.
+            if !data.not_measured.is_empty() {
+                let set = supercov_engine::metric_selection::MetricSet {
+                    branches: !data.not_measured.iter().any(|kind| kind == "branches"),
+                    mcdc: !data.not_measured.iter().any(|kind| kind == "mcdc"),
+                };
+                lines.push(set.announcement());
+            }
             if !data.merged_across.is_empty() {
                 // Files that differed between the merged runs, each with why
                 // it does not reach the earlier ones, or that the user
@@ -1822,19 +1839,19 @@ fn render_coverage(request: &IndexedQueryRequest, output: &IndexedQueryOutput) -
                 ),
                 format!(
                     "  Branches   {}",
-                    measured(
+                    unless_left_out(&data.not_measured, "branches").unwrap_or_else(|| measured(
                         data.coverage.branches.percentage,
                         data.coverage.branches.covered as u64,
                         data.coverage.branches.total as u64
-                    )
+                    ))
                 ),
                 format!(
                     "  MC/DC      {}",
-                    measured(
+                    unless_left_out(&data.not_measured, "mcdc").unwrap_or_else(|| measured(
                         data.coverage.condition_coverage_pct,
                         data.coverage.covered_conditions as u64,
                         data.coverage.conditions as u64
-                    )
+                    ))
                 ),
             ]);
             if let Some(assertions) = &data.assertion_coverage {

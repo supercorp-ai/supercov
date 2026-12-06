@@ -1878,7 +1878,7 @@ fn a_test_command_whose_separator_was_lost_is_measured() {
         .supercov(&["--exact-attribution", "frobnicate"])
         .exits(2);
     assert!(
-        flagged.contains("--exact-attribution goes before"),
+        flagged.contains("options go before the command"),
         "{flagged}"
     );
     assert_eq!(runs(), 5);
@@ -14400,7 +14400,7 @@ fn the_wrapped_command_exits_as_it_would_alone_and_a_missing_root_is_named() {
         project
             .supercov(&["--exact-attribution", "frobnicate"])
             .exits(2)
-            .contains("--exact-attribution goes before the command")
+            .contains("options go before the command")
     );
     // Every root named missing is a mistake to name.
     let roots = project.supercov_with(
@@ -34295,4 +34295,149 @@ fn lines_after_bindings_that_cannot_throw_are_covered_by_the_test_that_ran_them(
             .succeeds();
         assert!(read.contains("NOT COVERED"), "{line}: {read}");
     }
+}
+
+/// `--metric`, repeated, picks the coverage kinds a run measures. A comma, a
+/// name that is no kind, or a flag with no kind is refused before the command
+/// runs. A run that leaves kinds out says so on its first line and in its
+/// summary, lists no number for them, and refuses a floor on them; `all`, or
+/// a set that is every kind, is a run as without the flag.
+#[test]
+fn metric_picks_the_coverage_kinds_a_run_measures() {
+    let project = Project::cart("metric-selection");
+    for (arguments, said) in [
+        (
+            vec!["--metric", "lines,branches", "--", "node", "--test"],
+            "--metric takes one kind: repeat the flag (--metric lines --metric branches)",
+        ),
+        (
+            vec!["--metric", "paths", "--", "node", "--test"],
+            "--metric paths is no coverage kind; use one of all, lines, statements, functions, branches, mcdc",
+        ),
+        (vec!["--metric"], "--metric needs a coverage kind"),
+        (
+            vec!["--metric", "--", "node", "--test"],
+            "--metric needs a coverage kind",
+        ),
+        (vec!["--metric", "lines"], "options go before the command"),
+    ] {
+        let out = project.supercov(&arguments).exits(2);
+        assert!(out.contains(said), "{arguments:?}: {out}");
+    }
+    assert!(!project.root.join(".supercov/runs").exists(), "nothing ran");
+
+    // Lines alone, after --exact-attribution, with the `--` lost on the way.
+    let ran = project.supercov(&["--exact-attribution", "--metric", "lines", "node", "--test"]);
+    ran.succeeds();
+    assert!(
+        ran.stderr().starts_with(
+            "[supercov] Measuring lines, statements, functions (branches and MC/DC off: not measured in this run)\n"
+        ),
+        "{}",
+        ran.stderr()
+    );
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    contains_all(
+        &summary,
+        &[
+            "Measuring lines, statements, functions (branches and MC/DC off: not measured in this run)",
+            "Lines      76.92% (10/13)",
+            "Branches   not measured in this run (rerun with --metric branches)",
+            "MC/DC      not measured in this run (rerun with --metric mcdc)",
+        ],
+    );
+    let json = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(
+        json["data"]["notMeasured"],
+        serde_json::json!(["branches", "mcdc"])
+    );
+    assert_eq!(json["data"]["coverage"]["branches"]["total"], 0);
+    let listed = project.supercov(&["runs", "--json"]).json();
+    assert!(
+        listed["data"]["runs"][0].get("branches").is_none(),
+        "{listed}"
+    );
+    assert!(listed["data"]["runs"][0].get("mcdc").is_none(), "{listed}");
+    let checked = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--min-lines",
+            "50",
+            "--min-mcdc",
+            "10",
+        ])
+        .exits(2);
+    contains_all(
+        &checked,
+        &[
+            "mcdc was not measured in this run; rerun with --metric mcdc to judge --min-mcdc",
+            "mcdc             n/a  0/0",
+        ],
+    );
+    project
+        .supercov(&["runs", "latest", "check", "--min-lines", "50"])
+        .succeeds();
+
+    // Branches without MC/DC, through `test`.
+    let ran = project.supercov(&["--metric", "branches", "test"]);
+    assert!(
+        ran.stderr().contains(
+            "[supercov] Measuring lines, statements, functions, branches (MC/DC off: not measured in this run)"
+        ),
+        "{}",
+        ran.stderr()
+    );
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    contains_all(
+        &summary,
+        &[
+            "Branches   50.00% (4/8)",
+            "MC/DC      not measured in this run (rerun with --metric mcdc)",
+        ],
+    );
+
+    // Every kind, however it is asked for, is a run as without the flag.
+    for every in [
+        vec!["--metric", "all"],
+        vec!["--metric", "lines", "--metric", "mcdc"],
+    ] {
+        let arguments = [every.as_slice(), &["--", "node", "--test"]].concat();
+        let ran = project.supercov(&arguments);
+        ran.succeeds();
+        assert!(!ran.stderr().contains("Measuring"), "{}", ran.stderr());
+        let summary = project.supercov(&["runs", "latest"]).succeeds();
+        contains_all(
+            &summary,
+            &["Branches   50.00% (4/8)", "MC/DC      20.00% (1/5)"],
+        );
+        let run = project.latest();
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                project
+                    .root
+                    .join(".supercov/runs")
+                    .join(&run)
+                    .join("run.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(record.get("metrics").is_none(), "{record}");
+    }
+
+    // A record whose kinds no release wrote reads as every kind.
+    let run = project.latest();
+    let path = project
+        .root
+        .join(".supercov/runs")
+        .join(&run)
+        .join("run.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["metrics"] = serde_json::json!(["paths"]);
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(summary.contains("MC/DC      20.00% (1/5)"), "{summary}");
 }

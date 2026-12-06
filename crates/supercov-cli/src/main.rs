@@ -381,33 +381,9 @@ fn main() -> ExitCode {
         // suite differently. Written once here rather than as a flag per
         // language, because what someone wants is the same thing in all of
         // them.
-        Some("--exact-attribution") => match arguments.next() {
-            Some(separator) if separator == "--" => public_coverage_run(
-                arguments.collect(),
-                RunOptions {
-                    exact_attribution: true,
-                },
-            ),
-            Some(command) if command == "test" => test_command::test_command(
-                arguments.collect(),
-                RunOptions {
-                    exact_attribution: true,
-                },
-            ),
-            // As below: the `--` after the option was lost on the way here.
-            Some(command) if starts_a_program(&command) => public_coverage_run(
-                std::iter::once(command).chain(arguments).collect(),
-                RunOptions {
-                    exact_attribution: true,
-                },
-            ),
-            _ => {
-                eprintln!(
-                    "[supercov] --exact-attribution goes before the command: supercov --exact-attribution -- <test command>"
-                );
-                ExitCode::from(2)
-            }
-        },
+        Some(first @ ("--exact-attribution" | "--metric")) => {
+            leading_options(first.to_owned(), arguments.collect())
+        }
         Some("__instrument-js") => instrument_js(),
         Some("__query-stored-run") => query_stored_run(),
         Some("__supervise") => supervise(),
@@ -450,6 +426,66 @@ fn main() -> ExitCode {
         Some(command) => {
             eprintln!("[supercov] Unknown command: {command}. Try supercov help.");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// The options before the test command, in any order: `--exact-attribution`,
+/// and `--metric <kind>`, repeated, for the coverage kinds to measure. Each
+/// is checked before the command runs, and the set is said on the run's
+/// first line where it leaves a kind out.
+fn leading_options(first: String, rest: Vec<String>) -> ExitCode {
+    let mut options = RunOptions::default();
+    let mut metrics = Vec::new();
+    let mut arguments = std::iter::once(first).chain(rest);
+    let usage = "[supercov] options go before the command: supercov [--exact-attribution] [--metric <kind>]... -- <test command>";
+    loop {
+        match arguments.next() {
+            Some(option) if option == "--exact-attribution" => options.exact_attribution = true,
+            Some(option) if option == "--metric" => match arguments.next() {
+                Some(kind) if !kind.starts_with("--") => metrics.push(kind),
+                _ => {
+                    eprintln!(
+                        "[supercov] --metric needs a coverage kind, one of {}: supercov --metric branches -- <test command>",
+                        supercov_engine::metric_selection::NAMES.join(", ")
+                    );
+                    return ExitCode::from(2);
+                }
+            },
+            Some(next) => {
+                let command: Vec<String> = if next == "--" || next == "test" {
+                    arguments.collect()
+                } else if starts_a_program(&next) {
+                    // As below: the `--` after the options was lost on the
+                    // way here.
+                    std::iter::once(next.clone()).chain(arguments).collect()
+                } else {
+                    eprintln!("{usage}");
+                    return ExitCode::from(2);
+                };
+                if !metrics.is_empty() {
+                    let set = match supercov_engine::metric_selection::MetricSet::parse(&metrics) {
+                        Ok(set) => set,
+                        Err(message) => {
+                            eprintln!("[supercov] {message}");
+                            return ExitCode::from(2);
+                        }
+                    };
+                    if !set.is_all() {
+                        supercov_engine::metric_selection::select(set);
+                        eprintln!("[supercov] {}", set.announcement());
+                    }
+                }
+                return if next == "test" {
+                    test_command::test_command(command, options)
+                } else {
+                    public_coverage_run(command, options)
+                };
+            }
+            None => {
+                eprintln!("{usage}");
+                return ExitCode::from(2);
+            }
         }
     }
 }
@@ -1311,9 +1347,43 @@ fn coverage_check_command(arguments: &[String]) -> ExitCode {
 
     let result = (|| -> Result<supercov_engine::run_view::Outcome, String> {
         let root = std::env::current_dir().map_err(|error| error.to_string())?;
-        let view =
-            load_run_view_filtered(&root, selector, (!filter.is_empty()).then_some(&filter))?;
-        let outcome = supercov_engine::run_view::check(&view, &floors, per_file);
+        let (run, mut view) =
+            load_run_and_view(&root, selector, (!filter.is_empty()).then_some(&filter))?;
+        // A floor on a kind the run left out (`--metric`) has nothing to judge:
+        // it is not met and not missed, and the gate says so.
+        let set =
+            supercov_engine::metric_selection::MetricSet::recorded(run.metadata.metrics.as_deref());
+        let left_out = floors
+            .iter()
+            .filter_map(|floor| {
+                let metric = match floor.metric {
+                    supercov_engine::run_view::Metric::Branches => {
+                        supercov_engine::metric_selection::Metric::Branches
+                    }
+                    supercov_engine::run_view::Metric::Mcdc => {
+                        supercov_engine::metric_selection::Metric::Mcdc
+                    }
+                    _ => return None,
+                };
+                (!set.measures(metric)).then(|| {
+                    format!(
+                        "{} was not measured in this run; rerun with --metric {} to judge {}",
+                        floor.metric.name(),
+                        metric.name(),
+                        floor.metric.flag()
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        // Nor is its number shown: it is not the run's.
+        if !set.is_all() {
+            set.clear_view(&mut view);
+        }
+        let outcome = if left_out.is_empty() {
+            supercov_engine::run_view::check(&view, &floors, per_file)
+        } else {
+            supercov_engine::run_view::Outcome::Error { reasons: left_out }
+        };
         if json {
             print!(
                 "{}",
@@ -3733,6 +3803,24 @@ fn execute_coverage_query(
                 {
                     data.command.clone_from(&run.metadata.command);
                     data.merged_across = run.metadata.merged_across.clone().unwrap_or_default();
+                    // The kinds the run left out (`--metric`) are not its: they
+                    // read as nothing measured, and named as not measured.
+                    let set = supercov_engine::metric_selection::MetricSet::recorded(
+                        run.metadata.metrics.as_deref(),
+                    );
+                    data.not_measured = set
+                        .not_measured()
+                        .iter()
+                        .map(|metric| metric.name().to_owned())
+                        .collect();
+                    if !set.is_all() {
+                        set.clear(&mut data.coverage);
+                        data.coverage_by_tests
+                            .iter_mut()
+                            .chain(data.coverage_by_kind.iter_mut().map(|kind| &mut kind.summary))
+                            .chain(data.coverage_by_runner.iter_mut().map(|runner| &mut runner.summary))
+                            .for_each(|summary| set.clear(summary));
+                    }
                     data.companions = run.metadata.companions.clone().unwrap_or_default();
                     data.assertion_coverage = Some(match assertions_command::saved(run) {
                         Some(result) => serde_json::json!({"available": true, "summary": result["summary"], "basis": result["basis"], "model": result["model"]}),

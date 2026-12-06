@@ -429,6 +429,7 @@ fn run_direct_ruby_in(
             companions: None,
             supersedes: None,
             measured_as: None,
+            metrics: None,
         };
         let run_directory =
             publish_run(&root, &metadata, &archive_path).map_err(|error| error.to_string())?;
@@ -1085,6 +1086,7 @@ mod tests {
             companions: None,
             supersedes: None,
             measured_as: None,
+            metrics: None,
         }
     }
 

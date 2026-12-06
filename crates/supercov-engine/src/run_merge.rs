@@ -1369,6 +1369,7 @@ pub fn merge_runs(
             companions: None,
             supersedes: None,
             measured_as: None,
+            metrics: None,
             merged_across: grown
                 .as_ref()
                 .map(|grown| grown.across.clone())
