@@ -1878,7 +1878,7 @@ fn a_test_command_whose_separator_was_lost_is_measured() {
         .supercov(&["--exact-attribution", "frobnicate"])
         .exits(2);
     assert!(
-        flagged.contains("--exact-attribution goes before"),
+        flagged.contains("options go before the command"),
         "{flagged}"
     );
     assert_eq!(runs(), 5);
