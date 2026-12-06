@@ -5575,8 +5575,12 @@ fn instrument_candidate_with_binding(
         call_frames,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    optional_transformer.visit_program(&mut parsed.program);
-    call_transformer.visit_program(&mut parsed.program);
+    if diag_level() != "line" {
+        optional_transformer.visit_program(&mut parsed.program);
+    }
+    if diag_level() != "line" {
+        call_transformer.visit_program(&mut parsed.program);
+    }
     let mut default_transformer = DefaultTransformer {
         ast,
         default_selected_v2: default_selected_v2.clone(),
@@ -5592,7 +5596,9 @@ fn instrument_candidate_with_binding(
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         typescript,
     };
-    default_transformer.visit_program(&mut parsed.program);
+    if diag_level() != "line" {
+        default_transformer.visit_program(&mut parsed.program);
+    }
     let mut extended_transformer = ExtendedTransformer {
         ast,
         coverage_hit_v2: probe_hit_at_v2.clone(),
@@ -5603,7 +5609,9 @@ fn instrument_candidate_with_binding(
         scope_declarations: Vec::new(),
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    extended_transformer.visit_program(&mut parsed.program);
+    if diag_level() != "line" {
+        extended_transformer.visit_program(&mut parsed.program);
+    }
     let mut transformer = ControlProbeV2Transformer {
         ast,
         decisions: &collector.decisions,
@@ -5623,7 +5631,9 @@ fn instrument_candidate_with_binding(
         labelled: false,
         inline_names: None,
     };
-    transformer.visit_program(&mut parsed.program);
+    if diag_level() != "line" {
+        transformer.visit_program(&mut parsed.program);
+    }
     let mut logical_transformer = LogicalValueTransformer {
         ast,
         select_short_v2: select_short_v2.clone(),
@@ -5647,7 +5657,9 @@ fn instrument_candidate_with_binding(
         assignment_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    logical_transformer.visit_program(&mut parsed.program);
+    if diag_level() != "line" {
+        logical_transformer.visit_program(&mut parsed.program);
+    }
     let mut switch_transformer = SwitchTransformer {
         ast,
         coverage_hit: coverage_hit.clone(),
@@ -5655,7 +5667,9 @@ fn instrument_candidate_with_binding(
         names: name_base.fresh(),
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    switch_transformer.visit_program(&mut parsed.program);
+    if diag_level() != "line" {
+        switch_transformer.visit_program(&mut parsed.program);
+    }
     // The probes (with SUPERCOV_MUTANTS=1): each relational comparison of
     // the source records whether its operands were less, equal, greater or
     // unordered, and the infection probes whether Stryker's replacement
@@ -9876,6 +9890,25 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             return None;
         }
 
+        // Diagnostic only (Speed): branch level records each decision's outcome
+        // alone, its test as one condition.
+        if diag_level() == "branch" {
+            let frame = if reads == DecisionReads::Frame {
+                self.scratch_for("_supercovF", plan.inline_frame)
+            } else {
+                String::new()
+            };
+            let applied = AppliedDecision {
+                index: plan.index,
+                frame,
+                values: Vec::new(),
+                inline: plan.inline_frame,
+                forced: [Some(1), Some(2)],
+            };
+            let original = test.take_in(self.ast.allocator);
+            *test = self.instrument_condition(original, &applied, 0);
+            return Some(applied);
+        }
         // Numbered as `instrument_conditions` numbers them, on the same tree.
         let shape = value_shape(test, &mut 0);
         let forced = [shape.forced_vector(false), shape.forced_vector(true)];
@@ -10014,7 +10047,15 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
                 value_shape(expression, &mut next),
             )
         });
-        let is_root = self.value_decisions.values().any(|root| *root == key);
+        let mut is_root = self.value_decisions.values().any(|root| *root == key);
+        // Diagnostic only (Speed): branch level records no value decision's
+        // conditions; its operands' selections are its branches.
+        let value = if diag_level() == "branch" {
+            is_root = false;
+            None
+        } else {
+            value
+        };
         walk_mut::walk_expression(self, expression);
         // Only `visit_conditional_expression` sets the names, at its end, and
         // only `walk_expression` calls it: the expression is that conditional.
@@ -12242,6 +12283,12 @@ fn decimal(buffer: &mut [u8; 20], mut value: usize) -> &[u8] {
             return &buffer[at..];
         }
     }
+}
+
+/// Diagnostic only (Speed): which coverage kinds a run's probes record,
+/// `line`, `branch` (line and branch outcomes) or everything.
+fn diag_level() -> String {
+    std::env::var("SUPERCOV_DIAG_LEVEL").unwrap_or_default()
 }
 
 #[cfg(test)]

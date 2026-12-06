@@ -69,8 +69,9 @@ jobs:
             label: bulletproof
             node: 22
             rounds: 3
-            diagnose: 1
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
+            diagnose: 0
+            answers: 0
+            binaries: line=scripts/diag/level-line.sh,branch=scripts/diag/level-branch.sh,full=binaries/supercov-new/supercov
           # 170 Playwright tests on one worker, base against new on one runner
           # (a Supercov without f8f3d872 could not build it, so it measured
           # new alone until every base had it). Three rounds for the ratio,
@@ -80,7 +81,8 @@ jobs:
             node: 24
             rounds: 3
             diagnose: 0
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
+            answers: 0
+            binaries: line=scripts/diag/level-line.sh,branch=scripts/diag/level-branch.sh,full=binaries/supercov-new/supercov
           # The same on a second runner: runners differ, and the ratio with
           # them, by more than a change of a few seconds moves it.
           - app: rallly
@@ -88,7 +90,8 @@ jobs:
             node: 24
             rounds: 3
             diagnose: 0
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
+            answers: 0
+            binaries: line=scripts/diag/level-line.sh,branch=scripts/diag/level-branch.sh,full=binaries/supercov-new/supercov
           # A large Vite app: its Vitest suite and its production build.
           # Without the profiler: profiled, its unit suite starved the runner
           # until GitHub stopped it, 280 s into the first round, on three runs
@@ -103,13 +106,7 @@ jobs:
             rounds: 3
             diagnose: 0
             answers: 0
-            binaries: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
-          - app: rallly
-            label: rallly-diagnose
-            node: 24
-            rounds: 1
-            diagnose: 1
-            binaries: new=binaries/supercov-new/supercov
+            binaries: line=scripts/diag/level-line.sh,branch=scripts/diag/level-branch.sh,full=binaries/supercov-new/supercov
     # Rallly's tests reach Postgres and Mailpit where its .env.test says.
     services:
       postgres:
