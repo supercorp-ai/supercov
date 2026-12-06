@@ -229,6 +229,69 @@ pub(crate) enum Piece {
     Statement(String),
 }
 
+/// What a node prints as, in order: its own pieces, and each child's print
+/// held whole as one item. A child's pieces are moved once, when the
+/// program's are laid out, not again at every node above it.
+#[derive(Debug, Default)]
+struct Pieces(Vec<Item>);
+
+#[derive(Debug)]
+enum Item {
+    Piece(Piece),
+    Nested(Pieces),
+}
+
+impl Pieces {
+    fn one(piece: Piece) -> Self {
+        Pieces(vec![Item::Piece(piece)])
+    }
+
+    fn push(&mut self, piece: Piece) {
+        self.0.push(Item::Piece(piece));
+    }
+
+    /// A child's print, after what is here.
+    fn extend(&mut self, child: Pieces) {
+        if !child.0.is_empty() {
+            self.0.push(Item::Nested(child));
+        }
+    }
+
+    fn insert_first(&mut self, piece: Piece) {
+        self.0.insert(0, Item::Piece(piece));
+    }
+
+    /// The first piece, as laid out.
+    fn first(&self) -> Option<&Piece> {
+        self.0.iter().find_map(|item| match item {
+            Item::Piece(piece) => Some(piece),
+            Item::Nested(child) => child.first(),
+        })
+    }
+
+    /// Whether, laid out, this is the one piece given.
+    fn is_only(&self, piece: &Piece) -> bool {
+        match self.0.as_slice() {
+            [Item::Piece(only)] => only == piece,
+            [Item::Nested(child)] => child.is_only(piece),
+            _ => false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn lay_out(self, out: &mut Vec<Piece>) {
+        for item in self.0 {
+            match item {
+                Item::Piece(piece) => out.push(piece),
+                Item::Nested(child) => child.lay_out(out),
+            }
+        }
+    }
+}
+
 /// A space where Supercov's text meets the author's and the two would run
 /// into one token: a word into a word (`delete[1]` whose operand Supercov
 /// replaced: `delete __scOS16(…)`), `+` into `+`, `-` into `-`.
@@ -282,7 +345,7 @@ struct Edit {
     start: u32,
     end: u32,
     order: usize,
-    pieces: Vec<Piece>,
+    pieces: Pieces,
 }
 
 fn printed(print: impl FnOnce(&mut Codegen)) -> String {
@@ -363,10 +426,10 @@ impl<'a> Printer<'a, '_> {
         }
     }
 
-    fn emit(&self, index: usize) -> Result<Vec<Piece>, Unsupported> {
+    fn emit(&self, index: usize) -> Result<Pieces, Unsupported> {
         if self.clean[index] {
             let span = self.nodes[index].span;
-            return Ok(vec![Piece::Source(span.start, span.end)]);
+            return Ok(Pieces::one(Piece::Source(span.start, span.end)));
         }
         if self.nodes[index].original && !self.shape_changed(index) {
             self.copy(index)
@@ -520,11 +583,11 @@ impl<'a> Printer<'a, '_> {
     }
 
     /// The author's node, its text copied with its changed children spliced in.
-    fn copy(&self, index: usize) -> Result<Vec<Piece>, Unsupported> {
+    fn copy(&self, index: usize) -> Result<Pieces, Unsupported> {
         let node = &self.nodes[index];
         let (start, end) = (node.span.start, node.span.end);
         let mut edits: Vec<Edit> = Vec::new();
-        let mut pending: Vec<(usize, Vec<Piece>)> = Vec::new();
+        let mut pending: Vec<(usize, Pieces)> = Vec::new();
         let mut present = HashSet::default();
         self.nearest_originals(index, &mut present);
         let mut previous_unterminated: Option<u32> = None;
@@ -566,7 +629,7 @@ impl<'a> Printer<'a, '_> {
             };
             let mut pieces = self.emit(*child)?;
             if let Some(start) = leading {
-                pieces.insert(0, Piece::Source(start, child_node.span.start));
+                pieces.insert_first(Piece::Source(start, child_node.span.start));
             }
             // Supercov's text first: a statement of Supercov's, or one it
             // wrapped around the author's code (`(_optionalCall=0, …)`), which
@@ -593,7 +656,7 @@ impl<'a> Printer<'a, '_> {
                     start: after,
                     end: after,
                     order,
-                    pieces: vec![Piece::Inserted(";".into())],
+                    pieces: Pieces::one(Piece::Inserted(";".into())),
                 });
             }
             if child_node.original && self.unterminated(*child) {
@@ -631,7 +694,7 @@ impl<'a> Printer<'a, '_> {
                         });
                     }
                     let unchanged =
-                        pieces == [Piece::Source(s, e)] || (s == e && pieces.is_empty());
+                        pieces.is_only(&Piece::Source(s, e)) || (s == e && pieces.is_empty());
                     if !unchanged {
                         edits.push(Edit {
                             start: s,
@@ -646,7 +709,7 @@ impl<'a> Printer<'a, '_> {
                     let finalizer = matches!(node.kind, AstKind::TryStatement(statement)
                         if statement.finalizer.as_ref().is_some_and(|block| block.unstable_address() == child_node.kind.address()));
                     let pieces = if finalizer {
-                        let mut keyword = vec![Piece::Inserted("finally".into())];
+                        let mut keyword = Pieces::one(Piece::Inserted("finally".into()));
                         keyword.extend(pieces);
                         keyword
                     } else {
@@ -726,7 +789,7 @@ impl<'a> Printer<'a, '_> {
                             start: from,
                             end: s,
                             order: usize::MAX,
-                            pieces: Vec::new(),
+                            pieces: Pieces::default(),
                         });
                     }
                     from = from.max(e);
@@ -736,13 +799,13 @@ impl<'a> Printer<'a, '_> {
                         start: from,
                         end: removed.2,
                         order: usize::MAX,
-                        pieces: Vec::new(),
+                        pieces: Pieces::default(),
                     });
                 }
             }
         }
         edits.sort_by_key(|edit| (edit.start, edit.end > edit.start, edit.order));
-        let mut pieces = Vec::new();
+        let mut pieces = Pieces::default();
         let mut cursor = start;
         for edit in edits {
             if edit.start < cursor || edit.end > end {
@@ -813,18 +876,18 @@ impl<'a> Printer<'a, '_> {
     }
 
     /// Supercov's node: printed on one line, the author's nodes in it copied.
-    fn generate(&self, index: usize) -> Result<Vec<Piece>, Unsupported> {
+    fn generate(&self, index: usize) -> Result<Pieces, Unsupported> {
         let node = &self.nodes[index];
         if !self.holds_original(index) {
             let text = self.print_pure(node.kind)?;
-            return Ok(vec![if Self::is_statement(node.kind) {
+            return Ok(Pieces::one(if Self::is_statement(node.kind) {
                 Piece::Statement(text)
             } else {
                 Piece::Inserted(text)
-            }]);
+            }));
         }
-        let mut out = Vec::new();
-        let lit = |out: &mut Vec<Piece>, text: &str| out.push(Piece::Inserted(text.to_string()));
+        let mut out = Pieces::default();
+        let lit = |out: &mut Pieces, text: &str| out.push(Piece::Inserted(text.to_string()));
         match node.kind {
             AstKind::ExpressionStatement(statement) => {
                 out.extend(self.expression(&statement.expression, false)?);
@@ -1374,11 +1437,11 @@ impl<'a> Printer<'a, '_> {
 
     /// The object of a member access: the author's, unless it binds as
     /// tightly as a member access, in parens.
-    fn member_object(&self, object: &Expression<'a>) -> Result<Vec<Piece>, Unsupported> {
+    fn member_object(&self, object: &Expression<'a>) -> Result<Pieces, Unsupported> {
         self.expression(object, true)
     }
 
-    fn statement(&self, statement: &Statement<'a>) -> Result<Vec<Piece>, Unsupported> {
+    fn statement(&self, statement: &Statement<'a>) -> Result<Pieces, Unsupported> {
         let index = self.node_of(statement.address())?;
         let mut pieces = self.emit(index)?;
         // An author's statement that relied on automatic semicolon insertion
@@ -1427,7 +1490,7 @@ impl<'a> Printer<'a, '_> {
             && !self.source[node.span.start as usize..node.span.end as usize].ends_with(';')
     }
 
-    fn target(&self, target: &AssignmentTarget<'a>) -> Result<Vec<Piece>, Unsupported> {
+    fn target(&self, target: &AssignmentTarget<'a>) -> Result<Pieces, Unsupported> {
         self.emit(self.node_of(target.address())?)
     }
 
@@ -1441,7 +1504,7 @@ impl<'a> Printer<'a, '_> {
         &self,
         expression: &Expression<'a>,
         operand: bool,
-    ) -> Result<Vec<Piece>, Unsupported> {
+    ) -> Result<Pieces, Unsupported> {
         let index = self.node_of(expression.address())?;
         let pieces = self.emit(index)?;
         let tight = matches!(
@@ -1476,7 +1539,7 @@ impl<'a> Printer<'a, '_> {
             _ => false,
         };
         if (operand || sequence || invoked) && self.nodes[index].original && !tight {
-            let mut wrapped = vec![Piece::Inserted("(".into())];
+            let mut wrapped = Pieces::one(Piece::Inserted("(".into()));
             wrapped.extend(pieces);
             wrapped.push(Piece::Inserted(")".into()));
             return Ok(wrapped);
@@ -1712,7 +1775,9 @@ pub(crate) fn reconcile(
     }
     // Once over the whole program: a space Supercov's text needs beside the
     // author's is the same wherever the two meet.
-    pieces.extend(separate_tokens(source, printer.emit(root)?));
+    let mut emitted = Vec::new();
+    printer.emit(root)?.lay_out(&mut emitted);
+    pieces.extend(separate_tokens(source, emitted));
     if (span.end as usize) < source.len() {
         pieces.push(Piece::Source(span.end, source.len() as u32));
     }
@@ -1815,6 +1880,22 @@ fn off_the_line_start(pieces: Vec<Piece>, source: &str, program: &Program<'_>) -
 /// statement's own start stays unmapped where a tool composes this map with
 /// its own (see `open_statement`).
 fn spaced_blocks(text: &str) -> String {
+    // No string, template or regular expression in it: each brace is code.
+    if !text.contains(['\'', '"', '`', '/']) {
+        let mut spaced = String::with_capacity(text.len() + 4);
+        let mut units = text.chars().peekable();
+        while let Some(unit) = units.next() {
+            spaced.push(unit);
+            if unit == '{'
+                && units
+                    .peek()
+                    .is_some_and(|next| !next.is_whitespace() && *next != '}')
+            {
+                spaced.push(' ');
+            }
+        }
+        return spaced;
+    }
     let units: Vec<char> = text.chars().collect();
     let mut spaced = String::with_capacity(text.len() + 4);
     // Braces opened in code, and whether each opened a template's `${`.
@@ -2447,6 +2528,7 @@ mod tests {
             ("{a()}", "{ a()}"),
             ("{}", "{}"),
             ("if(x){y()}", "if(x){ y()}"),
+            ("{ a()}{\nb()}{{c}}", "{ a()}{\nb()}{ { c}}"),
             (r"/\p{L}+/u.test(s)", r"/\p{L}+/u.test(s)"),
             (r"x=/[{]/;{y()}", r"x=/[{]/;{ y()}"),
             (r"return /a{2}/", r"return /a{2}/"),
