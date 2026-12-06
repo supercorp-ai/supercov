@@ -24,7 +24,10 @@ raw = [r['raw'] for r in lean if 'raw' in r and 'warning:' not in r['raw'] and n
 print(json.dumps({'file': test, 'node_tests': len(nodes), 'agree': len(agree), 'differ': len(differ),
                   'not_run_in_lean': len(missing), 'node_passed': sum(1 for r in nodes.values() if r['ok']),
                   'refused_functions': refused, 'node_ms': int(node_ms), 'lean_ms': int(lean_ms), 'compile_ms': compile_ms,
-                  'lean_output': raw[:3]}))
+                  'lean_output': raw[:3],
+                  # per test: (name, nesting, outcome) — agree, differ, or not run in Lean
+                  'tests': [[k[0], k[1], 'agree' if k in agree else 'differ' if k in differ else 'missing']
+                            for k in nodes]}))
 for k in differ:
     print('  differ', k, 'node', nodes[k].get('error'), '| lean', leans[k].get('error'))
 for k in missing[:5]:
