@@ -50,7 +50,14 @@ leanbin=$(cd "$lean_dir" && lake env sh -c 'command -v lean')
   grep -v '^import ' "$work/gen/Generated/Program.lean"
   sed -e "s#GLOBALS#__shims/node/globals.mjs#; s#TESTSHIM#__shims/node/test.mjs#g; s#TESTFILE#$test#; s#PROJECTROOT#$rootabs#" "$here/Run.lean.in" | python3 -c 'import sys; sys.stdout.write(sys.stdin.read().replace("FILES", sys.argv[1]))' "$files"; } > "$work/run.lean"
 t2=$(python3 -c "import time; print(int(time.time()*1000))")
-(cd "$lean_dir" && LEAN_PATH="$leanpath" "$leanbin" --run "$work/run.lean") > "$work/lean.jsonl" 2> "$work/lean.err"
+# JsLean as native code (its shared library loaded into the interpreter): only the translated
+# modules are interpreted. TESTRUNS_NATIVE=0 interprets JsLean too.
+native=()
+if [ "${TESTRUNS_NATIVE:-1}" != 0 ] && (cd "$lean_dir" && lake build -q JsLean:shared >/dev/null 2>&1); then
+  native=(--load-dynlib="$lean_dir/.lake/build/lib/libjslean_JsLean.dylib")
+  [ -f "${native[0]#*=}" ] || native=(--load-dynlib="$lean_dir/.lake/build/lib/libjslean_JsLean.so")
+fi
+(cd "$lean_dir" && LEAN_PATH="$leanpath" "$leanbin" "${native[@]}" --run "$work/run.lean") > "$work/lean.jsonl" 2> "$work/lean.err"
 t3=$(python3 -c "import time; print(int(time.time()*1000))")
 python3 "$here/where.py" "$work/gen" "$work/lean.jsonl"
 python3 "$here/compare.py" "$work/node.jsonl" "$work/lean.jsonl" "$work/refused.jsonl" \
