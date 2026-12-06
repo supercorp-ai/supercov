@@ -1,7 +1,7 @@
 {
-  "id": "run_3a07848ad647acf6",
-  "startedAt": "2026-12-05T23:36:06.501Z",
-  "durationMs": 216.5,
+  "id": "run_129ee5943fee3d33",
+  "startedAt": "2026-12-06T00:22:43.659Z",
+  "durationMs": 381.7,
   "command": [
     "npm",
     "test"
@@ -33,17 +33,17 @@
     "format": "framed+gzip",
     "file": "evidence.raw.gz",
     "files": 14,
-    "uncompressedBytes": 23173,
-    "compressedBytes": 5602
+    "uncompressedBytes": 23175,
+    "compressedBytes": 5566
   },
   "isolatedBuild": true,
   "timings": {
-    "initializationMs": 6.9,
-    "workspacePreparationMs": 18.4,
-    "adapterSetupMs": 12.5,
+    "initializationMs": 8.9,
+    "workspacePreparationMs": 30.9,
+    "adapterSetupMs": 19.2,
     "instrumentedBuildMs": 0,
-    "testCommandMs": 163,
-    "evidencePublicationMs": 6.2
+    "testCommandMs": 315,
+    "evidencePublicationMs": 3.4
   },
   "copy": 1,
   "recordedBy": "4.34.0"

@@ -1,11 +1,11 @@
-run run_a009e9717d54ff07
+run run_2ae7bbfda71b1aa1
 command: python3 -m pytest -q tests/test_price.py
 
 Coverage
   Lines      64.29% (9/14)
   Branches   50.00% (6/12)
   MC/DC      40.00% (2/5)
-Assertions   not assessed — npx supercov runs run_a009e9717d54ff07 assertions assess
+Assertions   not assessed — npx supercov runs run_2ae7bbfda71b1aa1 assertions assess
 
 By test kind
   unit            2 test(s)  lines  50.00%  branches  50.00%  MC/DC  40.00%
@@ -26,9 +26,9 @@ Remaining
   Files with measurement limits     0
 
 Commands
-  npx supercov runs 'run_a009e9717d54ff07' files
-  npx supercov runs 'run_a009e9717d54ff07' gaps
-  npx supercov runs 'run_a009e9717d54ff07' kinds
-  npx supercov runs 'run_a009e9717d54ff07' runners
-  npx supercov runs 'run_a009e9717d54ff07' scope
-  npx supercov runs run_a009e9717d54ff07 --help
+  npx supercov runs 'run_2ae7bbfda71b1aa1' files
+  npx supercov runs 'run_2ae7bbfda71b1aa1' gaps
+  npx supercov runs 'run_2ae7bbfda71b1aa1' kinds
+  npx supercov runs 'run_2ae7bbfda71b1aa1' runners
+  npx supercov runs 'run_2ae7bbfda71b1aa1' scope
+  npx supercov runs run_2ae7bbfda71b1aa1 --help
