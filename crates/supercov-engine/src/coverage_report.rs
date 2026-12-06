@@ -307,7 +307,7 @@ struct HitTable {
 
 impl HitTable {
     fn decode(self) -> Result<Vec<String>, String> {
-        if self.key.len() % 2 != 0 {
+        if !self.key.len().is_multiple_of(2) {
             return Err("a hit table's key runs are not pairs".into());
         }
         let mut hits = Vec::new();
