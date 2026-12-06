@@ -435,6 +435,13 @@ type GitIntegrity, written and read = closed {
   dirty: boolean
 }
 
+type HitTable, read = closed {
+  keys: [string]
+  key: [int]
+  place: [int]
+  text?: {uint: string}
+}
+
 type InputManifest, written and read = closed {
   schemaVersion: uint
   language: string
@@ -786,6 +793,7 @@ type RuntimeSnapshot, written = closed {
 type RuntimeSnapshot, read = closed {
   decisions?: [DecisionSnapshot]
   hits?: [string]
+  hitTable?: HitTable | null
   events?: [RuntimeEvent]
   eventColumns?: EventColumns | null
   logicals?: [LogicalSnapshot]
