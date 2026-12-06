@@ -19,7 +19,9 @@
 //! and the file is printed as before. Every result is also checked: the copy is
 //! parsed again and must be the program the code generator prints.
 
-use std::collections::{HashMap, HashSet};
+// Fx: the maps are keyed by addresses and spans, which hashing for
+// resistance to collisions only slowed (a fifth of the reconciler's time).
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 
 use oxc_allocator::{Address, Allocator, GetAddress, UnstableAddress};
@@ -67,7 +69,13 @@ impl<'a> Visit<'a> for Recorder<'_> {
 
 /// What the parser made of the source, recorded before the transformers run.
 pub(crate) fn record_original(program: &Program<'_>) -> OriginalNodes {
-    let mut nodes = OriginalNodes::default();
+    // About one node to every four bytes of source: sized once, not grown.
+    let expected = program.source_text.len() / 4;
+    let mut nodes = OriginalNodes {
+        keys: HashSet::with_capacity_and_hasher(expected, Default::default()),
+        children: HashMap::with_capacity_and_hasher(expected, Default::default()),
+        parents: HashMap::with_capacity_and_hasher(expected, Default::default()),
+    };
     Recorder {
         nodes: &mut nodes,
         stack: Vec::new(),
@@ -127,7 +135,7 @@ impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
 /// without such a parent, the first met.
 fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes) {
     let key = |node: &TreeNode<'_>| (node.kind.ty(), node.span.start, node.span.end);
-    let mut seen: HashMap<NodeKey, Vec<usize>> = HashMap::new();
+    let mut seen: HashMap<NodeKey, Vec<usize>> = HashMap::default();
     for (index, node) in nodes.iter().enumerate() {
         if node.original {
             seen.entry(key(node)).or_default().push(index);
@@ -257,6 +265,8 @@ struct Printer<'a, 'o> {
     originals: &'o OriginalNodes,
     nodes: Vec<TreeNode<'a>>,
     by_address: HashMap<Address, usize>,
+    /// Per node, where the first of the author's nodes under it starts.
+    earliest: Vec<Option<u32>>,
 }
 
 /// An edit to an author's node, at a range of its text.
@@ -296,19 +306,7 @@ impl<'a> Printer<'a, '_> {
 
     /// Where the first of the author's nodes under this one starts.
     fn earliest_start(&self, index: usize) -> Option<u32> {
-        self.nodes[index]
-            .children
-            .iter()
-            .filter_map(|child| {
-                let own = self.nodes[*child]
-                    .original
-                    .then_some(self.nodes[*child].span.start);
-                [own, self.earliest_start(*child)]
-                    .into_iter()
-                    .flatten()
-                    .min()
-            })
-            .min()
+        self.earliest[index]
     }
 
     /// The author's nodes nearest under this one, and the range they span.
@@ -365,7 +363,7 @@ impl<'a> Printer<'a, '_> {
             }),
             AstKind::CallExpression(_) | AstKind::NewExpression(_) | AstKind::ArrayExpression(_) => {
                 let key = (node.kind.ty(), node.span.start, node.span.end);
-                let mut present = HashSet::new();
+                let mut present = HashSet::default();
                 self.nearest_originals(index, &mut present);
                 let removed = self
                     .originals
@@ -496,7 +494,7 @@ impl<'a> Printer<'a, '_> {
         let (start, end) = (node.span.start, node.span.end);
         let mut edits: Vec<Edit> = Vec::new();
         let mut pending: Vec<(usize, Vec<Piece>)> = Vec::new();
-        let mut present = HashSet::new();
+        let mut present = HashSet::default();
         self.nearest_originals(index, &mut present);
         let mut previous_unterminated: Option<u32> = None;
         // Where the last of the author's children before this one ends: a
@@ -776,7 +774,7 @@ impl<'a> Printer<'a, '_> {
     /// Whether an author's child missing from the nearest originals still
     /// lies inside one of them (it is then that node's business).
     fn is_inside_kept(&self, index: usize, removed: &NodeKey) -> bool {
-        let mut present = HashSet::new();
+        let mut present = HashSet::default();
         self.nearest_originals(index, &mut present);
         present.iter().any(|(_, start, end)| {
             *start <= removed.1 && removed.2 <= *end && (start, end) != (&removed.1, &removed.2)
@@ -1609,19 +1607,36 @@ pub(crate) fn reconcile(
     source: &str,
     originals: &OriginalNodes,
 ) -> Result<Reconciled, Unsupported> {
+    let expected = originals.keys.len() * 2;
     let mut builder = TreeBuilder {
         originals,
-        nodes: Vec::new(),
+        nodes: Vec::with_capacity(expected),
         stack: Vec::new(),
-        by_address: HashMap::new(),
+        by_address: HashMap::with_capacity_and_hasher(expected, Default::default()),
     };
     builder.visit_program(program);
     keep_one_original_each(&mut builder.nodes, originals);
+    // Children come after their parent: from the last node back, each
+    // child's answer is known before its parent's.
+    let mut earliest: Vec<Option<u32>> = vec![None; builder.nodes.len()];
+    for index in (0..builder.nodes.len()).rev() {
+        earliest[index] = builder.nodes[index]
+            .children
+            .iter()
+            .filter_map(|child| {
+                let own = builder.nodes[*child]
+                    .original
+                    .then_some(builder.nodes[*child].span.start);
+                [own, earliest[*child]].into_iter().flatten().min()
+            })
+            .min();
+    }
     let printer = Printer {
         source,
         originals,
         nodes: builder.nodes,
         by_address: builder.by_address,
+        earliest,
     };
     let root = 0;
     if !printer
@@ -1992,6 +2007,27 @@ impl<'a> VisitMut<'a> for LayoutFlagsCleared {
 /// every token boundary and line end; what Supercov inserted maps to nothing.
 pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_sourcemap::SourceMap {
     let source_lines = LineIndex::new(source);
+    // The source position of an offset, counted on from the last one asked
+    // (the author's text comes in order): counting each from its line's
+    // start was quadratic on a long line.
+    let mut cursor = (0u32, 0u32, 0u32);
+    let mut position = |at: u32| {
+        if at < cursor.0 {
+            let (line, column) = source_lines.position(source, at);
+            cursor = (at, line, column);
+        } else {
+            for unit in source[cursor.0 as usize..at as usize].chars() {
+                if unit == '\n' {
+                    cursor.1 += 1;
+                    cursor.2 = 0;
+                } else {
+                    cursor.2 += unit.len_utf16() as u32;
+                }
+            }
+            cursor.0 = at;
+        }
+        (cursor.1, cursor.2)
+    };
     let mut tokens = Vec::new();
     let (mut line, mut column) = (0u32, 0u32);
     let advance = |text: &str, line: &mut u32, column: &mut u32| {
@@ -2049,7 +2085,7 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                             && !source[*start as usize..]
                                 .starts_with(|unit: char| unit.is_whitespace())
                     })
-                    .map(|start| source_lines.position(source, start));
+                    .map(&mut position);
                 let mut previous_word = false;
                 for (at, unit) in units.iter().enumerate() {
                     let word = unit.is_alphanumeric() || *unit == '_' || *unit == '$';
@@ -2135,7 +2171,7 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                             token.get_dst_line() != line
                         });
                     if (offset == 0 || !word || !previous_word) && unit != '\n' && !indentation {
-                        let (source_line, source_column) = source_lines.position(source, at);
+                        let (source_line, source_column) = position(at);
                         last = Some((source_line, source_column));
                         tokens.push(oxc_sourcemap::Token::new(
                             line,
