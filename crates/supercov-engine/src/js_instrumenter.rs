@@ -683,6 +683,9 @@ fn generate_output(
     });
     #[cfg(test)]
     let plan = {
+        tests::LAST_GENERATED.with(|last| {
+            *last.borrow_mut() = plan.is_some().then(|| Codegen::new().build(program).code);
+        });
         tests::LAST_EDITED.with(|last| {
             *last.borrow_mut() = plan.map(|plan| {
                 crate::js_edits::lay_out(plan, program, source)
@@ -739,9 +742,28 @@ fn generate_output(
                                 std::io::Write::write_all(&mut out, line.as_bytes())
                             });
                     }
+                    // Where the reconciler's program is not the edits', the
+                    // code generator's print of the transformed program says
+                    // which is right.
+                    let generators = || {
+                        crate::js_reconcile::normalized(&edited.code, program.source_type)
+                            .is_some_and(|ours| {
+                                Some(ours)
+                                    == crate::js_reconcile::normalized(
+                                        &Codegen::new().build(program).code,
+                                        program.source_type,
+                                    )
+                            })
+                    };
                     format!(
                         "{}\t{at}\tedits {}\treconciler {}",
-                        if same_program { "program" } else { "differ" },
+                        if same_program {
+                            "program"
+                        } else if generators() {
+                            "generator"
+                        } else {
+                            "differ"
+                        },
                         near(&edited.pieces),
                         near(&reconciled.pieces)
                     )
@@ -6955,7 +6977,7 @@ fn instrument_strong<'a>(
     let probe_file_v2 = names.allocate("__scF");
     let probe_clock_v2 = names.allocate("__scC");
     let probe_hits_v2 = names.allocate("__scS");
-    let placed = crate::js_schemata::place(
+    let (placed, switches) = crate::js_schemata::place(
         allocator,
         program,
         file,
@@ -6998,6 +7020,15 @@ fn instrument_strong<'a>(
         edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssignmentNameSafety),
     };
     assignment_name_safety.visit_program(program);
+    let mut plan = crate::js_edits::Plan::default();
+    for switches in switches {
+        plan.list.add(switches);
+    }
+    plan.list.add(std::mem::replace(
+        &mut assignment_name_safety.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::AssignmentNameSafety),
+    ));
+    let authors = program.body.len();
     let mut runtime_imports = vec![("mcdcBegin", &mcdc_begin)];
     if assignment_name_safety.used {
         runtime_imports.push((
@@ -7048,11 +7079,16 @@ fn instrument_strong<'a>(
         runtime_imports,
         &runtime_object,
     );
+    plan.header = program.body.len() - authors;
     if let Some(wrapper) = capability_wrapper {
         let mut edits = crate::js_edits::Edits::new(crate::js_edits::Stage::CapabilityImports);
-        transform_capability_imports(allocator, program, source, wrapper, &mut edits);
+        // The wrapper's import goes first, before the runtime's bindings.
+        if transform_capability_imports(allocator, program, source, wrapper, &mut edits) > 0 {
+            plan.header += 1;
+        }
+        plan.list.add(edits);
     }
-    let (code, map) = generate_output(program, file, source, originals, None)?;
+    let (code, map) = generate_output(program, file, source, originals, Some(plan))?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -15077,7 +15113,11 @@ pub(crate) mod tests {
             const { std::cell::RefCell::new(None) };
         /// What the last copy laid out from the transformers' edits was made
         /// of, or why it could not be laid out.
-        pub(super) static LAST_EDITED: std::cell::RefCell<Option<Result<Vec<crate::js_reconcile::Piece>, String>>> =
+        pub(crate) static LAST_EDITED: std::cell::RefCell<Option<Result<Vec<crate::js_reconcile::Piece>, String>>> =
+            const { std::cell::RefCell::new(None) };
+        /// The code generator's print of the last program laid out from
+        /// the edits.
+        pub(crate) static LAST_GENERATED: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
     }
 

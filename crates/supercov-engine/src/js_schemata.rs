@@ -1933,6 +1933,35 @@ struct Switches<'p, 'a> {
     /// Whether the file is TypeScript, whose switches keep the original's
     /// types (the module's `# Types`).
     typescript: bool,
+    /// Each switch as text around the author's node.
+    edits: std::cell::RefCell<crate::js_edits::Edits>,
+    /// The switches on a body's or a `case`'s statements.
+    bodies: std::cell::RefCell<crate::js_edits::Edits>,
+}
+
+/// Where the author's node goes in a switch printed to split its text.
+const ORIGINAL: &str = "__supercovStrongOriginal";
+
+/// Takes the author's spans off a copy: a mutant's branch is Supercov's
+/// text, printed, not a second copy of the author's.
+struct ClearSpans;
+
+impl<'a> VisitMut<'a> for ClearSpans {
+    fn visit_span(&mut self, span: &mut Span) {
+        *span = Span::default();
+    }
+}
+
+/// `text` around the placeholder `ORIGINAL`: what goes before the author's
+/// node and what after it.
+fn split(text: &str) -> (String, String) {
+    let at = text
+        .find(ORIGINAL)
+        .expect("a switch printed around its placeholder");
+    let after = &text[at + ORIGINAL.len()..];
+    // A statement placeholder prints its own `;`.
+    let after = after.strip_prefix(';').unwrap_or(after);
+    (text[..at].to_owned(), after.to_owned())
 }
 
 impl<'a> Switches<'_, 'a> {
@@ -1958,7 +1987,43 @@ impl<'a> Switches<'_, 'a> {
             applied: false,
         };
         copy.accept(&mut apply);
-        apply.applied.then_some(copy)
+        if !apply.applied {
+            return None;
+        }
+        copy.accept(&mut ClearSpans);
+        Some(copy)
+    }
+
+    fn placeholder(&self) -> Expression<'a> {
+        self.ast
+            .expression_identifier(Span::default(), self.ast.ident(ORIGINAL))
+    }
+
+    fn placeholder_statements(&self) -> oxc_allocator::Vec<'a, Statement<'a>> {
+        self.ast.vec1(
+            self.ast
+                .statement_expression(Span::default(), self.placeholder()),
+        )
+    }
+
+    /// Records a statement switch around the author's statements from
+    /// `start` to `end`, or at `end` where there are none.
+    fn record_statements(
+        &self,
+        edits: &std::cell::RefCell<crate::js_edits::Edits>,
+        switch: &Statement<'a>,
+        bounds: Option<(u32, u32)>,
+        at: u32,
+    ) {
+        let (open, close) = split(&crate::js_reconcile::print_any_statement(switch));
+        let mut edits = edits.borrow_mut();
+        match bounds {
+            Some((start, end)) => {
+                edits.open_statement(start, end, &open);
+                edits.close_statement(end, start, &close);
+            }
+            None => edits.statement(at, format!("{open}{close}")),
+        }
     }
 
     fn place_expression(&self, expression: &mut Expression<'a>, mutants: &[usize]) {
@@ -1974,14 +2039,47 @@ impl<'a> Switches<'_, 'a> {
                     .map(|applied| (*index, applied))
             })
             .collect::<Vec<_>>();
+        let printed = self.switch_expression(
+            span,
+            branches
+                .iter()
+                .map(|(index, applied)| (*index, applied.clone_in(self.ast.allocator)))
+                .collect(),
+            self.placeholder(),
+            name.as_deref(),
+        );
+        let (open, close) = split(&crate::js_reconcile::print_expression(&printed));
+        // The switch keeps its place whatever is around it, and the
+        // author's node its own whatever its precedence (`a, b`).
+        let sequence = matches!(expression, Expression::SequenceExpression(_));
+        let (open, close) = if sequence {
+            (format!("({open}("), format!("){close})"))
+        } else {
+            (format!("({open}"), format!("{close})"))
+        };
+        self.edits
+            .borrow_mut()
+            .wrap(span.start, span.end, &open, &close, false);
+        let original = expression.take_in(self.ast.allocator);
+        *expression = self.switch_expression(span, branches, original, name.as_deref());
+    }
+
+    /// `a === i ? (h(), <applied>) : ... : <original>`.
+    fn switch_expression(
+        &self,
+        span: Span,
+        branches: Vec<(usize, Expression<'a>)>,
+        original: Expression<'a>,
+        name: Option<&str>,
+    ) -> Expression<'a> {
         // A name is the place's only where the node is an anonymous
         // function or class (`inferred_name`).
-        let mut result = expression.take_in(self.ast.allocator);
-        if let Some(name) = &name {
+        let mut result = original;
+        if let Some(name) = name {
             result = named(self.ast, result, name);
         }
         for (index, mut applied) in branches.into_iter().rev() {
-            if let Some(name) = &name
+            if let Some(name) = name
                 && anonymous(&applied)
             {
                 applied = named(self.ast, applied, name);
@@ -2009,7 +2107,7 @@ impl<'a> Switches<'_, 'a> {
                 result,
             );
         }
-        *expression = result;
+        result
     }
 
     /// `if (a === i) { h(); <applied> } else if ... else { <original> }`.
@@ -2041,6 +2139,16 @@ impl<'a> Switches<'_, 'a> {
         result
     }
 
+    fn clone_branches(
+        &self,
+        branches: &[(usize, oxc_allocator::Vec<'a, Statement<'a>>)],
+    ) -> Vec<(usize, oxc_allocator::Vec<'a, Statement<'a>>)> {
+        branches
+            .iter()
+            .map(|(index, applied)| (*index, applied.clone_in(self.ast.allocator)))
+            .collect()
+    }
+
     fn place_statement(&self, statement: &mut Statement<'a>, mutants: &[usize]) {
         let span = statement.span();
         let branches = mutants
@@ -2051,13 +2159,26 @@ impl<'a> Switches<'_, 'a> {
             })
             .collect::<Vec<_>>();
         let block = matches!(statement, Statement::BlockStatement(_));
-        let original = statement.take_in(self.ast.allocator);
-        let switch = self.switch_if(span, branches, self.ast.vec1(original));
-        *statement = if block {
-            self.ast.statement_block(span, self.ast.vec1(switch))
-        } else {
-            switch
+        let wrapped = |switch: Statement<'a>| {
+            if block {
+                self.ast.statement_block(span, self.ast.vec1(switch))
+            } else {
+                switch
+            }
         };
+        let printed = wrapped(self.switch_if(
+            span,
+            self.clone_branches(&branches),
+            self.placeholder_statements(),
+        ));
+        self.record_statements(
+            &self.edits,
+            &printed,
+            Some((span.start, span.end)),
+            span.end,
+        );
+        let original = statement.take_in(self.ast.allocator);
+        *statement = wrapped(self.switch_if(span, branches, self.ast.vec1(original)));
     }
 
     fn place_body(&self, body: &mut FunctionBody<'a>, mutants: &[usize]) {
@@ -2074,6 +2195,17 @@ impl<'a> Switches<'_, 'a> {
                 })
             })
             .collect::<Vec<_>>();
+        let printed = self.switch_if(
+            body.span,
+            self.clone_branches(&branches),
+            self.placeholder_statements(),
+        );
+        self.record_statements(
+            &self.bodies,
+            &printed,
+            statements_bounds(&body.statements),
+            body.span.end - 1,
+        );
         let original = body.statements.take_in(self.ast.allocator);
         body.statements = self.ast.vec1(self.switch_if(body.span, branches, original));
     }
@@ -2086,9 +2218,28 @@ impl<'a> Switches<'_, 'a> {
                     .map(|applied| (*index, applied.consequent))
             })
             .collect::<Vec<_>>();
+        let printed = self.switch_if(
+            case.span,
+            self.clone_branches(&branches),
+            self.placeholder_statements(),
+        );
+        self.record_statements(
+            &self.bodies,
+            &printed,
+            statements_bounds(&case.consequent),
+            case.span.end,
+        );
         let original = case.consequent.take_in(self.ast.allocator);
         case.consequent = self.ast.vec1(self.switch_if(case.span, branches, original));
     }
+}
+
+/// Where the first of `statements` starts and the last ends.
+fn statements_bounds(statements: &[Statement<'_>]) -> Option<(u32, u32)> {
+    Some((
+        statements.first()?.span().start,
+        statements.last()?.span().end,
+    ))
 }
 
 impl<'a> VisitMut<'a> for Switches<'_, 'a> {
@@ -2136,7 +2287,7 @@ pub(crate) fn place<'a>(
     mutants: &[LedgerMutant],
     record: &str,
     kept: &HashSet<(u32, u32)>,
-) -> Vec<StrongMutant> {
+) -> (Vec<StrongMutant>, [crate::js_edits::Edits; 2]) {
     let plans = plans(program, program.source_text, file, mutants, kept);
     let mut places = HashMap::<PlaceKey, Vec<usize>>::default();
     for (index, plan) in plans.iter().enumerate() {
@@ -2151,15 +2302,23 @@ pub(crate) fn place<'a>(
         plans: &plans,
         places,
         typescript: program.source_type.is_typescript(),
+        edits: std::cell::RefCell::new(crate::js_edits::Edits::new(crate::js_edits::Stage::Strong)),
+        bodies: std::cell::RefCell::new(crate::js_edits::Edits::new(
+            crate::js_edits::Stage::StrongBody,
+        )),
     };
     switches.visit_program(program);
-    plans
+    let mutants = plans
         .iter()
         .map(|plan| StrongMutant {
             is_static: plan.is_static,
             unplaceable: plan.placement.as_ref().err().copied(),
         })
-        .collect()
+        .collect();
+    (
+        mutants,
+        [switches.bodies.into_inner(), switches.edits.into_inner()],
+    )
 }
 
 #[cfg(test)]
@@ -2227,6 +2386,70 @@ mod tests {
             "{file}: {:?}\n{}",
             parsed.errors,
             output.code
+        );
+    }
+
+    /// The strong copy laid out from the edits: it parses, and it is the
+    /// program the code generator prints for the switched program.
+    ///
+    /// The reconciler's copy of these is another program, which its check
+    /// refuses: the candidate's own result is not read.
+    fn edited_is_the_generators(source: &str, file: &str) -> String {
+        STRONG_FOR_TEST.with(|flag| flag.set(Some(true)));
+        let _ = instrument_candidate(source, file);
+        STRONG_FOR_TEST.with(|flag| flag.set(None));
+        let edited: String = crate::js_instrumenter::tests::LAST_EDITED
+            .with(|last| last.borrow_mut().take())
+            .expect("a copy laid out from the edits")
+            .unwrap_or_else(|why| panic!("{file}: {why}"))
+            .into_iter()
+            .map(|piece| match piece {
+                crate::js_reconcile::Piece::Source(start, end) => {
+                    source[start as usize..end as usize].to_owned()
+                }
+                crate::js_reconcile::Piece::Inserted(text)
+                | crate::js_reconcile::Piece::Statement(text) => text,
+            })
+            .collect();
+        let generated = crate::js_instrumenter::tests::LAST_GENERATED
+            .with(|last| last.borrow_mut().take())
+            .expect("the code generator's print");
+        assert!(
+            edited.contains("__supercovStrong.a==="),
+            "{file}: no switch"
+        );
+        let source_type = project_source_type(Path::new(file)).unwrap();
+        let edited_program = crate::js_reconcile::normalized(&edited, source_type)
+            .unwrap_or_else(|| panic!("{file}: the edits' copy does not parse\n{edited}"));
+        assert_eq!(
+            Some(edited_program),
+            crate::js_reconcile::normalized(&generated, source_type),
+            "{file}\n{edited}"
+        );
+        edited
+    }
+
+    /// A switch on an `if`'s conditional test keeps its `?` and `:`.
+    #[test]
+    fn a_switched_conditional_test_keeps_its_branches() {
+        let edited = edited_is_the_generators(
+            "export function f(options) {\n  if (options == null ? void 0 : options.actionResult) {\n    return 1;\n  }\n  return 2;\n}\n",
+            "src/oc.js",
+        );
+        assert!(!edited.contains(")(__supercovStrong.h()"), "{edited}");
+    }
+
+    /// A statement switch after a bare `return`, and after a statement
+    /// with no `;`, stays a statement of its own.
+    #[test]
+    fn a_statement_switch_after_an_unterminated_statement_stands_alone() {
+        edited_is_the_generators(
+            "export function g(meta: boolean, data: number) {\n  if (!meta) return\n  add(data)\n  const x = data\n  return x\n}\nfunction add(n: number) { return n }\n",
+            "src/asi.ts",
+        );
+        edited_is_the_generators(
+            "export function h(a, b) {\n  let c = a\n  if (a > b) c = b\n  return c\n}\n",
+            "src/asi.js",
         );
     }
 
@@ -2738,7 +2961,7 @@ mod tests {
         let allocator = Allocator::default();
         let source_type = project_source_type(Path::new(file)).unwrap();
         let mut program = Parser::new(&allocator, source, source_type).parse().program;
-        let placed = place(&allocator, &mut program, file, mutants, "r", kept);
+        let (placed, _) = place(&allocator, &mut program, file, mutants, "r", kept);
         let code = oxc_codegen::Codegen::new().build(&program).code;
         (code, placed)
     }
