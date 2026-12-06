@@ -294,6 +294,23 @@ impl<'a> Printer<'a, '_> {
             .any(|child| self.nodes[*child].original || self.holds_original(*child))
     }
 
+    /// Where the first of the author's nodes under this one starts.
+    fn earliest_start(&self, index: usize) -> Option<u32> {
+        self.nodes[index]
+            .children
+            .iter()
+            .filter_map(|child| {
+                let own = self.nodes[*child]
+                    .original
+                    .then_some(self.nodes[*child].span.start);
+                [own, self.earliest_start(*child)]
+                    .into_iter()
+                    .flatten()
+                    .min()
+            })
+            .min()
+    }
+
     /// The author's nodes nearest under this one, and the range they span.
     fn original_range(&self, index: usize) -> Option<(u32, u32)> {
         let mut range: Option<(u32, u32)> = None;
@@ -487,8 +504,21 @@ impl<'a> Printer<'a, '_> {
         let mut previous_end: Option<u32> = None;
         for (order, child) in node.children.iter().enumerate() {
             let child_node = &self.nodes[*child];
+            // An author's node starts where its first text does: a class's
+            // decorators come before `export` (`@decorate export class C`),
+            // outside the declaration's own span.
+            let leading = if child_node.original {
+                // The parent whose own text holds them takes them in.
+                self.earliest_start(*child)
+                    .filter(|start| *start < child_node.span.start && *start >= node.span.start)
+            } else {
+                None
+            };
             let range = if child_node.original {
-                Some((child_node.span.start, child_node.span.end))
+                Some((
+                    leading.unwrap_or(child_node.span.start),
+                    child_node.span.end,
+                ))
             } else {
                 // Supercov's node whose author's code is inside one of the
                 // author's siblings, which keeps it: a name a wrapper imports
@@ -505,7 +535,10 @@ impl<'a> Printer<'a, '_> {
                     })
                 })
             };
-            let pieces = self.emit(*child)?;
+            let mut pieces = self.emit(*child)?;
+            if let Some(start) = leading {
+                pieces.insert(0, Piece::Source(start, child_node.span.start));
+            }
             // Supercov's text first: a statement of Supercov's, or one it
             // wrapped around the author's code (`(_optionalCall=0, …)`), which
             // would read as a continuation of a statement without its `;`.
