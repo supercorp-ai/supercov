@@ -5573,6 +5573,8 @@ fn instrument_candidate_with_binding(
         after_statement: None,
         label_body: false,
         labelled: false,
+        in_list: false,
+        spliced: None,
         inline_names: None,
     };
     transformer.visit_program(&mut parsed.program);
@@ -9183,6 +9185,11 @@ struct ControlProbeV2Transformer<'a, 's> {
     /// The statement being walked is a label's body: a `break` of that label
     /// in it goes to the statement after it.
     labelled: bool,
+    /// The statement being visited is an item of a statement list, where
+    /// what records its outcome goes beside it rather than in a block with
+    /// it: `spliced` hands the list those statements.
+    in_list: bool,
+    spliced: Option<(Option<Statement<'a>>, Statement<'a>)>,
     /// The temporaries of a decision inside a parameter default, for the
     /// arrow that has to declare them around its conditional expression.
     inline_names: Option<Vec<String>>,
@@ -9852,6 +9859,25 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
 }
 
 impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
+    fn visit_statements(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
+        let original = statements.take_in(self.ast.allocator);
+        let mut visited = self.ast.vec_with_capacity(original.len());
+        for mut statement in original {
+            self.in_list = true;
+            self.visit_statement(&mut statement);
+            self.in_list = false;
+            match self.spliced.take() {
+                Some((before, after)) => {
+                    visited.extend(before);
+                    visited.push(statement);
+                    visited.push(after);
+                }
+                None => visited.push(statement),
+            }
+        }
+        *statements = visited;
+    }
+
     fn visit_program(&mut self, program: &mut Program<'a>) {
         self.enter_declaration_scope();
         walk_mut::walk_program(self, program);
@@ -9907,6 +9933,7 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
     // on its statement, where `break` and `continue` look for it, and the
     // block goes around the outermost label.
     fn visit_statement(&mut self, statement: &mut Statement<'a>) {
+        let in_list = std::mem::take(&mut self.in_list);
         let label_body = self.label_body;
         self.label_body = matches!(statement, Statement::LabeledStatement(_));
         self.labelled = label_body;
@@ -9916,6 +9943,13 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
             return;
         }
         if let Some((before, after)) = self.after_statement.take() {
+            // In a list, beside it: V8 drew a range of its own for a guard
+            // inside Supercov's block (`{ if (x) return; 1 && end(…) }`) and
+            // split the author's range after the `if` in two.
+            if in_list {
+                self.spliced = Some((before, after));
+                return;
+            }
             let decided = statement.take_in(self.ast.allocator);
             let mut recorded = self.ast.vec_with_capacity(3);
             recorded.extend(before);
@@ -15116,6 +15150,16 @@ export function shapes(n: number): unknown {
         output.unwrap()
     }
 
+    /// Text with each line's indentation taken off: where Supercov's records
+    /// sit beside a statement in its list rather than in a block with it,
+    /// the shape is the same, a level shallower.
+    fn unindented(text: &str) -> String {
+        text.lines()
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn decision_shape(source: &str, file: &str) -> String {
         let output = without_probes(source, file);
         // The file's own end, `__scE<n>`, bound beside its hit.
@@ -15204,17 +15248,20 @@ export function shapes(n: number): unknown {
             // a coverage tool the tests run: it is recorded after the `if`.
             // A guard's consequent never runs to its end, so the statement
             // after it runs only when the test was false: no frame says so.
-            "\t\t}\n\t\t1 && END(0, t0 + +!!t1 + 3 * +!!t2);\n\t}",
+            "\t\t}\n\t\t1 && END(0, t0 + +!!t1 + 3 * +!!t2);",
             // Any other `if`: when the frame says it has not been.
             "if ((t3 = 1, t5 = 0, t4 = client) && (t3 += 3, t5 = strict)) {\n\t\t\tEND(1, 8, 1), t3 = 0;",
-            "\t\t}\n\t\tt3 && END(1, t3 + +!!t4 + 3 * +!!t5);\n\t}",
+            "\t\t}\n\t\tt3 && END(1, t3 + +!!t4 + 3 * +!!t5);",
             // A lone condition's value is the outcome: each branch records its
             // one vector, and the test is left as written.
             "if (!list) {\n\t\tEND(2, 2, 1);",
             "} else {\n\t\tEND(2, 1);",
             "return list ? (void END(3, 2, 1), list[0]) : (void END(3, 1), undefined);",
         ] {
-            assert!(shaped.contains(expected), "{expected}\n{shaped}");
+            assert!(
+                unindented(&shaped).contains(&unindented(expected)),
+                "{expected}\n{shaped}"
+            );
         }
     }
 
@@ -15254,7 +15301,10 @@ export function shapes(n: number): unknown {
             "done: if (t1 = 1, n > 3) {\n\t\t\tEND(5, 2, 1), t1 = 0;",
             "\t\t}\n\t\tt1 && END(5, 1);",
         ] {
-            assert!(shaped.contains(expected), "{expected}\n{shaped}");
+            assert!(
+                unindented(&shaped).contains(&unindented(expected)),
+                "{expected}\n{shaped}"
+            );
         }
     }
 
@@ -15279,16 +15329,19 @@ export function shapes(n: number): unknown {
             // The label stays on its loop, for `continue walk`.
             // A lone condition keeps only the frame, which says a test ran
             // whose outcome is not yet recorded.
-            "{\n\t\twalk: while (t0 = 1, i < limit) {\n\t\t\tEND(0, 2, 1), t0 = 0;",
-            "\t\t}\n\t\tt0 && END(0, 1);\n\t}",
+            "walk: while (t0 = 1, i < limit) {\n\t\t\tEND(0, 2, 1), t0 = 0;",
+            "\t\t}\n\t\tt0 && END(0, 1);",
             // A `do … while` body runs before its test: the frame says whether
             // one came before this iteration, and starts cleared.
-            "{\n\t\tt1 = 0;\n\t\tdo {\n\t\t\tt1 && (END(2, 2, 1), t1 = 0);",
-            "} while (t1 = 1, i > 0);\n\t\tt1 && END(2, 1);\n\t}",
+            "t1 = 0;\n\t\tdo {\n\t\t\tt1 && (END(2, 2, 1), t1 = 0);",
+            "} while (t1 = 1, i > 0);\n\t\tt1 && END(2, 1);",
             "for (let j = 0; t2 = 1, j < limit; j++) {\n\t\t\tEND(3, 2, 1), t2 = 0;",
-            "\t\t}\n\t\tt2 && END(3, 1);\n\t}",
+            "\t\t}\n\t\tt2 && END(3, 1);",
         ] {
-            assert!(shaped.contains(expected), "{expected}\n{shaped}");
+            assert!(
+                unindented(&shaped).contains(&unindented(expected)),
+                "{expected}\n{shaped}"
+            );
         }
     }
 
@@ -15391,7 +15444,10 @@ export function shapes(n: number): unknown {
             // what the test narrowed.
             "(() => {\n\tlet t1, t2, t3;\n\treturn (t1 = 1, t3 = 0, t2 = n > 5) && (t1 += 3, t3 = n < 9) ? (void END(1, 8, 1), \"high\") : (void END(1, t1 + +!!t2 + 3 * +!!t3), \"low\");\n})()",
         ] {
-            assert!(shaped.contains(expected), "{expected}\n{shaped}");
+            assert!(
+                unindented(&shaped).contains(&unindented(expected)),
+                "{expected}\n{shaped}"
+            );
         }
     }
 
