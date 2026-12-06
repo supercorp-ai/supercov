@@ -425,6 +425,12 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
     if isLoopPrim name then
       if let some run := loopPrim? d name args then return ← run
     if name == "global:process.cwd" then return ← callExt "env:process.cwd()" .undef #[]
+    -- `path.resolve` of relative paths resolves against the working directory, as Node does.
+    if (name == "node:path#resolve" || name.endsWith ".resolve" && name.startsWith "node:path#") &&
+        args.all (· matches .str _) &&
+        !args.any (fun a => match a with | .str p => p.size > 0 && p[0]! == '/'.toNat.toUInt16 | _ => false) then
+      let cwd ← callExt "env:process.cwd()" .undef #[]
+      if let some run := Node.platformCall? name this (#[cwd] ++ args) then return ← run
     if name == "global:JSON.stringify" && args.size > 1 then return ← jsonStringifyWith d args
     -- `Error(msg, { cause })` called without `new` makes an error all the same.
     if ["global:Error", "global:TypeError", "global:RangeError", "global:SyntaxError",
@@ -443,6 +449,21 @@ def constructP (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
     if let some (g, _) ← mockedExt? name then return ← construct d g args
     if name.startsWith "global:" then
       if let some (g, _) ← definedGlobal? (name.drop 7).toString then return ← construct d g args
+    -- `new RegExp(pattern, flags)`: a pattern string is the source as a literal writes it; a
+    -- regex pattern gives its source (and its flags when none are given).
+    if name == "global:RegExp" then
+      let flags ← match arg args 1 with
+        | .undef => pure none
+        | v => some <$> toStr v
+      match arg args 0 with
+      | .ref a =>
+        if let .regex src fl := (← load a).kind then
+          return ← regexNew src ((flags.map (·.toString)).getD fl)
+      | _ => pure ()
+      let src ← match arg args 0 with
+        | .undef => pure "(?:)"
+        | v => do pure (← toStr v).toString
+      return ← regexNew src ((flags.map (·.toString)).getD "")
     let builtin := name == "global:Promise" ||
       (name.startsWith "global:" && newBuiltinNames.contains (name.drop 7).toString)
     if !builtin then
@@ -450,7 +471,18 @@ def constructP (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
         return ← run
   construct d c args
 
+/-- A regex's `source` and flag getters (`r.source`, `r.flags`, `r.global`, …). -/
+def regexGetter? (d : Dispatch) (v : Val) (k : String) : JS (Option Val) := do
+  if !["source", "flags", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets",
+      "sticky", "hasIndices"].contains k then return none
+  match v with
+  | .ref a =>
+    let o ← load a
+    if o.kind matches .regex .. then return some (← regexMethod d a o k #[]) else return none
+  | _ => return none
+
 def getPropP (d : Dispatch) (v : Val) (k : Key) : JS Val := do
+  if let some r ← regexGetter? d v k.toString then return r
   if let some (a, o) ← platformHost? v then
     match Node.platformGet? a o k with
     | some run => return ← run
@@ -463,6 +495,7 @@ def getVP (d : Dispatch) (v k : Val) : JS Val := do getPropP d v (← toKey k)
 def putVP (d : Dispatch) (v k x : Val) : JS Unit := do putVD d (← resolveExt v) k x
 
 def builtinGetP (d : Dispatch) (v : Val) (k : String) : JS Val := do
+  if let some r ← regexGetter? d v k then return r
   if (← platformHost? v).isSome then return ← getPropP d v (Str.ofString k)
   resolveExt (← builtinGetD d v k)
 

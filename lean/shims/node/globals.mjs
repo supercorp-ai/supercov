@@ -161,3 +161,15 @@ defineGlobal('Object.defineProperty', (o, k, desc) => {
   if ('value' in desc) o[k] = desc.value
   return o
 })
+// Freezing is recorded, not enforced: a later write to a frozen object succeeds in the model
+// (it throws in strict-mode JavaScript). Programs freeze constants they never write.
+const frozen = new Set()
+defineGlobal('Object.freeze', (o) => {
+  if ((typeof o === 'object' && o !== null) || typeof o === 'function') frozen.add(o)
+  return o
+})
+defineGlobal('Object.isFrozen', (o) => (typeof o !== 'object' && typeof o !== 'function') || o === null || frozen.has(o))
+defineGlobal('Object.prototype.hasOwnProperty.call', (o, k) => ownKeys(o).includes(String(k)))
+// Registered symbols (`Symbol.for`) as property keys: a reserved string per key, the same for
+// the same key. Not modelled: `typeof` (it says "string"), and their absence from `Object.keys`.
+defineGlobal('Symbol.for', (key) => `@@Symbol.for(${String(key)})`)

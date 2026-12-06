@@ -125,6 +125,18 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
   | "Math.floor" => some do return .num (← toNum a0).floor
   | "Math.ceil" => some do return .num (← toNum a0).ceil
   | "Math.abs" => some do return .num (← toNum a0).abs
+  -- Halves round up (towards +∞), as JS does: floor(x + 0.5), keeping NaN and infinities.
+  | "Math.round" => some do
+    let x ← toNum a0
+    return .num (if x.isNaN || x.isInf then x else (x + 0.5).floor)
+  | "Math.trunc" => some do
+    let x ← toNum a0
+    return .num (if x < 0 then x.ceil else x.floor)
+  | "Math.sign" => some do
+    let x ← toNum a0
+    return .num (if x.isNaN then x else if x > 0 then 1 else if x < 0 then -1 else x)
+  | "Math.sqrt" => some do return .num (← toNum a0).sqrt
+  | "Math.pow" => some do return .num (Float.pow (← toNum a0) (← toNum (arg args 1)))
   | "Number" => some do return .num (← if args.isEmpty then pure 0 else toNum a0)
   | "String" => some do return .str (← if args.isEmpty then pure #[] else toStr a0)
   | "Boolean" => some do return .bool (truthy a0)

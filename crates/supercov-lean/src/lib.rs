@@ -507,6 +507,9 @@ struct Ctx<'s> {
     class_privs: Vec<BTreeSet<String>>,
     /// Inside an `async` body, emitting an await-free expression as one `JS` action.
     in_js: bool,
+    /// Lean names of declarations that shadow a local of an enclosing block, by (function
+    /// depth, block depth, name): Lean does not let a `let mut` shadow another.
+    shadow_names: BTreeMap<(usize, usize, String), String>,
     /// Cells created before their declaration (frame depth, scope depth, name), because a
     /// hoisted function declaration captures them.
     precreated: BTreeSet<(usize, usize, String)>,
@@ -626,6 +629,41 @@ fn contains_await(e: &Expression) -> bool {
     f.0
 }
 
+/// The size of Lean text after which a module's top-level code continues in a new part.
+const BODY_PART_BYTES: usize = 6000;
+
+/// Whether module code awaits at its top level (not in functions), other than `await import("m")`
+/// of a static specifier, which reads the namespace at once.
+fn top_level_awaits(s: &Statement) -> bool {
+    #[derive(Default)]
+    struct Finder(bool);
+    impl<'a> Visit<'a> for Finder {
+        fn visit_await_expression(&mut self, it: &AwaitExpression<'a>) {
+            let static_import = matches!(
+                it.argument.without_parentheses(),
+                Expression::ImportExpression(ie)
+                    if matches!(ie.source, Expression::StringLiteral(_)) && ie.options.is_none()
+            );
+            if !static_import {
+                self.0 = true;
+            }
+            walk::walk_await_expression(self, it);
+        }
+        fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+            if it.r#await {
+                self.0 = true;
+            }
+            walk::walk_for_of_statement(self, it);
+        }
+        fn visit_function(&mut self, _it: &Function<'a>, _f: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _it: &ArrowFunctionExpression<'a>) {}
+        fn visit_class_body(&mut self, _it: &ClassBody<'a>) {}
+    }
+    let mut f = Finder::default();
+    f.visit_statement(s);
+    f.0
+}
+
 impl<'s> Ctx<'s> {
     fn fresh(&mut self, base: &str) -> String {
         self.tmp += 1;
@@ -654,17 +692,45 @@ impl<'s> Ctx<'s> {
         self.module_vars.get(name).map(|i| Binding::Module(*i))
     }
 
+    /// The Lean name of a local of the current function (`shadow_names` for a shadowing one).
+    fn lname(&self, name: &str) -> String {
+        if let Some(f) = self.frames.last()
+            && let Some(i) = f
+                .scope
+                .iter()
+                .rposition(|m| matches!(m.get(name), Some(Binding::Local | Binding::Cell)))
+            && let Some(n) = self
+                .shadow_names
+                .get(&(self.frames.len(), i, name.to_string()))
+        {
+            return n.clone();
+        }
+        ident(name)
+    }
+
     fn declare(&mut self, name: &str) -> Binding {
         let cell = self
             .frames
             .last()
             .is_some_and(|f| f.info.cells.contains(name));
         let b = if cell { Binding::Cell } else { Binding::Local };
-        self.frame()
-            .scope
-            .last_mut()
-            .unwrap()
-            .insert(name.to_string(), b.clone());
+        let depth = self.frames.len();
+        let f = self.frame();
+        let at = f.scope.len() - 1;
+        // Internal names (`%home`, `%this`) keep their one Lean name.
+        let shadows = !name.starts_with('%')
+            && f.scope[..at]
+                .iter()
+                .any(|m| matches!(m.get(name), Some(Binding::Local | Binding::Cell)));
+        f.scope[at].insert(name.to_string(), b.clone());
+        let key = (depth, at, name.to_string());
+        if shadows {
+            self.tmp += 1;
+            let n = format!("{}_s{}", ident(name), self.tmp);
+            self.shadow_names.insert(key, n);
+        } else {
+            self.shadow_names.remove(&key);
+        }
         b
     }
 
@@ -672,8 +738,8 @@ impl<'s> Ctx<'s> {
 
     fn read_name(&mut self, name: &str) -> R<String> {
         Ok(match self.lookup(name) {
-            Some(Binding::Local) => format!("(pure {})", ident(name)),
-            Some(Binding::Cell) => format!("(cellGet {})", ident(name)),
+            Some(Binding::Local) => format!("(pure {})", self.lname(name)),
+            Some(Binding::Cell) => format!("(cellGet {})", self.lname(name)),
             Some(Binding::Captured(i)) => format!("(cellGet (cap[{i}]!))"),
             Some(Binding::Module(i)) => {
                 self.record_slot(i);
@@ -698,8 +764,8 @@ impl<'s> Ctx<'s> {
     /// Statement-level write of a name.
     fn write_name(&mut self, name: &str, value: &str) -> R<String> {
         Ok(match self.lookup(name) {
-            Some(Binding::Local) => format!("{} := {}", ident(name), value),
-            Some(Binding::Cell) => format!("cellSet {} {}", ident(name), value),
+            Some(Binding::Local) => format!("{} := {}", self.lname(name), value),
+            Some(Binding::Cell) => format!("cellSet {} {}", self.lname(name), value),
             Some(Binding::Captured(i)) => format!("cellSet (cap[{i}]!) {value}"),
             Some(Binding::Module(i)) if i < self.own_slots => {
                 format!("cellSet (mod[{i}]!) {value}")
@@ -1541,7 +1607,7 @@ impl<'s> Ctx<'s> {
         let mut caps = Vec::new();
         for name in &info.free {
             match self.lookup(name) {
-                Some(Binding::Cell) => caps.push(ident(name)),
+                Some(Binding::Cell) => caps.push(self.lname(name)),
                 Some(Binding::Captured(i)) => caps.push(format!("cap[{i}]!")),
                 Some(Binding::Local) => return refuse(format!("captured non-cell {name}")),
                 _ => {}
@@ -1577,7 +1643,7 @@ impl<'s> Ctx<'s> {
         } else {
             let b = self.declare(&name);
             if matches!(b, Binding::Cell) {
-                let _ = writeln!(out, "{ind}let {} ← cellNew Val.undef", ident(&name));
+                let _ = writeln!(out, "{ind}let {} ← cellNew Val.undef", self.lname(&name));
             }
             b
         };
@@ -1587,10 +1653,10 @@ impl<'s> Ctx<'s> {
         }
         match b {
             Binding::Cell => {
-                let _ = writeln!(out, "{ind}cellSet {} {f}", ident(&name));
+                let _ = writeln!(out, "{ind}cellSet {} {f}", self.lname(&name));
             }
             _ => {
-                let _ = writeln!(out, "{ind}let mut {} := {f}", ident(&name));
+                let _ = writeln!(out, "{ind}let mut {} := {f}", self.lname(&name));
             }
         }
         for l in statics {
@@ -1609,12 +1675,12 @@ impl<'s> Ctx<'s> {
             None
         };
         if matches!(b, Some(Binding::Cell)) {
-            pre.push(format!("let {} ← cellNew Val.undef", ident(name)));
+            pre.push(format!("let {} ← cellNew Val.undef", self.lname(name)));
         }
         let (lines, f, statics) = self.class_def(c, name)?;
         pre.extend(lines);
         if matches!(b, Some(Binding::Cell)) {
-            pre.push(format!("cellSet {} {f}", ident(name)));
+            pre.push(format!("cellSet {} {f}", self.lname(name)));
         }
         pre.extend(statics);
         pre.push(format!("pure {f}"));
@@ -2357,7 +2423,7 @@ impl<'s> Ctx<'s> {
             } else {
                 "cellNew Val.undef"
             };
-            let _ = writeln!(out, "{ind}let {} ← {make}", ident(&n));
+            let _ = writeln!(out, "{ind}let {} ← {make}", self.lname(&n));
             self.precreated.insert((depth, scope_depth, n));
         }
         // Every declaration's cell exists before any closure is made, so declarations can
@@ -2368,7 +2434,7 @@ impl<'s> Ctx<'s> {
                 let name = f.id.as_ref().ok_or("function name")?.name.to_string();
                 let b = self.declare(&name);
                 if matches!(b, Binding::Cell) {
-                    let _ = writeln!(out, "{ind}let {} ← cellNew Val.undef", ident(&name));
+                    let _ = writeln!(out, "{ind}let {} ← cellNew Val.undef", self.lname(&name));
                 }
                 fns.push((f, name, b));
             }
@@ -2391,10 +2457,10 @@ impl<'s> Ctx<'s> {
             let clo = self.closure(fid, f.span.start)?;
             match b {
                 Binding::Cell => {
-                    let _ = writeln!(out, "{ind}cellSet {} (← {clo})", ident(&name));
+                    let _ = writeln!(out, "{ind}cellSet {} (← {clo})", self.lname(&name));
                 }
                 _ => {
-                    let _ = writeln!(out, "{ind}let {} ← {clo}", ident(&name));
+                    let _ = writeln!(out, "{ind}let {} ← {clo}", self.lname(&name));
                 }
             }
         }
@@ -2414,16 +2480,16 @@ impl<'s> Ctx<'s> {
             BindingPattern::BindingIdentifier(id) => {
                 let name = id.name.to_string();
                 if self.take_precreated(&name) {
-                    let _ = writeln!(out, "{ind}cellSet {} {v}", ident(&name));
+                    let _ = writeln!(out, "{ind}cellSet {} {v}", self.lname(&name));
                     return Ok(());
                 }
                 match self.declare(&name) {
                     Binding::Cell => {
-                        let _ = writeln!(out, "{ind}let {} ← cellNew {v}", ident(&name));
+                        let _ = writeln!(out, "{ind}let {} ← cellNew {v}", self.lname(&name));
                     }
                     _ => {
                         let m = if mutable { "let mut" } else { "let" };
-                        let _ = writeln!(out, "{ind}{m} {} := {v}", ident(&name));
+                        let _ = writeln!(out, "{ind}{m} {} := {v}", self.lname(&name));
                     }
                 }
             }
@@ -2557,7 +2623,7 @@ impl<'s> Ctx<'s> {
                             && !f.scope.last().is_some_and(|m| m.contains_key(&n))
                         {
                             self.declare(&n);
-                            let _ = writeln!(out, "{ind}let {} ← cellNewTDZ", ident(&n));
+                            let _ = writeln!(out, "{ind}let {} ← cellNewTDZ", self.lname(&n));
                             self.precreated.insert((depth, scope_depth, n));
                         }
                     }
@@ -3019,6 +3085,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         in_switch: 0,
         class_privs: vec![],
         in_js: false,
+        shadow_names: BTreeMap::new(),
         precreated: BTreeSet::new(),
         chain: None,
         own_slots: 0,
@@ -3318,20 +3385,32 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
     // The module's own calls are those of its top-level code (functions were reported).
     cx.calls = vec![BTreeSet::new()];
 
-    // Module evaluation: the top-level statements in order, as `body`.
+    // Module evaluation: the top-level statements in order, as `body`. Module code that awaits
+    // runs as an async body: its first `await` ends `body`, the rest runs as continuations, and
+    // the body's promise is recorded (`moduleAwaits`) for the runner to wait on.
+    let tla = top_stmts.iter().any(|s| top_level_awaits(s));
     cx.frames.push(Frame {
         info: top_info,
         cap: vec![],
         scope: vec![BTreeMap::new()],
-        // Module code has no `this` of its own (ESM: undefined) and no `await` (not modelled).
+        // Module code has no `this` of its own (ESM: undefined).
         is_arrow: true,
-        is_async: false,
+        is_async: tla,
         ctor: None,
         home: None,
     });
     let mut init_body = String::new();
+    // Where the body splits into separately compiled parts (a sync body only): Lean's compiler
+    // is superlinear in one definition's size, and module code that builds many values at its
+    // top level (schemas, tables) is long.
+    let mut cuts: Vec<usize> = vec![];
+    let mut part_start = 0usize;
     let init_result: R<()> = (|| {
         for s in &top_stmts {
+            if !tla && init_body.len() - part_start > BODY_PART_BYTES {
+                cuts.push(init_body.len());
+                part_start = init_body.len();
+            }
             match s {
                 Statement::VariableDeclaration(v) => cx.module_decl(v, &mut init_body)?,
                 Statement::ExportNamedDeclaration(e) => match &e.declaration {
@@ -3443,10 +3522,30 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         "/-- Function declarations are initialised before any module code runs. -/\ndef instantiate (lk : Link) : JS Unit := do\n    let mod := lk.mod\n    let _ := mod\n{instantiate}    pure ()\n"
     );
     match &init_result {
-        Ok(()) => {
+        Ok(()) if tla => {
             let _ = writeln!(
                 lean,
-                "/-- The module's top-level code. -/\ndef body (lk : Link) : JS Unit := do\n    let d : Dispatch := lk.d\n    let mod := lk.mod\n    let this := Val.undef\n    let cap : Array Val := #[]\n    let _ := d; let _ := mod; let _ := this; let _ := cap\n{init_body}    pure ()\n"
+                "/-- The module's top-level code, which awaits: its promise is recorded. -/\ndef body (lk : Link) : JS Unit := do\n  let p ← asyncRun do\n    let d : Dispatch := lk.d\n    let mod := lk.mod\n    let this := Val.undef\n    let cap : Array Val := #[]\n    let _ := d; let _ := mod; let _ := this; let _ := cap\n{init_body}    return Val.undef\n  moduleAwaits p\n"
+            );
+        }
+        Ok(()) => {
+            let mut bounds = vec![0];
+            bounds.extend(cuts.iter().copied());
+            bounds.push(init_body.len());
+            let parts: Vec<&str> = bounds.windows(2).map(|w| &init_body[w[0]..w[1]]).collect();
+            for (k, part) in parts.iter().enumerate() {
+                let _ = writeln!(
+                    lean,
+                    "/-- The module's top-level code, part {k}. -/\ndef body{k} (lk : Link) : JS Unit := do\n    let d : Dispatch := lk.d\n    let mod := lk.mod\n    let this := Val.undef\n    let cap : Array Val := #[]\n    let _ := d; let _ := mod; let _ := this; let _ := cap\n{part}    pure ()\n"
+                );
+            }
+            let calls: Vec<String> = (0..parts.len())
+                .map(|k| format!("  body{k} lk\n"))
+                .collect();
+            let _ = writeln!(
+                lean,
+                "/-- The module's top-level code. -/\ndef body (lk : Link) : JS Unit := do\n{}",
+                calls.concat()
             );
         }
         Err(why) => {

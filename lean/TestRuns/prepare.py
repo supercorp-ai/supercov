@@ -1,6 +1,6 @@
 """Copy a test file, the project files it imports (transitively) and the platform shims into a
 work directory, and print the translate arguments: the files and the `--alias` bindings."""
-import os, re, shutil, sys
+import json, os, re, shutil, sys
 
 root, test, work, shims = sys.argv[1:5]
 IMPORT = re.compile(r'''(?:import|export)\s[^'"]*?from\s*['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)|import\s+['"]([^'"]+)['"]''')
@@ -16,7 +16,98 @@ ALIASES = {
     'node:stream': 'node/stream.mjs',
     'node:fs': 'node/fs.mjs',
     'node:string_decoder': 'node/string_decoder.mjs',
+    'zod': 'npm/zod.mjs',
+    'zod/v4': 'npm/zod.mjs',
+    'zod/v3': 'npm/zod.mjs',
+    'zod/v4-mini': 'npm/zod.mjs',
+    'ajv': 'npm/ajv.mjs',
+    'ajv-formats': 'npm/ajv_formats.mjs',
 }
+# Node builtins answer to their bare names too.
+for _spec, _rel in list(ALIASES.items()):
+    if _spec.startswith('node:'):
+        ALIASES.setdefault(_spec[5:], _rel)
+
+def esm_file(path):
+    """Whether a package file is an ES module: .mjs, or .js under a package.json of type module."""
+    if path.endswith('.mjs'):
+        return True
+    if not path.endswith('.js'):
+        return False
+    d = os.path.dirname(os.path.join(root, path))
+    while d.startswith(root):
+        pj = os.path.join(d, 'package.json')
+        if os.path.isfile(pj):
+            try:
+                return json.load(open(pj)).get('type') == 'module'
+            except ValueError:
+                return False
+        d = os.path.dirname(d)
+    return False
+
+
+def condition(target):
+    """The ES-module target of a package.json exports value."""
+    if isinstance(target, str):
+        return target
+    if isinstance(target, list):
+        for t in target:
+            r = condition(t)
+            if r:
+                return r
+        return None
+    if isinstance(target, dict):
+        for key in ('import', 'node', 'module', 'default'):
+            if key in target:
+                r = condition(target[key])
+                if r:
+                    return r
+    return None
+
+
+def resolve_package(frm, spec):
+    """A bare specifier's ES-module file in node_modules (nearest to the importer), or None."""
+    parts = spec.split('/')
+    n = 2 if spec.startswith('@') else 1
+    name, sub = '/'.join(parts[:n]), '/'.join(parts[n:])
+    d = os.path.dirname(frm)
+    while True:
+        pkg = os.path.normpath(os.path.join(d, 'node_modules', name))
+        if os.path.isfile(os.path.join(root, pkg, 'package.json')):
+            break
+        if d in ('', '.', '/'):
+            return None
+        d = os.path.dirname(d)
+    meta = json.load(open(os.path.join(root, pkg, 'package.json')))
+    key = './' + sub if sub else '.'
+    target = None
+    exports = meta.get('exports')
+    if isinstance(exports, (str, list)) or (isinstance(exports, dict) and not any(k.startswith('.') for k in exports)):
+        exports = {'.': exports}
+    if isinstance(exports, dict):
+        if key in exports:
+            target = condition(exports[key])
+        else:
+            for pat, val in exports.items():
+                if '*' in pat:
+                    pre, post = pat.split('*', 1)
+                    if key.startswith(pre) and key.endswith(post) and len(key) >= len(pre) + len(post):
+                        star = key[len(pre):len(key) - len(post)]
+                        t = condition(val)
+                        target = t.replace('*', star) if t else None
+                        break
+    elif not sub:
+        target = meta.get('module') or meta.get('main') or 'index.js'
+    else:
+        target = sub
+    if not target:
+        return None
+    path = os.path.normpath(os.path.join(pkg, target))
+    for c in [path, path + '.js', path + '.mjs', os.path.join(path, 'index.js')]:
+        if os.path.isfile(os.path.join(root, c)):
+            return c if esm_file(c) else None
+    return None
+
 
 def resolve(frm, spec):
     base = os.path.normpath(os.path.join(os.path.dirname(frm), spec))
@@ -48,13 +139,35 @@ def closure(skip):
             spec = next(g for g in m.groups() if g)
             if spec.startswith('.'):
                 r = resolve(f, spec)
+                if r and ('node_modules/' not in r or esm_file(r)):
+                    todo.append(r)
+            elif bare_ok(spec):
+                r = resolve_package(f, spec)
                 if r:
+                    packages[(f, spec)] = r
                     todo.append(r)
     return seen
 
 
-seen = closure(set())
+packages = {}
+# Packages translated with the project: the MCP SDK and the event-stream parsers its HTTP
+# transports use. Others stay untranslated imports (calls into them are outside the model):
+# bundles too large to compile per test file, or CommonJS behind an ES-module face.
+FOLLOWED = {'@modelcontextprotocol/sdk', 'eventsource', 'eventsource-parser'}
+
+
+def bare_ok(spec):
+    """A bare specifier followed into node_modules: not a builtin, a shim or a mocked module."""
+    if spec.startswith(('node:', 'lean:', 'mock-file:', 'real:')) or spec in ALIASES:
+        return False
+    parts = spec.split('/')
+    if '/'.join(parts[:2] if spec.startswith('@') else parts[:1]) not in FOLLOWED:
+        return False
+    return spec not in mocked_bare
+
+
 mocked_bare, mocked_files = set(), set()
+seen = closure(set())
 for f in seen:
     src = open(os.path.join(root, f)).read()
     for m in MOCK_BARE.finditer(src):
@@ -63,6 +176,7 @@ for f in seen:
         r = resolve(f, m.group(1))
         if r:
             mocked_files.add(r)
+packages.clear()
 seen = closure(mocked_files)
 
 
@@ -98,8 +212,15 @@ for dirpath, _, names in os.walk(shims):
             shim_files.append('__shims/' + rel)
 args = [os.path.join(work, f) for f in files + shim_files]
 for spec, rel in ALIASES.items():
-    if spec[5:] in mocked_bare:
+    if (spec[5:] if spec.startswith('node:') else spec) in mocked_bare:
         continue
     if '__shims/' + rel in shim_files:
         args += ['--alias', f'{spec}=__shims/{rel}']
+# A bare specifier resolves to one file per specifier; the nearest node_modules wins, so the
+# first importer's resolution names it (one copy of each package in these projects).
+bound = {}
+for (_, spec), path in sorted(packages.items()):
+    bound.setdefault(spec, path)
+for spec, path in sorted(bound.items()):
+    args += ['--alias', f'{spec}={path}']
 print('\n'.join(args))

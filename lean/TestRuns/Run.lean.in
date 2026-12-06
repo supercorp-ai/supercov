@@ -37,7 +37,10 @@ def main : IO Unit := do
     let r ← runLoop d do
       Program.evaluate fuel ((Program.moduleIndex "GLOBALS").getD 0)
       Program.evaluate fuel ((Program.moduleIndex "TESTFILE").getD 0)
-      Program.callExport fuel "TESTSHIM" "__runTests" .undef #[]
+      -- A test file that awaits at its top level has its tests run once its code finished.
+      match ← moduleAwaited with
+      | some p => Program.callExport fuel "TESTSHIM" "__runTestsAfter" .undef #[p]
+      | none => Program.callExport fuel "TESTSHIM" "__runTests" .undef #[]
     let _ := r
     let results ← Program.callExport fuel "TESTSHIM" "__results" .undef #[]
     let n ← toNum (← getProp results (Str.ofString "length"))

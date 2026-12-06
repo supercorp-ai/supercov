@@ -370,23 +370,41 @@ export function describe(name, options, fn) {
 }
 export const suite = describe
 
-async function runScope(s, depth, outerHooks) {
+// A scope's items in order, including those registered while it runs. `fileDone`: the top
+// scope of a file that awaits at its top level, whose later tests run once its code finished.
+async function runScope(s, depth, outerHooks, fileDone) {
   const hooks = {
     beforeEach: [...outerHooks.beforeEach, ...s.beforeEach],
     afterEach: [...s.afterEach, ...outerHooks.afterEach],
   }
-  for (const t of s.items) {
-    if (t.hook) await t.fn()
-    else if (t.suite !== undefined) {
-      if (t.options.skip || t.options.todo) continue
-      await runScope(t.suite, depth + 1, hooks)
-    } else await runTest(t, null, depth, hooks)
+  let i = 0
+  const runItems = async () => {
+    for (; i < s.items.length; i++) {
+      const t = s.items[i]
+      if (t.hook) await t.fn()
+      else if (t.suite !== undefined) {
+        if (t.options.skip || t.options.todo) continue
+        await runScope(t.suite, depth + 1, hooks)
+      } else await runTest(t, null, depth, hooks)
+    }
+  }
+  await runItems()
+  if (fileDone !== undefined) {
+    await fileDone
+    await runItems()
   }
   for (const fn of s.after) await fn()
 }
 
 export async function __runTests() {
   await runScope(top, 0, { beforeEach: [], afterEach: [] })
+  return results
+}
+
+// A file that awaits at its top level: its tests start at once, as Node starts them, and those
+// it registers after an await run once its code finished.
+export async function __runTestsAfter(fileDone) {
+  await runScope(top, 0, { beforeEach: [], afterEach: [] }, fileDone)
   return results
 }
 

@@ -1,5 +1,8 @@
 import json, sys
+# lean_ms: elaborating the linking program and running it; compile_ms: translating and compiling
+# the modules not compiled before (cached by content, so mostly a first run's cost).
 node_f, lean_f, refused_f, node_ms, lean_ms, test = sys.argv[1:7]
+compile_ms = int(sys.argv[7]) if len(sys.argv) > 7 else None
 def load(f):
     out = []
     for line in open(f):
@@ -20,7 +23,7 @@ refused = sum(1 for _ in open(refused_f))
 raw = [r['raw'] for r in lean if 'raw' in r and 'warning:' not in r['raw'] and not r['raw'].startswith(('Consider','Note','Hint','  ','[apply]','This'))]
 print(json.dumps({'file': test, 'node_tests': len(nodes), 'agree': len(agree), 'differ': len(differ),
                   'not_run_in_lean': len(missing), 'node_passed': sum(1 for r in nodes.values() if r['ok']),
-                  'refused_functions': refused, 'node_ms': int(node_ms), 'lean_ms': int(lean_ms),
+                  'refused_functions': refused, 'node_ms': int(node_ms), 'lean_ms': int(lean_ms), 'compile_ms': compile_ms,
                   'lean_output': raw[:3]}))
 for k in differ:
     print('  differ', k, 'node', nodes[k].get('error'), '| lean', leans[k].get('error'))

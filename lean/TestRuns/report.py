@@ -102,8 +102,10 @@ print('\n#### Blockers, by tests they stop\n')
 for k, n in blockers.most_common(25):
     print(f"- {n} tests, {len(blocker_files[k])} files: `{k[:160]}`")
 print('\n#### Files with tests running in Lean (Lean vs Node time)\n')
-print('| file | family | agree/Node tests | differ | Node ms | Lean ms |')
-print('|---|---|---|---|---|---|')
+print('Lean ms: elaborating the program that links the modules, and running it. Compile ms:')
+print('translating, and compiling the modules this shard had not compiled yet (each module once).\n')
+print('| file | family | agree/Node tests | differ | Node ms | Lean ms | compile ms |')
+print('|---|---|---|---|---|---|---|')
 for r in sorted(done, key=lambda r: -ran(r)):
     if ran(r):
-        print(f"| {r['file']} | {r['family']} | {r['agree']}/{r['node_tests']} | {r['differ']} | {r['node_ms']} | {r['lean_ms']} |")
+        print(f"| {r['file']} | {r['family']} | {r['agree']}/{r['node_tests']} | {r['differ']} | {r['node_ms']} | {r['lean_ms']} | {r.get('compile_ms')} |")
