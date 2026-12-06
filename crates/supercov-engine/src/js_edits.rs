@@ -177,6 +177,14 @@ impl Edits {
         self.push(at, Group::Statement, Piece::Statement(text));
     }
 
+    /// Supercov's statement in pieces, the author's text in it included,
+    /// before the author's text that starts at `at`.
+    pub(crate) fn statement_pieces(&mut self, at: u32, pieces: Vec<Piece>) {
+        for piece in pieces {
+            self.push(at, Group::Statement, piece);
+        }
+    }
+
     /// A statement point's probe before the author's text that starts at
     /// `at`, and the `;` the author's statement ending at `after` needs
     /// before it.
@@ -223,6 +231,12 @@ impl Edits {
     pub(crate) fn open_statement(&mut self, at: u32, extent: u32, text: &str) {
         self.push(at, Group::OpenStatement, Piece::Inserted(text.into()))
             .extent = extent;
+    }
+
+    /// Supercov's piece right after its `open_statement` text of the same
+    /// statement, before what a later transformer opens there.
+    pub(crate) fn open_statement_with(&mut self, at: u32, extent: u32, piece: Piece) {
+        self.push(at, Group::OpenStatement, piece).extent = extent;
     }
 
     /// The closing of `open_statement`'s block, after the author's
@@ -589,6 +603,8 @@ pub(crate) fn is_supercovs(span: Span) -> bool {
 pub(crate) struct Plan {
     pub(crate) list: EditList,
     pub(crate) header: usize,
+    /// Where the header goes, if before the author's first statement.
+    pub(crate) top: Option<u32>,
     pub(crate) trailer: bool,
     pub(crate) dropped: Vec<usize>,
 }
@@ -609,7 +625,8 @@ pub(crate) fn lay_out(
         body.iter()
             .filter(|statement| !is_supercovs(statement.span()))
     };
-    let top = authors().next().map_or(program.span.end, statement_start);
+    let first = authors().next().map_or(program.span.end, statement_start);
+    let top = plan.top.map_or(first, |top| top.min(first));
     if plan.header > 0
         && let Some(end) = directives_end(&program.directives, source)
     {
@@ -636,6 +653,9 @@ pub(crate) fn lay_out(
                 // statement included.
                 program.span.end
             }
+            // A statement of Supercov's holding the author's text stands
+            // for the author's last one.
+            None if plan.top.is_some() => program.span.end,
             None => top,
         };
         let mut trailer = Edits::new(Stage::Trailer);

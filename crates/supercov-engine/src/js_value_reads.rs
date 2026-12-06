@@ -710,10 +710,16 @@ impl<'a> VisitMut<'a> for ResumeTransformer<'a, '_> {
             self.loops
                 .unrecorded("a `for await` body of Supercov's");
         }
+        // The block opens with the call, outside a probe's block in it.
         self.loops.open_statement(body.start, body.end, "{");
-        self.loops.statement(
+        self.loops.open_statement_with(
             body.start,
-            format!("{}({});", (self.mark)("resumeV2"), self.file),
+            body.end,
+            crate::js_reconcile::Piece::Statement(format!(
+                "{}({});",
+                (self.mark)("resumeV2"),
+                self.file
+            )),
         );
         if crate::js_edits::unterminated(&statement.body, self.source) {
             self.loops.terminate(body.end);

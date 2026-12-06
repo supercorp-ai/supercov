@@ -4744,7 +4744,7 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
                 let Expression::StaticMemberExpression(member) = &call.callee else {
                     unreachable!("a method site calls a member");
                 };
-                let (open, close) = self.method_text(call.span);
+                let (open, close) = self.method_text(call.span, true);
                 let receiver = member.object.span();
                 // The reconciler reprints the member when the file has a
                 // `?.` before its name: it reads the text between the
@@ -4785,7 +4785,7 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
         };
         let base_name = self.sites.optional_methods[&span_key(call.span)].clone();
         let again = base_name.as_deref().unwrap_or("this");
-        let (open, close) = self.method_text(call.span);
+        let (open, close) = self.method_text(call.span, !method.optional);
         let test = |base_end: u32| {
             (
                 base_end,
@@ -4835,8 +4835,10 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
         }
     }
 
-    /// The method probe's text before and after the receiver it reads.
-    fn method_text(&mut self, span: Span) -> (String, String) {
+    /// The method probe's text before and after the receiver it reads. The
+    /// reconciler parenthesizes a pure callback, except in the conditional
+    /// of a call whose own `?.` is the chain's, which it prints whole.
+    fn method_text(&mut self, span: Span, parenthesized: bool) -> (String, String) {
         let (method, arrow) = self.sites.methods[&span_key(span)].clone();
         let method_v2 = helper_mark("methodV2");
         let site = self.site(span, "method");
@@ -4845,8 +4847,13 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
             close.push(',');
             close.push_str(&crate::js_edits::string(&self.site(arrow, "arrow")));
             if let Some(callback) = self.sites.pure_callbacks.get(&span_key(span)) {
+                let text = crate::js_reconcile::print_expression(callback);
                 close.push(',');
-                close.push_str(&crate::js_reconcile::print_expression(callback));
+                if parenthesized && matches!(callback, Expression::ArrowFunctionExpression(_)) {
+                    close.push_str(&format!("({text})"));
+                } else {
+                    close.push_str(&text);
+                }
             }
         }
         close.push(')');
@@ -6260,8 +6267,10 @@ fn instrument_candidate_with_binding(
         source,
         edits: crate::js_edits::Edits::new(crate::js_edits::Stage::RouteRequestPhase),
         added: Vec::new(),
+        top: None,
     };
     route_transformer.transform_program(&mut parsed.program);
+    plan.top = route_transformer.top;
     plan.list.add(std::mem::replace(
         &mut route_transformer.edits,
         crate::js_edits::Edits::new(crate::js_edits::Stage::RouteRequestPhase),
@@ -9404,7 +9413,10 @@ struct RouteRequestPhaseTransformer<'a, 's> {
     edits: crate::js_edits::Edits,
     /// The statements this pass adds, by their place in the new body, with
     /// their text.
-    added: Vec<(usize, String)>,
+    added: Vec<(usize, Vec<crate::js_reconcile::Piece>)>,
+    /// Where the header goes when a statement of Supercov's that holds the
+    /// author's text comes before the author's first statement left.
+    top: Option<u32>,
 }
 
 impl<'a> RouteRequestPhaseTransformer<'a, '_> {
@@ -9471,7 +9483,8 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
 
     /// A statement this pass adds, next in the new body.
     fn add(&mut self, output: &oxc_allocator::Vec<'a, Statement<'a>>, text: String) {
-        self.added.push((output.len(), text));
+        self.added
+            .push((output.len(), vec![crate::js_reconcile::Piece::Statement(text)]));
     }
 
     fn wrap_expression(&self, expression: Expression<'a>) -> Expression<'a> {
@@ -9603,8 +9616,12 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             output.push(Statement::ExportNamedDeclaration(export));
             return;
         }
-        if untouched.is_empty() {
-            self.edits.replace(export.span.start, export.span.end, "");
+        let untouched_empty = untouched.is_empty();
+        if untouched_empty {
+            // The first handler's import takes the statement's place below.
+            if handlers.len() > 1 {
+                self.edits.replace(export.span.start, export.span.end, "");
+            }
         } else {
             for (_, specifier) in &handlers {
                 let (start, end) = crate::js_reconcile::with_separator(
@@ -9628,10 +9645,14 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             ));
         }
         // There are handlers: none returned above.
+        let mut module_free = untouched_empty;
+        let handlers_count = handlers.len();
+        let export_span = export.span;
         handlers.into_iter().for_each(|(exported_name, specifier)| {
             let original_name = self
                 .names
                 .allocate(&format!("__supercov{exported_name}CoverageOriginal"));
+            let local = specifier.local.span();
             let import = Statement::ImportDeclaration(
                 self.ast.alloc_import_declaration(
                     Span::default(),
@@ -9652,11 +9673,49 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                     ImportOrExportKind::Value,
                 ),
             );
-            match crate::js_reconcile::print_statement(&import) {
-                Some(text) => self.add(output, text),
-                None => self.edits.unrecorded("a handler's import"),
+            // The reconciler prints the statement around the author's name,
+            // and the author's module where no export of the author's keeps
+            // it, in double quotes where one does.
+            if module_free {
+                // The import holds the author's text of the statement it
+                // replaces, so the reconciler prints it in that statement's
+                // place, the header before it.
+                module_free = false;
+                if handlers_count > 1 {
+                    self.edits.unrecorded("a re-export of more than one handler");
+                }
+                self.edits
+                    .replace(export_span.start, local.start, "import {");
+                self.edits.replace(
+                    local.end,
+                    source.span.start,
+                    &format!(" as {original_name}}} from "),
+                );
+                // Its `;` is the one a probe after an export without one
+                // puts there.
+                if source.span.end == export_span.end {
+                    self.edits.terminate(export_span.end);
+                } else {
+                    self.edits
+                        .replace(source.span.end, export_span.end, ";");
+                }
+                self.top = Some(self.top.map_or(export_span.start, |top| top.min(export_span.start)));
+                output.push(import);
+            } else {
+                if source.value.bytes().any(|byte| byte < 0x20 || b"\"\\".contains(&byte)) {
+                    self.edits.unrecorded("a handler's module that needs escapes");
+                }
+                let pieces = vec![
+                    crate::js_reconcile::Piece::Inserted("import {".into()),
+                    crate::js_reconcile::Piece::Source(local.start, local.end),
+                    crate::js_reconcile::Piece::Inserted(format!(
+                        " as {original_name}}} from \"{}\";",
+                        source.value
+                    )),
+                ];
+                self.added.push((output.len(), pieces));
+                output.push(import);
             }
-            output.push(import);
             let text = format!(
                 "export const {exported_name}={}({original_name});",
                 self.with_request_phase
@@ -9752,7 +9811,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
         // Each statement added goes where the reconciler puts a statement of
         // Supercov's: before the author's next statement, or at the end,
         // after a `;` the author's statement before it leaves out.
-        for (place, text) in std::mem::take(&mut self.added) {
+        for (place, pieces) in std::mem::take(&mut self.added) {
             if let Some(before) = output[..place]
                 .iter()
                 .rev()
@@ -9765,7 +9824,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                 .iter()
                 .find(|statement| !crate::js_edits::is_supercovs(statement.span()))
                 .map_or(program.span.end, crate::js_edits::statement_start);
-            self.edits.statement(at, text);
+            self.edits.statement_pieces(at, pieces);
         }
         program.body = output;
     }

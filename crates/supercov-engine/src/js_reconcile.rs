@@ -450,11 +450,7 @@ pub(crate) fn print_string(value: &str) -> String {
 /// An expression of Supercov's with none of the author's nodes in it, as
 /// the reconciler prints it on its own.
 pub(crate) fn print_expression(expression: &Expression<'_>) -> String {
-    let text = printed(|p| expression.print_expr(p, Precedence::Lowest, Context::default()));
-    match expression {
-        Expression::ArrowFunctionExpression(_) => format!("({text})"),
-        _ => text,
-    }
+    printed(|p| expression.print_expr(p, Precedence::Lowest, Context::default()))
 }
 
 fn printed(print: impl FnOnce(&mut Codegen)) -> String {
