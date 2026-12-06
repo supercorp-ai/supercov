@@ -2104,6 +2104,19 @@ fn instrument_source(
     }
     let code = match variant.as_str() {
         "noinstr" => source.clone(),
+        // The authored text, then one comment as long as what instrumenting
+        // added (map included): the copy's bytes without its code.
+        "padded" => {
+            let instrumented = inline_instrumentation_map(
+                &output.code,
+                output.map.as_ref(),
+                &project.root.join(file),
+                &source,
+            )
+            .expect("the instrumenter gives every file a whole source map");
+            let extra = instrumented.len().saturating_sub(source.len() + 5);
+            format!("{source}\n/*{}*/", " ".repeat(extra))
+        }
         "nomaps" => format!("{}\n", output.code),
         _ => inline_instrumentation_map(
             &output.code,

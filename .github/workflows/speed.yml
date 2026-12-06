@@ -73,7 +73,7 @@ jobs:
             diagnose: 0
             answers: 0
             suites: build
-            binaries: noinstr=scripts/diag/variant-noinstr.sh,comments=scripts/diag/variant-comments.sh,nomaps=scripts/diag/variant-nomaps.sh,today=binaries/supercov-new/supercov
+            binaries: noinstr=scripts/diag/variant-noinstr.sh,padded=scripts/diag/variant-padded.sh,comments=scripts/diag/variant-comments.sh,today=binaries/supercov-new/supercov
     # Rallly's tests reach Postgres and Mailpit where its .env.test says.
     services:
       postgres:
