@@ -100,7 +100,6 @@ struct TreeBuilder<'a, 'o> {
     originals: &'o OriginalNodes,
     nodes: Vec<TreeNode<'a>>,
     stack: Vec<usize>,
-    by_address: HashMap<Address, usize>,
 }
 
 impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
@@ -119,7 +118,6 @@ impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
         if let Some(parent) = self.stack.last() {
             self.nodes[*parent].children.push(index);
         }
-        self.by_address.insert(kind.address(), index);
         self.stack.push(index);
     }
 
@@ -135,20 +133,30 @@ impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
 /// without such a parent, the first met.
 fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes) {
     let key = |node: &TreeNode<'_>| (node.kind.ty(), node.span.start, node.span.end);
-    let mut seen: HashMap<NodeKey, Vec<usize>> = HashMap::default();
+    // Where each of the author's nodes was first met; only one met again
+    // gets a list.
+    let mut first: HashMap<NodeKey, usize> =
+        HashMap::with_capacity_and_hasher(originals.keys.len(), Default::default());
+    let mut repeated: HashMap<NodeKey, Vec<usize>> = HashMap::default();
     for (index, node) in nodes.iter().enumerate() {
         if node.original {
-            seen.entry(key(node)).or_default().push(index);
+            let node_key = key(node);
+            match first.entry(node_key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(index);
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => repeated
+                    .entry(node_key)
+                    .or_insert_with(|| vec![*entry.get()])
+                    .push(index),
+            }
         }
     }
     // Outermost first, in source order: a group's choice clears `original`
     // on the copies it does not keep, which an inner group reads to find its
     // own parent. In a map's order the same file was printed one way on one
     // run and fell back to the code generator on the next.
-    let mut groups: Vec<(NodeKey, Vec<usize>)> = seen
-        .into_iter()
-        .filter(|(_, indices)| indices.len() > 1)
-        .collect();
+    let mut groups: Vec<(NodeKey, Vec<usize>)> = repeated.into_iter().collect();
     groups.sort_by_key(|((_, start, end), indices)| (*start, std::cmp::Reverse(*end), indices[0]));
     for (node_key, indices) in groups {
         let parent_key = originals.parents.get(&node_key);
@@ -305,7 +313,11 @@ impl<'a> Printer<'a, '_> {
             return false;
         }
         let key = (node.kind.ty(), node.span.start, node.span.end);
-        let had = self.originals.children.get(&key).map_or(&[][..], Vec::as_slice);
+        let had = self
+            .originals
+            .children
+            .get(&key)
+            .map_or(&[][..], Vec::as_slice);
         had.len() == node.children.len()
             && node.children.iter().all(|child| {
                 let child = &self.nodes[*child];
@@ -1631,7 +1643,6 @@ pub(crate) fn reconcile(
         originals,
         nodes: Vec::with_capacity(expected),
         stack: Vec::new(),
-        by_address: HashMap::with_capacity_and_hasher(expected, Default::default()),
     };
     builder.visit_program(program);
     keep_one_original_each(&mut builder.nodes, originals);
@@ -1654,7 +1665,7 @@ pub(crate) fn reconcile(
         source,
         originals,
         nodes: builder.nodes,
-        by_address: builder.by_address,
+        by_address: HashMap::default(),
         earliest,
         clean: Vec::new(),
     };
@@ -1663,6 +1674,27 @@ pub(crate) fn reconcile(
     for index in (0..printer.nodes.len()).rev() {
         clean[index] = printer.is_clean(index, &clean);
     }
+    // A node is looked up by its address only from a node of Supercov's or
+    // a changed one, at most three levels above it: under three clean levels
+    // it is never asked for.
+    let mut by_address = HashMap::with_capacity_and_hasher(printer.nodes.len(), Default::default());
+    for (index, node) in printer.nodes.iter().enumerate() {
+        let mut ancestor = node.parent;
+        let mut asked = true;
+        for _ in 0..2 {
+            match ancestor {
+                Some(at) => ancestor = printer.nodes[at].parent,
+                None => break,
+            }
+        }
+        if let Some(at) = ancestor {
+            asked = !clean[at];
+        }
+        if asked {
+            by_address.insert(node.kind.address(), index);
+        }
+    }
+    printer.by_address = by_address;
     printer.clean = clean;
     let root = 0;
     if !printer
