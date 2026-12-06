@@ -86,7 +86,7 @@ def hypSteps : MetaM (Array Expr) := do
     if ok then out := out.push d.toExpr
   return out
 
-def runLemmas : Array Name := #[``run_bind, ``run_pure, ``run_map, ``run_seqRight, ``run_discard,
+def runLemmas : Array Name := #[``run_capture, ``run_tryCatch, ``run_bind, ``run_pure, ``run_map, ``run_seqRight, ``run_discard,
   ``run_get, ``run_getThe, ``run_traceCall, ``run_set, ``run_modify, ``run_read, ``run_throw, ``run_throwThe]
 
 /-- Heads that `simp` (data set) steps: conditions, matches, loops over known arrays. -/
@@ -145,6 +145,23 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
       return none
     let some rr ← step cfg r | return none
     return some (← congrAt e 2 rr)
+  if e.isAppOfArity ``capRes 2 then
+    let r := e.getArg! 1
+    if isResult r then
+      if let some res ← rewriteHead? cfg ``capRes_result e then return some res
+      return none
+    let some rr ← step cfg r | return none
+    return some (← congrAt e 1 rr)
+  if e.isAppOfArity ``catchRes 4 then
+    let r := e.getArg! 1
+    if isResult r then
+      let rn ← simpData cfg r
+      if rn.expr != r then return some (← congrAt e 1 rn)
+      for thm in [``catchRes_ok, ``catchRes_error] do
+        if let some res ← rewriteHead? cfg thm e then return some res
+      return none
+    let some rr ← step cfg r | return none
+    return some (← congrAt e 1 rr)
   unless e.isAppOfArity ``run 4 do return none
   let p := e.getArg! 1
   let p' := canonJS (← whnfCore p)
