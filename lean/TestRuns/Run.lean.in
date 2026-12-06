@@ -14,17 +14,25 @@ def resultLine (r : Val) : JS String := do
 open Lean JsLean in
 def main : IO Unit := do
   let platform := if System.Platform.isOSX then "darwin" else if System.Platform.isWindows then "win32" else "linux"
-  let cwd := (← IO.currentDir).toString
+  -- Files the program may read, snapshotted before the run.
+  let files : List (String × String) := FILES
+  -- Node ran the file in the project root.
+  let cwd := "PROJECTROOT"
   let ext : Ext := fun name _ _ h =>
     let s (x : String) := Val.str (Str.ofString x)
     match name with
     | "env:process.platform" => (.ok (s platform), h)
     | "env:process.cwd()" => (.ok (s cwd), h)
-    | _ => (.error (.unsup s!"untranslated call {name}"), h)
+    | "env:project.root" => (.ok (s cwd), h)
+    | n => if n.startsWith "env:file:" then
+        match files.find? (·.1 == (n.drop 9).toString) with
+        | some (_, text) => (.ok (s text), h)
+        | none => (.error (.unsup s!"untranslated call {name}"), h)
+      else (.error (.unsup s!"untranslated call {name}"), h)
   let fuel := 1000000
   let d := Program.progDispatch fuel
   let started ← IO.monoMsNow
-  let run : JS String := do
+  let body : JS String := do
     setSteps 50000000
     let r ← runLoop d do
       Program.evaluate fuel ((Program.moduleIndex "GLOBALS").getD 0)
@@ -37,6 +45,15 @@ def main : IO Unit := do
     for i in [0:n.toUInt64.toNat] do
       lines := lines.push (← resultLine (← getProp results (keyOfNat i)))
     return "\n".intercalate lines.toList
+  -- Where the run left the model: the innermost translated function running then.
+  let run : JS String := tryCatch body fun e => do
+    let at_ := (← get).running
+    match e with
+    | .unsup w => return s!"OUTSIDE {w} AT {at_}"
+    | .fuel => return s!"FUEL AT {at_}"
+    | .throw v =>
+      let m ← tryCatch (do toStr (← getProp v (Str.ofString "message"))) fun _ => pure (Str.ofString "?")
+      return s!"LEAN THREW {m.toString} AT {at_}"
   match runJS ext run with
   | .ok (out, _) => IO.println out
   | .error (.unsup w) => IO.println s!"OUTSIDE {w}"

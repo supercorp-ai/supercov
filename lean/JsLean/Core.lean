@@ -185,6 +185,8 @@ structure Heap where
   globals : Array (String × Val) := #[]
   /-- Exceptions macrotasks threw that nothing caught (Node's `uncaughtException`). -/
   uncaught : Array Val := #[]
+  /-- The program-wide id of the translated function running (diagnostics). -/
+  running : Nat := 0
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
@@ -382,8 +384,8 @@ def strictEq : Val → Val → JS Bool
   | .num a, .num b => return a == b
   | .str a, .str b => return a == b
   | .ref a, .ref b => return a == b
-  | .ext a, .ext b => if a == b then return true else unsup "identity of imports"
-  | .ext _, _ | _, .ext _ => unsup "identity of an import"
+  | .ext a, .ext b => if a == b then return true else unsup s!"identity of imports {a} and {b}"
+  | .ext n, _ | _, .ext n => unsup s!"identity of an import ({n})"
   | _, _ => return false
 
 /-- `==`, for the cases code uses: `x == null` and same-type comparisons. -/

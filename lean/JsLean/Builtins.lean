@@ -547,6 +547,26 @@ def arrMethod (d : Dispatch) (a : Ref) (o : Obj) (m : String) (args : Array Val)
       | .ref b => do let ob ← load b; if ob.kind matches .array then out := out ++ arrayElems ob else out := out.push v
       | _ => out := out.push v
     newArray out
+  | "at" => do
+    let f ← toNum a0
+    let i : Int := if f.isNaN then 0 else if f < 0 then -((-f).floor.toUInt64.toNat : Int) else (f.floor.toUInt64.toNat : Int)
+    let j := if i < 0 then (xs.size : Int) + i else i
+    return if j < 0 then .undef else xs[j.toNat]?.getD .undef
+  | "findLast" => do
+    for k in [0:xs.size] do
+      let i := xs.size - 1 - k
+      if truthy (← cb xs[i]! i) then return xs[i]!
+    return .undef
+  | "findLastIndex" => do
+    for k in [0:xs.size] do
+      let i := xs.size - 1 - k
+      if truthy (← cb xs[i]! i) then return .num i.toFloat
+    return .num (-1)
+  | "lastIndexOf" => do
+    for k in [0:xs.size] do
+      let i := xs.size - 1 - k
+      if ← strictEq xs[i]! a0 then return .num i.toFloat
+    return .num (-1)
   | "keys" | "values" | "entries" => unsup s!"Array.prototype.{m} iterator"
   | _ => unsup s!"Array.prototype.{m}"
 
@@ -759,7 +779,8 @@ def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
   let mut seen : Array Bool := Array.replicate n false
   let mut todo := #[mi]
   let mut fresh : Array Nat := #[]
-  for _ in [0:n + 1] do
+  -- Each module is pushed once per request of it: the walk ends within edges + 1 steps.
+  for _ in [0:requests.foldl (fun t r => t + r.size) (n + 1)] do
     match todo.back? with
     | none => break
     | some k =>

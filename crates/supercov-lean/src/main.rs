@@ -186,7 +186,8 @@ fn main() {
         );
     }
     if link {
-        let program = supercov_lean::link_program_aliased("Program", "Generated", &inputs, &aliases);
+        let program =
+            supercov_lean::link_program_aliased("Program", "Generated", &inputs, &aliases);
         std::fs::write(gen_dir.join("Program.lean"), &program.lean).expect("write program");
         modules.push("Program".to_string());
         eprintln!(

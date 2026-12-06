@@ -42,12 +42,16 @@ def platformHost? (v : Val) : JS (Option (Ref × Obj)) := do
 /-- The name the platform models know an untranslated value by: an import's
 `<specifier>#<local>` prefix becomes `<specifier>#<imported>` (`node:path#path.join` from
 `import * as path` is `node:path#*.join`). Recordings keep the local name. -/
-def platformName (n : String) : JS String := do
-  -- The shims reach the models of a module they replace as `lean:model/<module>`.
-  if n.startsWith "lean:model/" then return "node:" ++ (n.drop 11).toString
+def canonName (n : String) : JS String := do
   for (l, c) in (← get).extAliases do
     if n == l then return c
     if n.startsWith (l ++ ".") then return c ++ (n.drop l.length).toString
+  return n
+
+def platformName (n : String) : JS String := do
+  let n ← canonName n
+  -- The shims reach the models of a module they replace as `lean:model/<module>`.
+  if n.startsWith "lean:model/" then return "node:" ++ (n.drop 11).toString
   return n
 
 /-- Ask the caller's `Ext` directly. -/
@@ -97,11 +101,47 @@ def definedGlobal? (path : String) : JS (Option (Val × Val)) := do
       return some (cur, recv)
   return none
 
+/-- A module mock the test runner registered (`t.mock.module`): an untranslated import
+`<specifier>#<export>.<path>` read through the registry entry `mock:<specifier>#<export>` (a
+`node:` prefix dropped, as Node resolves both forms to one built-in). Resolved on each read, so
+a mock registered after the importer was evaluated still applies. -/
+def mockedExt? (n : String) : JS (Option (Val × Val)) := do
+  let gs := (← get).globals
+  if gs.isEmpty then return none
+  match (← canonName n).splitOn "#" with
+  | [spec, rest] =>
+    let spec := if spec.startsWith "node:" then (spec.drop 5).toString else spec
+    let parts := rest.splitOn "."
+    let ex := parts.headD ""
+    -- Unmocked: the shim's own module, when a mocked specifier stayed unlinked (`real:<spec>`).
+    let some v ← (match gs.find? (·.1 == s!"mock:{spec}#{ex}") with
+      | some (_, v) => pure (some v)
+      | none => match gs.find? (·.1 == s!"real:{spec}") with
+        | some (_, ns) => do
+          if ex == "*" then return some ns
+          let v ← getPropD noGetters ns (Str.ofString ex)
+          pure (if v matches .undef then none else some v)
+        | none => pure none) | return none
+    let mut cur := v
+    let mut recv := Val.undef
+    for k in parts.drop 1 do
+      recv := cur
+      cur ← getPropD noGetters cur (Str.ofString k)
+    return some (cur, recv)
+  | _ => return none
+
 /-- Resolve an `.ext` that a property read produced: a global the shims define, an environment
 fact (`process.platform`), or a value the models know (`os.EOL` from `import os from "node:os"`). -/
 def resolveExt (v : Val) : JS Val := do
   match v with
   | .ext n =>
+    if let some (x, _) ← mockedExt? n then return x
+    -- `import.meta.url`: the module's file under the project root the embedder names.
+    if n.endsWith "#import.meta.url" then
+      let path := (n.splitOn "#import.meta.url").headD ""
+      match ← callExt "env:project.root" .undef #[] with
+      | .str root => return .str (Str.ofString s!"file://{root.toString}/{path}")
+      | _ => unsup "import.meta.url without a project root"
     let name ← platformName n
     if name.startsWith "global:" then
       if let some (x, _) ← definedGlobal? (name.drop 7).toString then return x
@@ -268,6 +308,12 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     return (((← get).globals.find? (·.1 == name.toString)).map (·.2)).getD .undef
   | "lean:prim#now" => some do return .num (← get).clock.toFloat
   | "lean:prim#env" => some do callExt ("env:process." ++ (← toStr a0).toString) .undef #[]
+  -- A file's text as the embedder snapshotted it (`env:file:<absolute path>`), else undefined.
+  | "lean:prim#readFile" => some do
+    let name := "env:file:" ++ (← toStr a0).toString
+    tryCatch (callExt name .undef #[]) fun e => match e with
+      | .unsup _ => pure .undef
+      | e => throw e
   | "lean:prim#post" => some do
     let f ← fnArg
     discard (schedule f 0 (args.extract 1 args.size))
@@ -278,6 +324,8 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     newArray h.uncaught
   | "lean:prim#pendingTimers" => some do
     return .num ((← get).timers.filter (·.refd)).size.toFloat
+  -- A shim reaching what it does not model: the run is outside the model.
+  | "lean:prim#outside" => some do unsup (← toStr (args.getD 0 .undef)).toString
   | _ => none
   where discard {α} (m : JS α) : JS Unit := do let _ ← m
 
@@ -361,12 +409,17 @@ def bufferExtra? (a : Ref) (b : Array UInt8) (m : String) (args : Array Val) : O
 
 def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   if let .ext name := f then
+    if let some (g, recv) ← mockedExt? name then
+      return ← callVal d g (if this matches .undef then recv else this) args
     let name ← platformName name
     if name.startsWith "global:" then
       if let some (g, recv) ← definedGlobal? (name.drop 7).toString then
         return ← callVal d g (if this matches .undef then recv else this) args
     if let some run := loopPrim? d name args then return ← run
     if name == "global:process.cwd" then return ← callExt "env:process.cwd()" .undef #[]
+    -- Randomness the shims make deterministic (`crypto.randomUUID`, a counter).
+    if name == "node:crypto#randomUUID" || name == "crypto#randomUUID" then
+      if let some (g, _) ← definedGlobal? "crypto.randomUUID" then return ← callVal d g .undef args
     if name == "global:Buffer.allocUnsafe" || name == "global:Buffer.allocUnsafeSlow" then
       if let some run := Node.platformCall? "global:Buffer.alloc" this #[args.getD 0 .undef] then return ← run
     if let some run := Node.platformCall? name this args then return ← run
@@ -374,6 +427,7 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
 
 def constructP (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
   if let .ext name := c then
+    if let some (g, _) ← mockedExt? name then return ← construct d g args
     if name.startsWith "global:" then
       if let some (g, _) ← definedGlobal? (name.drop 7).toString then return ← construct d g args
     let builtin := name == "global:Promise" ||
@@ -391,6 +445,9 @@ def getPropP (d : Dispatch) (v : Val) (k : Key) : JS Val := do
   resolveExt (← getPropD d v k)
 
 def getVP (d : Dispatch) (v k : Val) : JS Val := do getPropP d v (← toKey k)
+
+/-- `o[k] = x`: an untranslated value the shims or a mock define is written as that object. -/
+def putVP (d : Dispatch) (v k x : Val) : JS Unit := do putVD d (← resolveExt v) k x
 
 def builtinGetP (d : Dispatch) (v : Val) (k : String) : JS Val := do
   if (← platformHost? v).isSome then return ← getPropP d v (Str.ofString k)

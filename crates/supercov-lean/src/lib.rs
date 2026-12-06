@@ -510,6 +510,9 @@ struct Ctx<'s> {
     /// Cells created before their declaration (frame depth, scope depth, name), because a
     /// hoisted function declaration captures them.
     precreated: BTreeSet<(usize, usize, String)>,
+    /// Inside an optional chain: the steps before its tail; a nullish optional link ends the
+    /// whole chain with `undefined` (ECMA-262 OptionalChain).
+    chain: Option<Vec<String>>,
     /// Module slots below this are the module's own; the rest are imports (read-only).
     own_slots: usize,
     /// Per module slot: the binding's name, and for imports `(specifier, imported)`.
@@ -527,6 +530,32 @@ struct Ctx<'s> {
 }
 
 /// Whether a loop body leaves the loop by `return`, or by a `break` aimed at it.
+/// Specifiers of `import("literal")` anywhere in a module, in source order.
+fn dynamic_imports(program: &Program) -> Vec<String> {
+    #[derive(Default)]
+    struct Finder {
+        specs: Vec<String>,
+    }
+    impl<'a> Visit<'a> for Finder {
+        fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+            if let Expression::StringLiteral(s) = &it.source
+                && !self.specs.iter().any(|x| x == s.value.as_str())
+            {
+                self.specs.push(s.value.to_string());
+            }
+            walk::walk_import_expression(self, it);
+        }
+    }
+    let mut f = Finder::default();
+    f.visit_program(program);
+    f.specs
+}
+
+/// The module slot name of a dynamic import's namespace.
+fn dynamic_import_local(spec: &str) -> String {
+    format!("%dyn:{spec}")
+}
+
 fn leaves_loop(body: &Statement) -> bool {
     #[derive(Default)]
     struct Finder {
@@ -947,7 +976,11 @@ impl<'s> Ctx<'s> {
                 }
                 let o = self.expr(&m.object)?;
                 let k = lean_str(&m.property.name);
-                if m.optional {
+                if m.optional
+                    && let Some(g) = self.chain_guard(&o)
+                {
+                    format!("(do builtinGetP d (← {g}) {k})")
+                } else if m.optional {
                     let t = self.fresh("o");
                     format!(
                         "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else builtinGetP d {t} {k})"
@@ -959,7 +992,11 @@ impl<'s> Ctx<'s> {
             Expression::ComputedMemberExpression(m) => {
                 let o = self.expr(&m.object)?;
                 let k = self.expr(&m.expression)?;
-                if m.optional {
+                if m.optional
+                    && let Some(g) = self.chain_guard(&o)
+                {
+                    format!("(do getVP d (← {g}) (← {k}))")
+                } else if m.optional {
                     let t = self.fresh("o");
                     format!(
                         "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else getVP d {t} (← {k}))"
@@ -968,14 +1005,24 @@ impl<'s> Ctx<'s> {
                     format!("(do getVP d (← {o}) (← {k}))")
                 }
             }
-            Expression::ChainExpression(c) => match &c.expression {
-                ChainElement::CallExpression(call) => self.call(call)?,
-                ChainElement::TSNonNullExpression(x) => self.expr(&x.expression)?,
-                other => {
-                    let m = other.as_member_expression().ok_or("chain")?;
-                    self.member_expr(m)?
+            Expression::ChainExpression(c) => {
+                let saved = self.chain.replace(vec![]);
+                let tail = match &c.expression {
+                    ChainElement::CallExpression(call) => self.call(call),
+                    ChainElement::TSNonNullExpression(x) => self.expr(&x.expression),
+                    other => match other.as_member_expression() {
+                        Some(m) => self.member_expr(m),
+                        None => Err("chain".into()),
+                    },
+                };
+                let steps = std::mem::replace(&mut self.chain, saved).unwrap_or_default();
+                let tail = tail?;
+                if steps.is_empty() {
+                    tail
+                } else {
+                    format!("(do {}; {tail})", steps.join("; "))
                 }
-            },
+            }
             Expression::CallExpression(call) => self.call(call)?,
             Expression::NewExpression(n) => {
                 // Translated classes construct in Lean; imports and untranslated globals become
@@ -1051,7 +1098,15 @@ impl<'s> Ctx<'s> {
             }
             Expression::TaggedTemplateExpression(_) => return refuse("tagged template"),
             Expression::BigIntLiteral(_) => return refuse("bigint"),
-            Expression::ImportExpression(_) => return refuse("dynamic import"),
+            // `import("m")` of a module linked into the program: its namespace, as a resolved
+            // promise (the module was requested statically, so it has been evaluated).
+            Expression::ImportExpression(ie) => match &ie.source {
+                Expression::StringLiteral(lit) if ie.options.is_none() => {
+                    let read = self.read_name(&dynamic_import_local(&lit.value))?;
+                    format!("(do let v ← {read}; return Val.ref (← promiseResolve v))")
+                }
+                _ => return refuse("dynamic import of a computed specifier"),
+            },
             Expression::YieldExpression(_) => return refuse("yield"),
             Expression::MetaProperty(m) if m.meta.name == "import" => format!(
                 "(pure (Val.ext {}))",
@@ -1067,11 +1122,35 @@ impl<'s> Ctx<'s> {
         })
     }
 
+    /// In a chain, evaluate `v` as a step; the term reads its value.
+    fn chain_step(&mut self, v: &str) -> Option<String> {
+        let t = self.fresh("c");
+        let steps = self.chain.as_mut()?;
+        steps.push(format!("let {t} ← {v}"));
+        Some(format!("(pure {t})"))
+    }
+
+    /// In a chain, evaluate `v` as a step that ends the chain with `undefined` when nullish.
+    fn chain_guard(&mut self, v: &str) -> Option<String> {
+        let t = self.fresh("c");
+        let steps = self.chain.as_mut()?;
+        steps.push(format!("let {t} ← {v}"));
+        steps.push(format!(
+            "if isNullish {t} then return Val.undef else pure ()"
+        ));
+        Some(format!("(pure {t})"))
+    }
+
     fn member_expr(&mut self, m: &MemberExpression) -> R<String> {
         match m {
             MemberExpression::StaticMemberExpression(s) => {
                 let o = self.expr(&s.object)?;
                 let k = lean_str(&s.property.name);
+                if s.optional
+                    && let Some(g) = self.chain_guard(&o)
+                {
+                    return Ok(format!("(do builtinGetP d (← {g}) {k})"));
+                }
                 let t = self.fresh("o");
                 Ok(if s.optional {
                     format!(
@@ -1084,6 +1163,11 @@ impl<'s> Ctx<'s> {
             MemberExpression::ComputedMemberExpression(c) => {
                 let o = self.expr(&c.object)?;
                 let k = self.expr(&c.expression)?;
+                if c.optional
+                    && let Some(g) = self.chain_guard(&o)
+                {
+                    return Ok(format!("(do getVP d (← {g}) (← {k}))"));
+                }
                 let t = self.fresh("o");
                 Ok(if c.optional {
                     format!(
@@ -1109,6 +1193,11 @@ impl<'s> Ctx<'s> {
         let o = self.expr(&m.object)?;
         let name = self.private_name(&m.field.name)?;
         let home = self.read_home()?;
+        if m.optional
+            && let Some(g) = self.chain_guard(&o)
+        {
+            return Ok(format!("(do privGet (← {g}) (← {home}) {name})"));
+        }
         Ok(if m.optional {
             let t = self.fresh("o");
             format!(
@@ -1171,6 +1260,46 @@ impl<'s> Ctx<'s> {
                     ))
                 }
             }
+            Expression::StaticMemberExpression(m)
+                if self.chain.is_some() && (m.optional || c.optional) =>
+            {
+                let o = self.expr(&m.object)?;
+                let name = lean_str(&m.property.name);
+                let o = if m.optional {
+                    self.chain_guard(&o)
+                } else {
+                    self.chain_step(&o)
+                }
+                .ok_or("chain")?;
+                if c.optional {
+                    let f = self
+                        .chain_guard(&format!("(do builtinGetP d (← {o}) {name})"))
+                        .ok_or("chain")?;
+                    Ok(format!("(do callValP d (← {f}) (← {o}) {args})"))
+                } else {
+                    Ok(format!("(do callMethodP d (← {o}) {name} {args})"))
+                }
+            }
+            Expression::ComputedMemberExpression(m)
+                if self.chain.is_some() && (m.optional || c.optional) =>
+            {
+                let o = self.expr(&m.object)?;
+                let o = if m.optional {
+                    self.chain_guard(&o)
+                } else {
+                    self.chain_step(&o)
+                }
+                .ok_or("chain")?;
+                let k = self.expr(&m.expression)?;
+                let f = format!("(do getVP d (← {o}) (← {k}))");
+                let f = if c.optional {
+                    self.chain_guard(&f)
+                } else {
+                    self.chain_step(&f)
+                }
+                .ok_or("chain")?;
+                Ok(format!("(do callValP d (← {f}) (← {o}) {args})"))
+            }
             Expression::StaticMemberExpression(m) => {
                 let o = self.expr(&m.object)?;
                 let name = lean_str(&m.property.name);
@@ -1194,6 +1323,11 @@ impl<'s> Ctx<'s> {
             }
             _ => {
                 let f = self.expr(callee)?;
+                if c.optional
+                    && let Some(g) = self.chain_guard(&f)
+                {
+                    return Ok(format!("(do callValP d (← {g}) Val.undef {args})"));
+                }
                 if c.optional {
                     let t = self.fresh("f");
                     Ok(format!(
@@ -1284,7 +1418,7 @@ impl<'s> Ctx<'s> {
                 }
                 self.write_name(n, v)?
             }
-            Place::Member(o, k) => format!("putVD d {o} {k} {v}"),
+            Place::Member(o, k) => format!("putVP d {o} {k} {v}"),
             Place::Private(o, h, n) => format!("privSet {o} {h} {n} {v}"),
         })
     }
@@ -2083,7 +2217,9 @@ impl<'s> Ctx<'s> {
                     &self.fid_hash,
                 ));
                 self.fid_hash[fid] = hash.clone();
-                self.defs[fid] = Some(def);
+                // Named for diagnostics (`functionAt`); not part of the fingerprint.
+                let label = name.replace("-/", "- /");
+                self.defs[fid] = Some(format!("/-- fn `{label}` line {line} -/\n{def}"));
                 if !opts.unreported {
                     self.reports.push(FunctionReport {
                         name: name.into(),
@@ -2172,34 +2308,44 @@ impl<'s> Ctx<'s> {
     /// Function declarations are visible before their statement: bind them first. The block's
     /// variables they capture get their cells first too, so the closures share them.
     fn hoist_functions(&mut self, stmts: &[Statement], out: &mut String, ind: &str) -> R<()> {
-        if stmts
+        // A captured `let`, `const` or class is in scope (in its dead zone) from the start of its
+        // block, so a closure made earlier in the block reaches it; with function declarations,
+        // a captured `var` of the block gets its cell first too.
+        let has_fns = stmts
             .iter()
-            .any(|s| matches!(s, Statement::FunctionDeclaration(_)))
-        {
-            let mut names = Vec::new();
-            for s in stmts {
-                match s {
-                    Statement::VariableDeclaration(v) => {
+            .any(|s| matches!(s, Statement::FunctionDeclaration(_)));
+        let mut names = Vec::new();
+        for s in stmts {
+            match s {
+                Statement::VariableDeclaration(v) => {
+                    let lexical = v.kind != VariableDeclarationKind::Var;
+                    if lexical || has_fns {
+                        let mut ns = Vec::new();
                         for d in &v.declarations {
-                            collect_binding_names(&d.id, &mut names);
+                            collect_binding_names(&d.id, &mut ns);
                         }
+                        names.extend(ns.into_iter().map(|n| (n, lexical)));
                     }
-                    Statement::ClassDeclaration(c) => names.push(class_binding_name(c)),
-                    _ => {}
                 }
+                Statement::ClassDeclaration(c) => names.push((class_binding_name(c), true)),
+                _ => {}
             }
-            let depth = self.frames.len();
-            for n in names {
-                let f = self.frames.last().ok_or("frame")?;
-                let scope_depth = f.scope.len();
-                if !f.info.cells.contains(&n) || f.scope.last().is_some_and(|m| m.contains_key(&n))
-                {
-                    continue;
-                }
-                self.declare(&n);
-                let _ = writeln!(out, "{ind}let {} ← cellNew Val.undef", ident(&n));
-                self.precreated.insert((depth, scope_depth, n));
+        }
+        let depth = self.frames.len();
+        for (n, lexical) in names {
+            let f = self.frames.last().ok_or("frame")?;
+            let scope_depth = f.scope.len();
+            if !f.info.cells.contains(&n) || f.scope.last().is_some_and(|m| m.contains_key(&n)) {
+                continue;
             }
+            self.declare(&n);
+            let make = if lexical {
+                "cellNewTDZ"
+            } else {
+                "cellNew Val.undef"
+            };
+            let _ = writeln!(out, "{ind}let {} ← {make}", ident(&n));
+            self.precreated.insert((depth, scope_depth, n));
         }
         // Every declaration's cell exists before any closure is made, so declarations can
         // capture each other.
@@ -2861,6 +3007,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         class_privs: vec![],
         in_js: false,
         precreated: BTreeSet::new(),
+        chain: None,
         own_slots: 0,
         slot_names: vec![],
         slot_imports: vec![],
@@ -3040,6 +3187,16 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
             },
             other => top_stmts.push(other),
         }
+    }
+    // `import("m")`: a namespace import the expression reads.
+    for spec in dynamic_imports(&program) {
+        request(&mut link, &spec);
+        link.imports.push(ImportEntry {
+            specifier: spec.clone(),
+            imported: "*".into(),
+            local: dynamic_import_local(&spec),
+            used: true,
+        });
     }
     // Variables and classes.
     for s in &top_stmts {
@@ -3771,9 +3928,13 @@ pub fn link_program_aliased(
         .collect();
     let _ = writeln!(
         out,
-        "/-- Every module's functions by program-wide id; one unit of fuel per call. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    let mods := (← get).modules"
+        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes). -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    let mods := (← get).modules\n    let outer := (← get).running\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (do"
     );
-    tree(&mut out, mods, &bases, &with_fns, "    ");
+    tree(&mut out, mods, &bases, &with_fns, "      ");
+    let _ = writeln!(
+        out,
+        "      ) fun e => do\n        -- A JavaScript throw may be caught outside: the caller runs again.\n        if e matches .throw _ then modify fun h => {{ h with running := outer }}\n        throw e\n    modify fun h => {{ h with running := outer }}\n    return r"
+    );
     // Instantiation, as data for `linkModules`: own cells, namespaces, bound imports.
     let mut linked = 0;
     let mut external = 0;

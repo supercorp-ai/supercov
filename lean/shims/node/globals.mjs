@@ -3,6 +3,7 @@
 import { defineGlobal, now, env, queueMicrotask as primQueueMicrotask } from 'lean:prim'
 import { EventEmitter } from './events.mjs'
 import { fetch, Headers, Response } from './fetch.mjs'
+import * as childProcess from './child_process.mjs'
 
 // The virtual clock starts at a fixed instant.
 const epoch = 1767225600000
@@ -81,4 +82,62 @@ defineGlobal('Object.fromEntries', (entries) => {
   const out = {}
   for (const [k, v] of entries) out[k] = v
   return out
+})
+defineGlobal('Object.assign', (target, ...sources) => {
+  if (target === null || target === undefined) throw new TypeError('Cannot convert undefined or null to object')
+  for (const source of sources) {
+    if (source === null || source === undefined) continue
+    for (const k of Object.keys(source)) target[k] = source[k]
+  }
+  return target
+})
+// Weak collections: nothing in a run observes collection, so a Map or Set behaves the same.
+class WeakMap {
+  constructor(entries) {
+    this._map = new Map()
+    if (entries !== undefined && entries !== null) for (const [k, v] of entries) this.set(k, v)
+  }
+  get(k) {
+    return this._map.get(k)
+  }
+  set(k, v) {
+    if ((typeof k !== 'object' && typeof k !== 'function') || k === null) throw new TypeError('Invalid value used as weak map key')
+    this._map.set(k, v)
+    return this
+  }
+  has(k) {
+    return this._map.has(k)
+  }
+  delete(k) {
+    return this._map.delete(k)
+  }
+}
+class WeakSet {
+  constructor(values) {
+    this._set = new Set()
+    if (values !== undefined && values !== null) for (const v of values) this.add(v)
+  }
+  add(v) {
+    if ((typeof v !== 'object' && typeof v !== 'function') || v === null) throw new TypeError('Invalid value used in weak set')
+    this._set.add(v)
+    return this
+  }
+  has(v) {
+    return this._set.has(v)
+  }
+  delete(v) {
+    return this._set.delete(v)
+  }
+}
+defineGlobal('WeakMap', WeakMap)
+defineGlobal('WeakSet', WeakSet)
+// A test that mocks a built-in leaves it unlinked; reads of it the mock does not answer reach
+// the shim (`mockedExt?`).
+defineGlobal('real:child_process', childProcess)
+// `crypto.randomUUID`: version-4 UUIDs from a counter, so a run is deterministic.
+let uuids = 0
+defineGlobal('crypto.randomUUID', () => {
+  uuids++
+  const hex = uuids.toString(16).padStart(12, '0')
+  return `00000000-0000-4000-8000-${hex}`
 })

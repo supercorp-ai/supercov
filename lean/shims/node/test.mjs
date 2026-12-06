@@ -172,6 +172,35 @@ class MockTracker {
     })
     return mocked
   }
+  // Untranslated imports of `specifier` read these exports from now on (see `mockedExt?`).
+  // A file the harness left unlinked for mocking is named `mock-file:<path>`.
+  module(specifier, options) {
+    const spec = String(specifier).startsWith('node:') ? String(specifier).slice(5) : String(specifier)
+    const named = options !== undefined && options.namedExports !== undefined ? options.namedExports : {}
+    const keys = []
+    const set = (name, value) => {
+      keys.push('mock:' + spec + '#' + name)
+      defineGlobal('mock:' + spec + '#' + name, value)
+    }
+    const ns = {}
+    for (const name of Object.keys(named)) {
+      set(name, named[name])
+      ns[name] = named[name]
+    }
+    if (options !== undefined && 'defaultExport' in options) {
+      set('default', options.defaultExport)
+      ns.default = options.defaultExport
+    }
+    set('*', ns)
+    let restored = false
+    const restore = () => {
+      if (restored) return
+      restored = true
+      for (const key of keys) defineGlobal(key, undefined)
+    }
+    this.restores.push(restore)
+    return { restore }
+  }
   restoreAll() {
     for (const restore of this.restores.reverse()) restore()
     this.restores = []
