@@ -575,6 +575,7 @@ mod tests {
             companions: None,
             supersedes: None,
             measured_as: None,
+            metrics: None,
         }
     }
 

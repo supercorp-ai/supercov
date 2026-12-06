@@ -1,0 +1,7 @@
+- `--metric <kind>`, repeated, picks the coverage kinds a run measures:
+  `supercov --metric lines -- npm test`. Lines, statements and functions are
+  always measured; a run that leaves branches or MC/DC out says so on its first
+  line and in its summary, and reads them as not measured, never 0%.
+  A kind left out is no obligation in any view or export, and `merge` combines
+  runs that measured different kinds kind by kind. The pull-request Action
+  takes a `metric` input, one kind a line.

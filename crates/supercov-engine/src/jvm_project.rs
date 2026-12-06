@@ -422,6 +422,7 @@ fn prepare_listing(
         );
     }
     let mut manifest = CoverageManifest {
+        metrics: None,
         decisions: Vec::new(),
         points: Vec::new(),
         branches: Vec::new(),

@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { annotation, changedNeeds, comment, input, marker, nativeTarget, needAnnotations, partAnnotation, percentage, ranges, unpack, verify } from '../../action/lib.mjs';
+import { annotation, changedNeeds, comment, input, marker, nativeTarget, needAnnotations, partAnnotation, percentage, ranges, unpack, verify, metricOptions } from '../../action/lib.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`);
@@ -70,6 +70,23 @@ test('lines are grouped, and a percentage is never rounded up', () => {
   assert.equal(percentage(199999, 200000), '99.99%');
   assert.equal(percentage(2, 3), '66.66%');
   assert.equal(percentage(0, 0), 'n/a');
+});
+
+test('the metric input is one kind a line, each a --metric, and anything else is refused before a shell reads it', () => {
+  assert.equal(metricOptions(''), '');
+  assert.equal(metricOptions('lines\n\n  branches \n'), '--metric lines --metric branches ');
+  assert.throws(() => metricOptions('lines; rm -rf /'), /is no coverage kind/);
+  assert.throws(() => metricOptions('lines,branches'), /one kind a line/);
+});
+
+test('a kind the run did not measure reads as not measured, never as a percentage', () => {
+  const body = comment({
+    title: 'Coverage',
+    command: 'npm test',
+    version: '1.0.0',
+    summary: { tests: 3, notMeasured: ['branches', 'mcdc'], coverage: { lines: { covered: 1, total: 2 }, branches: { covered: 0, total: 0 }, coveredConditions: 0, conditions: 0 } },
+  });
+  assert.match(body, /\| 50\.00% \(1 of 2\) \| not measured \| not measured \| 3 \|/);
 });
 
 test('inputs are read as the runner names them', () => {

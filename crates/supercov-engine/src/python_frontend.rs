@@ -870,6 +870,7 @@ pub fn import_python_coverage_json(
         request: CoverageReportRequest {
             run_id: run_id.into(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: Vec::new(),
                 points,

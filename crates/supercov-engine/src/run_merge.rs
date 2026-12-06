@@ -1044,6 +1044,43 @@ pub fn merge_runs(
             .collect::<Result<Vec<_>, _>>()
     })?;
     let grown = judged_against_latest(root, &inputs, &archives, &inventory.runs, allow_changed)?;
+    // Runs that measured different coverage kinds (`--metric`) merge kind by
+    // kind: the merged run measures every kind one of them did, and says
+    // which runs left each out.
+    let sets = archives
+        .iter()
+        .map(|entries| {
+            let names = entries
+                .iter()
+                .find(|entry| entry.path == crate::evidence_archive::METRICS_ENTRY)
+                .and_then(|entry| serde_json::from_slice::<Vec<String>>(&entry.contents).ok());
+            crate::metric_selection::MetricSet::recorded(names.as_deref())
+        })
+        .collect::<Vec<_>>();
+    let union = crate::metric_selection::MetricSet {
+        branches: sets.iter().any(|set| set.branches),
+        mcdc: sets.iter().any(|set| set.mcdc),
+    };
+    for metric in [
+        crate::metric_selection::Metric::Branches,
+        crate::metric_selection::Metric::Mcdc,
+    ] {
+        let lacking = inputs
+            .iter()
+            .zip(&sets)
+            .filter(|(_, set)| !set.measures(metric))
+            .map(|(input, _)| input.id.as_str())
+            .collect::<Vec<_>>();
+        if union.measures(metric) && !lacking.is_empty() {
+            eprintln!(
+                "[supercov] {}: measured by {} of {} runs; {} did not (--metric)",
+                metric.name(),
+                inputs.len() - lacking.len(),
+                inputs.len(),
+                lacking.join(", ")
+            );
+        }
+    }
     let (manifests, unrun_workers) = settle_unrun_workers(
         &archives
             .iter()
@@ -1208,6 +1245,10 @@ pub fn merge_runs(
             path: "mutants.json".into(),
             contents,
         }));
+        entries.extend(union.names().map(|names| EvidenceArchiveEntry {
+            path: crate::evidence_archive::METRICS_ENTRY.into(),
+            contents: serde_json::to_vec(&names).expect("names serialize"),
+        }));
         // Two runs at least, each with evidence besides its files of the
         // whole run. Each entry is rewritten on its own, side by side,
         // and they are kept in order: one after another, parsing and writing
@@ -1225,6 +1266,7 @@ pub fn merge_runs(
                                 | "frontend.json"
                                 | "manifest.json"
                                 | "mutants.json"
+                                | crate::evidence_archive::METRICS_ENTRY
                         )
                     })
                     .map(move |entry| (shard, entry))
@@ -1369,6 +1411,7 @@ pub fn merge_runs(
             companions: None,
             supersedes: None,
             measured_as: None,
+            metrics: union.names(),
             merged_across: grown
                 .as_ref()
                 .map(|grown| grown.across.clone())

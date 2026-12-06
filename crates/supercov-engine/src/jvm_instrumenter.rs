@@ -666,6 +666,7 @@ pub fn build_jvm_obligations(
     *next_decision += collector.widths.len() as u32;
     Ok(JvmFileObligations {
         manifest: CoverageManifest {
+            metrics: None,
             decisions: collector.decisions,
             points: collector.points,
             branches: collector.branches,

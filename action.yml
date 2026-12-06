@@ -33,6 +33,8 @@ inputs:
   min-branches:
     description: Fail when branch coverage of the whole run is below this percentage.
     default: ''
+  metric:
+    description: 'The coverage kinds to measure, one a line (lines, statements, functions, branches, mcdc, or all), each passed as `--metric`. Left out, every kind is measured. A kind the run leaves out reads as not measured in the comment.'
   min-mcdc:
     description: Fail when MC/DC of the whole run is below this percentage.
     default: ''

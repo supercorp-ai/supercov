@@ -314,6 +314,12 @@ pub struct RunView {
     /// README, lockfile and test would be announced as an unmeasured gap, and
     /// a list that is mostly noise stops being read.
     pub source_neighbourhoods: BTreeSet<(String, String)>,
+    /// The coverage kinds the run left out (`--metric`), by the names
+    /// `--metric` takes: nothing was measured there, and an export leaves
+    /// them out where its format allows. Never stored: the CLI sets it from
+    /// the run's record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_measured: Vec<String>,
 }
 
 impl RunView {
@@ -526,6 +532,7 @@ pub fn build(
         .filter_map(|file| neighbourhood(&file.file))
         .collect::<BTreeSet<_>>();
     RunView {
+        not_measured: Vec::new(),
         schema_version: RUN_VIEW_SCHEMA_VERSION,
         run: run.to_owned(),
         generated_at: generated_at.to_owned(),
@@ -747,6 +754,7 @@ mod tests {
             }
         }
         RunView {
+            not_measured: Vec::new(),
             schema_version: RUN_VIEW_SCHEMA_VERSION,
             run: "run_1".into(),
             generated_at: "now".into(),
@@ -995,6 +1003,7 @@ mod tests {
             label: label.map(Into::into),
         };
         let manifest = CoverageManifest {
+            metrics: None,
             unmeasured: vec!["declined".into()],
             decisions,
             points: vec![

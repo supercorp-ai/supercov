@@ -5420,6 +5420,7 @@ mod tests {
         analyze_coverage_results(&CoverageReportRequest {
             run_id: "run".into(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: vec![decision.clone()],
                 points: vec![PointMeta {
@@ -5762,6 +5763,7 @@ mod tests {
         let report = analyze_coverage_results(&CoverageReportRequest {
             run_id: "run".into(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: Vec::new(),
                 points: Vec::new(),

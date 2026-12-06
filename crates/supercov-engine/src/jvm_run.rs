@@ -2844,6 +2844,7 @@ pub fn run_direct_jvm(
             companions: None,
             supersedes: None,
             measured_as: None,
+            metrics: None,
         };
         let run_directory =
             publish_run(&root, &metadata, &archive_path).map_err(|error| error.to_string())?;
@@ -5560,6 +5561,7 @@ mod tests {
             ..Default::default()
         };
         let manifest = crate::coverage_report::CoverageManifest {
+            metrics: None,
             decisions: Vec::new(),
             points: Vec::new(),
             branches: Vec::new(),

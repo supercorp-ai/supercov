@@ -718,6 +718,7 @@ type RunMetadata, written = closed {
   companions?: [CompanionRun] | null
   supersedes?: [string] | null
   measuredAs?: string | null
+  metrics?: [string] | null
 }
 
 type RunMetadata, read = closed {
@@ -740,6 +741,7 @@ type RunMetadata, read = closed {
   companions?: [CompanionRun] | null
   supersedes?: [string] | null
   measuredAs?: string | null
+  metrics?: [string] | null
 }
 
 type RunTimings, written and read = closed {
@@ -763,6 +765,7 @@ type RunView, written and read = {
   totals: [MetricView]
   files: [FileView]
   sourceNeighbourhoods: [(string, string)]
+  notMeasured?: [string]
 }
 
 type RuntimeEvent, written and read = closed {
