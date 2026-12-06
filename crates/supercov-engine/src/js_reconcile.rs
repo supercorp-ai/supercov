@@ -295,10 +295,7 @@ impl<'a> Printer<'a, '_> {
 
     /// Whether any of the author's nodes is under this one.
     fn holds_original(&self, index: usize) -> bool {
-        self.nodes[index]
-            .children
-            .iter()
-            .any(|child| self.nodes[*child].original || self.holds_original(*child))
+        self.earliest[index].is_some()
     }
 
     /// Where the first of the author's nodes under this one starts.
