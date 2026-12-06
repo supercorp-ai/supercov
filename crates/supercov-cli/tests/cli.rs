@@ -34645,6 +34645,17 @@ fn a_run_that_left_kinds_out_has_no_obligation_of_them_anywhere() {
         gaps.contains("branch outcomes 4  MC/DC conditions 0"),
         "{gaps}"
     );
+    // Its gate judges branches and refuses MC/DC alone.
+    project
+        .supercov(&["runs", "check", "--min-branches", "1"])
+        .succeeds();
+    let refused = project
+        .supercov(&["runs", "check", "--min-mcdc", "1"])
+        .exits(2);
+    assert!(
+        refused.contains("rerun with --metric mcdc to judge --min-mcdc"),
+        "{refused}"
+    );
 
     // Two runs that measured lines alone merge into one that did.
     project
@@ -34801,4 +34812,88 @@ test("book", () => {
     for kind in ["Lines ", "Branches ", "MC/DC "] {
         assert_eq!(coverage(&merged, kind), coverage(&every, kind), "{merged}");
     }
+
+    // A test added since a lines run, measured at every kind, is added to
+    // it: the merged run measures every kind, the branches the new run's.
+    project
+        .supercov(&["--metric", "lines", "--", "node", "--test"])
+        .succeeds();
+    let lines = project.latest();
+    project.write(
+        "test/more.test.js",
+        r#"import { test } from "node:test";
+import assert from "node:assert";
+import { unused } from "../src/kinds.js";
+test("more", () => {
+  assert.equal(unused(true), 1);
+});
+"#,
+    );
+    project
+        .supercov(&["--", "node", "--test", "test/more.test.js"])
+        .succeeds();
+    let added = project.latest();
+    let grown = project.supercov(&["merge", &lines, &added]);
+    grown.succeeds();
+    assert!(
+        grown.stderr().contains(&format!(
+            "branches: measured by 1 of 2 runs; {lines} did not (--metric)"
+        )),
+        "{}",
+        grown.stderr()
+    );
+    let merged = summary(&project.latest());
+    contains_all(&merged, &["Total       3", "Branches   ", "MC/DC      "]);
+    assert!(!merged.contains("not measured in this run"), "{merged}");
+
+    // Anything else that differs between them still refuses the merge.
+    project
+        .supercov(&["--", "node", "--test", "test/more.test.js"])
+        .succeeds();
+    rewrite_evidence(&project, |entries| {
+        let stored = entries
+            .iter_mut()
+            .find(|stored| stored.path == "manifest.json")
+            .expect("a run keeps its manifest");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&stored.contents).unwrap();
+        manifest["limitations"] = serde_json::json!([{
+            "id": "planted",
+            "kind": "source-scope",
+            "file": "src/kinds.js",
+            "line": 1,
+            "column": 0,
+            "source": "",
+            "reason": "planted"
+        }]);
+        stored.contents = serde_json::to_vec(&manifest).unwrap();
+    });
+    let differing = project.latest();
+    let refused = project.supercov(&["merge", &lines, &differing]);
+    assert_eq!(refused.code(), 2, "{}", refused.stdout());
+    assert!(
+        refused
+            .stderr()
+            .contains("Cannot merge runs with different coverage denominators"),
+        "{}",
+        refused.stderr()
+    );
+
+    // A run whose record of the kinds it measured is garbled is refused
+    // where it is read again from its evidence.
+    project
+        .supercov(&["--metric", "lines", "--", "node", "--test"])
+        .succeeds();
+    rewrite_evidence(&project, |entries| {
+        let stored = entries
+            .iter_mut()
+            .find(|stored| stored.path == "metrics.json");
+        stored.expect("a narrowed run keeps its kinds").contents = b"{".to_vec();
+    });
+    let refused = project.supercov(&["runs", "latest", "files", "--title", "cheap"]);
+    assert_ne!(refused.code(), 0, "{}", refused.stdout());
+    assert!(
+        refused.stderr().contains("metrics.json"),
+        "{}",
+        refused.stderr()
+    );
 }

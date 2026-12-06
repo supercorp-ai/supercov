@@ -797,61 +797,55 @@ fn manifest_by_kind(
     union: crate::metric_selection::MetricSet,
     latest: Option<usize>,
 ) -> Result<Vec<u8>, String> {
-    const REFUSED: &str = "Cannot merge runs with different coverage denominators";
     let parsed = manifests
         .iter()
         .map(|manifest| {
             serde_json::from_slice::<Value>(manifest).expect("a stored manifest is JSON")
         })
         .collect::<Vec<_>>();
-    let without = |manifest: &Value, fields: &[&str]| {
-        let mut value = manifest.clone();
-        let object = value
-            .as_object_mut()
-            .expect("a stored manifest is an object");
-        for field in fields {
-            object.remove(*field);
-        }
-        value
-    };
-    let mut kept = vec!["decisions", "branches", "probeTables"];
-    if latest.is_some() {
-        kept.push("scope");
-    }
-    let first = without(&parsed[0], &kept);
-    if parsed
-        .iter()
-        .any(|manifest| without(manifest, &kept) != first)
-    {
-        return Err(REFUSED.into());
-    }
-    let obligations =
-        |manifest: &Value| (manifest["decisions"].clone(), manifest["branches"].clone());
     let widest = sets
         .iter()
         .position(|set| *set == union)
         .expect("the kinds a run can leave out are nested: the union is one run's");
-    let measured = obligations(&parsed[widest]);
-    if parsed
-        .iter()
-        .zip(sets)
-        .any(|(manifest, set)| set.branches && obligations(manifest) != measured)
-    {
-        return Err(REFUSED.into());
+    // Each manifest as the widest run's would read: its own tables aside (and
+    // its scope, of runs judged against the latest), and a run without
+    // branches given the widest run's decisions and branches, which it has
+    // none of.
+    let comparable = |(manifest, set): (&Value, &crate::metric_selection::MetricSet)| {
+        let mut value = manifest.clone();
+        let object = value
+            .as_object_mut()
+            .expect("a stored manifest is an object");
+        object.remove("probeTables");
+        if latest.is_some() {
+            object.remove("scope");
+        }
+        for field in ["decisions", "branches"]
+            .into_iter()
+            .filter(|_| !set.branches)
+        {
+            object.insert(field.into(), parsed[widest][field].clone());
+        }
+        value
+    };
+    let first = comparable((&parsed[widest], &union));
+    if parsed.iter().zip(sets).any(|run| comparable(run) != first) {
+        return Err("Cannot merge runs with different coverage denominators".into());
     }
     let mut merged = parsed[widest].clone();
     if let Some(latest) = latest {
         merged["scope"] = parsed[latest]["scope"].clone();
     }
-    let mut tables = serde_json::Map::new();
-    for manifest in &parsed {
-        if let Some(own) = manifest["probeTables"].as_object() {
-            tables.extend(own.clone());
-        }
-    }
-    if !tables.is_empty() {
-        merged["probeTables"] = Value::Object(tables);
-    }
+    // Every run's tables: each names its own run's evidence. A language
+    // without tables has none to add.
+    merged["probeTables"] = Value::Object(
+        parsed
+            .iter()
+            .filter_map(|manifest| manifest["probeTables"].as_object())
+            .flatten()
+            .map(|(key, table)| (key.clone(), table.clone()))
+            .collect(),
+    );
     Ok(serde_json::to_vec(&merged).expect("a manifest serializes"))
 }
 
