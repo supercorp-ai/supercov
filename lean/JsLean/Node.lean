@@ -218,13 +218,19 @@ def urlGet (d : Array Val) (k : String) : Option (JS Val) :=
 
 /-! ## The dispatch -/
 
+/-- `s.splitOn "#"`, by structural recursion on the characters (`String.splitOn` is well-founded
+recursion, which the kernel cannot evaluate), so proofs can evaluate names. -/
+def splitHash : List Char → List Char → List String
+  | [], cur => [String.ofList cur.reverse]
+  | c :: cs, cur => if c == '#' then String.ofList cur.reverse :: splitHash cs [] else splitHash cs (c :: cur)
+
 /-- `(module, path, isNew)` from a translator name: `global:URL`, `new:global:URL`,
 `node:net#isIP`, `net#default.isIP`, … (`module` is `global` for globals). -/
 def splitName (name : String) : String × String × Bool :=
   let (isNew, rest) := if name.startsWith "new:" then (true, (name.drop 4).toString) else (false, name)
   if rest.startsWith "global:" then ("global", (rest.drop 7).toString, isNew)
   else
-    match rest.splitOn "#" with
+    match splitHash rest.toList [] with
     | [m, p] =>
       let m := if m.startsWith "node:" then (m.drop 5).toString else m
       let p := if p.startsWith "default." then (p.drop 8).toString

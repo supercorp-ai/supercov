@@ -14,23 +14,28 @@ namespace JsLean
 /-- A JavaScript string: UTF-16 code units. -/
 abbrev Str := Array UInt16
 
+/-- UTF-16 encoding. Folds over `String.toList` (not `String.foldl`, whose iterator the kernel
+cannot reduce), so proofs can evaluate it on literals. -/
 def Str.ofString (s : String) : Str :=
-  s.foldl (fun acc c =>
+  s.toList.foldl (fun acc c =>
     let n := c.toNat
     if n < 0x10000 then acc.push n.toUInt16
     else let m := n - 0x10000; (acc.push (0xD800 + m / 1024).toUInt16).push (0xDC00 + m % 1024).toUInt16) #[]
 
-def Str.toString (s : Str) : String := Id.run do
-  let mut out := ""
-  let mut i := 0
-  while h : i < s.size do
-    let u := s[i].toNat
-    if 0xD800 ≤ u && u < 0xDC00 && i + 1 < s.size then
-      let l := s[i+1]!.toNat
-      if 0xDC00 ≤ l && l < 0xE000 then
-        out := out.push (Char.ofNat (0x10000 + (u - 0xD800) * 1024 + (l - 0xDC00))); i := i + 2; continue
-    out := out.push (Char.ofNat u); i := i + 1
-  return out
+/-- UTF-16 code units to a `String`: a well-formed surrogate pair is one character, anything
+else one character per unit. Structural recursion, so the kernel can evaluate it. -/
+def Str.toStringGo : List UInt16 → String → String
+  | [], out => out
+  | u :: tl, out =>
+    match tl with
+    | [] => out.push (Char.ofNat u.toNat)
+    | l :: rest =>
+      if 0xD800 ≤ u.toNat && u.toNat < 0xDC00 && 0xDC00 ≤ l.toNat && l.toNat < 0xE000 then
+        Str.toStringGo rest (out.push (Char.ofNat (0x10000 + (u.toNat - 0xD800) * 1024 + (l.toNat - 0xDC00))))
+      else Str.toStringGo (l :: rest) (out.push (Char.ofNat u.toNat))
+termination_by structural l => l
+
+def Str.toString (s : Str) : String := Str.toStringGo s.toList ""
 
 instance : Repr Str := ⟨fun s _ => repr s.toString⟩
 
@@ -267,11 +272,15 @@ def cellSet : Val → Val → JS Unit
 def maxSafe : Float := 9007199254740992.0
 
 /-- `Number::toString` (exact: `JsLean.Node.numberToString`, with a fast path for integers). -/
-def numToStr (f : Float) : Except Abrupt Str :=
+def numToStrS (f : Float) : Str :=
   if f.floor == f && f.abs < maxSafe && f != 0 then
     let n : Int := if f < 0 then -((-f).toUInt64.toNat : Int) else (f.toUInt64.toNat : Int)
-    .ok (Str.ofString (toString n))
-  else .ok (Str.ofString (JsLean.Node.numberToString f))
+    Str.ofString (toString n)
+  else Str.ofString (JsLean.Node.numberToString f)
+
+/-- Never an error; `.ok` outside the branch, so a run steps past it without deciding the branch
+(`Float.floor` is opaque to the kernel). -/
+def numToStr (f : Float) : Except Abrupt Str := .ok (numToStrS f)
 
 def toStr : Val → JS Str
   | .undef => return Str.ofString "undefined"
