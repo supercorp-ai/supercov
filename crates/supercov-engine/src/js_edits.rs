@@ -471,6 +471,9 @@ impl EditList {
                 _ => {}
             }
             if edit.at < cursor {
+                if std::env::var_os("SUPERCOV_EDITS_TRACE").is_some() {
+                    eprintln!("inside replaced: {edit:?} cursor {cursor} after {replaced:?}");
+                }
                 return Err("an edit inside the author's text another replaced");
             }
             if edit.at > cursor {
@@ -535,6 +538,9 @@ impl Edits {
     fn items(&mut self, items: impl Iterator<Item = (Span, Option<Span>)>) -> Option<(u32, u32)> {
         let mut range: Option<(u32, u32)> = None;
         for (item, spread) in items {
+            if is_supercovs(item) || spread.is_some_and(is_supercovs) {
+                self.unrecorded("a reprinted list's item of Supercov's");
+            }
             if let Some((_, end)) = range {
                 self.replace(end, item.start, ",");
             }
@@ -550,6 +556,9 @@ impl Edits {
         let Some((first, last)) = self.items(call.arguments.iter().map(argument_spans)) else {
             return;
         };
+        if is_supercovs(call.callee.span()) {
+            self.unrecorded("a reprinted call's callee of Supercov's");
+        }
         self.operand(&call.callee);
         let callee = call.callee.span().end;
         let open = if call.optional { "?.(" } else { "(" };
@@ -594,6 +603,9 @@ impl Edits {
             return;
         };
         let callee = new.callee.span();
+        if is_supercovs(callee) {
+            self.unrecorded("a reprinted call's callee of Supercov's");
+        }
         self.replace(new.span.start, callee.start, "new ");
         self.operand(&new.callee);
         self.replace(callee.end, first, "(");
@@ -609,8 +621,15 @@ impl Edits {
                 ArrayExpressionElement::SpreadElement(spread) => {
                     (spread.span, Some(spread.argument.span()))
                 }
-                element => (element.to_expression().span(), None),
+                element => (
+                    crate::js_instrumenter::authored_span(element.to_expression())
+                        .unwrap_or_default(),
+                    None,
+                ),
             };
+            if is_supercovs(span) {
+                self.unrecorded("a reprinted list's item of Supercov's");
+            }
             let (from, text) = match previous {
                 None => (array.span.start, format!("[{}", ",".repeat(index))),
                 Some((before, end)) => (end, ",".repeat(index - before)),
@@ -628,10 +647,16 @@ impl Edits {
     }
 }
 
+/// An item's text and its spread's argument: the author's, through the
+/// wrappers an earlier transformer put around it (empty where there is none
+/// of the author's).
 fn argument_spans(argument: &Argument<'_>) -> (Span, Option<Span>) {
+    let authored = |expression: &Expression<'_>| {
+        crate::js_instrumenter::authored_span(expression).unwrap_or_default()
+    };
     match argument {
-        Argument::SpreadElement(spread) => (spread.span, Some(spread.argument.span())),
-        argument => (argument.to_expression().span(), None),
+        Argument::SpreadElement(spread) => (spread.span, Some(authored(&spread.argument))),
+        argument => (authored(argument.to_expression()), None),
     }
 }
 

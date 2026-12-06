@@ -7184,7 +7184,7 @@ fn probe_temporaries<'a>(
 /// The author's text an expression is, through the nodes of Supercov's an
 /// earlier transformer wrapped it in: from the first of the author's nodes
 /// in it to the last.
-fn authored_span(expression: &Expression<'_>) -> Option<Span> {
+pub(crate) fn authored_span(expression: &Expression<'_>) -> Option<Span> {
     let span = expression.span();
     if !crate::js_edits::is_supercovs(span) {
         return Some(span);
