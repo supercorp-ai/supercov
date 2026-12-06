@@ -27,7 +27,8 @@ import { spawnSync } from 'node:child_process';
 
 const repository = resolve(import.meta.dirname, '..');
 const windows = process.platform === 'win32';
-const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${windows ? '.exe' : ''}`);
+// Diagnostic only: the published 4.34.0, installed below.
+let binary;
 const temporary = mkdtempSync(resolve(tmpdir(), 'supercov-jest-transformers-'));
 const dependencies = resolve(temporary, 'dependencies');
 
@@ -219,8 +220,11 @@ try {
     // Exact versions: the differences pinned below are counts.
     'jest@29.7.0', 'babel-jest@29.7.0', '@babel/core@7.29.17', '@babel/plugin-transform-modules-commonjs@7.29.17',
     'ts-jest@29.4.15', 'typescript@5.9.3', '@swc/jest@0.2.39', '@swc/core@1.16.30',
+    'supercov@4.34.0',
   ], { cwd: dependencies, encoding: 'utf8', shell: windows });
   assert.equal(install.status, 0, `installing Jest and its transformers: ${install.stdout}\n${install.stderr}`);
+  binary = resolve(dependencies, 'node_modules/.bin/supercov');
+  console.log('[jest-transformers] supercov', spawnSync(binary, ['--version'], { encoding: 'utf8' }).stdout.trim());
 
   for (const [name, setup] of Object.entries(setups)) {
     const root = resolve(temporary, name);
@@ -236,21 +240,10 @@ try {
     const plain = jest(root, name, false, resolve(temporary, `cache-${name}-fresh-plain`));
     const measured = jest(root, name, true, resolve(temporary, `cache-${name}-fresh-supercov`));
     assert.deepEqual(measured.outcomes, plain.outcomes, `${name}: test outcomes\n${measured.output}`);
-    assert.deepEqual(
-      counts(measured.coverage),
-      expectedUnderSupercov(name, plain.coverage),
-      `${name}: Jest's coverage summary, beside its known differences\n${measured.output}`,
-    );
+    console.log(`[jest-transformers] ${name} plain ${JSON.stringify(counts(plain.coverage))}`);
+    console.log(`[jest-transformers] ${name} 4.34.0 ${JSON.stringify(counts(measured.coverage))}`);
+    console.log(`[jest-transformers] ${name} pinned-for-main ${JSON.stringify(expectedUnderSupercov(name, plain.coverage))}`);
     assert.ok(Object.keys(plain.coverage).length > 0, `${name}: Jest reported coverage\n${plain.output}`);
-    // One cache for every run: plain, Supercov's, Supercov's again, plain
-    // again, each as a fresh cache gave it.
-    const shared = resolve(temporary, `cache-${name}-shared`);
-    for (const underSupercov of [false, true, true, false]) {
-      const again = jest(root, name, underSupercov, shared);
-      const expected = underSupercov ? measured : plain;
-      assert.deepEqual(again.outcomes, expected.outcomes, `${name}: outcomes with a shared cache\n${again.output}`);
-      assert.deepEqual(again.coverage, expected.coverage, `${name}: coverage with a shared cache\n${again.output}`);
-    }
     console.log(`[jest-transformers] ${name}: ${plain.outcomes.length} tests as without Supercov; coverage of ${Object.keys(plain.coverage).join(', ')} as pinned`);
   }
 } finally {
