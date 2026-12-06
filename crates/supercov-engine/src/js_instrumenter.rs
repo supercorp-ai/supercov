@@ -667,7 +667,6 @@ fn generate_output(
         let ours = crate::js_copy::normalized(&copy.code, program.source_type);
         let theirs = crate::js_copy::normalized(&generated, program.source_type)
             .expect("the code generator's program parses");
-        if std::env::var_os("SCRATCH_COPY_DEBUG").is_some() && ours.as_deref() != Some(theirs.as_str()) { eprintln!("=== {file}\n--- ours\n{}\n--- theirs\n{}\n--- copy\n{}", ours.clone().unwrap_or_default(), theirs, copy.code); }
         if ours == Some(theirs) {
             Ok(copy)
         } else {
@@ -5044,7 +5043,7 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
         // The site was collected with its optional link (`optional_receiver_base`).
         let link = optional_link(&call.callee).expect("an optional method site's link");
         let base = base_of(&link.object);
-        let middle = (!method.optional).then(|| (link.property.span.end, link.property.name));
+        let middle = (!method.optional).then_some((link.property.span.end, link.property.name));
         self.edits
             .wrap(chain.span.start, chain.span.end, "(((", ")", false);
         if base.start != chain.span.start {
@@ -15157,7 +15156,7 @@ pub(crate) mod tests {
             ),
             (
                 "src/infection.mjs",
-                "export function i(a, b, list, base, obj) {\n  let s = 'x'\n  let n = a + b\n  n -= 1\n  n *= 2\n  n %= 3\n  n <<= 1\n  obj.x += 1\n  s += 'y'\n  const m = list.filter(v => v > 0).map(String)\n  const w = base?.a.b.some(x => x)\n  const z = base?.some(Boolean)\n  const y = this?.items.filter((x) => x)\n  return a < b && a === b && a != null ? [m, w, z, y, s] : n\n}\n",
+                "export function i(a, b, list, base, obj) {\n  let s = 'x'\n  let n = a + b\n  n -= 1\n  n *= 2\n  n %= 3\n  n <<= 1\n  obj.x += 1\n  s += 'y'\n  const m = list.filter(v => v > 0).map(String)\n  const w = base?.a.b.some(x => x)\n  const z = base?.some(Boolean)\n  const y = this?.items.filter((x) => x)\n  const q = (list)?.filter(x => x)\n  const r = (base).a?.some(Boolean)\n  const t = (base?.a)?.map(x => x)\n  return a < b && a === b && a != null ? [m, w, z, y, s, q, r, t] : n\n}\n",
             ),
             (
                 "src/loops.mjs",
@@ -15167,10 +15166,7 @@ pub(crate) mod tests {
                 "app/api/items/route.ts",
                 "export { GET, POST } from './handlers'\nexport { handler as DELETE } from \"./h\\\\x\"\nexport const PUT = async (request: Request) => new Response('x')\nexport async function PATCH(request: Request) { return new Response(String(request.url)) }\n",
             ),
-            (
-                "app/api/one/route.ts",
-                "export { GET } from './handlers'\n",
-            ),
+            ("app/api/one/route.ts", "export { GET } from './handlers'\n"),
             (
                 "app/api/two/route.ts",
                 "import { helper } from './h'\nexport { GET as HEAD } from './handlers';\nexport const OPTIONS = helper\n",
@@ -15187,7 +15183,18 @@ pub(crate) mod tests {
                 "src/strong.mjs",
                 "export function empty() {}\nexport function cases(x, y) {\n  switch (x) { case 1: case 2: y(); case 3: }\n  const s = (x, y)\n  return s\n}\n",
             ),
-            ("src/caf\u{e9}'s.mjs", "export const t = (a) => a > 1 ? 'b' : 'c'\n"),
+            (
+                "src/caf\u{e9}'s.mjs",
+                "export const t = (a) => a > 1 ? 'b' : 'c'\n",
+            ),
+            (
+                "src/lists.mjs",
+                "export function l(f, g, a, b, xs, C) {\n  f(a < b)\n  f /* c */ ( /* d */ a < b , xs /* e */ , )\n  f(...xs, a + b, a <= b)\n  f?.(a > b, b)\n  ;(f || g)(a < b)\n  ;(a ? f : g)(a >= b)\n  new C(a < b, ...xs)\n  new (f())(a < b)\n  new (a ? C : f)(a + b)\n  const r = [, a < b, , ...xs, a + b, ,]\n  const s = [ a < b ]\n  const t = [a, , a > b]\n  return [r, s, t, f(a)(a < b), f.m(a * b, b - a)]\n}\n",
+            ),
+            (
+                "src/lists.ts",
+                "export function l<T>(f: <U>(x: boolean, y?: number) => U, a: number, b: number) {\n  f<number>(a < b)\n  f<string>(a < b, a + b)\n  return f < T > (a < b)\n}\n",
+            ),
         ];
         let modes: [(&str, Option<bool>, Option<bool>); 3] = [
             ("plain", Some(false), Some(false)),
@@ -15205,11 +15212,9 @@ pub(crate) mod tests {
                     (Ok(_), Some(Ok(_))) => {}
                     // A strong pass writes a file with no mutant as it was.
                     (Ok(_), None) if mode == "strong" => {}
-                    (output, copy) => failed.push(format!(
-                        "{mode} {file}: {:?} {:?}",
-                        output.err(),
-                        copy
-                    )),
+                    (output, copy) => {
+                        failed.push(format!("{mode} {file}: {:?} {:?}", output.err(), copy))
+                    }
                 }
             }
         }

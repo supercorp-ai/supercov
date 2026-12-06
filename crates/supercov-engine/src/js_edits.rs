@@ -899,10 +899,8 @@ pub(crate) fn lay_out(
     {
         header.terminate(end);
     }
+    // The runtime's bindings: Supercov's, before the author's statements.
     for statement in body.iter().take(plan.header) {
-        if !is_supercovs(statement.span()) {
-            return Err("the header is not the program's first statements");
-        }
         // Before every opening at the author's first statement, a switch
         // around that statement included.
         header.open_statement_with(
@@ -910,12 +908,14 @@ pub(crate) fn lay_out(
             u32::MAX,
             Piece::Statement(
                 crate::js_copy::print_statement(statement)
-                    .ok_or("a header statement the printer does not know")?,
+                    .expect("the printer knows the runtime's bindings"),
             ),
         );
     }
     if plan.trailer {
-        let last = body.last().ok_or("no trailer")?;
+        let last = body
+            .last()
+            .expect("the trailer is the program's last statement");
         if let Some((author, (_, end))) = body
             .iter()
             .rev()
@@ -930,7 +930,7 @@ pub(crate) fn lay_out(
         let mut trailer = Edits::new(Stage::Trailer);
         trailer.statement(
             program.span.end,
-            crate::js_copy::print_statement(last).ok_or("a trailer the printer does not know")?,
+            crate::js_copy::print_statement(last).expect("the printer knows the trailer's call"),
         );
         plan.list.add(trailer);
     }
