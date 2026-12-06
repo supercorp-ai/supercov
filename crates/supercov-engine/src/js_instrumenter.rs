@@ -3511,9 +3511,12 @@ pub(crate) fn mutants_enabled() -> bool {
     if let Some(on) = MUTANTS_FOR_TEST.with(std::cell::Cell::get) {
         return on;
     }
+    // Read once: nothing in this process sets it, and instrumentation asked
+    // several times a file, each read a lock and a copy of the environment's.
+    static MUTANTS_ENVIRONMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     LISTING_MUTANTS.with(std::cell::Cell::get)
         || strong_enabled()
-        || switched_on(std::env::var("SUPERCOV_MUTANTS").ok())
+        || *MUTANTS_ENVIRONMENT.get_or_init(|| switched_on(std::env::var("SUPERCOV_MUTANTS").ok()))
 }
 
 /// Whether a switch's environment variable, set to `value`, turns it on:
@@ -3561,9 +3564,14 @@ pub(crate) fn strong_enabled() -> bool {
     if let Some(on) = STRONG_FOR_TEST.with(std::cell::Cell::get) {
         return on;
     }
+    static STRONG_ENVIRONMENT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     strong_mode(
         STRONG_MODE.load(std::sync::atomic::Ordering::SeqCst),
-        || std::env::var("SUPERCOV_STRONG").ok(),
+        || {
+            STRONG_ENVIRONMENT
+                .get_or_init(|| std::env::var("SUPERCOV_STRONG").ok())
+                .clone()
+        },
     )
 }
 
@@ -9142,11 +9150,25 @@ impl<'s> CandidateNames<'s> {
     }
 
     fn within(source: &'s str, namespace: &str) -> Self {
-        let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-        let underscored = source
-            .split(|c: char| !identifier(c))
-            .filter(|word| word.starts_with('_'))
-            .collect();
+        // Each word (a run of ASCII letters, digits, `_` and `$`) that begins
+        // with `_`, found from one `_` to the next rather than by splitting
+        // the whole file into words: any other byte, a non-ASCII one too,
+        // ends a word.
+        let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
+        let bytes = source.as_bytes();
+        let mut underscored = HashSet::default();
+        let mut from = 0;
+        while let Some(found) = bytes[from..].iter().position(|byte| *byte == b'_') {
+            let start = from + found;
+            let length = bytes[start..]
+                .iter()
+                .position(|byte| !identifier(*byte))
+                .unwrap_or(bytes.len() - start);
+            if start == 0 || !identifier(bytes[start - 1]) {
+                underscored.insert(&source[start..start + length]);
+            }
+            from = start + length.max(1);
+        }
         Self {
             source,
             underscored,
@@ -9178,12 +9200,16 @@ impl<'s> CandidateNames<'s> {
     }
 
     fn allocate(&mut self, base: &str) -> String {
+        let mut number = itoa_buffer();
         loop {
-            let candidate = if self.suffix == 0 {
-                format!("{base}{}", self.namespace)
-            } else {
-                format!("{base}{}{}", self.suffix, self.namespace)
-            };
+            let mut candidate = String::with_capacity(base.len() + 4 + self.namespace.len());
+            candidate.push_str(base);
+            if self.suffix != 0 {
+                candidate.push_str(
+                    std::str::from_utf8(decimal(&mut number, self.suffix)).expect("digits"),
+                );
+            }
+            candidate.push_str(&self.namespace);
             self.suffix += 1;
             if !self.taken(&candidate) {
                 self.allocated.insert(candidate.clone());
@@ -12177,11 +12203,45 @@ pub(crate) fn line_and_utf16_column(source: &str, offset: usize) -> (usize, usiz
 pub(crate) fn stable_id(source: &str, file: &str, kind: &str, span: Span, suffix: &str) -> String {
     let start = utf16_offset(source, span.start as usize);
     let end = utf16_offset(source, span.end as usize);
-    let digest = Sha256::digest(format!("{file}:{kind}:{start}:{end}:{suffix}").as_bytes());
-    digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    // The digest of `{file}:{kind}:{start}:{end}:{suffix}`, fed in parts,
+    // and its first eight bytes in lowercase hex: a point's id, made once
+    // per point of every file without a string to format it in.
+    let mut hasher = Sha256::new();
+    let mut number = itoa_buffer();
+    hasher.update(file.as_bytes());
+    hasher.update(b":");
+    hasher.update(kind.as_bytes());
+    hasher.update(b":");
+    hasher.update(decimal(&mut number, start));
+    hasher.update(b":");
+    hasher.update(decimal(&mut number, end));
+    hasher.update(b":");
+    hasher.update(suffix.as_bytes());
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(16);
+    for byte in &digest[..8] {
+        id.push(char::from(HEX[usize::from(byte >> 4)]));
+        id.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    id
+}
+
+fn itoa_buffer() -> [u8; 20] {
+    [0; 20]
+}
+
+/// `value` in decimal, written into the end of `buffer`.
+fn decimal(buffer: &mut [u8; 20], mut value: usize) -> &[u8] {
+    let mut at = buffer.len();
+    loop {
+        at -= 1;
+        buffer[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buffer[at..];
+        }
+    }
 }
 
 #[cfg(test)]
