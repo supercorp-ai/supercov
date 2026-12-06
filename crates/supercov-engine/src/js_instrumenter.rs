@@ -646,6 +646,7 @@ fn generate_output(
     file: &str,
     source: &str,
     originals: &crate::js_reconcile::OriginalNodes,
+    plan: Option<crate::js_edits::Plan>,
 ) -> Result<(String, Option<serde_json::Value>), CandidateError> {
     // fault-site: js-instrumenter.reconcile-unsupported
     let reconciled = crate::fault::or(
@@ -680,6 +681,54 @@ fn generate_output(
             Err(unsupported) => Err(unsupported.0.clone()),
         });
     });
+    if let (Some(plan), Ok(reconciled), Some(check)) =
+        (plan, &reconciled, std::env::var_os("SUPERCOV_EDITS_CHECK"))
+    {
+        let outcome = match crate::js_edits::lay_out(plan, program, source) {
+            Err(why) => format!("unrecorded\t{why}"),
+            Ok(pieces) => {
+                let edited = crate::js_reconcile::finish(pieces, program.span, source, program);
+                if edited.pieces == reconciled.pieces {
+                    "same".to_owned()
+                } else {
+                    let at = edited
+                        .pieces
+                        .iter()
+                        .zip(&reconciled.pieces)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(edited.pieces.len().min(reconciled.pieces.len()));
+                    let near = |pieces: &[crate::js_reconcile::Piece]| {
+                        format!(
+                            "{:?}",
+                            &pieces[at.saturating_sub(2)..(at + 3).min(pieces.len())]
+                        )
+                        .replace(['\t', '\n'], " ")
+                    };
+                    let same_program =
+                        crate::js_reconcile::normalized(&edited.code, program.source_type)
+                            .is_some_and(|ours| {
+                                Some(ours)
+                                    == crate::js_reconcile::normalized(
+                                        &reconciled.code,
+                                        program.source_type,
+                                    )
+                            });
+                    format!(
+                        "{}\t{at}\tedits {}\treconciler {}",
+                        if same_program { "program" } else { "differ" },
+                        near(&edited.pieces),
+                        near(&reconciled.pieces)
+                    )
+                }
+            }
+        };
+        let line = format!("{outcome}\t{file}\n");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(check)
+            .and_then(|mut out| std::io::Write::write_all(&mut out, line.as_bytes()));
+    }
     let report = std::env::var_os("SUPERCOV_RECONCILE_REPORT_FILE");
     match reconciled {
         Ok(reconciled) => {
@@ -3315,6 +3364,8 @@ struct AssertedTargetTransformer<'a> {
     referenced: Vec<&'a str>,
     /// Adjacent statement probes are merged on this walk too.
     merger: Option<AdjacentProbeMerger>,
+    /// An assertion was taken off a target.
+    stripped: bool,
 }
 
 impl<'a> AssertedTargetTransformer<'a> {
@@ -3381,6 +3432,7 @@ impl<'a> VisitMut<'a> for AssertedTargetTransformer<'a> {
                 }
                 _ => break,
             };
+            self.stripped = true;
             *target = Self::target(inner.take_in(self.ast.allocator));
         }
         walk_mut::walk_simple_assignment_target(self, target);
@@ -3569,6 +3621,14 @@ pub(crate) fn strong_enabled() -> bool {
 
 /// Whether the mutants' probes are placed: the comparison probe and those
 /// of arithmetic, compound assignment, method calls and concise arrows.
+/// `SUPERCOV_EDITS_CHECK`: run only the transformers that record their
+/// edits, and write beside each file whether the copy laid out from them is
+/// the reconciler's.
+fn edits_check() -> bool {
+    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CHECK.get_or_init(|| std::env::var_os("SUPERCOV_EDITS_CHECK").is_some())
+}
+
 fn probes_enabled() -> bool {
     if !PROBES_FOR_TEST.with(std::cell::Cell::get) {
         return false;
@@ -4768,6 +4828,7 @@ struct AssignmentNameSafetyTransformer<'a> {
     ast: AstBuilder<'a>,
     parenthesized_assignment_value: String,
     used: bool,
+    edits: crate::js_edits::Edits,
 }
 
 impl<'a> VisitMut<'a> for AssignmentNameSafetyTransformer<'a> {
@@ -4783,6 +4844,13 @@ impl<'a> VisitMut<'a> for AssignmentNameSafetyTransformer<'a> {
             return;
         }
         self.used = true;
+        let span = assignment.right.span();
+        self.edits.open(
+            span.start,
+            &format!("{}(", self.parenthesized_assignment_value),
+        );
+        self.edits
+            .close(span.end, &format!(",`{}`)", identifier.name));
         let right = assignment.right.take_in(self.ast.allocator);
         assignment.right = self.ast.expression_call(
             Span::default(),
@@ -5032,9 +5100,10 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
         ast: AstBuilder::new(&allocator),
         referenced: Vec::new(),
         merger: None,
+        stripped: false,
     }
     .visit_program(&mut parsed.program);
-    let (generated, map) = generate_output(&parsed.program, file, source, &originals)?;
+    let (generated, map) = generate_output(&parsed.program, file, source, &originals, None)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: false,
@@ -5395,12 +5464,18 @@ fn instrument_candidate_with_binding(
     let default_entered_v2 = names.allocate("__scDE");
     let typescript = parsed.program.source_type.is_typescript();
     let ast = AstBuilder::new(&allocator);
+    // Only the transformers that record their edits, to check the copy laid
+    // out from the edits against the reconciler's.
+    let edits_only = edits_check();
+    let mut plan = crate::js_edits::Plan::default();
     let mut assignment_name_safety = AssignmentNameSafetyTransformer {
         ast,
         parenthesized_assignment_value: parenthesized_assignment_value.clone(),
         used: false,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssignmentNameSafety),
     };
     assignment_name_safety.visit_program(&mut parsed.program);
+    plan.list.add(assignment_name_safety.edits);
     let point_indices = point_analysis
         .points
         .iter()
@@ -5519,23 +5594,34 @@ fn instrument_candidate_with_binding(
         targets: statement_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         loop_depth: 0,
+        source,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::StatementProbe),
+        directive_end: None,
+        expression_body: false,
+        module_block: false,
     };
     statement_transformer.visit_program(&mut parsed.program);
+    plan.list.add(statement_transformer.edits);
     let mut function_transformer = FunctionProbeTransformer {
         ast,
         coverage_hit_v2: probe_hit_at_v2.clone(),
         targets: function_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
+        source,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::FunctionProbe),
     };
     function_transformer.visit_program(&mut parsed.program);
+    plan.list.add(function_transformer.edits);
     let mut rendered_transformer = RenderedExpressionTransformer {
         ast,
         rendered_value_v2: rendered_value_v2.clone(),
         probe_file_v2: probe_file_v2.clone(),
         targets: rendered_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::RenderedExpression),
     };
     rendered_transformer.visit_program(&mut parsed.program);
+    plan.list.add(rendered_transformer.edits);
     // Made first so a member right after an optional call can read the
     // call's frame; it rewrites the program after the members.
     let mut call_transformer = OptionalCallTransformer::new(
@@ -5567,8 +5653,12 @@ fn instrument_candidate_with_binding(
         call_frames,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    optional_transformer.visit_program(&mut parsed.program);
-    call_transformer.visit_program(&mut parsed.program);
+    if !edits_only {
+        optional_transformer.visit_program(&mut parsed.program);
+    }
+    if !edits_only {
+        call_transformer.visit_program(&mut parsed.program);
+    }
     let mut default_transformer = DefaultTransformer {
         ast,
         default_selected_v2: default_selected_v2.clone(),
@@ -5584,7 +5674,9 @@ fn instrument_candidate_with_binding(
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         typescript,
     };
-    default_transformer.visit_program(&mut parsed.program);
+    if !edits_only {
+        default_transformer.visit_program(&mut parsed.program);
+    }
     let mut extended_transformer = ExtendedTransformer {
         ast,
         coverage_hit_v2: probe_hit_at_v2.clone(),
@@ -5595,7 +5687,9 @@ fn instrument_candidate_with_binding(
         scope_declarations: Vec::new(),
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    extended_transformer.visit_program(&mut parsed.program);
+    if !edits_only {
+        extended_transformer.visit_program(&mut parsed.program);
+    }
     let mut transformer = ControlProbeV2Transformer {
         ast,
         decisions: &collector.decisions,
@@ -5615,7 +5709,9 @@ fn instrument_candidate_with_binding(
         labelled: false,
         inline_names: None,
     };
-    transformer.visit_program(&mut parsed.program);
+    if !edits_only {
+        transformer.visit_program(&mut parsed.program);
+    }
     let mut logical_transformer = LogicalValueTransformer {
         ast,
         select_short_v2: select_short_v2.clone(),
@@ -5639,7 +5735,9 @@ fn instrument_candidate_with_binding(
         assignment_targets,
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    logical_transformer.visit_program(&mut parsed.program);
+    if !edits_only {
+        logical_transformer.visit_program(&mut parsed.program);
+    }
     let mut switch_transformer = SwitchTransformer {
         ast,
         coverage_hit: coverage_hit.clone(),
@@ -5647,7 +5745,9 @@ fn instrument_candidate_with_binding(
         names: name_base.fresh(),
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
     };
-    switch_transformer.visit_program(&mut parsed.program);
+    if !edits_only {
+        switch_transformer.visit_program(&mut parsed.program);
+    }
     // The probes (with SUPERCOV_MUTANTS=1): each relational comparison of
     // the source records whether its operands were less, equal, greater or
     // unordered, and the infection probes whether Stryker's replacement
@@ -5669,7 +5769,7 @@ fn instrument_candidate_with_binding(
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         placed: Vec::new(),
     };
-    if probes_enabled() {
+    if probes_enabled() && !edits_only {
         comparison_transformer.visit_program(&mut parsed.program);
     }
     let mut infection_transformer = InfectionProbeTransformer {
@@ -5681,11 +5781,11 @@ fn instrument_candidate_with_binding(
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         placed: Vec::new(),
     };
-    if probes_enabled() {
+    if probes_enabled() && !edits_only {
         infection_transformer.visit_program(&mut parsed.program);
     }
     let mut helpers = infection_transformer.helpers;
-    if !value_reads.nodes.is_empty() {
+    if !edits_only && !value_reads.nodes.is_empty() {
         let mut name = |export| helpers.name(export);
         crate::js_value_reads::ReadTransformer {
             ast,
@@ -5697,7 +5797,7 @@ fn instrument_candidate_with_binding(
         }
         .visit_program(&mut parsed.program);
     }
-    if top_level_awaits {
+    if !edits_only && top_level_awaits {
         let mut name = |export| helpers.name(export);
         crate::js_value_reads::ResumeTransformer {
             ast,
@@ -5730,7 +5830,9 @@ fn instrument_candidate_with_binding(
         used: false,
         names: name_base.fresh(),
     };
-    route_transformer.transform_program(&mut parsed.program);
+    if !edits_only {
+        route_transformer.transform_program(&mut parsed.program);
+    }
     let mut request_transformer = RequestPhaseTransformer {
         ast,
         with_request_phase: with_request_phase.clone(),
@@ -5749,7 +5851,11 @@ fn instrument_candidate_with_binding(
             counts: vec![0; point_analysis.points.len()],
         },
     };
-    request_transformer.visit_program(&mut parsed.program);
+    if edits_only {
+        request_transformer.named.visit_program(&parsed.program);
+    } else {
+        request_transformer.visit_program(&mut parsed.program);
+    }
     let uses_request_phase = request_transformer.used;
 
     // Neither ids nor text: a module carries its table's key and the size of
@@ -5934,6 +6040,7 @@ fn instrument_candidate_with_binding(
         &runtime_object,
     );
 
+    let capability = capability_wrapper.is_some();
     if let Some(wrapper) = capability_wrapper {
         transform_capability_imports(&allocator, &mut parsed.program, source, wrapper);
     }
@@ -5942,6 +6049,7 @@ fn instrument_candidate_with_binding(
         ast: AstBuilder::new(&allocator),
         referenced: Vec::new(),
         merger: Some(merger),
+        stripped: false,
     };
     asserted_targets.visit_program(&mut parsed.program);
     let mut follows = asserted_targets
@@ -5950,6 +6058,15 @@ fn instrument_candidate_with_binding(
         .map(|merger| merger.follows)
         .unwrap_or_default();
     follows.sort_unstable();
+    plan.header = 2;
+    plan.trailer = probes_enabled();
+    plan.dropped = follows.iter().map(|[place, _]| *place).collect();
+    if capability {
+        plan.list.unrecorded("capability imports");
+    }
+    if asserted_targets.stripped {
+        plan.list.unrecorded("an assertion taken off a target");
+    }
     let probe_table = ProbeTable::new(file, point_ids, decision_ids, follows);
     // The registration was written at the top of this module, as the walks
     // since keep it.
@@ -5963,7 +6080,7 @@ fn instrument_candidate_with_binding(
         &mcdc_begin,
         &asserted_targets.referenced,
     );
-    let (code, map) = generate_output(&parsed.program, file, source, &originals)?;
+    let (code, map) = generate_output(&parsed.program, file, source, &originals, Some(plan))?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -6140,6 +6257,7 @@ fn instrument_strong<'a>(
         ast,
         parenthesized_assignment_value: parenthesized_assignment_value.clone(),
         used: false,
+        edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssignmentNameSafety),
     };
     assignment_name_safety.visit_program(program);
     let mut runtime_imports = vec![("mcdcBegin", &mcdc_begin)];
@@ -6195,7 +6313,7 @@ fn instrument_strong<'a>(
     if let Some(wrapper) = capability_wrapper {
         transform_capability_imports(allocator, program, source, wrapper);
     }
-    let (code, map) = generate_output(program, file, source, originals)?;
+    let (code, map) = generate_output(program, file, source, originals, None)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
@@ -6537,9 +6655,31 @@ struct StatementProbeTransformer<'a> {
     /// Loops around the statement in its own function: a statement in a loop
     /// body repeats, and its probe keeps the inline check there.
     loop_depth: usize,
+    source: &'a str,
+    edits: crate::js_edits::Edits,
+    /// The end of the last directive of the body whose statements come next,
+    /// where it leaves out its `;`.
+    directive_end: Option<u32>,
+    /// The statements next visited are an arrow's expression body.
+    expression_body: bool,
+    /// The statements next visited are a TypeScript namespace's.
+    module_block: bool,
 }
 
 impl<'a> StatementProbeTransformer<'a> {
+    /// The probe's text, as the code generator prints it.
+    fn probe_text(&self, target: &PointTarget) -> String {
+        let index = crate::js_edits::number(target.index);
+        if self.loop_depth > 0 {
+            format!(
+                "{}[{index}]==={}.e||{}({index});",
+                self.probe_hits_v2, self.probe_clock_v2, self.coverage_hit_v2
+            )
+        } else {
+            format!("{}({index});", self.coverage_hit_v2)
+        }
+    }
+
     fn probe(&self, target: &PointTarget) -> Statement<'a> {
         if self.loop_depth > 0 {
             probe_v2_hit(
@@ -6599,6 +6739,21 @@ impl<'a> StatementProbeTransformer<'a> {
         // statement's own start and end: a coverage tool mapping the copy back
         // (nyc, Jest) dropped a statement whose end was a brace of nowhere.
         let span = statement.span();
+        if crate::js_edits::is_supercovs(span) || matches!(statement, Statement::BlockStatement(_))
+        {
+            self.edits
+                .unrecorded("a probe's block around a block or Supercov's statement");
+        }
+        let start = crate::js_edits::statement_start(statement);
+        self.edits.open(start, "{");
+        for target in &ids {
+            self.edits
+                .probe(start, self.probe_text(target), target.index, None);
+        }
+        if crate::js_edits::unterminated(statement, self.source) {
+            self.edits.terminate(span.end);
+        }
+        self.edits.close(span.end, "}");
         let original = statement.take_in(self.ast.allocator);
         let mut body = self.ast.vec_with_capacity(ids.len() + 1);
         body.extend(ids.iter().map(|target| self.probe(target)));
@@ -6611,13 +6766,50 @@ impl<'a> VisitMut<'a> for StatementProbeTransformer<'a> {
     fn visit_statements(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
         let original = statements.take_in(self.ast.allocator);
         let mut instrumented = self.ast.vec_with_capacity(original.len() * 2);
+        // Where the author's statement before ends without its `;`.
+        let mut previous_unterminated = self.directive_end.take();
+        let expression_body = std::mem::take(&mut self.expression_body);
+        let module_block = std::mem::take(&mut self.module_block);
         for mut statement in original {
             let ids = self.take_statement_ids(&statement);
             self.visit_statement(&mut statement);
+            if !ids.is_empty() {
+                if crate::js_edits::is_supercovs(statement.span())
+                    || expression_body
+                    || module_block
+                {
+                    self.edits
+                        .unrecorded("a probe before Supercov's statement or in an expression body");
+                }
+                let start = crate::js_edits::statement_start(&statement);
+                for target in &ids {
+                    let text = self.probe_text(target);
+                    self.edits
+                        .probe(start, text, target.index, previous_unterminated);
+                }
+            }
+            previous_unterminated = crate::js_edits::unterminated(&statement, self.source)
+                .then_some(statement.span().end);
             instrumented.extend(ids.iter().map(|target| self.probe(target)));
             instrumented.push(statement);
         }
         *statements = instrumented;
+    }
+
+    fn visit_program(&mut self, program: &mut Program<'a>) {
+        self.directive_end = crate::js_edits::directives_end(&program.directives, self.source);
+        walk_mut::walk_program(self, program);
+    }
+
+    fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
+        self.directive_end = crate::js_edits::directives_end(&body.directives, self.source);
+        walk_mut::walk_function_body(self, body);
+    }
+
+    fn visit_ts_module_block(&mut self, block: &mut oxc_ast::ast::TSModuleBlock<'a>) {
+        self.module_block = true;
+        walk_mut::walk_ts_module_block(self, block);
+        self.module_block = false;
     }
 
     fn visit_function(&mut self, function: &mut Function<'a>, flags: ScopeFlags) {
@@ -6638,7 +6830,9 @@ impl<'a> VisitMut<'a> for StatementProbeTransformer<'a> {
             return;
         }
         self.within(0, |this| {
+            this.expression_body = function.expression;
             walk_mut::walk_arrow_function_expression(this, function);
+            this.expression_body = false;
         });
     }
 
@@ -6709,6 +6903,7 @@ struct RenderedExpressionTransformer<'a> {
     probe_file_v2: String,
     targets: HashMap<SpanKey, PointTarget>,
     source_sensitive_functions: HashSet<SpanKey>,
+    edits: crate::js_edits::Edits,
 }
 
 impl<'a> RenderedExpressionTransformer<'a> {
@@ -6751,6 +6946,16 @@ impl<'a> VisitMut<'a> for RenderedExpressionTransformer<'a> {
         let Some(target) = self.targets.remove(&span_key(span)) else {
             return;
         };
+        self.edits.open(
+            span.start,
+            &format!(
+                "{}({},{},",
+                self.rendered_value_v2,
+                self.probe_file_v2,
+                crate::js_edits::number(target.index)
+            ),
+        );
+        self.edits.close(span.end, ")");
         let inner = container
             .expression
             .take_in(self.ast.allocator)
@@ -6764,9 +6969,33 @@ struct FunctionProbeTransformer<'a> {
     coverage_hit_v2: String,
     targets: HashMap<SpanKey, PointTarget>,
     source_sensitive_functions: HashSet<SpanKey>,
+    source: &'a str,
+    edits: crate::js_edits::Edits,
 }
 
 impl<'a> FunctionProbeTransformer<'a> {
+    /// The probe's text, as the code generator prints it.
+    fn probe_text(&self, target: &PointTarget) -> String {
+        format!(
+            "{}({});",
+            self.coverage_hit_v2,
+            crate::js_edits::number(target.index)
+        )
+    }
+
+    /// The probe's edit at the top of a body of statements: before the
+    /// author's first statement, or before the body's `}` where it has none.
+    fn record_entry(&mut self, body: &FunctionBody<'a>, target: &PointTarget) {
+        let first = body
+            .statements
+            .iter()
+            .find(|statement| !crate::js_edits::is_supercovs(statement.span()));
+        let at = first.map_or(body.span.end - 1, crate::js_edits::statement_start);
+        let after = crate::js_edits::directives_end(&body.directives, self.source);
+        let text = self.probe_text(target);
+        self.edits.probe(at, text, target.index, after);
+    }
+
     /// A function's entry runs once per call, never in a loop of its own.
     fn probe(&self, target: &PointTarget) -> Statement<'a> {
         self.ast.statement_expression(
@@ -6786,12 +7015,12 @@ impl<'a> VisitMut<'a> for FunctionProbeTransformer<'a> {
         }
         // A function is given a point only where it has a body.
         if let Some(target) = self.targets.remove(&span_key(function.span)) {
-            function
+            let body = function
                 .body
                 .as_mut()
-                .expect("a function with a point has a body")
-                .statements
-                .insert(0, self.probe(&target));
+                .expect("a function with a point has a body");
+            self.record_entry(body, &target);
+            body.statements.insert(0, self.probe(&target));
         }
         walk_mut::walk_function(self, function, flags);
     }
@@ -6809,6 +7038,12 @@ impl<'a> VisitMut<'a> for FunctionProbeTransformer<'a> {
             // probe and a return of that expression.
             match (function.expression, function.body.statements.as_mut_slice()) {
                 (true, [Statement::ExpressionStatement(statement)]) => {
+                    let span = statement.expression.span();
+                    let text = self.probe_text(&target);
+                    self.edits.open(span.start, "{");
+                    self.edits.probe(span.start, text, target.index, None);
+                    self.edits.open(span.start, "return ");
+                    self.edits.close(span.end, ";}");
                     let expression = statement.expression.take_in(self.ast.allocator);
                     function.expression = false;
                     function.body.statements.clear();
@@ -6818,7 +7053,10 @@ impl<'a> VisitMut<'a> for FunctionProbeTransformer<'a> {
                         .statements
                         .push(self.ast.statement_return(Span::default(), Some(expression)));
                 }
-                _ => function.body.statements.insert(0, probe),
+                _ => {
+                    self.record_entry(&function.body, &target);
+                    function.body.statements.insert(0, probe);
+                }
             }
         }
         walk_mut::walk_arrow_function_expression(self, function);

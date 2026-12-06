@@ -390,6 +390,25 @@ struct Edit {
     pieces: Pieces,
 }
 
+/// One of Supercov's top-level statements, printed as the reconciler prints
+/// it.
+pub(crate) fn print_statement(statement: &Statement<'_>) -> Option<String> {
+    let ctx = Context::default();
+    let mut text = match statement {
+        Statement::ExpressionStatement(node) => printed(|p| node.print(p, ctx)),
+        Statement::VariableDeclaration(node) => printed(|p| {
+            node.print(p, ctx);
+            p.print_str(";");
+        }),
+        Statement::ImportDeclaration(node) => printed(|p| node.print(p, ctx)),
+        _ => return None,
+    };
+    if !text.ends_with(';') && !text.ends_with('}') {
+        text.push(';');
+    }
+    Some(text)
+}
+
 fn printed(print: impl FnOnce(&mut Codegen)) -> String {
     let options = CodegenOptions {
         minify: true,
@@ -1520,23 +1539,7 @@ impl<'a> Printer<'a, '_> {
     /// An author's statement whose grammar ends in `;` and whose text has none.
     fn unterminated(&self, index: usize) -> bool {
         let node = &self.nodes[index];
-        let terminated_kind = matches!(
-            node.kind,
-            AstKind::ExpressionStatement(_)
-                | AstKind::Directive(_)
-                | AstKind::VariableDeclaration(_)
-                | AstKind::ReturnStatement(_)
-                | AstKind::ThrowStatement(_)
-                | AstKind::BreakStatement(_)
-                | AstKind::ContinueStatement(_)
-                | AstKind::DebuggerStatement(_)
-                | AstKind::DoWhileStatement(_)
-                | AstKind::ImportDeclaration(_)
-                | AstKind::ExportAllDeclaration(_)
-        ) || matches!(node.kind, AstKind::ExportNamedDeclaration(export) if export.declaration.is_none())
-            || matches!(node.kind, AstKind::ExportDefaultDeclaration(export) if export.declaration.is_expression());
-        terminated_kind
-            && !self.source[node.span.start as usize..node.span.end as usize].ends_with(';')
+        unterminated(node.kind, node.span, self.source)
     }
 
     fn target(&self, target: &AssignmentTarget<'a>) -> Result<Pieces, Unsupported> {
@@ -1738,6 +1741,27 @@ impl<'a> Printer<'a, '_> {
     }
 }
 
+/// An author's statement whose grammar ends in `;` and whose text has none:
+/// what Supercov puts after it is a statement of its own only after a `;`.
+pub(crate) fn unterminated(kind: AstKind<'_>, span: Span, source: &str) -> bool {
+    let terminated_kind = matches!(
+        kind,
+        AstKind::ExpressionStatement(_)
+            | AstKind::Directive(_)
+            | AstKind::VariableDeclaration(_)
+            | AstKind::ReturnStatement(_)
+            | AstKind::ThrowStatement(_)
+            | AstKind::BreakStatement(_)
+            | AstKind::ContinueStatement(_)
+            | AstKind::DebuggerStatement(_)
+            | AstKind::DoWhileStatement(_)
+            | AstKind::ImportDeclaration(_)
+            | AstKind::ExportAllDeclaration(_)
+    ) || matches!(kind, AstKind::ExportNamedDeclaration(export) if export.declaration.is_none())
+        || matches!(kind, AstKind::ExportDefaultDeclaration(export) if export.declaration.is_expression());
+    terminated_kind && !source[span.start as usize..span.end as usize].ends_with(';')
+}
+
 /// The copy, and what it is made of.
 pub(crate) struct Reconciled {
     pub code: String,
@@ -1819,16 +1843,29 @@ pub(crate) fn reconcile(
     {
         return Err(Unsupported("the program is not the author's".into()));
     }
+    let span = printer.nodes[root].span;
+    let mut emitted = Vec::new();
+    printer.emit(root)?.lay_out(&mut emitted);
+    Ok(finish(emitted, span, source, program))
+}
+
+/// The copy from what the program prints as, between its own span's ends:
+/// the text before and after it as written, a space wherever Supercov's text
+/// and the author's would run into one token, and Supercov's statements and
+/// blocks spaced as a coverage tool reading the map needs them.
+pub(crate) fn finish(
+    emitted: Vec<Piece>,
+    span: Span,
+    source: &str,
+    program: &Program<'_>,
+) -> Reconciled {
     let mut pieces = Vec::new();
     // Before the program's own span: nothing; after it: trailing trivia.
-    let span = printer.nodes[root].span;
     if span.start > 0 {
         pieces.push(Piece::Source(0, span.start));
     }
     // Once over the whole program: a space Supercov's text needs beside the
     // author's is the same wherever the two meet.
-    let mut emitted = Vec::new();
-    printer.emit(root)?.lay_out(&mut emitted);
     pieces.extend(separate_tokens(source, emitted));
     if (span.end as usize) < source.len() {
         pieces.push(Piece::Source(span.end, source.len() as u32));
@@ -1871,7 +1908,7 @@ pub(crate) fn reconcile(
             Piece::Inserted(text) | Piece::Statement(text) => code.push_str(text),
         }
     }
-    Ok(Reconciled { code, pieces })
+    Reconciled { code, pieces }
 }
 
 /// A space before each top-level function or class declaration that starts a
