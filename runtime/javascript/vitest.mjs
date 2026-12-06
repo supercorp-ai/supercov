@@ -3,6 +3,7 @@ import { relative, resolve, sep } from "node:path";
 import { afterAll, afterEach, beforeEach } from "vitest";
 import { coverageSnapshot as localCoverageSnapshot, coverageSnapshotColumns as localCoverageSnapshotColumns, activateCoverageScope as localActivateCoverageScope, enableRuntimeSnapshotEvidence as localEnableRuntimeSnapshotEvidence, resetCoverage as localResetCoverage, takeNodeAssertionPhases as localTakeNodeAssertionPhases, } from "./runtime.mjs";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
+import { denseHits } from "./snapshots.mjs";
 import { strongJob } from "./strongJob.mjs";
 import { appendEvidenceRecord, installCompileCache, saveCompileCache } from "./atomic.mjs";
 const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
@@ -53,6 +54,8 @@ function titlePath(task) {
 function writeEvidence(payload) {
     if (!evidenceDirectory)
         return;
+    if (process.env["SUPERCOV_DIAG_DENSE_HITS"] && Array.isArray(payload.runtime))
+        payload = { ...payload, runtime: payload.runtime.map(denseHits) };
     appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), "vitest-worker", payload);
 }
 // Work a test file did while none of its tests ran: a `beforeAll` of a

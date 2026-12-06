@@ -220,3 +220,56 @@ export function recordLine(record) {
     const written = `[${snapshots.map((snapshot) => snapshotTexts.get(snapshot) ?? JSON.stringify(snapshot) ?? "null").join(",")}]`;
     return `${text.slice(0, at)}"browser":${written}${text.slice(at + placeholder.length)}`;
 }
+
+/**
+ * Diagnostic (Speed): a snapshot's `hits` as a table. Each probe id
+ * `~p<key>.<place>` is its key's position in `keys` (run-length pairs in
+ * `key`: index, count) and its place (as the difference from the place
+ * before it, in `place`); any other id stays as text under its position.
+ * The CLI decodes it to the same list, in the same order.
+ */
+export function denseHits(snapshot) {
+    const hits = snapshot?.hits;
+    if (!Array.isArray(hits) || hits.length === 0)
+        return snapshot;
+    const { hits: _hits, ...rest } = snapshot;
+    const keys = [];
+    const keyIndex = new Map();
+    const key = [];
+    const place = [];
+    const text = {};
+    let run = -2;
+    let count = 0;
+    let previous = 0;
+    for (let position = 0; position < hits.length; position += 1) {
+        const id = hits[position];
+        const dot = id.lastIndexOf(".");
+        let index = -1;
+        if (id.startsWith("~p") && dot > 2) {
+            const at = Number(id.slice(dot + 1));
+            if (Number.isSafeInteger(at) && at >= 0 && String(at) === id.slice(dot + 1)) {
+                const name = id.slice(2, dot);
+                index = keyIndex.get(name);
+                if (index === undefined) {
+                    index = keys.length;
+                    keys.push(name);
+                    keyIndex.set(name, index);
+                }
+                place.push(at - previous);
+                previous = at;
+            }
+        }
+        if (index === -1)
+            text[position] = id;
+        if (index === run) {
+            count += 1;
+        } else {
+            if (count > 0)
+                key.push(run, count);
+            run = index;
+            count = 1;
+        }
+    }
+    key.push(run, count);
+    return { ...rest, hitTable: { keys, key, place, text } };
+}

@@ -251,6 +251,9 @@ struct RuntimeSnapshotWire {
     decisions: Vec<DecisionSnapshot>,
     #[serde(default)]
     hits: Vec<String>,
+    /// The hits as a table (snapshots.mjs, denseHits), decoded to `hits`.
+    #[serde(default)]
+    hit_table: Option<HitTable>,
     #[serde(default)]
     events: Vec<RuntimeEvent>,
     #[serde(default)]
@@ -285,6 +288,57 @@ struct EventColumns {
     t: Vec<i64>,
     #[serde(default)]
     vector: BTreeMap<usize, McdcVector>,
+}
+
+/// A snapshot's hits as snapshots.mjs's denseHits writes them: each probe id
+/// `~p<key>.<place>` as its key's index (run-length pairs of index and count
+/// in `key`, -1 for an id kept as text) and its place as the difference from
+/// the place before it; any other id under its position in `text`.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct HitTable {
+    keys: Vec<String>,
+    key: Vec<i64>,
+    place: Vec<i64>,
+    #[serde(default)]
+    text: BTreeMap<usize, String>,
+}
+
+impl HitTable {
+    fn decode(self) -> Result<Vec<String>, String> {
+        if self.key.len() % 2 != 0 {
+            return Err("a hit table's key runs are not pairs".into());
+        }
+        let mut hits = Vec::new();
+        let mut places = self.place.into_iter();
+        let mut previous = 0_i64;
+        for pair in self.key.chunks(2) {
+            let (index, count) = (pair[0], pair[1]);
+            for _ in 0..count.max(0) {
+                if index < 0 {
+                    let text = self
+                        .text
+                        .get(&hits.len())
+                        .ok_or("a hit table names text it does not hold")?;
+                    hits.push(text.clone());
+                    continue;
+                }
+                let key = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| self.keys.get(index))
+                    .ok_or("a hit table names a key it does not hold")?;
+                previous += places
+                    .next()
+                    .ok_or("a hit table has fewer places than hits")?;
+                hits.push(format!("~p{key}.{previous}"));
+            }
+        }
+        if places.next().is_some() {
+            return Err("a hit table has more places than hits".into());
+        }
+        Ok(hits)
+    }
 }
 
 /// An event's id as a column holds it: written out, or the position of the
@@ -395,13 +449,20 @@ impl TryFrom<RuntimeSnapshotWire> for RuntimeSnapshot {
     type Error = String;
 
     fn try_from(wire: RuntimeSnapshotWire) -> Result<Self, Self::Error> {
+        let mut hits = wire.hits;
+        if let Some(table) = wire.hit_table {
+            if !hits.is_empty() {
+                return Err("hits written both as a list and as a table".into());
+            }
+            hits = table.decode()?;
+        }
         let mut events = wire.events;
         if let Some(columns) = wire.event_columns {
-            events.extend(columns.decode(&wire.hits)?);
+            events.extend(columns.decode(&hits)?);
         }
         Ok(Self {
             decisions: wire.decisions,
-            hits: wire.hits,
+            hits,
             events,
             logicals: wire.logicals,
             comparisons: wire.comparisons,

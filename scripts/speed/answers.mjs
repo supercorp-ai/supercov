@@ -80,6 +80,24 @@ function scrub(value, key) {
     const items = value.map((item) => scrub(item, key));
     return items.map((item) => [JSON.stringify(item), item]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, item]) => item);
   }
+  if (value && typeof value === 'object' && value.hitTable && !Array.isArray(value.hits)) {
+    // Hits written as a table (snapshots.mjs, denseHits): compared as the
+    // list it decodes to, so either form gives the same answer.
+    const { hitTable: table, ...rest } = value;
+    const hits = [];
+    let place = 0;
+    let at = 0;
+    for (let pair = 0; pair < table.key.length; pair += 2) {
+      for (let count = 0; count < table.key[pair + 1]; count += 1) {
+        if (table.key[pair] < 0) hits.push(table.text[hits.length]);
+        else {
+          place += table.place[at++];
+          hits.push(`~p${table.keys[table.key[pair]]}.${place}`);
+        }
+      }
+    }
+    return scrub({ ...rest, hits }, key);
+  }
   if (value && typeof value === 'object' && value.eventColumns && Array.isArray(value.eventColumns.id)) {
     // Columns as one row per event, so sorting keeps each event whole: a
     // hit's id by name, its phase and kind by name, its time left out.

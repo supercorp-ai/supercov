@@ -31,6 +31,8 @@ const binaries = (process.env.SUPERCOV_BINARIES ?? '')
     return { name, path: resolve(path) };
   });
 assert.ok(binaries.length > 0, 'SUPERCOV_BINARIES names no binary');
+// Diagnostic branch only: Vitest snapshots write their hits as a table.
+process.env.SUPERCOV_DIAG_DENSE_HITS = '1';
 const rounds = Number(process.env.SPEED_ROUNDS ?? 3);
 const repeat = Number(process.env.SPEED_REPEAT ?? 10);
 const output =
