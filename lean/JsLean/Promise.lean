@@ -127,6 +127,7 @@ def runJobs (d : Dispatch) (maxJobs : Nat) (m : JS α) : JS α := do
     for j in h.jobs do
       if budget == 0 then throw .fuel
       budget := budget - 1
+      tick
       pool ← runJob d pool j
   match r with
   | .ok a => return a

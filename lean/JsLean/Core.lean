@@ -150,6 +150,10 @@ structure Heap where
   /-- Untranslated imports' platform names: `<specifier>#<local>` (what recordings call an import)
   ↦ `<specifier>#<imported>` (`#*` for a namespace, `#default`), when they differ. -/
   extAliases : Array (String × String) := #[]
+  /-- The run's step budget: every loop iteration, call of a translated function, job and module
+  evaluated takes one step; at 0 the run stops with `.fuel`. The caller sets it per run
+  (`setSteps`); `loopBound` and dispatch fuel only bound the definitions structurally. -/
+  steps : Nat := 2000000
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
@@ -228,6 +232,16 @@ def store (a : Ref) (o : Obj) : JS Unit :=
   modify fun h => { h with objs := h.objs.set! a o }
 
 /-! ## Cells: variables captured by closures -/
+
+/-- Take one step of the run's budget (`Heap.steps`); `.fuel` when it is spent. -/
+def tick : JS Unit := do
+  let h ← get
+  match h.steps with
+  | 0 => throw .fuel
+  | n + 1 => set { h with steps := n }
+
+/-- Set the run's step budget (before a call, a module's evaluation, …). -/
+def setSteps (n : Nat) : JS Unit := modify fun h => { h with steps := n }
 
 def cellNew (v : Val) : JS Val := return .ref (← alloc { kind := .cell, props := #[(#[], v)] })
 

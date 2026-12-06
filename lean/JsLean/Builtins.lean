@@ -729,6 +729,7 @@ def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
   let mut owns : Array (Array Val) := Array.replicate n #[]
   let mut nss : Array Val := Array.replicate n .undef
   for k in fresh do
+    tick
     owns := owns.set! k (← ownCells (tdzs[k]?.getD #[]))
     nss := nss.set! k (← cellNew .undef)
   let isFresh (k : Nat) : Bool := fresh.contains k
@@ -777,6 +778,7 @@ def evaluateModules (requests : Array (Array Nat)) (run : Nat → JS Unit) (mi :
           stack := stack.push (c, 0)
       else
         stack := stack.pop
+        tick
         run m
         setState m 2
 

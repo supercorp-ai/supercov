@@ -2484,6 +2484,7 @@ impl<'s> Ctx<'s> {
                 let it = self.expr(&f.right)?;
                 let x = self.fresh("it");
                 let _ = writeln!(out, "{ind}for {x} in (← iterate (← {it})) do");
+                let _ = writeln!(out, "{ind}  tick");
                 self.frame().scope.push(BTreeMap::new());
                 self.loop_flags.push(String::new());
                 let r: R<()> = (|| {
@@ -2517,6 +2518,7 @@ impl<'s> Ctx<'s> {
                 let obj = self.expr(&f.right)?;
                 let x = self.fresh("k");
                 let _ = writeln!(out, "{ind}for {x} in (← forInKeys (← {obj})) do");
+                let _ = writeln!(out, "{ind}  tick");
                 self.frame().scope.push(BTreeMap::new());
                 self.loop_flags.push(String::new());
                 let r: R<()> = (|| {
@@ -2678,6 +2680,7 @@ impl<'s> Ctx<'s> {
         let r = self.fresh("ir");
         let _ = writeln!(out, "{ind}for {x} in (← forAwaitItems (← {it})) do");
         let inner = format!("{ind}  ");
+        let _ = writeln!(out, "{inner}tick");
         let _ = writeln!(out, "{inner}let {r} ← awaitV (← forAwaitNext {x})");
         let xv = format!("(← builtinGetP d {r} \"value\")");
         self.frame().scope.push(BTreeMap::new());
@@ -2768,6 +2771,7 @@ impl<'s> Ctx<'s> {
         let _ = writeln!(out, "{ind}let mut {flag} := false");
         let _ = writeln!(out, "{ind}let mut {first} := true");
         let _ = writeln!(out, "{ind}for _ in [0:loopBound] do");
+        let _ = writeln!(out, "{inner}tick");
         if let Some(u) = update {
             let mut us = String::new();
             self.expr_stmt(u, &mut us, &format!("{inner}  "))?;
@@ -3213,7 +3217,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
     let _ = writeln!(lean, "  | _ => unsup \"untranslated function\"\n");
     let _ = writeln!(
         lean,
-        "/-- The module run on its own: its functions call each other with one unit of fuel per call. -/\ndef localDispatch : Nat → Array Val → Dispatch\n  | 0, _ => fun _ _ _ _ => throw .fuel\n  | fuel + 1, mod => fun fid this cap args => dispatchL ⟨localDispatch fuel mod, mod, 0⟩ fid this cap args\n\ndef dispatch (fuel : Nat) (mod : Array Val) : Dispatch := localDispatch fuel mod\n"
+        "/-- The module run on its own: its functions call each other with one unit of fuel per call. -/\ndef localDispatch : Nat → Array Val → Dispatch\n  | 0, _ => fun _ _ _ _ => throw .fuel\n  | fuel + 1, mod => fun fid this cap args => do\n    tick\n    dispatchL ⟨localDispatch fuel mod, mod, 0⟩ fid this cap args\n\ndef dispatch (fuel : Nat) (mod : Array Val) : Dispatch := localDispatch fuel mod\n"
     );
     let tdz: Vec<&str> = own
         .iter()
@@ -3719,7 +3723,7 @@ pub fn link_program(ns: &str, import_prefix: &str, mods: &[LinkInput]) -> Linked
         .collect();
     let _ = writeln!(
         out,
-        "/-- Every module's functions by program-wide id; one unit of fuel per call. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    let mods := (← get).modules"
+        "/-- Every module's functions by program-wide id; one unit of fuel per call. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    let mods := (← get).modules"
     );
     tree(&mut out, mods, &bases, &with_fns, "    ");
     // Instantiation, as data for `linkModules`: own cells, namespaces, bound imports.
