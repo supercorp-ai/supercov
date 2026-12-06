@@ -58,8 +58,9 @@ def instanceOf (x c : Val) : JS Val := do
         return .bool (n.toString == (name.drop 7).toString)
       | "global:TypeError", _ | "global:RangeError", _ | "global:SyntaxError", _
       | "global:ReferenceError", _ => return .bool false
-      | "global:Map", .map _ => return .bool true
-      | "global:Set", .set _ => return .bool true
+      | "global:Map", .map _ | "global:WeakMap", .map _ => return .bool (isWeak o == (name == "global:WeakMap"))
+      | "global:Set", .set _ | "global:WeakSet", .set _ => return .bool (isWeak o == (name == "global:WeakSet"))
+      | "global:WeakMap", _ | "global:WeakSet", _ => return .bool false
       | "global:Array", .array => return .bool true
       | "global:Map", _ | "global:Set", _ | "global:Array", _ => return .bool false
       | _, _ => unsup s!"instanceof {name}"
@@ -109,7 +110,7 @@ def forInKeys (v : Val) : JS (Array Val) := do
 def toInt32 (v : Val) : JS Int := do
   let x ← toNum v
   if x.isNaN || x.isInf then return 0
-  let t := if x < 0 then x.ceil else x.floor
+  let t := if x < 0 then x.ceilK else x.floorK
   if t.abs ≥ 9223372036854775808.0 then unsup "ToInt32 of a number at or past 2^63"
   let i : Int := if t < 0 then -((-t).toUInt64.toNat : Int) else (t.toUInt64.toNat : Int)
   let m := i % 4294967296

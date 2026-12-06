@@ -86,3 +86,68 @@ jobs:
       - name: Elaborate every generated module
         working-directory: lean
         run: lake build Generated
+
+  # supergateway's pure tests as theorems over the translated program (lean/SgTests/): translate
+  # src/ with the test files, then kernel-check one theorem per test (SgTheorems).
+  sg-theorems:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-sg-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml', 'lean/SgTests/**', 'crates/supercov-lean/src/**') }}
+          restore-keys: lean-sg-
+      - name: Build the translator
+        run: cargo build -p supercov-lean --release
+      - name: Translate supergateway with its pure tests
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$sg"
+          git -C "$sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          (cd "$sg" && npm ci --ignore-scripts --no-audit --no-fund)
+          lean/SgTests/gen.sh "$sg" $(python3 -c "import json; print(' '.join(sorted({r['file'] for r in map(json.loads, open('lean/SgTests/data/tests-0e25afe.jsonl')) if r['pure']})))") > /dev/null
+      - name: Time each theorem four ways
+        working-directory: lean
+        env:
+          SG_SKIP: "tests/configCli.test.ts:36,tests/configFile.test.ts:1"
+        run: |
+          lake build sg-screen SgTheorems.Speed
+          files=$(python3 -c "import json; print(' '.join(sorted({r['file'] for r in map(json.loads, open('SgTests/data/tests-0e25afe.jsonl')) if r['pure']})))")
+          .lake/build/bin/sg-screen $files > "$RUNNER_TEMP/screen.jsonl"
+          SG_SPEED=1 SgTests/kernel.sh "$RUNNER_TEMP/screen.jsonl" "$RUNNER_TEMP/speed.jsonl" 900 3
+          python3 - "$RUNNER_TEMP/speed.jsonl" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json, sys, statistics as st
+          rows = [json.loads(l) for l in open(sys.argv[1])]
+          ok = [r for r in rows if r.get('kernel_ok')]
+          print(f"### Theorem check speed ({len(ok)}/{len(rows)} decided by the kernel)\n")
+          for k in ('tactic', 'decl', 'native', 'eval'):
+              v = [r[k] for r in ok if k in r]
+              if v: print(f"- {k}: median {st.median(v):.0f} ms, total {sum(v)/1000:.0f} s")
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sg-speed
+          path: ${{ runner.temp }}/speed.jsonl
+      - name: Kernel-check the theorems
+        working-directory: lean
+        run: |
+          start=$(date +%s)
+          lake build SgTheorems
+          echo "### supergateway theorems" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`lake build SgTheorems\`: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
+          grep -c "^theorem" SgTheorems/T_*.lean | awk -F: '{n+=$2} END {print "- theorems: " n}' >> "$GITHUB_STEP_SUMMARY"

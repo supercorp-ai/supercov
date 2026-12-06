@@ -55,8 +55,8 @@ def caseVariants (u : Bool) (c : Nat) : List Nat := Id.run do
   let mut out : List Nat := [c]
   if k != c && canon u true k == k then out := k :: out
   let mut i := lowerBound inv k
-  while h : i < inv.size do
-    let (a, b) := inv[i]
+  for _ in [0:inv.size] do
+    let some (a, b) := inv[i]? | break
     if a != k then break
     if b != c then out := b :: out
     i := i + 1

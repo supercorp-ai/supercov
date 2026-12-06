@@ -105,7 +105,7 @@ def asciiWidth (s : Str) : JS Nat := do
     if u.toNat ≥ 32 then w := w + 1
   return w
 
-def jsRound (x : Float) : Float := let f := x.floor; if x - f ≥ 0.5 then f + 1 else f
+def jsRound (x : Float) : Float := let f := x.floorK; if x - f ≥ 0.5 then f + 1 else f
 
 def padTo (s : Str) (n : Nat) (start : Bool) : Str :=
   if s.size ≥ n then s else if start then spaces (n - s.size) ++ s else s ++ spaces (n - s.size)

@@ -1,4 +1,5 @@
 import JsLean.NumberString
+import JsLean.FloatK
 /-!
 # JsLean: JavaScript semantics for code translated by `supercov-lean`
 
@@ -245,6 +246,19 @@ def tick : JS Unit := do
   | 0 => throw .fuel
   | n + 1 => set { h with steps := n }
 
+/-- Program-wide ids of the translated functions called in this process, in call order: how the
+theorem screen learns which functions a run reaches. Not part of any run's meaning. -/
+initialize callTrace : IO.Ref (Array Nat) ← IO.mkRef #[]
+
+unsafe def traceCallImpl (gfid : Nat) : JS Unit := do
+  let n := unsafeBaseIO (callTrace.modifyGet fun a => (a.size, a.push gfid))
+  if n == 0xFFFFFFFFFFFFFFFF then throw .fuel
+
+/-- A call of translated function `gfid` (linked programs' dispatch): nothing, to the run; the
+compiled code records it in `callTrace`. -/
+@[implemented_by traceCallImpl]
+def traceCall (_gfid : Nat) : JS Unit := pure ()
+
 /-- Set the run's step budget (before a call, a module's evaluation, …). -/
 def setSteps (n : Nat) : JS Unit := modify fun h => { h with steps := n }
 
@@ -273,7 +287,7 @@ def maxSafe : Float := 9007199254740992.0
 
 /-- `Number::toString` (exact: `JsLean.Node.numberToString`, with a fast path for integers). -/
 def numToStrS (f : Float) : Str :=
-  if f.floor == f && f.abs < maxSafe && f != 0 then
+  if f.floorK == f && f.abs < maxSafe && f != 0 then
     let n : Int := if f < 0 then -((-f).toUInt64.toNat : Int) else (f.toUInt64.toNat : Int)
     Str.ofString (toString n)
   else Str.ofString (JsLean.Node.numberToString f)
@@ -383,7 +397,7 @@ def arith (op : Float → Float → Float) (a b : Val) : JS Val := do
 def jsMod (x y : Float) : Float :=
   if y == 0 || x.isNaN || y.isNaN || x.isInf then 0.0 / 0.0
   else if y.isInf then x
-  else x - y * (if x / y < 0 then (x / y).ceil else (x / y).floor)
+  else x - y * (if x / y < 0 then (x / y).ceilK else (x / y).floorK)
 
 def lexLt (a b : Str) : Bool := Id.run do
   let n := min a.size b.size
@@ -423,6 +437,11 @@ def newObject (props : Array (Key × Val)) : JS Val := return .ref (← alloc { 
 def newArray (xs : Array Val) : JS Val :=
   return .ref (← alloc { kind := .array, props := xs.mapIdx fun i v => (keyOfNat i, v) })
 
+/-- `new Array(n)` before it is filled: an array of `n` holes, kept as no elements and a hidden
+`length`. Only `length`, reads (`undefined`) and `fill` apply to it; anything else that would
+tell holes from `undefined` is not modelled. -/
+def hasHoles (o : Obj) : Bool := o.kind matches .array && o.hidden.any (·.1 == Str.ofString "length")
+
 def arrayElems (o : Obj) : Array Val := o.props.filterMap fun (k, v) =>
   if k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then some v else none
 
@@ -455,7 +474,7 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
   | .str s =>
     if k == Str.ofString "length" then return strLen s
     match strToNum k with
-    | .ok f => if f.floor == f && f ≥ 0 && f < s.size.toFloat then return .str #[s[f.toUInt64.toNat]!] else unsup "string property"
+    | .ok f => if f.floorK == f && f ≥ 0 && f < s.size.toFloat then return .str #[s[f.toUInt64.toNat]!] else unsup "string property"
     | .error _ => unsup s!"string property {k.toString}"
   | .ref a =>
     match ← lookupSlot a k with
@@ -503,6 +522,7 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
   | .ref a =>
     let o ← load a
     if o.kind.isHost then unsup s!"writing {k.toString} of a platform object"
+    if hasHoles o then unsup "writing into an array with holes"
     match o.props.findIdx? (·.1 == k) with
     | some i => store a { o with props := o.props.set! i (k, x) }
     | none =>

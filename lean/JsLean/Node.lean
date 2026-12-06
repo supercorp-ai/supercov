@@ -280,7 +280,7 @@ def blockListMethod (a : Ref) (d : Array Val) (m : String) (args : Array Val) : 
       | .num f => pure f
       | _ => argType "prefix"
     let lim := if net.fam == 4 then 32.0 else 128.0
-    if p.floor != p || p < 0 || p > lim then nodeError "RangeError" "ERR_OUT_OF_RANGE" "The value of \"prefix\" is out of range."
+    if p.floorK != p || p < 0 || p > lim then nodeError "RangeError" "ERR_OUT_OF_RANGE" "The value of \"prefix\" is out of range."
     add (.subnet net p.toUInt64.toNat)
   | "check" => some do
     let s ← strArg (arg args 0) "address"
@@ -342,13 +342,13 @@ def bufferToString (b : Bytes) (args : Array Val) : JS Val := do
     | .undef => pure 0.0
     | v => do
       let f ← toNumN v
-      pure (if f < 0 then 0 else if f.isNaN then 0 else f.floor)
+      pure (if f < 0 then 0 else if f.isNaN then 0 else f.floorK)
   if st ≥ len && len > 0 then return .str #[]
   let en ← match arg args 2 with
     | .undef => pure len
     | v => do
       let f ← toNumN v
-      pure (if f > len then len else if f.isNaN then 0 else (if f < 0 then -((-f).floor) else f.floor))
+      pure (if f > len then len else if f.isNaN then 0 else (if f < 0 then -((-f).floorK) else f.floorK))
   if en ≤ st then return .str #[]
   return .str (decodeBytes (b.extract st.toUInt64.toNat en.toUInt64.toNat) enc)
 
@@ -503,7 +503,7 @@ def bufferStatic (p : String) (args : Array Val) : Option (JS Val) :=
     if !(arg args 1 matches .undef) then unsup "Buffer.alloc with a fill"
     match arg args 0 with
     | .num f =>
-      if f.isNaN || f < 0 || f.floor != f || f > 9007199254740991 then nodeError "RangeError" "ERR_OUT_OF_RANGE" "The value of \"size\" is out of range."
+      if f.isNaN || f < 0 || f.floorK != f || f > 9007199254740991 then nodeError "RangeError" "ERR_OUT_OF_RANGE" "The value of \"size\" is out of range."
       if f > 100000000 then unsup "a large Buffer"
       newBuffer (Array.replicate f.toUInt64.toNat 0)
     | _ => argType "size"
@@ -544,7 +544,7 @@ def bufferStatic (p : String) (args : Array Val) : Option (JS Val) :=
     match arg args 1 with
     | .undef => newBuffer out
     | .num f =>
-      if f.isNaN || f < 0 || f.floor != f then nodeError "RangeError" "ERR_OUT_OF_RANGE" "The value of \"length\" is out of range."
+      if f.isNaN || f < 0 || f.floorK != f then nodeError "RangeError" "ERR_OUT_OF_RANGE" "The value of \"length\" is out of range."
       let n := f.toUInt64.toNat
       newBuffer (if n ≤ out.size then out.extract 0 n else out ++ Array.replicate (n - out.size) 0)
     | _ => argType "length"

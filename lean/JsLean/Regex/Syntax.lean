@@ -94,6 +94,8 @@ def isSyntaxChar (c : Nat) : Bool :=
 namespace P
 
 def err {α} (msg : String) : PM α := throw (.syntax msg)
+/-- Past the parser's fuel: unreachable, since every level of nesting consumes a character. -/
+def tooDeep {α} : PM α := throw (.unsup "a pattern nested deeper than the parser's fuel")
 def peekAt (k : Nat) : PM (Option Nat) := do return (← read).src[(← get).pos + k]?
 def peek : PM (Option Nat) := peekAt 0
 def adv (k : Nat := 1) : PM Unit := modify fun s => { s with pos := s.pos + k }
@@ -104,7 +106,7 @@ def eat (c : Nat) : PM Bool := do
 /-- Decimal digits at the cursor, if any. -/
 def digits : PM (Option Nat) := do
   let mut v : Option Nat := none
-  repeat
+  for _ in [0:(← read).src.size + 1] do
     match ← peek with
     | some c => if isDigit c then v := some ((v.getD 0) * 10 + (c - 48)); adv else break
     | none => break
@@ -147,7 +149,7 @@ def unicodeEscape : PM (Option Nat) := do
       adv
       let mut v := 0
       let mut n := 0
-      repeat
+      for _ in [0:(← read).src.size + 1] do
         match ← peek with
         | some c => if isHex c then v := v * 16 + hexVal c; n := n + 1; adv; if v > 0x10FFFF then err "Invalid Unicode escape" else continue else break
         | none => break
@@ -225,7 +227,7 @@ def groupName : PM String := do
   if c == 92 || c ≥ 128 then throw (.unsup "a group name with escapes or non-ASCII characters")
   if !(isAsciiLetter c || c == 36 || c == 95) then err "Invalid capture group name"
   let mut s := ""
-  repeat
+  for _ in [0:(← read).src.size + 1] do
     match ← peek with
     | some c =>
       if isAsciiLetter c || isDigit c || c == 36 || c == 95 then s := s.push (Char.ofNat c); adv
@@ -275,7 +277,7 @@ def classBody : PM Node := do
   let cfg ← read
   let neg ← eat 94
   let mut items : Array CItem := #[]
-  repeat
+  for _ in [0:(← read).src.size + 1] do
     if ← atEnd then err "Unterminated character class"
     if ← eat 93 then break
     let a ← classAtom
@@ -311,33 +313,8 @@ def altOf : List Node → Node
 
 def modFlag (c : Nat) : Option Nat := if c == 105 || c == 109 || c == 115 then some c else none
 
-mutual
-
-partial def disjunction : PM Node := do
-  let d := (← get).disj
-  modify fun s => { s with disj := s.disj + 1, altPath := (d, 0) :: s.altPath }
-  let mut alts := #[← alternative]
-  let mut k := 0
-  while (← peek) == some 124 do
-    adv
-    k := k + 1
-    modify fun s => { s with altPath := (d, k) :: s.altPath.tail }
-    alts := alts.push (← alternative)
-  modify fun s => { s with altPath := s.altPath.tail }
-  return altOf alts.toList
-
-partial def alternative : PM Node := do
-  let mut terms : Array Node := #[]
-  repeat
-    match ← peek with
-    | none => break
-    | some 124 => break
-    | some 41 => break
-    | some _ => terms := terms.push (← term)
-  return seqOf terms.toList
-
 /-- A quantifier after a quantifiable term, if present. -/
-partial def quantifier (atom : Node) (parenIndex parenCount : Nat) : PM Node := do
+def quantifier (atom : Node) (parenIndex parenCount : Nat) : PM Node := do
   let q : Option (Nat × Option Nat) ← match ← peek with
     | some 42 => adv; pure (some (0, none))
     | some 43 => adv; pure (some (1, none))
@@ -356,7 +333,7 @@ partial def quantifier (atom : Node) (parenIndex parenCount : Nat) : PM Node := 
     return .rep n m (!lazy) parenIndex parenCount atom
 
 /-- A term that may not be quantified: fail on a following quantifier. -/
-partial def noQuantifier (n : Node) : PM Node := do
+def noQuantifier (n : Node) : PM Node := do
   match ← peek with
   | some 42 | some 43 | some 63 => err "Nothing to repeat"
   | some 123 =>
@@ -366,150 +343,190 @@ partial def noQuantifier (n : Node) : PM Node := do
     | none => return n
   | _ => return n
 
-partial def groupRest (start : Nat) : PM Node := do
-  let n ← disjunction
-  if !(← eat 41) then
-    modify fun s => { s with pos := start }
-    err "Unterminated group"
-  return n
-
-partial def openGroup (idx start : Nat) : PM Node := do
-  modify fun s => { s with open_ := idx :: s.open_ }
-  let n ← groupRest start
-  modify fun s => { s with open_ := s.open_.tail }
-  return n
-
 /-- A backreference. One inside the group it refers to is always undefined, so it matches empty;
 V8 compiles it as nothing at all (which matters for its `u`-mode surrogate-pair check). -/
-partial def backref (idxs : List Nat) : PM Node := do
+def backref (idxs : List Nat) : PM Node := do
   let open_ := (← get).open_
   let inside := idxs.filter open_.contains
   if inside.isEmpty then return .backref idxs
   if inside.length == idxs.length then return .empty
   throw (.unsup "a named backreference inside one of several groups of that name")
 
-partial def term : PM Node := do
-  let cfg ← read
-  let some c := ← peek | err "unexpected end"
-  let before := (← get).groups
-  match c with
-  | 94 => adv; noQuantifier .bol
-  | 36 => adv; noQuantifier .eol
-  | 92 =>
-    match ← peekAt 1 with
-    | some 98 => adv 2; noQuantifier (.wordB false)
-    | some 66 => adv 2; noQuantifier (.wordB true)
-    | _ => let a ← atom; quantifier a before ((← get).groups - before)
-  | 40 =>
-    if (← peekAt 1) == some 63 then
-      match ← peekAt 2 with
-      | some 61 | some 33 =>
-        let neg := (← peekAt 2) == some 33
-        let start := (← get).pos
-        adv 3
-        let n ← groupRest start
-        let a := Node.look false neg n
-        if cfg.u then noQuantifier a else quantifier a before ((← get).groups - before)
-      | some 60 =>
-        match ← peekAt 3 with
-        | some 61 | some 33 =>
-          let neg := (← peekAt 3) == some 33
-          let start := (← get).pos
-          adv 4
-          let n ← groupRest start
-          noQuantifier (.look true neg n)
-        | _ => let a ← atom; quantifier a before ((← get).groups - before)
-      | _ => let a ← atom; quantifier a before ((← get).groups - before)
-    else let a ← atom; quantifier a before ((← get).groups - before)
-  | _ => let a ← atom; quantifier a before ((← get).groups - before)
+mutual
 
-partial def atom : PM Node := do
-  let cfg ← read
-  let some c := ← peek | err "unexpected end"
-  match c with
-  | 46 => adv; return .dot
-  | 42 | 43 | 63 => err "Nothing to repeat"
-  | 123 =>
-    if cfg.u then err "Lone quantifier brackets"
-    match ← bracedQuantifier with
-    | some _ => err "Nothing to repeat"
-    | none => adv; return .char 123
-  | 125 | 93 => if cfg.u then err "Lone quantifier brackets" else adv; return .char c
-  | 91 => adv; classBody
-  | 40 =>
-    let start := (← get).pos
-    adv
-    if !(← eat 63) then
-      let idx := (← get).groups + 1
-      modify fun s => { s with groups := idx }
-      return .group idx (← openGroup idx start)
-    match ← peek with
-    | some 58 => adv; groupRest start
-    | some 60 =>
+def disjunction : Nat → PM Node
+  | 0 => tooDeep
+  | fuel + 1 => do
+    let d := (← get).disj
+    modify fun s => { s with disj := s.disj + 1, altPath := (d, 0) :: s.altPath }
+    let mut alts := #[← alternative fuel]
+    let mut k := 0
+    for _ in [0:(← read).src.size + 1] do
+      if (← peek) != some 124 then break
       adv
-      let name ← groupName
-      let idx := (← get).groups + 1
-      let path := (← get).altPath
-      for (_, nm, p) in (← get).named do
-        if nm == name && mightBoth p path then err "Duplicate capture group name"
-      modify fun s => { s with groups := idx, named := s.named.push (idx, name, path) }
-      return .group idx (← openGroup idx start)
-    | _ =>
-      -- modifiers `(?ims-ims:`
-      let mut add : List Nat := []
-      let mut rem : List Nat := []
-      repeat
-        match ← peek with
-        | some f => match modFlag f with
-          | some f => if add.contains f then err "Repeated flag in flag group" else add := f :: add; adv
-          | none => break
-        | none => break
-      let dash ← eat 45
-      if dash then
-        repeat
+      k := k + 1
+      modify fun s => { s with altPath := (d, k) :: s.altPath.tail }
+      alts := alts.push (← alternative fuel)
+    modify fun s => { s with altPath := s.altPath.tail }
+    return altOf alts.toList
+
+def alternative : Nat → PM Node
+  | 0 => tooDeep
+  | fuel + 1 => do
+    let mut terms : Array Node := #[]
+    for _ in [0:(← read).src.size + 1] do
+      match ← peek with
+      | none => break
+      | some 124 => break
+      | some 41 => break
+      | some _ => terms := terms.push (← term fuel)
+    return seqOf terms.toList
+
+def groupRest : Nat → Nat → PM Node
+  | 0 => fun _ => tooDeep
+  | fuel + 1 => fun start => do
+    let n ← disjunction fuel
+    if !(← eat 41) then
+      modify fun s => { s with pos := start }
+      err "Unterminated group"
+    return n
+
+def openGroup : Nat → Nat → Nat → PM Node
+  | 0 => fun _ _ => tooDeep
+  | fuel + 1 => fun idx start => do
+    modify fun s => { s with open_ := idx :: s.open_ }
+    let n ← groupRest fuel start
+    modify fun s => { s with open_ := s.open_.tail }
+    return n
+
+def term : Nat → PM Node
+  | 0 => tooDeep
+  | fuel + 1 => do
+    let cfg ← read
+    let some c := ← peek | err "unexpected end"
+    let before := (← get).groups
+    match c with
+    | 94 => adv; noQuantifier .bol
+    | 36 => adv; noQuantifier .eol
+    | 92 =>
+      match ← peekAt 1 with
+      | some 98 => adv 2; noQuantifier (.wordB false)
+      | some 66 => adv 2; noQuantifier (.wordB true)
+      | _ => let a ← atom fuel; quantifier a before ((← get).groups - before)
+    | 40 =>
+      if (← peekAt 1) == some 63 then
+        match ← peekAt 2 with
+        | some 61 | some 33 =>
+          let neg := (← peekAt 2) == some 33
+          let start := (← get).pos
+          adv 3
+          let n ← groupRest fuel start
+          let a := Node.look false neg n
+          if cfg.u then noQuantifier a else quantifier a before ((← get).groups - before)
+        | some 60 =>
+          match ← peekAt 3 with
+          | some 61 | some 33 =>
+            let neg := (← peekAt 3) == some 33
+            let start := (← get).pos
+            adv 4
+            let n ← groupRest fuel start
+            noQuantifier (.look true neg n)
+          | _ => let a ← atom fuel; quantifier a before ((← get).groups - before)
+        | _ => let a ← atom fuel; quantifier a before ((← get).groups - before)
+      else let a ← atom fuel; quantifier a before ((← get).groups - before)
+    | _ => let a ← atom fuel; quantifier a before ((← get).groups - before)
+
+def atom : Nat → PM Node
+  | 0 => tooDeep
+  | fuel + 1 => do
+    let cfg ← read
+    let some c := ← peek | err "unexpected end"
+    match c with
+    | 46 => adv; return .dot
+    | 42 | 43 | 63 => err "Nothing to repeat"
+    | 123 =>
+      if cfg.u then err "Lone quantifier brackets"
+      match ← bracedQuantifier with
+      | some _ => err "Nothing to repeat"
+      | none => adv; return .char 123
+    | 125 | 93 => if cfg.u then err "Lone quantifier brackets" else adv; return .char c
+    | 91 => adv; classBody
+    | 40 =>
+      let start := (← get).pos
+      adv
+      if !(← eat 63) then
+        let idx := (← get).groups + 1
+        modify fun s => { s with groups := idx }
+        return .group idx (← openGroup fuel idx start)
+      match ← peek with
+      | some 58 => adv; groupRest fuel start
+      | some 60 =>
+        adv
+        let name ← groupName
+        let idx := (← get).groups + 1
+        let path := (← get).altPath
+        for (_, nm, p) in (← get).named do
+          if nm == name && mightBoth p path then err "Duplicate capture group name"
+        modify fun s => { s with groups := idx, named := s.named.push (idx, name, path) }
+        return .group idx (← openGroup fuel idx start)
+      | _ =>
+        -- modifiers `(?ims-ims:`
+        let mut add : List Nat := []
+        let mut rem : List Nat := []
+        for _ in [0:(← read).src.size + 1] do
           match ← peek with
           | some f => match modFlag f with
-            | some f => if add.contains f || rem.contains f then err "Repeated flag in flag group" else rem := f :: rem; adv
+            | some f => if add.contains f then err "Repeated flag in flag group" else add := f :: add; adv
             | none => break
           | none => break
-      if !(← eat 58) then err "Invalid group"
-      if dash && add.isEmpty && rem.isEmpty then err "Invalid flag group"
-      if !dash && add.isEmpty then err "Invalid group"
-      let flag := fun (f : Nat) => if add.contains f then some true else if rem.contains f then some false else none
-      return .mods (flag 105) (flag 109) (flag 115) (← groupRest start)
-  | 92 => adv; atomEscape
-  | _ => adv; return .char c
+        let dash ← eat 45
+        if dash then
+          for _ in [0:(← read).src.size + 1] do
+            match ← peek with
+            | some f => match modFlag f with
+              | some f => if add.contains f || rem.contains f then err "Repeated flag in flag group" else rem := f :: rem; adv
+              | none => break
+            | none => break
+        if !(← eat 58) then err "Invalid group"
+        if dash && add.isEmpty && rem.isEmpty then err "Invalid flag group"
+        if !dash && add.isEmpty then err "Invalid group"
+        let flag := fun (f : Nat) => if add.contains f then some true else if rem.contains f then some false else none
+        return .mods (flag 105) (flag 109) (flag 115) (← groupRest fuel start)
+    | 92 => adv; atomEscape fuel
+    | _ => adv; return .char c
 
-partial def atomEscape : PM Node := do
-  let cfg ← read
-  let some e := ← peek | err "\\ at end of pattern"
-  if let some (k, n) := classEscOf e then adv; return .cls #[.esc k n] false
-  if 49 ≤ e && e ≤ 57 then
-    let start := (← get).pos
-    let some n := ← digits | err "decimal escape"
-    if n ≤ cfg.ncaps then return ← backref [n]
-    if cfg.u then err "Invalid escape"
-    modify fun s => { s with pos := start }
-    if e ≥ 56 then adv; return .char e
-    return .char (← legacyOctal)
-  match e with
-  | 107 =>
-    if cfg.named then
-      adv
-      if !(← eat 60) then err "Invalid named reference"
-      let name ← groupName
-      let idxs := cfg.preNames.toList.filterMap fun (i, nm) => if nm == name then some i else none
-      if idxs.isEmpty then err "Invalid named capture referenced"
-      backref idxs
-    else adv; return .char 107
-  | 99 =>
-    match ← peekAt 1 with
-    | some l =>
-      if isAsciiLetter l then adv 2; return .char (l % 32)
-      else if cfg.u then err "Invalid unicode escape" else return .char 92
-    | none => if cfg.u then err "Invalid unicode escape" else return .char 92
-  | 112 | 80 => if cfg.u then throw (.unsup "Unicode property escapes") else adv; return .char e
-  | _ => return .char (← charEscape false)
+def atomEscape : Nat → PM Node
+  | 0 => tooDeep
+  | _ + 1 => do
+    let cfg ← read
+    let some e := ← peek | err "\\ at end of pattern"
+    if let some (k, n) := classEscOf e then adv; return .cls #[.esc k n] false
+    if 49 ≤ e && e ≤ 57 then
+      let start := (← get).pos
+      let some n := ← digits | err "decimal escape"
+      if n ≤ cfg.ncaps then return ← backref [n]
+      if cfg.u then err "Invalid escape"
+      modify fun s => { s with pos := start }
+      if e ≥ 56 then adv; return .char e
+      return .char (← legacyOctal)
+    match e with
+    | 107 =>
+      if cfg.named then
+        adv
+        if !(← eat 60) then err "Invalid named reference"
+        let name ← groupName
+        let idxs := cfg.preNames.toList.filterMap fun (i, nm) => if nm == name then some i else none
+        if idxs.isEmpty then err "Invalid named capture referenced"
+        backref idxs
+      else adv; return .char 107
+    | 99 =>
+      match ← peekAt 1 with
+      | some l =>
+        if isAsciiLetter l then adv 2; return .char (l % 32)
+        else if cfg.u then err "Invalid unicode escape" else return .char 92
+      | none => if cfg.u then err "Invalid unicode escape" else return .char 92
+    | 112 | 80 => if cfg.u then throw (.unsup "Unicode property escapes") else adv; return .char e
+    | _ => return .char (← charEscape false)
 
 end
 
@@ -521,7 +538,8 @@ def prescan (src : Array Nat) : Nat × Array (Nat × String) := Id.run do
   let mut n := 0
   let mut names : Array (Nat × String) := #[]
   let mut inClass := false
-  while i < src.size do
+  for _ in [0:src.size + 1] do
+    if !(i < src.size) then break
     let c := src[i]!
     if c == 92 then i := i + 2; continue
     if inClass then
@@ -534,7 +552,8 @@ def prescan (src : Array Nat) : Nat × Array (Nat × String) := Id.run do
           n := n + 1
           let mut j := i + 3
           let mut nm := ""
-          while j < src.size && src[j]! != 62 do
+          for _ in [0:src.size] do
+            if !(j < src.size && src[j]! != 62) then break
             nm := nm.push (Char.ofNat src[j]!); j := j + 1
           names := names.push (n, nm)
       else n := n + 1
@@ -544,7 +563,7 @@ def prescan (src : Array Nat) : Nat × Array (Nat × String) := Id.run do
 /-- Pattern characters: code points in `u` mode, code units otherwise. -/
 def patternChars (source : String) (u : Bool) : Array Nat :=
   if u then source.toList.toArray.map (·.toNat)
-  else source.foldl (fun acc c =>
+  else source.toList.foldl (fun acc c =>
     let n := c.toNat
     if n < 0x10000 then acc.push n
     else let m := n - 0x10000; (acc.push (0xD800 + m / 1024)).push (0xDC00 + m % 1024)) #[]
@@ -554,7 +573,7 @@ def parse (source : String) (u : Bool) : Except PErr Pattern := do
   let (ncaps, preNames) := prescan src
   let cfg : PCfg := { src, u, named := u || !preNames.isEmpty, ncaps, preNames }
   let (node, st) ← (do
-      let n ← P.disjunction
+      let n ← P.disjunction (8 * src.size + 16)
       if !(← P.atEnd) then
         if (← P.peek) == some 41 then P.err "Unmatched ')'" else P.err "Unexpected character"
       return n : PM Node).run cfg |>.run {}

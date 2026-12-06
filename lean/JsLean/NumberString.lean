@@ -60,7 +60,9 @@ def shortest (x : Float) : Nat × Nat × Int := Id.run do
   if num < den then
     -- x < 1: count leading zeros
     let mut t : Nat := 0
-    while num * 10 ^ (t + 1) < den do t := t + 1
+    -- x ≥ 5e-324, so t < 330 (a bounded `for`, not `while`, so the kernel can evaluate it)
+    for _ in [0:400] do
+      if num * 10 ^ (t + 1) < den then t := t + 1 else break
     n := -(t : Int)
   let scaled := fun (k : Nat) => -- x * 10^(k-n) as num'/den'
     let p : Int := (k : Int) - n

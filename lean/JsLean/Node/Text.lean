@@ -285,8 +285,10 @@ def jsonParseText (text : Str) : JS Val := do
   let s := strCodes text
   let skip := fun (i : Nat) => Id.run do
     let mut j := i
-    while h : j < s.size do
-      if jsonWs s[j] then j := j + 1 else break
+    for _ in [0:s.size + 1] do
+      if h : j < s.size then
+        if jsonWs s[j] then j := j + 1 else break
+      else break
     return j
   let parseString := fun (i : Nat) => show JS (Str × Nat) from do
     -- s[i] = '"'
@@ -321,8 +323,10 @@ def jsonParseText (text : Str) : JS Val := do
     if neg then j := j + 1
     let digitsFrom := fun (k : Nat) => Id.run do
       let mut m := k
-      while h : m < s.size do
-        if isDecDigit s[m] then m := m + 1 else break
+      for _ in [0:s.size + 1] do
+        if h : m < s.size then
+          if isDecDigit s[m] then m := m + 1 else break
+        else break
       return m
     if s[j]? == some 48 then j := j + 1
     else

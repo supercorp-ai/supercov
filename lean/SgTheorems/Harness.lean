@@ -1,0 +1,99 @@
+import SgGen
+import JsLean.Proof
+/-!
+# Running one of supergateway's tests over the translated program
+
+`SgTests/gen.sh` translates a test file together with `src/`, its `node:test` and
+`node:assert/strict` replaced by the shims in `SgTests/shim/`. Evaluating the test module only
+records its tests (in the shim's `tests` array); `outcome path i` runs the body of the `i`-th
+one (in registration order) with a context, drains the job queue, and says how it ended:
+`"pass"` when the body returned, or its promise fulfilled, with no assertion failing.
+-/
+namespace JsLean.Sg
+open JsLean
+
+def fuel : Nat := 100000
+def maxJobs : Nat := 100000
+def shimPath : String := "tests/__sg/test.ts"
+
+/-- The environment a theorem states its test in: the checkout at `/supergateway` on Linux, no
+environment variables set. Every other untranslated call is not answered, so a test that
+reaches one is not converted. -/
+def untranslated : Ext := fun name _ _ h =>
+  if name.startsWith "env:" && name.endsWith "#import.meta.url" then
+    (.ok (.str (Str.ofString ("file:///supergateway/" ++ ((name.drop 4).toString.dropEnd 16).toString))), h)
+  else if name == "env:process.platform" then (.ok (.str (Str.ofString "linux")), h)
+  else if name.startsWith "env:process.env." then (.ok .undef, h)
+  else (.error (.unsup s!"untranslated {name}"), h)
+
+def exportOf (path name : String) : JS Val := do
+  let some mi := Program.moduleIndex path | unsup s!"no module {path}"
+  Program.evaluate fuel mi
+  let some (k, s) := ((Program.exportTable[mi]?).getD []).lookup name | unsup s!"no export {name}"
+  cellGet (((← get).modules[k]!)[s]!)
+
+/-- The recorded tests of the module at `path`, as `(name, body)`. -/
+def testsOf (path : String) : JS (Array Val) := do
+  let some mi := Program.moduleIndex path | unsup s!"no module {path}"
+  Program.evaluate fuel mi
+  let .ref a ← exportOf shimPath "tests" | unsup "tests is not an array"
+  return arrayElems (← load a)
+
+def nameOf (t : Val) : JS Val := getProp t (Str.ofString "name")
+
+/-- Start the `i`-th test's body; its result (a promise for an `async` body). -/
+def startTest (path : String) (i : Nat) : JS Val := do
+  let ts ← testsOf path
+  let some t := ts[i]? | unsup s!"no test {i}"
+  let ctx ← callVal (Program.progDispatch fuel) (← exportOf shimPath "context") .undef #[← nameOf t]
+  callVal (Program.progDispatch fuel) (← getProp t (Str.ofString "fn")) .undef #[ctx]
+
+def describe (v : Val) : JS String := do
+  match v with
+  | .ref a =>
+    match (← load a).kind with
+    | .error _ => return (← toStr (← getProp v (Str.ofString "message"))).toString
+    | _ => return "a non-error object"
+  | v => return (← toStr v).toString
+
+/-- How the `i`-th test of `path` ends: `"pass"`, `"fail: <message>"`, `"pending"` (its
+promise never settled), or why the run could not go on (`"unsup …"`, `"fuel"`). -/
+def runTest (path : String) (i : Nat) : JS String := do
+  let r ← tryCatch (runJobs (Program.progDispatch fuel) maxJobs (Sum.inl <$> startTest path i))
+    fun e => match e with
+      | .throw v => pure (Sum.inr v)
+      | e => throw e
+  match r with
+  | .inr v => return s!"fail: {← describe v}"
+  | .inl (.ref a) =>
+    match (← load a).kind with
+    | .promise .pending _ => return "pending"
+    | .promise (.rejected e) _ => return s!"fail: {← describe e}"
+    | _ => return "pass"
+  | .inl _ => return "pass"
+
+def outcomeOf : Except Abrupt String → String
+  | .ok s => s
+  | .error (.unsup w) => s!"unsup {w}"
+  | .error .fuel => "fuel"
+  | .error (.throw _) => "threw"
+
+/-- The outcome and the modules the run evaluated (for the screen's dependency record). -/
+def outcomeModules (path : String) (i : Nat) : String × List Nat :=
+  let (r, h) := runWith untranslated {} (runTest path i)
+  (outcomeOf r, (h.modState.toList.zipIdx.filter (·.1 == 2)).map (·.2))
+
+def outcome (path : String) (i : Nat) : String :=
+  match (runWith untranslated {} (runTest path i)).1 with
+  | .ok s => s
+  | .error (.unsup w) => s!"unsup {w}"
+  | .error .fuel => "fuel"
+  | .error (.throw _) => "threw"
+
+/-- The names of the tests `path` records, in order. -/
+def testNames (path : String) : List String :=
+  match (runWith untranslated {} (do (← testsOf path).toList.mapM fun t => do return (← toStr (← nameOf t)).toString)).1 with
+  | .ok l => l
+  | .error _ => []
+
+end JsLean.Sg

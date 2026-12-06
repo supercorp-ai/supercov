@@ -90,6 +90,8 @@ reaches it (with its argument known), never ahead of time. -/
   simp only [StateT.bind]
   rw [logBind]; rfl
 
+@[simp] theorem run_traceCall (g : Nat) (E : Ext) (h : Heap) :
+    run (traceCall g) E h = ((.ok (), h), #[]) := rfl
 @[simp] theorem run_get (E : Ext) (h : Heap) : run (get : JS Heap) E h = ((.ok h, h), #[]) := rfl
 @[simp] theorem run_getThe (E : Ext) (h : Heap) : run (getThe Heap : JS Heap) E h = ((.ok h, h), #[]) := rfl
 @[simp] theorem run_set (h' : Heap) (E : Ext) (h : Heap) : run (set h' : JS Unit) E h = ((.ok (), h'), #[]) := rfl

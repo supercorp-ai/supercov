@@ -123,6 +123,8 @@ fn main() {
     let started = Instant::now();
     let mut modules = vec![];
     let mut inputs = vec![];
+    // With --link: per module, its functions' program-wide id base and fingerprints.
+    let mut hashes = vec![];
     for f in &files {
         let src = std::fs::read_to_string(f).expect("read source");
         let rel = Path::new(f)
@@ -139,6 +141,7 @@ fn main() {
                 module: name.clone(),
                 link: report.link.clone(),
             });
+            hashes.push((rel.clone(), report.init_shape_hash.clone(), report.fid_hashes.clone()));
         }
         let micros = t.elapsed().as_micros();
         if let Some(e) = &report.parse_error {
@@ -178,6 +181,20 @@ fn main() {
         );
     }
     if link {
+        // `{"module", "base", "init_shape_hash", "fid_hashes"}`: which function a program-wide id is,
+        // and what its generated Lean is (for theorems' dependency hashes).
+        let mut base = 0;
+        for ((rel, init, fids), input) in hashes.iter().zip(&inputs) {
+            let fh: Vec<String> = fids.iter().map(|h| json_str(h)).collect();
+            println!(
+                "{{\"module\":{},\"base\":{},\"init_shape_hash\":{},\"fid_hashes\":[{}]}}",
+                json_str(rel),
+                base,
+                json_str(init),
+                fh.join(",")
+            );
+            base += input.link.functions;
+        }
         let program = supercov_lean::link_program("Program", "Generated", &inputs);
         std::fs::write(gen_dir.join("Program.lean"), &program.lean).expect("write program");
         modules.push("Program".to_string());

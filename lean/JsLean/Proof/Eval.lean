@@ -71,7 +71,7 @@ def rewriteHead? (cfg : EvalCfg) (thm : Name) (e : Expr) : MetaM (Option Simp.Re
   return some { expr := rhs, proof? := some prf }
 
 def runLemmas : Array Name := #[``run_bind, ``run_pure, ``run_map, ``run_seqRight, ``run_discard,
-  ``run_get, ``run_getThe, ``run_set, ``run_modify, ``run_read, ``run_throw, ``run_throwThe]
+  ``run_get, ``run_getThe, ``run_traceCall, ``run_set, ``run_modify, ``run_read, ``run_throw, ``run_throwThe]
 
 /-- Heads that `simp` (data set) steps: conditions, matches, loops over known arrays. -/
 def simpHeads : List Name := [``ite, ``dite, ``forIn, ``forIn', ``Array.mapM, ``List.mapM,

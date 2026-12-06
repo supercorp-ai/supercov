@@ -46,6 +46,10 @@ pub struct ModuleReport {
     pub link: ModuleLink,
     /// Fingerprint and calls of the module's top-level code (as for functions).
     pub init_hash: String,
+    /// `init_hash` with functions opaque (`(fn:?)`): a change inside a function leaves it alone.
+    pub init_shape_hash: String,
+    /// Fingerprint of each function id's generated Lean (as `FunctionReport::hash`), by id.
+    pub fid_hashes: Vec<String>,
     pub init_calls: Vec<(String, String)>,
 }
 
@@ -450,6 +454,9 @@ enum Place {
 #[derive(Clone)]
 enum Binding {
     Local,
+    /// A local under another Lean name: it shadows a local of an enclosing block of the same
+    /// function, and Lean does not let a `let` shadow a `let mut` there.
+    LocalAs(String),
     Cell,
     Captured(usize),
     Module(usize),
@@ -644,6 +651,7 @@ impl<'s> Ctx<'s> {
     fn read_name(&mut self, name: &str) -> R<String> {
         Ok(match self.lookup(name) {
             Some(Binding::Local) => format!("(pure {})", ident(name)),
+            Some(Binding::LocalAs(n)) => format!("(pure {n})"),
             Some(Binding::Cell) => format!("(cellGet {})", ident(name)),
             Some(Binding::Captured(i)) => format!("(cellGet (cap[{i}]!))"),
             Some(Binding::Module(i)) => {
@@ -665,6 +673,7 @@ impl<'s> Ctx<'s> {
     fn write_name(&mut self, name: &str, value: &str) -> R<String> {
         Ok(match self.lookup(name) {
             Some(Binding::Local) => format!("{} := {}", ident(name), value),
+            Some(Binding::LocalAs(n)) => format!("{n} := {value}"),
             Some(Binding::Cell) => format!("cellSet {} {}", ident(name), value),
             Some(Binding::Captured(i)) => format!("cellSet (cap[{i}]!) {value}"),
             Some(Binding::Module(i)) if i < self.own_slots => {
@@ -1274,7 +1283,7 @@ impl<'s> Ctx<'s> {
     fn place_write(&mut self, p: &Place, v: &str, in_expr: bool) -> R<String> {
         Ok(match p {
             Place::Name(n) => {
-                if in_expr && matches!(self.lookup(n), Some(Binding::Local)) {
+                if in_expr && matches!(self.lookup(n), Some(Binding::Local | Binding::LocalAs(_))) {
                     return refuse("assignment to a local inside an expression");
                 }
                 self.write_name(n, v)?
@@ -1391,7 +1400,9 @@ impl<'s> Ctx<'s> {
             match self.lookup(name) {
                 Some(Binding::Cell) => caps.push(ident(name)),
                 Some(Binding::Captured(i)) => caps.push(format!("cap[{i}]!")),
-                Some(Binding::Local) => return refuse(format!("captured non-cell {name}")),
+                Some(Binding::Local | Binding::LocalAs(_)) => {
+                    return refuse(format!("captured non-cell {name}"))
+                }
                 _ => {}
             }
         }
@@ -2253,13 +2264,31 @@ impl<'s> Ctx<'s> {
                     let _ = writeln!(out, "{ind}cellSet {} {v}", ident(&name));
                     return Ok(());
                 }
+                // a local of an enclosing block of this function with the same name
+                let shadows = matches!(self.lookup(&name), Some(Binding::Local | Binding::LocalAs(_)))
+                    && !self
+                        .frames
+                        .last()
+                        .is_some_and(|f| f.scope.last().is_some_and(|s| s.contains_key(&name)));
                 match self.declare(&name) {
                     Binding::Cell => {
                         let _ = writeln!(out, "{ind}let {} ← cellNew {v}", ident(&name));
                     }
                     _ => {
                         let m = if mutable { "let mut" } else { "let" };
-                        let _ = writeln!(out, "{ind}{m} {} := {v}", ident(&name));
+                        let lean = if shadows {
+                            self.tmp += 1;
+                            let alias = format!("{}_s{}", ident(&name), self.tmp);
+                            self.frame()
+                                .scope
+                                .last_mut()
+                                .unwrap()
+                                .insert(name.clone(), Binding::LocalAs(alias.clone()));
+                            alias
+                        } else {
+                            ident(&name)
+                        };
+                        let _ = writeln!(out, "{ind}{m} {lean} := {v}");
                     }
                 }
             }
@@ -2814,6 +2843,8 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
             parse_error: Some(format!("{} parse errors", parsed.errors.len())),
             link: ModuleLink::default(),
             init_hash: String::new(),
+            init_shape_hash: String::new(),
+            fid_hashes: vec![],
             init_calls: vec![],
         };
     }
@@ -3187,6 +3218,12 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         Ok(()) => normalize_lean(&init_body, &cx.slot_names, &[], &cx.fid_hash),
         Err(why) => format!("refused: {why}"),
     });
+    // The same with every function opaque: what evaluating the module does, apart from what its
+    // functions do when called (their own fingerprints).
+    let init_shape_hash = fingerprint(&match &init_result {
+        Ok(()) => normalize_lean(&init_body, &cx.slot_names, &[], &[]),
+        Err(why) => format!("refused: {why}"),
+    });
     let init_calls: Vec<(String, String)> =
         cx.calls.pop().unwrap_or_default().into_iter().collect();
 
@@ -3310,6 +3347,8 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         parse_error: None,
         link,
         init_hash,
+        init_shape_hash,
+        fid_hashes: cx.fid_hash,
         init_calls,
     }
 }
@@ -3723,7 +3762,7 @@ pub fn link_program(ns: &str, import_prefix: &str, mods: &[LinkInput]) -> Linked
         .collect();
     let _ = writeln!(
         out,
-        "/-- Every module's functions by program-wide id; one unit of fuel per call. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    let mods := (← get).modules"
+        "/-- Every module's functions by program-wide id; one unit of fuel per call. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    traceCall gfid\n    let mods := (← get).modules"
     );
     tree(&mut out, mods, &bases, &with_fns, "    ");
     // Instantiation, as data for `linkModules`: own cells, namespaces, bound imports.

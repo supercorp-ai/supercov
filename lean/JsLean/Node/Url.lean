@@ -155,7 +155,8 @@ def ipv6Parse (s : Array Nat) : UM (Array Nat) := do
       continue
     let mut value := 0
     let mut len := 0
-    while len < 4 && ((at_ p).bind hexVal?).isSome do
+    for _ in [0:4] do
+      if !(len < 4 && ((at_ p).bind hexVal?).isSome) then break
       value := value * 16 + ((at_ p).bind hexVal?).get!; p := p + 1; len := len + 1
     if at_ p == some 46 then
       if len == 0 then throw .fail
@@ -213,10 +214,13 @@ def ipv6Serialize (a : Array Nat) : Str := Id.run do
   let mut best : Option Nat := none
   let mut bestLen := 1
   let mut i := 0
-  while i < 8 do
+  for _ in [0:9] do
+    if !(i < 8) then break
     if a[i]! == 0 then
       let mut j := i
-      while j < 8 && a[j]! == 0 do j := j + 1
+      for _ in [0:8] do
+        if !(j < 8 && a[j]! == 0) then break
+        j := j + 1
       if j - i > bestLen then best := some i; bestLen := j - i
       i := j
     else i := i + 1
@@ -282,8 +286,12 @@ def preprocess (s : Str) : Array Nat := Id.run do
   let cs := (codePoints s).map fun c => if isSurrogate c then 0xFFFD else c
   let mut a := 0
   let mut b := cs.size
-  while a < b && cs[a]! ≤ 0x20 do a := a + 1
-  while b > a && cs[b - 1]! ≤ 0x20 do b := b - 1
+  for _ in [0:cs.size + 1] do
+    if !(a < b && cs[a]! ≤ 0x20) then break
+    a := a + 1
+  for _ in [0:cs.size + 1] do
+    if !(b > a && cs[b - 1]! ≤ 0x20) then break
+    b := b - 1
   return (cs.extract a b).filter fun c => c != 9 && c != 10 && c != 13
 
 def basicParse (raw : Str) (base : Option UrlRec) : UM UrlRec := do

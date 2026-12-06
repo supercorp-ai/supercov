@@ -1,0 +1,103 @@
+name: Lean theorem history
+
+# What each supergateway commit after the pinned one costs in proof work: the pure tests'
+# theorems (lean/SgTests) checked against every commit, each against its first parent
+# (lean/SgTests/history.sh), in shards; one table at the end.
+# (A push trigger: workflow_dispatch needs the workflow on the default branch, and this stays off it.)
+on:
+  push:
+    branches: ["lean/**", "claude/lean-**"]
+    paths:
+      - ".github/workflows/lean-history.yml"
+      - "lean/SgTests/history.sh"
+      - "lean/SgTests/data/routes-*.jsonl"
+
+concurrency:
+  group: lean-history-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  SUPERGATEWAY_SHA: 0e25afeeefe4000b2ef99a1b7aa38675464091f4
+  # the commits checked, each against its first parent
+  COMMITS: 0e25afeeefe4000b2ef99a1b7aa38675464091f4..origin/main
+  # runs that do not end in the model (a run cannot be interrupted)
+  SG_SKIP: "tests/configCli.test.ts:36,tests/configFile.test.ts:1"
+
+jobs:
+  shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-sg-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml', 'lean/SgTests/**', 'crates/supercov-lean/src/**') }}
+          restore-keys: lean-sg-
+      - name: Build the translator
+        run: cargo build -p supercov-lean --release
+      - name: supergateway at the pinned commit
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$sg"
+          git -C "$sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          (cd "$sg" && npm ci --ignore-scripts --no-audit --no-fund)
+      - name: Build the pinned program
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          files=$(python3 -c "import json; print(' '.join(sorted({r['file'] for r in map(json.loads, open('lean/SgTests/data/routes-0e25afe.jsonl')) if r['route'] != 'not'})))")
+          lean/SgTests/gen.sh "$sg" $files > /dev/null
+          (cd lean && lake build sg-screen SgTheorems.KTime)
+      - name: Commits of this shard
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          mkdir -p out
+          git -C "$sg" rev-list --reverse --topo-order "$COMMITS" | awk -v k=${{ matrix.shard }} 'NR % 12 == k' > commits.txt
+          wc -l < commits.txt
+          for c in $(cat commits.txt); do
+            SG_JOBS=4 lean/SgTests/history.sh "$sg" "$c" "out/$c.json" || echo "{\"commit\":\"$c\",\"error\":true}" > "out/$c.json"
+            python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['commit'][:7], {k: d.get(k) for k in ('unaffected','rechecked','broken','kernel_s','error')})" "out/$c.json"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: history-${{ matrix.shard }}
+          path: out/
+
+  table:
+    needs: shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: history-*
+          path: out
+          merge-multiple: true
+      - name: Table
+        run: python3 lean/SgTests/history-table.py out >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: history
+          path: out/

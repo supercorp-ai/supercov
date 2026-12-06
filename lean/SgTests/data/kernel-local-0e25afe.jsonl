@@ -1,0 +1,63 @@
+{"file":"tests/accessCountInvariant.test.ts","i":0,"kernel":"true","ms":3354.837791}
+{"file":"tests/anyResult.test.ts","i":0,"kernel":"true","ms":3634.833}
+{"file":"tests/cancellableRequests.test.ts","i":2,"kernel":"true","ms":3958.85875}
+{"file":"tests/headerRedaction.test.ts","i":5,"kernel":"true","ms":6205.854041}
+{"file":"tests/headerRedaction.test.ts","i":6,"kernel":"true","ms":7238.994333}
+{"file":"tests/headerRedaction.test.ts","i":7,"kernel":"true","ms":7219.658291}
+{"file":"tests/headerRedaction.test.ts","i":8,"kernel":"true","ms":7194.776458}
+{"file":"tests/headerRedaction.test.ts","i":9,"kernel":"true","ms":7241.462167}
+{"file":"tests/jsonRpcError.test.ts","i":7,"kernel":"true","ms":5234.767875}
+{"file":"tests/headerRedaction.test.ts","i":10,"kernel":"true","ms":6725.645583}
+{"file":"tests/lineSplitter.test.ts","i":0,"kernel":"true","ms":5637.972916}
+{"file":"tests/headerRedaction.test.ts","i":11,"kernel":"true","ms":9111.605958}
+{"file":"tests/clientMessageRelay.test.ts","i":0,"kernel":"true","ms":5278.5045}
+{"file":"tests/modernHeaders.test.ts","i":0,"kernel":"true","ms":7353.973}
+{"file":"tests/retainedChildren.test.ts","i":11,"kernel":"true","ms":107058.125791}
+{"file": "tests/lineSplitter.test.ts", "i": 1, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/redirects.test.ts", "i": 7, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/serverHealth.test.ts", "i": 11, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/serverHealth.test.ts", "i": 14, "kernel": "timeout", "ms": 300000.0}
+{"file":"tests/toolNames.test.ts","i":3,"kernel":"true","ms":41031.422958}
+{"file":"tests/toolNames.test.ts","i":4,"kernel":"true","ms":19077.5045}
+{"file":"tests/clientMessageRelay.test.ts","i":1,"kernel":"true","ms":5360.190292}
+{"file": "tests/toolNames.test.ts", "i": 0, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 1, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 2, "kernel": "timeout", "ms": 300000.0}
+{"file":"tests/toolNames.test.ts","i":8,"kernel":"true","ms":34274.124875}
+{"file":"tests/toolNames.test.ts","i":9,"kernel":"true","ms":13350.996625}
+{"file": "tests/toolNames.test.ts", "i": 5, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 6, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 7, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 10, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 11, "kernel": "timeout", "ms": 300000.0}
+{"file":"tests/clientMessageRelay.test.ts","i":2,"kernel":"true","ms":4397.842542}
+{"file":"tests/toolNames.test.ts","i":19,"kernel":"true","ms":15120.310584}
+{"file": "tests/toolNames.test.ts", "i": 12, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 15, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 17, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 20, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 21, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 22, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 23, "kernel": "timeout", "ms": 300000.0}
+{"file":"tests/toolNames.test.ts","i":29,"kernel":"true","ms":15820.717708}
+{"file":"tests/unauthenticatedWarning.test.ts","i":0,"kernel":"stuck","ms":7734.688541}
+{"file":"tests/clientMessageRelay.test.ts","i":3,"kernel":"true","ms":6289.193708}
+{"file":"tests/unauthenticatedWarning.test.ts","i":1,"kernel":"stuck","ms":8135.996459}
+{"file": "tests/toolNames.test.ts", "i": 24, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 27, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/toolNames.test.ts", "i": 28, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/unauthenticatedWarning.test.ts", "i": 2, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/unauthenticatedWarning.test.ts", "i": 3, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/unauthenticatedWarning.test.ts", "i": 4, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/unauthenticatedWarning.test.ts", "i": 5, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/unauthenticatedWarning.test.ts", "i": 6, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/unauthenticatedWarning.test.ts", "i": 7, "kernel": "timeout", "ms": 300000.0}
+{"file":"tests/clientMessageRelay.test.ts","i":4,"kernel":"true","ms":5830.214625}
+{"file":"tests/urlCredentials.test.ts","i":3,"kernel":"true","ms":5493.708541}
+{"file":"tests/webCrypto.test.ts","i":1,"kernel":"true","ms":5273.715208}
+{"file": "tests/unauthenticatedWarning.test.ts", "i": 8, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/upstreamModernChild.test.ts", "i": 9, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/upstreamModernChild.test.ts", "i": 10, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/websocketOrigin.test.ts", "i": 0, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/websocketOrigin.test.ts", "i": 1, "kernel": "timeout", "ms": 300000.0}
+{"file": "tests/websocketOrigin.test.ts", "i": 2, "kernel": "timeout", "ms": 300000.0}

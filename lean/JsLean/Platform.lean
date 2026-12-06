@@ -61,6 +61,8 @@ def callExt (name : String) (this : Val) (args : Array Val) : JS Val := do
 `env:<path>` (`env:process.platform`, `env:process.env.HOME`). `process.env` and
 `process.versions` themselves stay untranslated values, so each variable read is its own fact. -/
 def envFact? (name : String) : Option String :=
+  -- a module's own URL (`import.meta.url`): where the program was installed
+  if name.endsWith "#import.meta.url" then some ("env:" ++ name) else
   if !name.startsWith "global:process." then none else
   let p := (name.drop 7).toString
   if ["process.platform", "process.arch", "process.version", "process.pid"].contains p ||
