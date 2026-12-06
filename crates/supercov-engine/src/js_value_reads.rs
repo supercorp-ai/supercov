@@ -687,7 +687,8 @@ mod tests {
     fn instrumented(source: &str, file: &str, probes: bool) -> CandidateOutput {
         MUTANTS_FOR_TEST.with(|flag| flag.set(Some(true)));
         PROBES_FOR_TEST.with(|flag| flag.set(probes));
-        let output = instrument_candidate(source, file);
+        let output =
+            crate::js_instrumenter::tests::reprinted(instrument_candidate(source, file), file);
         MUTANTS_FOR_TEST.with(|flag| flag.set(None));
         PROBES_FOR_TEST.with(|flag| flag.set(true));
         let output = output.unwrap();
