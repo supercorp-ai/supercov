@@ -264,6 +264,9 @@ struct Printer<'a, 'o> {
     by_address: HashMap<Address, usize>,
     /// Per node, where the first of the author's nodes under it starts.
     earliest: Vec<Option<u32>>,
+    /// Per node, whether it and everything under it is the author's as
+    /// written: its copy is its own text, without a look at each node in it.
+    clean: Vec<bool>,
 }
 
 /// An edit to an author's node, at a range of its text.
@@ -291,6 +294,24 @@ impl<'a> Printer<'a, '_> {
             .get(&address)
             .copied()
             .ok_or_else(|| Unsupported("a node the walk did not visit".into()))
+    }
+
+    /// Whether the node is the author's, unchanged, with each of the author's
+    /// children it had still under it and each of its children clean: its
+    /// copy would splice nothing into its text.
+    fn is_clean(&self, index: usize, clean: &[bool]) -> bool {
+        let node = &self.nodes[index];
+        if !node.original || !node.children.iter().all(|child| clean[*child]) {
+            return false;
+        }
+        let key = (node.kind.ty(), node.span.start, node.span.end);
+        let had = self.originals.children.get(&key).map_or(&[][..], Vec::as_slice);
+        had.len() == node.children.len()
+            && node.children.iter().all(|child| {
+                let child = &self.nodes[*child];
+                had.contains(&(child.kind.ty(), child.span.start, child.span.end))
+            })
+            && !self.shape_changed(index)
     }
 
     /// Whether any of the author's nodes is under this one.
@@ -331,6 +352,10 @@ impl<'a> Printer<'a, '_> {
     }
 
     fn emit(&self, index: usize) -> Result<Vec<Piece>, Unsupported> {
+        if self.clean[index] {
+            let span = self.nodes[index].span;
+            return Ok(vec![Piece::Source(span.start, span.end)]);
+        }
         if self.nodes[index].original && !self.shape_changed(index) {
             self.copy(index)
         } else {
@@ -1625,13 +1650,20 @@ pub(crate) fn reconcile(
             })
             .min();
     }
-    let printer = Printer {
+    let mut printer = Printer {
         source,
         originals,
         nodes: builder.nodes,
         by_address: builder.by_address,
         earliest,
+        clean: Vec::new(),
     };
+    // Children come after their parent, so each child is judged first.
+    let mut clean = vec![false; printer.nodes.len()];
+    for index in (0..printer.nodes.len()).rev() {
+        clean[index] = printer.is_clean(index, &clean);
+    }
+    printer.clean = clean;
     let root = 0;
     if !printer
         .nodes
