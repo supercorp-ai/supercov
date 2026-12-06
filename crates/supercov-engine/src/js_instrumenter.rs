@@ -6587,6 +6587,9 @@ fn instrument_candidate_with_binding(
                 read: names.allocate("__scVR"),
                 value: names.allocate("__scVV"),
                 dynamic: names.allocate("__scVD"),
+                invoke: names.allocate("__scVI"),
+                get: names.allocate("__scVH"),
+                receiver: names.allocate("__scVT"),
             },
             names.allocate("__scVL"),
         )
@@ -6599,6 +6602,7 @@ fn instrument_candidate_with_binding(
                 skipped: &safety.source_sensitive_functions,
                 names,
                 used: crate::js_value_capture::Used::default(),
+                file,
             };
             applier.visit_program(&mut parsed.program);
             Some(applier.used)
@@ -6716,6 +6720,30 @@ fn instrument_candidate_with_binding(
             ),
         ),
     );
+    // The receiver of a method call capture reads twice, held a moment.
+    if let (Some((names, _)), Some(used)) = (&capture_names, &capture_used)
+        && used.invoke
+    {
+        parsed.program.body.insert(
+            1,
+            Statement::VariableDeclaration(ast.alloc_variable_declaration(
+                Span::default(),
+                VariableDeclarationKind::Var,
+                ast.vec1(ast.variable_declarator(
+                    Span::default(),
+                    VariableDeclarationKind::Var,
+                    ast.binding_pattern_binding_identifier(
+                        Span::default(),
+                        ast.ident(&names.receiver),
+                    ),
+                    NONE,
+                    None,
+                    false,
+                )),
+                false,
+            )),
+        );
+    }
     // The file's captured functions, registered once it starts: each call
     // names its function by its place in this table.
     if let (Some(plan), Some((names, register)), Some(used)) =
@@ -6800,6 +6828,8 @@ fn instrument_candidate_with_binding(
             ("captureRead", &names.read, used.read),
             ("captureValueOf", &names.value, used.value),
             ("captureDynamic", &names.dynamic, used.dynamic),
+            ("captureInvoke", &names.invoke, used.invoke),
+            ("captureGet", &names.get, used.get),
         ] {
             if wanted {
                 runtime_imports.push((export, local));

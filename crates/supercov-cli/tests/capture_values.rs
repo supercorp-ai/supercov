@@ -85,6 +85,11 @@ export function reader() {
 export function viaArgument(read, path) {
   return read(path, "utf8");
 }
+
+export function relay(logger, emitter) {
+  logger.info("relay", emitter.eventNames().length);
+  return emitter.listenerCount("x") + logger.level + (emitter.captureRejections ? 1 : 0);
+}
 "#;
 
 const CLI: &str = r#"import { apiKeysOf } from "./lib.js";
@@ -94,6 +99,7 @@ console.log(apiKeysOf({ "x-api-key": process.argv[2] }).length);
 const TESTS: &str = r#"import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 import * as lib from "../src/lib.js";
 
@@ -173,6 +179,13 @@ test("class and arrow parameters", () => {
   assert.equal(counter.add(2), 3);
   assert.equal(lib.area({ w: 2 }), 2);
   assert.equal(lib.area.length, 1);
+});
+
+test("fakes and hosts", () => {
+  const logged = [];
+  const logger = { info: (...a) => { logged.push(a); return a.length; }, level: 1 };
+  assert.equal(lib.relay(logger, new EventEmitter()), 1);
+  assert.deepEqual(logged, [["relay", 0]]);
 });
 
 test("child process", () => {
@@ -370,18 +383,58 @@ fn calls_are_recorded_with_their_values_and_effects() {
         ]
     );
     assert_eq!(touched[0]["props"][1][1]["$"], "fn");
+    // The test's own function: its calls would be effects, named by its id.
+    let fake = &touched[0]["props"][1][1];
+    assert_eq!(fake["callee"], format!("fn#{}", fake["id"]), "{fake}");
     // A class's constructor and method, an arrow's destructured parameter
-    // passed as the caller gave it.
-    assert_eq!(
-        one(&all, "Counter#constructor")["result"],
-        json!({"$":"class","name":"Counter","props":[["count",1]]})
-    );
+    // passed as the caller gave it; an instance of the class says where the
+    // class is defined.
+    let line = LIB
+        .lines()
+        .position(|line| line.contains("class Counter"))
+        .expect("the class")
+        + 1;
+    let counter =
+        json!({"$":"class","name":"Counter","file":"src/lib.js","line":line,"props":[["count",1]]});
+    assert_eq!(one(&all, "Counter#constructor")["result"], counter);
     let add = one(&all, "Counter#add");
-    assert_eq!(
-        add["this"],
-        json!({"$":"class","name":"Counter","props":[["count",1]]})
-    );
+    assert_eq!(add["this"], counter);
     assert_eq!(add["result"], 3);
+    // The measured code's own calls of a value it was given: a test's fake
+    // is an effect named by its id, a host (an object of a class the code
+    // does not define) is a handle whose method calls and reads are effects.
+    let relay = one(&all, "relay");
+    let info = &relay["args"][0]["props"][0][1];
+    let fake = format!("fn#{}", info["id"]);
+    assert_eq!(info["callee"], fake, "{relay}");
+    let host = relay["args"][1].clone();
+    assert_eq!(host["$"], "host", "{relay}");
+    assert_eq!(host["class"], "EventEmitter", "{relay}");
+    let handle = format!("host#{}", host["id"]);
+    assert_eq!(host["callee"], handle, "{relay}");
+    let effects = relay["effects"].as_array().expect("effects");
+    let named = effects
+        .iter()
+        .map(|effect| effect["callee"].as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        named,
+        [
+            format!("{handle}.eventNames"),
+            fake.clone(),
+            format!("{handle}.listenerCount"),
+            format!("{handle}.get captureRejections"),
+        ],
+        "{relay}"
+    );
+    assert_eq!(effects[0]["this"], host, "{relay}");
+    assert_eq!(effects[0]["result"], json!([]), "{relay}");
+    assert_eq!(effects[1]["args"], json!(["relay", 0]), "{relay}");
+    assert_eq!(effects[1]["result"], 2, "{relay}");
+    assert_eq!(effects[2]["result"], 0, "{relay}");
+    assert_eq!(effects[3]["read"], true, "{relay}");
+    assert_eq!(effects[3]["args"], json!([]), "{relay}");
+    assert_eq!(relay["result"], 1, "{relay}");
     assert_eq!(add["export"], Value::Null);
     assert_eq!(
         one(&all, "area")["args"],

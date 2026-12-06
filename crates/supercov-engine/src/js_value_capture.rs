@@ -212,6 +212,18 @@ pub(crate) struct Plan {
     /// Each call through a binding of the code's own that may hold such a
     /// function (`f(x)` with `f` a parameter or variable).
     dynamic: HashSet<SpanKey>,
+    /// Each method call on a value of the code's own (`a.b(...)`), by the
+    /// call's span: its callee as written, for the error a non-function
+    /// raises. Recorded where the method is no function of the measured
+    /// code's or the engine's, or the receiver is a host.
+    invokes: HashMap<SpanKey, String>,
+    /// Each property read off a value of the code's own (`a.b`), by the
+    /// member's span: recorded where the value is a host.
+    host_reads: HashSet<SpanKey>,
+    /// Each class, by its span: the line it starts on.
+    classes: HashMap<SpanKey, usize>,
+    /// Every function with a body: each is marked as the measured code's.
+    marked: bool,
 }
 
 impl Plan {
@@ -221,6 +233,10 @@ impl Plan {
             && self.reads.is_empty()
             && self.values.is_empty()
             && self.dynamic.is_empty()
+            && self.invokes.is_empty()
+            && self.host_reads.is_empty()
+            && self.classes.is_empty()
+            && !self.marked
     }
 }
 
@@ -340,6 +356,12 @@ struct Planner<'s> {
     not_values: HashSet<SpanKey>,
     /// Bindings that hold a function or class the code defines.
     local_functions: HashSet<SymbolId>,
+    /// Members that are no read of a host's property though they look it: a
+    /// callee, a tag, a `delete` operand, a `new` callee.
+    not_host_reads: HashSet<SpanKey>,
+    /// Inside how many optional chains the walk is, where a wrapper would
+    /// change what short-circuits.
+    chain_depth: usize,
     plan: Plan,
 }
 
@@ -609,6 +631,73 @@ impl<'s> Planner<'s> {
         .then_some(name)
     }
 
+    /// Whether a member chain starts at an import, a global or `arguments`:
+    /// what is read off those is named, or the engine's.
+    fn rooted_outside(&self, expression: &Expression<'_>) -> bool {
+        match peeled(expression) {
+            Expression::Identifier(identifier) => match symbol_of(identifier, self.scoping) {
+                Some(symbol) => self.imports.contains_key(&symbol),
+                None => true,
+            },
+            Expression::StaticMemberExpression(member) => self.rooted_outside(&member.object),
+            Expression::ComputedMemberExpression(member) => self.rooted_outside(&member.object),
+            Expression::MetaProperty(_) | Expression::Super(_) => true,
+            _ => false,
+        }
+    }
+
+    /// A method call on a value of the code's own, its callee as written.
+    fn invoke(&self, call: &CallExpression<'_>) -> Option<String> {
+        if self.function_depth == 0 || self.chain_depth > 0 || call.optional {
+            return None;
+        }
+        let object = match &call.callee {
+            Expression::StaticMemberExpression(member) if !member.optional => &member.object,
+            Expression::ComputedMemberExpression(member)
+                if !member.optional
+                    && matches!(
+                        member.expression,
+                        Expression::Identifier(_)
+                            | Expression::StringLiteral(_)
+                            | Expression::NumericLiteral(_)
+                    ) =>
+            {
+                &member.object
+            }
+            _ => return None,
+        };
+        if self.rooted_outside(object) {
+            return None;
+        }
+        let span = call.callee.span();
+        let text = self
+            .source
+            .get(span.start as usize..span.end as usize)
+            .unwrap_or_default();
+        let label = if text.len() > 120 || text.contains('\n') {
+            "expression".to_owned()
+        } else {
+            text.to_owned()
+        };
+        Some(label)
+    }
+
+    /// A property read off a value of the code's own.
+    fn host_read(&self, expression: &Expression<'_>) -> bool {
+        if self.function_depth == 0
+            || self.chain_depth > 0
+            || self.not_host_reads.contains(&key(expression.span()))
+        {
+            return false;
+        }
+        let object = match expression {
+            Expression::StaticMemberExpression(member) if !member.optional => &member.object,
+            Expression::ComputedMemberExpression(member) if !member.optional => &member.object,
+            _ => return false,
+        };
+        !matches!(peeled(object), Expression::ThisExpression(_)) && !self.rooted_outside(object)
+    }
+
     fn capture(&mut self, span: Span, kind: Kind, asynchronous: bool, own_name: Option<String>) {
         let named = self
             .names
@@ -723,6 +812,11 @@ impl<'a> Visit<'a> for Planner<'_> {
     }
 
     fn visit_class(&mut self, class: &Class<'a>) {
+        if !class.declare {
+            self.plan
+                .classes
+                .insert(key(class.span), self.line(class.span.start));
+        }
         let name = class
             .id
             .as_ref()
@@ -796,11 +890,16 @@ impl<'a> Visit<'a> for Planner<'_> {
                 function.id.as_ref().map(|id| id.name.to_string()),
             );
         }
+        if function.body.is_some() {
+            self.plan.marked = true;
+        }
+        let chains = std::mem::take(&mut self.chain_depth);
         self.function_depth += 1;
         self.derived.push(derived == Some(true));
         walk::walk_function(self, function, flags);
         self.derived.pop();
         self.function_depth -= 1;
+        self.chain_depth = chains;
     }
 
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
@@ -808,12 +907,23 @@ impl<'a> Visit<'a> for Planner<'_> {
         // reading `this` would throw.
         let this = uses_this(arrow) && self.derived.last() != Some(&true);
         self.capture(arrow.span, Kind::Arrow { this }, arrow.r#async, None);
+        self.plan.marked = true;
+        let chains = std::mem::take(&mut self.chain_depth);
         self.function_depth += 1;
         walk::walk_arrow_function_expression(self, arrow);
         self.function_depth -= 1;
+        self.chain_depth = chains;
+    }
+
+    fn visit_chain_expression(&mut self, chain: &oxc_ast::ast::ChainExpression<'a>) {
+        self.chain_depth += 1;
+        walk::walk_chain_expression(self, chain);
+        self.chain_depth -= 1;
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        self.not_host_reads.insert(key(call.callee.span()));
+        self.not_host_reads.insert(key(peeled(&call.callee).span()));
         self.not_reads.insert(key(call.callee.span()));
         self.not_values.insert(key(call.callee.span()));
         self.not_values.insert(key(peeled(&call.callee).span()));
@@ -834,11 +944,15 @@ impl<'a> Visit<'a> for Planner<'_> {
             && let Some(name) = self.callee_name(&call.callee, false)
         {
             self.plan.calls.insert(key(call.span), name);
+        } else if let Some(label) = self.invoke(call) {
+            self.plan.invokes.insert(key(call.span), label);
         }
         walk::walk_call_expression(self, call);
     }
 
     fn visit_new_expression(&mut self, call: &NewExpression<'a>) {
+        self.not_host_reads.insert(key(call.callee.span()));
+        self.not_host_reads.insert(key(peeled(&call.callee).span()));
         self.not_values.insert(key(call.callee.span()));
         self.not_values.insert(key(peeled(&call.callee).span()));
         if self.function_depth > 0
@@ -854,6 +968,9 @@ impl<'a> Visit<'a> for Planner<'_> {
 
     fn visit_unary_expression(&mut self, unary: &UnaryExpression<'a>) {
         if unary.operator == UnaryOperator::Delete {
+            self.not_host_reads.insert(key(unary.argument.span()));
+            self.not_host_reads
+                .insert(key(peeled(&unary.argument).span()));
             self.not_reads.insert(key(unary.argument.span()));
         }
         // `typeof undeclared` is no error, and a read of it would be.
@@ -896,6 +1013,8 @@ impl<'a> Visit<'a> for Planner<'_> {
         tagged: &oxc_ast::ast::TaggedTemplateExpression<'a>,
     ) {
         self.not_values.insert(key(tagged.tag.span()));
+        self.not_host_reads.insert(key(tagged.tag.span()));
+        self.not_host_reads.insert(key(peeled(&tagged.tag).span()));
         walk::walk_tagged_template_expression(self, tagged);
     }
 
@@ -908,6 +1027,9 @@ impl<'a> Visit<'a> for Planner<'_> {
 
     fn visit_expression(&mut self, expression: &Expression<'a>) {
         let span = key(expression.span());
+        if self.host_read(expression) {
+            self.plan.host_reads.insert(span);
+        }
         if self.function_depth > 0
             && !self.not_reads.contains(&span)
             && let Some(name) = self.env_read(expression)
@@ -974,6 +1096,8 @@ pub(crate) fn plan(program: &Program<'_>, source: &str) -> Plan {
         not_reads: HashSet::default(),
         not_values: HashSet::default(),
         local_functions: local_functions(program),
+        not_host_reads: HashSet::default(),
+        chain_depth: 0,
         plan: Plan::default(),
     };
     planner.collect_module(program);
@@ -992,6 +1116,10 @@ pub(crate) struct Names {
     pub read: String,
     pub value: String,
     pub dynamic: String,
+    pub invoke: String,
+    pub get: String,
+    /// The module's temporary holding a method call's receiver.
+    pub receiver: String,
 }
 
 /// The site table a file registers: each function's name, line, export and
@@ -1022,6 +1150,8 @@ pub(crate) struct Used {
     pub read: bool,
     pub value: bool,
     pub dynamic: bool,
+    pub invoke: bool,
+    pub get: bool,
 }
 
 pub(crate) struct Applier<'a, 'p> {
@@ -1030,6 +1160,8 @@ pub(crate) struct Applier<'a, 'p> {
     pub skipped: &'p HashSet<SpanKey>,
     pub names: &'p Names,
     pub used: Used,
+    /// The file as registered, which each class's mark names.
+    pub file: &'p str,
 }
 
 impl<'a> Applier<'a, '_> {
@@ -1114,6 +1246,31 @@ impl<'a> Applier<'a, '_> {
                 NONE,
                 all,
                 false,
+            );
+            return;
+        }
+        if let Some(label) = self.plan.invokes.get(&span)
+            && let Expression::CallExpression(call) = expression
+        {
+            self.invoke(call, label);
+            return;
+        }
+        if self.plan.host_reads.contains(&span) {
+            let (object, property) = match expression {
+                Expression::StaticMemberExpression(member) => (
+                    member.object.take_in(self.ast.allocator),
+                    self.string(&member.property.name),
+                ),
+                Expression::ComputedMemberExpression(member) => (
+                    member.object.take_in(self.ast.allocator),
+                    member.expression.take_in(self.ast.allocator),
+                ),
+                _ => return,
+            };
+            self.used.get = true;
+            *expression = self.call(
+                self.identifier(&self.names.get),
+                vec![Argument::from(object), Argument::from(property)],
             );
             return;
         }
@@ -1220,6 +1377,74 @@ impl<'a> Applier<'a, '_> {
             }
             _ => {}
         }
+    }
+
+    /// `r.k(...)` as `invoke((T = r), "k", T.k, "r.k", ...)`: the receiver
+    /// and then the method read before the arguments, as the call reads them
+    /// (the temporary is read back before any argument can set it again).
+    fn invoke(&mut self, call: &mut oxc_allocator::Box<'a, CallExpression<'a>>, label: &str) {
+        use oxc_allocator::CloneIn;
+        let ast = self.ast;
+        let temporary = || {
+            ast.simple_assignment_target_assignment_target_identifier(
+                Span::default(),
+                ast.ident(&self.names.receiver),
+            )
+        };
+        let (object, key, method) = match &mut call.callee {
+            Expression::StaticMemberExpression(member) => {
+                let name = member.property.name.as_str().to_owned();
+                let object = member.object.take_in(ast.allocator);
+                let method = Expression::from(ast.member_expression_static(
+                    Span::default(),
+                    self.identifier(&self.names.receiver),
+                    ast.identifier_name(Span::default(), ast.ident(&name)),
+                    false,
+                ));
+                (object, self.string(&name), method)
+            }
+            Expression::ComputedMemberExpression(member) => {
+                let object = member.object.take_in(ast.allocator);
+                let key = member.expression.take_in(ast.allocator);
+                let method = Expression::from(ast.member_expression_computed(
+                    Span::default(),
+                    self.identifier(&self.names.receiver),
+                    key.clone_in(ast.allocator),
+                    false,
+                ));
+                (object, key, method)
+            }
+            _ => return,
+        };
+        self.used.invoke = true;
+        let receiver = ast.expression_assignment(
+            Span::default(),
+            oxc_syntax::operator::AssignmentOperator::Assign,
+            AssignmentTarget::from(temporary()),
+            object,
+        );
+        let arguments = call.arguments.take_in(ast.allocator);
+        let mut all = ast.vec_with_capacity(arguments.len() + 4);
+        all.push(Argument::from(
+            ast.expression_parenthesized(Span::default(), receiver),
+        ));
+        all.push(Argument::from(key));
+        all.push(Argument::from(method));
+        all.push(Argument::from(self.string(label)));
+        all.extend(arguments);
+        call.callee = self.identifier(&self.names.invoke);
+        call.arguments = all;
+    }
+
+    /// The mark that says a function is the measured code's: a directive
+    /// the runtime finds in the function's source text.
+    fn mark(&self, body: &mut FunctionBody<'a>) {
+        let ast = self.ast;
+        body.directives.push(ast.directive(
+            Span::default(),
+            ast.string_literal(Span::default(), ast.str("__scvfp"), None),
+            ast.str("__scvfp"),
+        ));
     }
 
     /// Wraps a planned function's body; `params` and `arrow` say how its
@@ -1607,6 +1832,9 @@ impl<'a> VisitMut<'a> for Applier<'a, '_> {
             return;
         }
         walk_mut::walk_function(self, function, flags);
+        if let Some(body) = function.body.as_mut() {
+            self.mark(body);
+        }
         let Some(planned) = self.plan.functions.get(&key(function.span)).copied() else {
             return;
         };
@@ -1624,10 +1852,7 @@ impl<'a> VisitMut<'a> for Applier<'a, '_> {
             return;
         }
         walk_mut::walk_arrow_function_expression(self, arrow);
-        let Some(planned) = self.plan.functions.get(&key(arrow.span)).copied() else {
-            return;
-        };
-        // An expression body becomes a return of it.
+        // An expression body becomes a return of it, so it can be marked.
         if arrow.expression {
             if let [Statement::ExpressionStatement(statement)] =
                 arrow.body.statements.as_mut_slice()
@@ -1643,6 +1868,10 @@ impl<'a> VisitMut<'a> for Applier<'a, '_> {
                 return;
             }
         }
+        self.mark(&mut arrow.body);
+        let Some(planned) = self.plan.functions.get(&key(arrow.span)).copied() else {
+            return;
+        };
         let asynchronous = arrow.r#async;
         self.wrap(planned, asynchronous, &mut arrow.params, &mut arrow.body);
     }
@@ -1650,6 +1879,35 @@ impl<'a> VisitMut<'a> for Applier<'a, '_> {
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
         walk_mut::walk_expression(self, expression);
         self.effect(expression);
+    }
+
+    fn visit_class(&mut self, class: &mut Class<'a>) {
+        walk_mut::walk_class(self, class);
+        let Some(line) = self.plan.classes.get(&key(class.span)).copied() else {
+            return;
+        };
+        // `static { "__scvfp:class:<line>:<file>"; }`, first in the body: the
+        // class's source text says where it is defined.
+        let file = self
+            .file
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() || b"._~/-".contains(&byte) {
+                    (byte as char).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect::<String>();
+        let mark = format!("__scvfp:class:{line}:{file}");
+        let statement = self
+            .ast
+            .statement_expression(Span::default(), self.string(&mark));
+        class.body.body.insert(
+            0,
+            self.ast
+                .class_element_static_block(Span::default(), self.ast.vec1(statement)),
+        );
     }
 }
 
