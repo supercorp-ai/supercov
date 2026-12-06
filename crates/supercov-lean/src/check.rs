@@ -224,6 +224,8 @@ pub fn run(a: &CheckArgs) -> Result<(), String> {
     if a.inputs_only {
         cmd.arg("--inputs-only");
     }
+    // Progress and slow calls go straight to our stderr while the check runs.
+    cmd.stderr(std::process::Stdio::inherit());
     let out = cmd.output().map_err(|e| e.to_string())?;
     let t_run = t1.elapsed();
     print!("{}", String::from_utf8_lossy(&out.stdout));

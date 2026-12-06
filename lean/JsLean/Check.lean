@@ -179,3 +179,69 @@ def checkTargets (base head : Target) (record : Json) (againstRecording : Bool) 
     ("recorded", (rec_.map Outcome.toJson).getD .null)])
 
 end JsLean
+
+namespace JsLean
+open Lean
+
+/-! ## Module start-up once, every record from the snapshot -/
+
+/-- The heap after linking and evaluating the module of entry `fid` (with an empty replay counter
+at address 0, as `runReplay` expects). `none` when evaluation needs something outside the model. -/
+def prepareTarget (t : Target) (fid : Nat) : Option Heap :=
+  match runWith noExt { objs := #[{ kind := .cell, props := #[] }] } (t.value fuelFor fid) with
+  | (.ok _, h) => some h
+  | _ => none
+
+/-- `runTarget`, starting from a prepared heap instead of an empty one. -/
+def runTargetFrom (t : Target) (h0 : Heap) (record : Json) (env : Json := .null) : Outcome :=
+  let name := (record.getObjValAs? String "fn").toOption.getD ""
+  let line := (record.getObjValAs? Nat "line").toOption.getD 0
+  let args := match record.getObjVal? "args" with | .ok (.arr xs) => xs | _ => #[]
+  let thisJ := (record.getObjVal? "this").toOption.getD .null
+  let effects := match record.getObjVal? "effects" with | .ok (.arr xs) => xs | _ => #[]
+  let prog : JS Json := do
+    let some fid := pickFid t.functions name line | unsup s!"no function {name} near line {line}"
+    let (vals, _) ← (do
+        let th ← ofV thisJ
+        let xs ← args.mapM ofV
+        return (th, xs)).run #[]
+    let d := t.dispatch fuelFor
+    let r ← runJobs d 100000 do
+      let f ← t.value fuelFor fid
+      if name.endsWith "#constructor" then construct d f vals.2 else callVal d f vals.1 vals.2
+    match r with
+    | .ref a =>
+      match (← load a).kind with
+      | .promise (.fulfilled v) _ => toV 32 v
+      | .promise (.rejected v) _ => throw (.throw v)
+      | .promise .pending _ => unsup "promise still pending after the job queue"
+      | _ => toV 32 r
+    | _ => toV 32 r
+  match runWith (replayExt effects env) h0 prog with
+  | (.ok v, _) => .ret (normalize v)
+  | (.error (.throw v), h) =>
+    match runWith noExt h (toV 32 v) with
+    | (.ok j, _) => .thrw (normalize j)
+    | (.error _, _) => .thrw (Json.str "<unprintable>")
+  | (.error (.unsup w), _) => .outside w
+  | (.error .fuel, _) => .outside "fuel"
+
+def checkTargetsFrom (base head : Target) (hb hh : Option Heap) (record : Json) (againstRecording : Bool)
+    (env : Json := .null) : String × Json :=
+  let run := fun (t : Target) (h? : Option Heap) => match h? with
+    | some h0 => runTargetFrom t h0 record env
+    | none => runTarget t record env
+  let b := run base hb
+  let h := run head hh
+  let rec_ := if againstRecording then recorded record else none
+  let verdict :=
+    match b, h with
+    | .outside _, _ => "model"
+    | _, .outside _ => "outside"
+    | _, _ =>
+      if rec_.isSome && !sameOutcome b rec_.get! then "model"
+      else if sameOutcome b h then "same" else "changed"
+  (verdict, Json.mkObj [("verdict", .str verdict), ("base", b.toJson), ("head", h.toJson),
+    ("recorded", (rec_.map Outcome.toJson).getD .null)])
+
+end JsLean

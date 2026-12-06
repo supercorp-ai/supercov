@@ -6,6 +6,8 @@ def main (args : List String) : IO UInt32 := do
   let mut calls : Nat := 0
   let mut reasons : Std.HashMap String Nat := {}
   let mut envs : Std.HashMap Nat Json := {}
+  -- Each module's evaluated heap per revision, made once.
+  let mut prepared : Std.HashMap (String × Bool) (Option Heap) := {}
   let h ← IO.FS.Handle.mk (args.headD "/dev/stdin") .read
   repeat
     let line ← h.getLine
@@ -25,10 +27,28 @@ def main (args : List String) : IO UInt32 := do
         counts := counts.insert "not callable alone" (counts.getD "not callable alone" 0 + 1)
         continue
     calls := calls + 1
+    -- Evaluate the module once per revision (any entry links and evaluates the whole module).
+    if let (some b, some h) := (b?, h?) then
+      if !prepared.contains (file, false) then
+        let fb := (pickFid b.functions fnName fnLine).getD 0
+        IO.eprintln s!"preparing {file}"
+        prepared := prepared.insert (file, false) (prepareTarget b fb)
+      if !prepared.contains (file, true) then
+        let fh := (pickFid h.functions fnName fnLine).getD 0
+        prepared := prepared.insert (file, true) (prepareTarget h fh)
+    let t0 ← IO.monoMsNow
     let (verdict, detail) := match b?, h? with
-      | some b, some h => checkTargets b h j againstRecording (envs.getD ((j.getObjValAs? Nat "env").toOption.getD 0) .null)
+      | some b, some h =>
+        checkTargetsFrom b h (prepared.getD (file, false) none) (prepared.getD (file, true) none) j
+          againstRecording (envs.getD ((j.getObjValAs? Nat "env").toOption.getD 0) .null)
       | none, _ => ("model", Json.str "module not in the base revision")
       | _, none => ("outside", Json.str "module removed or not translatable")
+    -- Force the verdict before timing it (evaluation is lazy across `let`).
+    let ms := (← IO.monoMsNow) - t0 + (if verdict.length > 1000000 then 1 else 0)
+    if ms > 2000 then
+      IO.eprintln s!"slow: {ms} ms {file} {fnName} → {verdict}"
+    if calls % 200 == 0 then
+      IO.eprintln s!"progress: {calls} calls"
     counts := counts.insert verdict (counts.getD verdict 0 + 1)
     -- Why calls fall outside: the model's (or the recording's) missing piece, by message.
     if verdict == "model" || verdict == "outside" then
