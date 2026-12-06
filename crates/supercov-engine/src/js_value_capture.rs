@@ -1379,9 +1379,10 @@ impl<'a> Applier<'a, '_> {
         }
     }
 
-    /// `r.k(...)` as `invoke((T = r), "k", T.k, "r.k", ...)`: the receiver
-    /// and then the method read before the arguments, as the call reads them
-    /// (the temporary is read back before any argument can set it again).
+    /// `r.k(...)` as `invoke((T = r), "k", T.k, (T = void 0, "r.k"), ...)`:
+    /// the receiver and then the method read before the arguments, as the
+    /// call reads them (the temporary is read back before any argument can
+    /// set it again, and emptied after).
     fn invoke(&mut self, call: &mut oxc_allocator::Box<'a, CallExpression<'a>>, label: &str) {
         use oxc_allocator::CloneIn;
         let ast = self.ast;
@@ -1430,7 +1431,18 @@ impl<'a> Applier<'a, '_> {
         ));
         all.push(Argument::from(key));
         all.push(Argument::from(method));
-        all.push(Argument::from(self.string(label)));
+        // Emptied once the method is read: a receiver the temporary held on
+        // to would outlive the program's last reference to it.
+        let cleared = ast.expression_assignment(
+            Span::default(),
+            oxc_syntax::operator::AssignmentOperator::Assign,
+            AssignmentTarget::from(temporary()),
+            self.void_zero(),
+        );
+        all.push(Argument::from(ast.expression_sequence(
+            Span::default(),
+            ast.vec_from_array([cleared, self.string(label)]),
+        )));
         all.extend(arguments);
         call.callee = self.identifier(&self.names.invoke);
         call.arguments = all;

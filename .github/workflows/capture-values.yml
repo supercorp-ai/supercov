@@ -79,7 +79,7 @@ jobs:
           (async () => {
           const functions = new Map();
           const tests = new Set();
-          let records = 0, bytes = 0, gzipped = 0, effects = 0, unattributed = 0, throws = 0, redacted = 0, cut = 0;
+          let environments = 0, records = 0, bytes = 0, gzipped = 0, effects = 0, unattributed = 0, throws = 0, redacted = 0, cut = 0;
           const gzip = zlib.createGzip();
           gzip.on("data", (chunk) => { gzipped += chunk.length; });
           const done = new Promise((resolve) => gzip.on("end", resolve));
@@ -89,6 +89,7 @@ jobs:
             bytes += Buffer.byteLength(line) + 1;
             gzip.write(line + "\n");
             const record = JSON.parse(line);
+            if (record.kind === "environment") { environments += 1; continue; }
             const key = `${record.file}:${record.fn}`;
             functions.set(key, (functions.get(key) || 0) + 1);
             tests.add(record.test);
@@ -102,7 +103,7 @@ jobs:
           await done;
           const top = [...functions].sort((a, b) => b[1] - a[1]).slice(0, 15);
           console.log("\n### Records\n");
-          console.log(`- ${records} records of ${functions.size} functions, ${tests.size} tests`);
+          console.log(`- ${records} records of ${functions.size} functions, ${tests.size} tests; ${environments} environments`);
           console.log(`- ${(bytes / 1048576).toFixed(1)} MiB as JSON lines, ${(gzipped / 1048576).toFixed(2)} MiB gzipped`);
           console.log(`- ${effects} effects; ${throws} throws; ${unattributed} records with no test; ${redacted} redacted values; ${cut} cut values`);
           console.log("\n| Function | Records |\n| --- | --- |");

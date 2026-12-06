@@ -4675,10 +4675,17 @@ function captureEffectText(effect) {
 }
 function captureCommit(frame) {
   const shared = frame.shared;
+  // A closure the function made holds its frame, and the frame must not
+  // hold the program's values once they are written: a value kept alive
+  // here would change what the program's garbage collection frees.
+  const value = frame.value;
+  frame.value = void 0;
+  frame.awaiting = void 0;
+  frame.saved = null;
   if (shared.stopped)
     return;
   try {
-    const outcome = (frame.outcome === 2 ? '"throw":' : '"result":') + captureValue(shared, frame.ids, frame.value);
+    const outcome = (frame.outcome === 2 ? '"throw":' : '"result":') + captureValue(shared, frame.ids, value);
     const effects = [];
     for (let index = 0; index < frame.effects.length; index += 1)
       effects.push(captureEffectText(frame.effects[index]));
