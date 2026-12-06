@@ -9821,7 +9821,9 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         // Both outcomes forced: one condition, whose value is the outcome.
         // Nothing reads its value, and the frame only where the caller does.
         let keeps_values_real = reads == DecisionReads::Values || forced.contains(&None);
-        let keeps_values = keeps_values_real && std::env::var_os("SUPERCOV_DIAG_COMPACT").is_none();
+        let keeps_values = keeps_values_real
+            && (reads == DecisionReads::Values
+                || std::env::var_os("SUPERCOV_DIAG_COMPACT").is_none());
         let frame = if keeps_values_real || reads == DecisionReads::Frame {
             self.scratch_for("_scF", plan.inline_frame)
         } else {
