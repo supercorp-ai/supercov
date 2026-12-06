@@ -411,6 +411,11 @@ pub(crate) fn print_statement(statement: &Statement<'_>) -> Option<String> {
     Some(text)
 }
 
+/// Any statement of Supercov's, as the reconciler prints it.
+pub(crate) fn print_any_statement(statement: &Statement<'_>) -> String {
+    printed(|p| statement.print(p, Context::default()))
+}
+
 /// A list item's range with the comma that separates it from the next
 /// item (and the space after that comma), or from the item before it.
 pub(crate) fn with_separator(source: &str, start: u32, end: u32) -> (u32, u32) {

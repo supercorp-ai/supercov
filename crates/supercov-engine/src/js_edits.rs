@@ -80,6 +80,12 @@ pub(crate) enum Stage {
     /// An anonymous function's value, passed through a helper that keeps
     /// the name an assignment gives it.
     AssignmentNameSafety,
+    /// The strong pass's switches on a function body's or a `case`'s
+    /// statements: outside a switch on the one statement among them.
+    StrongBody,
+    /// The strong pass's switches: a mutant's branches and the author's
+    /// node as the last.
+    Strong,
     /// The runtime's bindings and the registration at the top, and the
     /// `loaded()` call at the end.
     Header,
@@ -827,10 +833,15 @@ pub(crate) fn lay_out(
         if !is_supercovs(statement.span()) {
             return Err("the header is not the program's first statements");
         }
-        header.statement(
+        // Before every opening at the author's first statement, a switch
+        // around that statement included.
+        header.open_statement_with(
             top,
-            crate::js_reconcile::print_statement(statement)
-                .ok_or("a header statement the printer does not know")?,
+            u32::MAX,
+            Piece::Statement(
+                crate::js_reconcile::print_statement(statement)
+                    .ok_or("a header statement the printer does not know")?,
+            ),
         );
     }
     if plan.trailer {

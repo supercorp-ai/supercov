@@ -726,9 +726,28 @@ fn generate_output(
                                 std::io::Write::write_all(&mut out, line.as_bytes())
                             });
                     }
+                    // Where the reconciler's program is not the edits', the
+                    // code generator's print of the transformed program says
+                    // which is right.
+                    let generators = || {
+                        crate::js_reconcile::normalized(&edited.code, program.source_type)
+                            .is_some_and(|ours| {
+                                Some(ours)
+                                    == crate::js_reconcile::normalized(
+                                        &Codegen::new().build(program).code,
+                                        program.source_type,
+                                    )
+                            })
+                    };
                     format!(
                         "{}\t{at}\tedits {}\treconciler {}",
-                        if same_program { "program" } else { "differ" },
+                        if same_program {
+                            "program"
+                        } else if generators() {
+                            "generator"
+                        } else {
+                            "differ"
+                        },
                         near(&edited.pieces),
                         near(&reconciled.pieces)
                     )
@@ -6809,7 +6828,7 @@ fn instrument_strong<'a>(
     let probe_file_v2 = names.allocate("__scF");
     let probe_clock_v2 = names.allocate("__scC");
     let probe_hits_v2 = names.allocate("__scS");
-    let placed = crate::js_schemata::place(
+    let (placed, switches) = crate::js_schemata::place(
         allocator,
         program,
         file,
@@ -6852,6 +6871,15 @@ fn instrument_strong<'a>(
         edits: crate::js_edits::Edits::new(crate::js_edits::Stage::AssignmentNameSafety),
     };
     assignment_name_safety.visit_program(program);
+    let mut plan = crate::js_edits::Plan::default();
+    for switches in switches {
+        plan.list.add(switches);
+    }
+    plan.list.add(std::mem::replace(
+        &mut assignment_name_safety.edits,
+        crate::js_edits::Edits::new(crate::js_edits::Stage::AssignmentNameSafety),
+    ));
+    let authors = program.body.len();
     let mut runtime_imports = vec![("mcdcBegin", &mcdc_begin)];
     if assignment_name_safety.used {
         runtime_imports.push((
@@ -6902,10 +6930,12 @@ fn instrument_strong<'a>(
         runtime_imports,
         &runtime_object,
     );
+    plan.header = program.body.len() - authors;
     if let Some(wrapper) = capability_wrapper {
         transform_capability_imports(allocator, program, source, wrapper);
+        plan.list.unrecorded("capability imports");
     }
-    let (code, map) = generate_output(program, file, source, originals, None)?;
+    let (code, map) = generate_output(program, file, source, originals, Some(plan))?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
