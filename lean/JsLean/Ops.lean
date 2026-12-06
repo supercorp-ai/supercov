@@ -2,8 +2,12 @@ import JsLean.Methods
 /-! # The operator and helper names the translator emits -/
 namespace JsLean
 
-def sub (a b : Val) : JS Val := arith (· - ·) a b
-def mul (a b : Val) : JS Val := arith (· * ·) a b
+def sub (a b : Val) : JS Val := do
+  if let some r ← bigOp (fun x y => pure (x - y)) a b then return r
+  arith (· - ·) a b
+def mul (a b : Val) : JS Val := do
+  if let some r ← bigOp (fun x y => pure (x * y)) a b then return r
+  arith (· * ·) a b
 def div (a b : Val) : JS Val := arith (· / ·) a b
 def rem (a b : Val) : JS Val := arith jsMod a b
 def seq (a b : Val) : JS Val := return .bool (← strictEq a b)
@@ -14,6 +18,29 @@ def lne (a b : Val) : JS Val := return .bool !(← looseEq a b)
 def isNullish : Val → Bool
   | .undef | .null => true
   | _ => false
+
+/-- Global names Node defines. -/
+def nodeGlobalNames : List String :=
+  ["globalThis", "global", "process", "JSON", "Math", "Reflect", "Intl", "Atomics", "console",
+   "Object", "Function", "Array", "String", "Number", "Boolean", "Symbol", "BigInt", "Date",
+   "RegExp", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError",
+   "URIError", "AggregateError", "Promise", "Map", "Set", "WeakMap", "WeakSet", "WeakRef",
+   "Proxy", "ArrayBuffer", "SharedArrayBuffer", "DataView", "Uint8Array", "Int8Array",
+   "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array",
+   "BigInt64Array", "BigUint64Array", "Uint8ClampedArray", "Buffer", "URL", "URLSearchParams",
+   "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Headers", "Request",
+   "Response", "fetch", "FormData", "Blob", "File", "WebSocket", "setTimeout",
+   "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate",
+   "queueMicrotask", "structuredClone", "parseInt", "parseFloat", "isNaN", "isFinite",
+   "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI", "EventTarget", "Event",
+   "CustomEvent", "DOMException", "crypto", "performance", "navigator", "atob", "btoa",
+   "MessageChannel", "MessagePort", "BroadcastChannel", "ReadableStream", "WritableStream",
+   "TransformStream", "CompressionStream", "DecompressionStream"]
+
+/-- Global names of browsers and other runtimes, which Node does not define. -/
+def absentGlobalNames : List String :=
+  ["window", "document", "self", "location", "Deno", "Bun", "importScripts",
+   "WorkerGlobalScope", "XMLHttpRequest", "localStorage", "sessionStorage"]
 
 /-- `k in o` for own properties of plain objects and arrays. -/
 def hasIn (k o : Val) : JS Val := do
@@ -26,6 +53,14 @@ def hasIn (k o : Val) : JS Val := do
     match ob.kind with
     | .plain | .array => return .bool false
     | _ => unsup "`in` on a built-in object"
+  -- `name in globalThis`: Node's globals and those the shims define are there; a browser's or
+  -- another runtime's (`document`, `Deno`) are not. Others are outside the model.
+  | .ext "global:globalThis" => do
+    let key := (← toKey k).toString
+    if (← get).globals.any (·.1 == key) || nodeGlobalNames.contains key then return .bool true
+    if absentGlobalNames.contains key then return .bool false
+    unsup s!"`{key}` in globalThis"
+  | .ext _ => unsup "`in` on an import"
   | _ => typeError "`in` on a primitive"
 
 /-- Whether `proto` is on the prototype chain of `x` (OrdinaryHasInstance after the

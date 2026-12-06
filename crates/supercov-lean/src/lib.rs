@@ -497,6 +497,8 @@ struct Ctx<'s> {
     module_vars: BTreeMap<String, usize>,
     /// Emitted function definitions by id; `None` when refused.
     defs: Vec<Option<String>>,
+    /// Each function's `length`: its parameters before the first default or rest.
+    arities: BTreeMap<usize, usize>,
     reports: Vec<FunctionReport>,
     pending: Vec<usize>,
     frames: Vec<Frame>,
@@ -853,7 +855,7 @@ impl<'s> Ctx<'s> {
                         parts.push(format!("(Str.ofString {})", lean_str(cooked)));
                     }
                     if let Some(x) = t.expressions.get(i) {
-                        parts.push(format!("(← toStr (← {}))", self.expr(x)?));
+                        parts.push(format!("(← toStrP (← {}))", self.expr(x)?));
                     }
                 }
                 if parts.is_empty() {
@@ -969,7 +971,7 @@ impl<'s> Ctx<'s> {
                 let l = self.expr(&b.left)?;
                 let r = self.expr(&b.right)?;
                 let f = match b.operator {
-                    BinaryOperator::Addition => "add",
+                    BinaryOperator::Addition => "addP",
                     BinaryOperator::Subtraction => "sub",
                     BinaryOperator::Multiplication => "mul",
                     BinaryOperator::Division => "div",
@@ -1311,10 +1313,16 @@ impl<'s> Ctx<'s> {
         let callee = c.callee.without_parentheses();
         // Globals the library implements, or any other global (`console.log`) as an import.
         if let Some(g) = self.dotted_global(callee) {
-            // `g?.()` on a global: whether it exists is the caller's (`Ext`) to answer, as for a
-            // plain call.
+            // `g?.()` on a global: called unless it resolves to undefined or null (an untranslated
+            // global resolves to itself, and the caller's `Ext` answers the call).
             return Ok(if LIBRARY_GLOBALS.contains(&g.as_str()) {
-                format!("(do globalCall d {} {args})", lean_str(&g))
+                format!("(do globalCallP d {} {args})", lean_str(&g))
+            } else if c.optional {
+                // `process.stderr.hasColors?.()`: a global the shims define may be absent.
+                let ext = lean_str(&format!("global:{g}"));
+                format!(
+                    "(do if isNullish (← resolveExt (Val.ext {ext})) then pure Val.undef else callValP d (Val.ext {ext}) Val.undef {args})"
+                )
             } else {
                 format!(
                     "(do callValP d (Val.ext {}) Val.undef {args})",
@@ -1534,7 +1542,7 @@ impl<'s> Ctx<'s> {
         let v = self.fresh("av");
         let op = match a.operator {
             AssignmentOperator::Assign => None,
-            AssignmentOperator::Addition => Some("add"),
+            AssignmentOperator::Addition => Some("addP"),
             AssignmentOperator::Subtraction => Some("sub"),
             AssignmentOperator::Multiplication => Some("mul"),
             AssignmentOperator::Division => Some("div"),
@@ -2036,11 +2044,13 @@ impl<'s> Ctx<'s> {
             home: Some(m.r#static),
             ..FnOpts::default()
         };
-        self.emit_fn(name, f.span.start, f.span.end, opts, |cx| {
+        let fid = self.emit_fn(name, f.span.start, f.span.end, opts, |cx| {
             let mut out = cx.prologue()?;
             out.push_str(&cx.function_body(&f.params, body, false)?);
             Ok(out)
-        })
+        })?;
+        self.arities.insert(fid, arity(&f.params));
+        Ok(fid)
     }
 
     /// The function that initialises a new instance's fields (`this` = the instance), or the
@@ -2323,11 +2333,13 @@ impl<'s> Ctx<'s> {
             is_async,
             ..FnOpts::default()
         };
-        self.emit_fn(name, start, end, opts, |cx| {
+        let fid = self.emit_fn(name, start, end, opts, |cx| {
             let mut out = cx.prologue()?;
             out.push_str(&cx.function_body(params, body, arrow == 2)?);
             Ok(out)
-        })
+        })?;
+        self.arities.insert(fid, arity(params));
+        Ok(fid)
     }
 
     /// Emit a function definition whose body `body` produces, in a new frame keyed by `start`
@@ -3268,6 +3280,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         infos,
         module_vars: BTreeMap::new(),
         defs: vec![],
+        arities: BTreeMap::new(),
         reports: vec![],
         pending: vec![],
         frames: vec![],
@@ -3572,6 +3585,9 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
                 Some(text.replacen(&format!("def f{tmp_fid} "), &format!("def f{fid} "), 1));
         }
         cx.fid_hash[fid] = cx.fid_hash[tmp_fid].clone();
+        if let Some(n) = cx.arities.get(&tmp_fid).copied() {
+            cx.arities.insert(fid, n);
+        }
     }
     // The module's own calls are those of its top-level code (functions were reported).
     cx.calls = vec![BTreeSet::new()];
@@ -3675,6 +3691,14 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         }
     }
     let _ = writeln!(lean, "  | _ => unsup \"untranslated function\"\n");
+    let arities: Vec<String> = (0..cx.defs.len())
+        .map(|i| cx.arities.get(&i).copied().unwrap_or(0).to_string())
+        .collect();
+    let _ = writeln!(
+        lean,
+        "/-- Each function's `length` by id. -/\ndef arities : Array Nat := #[{}]\n",
+        arities.join(", ")
+    );
     let _ = writeln!(
         lean,
         "/-- The module run on its own: its functions call each other with one unit of fuel per call. -/\ndef localDispatch : Nat → Array Val → Dispatch\n  | 0, _ => fun _ _ _ _ => throw .fuel\n  | fuel + 1, mod => fun fid this cap args => do\n    tick\n    dispatchL ⟨localDispatch fuel mod, mod, 0⟩ fid this cap args\n\ndef dispatch (fuel : Nat) (mod : Array Val) : Dispatch := localDispatch fuel mod\n"
@@ -3795,6 +3819,18 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
 }
 
 /// FNV-1a, 64 bits, as 16 hex digits: a stable fingerprint (not a security hash).
+/// A function's `length`: its parameters before the first one with a default (a rest
+/// parameter is not counted).
+fn arity(params: &FormalParameters) -> usize {
+    params
+        .items
+        .iter()
+        .take_while(|p| {
+            p.initializer.is_none() && !matches!(p.pattern, BindingPattern::AssignmentPattern(_))
+        })
+        .count()
+}
+
 fn fingerprint(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
@@ -4296,11 +4332,36 @@ pub fn link_program_aliased(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    // Function lengths (`f.length`), found by the same search over module bases.
+    fn arity_tree(out: &mut String, mods: &[LinkInput], bases: &[usize], ids: &[usize], ind: &str) {
+        match ids {
+            [] => {
+                let _ = writeln!(out, "{ind}0");
+            }
+            [k] => {
+                let b = bases[*k];
+                let _ = writeln!(out, "{ind}{}.arities[g - {b}]!", mods[*k].module);
+            }
+            _ => {
+                let mid = ids.len() / 2;
+                let _ = writeln!(out, "{ind}if g < {} then", bases[ids[mid]]);
+                arity_tree(out, mods, bases, &ids[..mid], &format!("{ind}  "));
+                let _ = writeln!(out, "{ind}else");
+                arity_tree(out, mods, bases, &ids[mid..], &format!("{ind}  "));
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "/-- A function's `length` by program-wide id (any instance). -/\ndef arityOf (gfid : Nat) : Nat :=\n  let g := gfid % progSize"
+    );
+    arity_tree(&mut out, mods, &bases, &with_fns, "  ");
+    let _ = writeln!(out);
     // The dispatch is emitted after the definitions it uses (instantiation, for `spawn`).
     let mut pd = String::new();
     let _ = writeln!(
         pd,
-        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes), and its\ninstance in `Heap.inst` (a shared module's function keeps the caller's). `spawnFid` starts a\nfresh instance (`spawnD`). -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    if gfid == spawnFid then return ← spawnD (progDispatch fuel) args\n    let mods := (← get).modules\n    let outer := (← get).running\n    let outerInst := (← get).inst\n    let inst := gfid / progSize\n    let g := gfid % progSize\n    let _ := inst\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (do"
+        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes), and its\ninstance in `Heap.inst` (a shared module's function keeps the caller's). `spawnFid` starts a\nfresh instance (`spawnD`); `arityFid` answers a function's `length`. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    if gfid == spawnFid then return ← spawnD (progDispatch fuel) args\n    if gfid == arityFid then return .num (Float.ofNat (arityOf (fidArg args)))\n    let mods := (← get).modules\n    let outer := (← get).running\n    let outerInst := (← get).inst\n    let inst := gfid / progSize\n    let g := gfid % progSize\n    let _ := inst\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (do"
     );
     tree(&mut pd, mods, &bases, &with_fns, "      ");
     let _ = writeln!(

@@ -5,6 +5,9 @@ import { EventEmitter } from './events.mjs'
 import { fetch, Headers, Response } from './fetch.mjs'
 import * as childProcess from './child_process.mjs'
 import { Readable, Writable } from './stream.mjs'
+import './console.mjs'
+import './abort.mjs'
+import './text_decoder.mjs'
 
 // The virtual clock starts at a fixed instant.
 const epoch = 1767225600000
@@ -84,10 +87,8 @@ export class Process extends EventEmitter {
   memoryUsage() {
     return { rss: 50000000, heapTotal: 20000000, heapUsed: 10000000, external: 1000000, arrayBuffers: 100000 }
   }
-  kill() {
-    const error = new Error('kill EPERM')
-    error.code = 'EPERM'
-    throw error
+  kill(pid, signal) {
+    return childProcess.killPid(pid, signal)
   }
   exit(code) {
     if (this._child !== null) {
@@ -130,6 +131,8 @@ defineGlobal('Array.from', (source, map) => {
 })
 defineGlobal('Object.fromEntries', (entries) => {
   const out = {}
+  // A fetch `Headers` iterates as its entries.
+  if (entries instanceof Headers) entries = entries.entries()
   for (const [k, v] of entries) defineData(out, k, v)
   return out
 })

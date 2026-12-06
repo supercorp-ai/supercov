@@ -5,7 +5,7 @@ import { EventEmitter } from './events.mjs'
 import { Readable, Writable } from './stream.mjs'
 import { Server as NetServer, Socket } from './net.mjs'
 import { lookup, io, refused } from './_network.mjs'
-import { queueMicrotask as tickLater } from 'lean:prim'
+import { queueMicrotask as tickLater, outside } from 'lean:prim'
 
 export const STATUS_CODES = {
   100: 'Continue', 101: 'Switching Protocols', 200: 'OK', 201: 'Created', 202: 'Accepted',
@@ -236,6 +236,9 @@ export class Server extends NetServer {
       },
     }
     if (head.headers.upgrade !== undefined && this.listenerCount('upgrade') > 0) {
+      // The connection is the server's from here: what it writes on `socket` reaches the client
+      // as bytes (a `101 Switching Protocols` head and the new protocol, or a refusal).
+      if (wire.upgrade !== undefined) wire.upgrade(clientSocket)
       this.emit('upgrade', req, socket, Buffer.alloc(0))
       return { req, res }
     }
@@ -367,6 +370,55 @@ export class ClientRequest extends Writable {
       refused: (error) => {
         this.emit('error', error)
         this.emit('close')
+      },
+      // An upgrade request the server took: its answer arrives as bytes on `socket`. A `101`
+      // is the request's `upgrade` event (the socket and what followed the head); any other
+      // status is an ordinary response.
+      upgrade: (socket) => {
+        let pending = Buffer.alloc(0)
+        const onData = (chunk) => {
+          if (res === null) {
+            pending = Buffer.concat([pending, chunk])
+            const i = pending.indexOf('\r\n\r\n')
+            if (i < 0) return
+            const lines = pending.toString('latin1', 0, i).split('\r\n')
+            const rest = pending.subarray(i + 4)
+            const status = /^HTTP\/1\.[01] (\d{3})(?: (.*))?$/.exec(lines[0])
+            if (status === null) outside(`an upgrade answer that is not HTTP: ${lines[0]}`)
+            res = new IncomingMessage(socket)
+            res.statusCode = Number(status[1])
+            res.statusMessage = status[2] === undefined ? '' : status[2]
+            for (const line of lines.slice(1)) {
+              const c = line.indexOf(':')
+              const name = line.slice(0, c).trim()
+              const value = line.slice(c + 1).trim()
+              res.rawHeaders.push(name, value)
+              const k = name.toLowerCase()
+              res.headers[k] = res.headers[k] === undefined ? value : `${res.headers[k]}, ${value}`
+            }
+            if (res.statusCode === 101) {
+              socket.removeListener('data', onData)
+              socket.removeListener('end', onEnd)
+              if (this.listenerCount('upgrade') > 0) this.emit('upgrade', res, socket, rest)
+              else socket.destroy()
+              return
+            }
+            this.emit('response', res)
+            chunk = rest
+          }
+          if (chunk.length > 0 && !this.aborted) res.push(chunk)
+        }
+        const onEnd = () => {
+          if (res === null) {
+            this.emit('error', Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))
+          } else if (!this.aborted) {
+            res.complete = true
+            res.push(null)
+          }
+          this.emit('close')
+        }
+        socket.on('data', onData)
+        socket.on('end', onEnd)
       },
     })
     return r

@@ -13,6 +13,66 @@ import { Process } from './globals.mjs'
 
 let nextPid = 40000
 
+// The process table, as `ps` reports it: the test process and every child the model runs that
+// has not exited, by pid, with its parent, process group and command line.
+const table = new Map()
+table.set(4242, { ppid: 4241, pgid: 4242, command: 'node test', child: null })
+
+function esrch() {
+  const error = new Error('kill ESRCH')
+  error.code = 'ESRCH'
+  error.errno = -3
+  error.syscall = 'kill'
+  return error
+}
+
+// `process.kill(pid, signal)`: a pid's process, or (negative) every process in a group.
+export function killPid(pid, signal) {
+  const sig = signal === undefined ? 'SIGTERM' : signal
+  if (sig !== 0 && SIGNALS[sig] === undefined && !Object.values(SIGNALS).includes(sig)) outside(`kill with signal ${sig}`)
+  const targets = []
+  for (const [p, entry] of table) if (pid < 0 ? entry.pgid === -pid : p === pid) targets.push(entry)
+  if (targets.length === 0) throw esrch()
+  if (sig === 0) return true
+  for (const entry of targets) {
+    if (entry.child === null) outside('a signal to the test process')
+    entry.child.kill(sig)
+  }
+  return true
+}
+
+// `ps` over the table: the columns the forms `-eo <cols>` (every process) and
+// `-o <cols> -p <pid>` (one) ask for. Exit status 1, nothing written, when no process matches.
+function ps(args) {
+  let cols
+  let only
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '-eo') cols = args[++i]
+    else if (args[i] === '-o') cols = args[++i]
+    else if (args[i] === '-p') only = Number(args[++i])
+    else outside(`ps ${args.join(' ')}`)
+  }
+  if (cols === undefined) outside(`ps ${args.join(' ')}`)
+  const names = cols.split(',').map((c) => c.replace(/=$/, ''))
+  const rows = []
+  for (const [pid, entry] of table) {
+    if (only !== undefined && pid !== only) continue
+    rows.push(
+      names
+        .map((n) => {
+          if (n === 'pid') return String(pid).padStart(5)
+          if (n === 'ppid') return String(entry.ppid).padStart(5)
+          if (n === 'pgid') return String(entry.pgid).padStart(5)
+          if (n === 'stat') return 'S'
+          if (n === 'command' || n === 'args') return entry.command
+          outside(`ps column ${n}`)
+        })
+        .join(' '),
+    )
+  }
+  return { status: rows.length === 0 ? 1 : 0, stdout: rows.length === 0 ? '' : rows.join('\n') + '\n' }
+}
+
 // Signal numbers Node reports in `128 + n` exit codes and accepts in `kill`.
 const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 }
 
@@ -92,6 +152,18 @@ function nodeScript(file, args, cwd) {
   return path === undefined ? undefined : { path, argv: ['node', abs, ...args.slice(i + 1)] }
 }
 
+// `sh -c '[exec] node <script> [args]'` (a `shell: true` spawn of a node command): the script's
+// instance, as `nodeScript`. A line with anything a shell would interpret (quotes, `$`, pipes,
+// redirections, globs) is not such a command.
+function shellScript(file, args, cwd) {
+  if (!/(^|\/)(ba|z|da)?sh$/.test(file) || args.length !== 2 || args[0] !== '-c') return undefined
+  let line = args[1].trim()
+  if (/[|&;<>()$`\\"'*?{}~]/.test(line)) return undefined
+  if (line.startsWith('exec ')) line = line.slice(5).trim()
+  const words = line.split(/\s+/)
+  return nodeScript(words[0], words.slice(1), cwd)
+}
+
 function programInstance(script) {
   return (side) => {
     side.argv = script.argv
@@ -160,10 +232,18 @@ export class ChildProcess extends EventEmitter {
     this.spawnargs = [file, ...args]
     this._env = options.env === undefined ? {} : options.env
     const line = this.spawnargs.join(' ')
-    const script = nodeScript(file, args, options.cwd)
+    const script = nodeScript(file, args, options.cwd) ?? shellScript(file, args, options.cwd)
     const entry = script !== undefined ? [null, programInstance(script)] : programs.find(([test]) => test(line))
     if (entry === undefined) outside(`spawn of a command no stand-in models: ${line}`)
     this.pid = nextPid++
+    const parentPid = process.pid
+    const parentEntry = table.get(parentPid)
+    table.set(this.pid, {
+      ppid: parentPid,
+      pgid: options.detached === true ? this.pid : parentEntry === undefined ? parentPid : parentEntry.pgid,
+      command: line,
+      child: this,
+    })
     const piped = (i) => {
       const s = options.stdio
       const mode = s === undefined ? 'pipe' : typeof s === 'string' ? s : s[i]
@@ -192,6 +272,7 @@ export class ChildProcess extends EventEmitter {
   _exited(code, signal) {
     if (this._done) return
     this._done = true
+    table.delete(this.pid)
     io(() => {
       this.exitCode = code
       this.signalCode = signal
@@ -251,7 +332,20 @@ export function execSync(command) {
   outside(`execSync ${command}`)
 }
 
-export function execFileSync(file) {
+export function execFileSync(file, args, options) {
+  if (file === 'ps' && Array.isArray(args)) {
+    const r = ps(args)
+    if (r.status !== 0) {
+      const error = new Error(`Command failed: ps ${args.join(' ')}`)
+      error.status = r.status
+      error.signal = null
+      error.stdout = r.stdout
+      error.stderr = ''
+      throw error
+    }
+    const encoding = options !== undefined && options !== null ? options.encoding : undefined
+    return encoding === undefined || encoding === null || encoding === 'buffer' ? Buffer.from(r.stdout) : r.stdout
+  }
   outside(`execFileSync ${file}`)
 }
 

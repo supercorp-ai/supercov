@@ -327,7 +327,27 @@ def toStr : Val → JS Str
   | .bool b => return Str.ofString (if b then "true" else "false")
   | .num f => match numToStr f with | .ok s => pure s | .error e => throw e
   | .str s => return s
-  | .ref _ => unsup "ToString of an object"
+  | .ref a => do
+    -- A regular expression reads as its literal (`/src/flags`).
+    let o ← load a
+    match o.kind with
+    | .regex src fl => return Str.ofString s!"/{src}/{fl}"
+    | .native "host:BigInt" #[.str d] => return d
+    -- An error: `Error.prototype.toString` over its own `name` and `message`.
+    | .error n =>
+      let own (k : String) : Option Val := (o.props.find? (·.1 == Str.ofString k)).map (·.2)
+      let name ← match own "name" with
+        | none => pure n
+        | some (.str s) => pure s
+        | some _ => unsup "ToString of an error with a name that is not a string"
+      let msg ← match own "message" with
+        | none => pure #[]
+        | some (.str s) => pure s
+        | some _ => unsup "ToString of an error with a message that is not a string"
+      if name.size == 0 then return msg
+      if msg.size == 0 then return name
+      return name ++ Str.ofString ": " ++ msg
+    | _ => unsup "ToString of an object"
   | .ext _ => unsup "ToString of an import"
 
 def isWs (u : UInt16) : Bool :=
@@ -415,9 +435,36 @@ def looseEq (a b : Val) : JS Bool :=
 
 def isPrimStr : Val → Bool | .str _ => true | _ => false
 
+/-! ### BigInt: exact integers, held as their decimal digits -/
+
+/-- A bigint's value; `none` for anything else. -/
+def bigOf? (v : Val) : JS (Option Int) := do
+  match v with
+  | .ref a =>
+    match (← load a).kind with
+    | .native "host:BigInt" #[.str d] => return d.toString.toInt?
+    | _ => return none
+  | _ => return none
+
+def newBig (i : Int) : JS Val :=
+  return .ref (← alloc { kind := .native "host:BigInt" #[.str (Str.ofString (toString i))], props := #[] })
+
+/-- A binary operator on two bigints (`some`); `none` when neither operand is a bigint. A
+bigint with another type (a TypeError in JavaScript) is outside the model. -/
+def bigOp (op : Int → Int → JS Int) (a b : Val) : JS (Option Val) := do
+  match a, b with
+  | .ref _, _ | _, .ref _ =>
+    match ← bigOf? a, ← bigOf? b with
+    | some x, some y => return some (← newBig (← op x y))
+    | some _, none | none, some _ => unsup "BigInt mixed with another type"
+    | none, none => return none
+  | _, _ => return none
+
 def add (a b : Val) : JS Val := do
   match a, b with
-  | .ref _, _ | _, .ref _ => unsup "+ on an object"
+  | .ref _, _ | _, .ref _ =>
+    if let some r ← bigOp (fun x y => pure (x + y)) a b then return r
+    unsup "+ on an object"
   | _, _ =>
   if isPrimStr a || isPrimStr b then return .str ((← toStr a) ++ (← toStr b))
   else return .num ((← toNum a) + (← toNum b))
@@ -441,6 +488,10 @@ def lexLt (a b : Str) : Bool := Id.run do
 def lessThan (a b : Val) : JS (Option Bool) := do
   match a, b with
   | .str x, .str y => return some (lexLt x y)
+  | .ref _, .ref _ =>
+    match ← bigOf? a, ← bigOf? b with
+    | some x, some y => return some (x < y)
+    | _, _ => unsup "comparison of objects"
   | _, _ =>
     let x ← toNum a; let y ← toNum b
     if x.isNaN || y.isNaN then return none else return some (x < y)
@@ -563,6 +614,8 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
         else return .undef
       | .native n _ =>
         if n.startsWith "host:" then unsup s!"property {k.toString} of a platform object"
+        -- An iterator is not a function: it has no `length` or `name`.
+        else if n == "iter" || n == "iterResult" then return .undef
         else if fnProtoNames.contains k.toString || k == Str.ofString "prototype" then unsup s!"function property {k.toString}"
         else return .undef
       | .closure .. =>

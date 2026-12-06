@@ -371,7 +371,20 @@ def newPromiseWith (d : Dispatch) (executor : Val) : JS Val := do
 
 /-! ## Properties through getters and setters -/
 
-def getPropD (d : Dispatch) (v : Val) (k : Key) : JS Val :=
+/-- The reserved id a linked program's dispatch answers with a function's `length` (the
+function's id is the first argument). -/
+def arityFid : Nat := 1152921504606846977
+
+def fidArg (args : Array Val) : Nat :=
+  match args[0]? with
+  | some (Val.num f) => f.toUInt64.toNat
+  | _ => 0
+
+def getPropD (d : Dispatch) (v : Val) (k : Key) : JS Val := do
+  if k == Str.ofString "length" then
+    if let .ref a := v then
+      if let .closure fid _ := (← load a).kind then
+        return ← d arityFid .undef #[] #[.num (Float.ofNat fid)]
   getPropWith (fun g recv => callVal d g recv #[]) v k
 
 def getVD (d : Dispatch) (v k : Val) : JS Val := do getPropD d v (← toKey k)

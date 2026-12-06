@@ -59,7 +59,13 @@ def platformName (n : String) : JS String := do
   -- The shims reach the models of a module they replace as `lean:model/<module>`.
   if n.startsWith "lean:model/" then return "node:" ++ (n.drop 11).toString
   -- A builtin imported by its bare name (`from "path"`) is the `node:` module.
-  if bareBuiltins.any (fun b => n.startsWith (b ++ "#")) then return "node:" ++ n
+  let n := if bareBuiltins.any (fun b => n.startsWith (b ++ "#")) then "node:" ++ n else n
+  -- `node:process` is the running program instance's `process` global (a spawned child's own).
+  if n.startsWith "node:process#" then
+    let rest := (n.drop 13).toString
+    let rest := if rest.startsWith "default" then (rest.drop 7).toString
+      else if rest.startsWith "*" then (rest.drop 1).toString else "." ++ rest
+    return "global:process" ++ rest
   return n
 
 /-- Ask the caller's `Ext` directly. -/
@@ -98,6 +104,8 @@ def definedGlobal? (path : String) : JS (Option (Val × Val)) := do
   let gs := (← get).globals
   if gs.isEmpty then return none
   let inst := (← get).inst
+  -- `globalThis.X` is the global `X`.
+  let path := if path.startsWith "globalThis." then (path.drop 11).toString else path
   -- A program instance's own `process` (a spawned child's).
   let path := if inst > 0 && (path == "process" || path.startsWith "process.") then
       if gs.any (·.1 == s!"process@{inst}") then s!"process@{inst}" ++ (path.drop 7).toString else path
@@ -242,6 +250,34 @@ def sneP (a b : Val) : JS Val := return .bool !(← strictEqP a b)
 def leqP (a b : Val) : JS Val := return .bool (← looseEqP a b)
 def lneP (a b : Val) : JS Val := return .bool !(← looseEqP a b)
 
+/-- ToString with the platform's objects: a `Buffer` reads as its UTF-8 text (its `toString()`,
+as `ToPrimitive` calls it). Other values are `toStr`'s. -/
+def toStrP (v : Val) : JS Str := do
+  match v with
+  | .ref a =>
+    match (← load a).kind with
+    | .native "host:Buffer" #[.str s] => return (Node.utf8Decode (Node.bytesOfStr s)).getD #[]
+    | _ => toStr v
+  | _ => toStr v
+
+def isBuffer : Val → JS Bool
+  | .ref r => return ((← load r).kind matches .native "host:Buffer" _)
+  | _ => return false
+
+/-- A call of a global the library implements, with the platform's objects: `String(buffer)`
+is its text. -/
+def globalCallP (d : Dispatch) (name : String) (args : Array Val) : JS Val := do
+  if name == "String" && args.size > 0 then return .str (← toStrP args[0]!)
+  globalCall d name args
+
+/-- `+` with the platform's objects (`out += chunk` over `Buffer` chunks). -/
+def addP (a b : Val) : JS Val := do
+  match a, b with
+  | .ref _, _ | _, .ref _ =>
+    if (← isBuffer a) || (← isBuffer b) then return .str ((← toStrP a) ++ (← toStrP b))
+    add a b
+  | _, _ => add a b
+
 /-! ## Timers and the virtual clock -/
 
 /-- Node's timer delay: a number from 1 to 2³¹−1 ms, anything else 1. -/
@@ -363,6 +399,13 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
   -- A fresh instance of the linked program at a module (a spawned child process runs it):
   -- `spawn(path, process)`, answered by the program's dispatch.
   | "lean:prim#spawn" => some do d spawnFid .undef #[] args
+  -- Whether a function is a class or a built-in constructor (`new`-able, with a prototype) rather
+  -- than an arrow or a plain function: `assert.throws` tells an error class from a validator so.
+  | "lean:prim#isClass" => some do
+    match a0 with
+    | .ext n => return .bool ((← platformName n).startsWith "global:")
+    | .ref a => return .bool ((← load a).kind matches .classCtor ..)
+    | _ => return .bool false
   -- CreateDataProperty: an own enumerable data property, even under a name `o[k] = v` would
   -- not create (`__proto__`).
   | "lean:prim#defineData" => some do
@@ -459,6 +502,58 @@ def bufferExtra? (a : Ref) (b : Array UInt8) (m : String) (args : Array Val) : O
     return .num n.toFloat
   | _ => none
 
+/-- `util.inspect` with `compact: false` (and `depth` a number or `null`, no colours): every
+property and element on its own line, indented two spaces per level, as Node's
+`reduceToSingleString` writes it when `compact` is not a number. Plain objects and arrays only. -/
+partial def inspectExpanded (v : Val) (depth : Option Nat) (level indent : Nat) (seen : Array Ref) : JS Str := do
+  match v with
+  | .undef => return Node.S "undefined"
+  | .null => return Node.S "null"
+  | .bool b => return Node.S (if b then "true" else "false")
+  | .num f => return Node.formatNum f
+  | .str t => Node.formatPrimStr t indent
+  | .ext _ => unsup "inspect of an import"
+  | .ref a =>
+    if seen.contains a then unsup "inspect of a circular structure"
+    let o ← load a
+    let sh ← Node.shapeOf o
+    let (isArr, n) := match sh with | .arr xs => (true, xs.size) | .obj ps => (false, ps.size)
+    if n == 0 then return Node.S (if isArr then "[]" else "{}")
+    if let some dmax := depth then
+      if level > dmax then return Node.S (if isArr then "[Array]" else "[Object]")
+    let seen := seen.push a
+    let mut output : Array Str := #[]
+    match sh with
+    | .arr xs =>
+      if xs.size > 100 then unsup "inspect of an array longer than maxArrayLength"
+      for x in xs do output := output.push (← inspectExpanded x depth (level + 1) (indent + 2) seen)
+    | .obj ps =>
+      for (k, x) in ps do
+        output := output.push (Node.keyName k ++ Node.S ": " ++ (← inspectExpanded x depth (level + 1) (indent + 2) seen))
+    let nl := Node.S "\n" ++ Node.spaces indent
+    let sep := Node.S "," ++ nl ++ Node.S "  "
+    return Node.S (if isArr then "[" else "{") ++ nl ++ Node.S "  " ++ Node.joinStrs output sep ++ nl ++
+      Node.S (if isArr then "]" else "}")
+
+/-- `util.inspect(v, options)` when the options ask for the expanded form (`compact: false`). -/
+def inspectOptions? (name : String) (args : Array Val) : JS (Option Val) := do
+  let (m, p, isNew) := Node.splitName name
+  unless m == "util" && p == "inspect" && !isNew do return none
+  let .ref oa := arg args 1 | return none
+  let o ← load oa
+  unless o.kind matches .plain do return none
+  let mut depth : Option Nat := some 2
+  let mut expanded := false
+  for (k, x) in o.props do
+    match k.toString, x with
+    | "compact", .bool false => expanded := true
+    | "colors", .bool false => pure ()
+    | "depth", .null => depth := none
+    | "depth", .num f => depth := if f.isInf then none else some f.toUInt64.toNat
+    | _, _ => return none
+  unless expanded do return none
+  return some (.str (← inspectExpanded (arg args 0) depth 0 0 #[]))
+
 def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   if let .ext name := f then
     if let some (g, recv) ← mockedExt? name then
@@ -467,6 +562,7 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
     if name.startsWith "global:" then
       if let some (g, recv) ← definedGlobal? (name.drop 7).toString then
         return ← callVal d g (if this matches .undef then recv else this) args
+    if name == "global:String" && args.size > 0 then return .str (← toStrP args[0]!)
     if isLoopPrim name then
       if let some run := loopPrim? d name args then return ← run
     if name == "global:process.cwd" then return ← callExt "env:process.cwd()" .undef #[]
@@ -515,8 +611,26 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
       if let some (g, _) ← definedGlobal? "crypto.randomUUID" then return ← callVal d g .undef args
     if name == "node:crypto#randomInt" || name == "crypto#randomInt" || name == "node:crypto#*.randomInt" then
       if let some (g, _) ← definedGlobal? "crypto.randomInt" then return ← callVal d g .undef args
+    -- `BigInt(x)`: an integral number, a decimal integer string, or a bigint.
+    if name == "global:BigInt" then
+      match args.getD 0 .undef with
+      | .num f =>
+        if f.isNaN || f.isInf || f.floor != f then
+          return ← throwVal (← newError "RangeError" (.str (Str.ofString
+            s!"The number {(numToStrS f).toString} cannot be converted to a BigInt because it is not an integer")))
+        if f.abs ≥ maxSafe then unsup "BigInt of a number beyond 2^53"
+        let n : Int := if f < 0 then -((-f).toUInt64.toNat : Int) else (f.toUInt64.toNat : Int)
+        return ← newBig n
+      | .str t =>
+        match t.toString.trimAscii.toString.toInt? with
+        | some n => return ← newBig n
+        | none => unsup "BigInt of a string that is not a decimal integer"
+      | v =>
+        if (← bigOf? v).isSome then return v
+        unsup "BigInt of this value"
     if name == "global:Buffer.allocUnsafe" || name == "global:Buffer.allocUnsafeSlow" then
       if let some run := Node.platformCall? "global:Buffer.alloc" this #[args.getD 0 .undef] then return ← run
+    if let some r ← inspectOptions? name args then return r
     if let some run := Node.platformCall? name this args then return ← run
   callVal d f this args
 

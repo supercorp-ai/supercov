@@ -17,13 +17,21 @@ ALIASES = {
     'node:fs': 'node/fs.mjs',
     'node:string_decoder': 'node/string_decoder.mjs',
     'node:os': 'node/os.mjs',
-    'node:process': 'node/process.mjs',
+    'node:tls': 'node/tls.mjs',
     'zod': 'npm/zod.mjs',
     'zod/v4': 'npm/zod.mjs',
     'zod/v3': 'npm/zod.mjs',
     'zod/v4-mini': 'npm/zod.mjs',
     'ajv': 'npm/ajv.mjs',
     'ajv-formats': 'npm/ajv_formats.mjs',
+    'uuid': 'npm/uuid.mjs',
+    'express': 'npm/express.mjs',
+    'cors': 'npm/cors.mjs',
+    'body-parser': 'npm/body_parser.mjs',
+    'raw-body': 'npm/raw_body.mjs',
+    'content-type': 'npm/content_type.mjs',
+    'ws': 'npm/ws.mjs',
+    'lean-mcp-ajv-provider': 'npm/mcp_ajv_provider.mjs',
 }
 # Node builtins answer to their bare names too.
 for _spec, _rel in list(ALIASES.items()):
@@ -141,9 +149,10 @@ MOCK_BARE = re.compile(r'''mock\.module\(\s*['"]([^'"]+)['"]''')
 MOCK_URL = re.compile(r'''new URL\(\s*['"]([^'"]+)['"]\s*,\s*import\.meta\.url\s*\)\.href''')
 
 
-# A string naming a script of the project (`'child.mjs'`, `'dist/index.js'`): what a spawned
-# `node <script>` runs, a fresh instance of the program (its source `src/<name>.ts` for `dist/`).
-SCRIPT = re.compile(r'''['"`]((?:\./)?[\w@][\w./@-]*\.(?:mjs|js|ts))['"`]''')
+# A string naming a script of the project (`'child.mjs'`, `'dist/index.js'`, or the script of a
+# command line `'node tests/helpers/peer.mjs stdio'`): what a spawned `node <script>` runs, a fresh
+# instance of the program (its source `src/<name>.ts` for `dist/`).
+SCRIPT = re.compile(r'''(?:['"`]|['"`](?:exec )?node )((?:\./)?[\w@][\w./@-]*\.(?:mjs|js|ts))(?=['"`\s])''')
 
 
 def scripts(f, src):
@@ -153,13 +162,28 @@ def scripts(f, src):
     for m in SCRIPT.finditer(src):
         p = os.path.normpath(m.group(1))
         cands = [p, os.path.normpath(os.path.join(os.path.dirname(f), p))]
+        # A built script runs its source: `dist/<name>.js` is `src/<name>.ts` (one copy of the
+        # program, the one the tests import).
         if p.startswith('dist/') and p.endswith('.js'):
-            cands.append('src/' + p[5:-3] + '.ts')
+            cands.insert(0, 'src/' + p[5:-3] + '.ts')
         for c in cands:
             if not c.startswith('..') and 'node_modules' not in c and os.path.isfile(os.path.join(root, c)) and c != f:
                 out.append(c)
                 break
     return out
+
+
+# Chunks of a package bundle replaced by a shim: the MCP SDK's bundled ajv (a CommonJS copy,
+# about 1 MB of Lean per package) is the ajv model. Importers import the shim's specifier.
+SUBSTITUTED = [(re.compile(r'''(?<=['"])\./ajvProvider-[\w-]+\.mjs(?=['"])'''), 'lean-mcp-ajv-provider')]
+
+
+def substitute(f, src):
+    if '@modelcontextprotocol/' not in f:
+        return src
+    for pat, spec in SUBSTITUTED:
+        src = pat.sub(spec, src)
+    return src
 
 
 def closure(skip):
@@ -169,7 +193,7 @@ def closure(skip):
         if f in seen or f in skip:
             continue
         seen.add(f)
-        src = open(os.path.join(root, f)).read()
+        src = substitute(f, open(os.path.join(root, f)).read())
         todo.extend(c for c in scripts(f, src) if c.endswith(('.ts', '.mjs', '.js')))
         for m in IMPORT.finditer(src):
             spec = next(g for g in m.groups() if g)
@@ -187,11 +211,11 @@ def closure(skip):
 
 packages = {}
 # Packages translated with the project: the MCP SDK and the event-stream parsers its HTTP
-# transports use, yargs and its ES-module helpers, uuid. Others stay untranslated imports (calls into them are outside the model):
+# transports use, yargs and its ES-module helpers. Others stay untranslated imports (calls into them are outside the model):
 # bundles too large to compile per test file, or CommonJS behind an ES-module face.
 FOLLOWED = {'@modelcontextprotocol/sdk', 'eventsource', 'eventsource-parser', 'yargs', 'yargs-parser', 'cliui',
-            'y18n', 'escalade', 'uuid', 'string-width', 'strip-ansi', 'wrap-ansi', 'ansi-regex', 'ansi-styles', 'emoji-regex',
-            'jsonc-parser'}
+            'y18n', 'escalade', 'string-width', 'strip-ansi', 'wrap-ansi', 'ansi-regex', 'ansi-styles', 'emoji-regex',
+            'jsonc-parser', '@modelcontextprotocol/server', '@modelcontextprotocol/client', '@modelcontextprotocol/core'}
 
 
 def bare_ok(spec):
@@ -236,7 +260,7 @@ files = []
 for f in sorted(seen):
     dst = os.path.join(work, f)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    src = open(os.path.join(root, f)).read()
+    src = substitute(f, open(os.path.join(root, f)).read())
     open(dst, 'w').write(rewrite(f, src) if mocked_files else src)
     files.append(f)
 shim_files = []

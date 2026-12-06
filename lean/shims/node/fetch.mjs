@@ -172,7 +172,7 @@ function fetchFailed(cause) {
 }
 
 export function fetch(input, init) {
-  const url = new URL(String(typeof input === 'string' ? input : input.url !== undefined ? input.url : input.href))
+  const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : String(input.url !== undefined ? input.url : input.href))
   const method = init !== undefined && init.method !== undefined ? String(init.method).toUpperCase() : 'GET'
   const given = new Headers(init === undefined ? undefined : init.headers)
   const headers = {}
