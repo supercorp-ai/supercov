@@ -123,7 +123,8 @@ impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
 /// An author's node a transformer copied (a compound assignment's target,
 /// read again by its probe) is met more than once; the one still under the
 /// author's own parent is the author's, any other a copy of its text, which is
-/// Supercov's. Without such a parent, the first met.
+/// Supercov's. Of several such, the one holding most of the author's nodes;
+/// without such a parent, the first met.
 fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes) {
     let key = |node: &TreeNode<'_>| (node.kind.ty(), node.span.start, node.span.end);
     let mut seen: HashMap<NodeKey, Vec<usize>> = HashMap::new();
@@ -165,16 +166,31 @@ fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes)
                     .is_some_and(|at| nodes[at].original && Some(&key(&nodes[at])) == parent_key)
             })
             .collect();
+        // Of the others, the one holding most of the author's nodes: a
+        // placeholder a transformer made with the author's span (a mutant's
+        // function that is never called) holds Supercov's body, the author's
+        // own still holds the author's.
+        let authored = |index: usize| {
+            let mut count = 0;
+            let mut pending = vec![index];
+            while let Some(at) = pending.pop() {
+                count += usize::from(nodes[at].original);
+                pending.extend(nodes[at].children.iter().copied());
+            }
+            count
+        };
         let keep = if direct.len() > 1 {
             direct
         } else {
-            vec![
-                indices
-                    .iter()
-                    .copied()
-                    .find(under_own_parent)
-                    .unwrap_or(indices[0]),
-            ]
+            let placed: Vec<usize> = indices.iter().copied().filter(under_own_parent).collect();
+            let candidates = if placed.is_empty() { &indices } else { &placed };
+            let mut best = candidates[0];
+            for &index in &candidates[1..] {
+                if authored(index) > authored(best) {
+                    best = index;
+                }
+            }
+            vec![best]
         };
         for index in indices {
             if !keep.contains(&index) {
@@ -278,6 +294,23 @@ impl<'a> Printer<'a, '_> {
             .any(|child| self.nodes[*child].original || self.holds_original(*child))
     }
 
+    /// Where the first of the author's nodes under this one starts.
+    fn earliest_start(&self, index: usize) -> Option<u32> {
+        self.nodes[index]
+            .children
+            .iter()
+            .filter_map(|child| {
+                let own = self.nodes[*child]
+                    .original
+                    .then_some(self.nodes[*child].span.start);
+                [own, self.earliest_start(*child)]
+                    .into_iter()
+                    .flatten()
+                    .min()
+            })
+            .min()
+    }
+
     /// The author's nodes nearest under this one, and the range they span.
     fn original_range(&self, index: usize) -> Option<(u32, u32)> {
         let mut range: Option<(u32, u32)> = None;
@@ -325,7 +358,11 @@ impl<'a> Printer<'a, '_> {
                 node.parent.is_some_and(|parent| matches!(self.nodes[parent].kind, AstKind::ArrowFunctionExpression(arrow) if !arrow.expression))
                     && !self.source[node.span.start as usize..].starts_with('{')
             }
-            AstKind::ImportSpecifier(_) => node.children.iter().any(|child| !self.nodes[*child].original),
+            // A specifier Supercov renamed (`{ launch }` to `{ launch as
+            // __supercovRawlaunch1 }`) is printed as a whole.
+            AstKind::ImportSpecifier(_) => node.children.iter().any(|child| {
+                !self.nodes[*child].original || self.own_token_changed(*child)
+            }),
             AstKind::CallExpression(_) | AstKind::NewExpression(_) | AstKind::ArrayExpression(_) => {
                 let key = (node.kind.ty(), node.span.start, node.span.end);
                 let mut present = HashSet::new();
@@ -418,6 +455,10 @@ impl<'a> Printer<'a, '_> {
             AstKind::RegExpLiteral(literal) => literal
                 .raw
                 .is_none_or(|raw| raw.as_str() != text(node.span)),
+            // A name Supercov changed where the author's stood.
+            AstKind::BindingIdentifier(identifier) => identifier.name != text(node.span),
+            AstKind::IdentifierReference(identifier) => identifier.name != text(node.span),
+            AstKind::IdentifierName(identifier) => identifier.name != text(node.span),
             _ => false,
         }
     }
@@ -463,8 +504,21 @@ impl<'a> Printer<'a, '_> {
         let mut previous_end: Option<u32> = None;
         for (order, child) in node.children.iter().enumerate() {
             let child_node = &self.nodes[*child];
+            // An author's node starts where its first text does: a class's
+            // decorators come before `export` (`@decorate export class C`),
+            // outside the declaration's own span.
+            let leading = if child_node.original {
+                // The parent whose own text holds them takes them in.
+                self.earliest_start(*child)
+                    .filter(|start| *start < child_node.span.start && *start >= node.span.start)
+            } else {
+                None
+            };
             let range = if child_node.original {
-                Some((child_node.span.start, child_node.span.end))
+                Some((
+                    leading.unwrap_or(child_node.span.start),
+                    child_node.span.end,
+                ))
             } else {
                 // Supercov's node whose author's code is inside one of the
                 // author's siblings, which keeps it: a name a wrapper imports
@@ -481,7 +535,10 @@ impl<'a> Printer<'a, '_> {
                     })
                 })
             };
-            let pieces = self.emit(*child)?;
+            let mut pieces = self.emit(*child)?;
+            if let Some(start) = leading {
+                pieces.insert(0, Piece::Source(start, child_node.span.start));
+            }
             // Supercov's text first: a statement of Supercov's, or one it
             // wrapped around the author's code (`(_optionalCall=0, …)`), which
             // would read as a continuation of a statement without its `;`.
@@ -757,6 +814,10 @@ impl<'a> Printer<'a, '_> {
             AstKind::AssignmentExpression(assignment) => {
                 lit(&mut out, "(");
                 out.extend(self.target(&assignment.left)?);
+                // `x! =` written `x!=` reads as `x != `.
+                if matches!(assignment.left, AssignmentTarget::TSNonNullExpression(_)) {
+                    lit(&mut out, " ");
+                }
                 let operator = assignment.operator.as_str();
                 let left = self.node_of(assignment.left.address())?;
                 let right = self.node_of(assignment.right.address())?;
@@ -788,6 +849,19 @@ impl<'a> Printer<'a, '_> {
                     lit(&mut out, " ");
                 }
                 out.extend(self.expression(&unary.argument, true)?);
+                lit(&mut out, ")");
+            }
+            // A mutant's `--` for the author's `++`, around the author's
+            // operand.
+            AstKind::UpdateExpression(update) => {
+                lit(&mut out, "(");
+                if update.prefix {
+                    lit(&mut out, update.operator.as_str());
+                }
+                out.extend(self.emit(self.node_of(update.argument.address())?)?);
+                if !update.prefix {
+                    lit(&mut out, update.operator.as_str());
+                }
                 lit(&mut out, ")");
             }
             AstKind::ParenthesizedExpression(parenthesized) => {
@@ -1411,6 +1485,10 @@ impl<'a> Printer<'a, '_> {
                     printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
                 )
             }
+            AstKind::ChainExpression(node) => format!(
+                "({})",
+                printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
+            ),
             AstKind::NumericLiteral(node) => {
                 printed(|p| node.print_expr(p, Precedence::Lowest, ctx))
             }
@@ -1563,7 +1641,7 @@ pub(crate) fn reconcile(
     if (span.end as usize) < source.len() {
         pieces.push(Piece::Source(span.end, source.len() as u32));
     }
-    let mut pieces = merge(pieces);
+    let mut pieces = off_the_line_start(merge(pieces), source, program);
     // A statement of Supercov's that would begin a line begins one column in:
     // the space before it carries the mapping a tool needs to tell where it
     // starts (see `identity_map`).
@@ -1592,15 +1670,64 @@ pub(crate) fn reconcile(
     for piece in &pieces {
         match piece {
             Piece::Source(start, end) => code.push_str(&source[*start as usize..*end as usize]),
-            Piece::Inserted(text) | Piece::Statement(text) => {
-                if text.contains('\n') {
-                    return Err(Unsupported("an insertion spanning lines".into()));
-                }
-                code.push_str(text);
-            }
+            // Supercov's text is on one line, but where it copies text of the
+            // author's that spans lines (a mutant's copy of a template).
+            Piece::Inserted(text) | Piece::Statement(text) => code.push_str(text),
         }
     }
     Ok(Reconciled { code, pieces })
+}
+
+/// A space before each top-level function or class declaration that starts a
+/// line. Node's own coverage looks up a range that starts a line on the line
+/// before half the time (its search over the map meets the end of the line
+/// before and the start of this one at one column, and the file's length
+/// decides which it takes): a top-level function was reported a line early,
+/// or lost its range and a branch with it. Only such a declaration starts a
+/// range at a line's first column; one column in, the declaration's own
+/// mapping is the only one there.
+fn off_the_line_start(pieces: Vec<Piece>, source: &str, program: &Program<'_>) -> Vec<Piece> {
+    let mut starts = Vec::new();
+    let mut after_signature = false;
+    for statement in &program.body {
+        let declares = match statement {
+            Statement::FunctionDeclaration(function) => !function.declare,
+            Statement::ClassDeclaration(class) => !class.declare,
+            _ => false,
+        };
+        let start = statement.span().start;
+        // An overload signature and its implementation stay together.
+        if declares
+            && !after_signature
+            && start > 0
+            && source.as_bytes()[start as usize - 1] == b'\n'
+        {
+            starts.push(start);
+        }
+        after_signature = matches!(statement, Statement::FunctionDeclaration(function) if function.body.is_none());
+    }
+    if starts.is_empty() {
+        return pieces;
+    }
+    let mut spaced = Vec::with_capacity(pieces.len() + starts.len() * 2);
+    for piece in pieces {
+        let Piece::Source(mut from, end) = piece else {
+            spaced.push(piece);
+            continue;
+        };
+        let inside: Vec<u32> = starts
+            .iter()
+            .copied()
+            .filter(|start| from < *start && *start < end)
+            .collect();
+        for start in inside {
+            spaced.push(Piece::Source(from, start));
+            spaced.push(Piece::Inserted(" ".into()));
+            from = start;
+        }
+        spaced.push(Piece::Source(from, end));
+    }
+    spaced
 }
 
 /// Supercov's `{` followed by a space where text follows it: V8 begins a
@@ -1609,17 +1736,149 @@ pub(crate) fn reconcile(
 /// statement's own start stays unmapped where a tool composes this map with
 /// its own (see `open_statement`).
 fn spaced_blocks(text: &str) -> String {
+    let units: Vec<char> = text.chars().collect();
     let mut spaced = String::with_capacity(text.len() + 4);
-    let mut units = text.chars().peekable();
-    while let Some(unit) = units.next() {
-        spaced.push(unit);
-        if unit == '{'
-            && units
-                .peek()
-                .is_some_and(|next| !next.is_whitespace() && *next != '}')
-        {
-            spaced.push(' ');
+    // Braces opened in code, and whether each opened a template's `${`.
+    let mut braces: Vec<bool> = Vec::new();
+    // The last character of code that was not whitespace: a `/` after an
+    // operand divides, anywhere else it opens a regular expression.
+    let mut previous: Option<char> = None;
+    let mut word = String::new();
+    let mut at = 0;
+    // Copies a string, template text or regular expression as it is, from
+    // `at` (its opening character) through its closing one.
+    let quoted = |at: &mut usize, spaced: &mut String, close: char| {
+        let mut class = false;
+        spaced.push(units[*at]);
+        *at += 1;
+        while *at < units.len() {
+            let unit = units[*at];
+            spaced.push(unit);
+            *at += 1;
+            if unit == '\\' && *at < units.len() {
+                spaced.push(units[*at]);
+                *at += 1;
+            } else if close == '/' && unit == '[' {
+                class = true;
+            } else if close == '/' && unit == ']' {
+                class = false;
+            } else if unit == close && !class {
+                return;
+            }
         }
+    };
+    // Template text from `at` (just past its backtick or `}`) to its end or
+    // its next `${`, whose brace is pushed.
+    let template = |at: &mut usize, spaced: &mut String, braces: &mut Vec<bool>| {
+        while *at < units.len() {
+            let unit = units[*at];
+            spaced.push(unit);
+            *at += 1;
+            if unit == '\\' && *at < units.len() {
+                spaced.push(units[*at]);
+                *at += 1;
+            } else if unit == '`' {
+                return;
+            } else if unit == '$' && units.get(*at) == Some(&'{') {
+                spaced.push('{');
+                *at += 1;
+                braces.push(true);
+                return;
+            }
+        }
+    };
+    while at < units.len() {
+        let unit = units[at];
+        let is_word = unit.is_alphanumeric() || unit == '_' || unit == '$';
+        // A regular expression may follow these words, not a division.
+        let after_keyword = matches!(
+            word.as_str(),
+            "return"
+                | "typeof"
+                | "case"
+                | "void"
+                | "delete"
+                | "in"
+                | "of"
+                | "new"
+                | "instanceof"
+                | "do"
+                | "else"
+                | "throw"
+                | "yield"
+                | "await"
+        );
+        if !is_word && !unit.is_whitespace() {
+            word.clear();
+        }
+        match unit {
+            '\'' | '"' => {
+                quoted(&mut at, &mut spaced, unit);
+                previous = Some(unit);
+                continue;
+            }
+            '`' => {
+                spaced.push(unit);
+                at += 1;
+                template(&mut at, &mut spaced, &mut braces);
+                previous = Some('`');
+                continue;
+            }
+            '/' if !previous.is_some_and(|before| {
+                before.is_alphanumeric()
+                    || matches!(before, '_' | '$' | ')' | ']' | '}' | '\'' | '"' | '`')
+            }) || after_keyword =>
+            {
+                quoted(&mut at, &mut spaced, '/');
+                while at < units.len() && units[at].is_alphabetic() {
+                    spaced.push(units[at]);
+                    at += 1;
+                }
+                previous = Some('/');
+                word.clear();
+                continue;
+            }
+            '{' => {
+                spaced.push(unit);
+                at += 1;
+                braces.push(false);
+                if units
+                    .get(at)
+                    .is_some_and(|next| !next.is_whitespace() && *next != '}')
+                {
+                    spaced.push(' ');
+                }
+                previous = Some('{');
+                continue;
+            }
+            '}' => {
+                spaced.push(unit);
+                at += 1;
+                if braces.pop() == Some(true) {
+                    template(&mut at, &mut spaced, &mut braces);
+                    previous = Some('`');
+                } else {
+                    previous = Some('}');
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if is_word {
+            let joined = at > 0
+                && (units[at - 1].is_alphanumeric()
+                    || units[at - 1] == '_'
+                    || units[at - 1] == '$');
+            if !joined {
+                word.clear();
+            }
+            word.push(unit);
+        }
+        if !unit.is_whitespace() {
+            previous = Some(unit);
+        }
+        spaced.push(unit);
+        at += 1;
     }
     spaced
 }
@@ -1672,6 +1931,7 @@ pub(crate) fn normalized(text: &str, source_type: SourceType) -> Option<String> 
         ast: oxc_ast::AstBuilder::new(&allocator),
     }
     .visit_program(&mut parsed.program);
+    LayoutFlagsCleared.visit_program(&mut parsed.program);
     Some(printed(|p| {
         parsed.program.print(p, Context::default());
     }))
@@ -1700,6 +1960,31 @@ impl<'a> VisitMut<'a> for InfinityAsNumber<'a> {
             return;
         }
         walk_mut::walk_expression(self, expression);
+    }
+}
+
+/// A function's parentheses as written: oxc keeps whether one was
+/// parenthesized (`pife`) and prints it so; the copy has the author's
+/// parentheses, a function the transformers made has none. Layout, not the
+/// program.
+pub(crate) struct LayoutFlagsCleared;
+
+impl<'a> VisitMut<'a> for LayoutFlagsCleared {
+    fn visit_arrow_function_expression(
+        &mut self,
+        arrow: &mut oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
+        arrow.pife = false;
+        walk_mut::walk_arrow_function_expression(self, arrow);
+    }
+
+    fn visit_function(
+        &mut self,
+        function: &mut oxc_ast::ast::Function<'a>,
+        flags: oxc_syntax::scope::ScopeFlags,
+    ) {
+        function.pife = false;
+        walk_mut::walk_function(self, function, flags);
     }
 }
 
@@ -1790,7 +2075,12 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                         }
                     }
                     previous_word = word;
-                    column += unit.len_utf16() as u32;
+                    if *unit == '\n' {
+                        line += 1;
+                        column = 0;
+                    } else {
+                        column += unit.len_utf16() as u32;
+                    }
                 }
             }
             Piece::Statement(text) => {
@@ -1818,7 +2108,12 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                         tokens.push(supercovs_token(line, column, unit, last));
                     }
                     previous_word = word;
-                    column += unit.len_utf16() as u32;
+                    if unit == '\n' {
+                        line += 1;
+                        column = 0;
+                    } else {
+                        column += unit.len_utf16() as u32;
+                    }
                 }
             }
             Piece::Source(start, end) => {
@@ -2044,6 +2339,27 @@ mod tests {
         );
     }
 
+    /// Only a brace of code gets its space: text inside a string, a template
+    /// or a regular expression is the program's, left as it is.
+    #[test]
+    fn only_a_brace_of_code_is_spaced() {
+        for (text, spaced) in [
+            ("{a()}", "{ a()}"),
+            ("{}", "{}"),
+            ("if(x){y()}", "if(x){ y()}"),
+            (r"/\p{L}+/u.test(s)", r"/\p{L}+/u.test(s)"),
+            (r"x=/[{]/;{y()}", r"x=/[{]/;{ y()}"),
+            (r"return /a{2}/", r"return /a{2}/"),
+            ("a/b;{c()}", "a/b;{ c()}"),
+            ("a=`x{y}${z}{w}`;{v()}", "a=`x{y}${z}{w}`;{ v()}"),
+            ("a=`${{b:1}}`", "a=`${{ b:1}}`"),
+            ("s='{x}';t=\"{y}\";{z()}", "s='{x}';t=\"{y}\";{ z()}"),
+            (r"s='\'{';{z()}", r"s='\'{';{ z()}"),
+        ] {
+            assert_eq!(spaced_blocks(text), spaced, "{text}");
+        }
+    }
+
     /// Statements stay apart: each begins with its own unmapped token.
     #[test]
     fn adjacent_pieces_of_one_kind_merge() {
@@ -2064,6 +2380,34 @@ mod tests {
                 Piece::Statement("x;".into()),
                 Piece::Statement("y;".into()),
             ]
+        );
+    }
+
+    /// A top-level function or class that starts a line starts one column in;
+    /// an implementation after its overload signature stays beside it, and a
+    /// declaration that only declares is left where it is.
+    #[test]
+    fn a_top_level_declaration_starts_off_its_line_start() {
+        let source = "a();\nfunction f() {}\nclass C {}\nfunction g(): void;\nfunction g() {}\ndeclare function h(): void;\nconst x = 1;\n";
+        let allocator = Allocator::default();
+        let program = oxc_parser::Parser::new(&allocator, source, SourceType::ts())
+            .parse()
+            .program;
+        let originals = record_original(&program);
+        let reconciled = reconcile(&program, source, &originals).unwrap();
+        assert_eq!(
+            reconciled.code,
+            "a();\n function f() {}\n class C {}\n function g(): void;\nfunction g() {}\ndeclare function h(): void;\nconst x = 1;\n"
+        );
+        // A declaration that opens the file has no line before it.
+        let source = "function f() {}\n";
+        let program = oxc_parser::Parser::new(&allocator, source, SourceType::mjs())
+            .parse()
+            .program;
+        let originals = record_original(&program);
+        assert_eq!(
+            reconcile(&program, source, &originals).unwrap().code,
+            source
         );
     }
 
