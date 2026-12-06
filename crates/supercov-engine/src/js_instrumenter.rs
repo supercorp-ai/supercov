@@ -685,8 +685,7 @@ fn generate_output(
         Ok(reconciled) => {
             record_reconcile_outcome(report.as_deref(), file, None);
             let map = crate::js_reconcile::identity_map(source, &reconciled.pieces, file);
-            let map = serde_json::from_str(&map.to_json_string()).expect("a source map serializes");
-            Ok((reconciled.code, Some(map)))
+            Ok((reconciled.code, Some(source_map_value(&map))))
         }
         Err(crate::js_reconcile::Unsupported(reason)) => {
             record_reconcile_outcome(report.as_deref(), file, Some(&reason));
@@ -695,6 +694,47 @@ fn generate_output(
             )))
         }
     }
+}
+
+/// A source map as the JSON its own serializer writes, built as a value:
+/// the same fields in the same order, without writing the source's text into
+/// a string and reading it back.
+fn source_map_value(map: &oxc_sourcemap::SourceMap) -> serde_json::Value {
+    let json = map.to_json();
+    let strings = |items: Vec<String>| {
+        serde_json::Value::Array(items.into_iter().map(serde_json::Value::String).collect())
+    };
+    let mut value = serde_json::Map::new();
+    value.insert("version".into(), serde_json::Value::from(3u64));
+    if let Some(file) = json.file {
+        value.insert("file".into(), file.into());
+    }
+    if let Some(root) = json.source_root {
+        value.insert("sourceRoot".into(), root.into());
+    }
+    value.insert("names".into(), strings(json.names));
+    value.insert("sources".into(), strings(json.sources));
+    if let Some(contents) = json.sources_content {
+        value.insert(
+            "sourcesContent".into(),
+            serde_json::Value::Array(
+                contents
+                    .into_iter()
+                    .map(|content| {
+                        content.map_or(serde_json::Value::Null, serde_json::Value::String)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(ignored) = json.x_google_ignore_list {
+        value.insert("x_google_ignoreList".into(), ignored.into());
+    }
+    value.insert("mappings".into(), json.mappings.into());
+    if let Some(debug_id) = json.debug_id {
+        value.insert("debugId".into(), debug_id.into());
+    }
+    serde_json::Value::Object(value)
 }
 
 /// One line per instrumented file, where `SUPERCOV_RECONCILE_REPORT_FILE`
@@ -12166,6 +12206,23 @@ pub(crate) mod tests {
                 serde_json::to_string(&first).unwrap()
             );
         }
+    }
+
+    /// The map as a value is the map its own serializer writes, read back:
+    /// every field, in order, the source's text with what JSON escapes.
+    #[test]
+    fn a_source_map_value_is_the_map_its_serializer_writes() {
+        let source = "const s = \"a\\\"b\";\n\tlet t = `é ${s}`; // \u{2028}</script>\n";
+        let pieces = vec![
+            crate::js_reconcile::Piece::Source(0, 10),
+            crate::js_reconcile::Piece::Inserted("(0,".into()),
+            crate::js_reconcile::Piece::Source(10, source.len() as u32),
+        ];
+        let map = crate::js_reconcile::identity_map(source, &pieces, "dir/\"quoted\".js");
+        let written: serde_json::Value = serde_json::from_str(&map.to_json_string()).unwrap();
+        let value = source_map_value(&map);
+        assert_eq!(value, written);
+        assert_eq!(value.to_string(), written.to_string());
     }
 
     /// The copy as written, parsed and printed again by the code generator:
