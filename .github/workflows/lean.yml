@@ -125,10 +125,20 @@ jobs:
         working-directory: lean
         run: |
           start=$(date +%s)
-          sudo -E env PATH="$PATH" HOME="$HOME" systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 --uid=$(id -u) --gid=$(id -g) lake build SgTheorems
+          # the support first, then each theorem file on its own, one thread, under a memory cap
+          # (files in parallel, and theorems in parallel within a file, outgrow the runner)
+          lake build SgTheorems.Harness
           echo "### supergateway theorems" >> "$GITHUB_STEP_SUMMARY"
-          echo "- \`lake build SgTheorems\`: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
+          fail=0
+          for f in SgTheorems/T_*.lean; do
+            m="SgTheorems.$(basename "$f" .lean)"; t0=$(date +%s)
+            if sudo -E env PATH="$PATH" HOME="$HOME" LEAN_NUM_THREADS=1 systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 --uid=$(id -u) --gid=$(id -g) lake build "$m" > "$RUNNER_TEMP/build.txt" 2>&1
+            then r=ok; else r=FAILED; fail=1; tail -20 "$RUNNER_TEMP/build.txt"; fi
+            echo "- $m ($(grep -c '^theorem' "$f") theorems): $r, $(( $(date +%s) - t0 )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          echo "- all theorem files: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
           grep -c "^theorem" SgTheorems/T_*.lean | awk -F: '{n+=$2} END {print "- theorems: " n}' >> "$GITHUB_STEP_SUMMARY"
+          exit $fail
 
   # Each passing pure test's theorem checked four ways (SgTheorems/Speed.lean), in shards: one
   # kernel at a time per runner, each under a memory cap (parallel kernels shut the runner down).
