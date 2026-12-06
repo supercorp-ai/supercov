@@ -665,9 +665,11 @@ def construct (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
 def ownCells (tdz : Array Bool) : JS (Array Val) :=
   tdz.mapM fun t => if t then cellNewTDZ else cellNew .undef
 
-/-- A module run on its own: imports are untranslated values named `<specifier>#<local>`. -/
-def standaloneCells (tdz : Array Bool) (imports : Array String) : JS (Array Val) := do
-  return (← ownCells tdz) ++ (← imports.mapM fun n => cellNew (.ext n))
+/-- A module run on its own: imports are untranslated values named `<specifier>#<local>`, or what
+`extVal` makes of the name (the platform's value of `node:path#sep`). -/
+def standaloneCells (tdz : Array Bool) (imports : Array String)
+    (extVal : String → Val := Val.ext) : JS (Array Val) := do
+  return (← ownCells tdz) ++ (← imports.mapM fun n => cellNew (extVal n))
 
 /-- A module namespace object: each export a getter reading the exporter's cell (live). -/
 def newNamespace (entries : Array (String × Val)) : JS Val := do
@@ -685,10 +687,11 @@ inductive Bound where
 
 /-- Create the environments of module `mi` and the modules it requests, transitively, that do
 not have one yet: own cells, namespace objects, import slots bound to the exporters' cells
-(`Heap.modules`, one entry per module, empty until linked). Returns the modules linked now. -/
+(`Heap.modules`, one entry per module, empty until linked), untranslated imports to `extVal name`.
+Returns the modules linked now. -/
 def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
-    (namespaces : Array (Array (String × Bound))) (requests : Array (Array Nat)) (mi : Nat) :
-    JS (Array Nat) := do
+    (namespaces : Array (Array (String × Bound))) (requests : Array (Array Nat)) (mi : Nat)
+    (extVal : String → Val := Val.ext) : JS (Array Nat) := do
   let n := tdzs.size
   let h ← get
   let mods := if h.modules.size == n then h.modules else Array.replicate n #[]
@@ -721,7 +724,7 @@ def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
         let m := mods[k]?.getD #[]
         let own := tdzs[k]?.getD #[]
         if s < own.size then return m[s]?.getD .undef else return m.back?.getD .undef
-    | .ext name => cellNew (.ext name)
+    | .ext name => cellNew (extVal name)
   for k in fresh do
     let es ← ((namespaces[k]?).getD #[]).mapM fun (nm, b) => do return (nm, ← bound b)
     cellSet (nss[k]?.getD .undef) (← newNamespace es)
