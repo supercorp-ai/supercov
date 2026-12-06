@@ -8063,9 +8063,10 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
         self.edits.close(span.start, span.end, ")");
     }
 
-    /// `(T = 1, ` and `)` around whatever holds a private field's object:
-    /// the optional member's helper there (`q?.#p`) included.
-    fn record_reached_object(&mut self, frame: &str, span: Span) {
+    /// `(T = 1, ` and `)` around whatever holds the text at `span`: the
+    /// optional member's helper around a private field's object (`q?.#p`),
+    /// or an inner optional call's own wrapper (`(a?.b?.())?.()`), included.
+    fn record_reached_slot(&mut self, frame: &str, span: Span) {
         self.edits
             .wrap(span.start, span.end, &format!("(({frame}=1),"), ")", true);
     }
@@ -8091,7 +8092,7 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
             }
             Expression::StaticMemberExpression(member) => static_member(&mut self.edits, member),
             Expression::PrivateFieldExpression(member) => {
-                self.record_reached_object(frame, member.object.span());
+                self.record_reached_slot(frame, member.object.span());
             }
             Expression::ChainExpression(chain) => match &chain.expression {
                 ChainElement::ComputedMemberExpression(member) => {
@@ -8101,10 +8102,10 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
                     static_member(&mut self.edits, member);
                 }
                 ChainElement::PrivateFieldExpression(member) => {
-                    self.record_reached_object(frame, member.object.span());
+                    self.record_reached_slot(frame, member.object.span());
                 }
                 ChainElement::CallExpression(_) | ChainElement::TSNonNullExpression(_) => {
-                    self.record_reached(frame, chain.span);
+                    self.record_reached_slot(frame, chain.span);
                 }
             },
             Expression::ParenthesizedExpression(wrapped) => {
@@ -8356,23 +8357,32 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
         site: &OptionalCallSiteRuntime,
     ) {
         let frame = &site.frame;
-        let marker = format!("...({frame}=2,{}.none)", self.probe_file_v2);
         let opened = format!(
-            "{}[({frame}=1,`{}`)]{}({marker}",
+            "{}[({frame}=1,`{}`)]{}(",
             if member.optional { "?." } else { "" },
             member.property.name,
             if call.optional { "?." } else { "" },
         );
-        let mut from = member.object.span().end;
-        let mut text = opened;
+        // The marker first in the arguments, where an outer call whose
+        // callee this call is puts its own before it (`a?.b?.()?.()`).
+        let start = Self::arguments_start(call);
+        self.edits.replace(member.object.span().end, start, &opened);
+        self.markers.open(
+            start,
+            &format!(
+                "...({frame}=2,{}.none){}",
+                self.probe_file_v2,
+                if call.arguments.is_empty() { "" } else { "," }
+            ),
+        );
+        let mut from = start;
         for argument in &call.arguments {
-            text.push(',');
-            self.edits.replace(from, argument.span().start, &text);
+            if from != start {
+                self.edits.replace(from, argument.span().start, ",");
+            }
             from = argument.span().end;
-            text = String::new();
         }
-        text.push(')');
-        self.edits.replace(from, call.span.end, &text);
+        self.edits.replace(from, call.span.end, ")");
     }
 
     /// `...(T = value, file.none)`: runs only when the call goes ahead, before
@@ -15111,6 +15121,27 @@ pub(crate) mod tests {
             "{}",
             output.code
         );
+    }
+
+    /// An optional call whose callee is another call (`a?.b?.()?.()`),
+    /// parenthesized, asserted or reprinted, or reached through a private
+    /// field the optional member already wraps: each lays out the program
+    /// the transformers built.
+    #[test]
+    fn an_optional_call_on_a_call_or_a_private_field_is_laid_out() {
+        let source = concat!(
+            "class K { #p: any; #hook: any; m(q: K | undefined) { return [(q?.#p)?.(), q?.#p?.(), q!.#p?.(), (q!.#p)?.(), this.#hook?.(), (q?.#p)()]; } }\n",
+            "f = box?.make?.()?.();\n",
+            "f = (box?.make?.())?.();\n",
+            "f = (box?.make!?.())?.();\n",
+            "f = (box?.make?.()!)?.();\n",
+            "f = a.b?.(x, y)?.();\n",
+            "f = a?.b(x, y, )?.(z);\n",
+            "f = a?.b( x , /*c*/ y, )?.();\n",
+            "f = a.b?.(x)?.(y);\n",
+        );
+        let (output, _) = copied(source, "src/calls.ts");
+        assert!(output.code.contains("__scOCE"), "{}", output.code);
     }
 
     /// A decision too wide for the encoding keeps the call-based form, laid
