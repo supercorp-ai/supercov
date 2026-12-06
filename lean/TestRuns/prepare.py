@@ -141,6 +141,27 @@ MOCK_BARE = re.compile(r'''mock\.module\(\s*['"]([^'"]+)['"]''')
 MOCK_URL = re.compile(r'''new URL\(\s*['"]([^'"]+)['"]\s*,\s*import\.meta\.url\s*\)\.href''')
 
 
+# A string naming a script of the project (`'child.mjs'`, `'dist/index.js'`): what a spawned
+# `node <script>` runs, a fresh instance of the program (its source `src/<name>.ts` for `dist/`).
+SCRIPT = re.compile(r'''['"`]((?:\./)?[\w@][\w./@-]*\.(?:mjs|js|ts))['"`]''')
+
+
+def scripts(f, src):
+    out = []
+    if 'node_modules/' in f:
+        return out
+    for m in SCRIPT.finditer(src):
+        p = os.path.normpath(m.group(1))
+        cands = [p, os.path.normpath(os.path.join(os.path.dirname(f), p))]
+        if p.startswith('dist/') and p.endswith('.js'):
+            cands.append('src/' + p[5:-3] + '.ts')
+        for c in cands:
+            if not c.startswith('..') and 'node_modules' not in c and os.path.isfile(os.path.join(root, c)) and c != f:
+                out.append(c)
+                break
+    return out
+
+
 def closure(skip):
     seen, todo = set(), [test]
     while todo:
@@ -149,6 +170,7 @@ def closure(skip):
             continue
         seen.add(f)
         src = open(os.path.join(root, f)).read()
+        todo.extend(c for c in scripts(f, src) if c.endswith(('.ts', '.mjs', '.js')))
         for m in IMPORT.finditer(src):
             spec = next(g for g in m.groups() if g)
             if spec.startswith('.'):

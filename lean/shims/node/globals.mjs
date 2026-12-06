@@ -9,8 +9,10 @@ import { Readable, Writable } from './stream.mjs'
 // The virtual clock starts at a fixed instant.
 const epoch = 1767225600000
 
-class Process extends EventEmitter {
-  constructor() {
+// The test process's `process`, or (with `child`) a spawned child's: a fresh instance of the
+// program runs with it as its `process`, its output going to the child's pipes.
+export class Process extends EventEmitter {
+  constructor(child) {
     super()
     this.argv = ['node', 'test']
     this.execArgv = []
@@ -20,6 +22,7 @@ class Process extends EventEmitter {
     this.platform = env('platform')
     this.pid = 4242
     this.ppid = 4241
+    this._child = child === undefined ? null : child
     this.versions = { node: '24.0.0' }
     this.version = 'v24.0.0'
     this.arch = 'arm64'
@@ -41,6 +44,22 @@ class Process extends EventEmitter {
     this.stdin = new Readable()
     this.stdin.isTTY = false
     this.stdin.fd = 0
+    if (child !== undefined) {
+      this.argv = child.argv
+      this.execPath = child.argv[0]
+      this.env = child.env
+      this.pid = child.pid
+      this.ppid = 4242
+      for (const name of ['stdout', 'stderr']) {
+        const w = child[name]
+        w.isTTY = false
+        w.fd = name === 'stdout' ? 1 : 2
+        this[name] = w
+      }
+      this.stdin = child.stdin
+      this.stdin.isTTY = false
+      this.stdin.fd = 0
+    }
   }
   emitWarning(warning, type) {
     const text = typeof warning === 'string' ? warning : warning.message
@@ -71,6 +90,13 @@ class Process extends EventEmitter {
     throw error
   }
   exit(code) {
+    if (this._child !== null) {
+      // A child's exit: the parent sees it; code that runs after it in the same turn still runs
+      // in the model (Node stops at once).
+      const status = code === undefined ? (this.exitCode === undefined ? 0 : this.exitCode) : code
+      this._child.exit(status)
+      return
+    }
     const error = new Error('process.exit(' + String(code) + ') in a program run in Lean')
     error.code = 'ERR_PROCESS_EXIT'
     throw error

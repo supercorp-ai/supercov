@@ -4251,6 +4251,8 @@ pub fn link_program_aliased(
         "open JsLean\n\nset_option maxRecDepth 8192\n\nnamespace {ns}\n"
     );
     // The dispatch over all modules, by program-wide function id.
+    // A module every instance shares: the platform shims (the OS and runtime of each process).
+    let shared = |m: &LinkInput| m.path.starts_with("__shims/");
     fn tree(out: &mut String, mods: &[LinkInput], bases: &[usize], ids: &[usize], ind: &str) {
         match ids {
             [] => {
@@ -4258,15 +4260,23 @@ pub fn link_program_aliased(
             }
             [k] => {
                 let b = bases[*k];
-                let _ = writeln!(
-                    out,
-                    "{ind}{}.dispatchL ⟨progDispatch fuel, mods[{k}]!, {b}⟩ (gfid - {b}) this cap args",
-                    mods[*k].module
-                );
+                if mods[*k].path.starts_with("__shims/") {
+                    let _ = writeln!(
+                        out,
+                        "{ind}{}.dispatchL ⟨progDispatch fuel, mods[{k}]!, {b}⟩ (g - {b}) this cap args",
+                        mods[*k].module
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{ind}do\n{ind}  modify fun h => {{ h with inst := inst }}\n{ind}  {}.dispatchL ⟨progDispatch fuel, mods[inst * moduleCount + {k}]!, inst * progSize + {b}⟩ (g - {b}) this cap args",
+                        mods[*k].module
+                    );
+                }
             }
             _ => {
                 let mid = ids.len() / 2;
-                let _ = writeln!(out, "{ind}if gfid < {} then", bases[ids[mid]]);
+                let _ = writeln!(out, "{ind}if g < {} then", bases[ids[mid]]);
                 tree(out, mods, bases, &ids[..mid], &format!("{ind}  "));
                 let _ = writeln!(out, "{ind}else");
                 tree(out, mods, bases, &ids[mid..], &format!("{ind}  "));
@@ -4278,12 +4288,24 @@ pub fn link_program_aliased(
         .collect();
     let _ = writeln!(
         out,
-        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes). -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    let mods := (← get).modules\n    let outer := (← get).running\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (do"
+        "/-- The program's function count: instance `i`'s functions have ids `i * progSize + g`. -/\ndef progSize : Nat := {}\n\n/-- The program's module count: instance `i`'s copy of module `k` is `i * moduleCount + k`. -/\ndef moduleCount : Nat := {}\n\n/-- Per module: whether every instance shares it (the platform shims). -/\ndef shared : Array Bool := #[{}]\n",
+        next,
+        mods.len(),
+        mods.iter()
+            .map(|m| if shared(m) { "true" } else { "false" })
+            .collect::<Vec<_>>()
+            .join(", ")
     );
-    tree(&mut out, mods, &bases, &with_fns, "      ");
+    // The dispatch is emitted after the definitions it uses (instantiation, for `spawn`).
+    let mut pd = String::new();
     let _ = writeln!(
-        out,
-        "      ) fun e => do\n        -- A JavaScript throw may be caught outside: the caller runs again.\n        if e matches .throw _ then modify fun h => {{ h with running := outer }}\n        throw e\n    modify fun h => {{ h with running := outer }}\n    return r"
+        pd,
+        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes), and its\ninstance in `Heap.inst` (a shared module's function keeps the caller's). `spawnFid` starts a\nfresh instance (`spawnD`). -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    if gfid == spawnFid then return ← spawnD (progDispatch fuel) args\n    let mods := (← get).modules\n    let outer := (← get).running\n    let outerInst := (← get).inst\n    let inst := gfid / progSize\n    let g := gfid % progSize\n    let _ := inst\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (do"
+    );
+    tree(&mut pd, mods, &bases, &with_fns, "      ");
+    let _ = writeln!(
+        pd,
+        "      ) fun e => do\n        -- A JavaScript throw may be caught outside: the caller runs again.\n        if e matches .throw _ then modify fun h => {{ h with running := outer, inst := outerInst }}\n        throw e\n    modify fun h => {{ h with running := outer, inst := outerInst }}\n    return r"
     );
     // Instantiation, as data for `linkModules`: own cells, namespaces, bound imports.
     let mut linked = 0;
@@ -4344,12 +4366,12 @@ pub fn link_program_aliased(
     );
     let _ = writeln!(
         out,
-        "def instantiateOne (fuel : Nat) (mi : Nat) : JS Unit := do\n  let mods := (← get).modules\n  match mi with"
+        "/-- Instantiate module copy `v` (module `v % moduleCount` of instance `v / moduleCount`). -/\ndef instantiateOneD (pd : Dispatch) (v : Nat) : JS Unit := do\n  let mods := (← get).modules\n  let inst := v / moduleCount\n  let _ := inst\n  match v % moduleCount with"
     );
     for (k, m) in mods.iter().enumerate() {
         let _ = writeln!(
             out,
-            "  | {k} => {}.instantiate ⟨progDispatch fuel, mods[{k}]!, {}⟩",
+            "  | {k} => {}.instantiate ⟨pd, mods[v]!, inst * progSize + {}⟩",
             m.module, bases[k]
         );
     }
@@ -4373,18 +4395,48 @@ pub fn link_program_aliased(
     );
     let _ = writeln!(
         out,
-        "def runBody (fuel : Nat) (mi : Nat) : JS Unit := do\n  let mods := (← get).modules\n  match mi with"
+        "def runBodyD (pd : Dispatch) (v : Nat) : JS Unit := do\n  let mods := (← get).modules\n  let inst := v / moduleCount\n  let _ := inst\n  match v % moduleCount with"
     );
     for (k, m) in mods.iter().enumerate() {
         let _ = writeln!(
             out,
-            "  | {k} => {}.body ⟨progDispatch fuel, mods[{k}]!, {}⟩",
+            "  | {k} => {}.body ⟨pd, mods[v]!, inst * progSize + {}⟩",
             m.module, bases[k]
         );
     }
+    let paths: Vec<String> = mods.iter().map(|m| lean_str(&m.path)).collect();
     let _ = writeln!(
         out,
-        "  | _ => unsup \"no such module\"\n\n/-- Link module `mi` and what it imports (those not linked yet: environments, then function\ndeclarations). -/\ndef link (fuel : Nat) (mi : Nat) : JS Unit := do\n  for k in ← linkModules tdzs bindings namespaces requests mi Node.platformValue? do instantiateOne fuel k\n\n/-- Link and evaluate module `mi` with what it imports. -/\ndef evaluate (fuel : Nat) (mi : Nat) : JS Unit := do\n  link fuel mi\n  evaluateModules requests (runBody fuel) mi\n"
+        "  | _ => unsup \"no such module\"\n\ndef paths : Array String := #[{}]\n\ndef moduleIndex (path : String) : Option Nat := paths.findIdx? (· == path)\n",
+        paths.join(", ")
+    );
+    let _ = writeln!(
+        out,
+        r#"/-- Start a fresh instance of the program at the module `args[0]` names (what a spawned child
+process runs): its own copy of every module but the shared platform, `args[1]` as its `process`.
+Returns the instance number. -/
+def spawnD (pd : Dispatch) (args : Array Val) : JS Val := do
+  let path := (← toStr (arg args 0)).toString
+  -- With no `process`: whether the module is in the program.
+  if args.size < 2 then return .bool (moduleIndex path).isSome
+  let some mi := moduleIndex path | unsup s!"spawn of a module not in the program: {{path}}"
+  let n := moduleCount
+  let inst := max 1 (((← get).modules.size + n - 1) / n)
+  let vmap := fun k => if shared[k]?.getD true then k else inst * n + k
+  modify fun h => {{ h with globals := h.globals.push (s!"process@{{inst}}", arg args 1) }}
+  let outer := (← get).inst
+  modify fun h => {{ h with inst := inst }}
+  for v in ← linkModules tdzs bindings namespaces requests (vmap mi) Node.platformValue? vmap do
+    instantiateOneD pd v
+  evaluateModules requests (runBodyD pd) (vmap mi) vmap
+  modify fun h => {{ h with inst := outer }}
+  return .num inst.toFloat
+"#
+    );
+    out.push_str(&pd);
+    let _ = writeln!(
+        out,
+        "\ndef instantiateOne (fuel : Nat) (v : Nat) : JS Unit := instantiateOneD (progDispatch fuel) v\n\ndef runBody (fuel : Nat) (v : Nat) : JS Unit := runBodyD (progDispatch fuel) v\n\n/-- Link module `mi` and what it imports (those not linked yet: environments, then function\ndeclarations). -/\ndef link (fuel : Nat) (mi : Nat) : JS Unit := do\n  for k in ← linkModules tdzs bindings namespaces requests mi Node.platformValue? do instantiateOne fuel k\n\n/-- Link and evaluate module `mi` with what it imports. -/\ndef evaluate (fuel : Nat) (mi : Nat) : JS Unit := do\n  link fuel mi\n  evaluateModules requests (runBody fuel) mi\n"
     );
     let _ = writeln!(
         out,
@@ -4394,8 +4446,6 @@ pub fn link_program_aliased(
         let _ = writeln!(out, "  | {k} => {}.functionValue mod fid", m.module);
     }
     let _ = writeln!(out, "  | _ => unsup \"no such module\"\n");
-    let paths: Vec<String> = mods.iter().map(|m| lean_str(&m.path)).collect();
-    let _ = writeln!(out, "def paths : Array String := #[{}]\n", paths.join(", "));
     let mut tables = vec![];
     for k in 0..mods.len() {
         let t: Vec<String> = lk
@@ -4412,9 +4462,7 @@ pub fn link_program_aliased(
     );
     let _ = writeln!(
         out,
-        r#"def moduleIndex (path : String) : Option Nat := paths.findIdx? (· == path)
-
-/-- The cells of module `mi`'s exports, in `exportTable` order, after evaluating it. -/
+        r#"/-- The cells of module `mi`'s exports, in `exportTable` order, after evaluating it. -/
 def exportCells (fuel : Nat) (mi : Nat) : JS (Array Val) := do
   evaluate fuel mi
   let mods := (← get).modules

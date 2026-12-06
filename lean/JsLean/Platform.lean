@@ -97,6 +97,11 @@ def noGetters : Dispatch := fun _ _ _ _ => unsup "a getter on a platform global"
 def definedGlobal? (path : String) : JS (Option (Val × Val)) := do
   let gs := (← get).globals
   if gs.isEmpty then return none
+  let inst := (← get).inst
+  -- A program instance's own `process` (a spawned child's).
+  let path := if inst > 0 && (path == "process" || path.startsWith "process.") then
+      if gs.any (·.1 == s!"process@{inst}") then s!"process@{inst}" ++ (path.drop 7).toString else path
+    else path
   let parts := path.splitOn "."
   for n in (List.range parts.length).reverse do
     let head := ".".intercalate (parts.take (n + 1))
@@ -355,6 +360,9 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
       let ob ← load a
       store a { ob with enumAccessors := before }
     return o
+  -- A fresh instance of the linked program at a module (a spawned child process runs it):
+  -- `spawn(path, process)`, answered by the program's dispatch.
+  | "lean:prim#spawn" => some do d spawnFid .undef #[] args
   -- CreateDataProperty: an own enumerable data property, even under a name `o[k] = v` would
   -- not create (`__proto__`).
   | "lean:prim#defineData" => some do

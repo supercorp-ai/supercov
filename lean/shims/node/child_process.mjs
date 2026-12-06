@@ -8,7 +8,8 @@
 import { EventEmitter } from './events.mjs'
 import { Readable, Writable } from './stream.mjs'
 import { io } from './_network.mjs'
-import { queueMicrotask as tickLater, outside } from 'lean:prim'
+import { queueMicrotask as tickLater, outside, spawn as spawnProgram } from 'lean:prim'
+import { Process } from './globals.mjs'
 
 let nextPid = 40000
 
@@ -68,6 +69,42 @@ export function mcpStandIn(child) {
 
 const MCP_PEER = /(?:^|[\s/'"])[\w.-]*(?:peer|mcp-server|mcp_server)[\w.-]*\.(?:mjs|cjs|js|ts)\b/
 
+// `node [flags] <script> [args]` where the script is a module of the translated program (or, for
+// `dist/<name>.js`, its source `src/<name>.ts`): a fresh instance of the program runs it, with the
+// child as its process. `undefined`: not such a command.
+function nodeScript(file, args, cwd) {
+  const base = file.split('/').pop()
+  if (base !== 'node' && file !== process.execPath) return undefined
+  let i = 0
+  while (i < args.length && args[i].startsWith('-')) {
+    if (['-e', '--eval', '-p', '--print'].includes(args[i])) return undefined
+    i += ['-r', '--require', '--import', '--loader'].includes(args[i]) ? 2 : 1
+  }
+  if (i >= args.length) return undefined
+  const script = args[i]
+  const root = process.cwd()
+  const abs = script.startsWith('/') ? script : (cwd === undefined ? root : cwd) + '/' + script
+  if (!abs.startsWith(root + '/')) return undefined
+  const rel = abs.slice(root.length + 1).replace(/\/\.\//g, '/')
+  const candidates = [rel]
+  if (rel.startsWith('dist/') && rel.endsWith('.js')) candidates.push('src/' + rel.slice(5, -3) + '.ts')
+  const path = candidates.find((p) => spawnProgram(p))
+  return path === undefined ? undefined : { path, argv: ['node', abs, ...args.slice(i + 1)] }
+}
+
+function programInstance(script) {
+  return (side) => {
+    side.argv = script.argv
+    side.onSignal = (sig) => {
+      const proc = side.process
+      if (proc.listenerCount(sig) > 0) proc.emit(sig, sig)
+      else side.parent._exited(null, sig)
+    }
+    side.process = new Process(side)
+    spawnProgram(script.path, side.process)
+  }
+}
+
 // (test on the command line, program), first match wins.
 export const programs = [[(line) => MCP_PEER.test(line), mcpStandIn]]
 
@@ -92,7 +129,9 @@ class ChildSide {
     })
     this.argv = parent.spawnargs
     this.env = parent._env
+    this.pid = parent.pid
     this.onSignal = null
+    this.process = null
   }
   exit(code) {
     this.parent._exited(code, null)
@@ -121,7 +160,8 @@ export class ChildProcess extends EventEmitter {
     this.spawnargs = [file, ...args]
     this._env = options.env === undefined ? {} : options.env
     const line = this.spawnargs.join(' ')
-    const entry = programs.find(([test]) => test(line))
+    const script = nodeScript(file, args, options.cwd)
+    const entry = script !== undefined ? [null, programInstance(script)] : programs.find(([test]) => test(line))
     if (entry === undefined) outside(`spawn of a command no stand-in models: ${line}`)
     this.pid = nextPid++
     const piped = (i) => {

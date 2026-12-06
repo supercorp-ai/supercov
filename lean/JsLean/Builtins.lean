@@ -927,62 +927,74 @@ inductive Bound where
 /-- Create the environments of module `mi` and the modules it requests, transitively, that do
 not have one yet: own cells, namespace objects, import slots bound to the exporters' cells
 (`Heap.modules`, one entry per module, empty until linked), untranslated imports as `extCell` makes them.
-Returns the modules linked now. -/
+Returns the modules linked now.
+
+Modules are named by virtual index: `vmap k` is the index of module `k` in the instance being
+linked (`id` for the program itself), and virtual index `v` is a copy of module `v % n`. -/
 def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
     (namespaces : Array (Array (String × Bound))) (requests : Array (Array Nat)) (mi : Nat)
-    (value? : String → Option Val := fun _ => none) : JS (Array Nat) := do
+    (value? : String → Option Val := fun _ => none) (vmap : Nat → Nat := id) : JS (Array Nat) := do
   let n := tdzs.size
   let h ← get
-  let mods := if h.modules.size == n then h.modules else Array.replicate n #[]
+  let mods := if h.modules.size ≥ n then h.modules else Array.replicate n #[]
   -- The modules to link: the request closure of `mi`, minus those linked before.
-  let mut seen : Array Bool := Array.replicate n false
+  let mut seen : Array Nat := #[]
   let mut todo := #[mi]
   let mut fresh : Array Nat := #[]
   -- Each module is pushed once per request of it: the walk ends within edges + 1 steps.
   for _ in [0:requests.foldl (fun t r => t + r.size) (n + 1)] do
     match todo.back? with
     | none => break
-    | some k =>
+    | some v =>
       todo := todo.pop
-      if seen[k]?.getD true then continue
-      seen := seen.set! k true
-      if (mods[k]?.getD #[]).isEmpty then fresh := fresh.push k
-      todo := todo ++ (requests[k]?.getD #[])
+      if seen.contains v then continue
+      seen := seen.push v
+      if (mods[v]?.getD #[]).isEmpty then fresh := fresh.push v
+      todo := todo ++ (requests[v % n]?.getD #[]).map vmap
   if fresh.isEmpty then return #[]
-  let mut owns : Array (Array Val) := Array.replicate n #[]
-  let mut nss : Array Val := Array.replicate n .undef
-  for k in fresh do
+  let size := fresh.foldl (fun m v => max m (v + 1)) mods.size
+  let mods := mods ++ Array.replicate (size - mods.size) #[]
+  let mut owns : Array (Array Val) := Array.replicate size #[]
+  let mut nss : Array Val := Array.replicate size .undef
+  for v in fresh do
     tick
-    owns := owns.set! k (← ownCells (tdzs[k]?.getD #[]))
-    nss := nss.set! k (← cellNew .undef)
-  let isFresh (k : Nat) : Bool := fresh.contains k
+    owns := owns.set! v (← ownCells (tdzs[v % n]?.getD #[]))
+    nss := nss.set! v (← cellNew .undef)
+  let isFresh (v : Nat) : Bool := fresh.contains v
   let bound (b : Bound) : JS Val := match b with
     | .cell k s => do
-      if isFresh k then
-        let own := owns[k]?.getD #[]
-        if h : s < own.size then return own[s] else return nss[k]?.getD .undef
+      let v := vmap k
+      if isFresh v then
+        let own := owns[v]?.getD #[]
+        if h : s < own.size then return own[s] else return nss[v]?.getD .undef
       else
-        let m := mods[k]?.getD #[]
+        let m := mods[v]?.getD #[]
         let own := tdzs[k]?.getD #[]
         if s < own.size then return m[s]?.getD .undef else return m.back?.getD .undef
     | .ext name canon => extCell value? name canon
-  for k in fresh do
-    let es ← ((namespaces[k]?).getD #[]).mapM fun (nm, b) => do return (nm, ← bound b)
-    cellSet (nss[k]?.getD .undef) (← newNamespace es)
+  for v in fresh do
+    let es ← ((namespaces[v % n]?).getD #[]).mapM fun (nm, b) => do return (nm, ← bound b)
+    cellSet (nss[v]?.getD .undef) (← newNamespace es)
   let mut mods := mods
-  for k in fresh do
-    mods := mods.set! k ((owns[k]?.getD #[]) ++ (← ((imports[k]?).getD #[]).mapM bound) ++ #[nss[k]?.getD .undef])
+  for v in fresh do
+    mods := mods.set! v ((owns[v]?.getD #[]) ++ (← ((imports[v % n]?).getD #[]).mapM bound) ++ #[nss[v]?.getD .undef])
   modify fun h =>
-    let st := if h.modState.size == n then h.modState else Array.replicate n 0
+    let st := if h.modState.size ≥ size then h.modState else h.modState ++ Array.replicate (size - h.modState.size) 0
     { h with modules := mods, modState := st }
   return fresh
+
+/-- The function id a linked program's dispatch answers by starting a fresh instance of the
+program (`Program.spawnD`: arguments the module path and the instance's `process`). -/
+def spawnFid : Nat := 1152921504606846976
 
 /-- `Heap.running` while module `m`'s top-level code runs: this plus `m`. -/
 def moduleBodyRunning : Nat := 1000000000
 
 /-- Evaluate module `mi` after the modules it requests, depth first in request order, each once;
 a module already being evaluated (a cycle) is skipped, as in ECMA-262 InnerModuleEvaluation. -/
-def evaluateModules (requests : Array (Array Nat)) (run : Nat → JS Unit) (mi : Nat) : JS Unit := do
+def evaluateModules (requests : Array (Array Nat)) (run : Nat → JS Unit) (mi : Nat)
+    (vmap : Nat → Nat := id) : JS Unit := do
+  let n := requests.size
   let state (m : Nat) : JS Nat := do return ((← get).modState[m]?).getD 0
   let setState (m s : Nat) : JS Unit := modify fun h =>
     let st := if h.modState.size ≤ m then h.modState ++ Array.replicate (m + 1 - h.modState.size) 0 else h.modState
@@ -995,7 +1007,7 @@ def evaluateModules (requests : Array (Array Nat)) (run : Nat → JS Unit) (mi :
     match stack.back? with
     | none => break
     | some (m, i) =>
-      let reqs := requests[m]?.getD #[]
+      let reqs := (requests[m % n]?.getD #[]).map vmap
       if h : i < reqs.size then
         stack := stack.set! (stack.size - 1) (m, i + 1)
         let c := reqs[i]

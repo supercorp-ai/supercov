@@ -187,6 +187,10 @@ structure Heap where
   uncaught : Array Val := #[]
   /-- The program-wide id of the translated function running (diagnostics). -/
   running : Nat := 0
+  /-- The program instance running: 0 the program itself, `i > 0` a fresh instance of it that a
+  spawned child process runs (its modules at virtual index `i * moduleCount + k`, its functions at
+  `i * progSize + g`). Shared modules (the platform) keep the caller's. -/
+  inst : Nat := 0
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
