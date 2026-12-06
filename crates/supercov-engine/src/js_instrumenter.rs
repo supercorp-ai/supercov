@@ -12188,6 +12188,26 @@ pub(crate) fn stable_id(source: &str, file: &str, kind: &str, span: Span, suffix
 pub(crate) mod tests {
     use super::*;
 
+    /// One file instrumented again is the same bytes: the copy, its map and
+    /// every point, decision and branch. Runs side by side (the slices of
+    /// one measurement) merge only what they measured alike.
+    #[test]
+    fn a_file_instrumented_twice_is_the_same_bytes() {
+        let source = "import { helper } from './helper.js';\n\
+            export class Cart {\n  #items = [];\n  @logged add(item, count = 1) {\n    if (!item || count < 1) throw new Error('bad');\n    this.#items.push({ item, count });\n    return this;\n  }\n}\n\
+            export const total = (cart, discount) => cart.items?.reduce((sum, { price, count }) => sum + price * count, 0) * (discount ?? 1);\n\
+            export async function* pages(fetcher, size = 10) {\n  for (let page = 0; ; page++) {\n    const rows = await fetcher(page, size);\n    if (rows.length === 0) return;\n    switch (rows[0]?.kind) {\n      case 'a': yield rows; break;\n      default: yield* rows.map((row) => helper(row) || row);\n    }\n  }\n}\n\
+            label: for (const key in globalThis) { if (key === 'x' && typeof key !== 'string') continue label; }\n";
+        let first = instrument_candidate(source, "src/cart.js").unwrap();
+        for _ in 0..4 {
+            let again = instrument_candidate(source, "src/cart.js").unwrap();
+            assert_eq!(
+                serde_json::to_string(&again).unwrap(),
+                serde_json::to_string(&first).unwrap()
+            );
+        }
+    }
+
     /// The map as a value is the map its own serializer writes, read back:
     /// every field, in order, the source's text with what JSON escapes.
     #[test]
