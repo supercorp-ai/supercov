@@ -113,8 +113,11 @@ def numV (f : Float) : Json :=
     .num (JsonNumber.fromInt (if f < 0 then -((-f).toUInt64.toNat : Int) else f.toUInt64.toNat))
   else Json.mkObj [("$", "num"), ("bits", .num (JsonNumber.fromNat f.toBits.toNat))]
 
-/-- Write a value in the capture format (no sharing: shared objects are written in full). -/
-partial def toV (depth : Nat) (v : Val) : JS Json := do
+/-- Write a value in the capture format. Objects seen before are `{"$":"ref","n":k}` (the k-th
+object written), and past `maxNodes` objects the rest is `{"$":"cut"}`, so shared and cyclic
+structures print in linear size. -/
+partial def toVS (depth : Nat) (v : Val) : StateT (Std.HashMap Nat Nat) JS Json := do
+  let maxNodes := 5000
   if depth == 0 then return Json.mkObj [("$", "cut")]
   match v with
   | .undef => return Json.mkObj [("$", "undefined")]
@@ -124,17 +127,21 @@ partial def toV (depth : Nat) (v : Val) : JS Json := do
   | .str s => return .str s.toString
   | .ext n => return Json.mkObj [("$", "ext"), ("name", .str n)]
   | .ref a =>
+    let seen ← get
+    if let some k := seen[a]? then return Json.mkObj [("$", "ref"), ("n", .num k)]
+    if seen.size ≥ maxNodes then return Json.mkObj [("$", "cut")]
+    set (seen.insert a seen.size)
     let o ← load a
     match o.kind with
-    | .array => return .arr (← (arrayElems o).mapM (toV (depth - 1)))
+    | .array => return .arr (← (arrayElems o).mapM (toVS (depth - 1)))
     | .plain => return Json.mkObj [("$", "object"), ("props", .arr (← o.props.mapM fun (k, x) => do
-        return .arr #[.str k.toString, ← toV (depth - 1) x]))]
+        return .arr #[.str k.toString, ← toVS (depth - 1) x]))]
     | .error n =>
       let msg ← getProp v (Str.ofString "message")
-      return Json.mkObj [("$", "error"), ("name", .str n.toString), ("message", ← toV (depth - 1) msg)]
+      return Json.mkObj [("$", "error"), ("name", .str n.toString), ("message", ← toVS (depth - 1) msg)]
     | .map es => return Json.mkObj [("$", "map"), ("entries", .arr (← es.mapM fun (k, x) => do
-        return .arr #[← toV (depth - 1) k, ← toV (depth - 1) x]))]
-    | .set es => return Json.mkObj [("$", "set"), ("items", .arr (← es.mapM (toV (depth - 1))))]
+        return .arr #[← toVS (depth - 1) k, ← toVS (depth - 1) x]))]
+    | .set es => return Json.mkObj [("$", "set"), ("items", .arr (← es.mapM (toVS (depth - 1))))]
     | .regex s f => return Json.mkObj [("$", "regexp"), ("source", .str s), ("flags", .str f)]
     -- Function ids are positions in a translation; they change between revisions.
     | .closure _ _ => return Json.mkObj [("$", "fn")]
@@ -142,6 +149,10 @@ partial def toV (depth : Nat) (v : Val) : JS Json := do
     | .promise _ _ => return Json.mkObj [("$", "promise")]
     | .native n _ => return Json.mkObj [("$", "fn"), ("native", .str n)]
     | .classCtor .. => return Json.mkObj [("$", "fn"), ("class", .bool true)]
+
+def toV (depth : Nat) (v : Val) : JS Json := do
+  let (j, _) ← (toVS depth v).run {}
+  return j
 
 /-! ## Answering untranslated calls from a recording -/
 

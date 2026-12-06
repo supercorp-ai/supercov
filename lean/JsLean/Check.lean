@@ -217,7 +217,7 @@ def runTargetFrom (t : Target) (h0 : Heap) (record : Json) (env : Json := .null)
       | .promise .pending _ => unsup "promise still pending after the job queue"
       | _ => toV 32 r
     | _ => toV 32 r
-  match runWith (replayExt effects env) h0 prog with
+  match runWith (replayExt effects env) { h0 with steps := 2000000 } prog with
   | (.ok v, _) => .ret (normalize v)
   | (.error (.throw v), h) =>
     match runWith noExt h (toV 32 v) with
