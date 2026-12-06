@@ -37,11 +37,51 @@ pub(crate) enum Stage {
     RouteRequestPhase,
     /// A `for await` body's block, around the statement probe's block.
     ResumeLoop,
+    /// A default's value, through the helper that counts it: outside a
+    /// function's own text when the value is a function.
+    DefaultValue,
+    /// The braces of a block Supercov makes of an arrow's expression body or
+    /// of a statement it probes: around every statement any transformer
+    /// puts at the top of that block.
+    Block,
+    /// A switch case's statements at the top of its consequent: placed
+    /// last, so printed first.
+    SwitchEntries,
+    /// The `try` and loop flags' `let`, at the top of their scope.
+    ExtendedTemporaries,
+    /// A `try`'s and a loop's statements at the top of its catch, finally
+    /// or body: placed after the defaults' and the probes there.
+    ExtendedEntries,
+    /// A default's entry statements, at the top of a body or a loop's body
+    /// or after a declaration: placed after the statement and function
+    /// probes there, so printed before them.
+    DefaultEntries,
+    /// The optional-call temporaries' `let`, at the top of their scope:
+    /// placed after the function probe, so printed before it.
+    OptionalCallTemporaries,
     /// A function's entry probe, before its first statement's probes.
     FunctionProbe,
     StatementProbe,
+    /// The block around a `try` or a loop that resets its flag: inside the
+    /// statement's probe.
+    ExtendedWrap,
+    /// The block around a switch that declares its flag.
+    SwitchWrap,
     /// A JSX expression's rendered value.
     RenderedExpression,
+    /// The marker an optional call puts first in the arguments of the call
+    /// that is its callee (`a?.b()?.()`), before that call's own.
+    OptionalCallCalleeMarker,
+    /// The marker an optional call puts first in its own arguments.
+    OptionalCallMarker,
+    /// The chain an optional call is in, through the helper that reads its
+    /// frame: outside the members' helpers at the same place.
+    OptionalCallRoot,
+    /// The object of `a?.b`, through the helper that records whether it
+    /// was nullish.
+    OptionalMember,
+    /// What an optional call's callee position records it reached.
+    OptionalCall,
     /// A relational or equality comparison's operands, read by the
     /// mutants' comparison probe.
     Comparison,
@@ -74,6 +114,9 @@ enum Group {
     OpenStatement,
     /// Supercov's statements of its own.
     Statement,
+    /// A block Supercov puts around the author's statement inside its
+    /// probe, and the statements at its top, in the order recorded.
+    Wrap,
     /// Text that opens around an expression of the author's starting here.
     OpenExpression,
     /// Supercov's text in place of the author's from here to `end`, after
@@ -115,6 +158,7 @@ impl Edit {
             Group::CloseExpression | Group::CloseStatement => {
                 (self.at, self.group, extent, -rank, -sequence)
             }
+            Group::Wrap => (self.at, self.group, 0, rank, sequence),
             _ => (self.at, self.group, extent, rank, sequence),
         }
     }
@@ -176,7 +220,11 @@ impl Edits {
 
     /// Supercov's statement before the author's text that starts at `at`.
     pub(crate) fn statement(&mut self, at: u32, text: String) {
-        self.push(at, Group::Statement, Piece::Statement(text));
+        let group = match self.stage {
+            Stage::ExtendedWrap | Stage::SwitchWrap => Group::Wrap,
+            _ => Group::Statement,
+        };
+        self.push(at, group, Piece::Statement(text));
     }
 
     /// Supercov's statement in pieces, the author's text in it included,
@@ -279,6 +327,47 @@ impl Edits {
     pub(crate) fn replace(&mut self, start: u32, end: u32, text: &str) {
         self.push(start, Group::Replace, Piece::Inserted(text.into()))
             .end = end;
+    }
+
+    /// The groups a stage's text around the author's goes in: a block
+    /// Supercov makes holds the statements at its top; a statement's wrap
+    /// opens inside its probe and closes after its `;`.
+    fn sides(&self) -> (Group, Group) {
+        match self.stage {
+            Stage::Block => (Group::OpenStatement, Group::CloseStatement),
+            Stage::ExtendedWrap | Stage::SwitchWrap => (Group::Wrap, Group::CloseStatement),
+            _ => (Group::OpenExpression, Group::CloseExpression),
+        }
+    }
+
+    /// Supercov's text before the author's text that starts at `at`, around
+    /// it up to where the `close` from `at` ends; with no `close`, before
+    /// whatever else opens there.
+    pub(crate) fn open(&mut self, at: u32, text: &str) {
+        let (open, _) = self.sides();
+        self.push(at, open, Piece::Inserted(text.into())).extent = u32::MAX;
+    }
+
+    /// Supercov's text after the author's text from `start` to `end`,
+    /// closing the latest `open` at `start` that nothing closed yet.
+    pub(crate) fn close(&mut self, start: u32, end: u32, text: &str) {
+        let (open, close) = self.sides();
+        if let Some(opened) = self
+            .items
+            .iter_mut()
+            .rev()
+            .find(|edit| edit.at == start && edit.group == open && edit.extent == u32::MAX)
+        {
+            opened.extent = end;
+        }
+        self.push(end, close, Piece::Inserted(text.into())).extent = start;
+    }
+
+    /// Supercov's statement after the author's statement from `extent` to
+    /// `at`, inside the blocks that close there (a `finally`'s block).
+    pub(crate) fn close_statement_with(&mut self, at: u32, extent: u32, text: String) {
+        self.push(at, Group::CloseStatement, Piece::Statement(text))
+            .extent = extent;
     }
 
     /// The `;` the author's statement ending at `at` leaves out, before
@@ -443,10 +532,7 @@ impl Edits {
 
     /// The items, from the `,` between the first and the second on, and
     /// the `...` of a spread; where the first starts and the last ends.
-    fn items(
-        &mut self,
-        items: impl Iterator<Item = (Span, Option<Span>)>,
-    ) -> Option<(u32, u32)> {
+    fn items(&mut self, items: impl Iterator<Item = (Span, Option<Span>)>) -> Option<(u32, u32)> {
         let mut range: Option<(u32, u32)> = None;
         for (item, spread) in items {
             if let Some((_, end)) = range {
@@ -571,6 +657,25 @@ pub(crate) fn statement_start(statement: &Statement<'_>) -> u32 {
         .map_or(start, |decorator| decorator.span.start.min(start))
 }
 
+/// Where the author's text in a statement starts and ends: its own, or that
+/// of the author's statements in a block of Supercov's around them.
+fn authored_bounds(statement: &Statement<'_>) -> Option<(u32, u32)> {
+    if !is_supercovs(statement.span()) {
+        return Some((statement_start(statement), statement.span().end));
+    }
+    let Statement::BlockStatement(block) = statement else {
+        return None;
+    };
+    let first = block.body.iter().find_map(authored_bounds)?;
+    let last = block
+        .body
+        .iter()
+        .rev()
+        .find_map(authored_bounds)
+        .unwrap_or(first);
+    Some((first.0, last.1))
+}
+
 /// Whether the author's statement leaves out the `;` its grammar ends in.
 pub(crate) fn unterminated(statement: &Statement<'_>, source: &str) -> bool {
     let kind = match statement {
@@ -628,11 +733,12 @@ pub(crate) fn lay_out(
     }
     let body = &program.body;
     let mut header = Edits::new(Stage::Header);
-    let authors = || {
-        body.iter()
-            .filter(|statement| !is_supercovs(statement.span()))
-    };
-    let first = authors().next().map_or(program.span.end, statement_start);
+    // The author's statements, and the blocks of Supercov's around them (a
+    // switch's), by where the author's text in them starts and ends.
+    let authors = || body.iter().filter_map(authored_bounds);
+    let first = authors()
+        .next()
+        .map_or(program.span.end, |(start, _)| start);
     let top = plan.top.map_or(first, |top| top.min(first));
     if plan.header > 0
         && let Some(end) = directives_end(&program.directives, source)
@@ -651,10 +757,14 @@ pub(crate) fn lay_out(
     }
     if plan.trailer {
         let last = body.last().ok_or("no trailer")?;
-        let at = match authors().next_back() {
-            Some(author) => {
-                if unterminated(author, source) {
-                    header.terminate(author.span().end);
+        let at = match body
+            .iter()
+            .rev()
+            .find_map(|statement| authored_bounds(statement).map(|bounds| (statement, bounds)))
+        {
+            Some((author, (_, end))) => {
+                if !is_supercovs(author.span()) && unterminated(author, source) {
+                    header.terminate(end);
                 }
                 // After the program's last text, a comment after its last
                 // statement included.
