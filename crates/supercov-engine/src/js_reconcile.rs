@@ -92,8 +92,47 @@ struct TreeNode<'a> {
     /// one (a compound assignment's target, read again by its probe) makes
     /// the second a copy of the author's text, which is Supercov's.
     original: bool,
-    children: Vec<usize>,
+    /// Where its children are listed in the tree's one list of them.
+    children: Children,
     parent: Option<usize>,
+}
+
+/// A node's children: a run of the tree's list of every node's children, in
+/// the order the walk met them.
+#[derive(Clone, Copy, Default)]
+struct Children {
+    start: u32,
+    len: u32,
+}
+
+impl Children {
+    fn of(self, all: &[usize]) -> &[usize] {
+        &all[self.start as usize..(self.start + self.len) as usize]
+    }
+}
+
+/// Each node's children, listed in one run per parent: counted, then placed
+/// in the order the walk met them.
+fn list_children(nodes: &mut [TreeNode<'_>]) -> Vec<usize> {
+    for index in 0..nodes.len() {
+        if let Some(parent) = nodes[index].parent {
+            nodes[parent].children.len += 1;
+        }
+    }
+    let mut start = 0;
+    for node in nodes.iter_mut() {
+        node.children.start = start;
+        start += node.children.len;
+    }
+    let mut placed = vec![0u32; nodes.len()];
+    let mut all = vec![0; start as usize];
+    for index in 0..nodes.len() {
+        if let Some(parent) = nodes[index].parent {
+            all[(nodes[parent].children.start + placed[parent]) as usize] = index;
+            placed[parent] += 1;
+        }
+    }
+    all
 }
 
 struct TreeBuilder<'a, 'o> {
@@ -112,12 +151,9 @@ impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
             kind,
             span,
             original,
-            children: Vec::new(),
+            children: Children::default(),
             parent: self.stack.last().copied(),
         });
-        if let Some(parent) = self.stack.last() {
-            self.nodes[*parent].children.push(index);
-        }
         self.stack.push(index);
     }
 
@@ -131,7 +167,11 @@ impl<'a> Visit<'a> for TreeBuilder<'a, '_> {
 /// author's own parent is the author's, any other a copy of its text, which is
 /// Supercov's. Of several such, the one holding most of the author's nodes;
 /// without such a parent, the first met.
-fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes) {
+fn keep_one_original_each(
+    nodes: &mut [TreeNode<'_>],
+    children: &[usize],
+    originals: &OriginalNodes,
+) {
     let key = |node: &TreeNode<'_>| (node.kind.ty(), node.span.start, node.span.end);
     // Where each of the author's nodes was first met; only one met again
     // gets a list.
@@ -191,7 +231,7 @@ fn keep_one_original_each(nodes: &mut [TreeNode<'_>], originals: &OriginalNodes)
             let mut pending = vec![index];
             while let Some(at) = pending.pop() {
                 count += usize::from(nodes[at].original);
-                pending.extend(nodes[at].children.iter().copied());
+                pending.extend(nodes[at].children.of(children).iter().copied());
             }
             count
         };
@@ -332,6 +372,8 @@ struct Printer<'a, 'o> {
     source: &'a str,
     originals: &'o OriginalNodes,
     nodes: Vec<TreeNode<'a>>,
+    /// Every node's children, a run for each (see `Children`).
+    children: Vec<usize>,
     by_address: HashMap<Address, usize>,
     /// Per node, where the first of the author's nodes under it starts.
     earliest: Vec<Option<u32>>,
@@ -372,7 +414,13 @@ impl<'a> Printer<'a, '_> {
     /// copy would splice nothing into its text.
     fn is_clean(&self, index: usize, clean: &[bool]) -> bool {
         let node = &self.nodes[index];
-        if !node.original || !node.children.iter().all(|child| clean[*child]) {
+        if !node.original
+            || !node
+                .children
+                .of(&self.children)
+                .iter()
+                .all(|child| clean[*child])
+        {
             return false;
         }
         let key = (node.kind.ty(), node.span.start, node.span.end);
@@ -381,8 +429,8 @@ impl<'a> Printer<'a, '_> {
             .children
             .get(&key)
             .map_or(&[][..], Vec::as_slice);
-        had.len() == node.children.len()
-            && node.children.iter().all(|child| {
+        had.len() == node.children.of(&self.children).len()
+            && node.children.of(&self.children).iter().all(|child| {
                 let child = &self.nodes[*child];
                 had.contains(&(child.kind.ty(), child.span.start, child.span.end))
             })
@@ -402,7 +450,7 @@ impl<'a> Printer<'a, '_> {
     /// The author's nodes nearest under this one, and the range they span.
     fn original_range(&self, index: usize) -> Option<(u32, u32)> {
         let mut range: Option<(u32, u32)> = None;
-        for child in &self.nodes[index].children {
+        for child in self.nodes[index].children.of(&self.children) {
             let found = if self.nodes[*child].original {
                 Some((self.nodes[*child].span.start, self.nodes[*child].span.end))
             } else {
@@ -416,7 +464,7 @@ impl<'a> Printer<'a, '_> {
     }
 
     fn nearest_originals(&self, index: usize, into: &mut HashSet<NodeKey>) {
-        for child in &self.nodes[index].children {
+        for child in self.nodes[index].children.of(&self.children) {
             let node = &self.nodes[*child];
             if node.original {
                 into.insert((node.kind.ty(), node.span.start, node.span.end));
@@ -452,7 +500,7 @@ impl<'a> Printer<'a, '_> {
             }
             // A specifier Supercov renamed (`{ launch }` to `{ launch as
             // __supercovRawlaunch1 }`) is printed as a whole.
-            AstKind::ImportSpecifier(_) => node.children.iter().any(|child| {
+            AstKind::ImportSpecifier(_) => node.children.of(&self.children).iter().any(|child| {
                 !self.nodes[*child].original || self.own_token_changed(*child)
             }),
             AstKind::CallExpression(_) | AstKind::NewExpression(_) | AstKind::ArrayExpression(_) => {
@@ -466,16 +514,16 @@ impl<'a> Printer<'a, '_> {
                     .is_some_and(|children| children.iter().any(|child| !present.contains(child)));
                 removed
                     || node
-                        .children
+                        .children.of(&self.children)
                         .iter()
                         .any(|child| !self.nodes[*child].original && self.original_range(*child).is_none())
             }
             AstKind::ChainExpression(_) => {
-                node.children.iter().any(|child| !self.nodes[*child].original)
+                node.children.of(&self.children).iter().any(|child| !self.nodes[*child].original)
             }
             // A template whose text Supercov changed; an expression in it is
             // spliced in at its own span.
-            AstKind::TemplateLiteral(_) => node.children.iter().any(|child| {
+            AstKind::TemplateLiteral(_) => node.children.of(&self.children).iter().any(|child| {
                 matches!(self.nodes[*child].kind, AstKind::TemplateElement(_)) && !self.nodes[*child].original
             }),
             _ => false,
@@ -483,7 +531,7 @@ impl<'a> Printer<'a, '_> {
         changed
             || self.optional_flag_changed(index)
             || self.own_token_changed(index)
-            || node.children.iter().any(|child| {
+            || node.children.of(&self.children).iter().any(|child| {
                 // Supercov moved an author's node out from under its parent
                 // (a method probe takes the call's arguments with its receiver).
                 !self.nodes[*child].original
@@ -594,7 +642,7 @@ impl<'a> Printer<'a, '_> {
         // Where the last of the author's children before this one ends: a
         // type Supercov gave a binding or a call goes right after it.
         let mut previous_end: Option<u32> = None;
-        for (order, child) in node.children.iter().enumerate() {
+        for (order, child) in node.children.of(&self.children).iter().enumerate() {
             let child_node = &self.nodes[*child];
             // An author's node starts where its first text does: a class's
             // decorators come before `export` (`@decorate export class C`),
@@ -619,7 +667,7 @@ impl<'a> Printer<'a, '_> {
                 // copy of that text is Supercov's, and it goes in as a
                 // statement of its own.
                 self.original_range(*child).filter(|(start, end)| {
-                    !node.children.iter().any(|sibling| {
+                    !node.children.of(&self.children).iter().any(|sibling| {
                         sibling != child
                             && self.nodes[*sibling].original
                             && self.nodes[*sibling].span.start <= *start
@@ -811,6 +859,7 @@ impl<'a> Printer<'a, '_> {
             if edit.start < cursor || edit.end > end {
                 let children = node
                     .children
+                    .of(&self.children)
                     .iter()
                     .map(|child| {
                         format!(
@@ -1708,13 +1757,15 @@ pub(crate) fn reconcile(
         stack: Vec::new(),
     };
     builder.visit_program(program);
-    keep_one_original_each(&mut builder.nodes, originals);
+    let children = list_children(&mut builder.nodes);
+    keep_one_original_each(&mut builder.nodes, &children, originals);
     // Children come after their parent: from the last node back, each
     // child's answer is known before its parent's.
     let mut earliest: Vec<Option<u32>> = vec![None; builder.nodes.len()];
     for index in (0..builder.nodes.len()).rev() {
         earliest[index] = builder.nodes[index]
             .children
+            .of(&children)
             .iter()
             .filter_map(|child| {
                 let own = builder.nodes[*child]
@@ -1728,6 +1779,7 @@ pub(crate) fn reconcile(
         source,
         originals,
         nodes: builder.nodes,
+        children,
         by_address: HashMap::default(),
         earliest,
         clean: Vec::new(),
@@ -1951,23 +2003,24 @@ fn spaced_blocks(text: &str) -> String {
         let unit = units[at];
         let is_word = unit.is_alphanumeric() || unit == '_' || unit == '$';
         // A regular expression may follow these words, not a division.
-        let after_keyword = matches!(
-            word.as_str(),
-            "return"
-                | "typeof"
-                | "case"
-                | "void"
-                | "delete"
-                | "in"
-                | "of"
-                | "new"
-                | "instanceof"
-                | "do"
-                | "else"
-                | "throw"
-                | "yield"
-                | "await"
-        );
+        let after_keyword = unit == '/'
+            && matches!(
+                word.as_str(),
+                "return"
+                    | "typeof"
+                    | "case"
+                    | "void"
+                    | "delete"
+                    | "in"
+                    | "of"
+                    | "new"
+                    | "instanceof"
+                    | "do"
+                    | "else"
+                    | "throw"
+                    | "yield"
+                    | "await"
+            );
         if !is_word && !unit.is_whitespace() {
             word.clear();
         }
@@ -2175,16 +2228,6 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
     };
     let mut tokens = Vec::new();
     let (mut line, mut column) = (0u32, 0u32);
-    let advance = |text: &str, line: &mut u32, column: &mut u32| {
-        for unit in text.chars() {
-            if unit == '\n' {
-                *line += 1;
-                *column = 0;
-            } else {
-                *column += unit.len_utf16() as u32;
-            }
-        }
-    };
     // Each token of Supercov's statements maps to nothing, so a range or a
     // statement that starts anywhere in one (a probe, a probe's own branch)
     // is in no report, whichever way a tool looks for the nearest mapping.
@@ -2300,8 +2343,10 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
             Piece::Source(start, end) => {
                 let text = &source[*start as usize..*end as usize];
                 let mut previous_word = false;
-                for (offset, unit) in text.char_indices() {
-                    let at = *start + offset as u32;
+                // The author's text runs on in the copy as in the source: its
+                // place there moves with its place here.
+                let (mut source_line, mut source_column) = position(*start);
+                for unit in text.chars() {
                     let word = unit.is_alphanumeric() || unit == '_' || unit == '$';
                     // A line break has no mapping: without Supercov, a tool
                     // that maps the file through its own map (Vite's) finds
@@ -2315,8 +2360,7 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                         && tokens.last().is_none_or(|token: &oxc_sourcemap::Token| {
                             token.get_dst_line() != line
                         });
-                    if (offset == 0 || !word || !previous_word) && unit != '\n' && !indentation {
-                        let (source_line, source_column) = position(at);
+                    if (!word || !previous_word) && unit != '\n' && !indentation {
                         last = Some((source_line, source_column));
                         tokens.push(oxc_sourcemap::Token::new(
                             line,
@@ -2328,11 +2372,15 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                         ));
                     }
                     previous_word = word;
-                    advance(
-                        &text[offset..offset + unit.len_utf8()],
-                        &mut line,
-                        &mut column,
-                    );
+                    if unit == '\n' {
+                        line += 1;
+                        column = 0;
+                        source_line += 1;
+                        source_column = 0;
+                    } else {
+                        column += unit.len_utf16() as u32;
+                        source_column += unit.len_utf16() as u32;
+                    }
                 }
             }
         }
