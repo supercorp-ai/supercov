@@ -439,6 +439,8 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
     -- Randomness the shims make deterministic (`crypto.randomUUID`, a counter).
     if name == "node:crypto#randomUUID" || name == "crypto#randomUUID" then
       if let some (g, _) ← definedGlobal? "crypto.randomUUID" then return ← callVal d g .undef args
+    if name == "node:crypto#randomInt" || name == "crypto#randomInt" || name == "node:crypto#*.randomInt" then
+      if let some (g, _) ← definedGlobal? "crypto.randomInt" then return ← callVal d g .undef args
     if name == "global:Buffer.allocUnsafe" || name == "global:Buffer.allocUnsafeSlow" then
       if let some run := Node.platformCall? "global:Buffer.alloc" this #[args.getD 0 .undef] then return ← run
     if let some run := Node.platformCall? name this args then return ← run

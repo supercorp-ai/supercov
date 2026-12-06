@@ -155,6 +155,18 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
 /-- Values iterated by `for … of` and spread: arrays, strings, Map and Set. -/
 def iterate (v : Val) : JS (Array Val) := do
   match v with
+  | .ref a =>
+    let o ← load a
+    match o.kind with
+    -- an iterator from keys/values/entries: what it has not yielded yet
+    | .native "iter" #[.ref arr, .num i] =>
+      let xs := arrayElems (← load arr)
+      store a { o with kind := .native "iter" #[.ref arr, .num xs.size.toFloat] }
+      return xs.extract i.toUInt64.toNat xs.size
+    | _ => iterateBase v
+  | _ => iterateBase v
+where iterateBase (v : Val) : JS (Array Val) := do
+  match v with
   | .str s => return s.map (fun u => .str #[u])  -- code units; surrogate pairs not joined
   | .ref a =>
     let o ← load a
@@ -167,6 +179,29 @@ def iterate (v : Val) : JS (Array Val) := do
       return s.map (fun u => .num u.toNat.toFloat)
     | _ => typeError "not iterable"
   | _ => typeError "not iterable"
+
+/-- An iterator over a snapshot of values (Array, Map and Set `keys`/`values`/`entries`):
+`next()` yields them in order; `for … of` and spread read the rest. -/
+def newIter (xs : Array Val) : JS Val := do
+  let arr ← newArray xs
+  return .ref (← alloc { kind := .native "iter" #[arr, .num 0], props := #[] })
+
+/-- `it.next()` of an iterator from `newIter`. -/
+def iterNext (a : Ref) (o : Obj) : JS (Option Val) := do
+  match o.kind with
+  | .native "iter" #[.ref arr, .num i] =>
+    let xs := arrayElems (← load arr)
+    let n := i.toUInt64.toNat
+    let r ← alloc { kind := .plain, props := #[] }
+    if h : n < xs.size then
+      store a { o with kind := .native "iter" #[.ref arr, .num (i + 1)] }
+      putProp (.ref r) (Str.ofString "value") xs[n]
+      putProp (.ref r) (Str.ofString "done") (.bool false)
+    else
+      putProp (.ref r) (Str.ofString "value") .undef
+      putProp (.ref r) (Str.ofString "done") (.bool true)
+    return some (.ref r)
+  | _ => return none
 
 /-- Set a cell holding a flag; `true` when it was already set. -/
 def testAndSet (flag : Val) : JS Bool := do
@@ -579,16 +614,15 @@ def arrMethod (d : Dispatch) (a : Ref) (o : Obj) (m : String) (args : Array Val)
       let i := xs.size - 1 - k
       if ← strictEq xs[i]! a0 then return .num i.toFloat
     return .num (-1)
-  -- Iteration results become arrays, as for Map and Set: what `for … of` and spread read.
-  | "keys" => newArray ((List.range xs.size).toArray.map fun i => .num i.toFloat)
-  | "values" => newArray xs
+  | "keys" => newIter ((List.range xs.size).toArray.map fun i => .num i.toFloat)
+  | "values" => newIter xs
   | "entries" => do
     let mut out := #[]
     for h : i in [0:xs.size] do out := out.push (← newArray #[.num i.toFloat, xs[i]])
-    newArray out
+    newIter out
   | _ => unsup s!"Array.prototype.{m}"
 
-/-! ## Map and Set (iteration results become arrays) -/
+/-! ## Map and Set (iteration results are iterators over a snapshot) -/
 
 def mapMethod (a : Ref) (o : Obj) (es : Array (Val × Val)) (m : String) (args : Array Val) : JS Val := do
   let k := arg args 0
@@ -607,9 +641,9 @@ def mapMethod (a : Ref) (o : Obj) (es : Array (Val × Val)) (m : String) (args :
     | some i => store a { o with kind := .map (es.eraseIdx! i) }; return .bool true
     | none => return .bool false
   | "clear" => store a { o with kind := .map #[] }; return .undef
-  | "keys" => newArray (es.map (·.1))
-  | "values" => newArray (es.map (·.2))
-  | "entries" => do newArray (← es.mapM fun (k, v) => newArray #[k, v])
+  | "keys" => newIter (es.map (·.1))
+  | "values" => newIter (es.map (·.2))
+  | "entries" => do newIter (← es.mapM fun (k, v) => newArray #[k, v])
   | _ => unsup s!"Map.prototype.{m}"
 
 def setMethod (a : Ref) (o : Obj) (es : Array Val) (m : String) (args : Array Val) : JS Val := do
@@ -628,7 +662,8 @@ def setMethod (a : Ref) (o : Obj) (es : Array Val) (m : String) (args : Array Va
     | some i => store a { o with kind := .set (es.eraseIdx! i) }; return .bool true
     | none => return .bool false
   | "clear" => store a { o with kind := .set #[] }; return .undef
-  | "values" | "keys" => newArray es
+  | "values" | "keys" => newIter es
+  | "entries" => do newIter (← es.mapM fun k => newArray #[k, k])
   | _ => unsup s!"Set.prototype.{m}"
 
 /-- `recv.m(...args)` for everything except regular expressions (see `JsLean.Methods`). -/

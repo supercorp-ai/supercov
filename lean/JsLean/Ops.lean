@@ -100,7 +100,8 @@ def spreadInto (o v : Val) : JS Unit := do
     match src.kind with
     | .plain | .array => for (k, x) in src.props do putProp o k x
     | _ => unsup "spread of a built-in object"
-  | .str _ => unsup "spread of a string into an object"
+  -- a string's code units, under their indices
+  | .str s => for h : i in [0:s.size] do putProp o (keyOfNat i) (.str #[s[i]])
   | _ => pure ()
 
 /-- `typeof name` for a name nothing declares. -/

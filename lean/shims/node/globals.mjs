@@ -66,7 +66,8 @@ defineGlobal('Response', Response)
 defineGlobal('Array.from', (source, map) => {
   if (source === null || source === undefined) throw new TypeError('Array.from requires an array-like object')
   const out = []
-  if (typeof source === 'string' || Array.isArray(source) || source instanceof Map || source instanceof Set) {
+  // Iterables (strings, arrays, Map, Set, iterators) by iteration; array-likes by `length`.
+  if (typeof source === 'string' || Array.isArray(source) || source instanceof Map || source instanceof Set || source.length === undefined) {
     let i = 0
     for (const x of source) {
       out.push(map === undefined ? x : map(x, i))
@@ -173,3 +174,15 @@ defineGlobal('Object.prototype.hasOwnProperty.call', (o, k) => ownKeys(o).includ
 // Registered symbols (`Symbol.for`) as property keys: a reserved string per key, the same for
 // the same key. Not modelled: `typeof` (it says "string"), and their absence from `Object.keys`.
 defineGlobal('Symbol.for', (key) => `@@Symbol.for(${String(key)})`)
+// `crypto.randomInt(min, max)`: a fixed sequence through the range (a stride prime to most
+// ranges), so a run is deterministic and successive draws differ.
+let draws = 0
+defineGlobal('crypto.randomInt', (min, max) => {
+  if (max === undefined) {
+    max = min
+    min = 0
+  }
+  const span = max - min
+  draws++
+  return min + ((draws * 7919) % span)
+})

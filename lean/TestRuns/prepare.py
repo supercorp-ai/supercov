@@ -16,6 +16,8 @@ ALIASES = {
     'node:stream': 'node/stream.mjs',
     'node:fs': 'node/fs.mjs',
     'node:string_decoder': 'node/string_decoder.mjs',
+    'node:os': 'node/os.mjs',
+    'node:process': 'node/process.mjs',
     'zod': 'npm/zod.mjs',
     'zod/v4': 'npm/zod.mjs',
     'zod/v3': 'npm/zod.mjs',
