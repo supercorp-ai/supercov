@@ -75,15 +75,25 @@ jobs:
           // Streamed: a suite's records run to gigabytes, past a string's limit.
           const fs = require("node:fs");
           const zlib = require("node:zlib");
-          const readline = require("node:readline");
-          (async () => {
+                    (async () => {
           const functions = new Map();
           const tests = new Set();
           let environments = 0, records = 0, bytes = 0, gzipped = 0, effects = 0, unattributed = 0, throws = 0, redacted = 0, cut = 0;
           const gzip = zlib.createGzip();
           gzip.on("data", (chunk) => { gzipped += chunk.length; });
           const done = new Promise((resolve) => gzip.on("end", resolve));
-          for await (const line of readline.createInterface({ input: fs.createReadStream(process.argv[2]), crlfDelay: Infinity })) {
+          // Split on "\n" only: readline also splits on U+2028/U+2029, which
+          // records hold unescaped inside strings.
+          async function* lines(path) {
+            let rest = "";
+            for await (const chunk of fs.createReadStream(path, { encoding: "utf8", highWaterMark: 1 << 22 })) {
+              const parts = (rest + chunk).split("\n");
+              rest = parts.pop();
+              yield* parts;
+            }
+            if (rest) yield rest;
+          }
+          for await (const line of lines(process.argv[2])) {
             if (!line) continue;
             records += 1;
             bytes += Buffer.byteLength(line) + 1;

@@ -4163,7 +4163,8 @@ function captureConstructorOf(prototype) {
 }
 // What an object of a prototype (not a plain object's) is, judged once per
 // prototype from its constructor: the measured code's class (with where it
-// is defined), the engine's (a Map, an Error, a typed array), or a host.
+// is defined), a value the engine defines and the record writes whole (a
+// Map, an Error, a typed array), or a host.
 function captureClass(shared, value, prototype) {
   let known = captureBuiltins.apply(captureBuiltins.weakMapGet, shared.classes, [prototype]);
   if (known !== void 0)
@@ -4174,8 +4175,10 @@ function captureClass(shared, value, prototype) {
   if (constructor === void 0 || types === null || types.isTypedArray(value) || types.isArrayBuffer(value) || types.isSharedArrayBuffer(value) || types.isDataView(value) || types.isMap(value) || types.isSet(value) || types.isDate(value) || types.isRegExp(value) || types.isPromise(value) || types.isWeakMap(value) || types.isWeakSet(value) || types.isBoxedPrimitive(value) || types.isGeneratorObject(value) || types.isMapIterator(value) || types.isSetIterator(value) || types.isNativeError(value) || captureBuiltins.apply(captureBuiltins.errorIsPrototypeOf, captureBuiltins.errorPrototype, [value])) {
     known = { host: false, name, file: void 0, line: 0 };
   } else {
+    // Anything else not of the measured code's own classes is a host, an
+    // object of the engine's own (`process`, an `Intl` formatter) among them.
     const kind = captureFunctionKind(shared, constructor);
-    known = { host: kind === 3, name, file: void 0, line: 0 };
+    known = { host: kind !== 1, name, file: void 0, line: 0 };
     if (kind === 1) {
       const text = captureSource(constructor);
       const at = captureBuiltins.apply(captureBuiltins.stringIndexOf, text, ["__scvfp:class:"]);
