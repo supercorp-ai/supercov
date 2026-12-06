@@ -1688,11 +1688,16 @@ fn capability_import_edits(
 /// Wrap value imports that can hide a remote execution capability. This is an
 /// ahead-of-run Rust transform; the runtime shim only proxies the imported
 /// value and never parses or rewrites source.
+///
+/// The text it adds is recorded in `edits`: each wrapped local renamed, the
+/// wrapping `const` before the author's next statement and its probe, and
+/// the wrapper's import first in the header (`wrapped` > 0).
 fn transform_capability_imports<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source: &str,
     wrapper: &str,
+    edits: &mut crate::js_edits::Edits,
 ) -> usize {
     if !capability_source_candidate(source) || !program.source_type.is_module() {
         return 0;
@@ -1706,12 +1711,24 @@ fn transform_capability_imports<'a>(
     let wrapper_local = names.allocate("__supercovImportedCapability");
     let mut wrapped = 0;
     let mut output = ast.vec();
+    // Where each statement's `const` goes: before the author's next
+    // statement, and its probe; after the last, at the program's end, past
+    // its comments.
+    let next = (0..program.body.len())
+        .map(|index| {
+            program.body[index + 1..]
+                .iter()
+                .find_map(authored_statement)
+                .map_or(program.span.end, crate::js_edits::statement_start)
+        })
+        .collect::<Vec<_>>();
     // A capability call names an import, so the program has statements.
     program
         .body
         .take_in(allocator)
         .into_iter()
-        .for_each(|statement| {
+        .zip(next)
+        .for_each(|(statement, next)| {
             let Statement::ImportDeclaration(mut declaration) = statement else {
                 output.push(statement);
                 return;
@@ -1730,20 +1747,25 @@ fn transform_capability_imports<'a>(
                 .iter_mut()
                 .flatten()
                 .for_each(|specifier| {
-                    let local = match specifier {
+                    // Where the specifier's ` as local` starts, or none
+                    // where it names the import alone (`{ X }`); a default
+                    // or namespace import's local is replaced on its own.
+                    let (local, alias) = match specifier {
                         ImportDeclarationSpecifier::ImportSpecifier(specifier)
                             if specifier.import_kind == ImportOrExportKind::Type =>
                         {
                             return;
                         }
                         ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
-                            &mut specifier.local
+                            let imported = specifier.imported.span();
+                            let alias = (imported != specifier.local.span).then_some(imported.end);
+                            (&mut specifier.local, Some(alias))
                         }
                         ImportDeclarationSpecifier::ImportDefaultSpecifier(specifier) => {
-                            &mut specifier.local
+                            (&mut specifier.local, None)
                         }
                         ImportDeclarationSpecifier::ImportNamespaceSpecifier(specifier) => {
-                            &mut specifier.local
+                            (&mut specifier.local, None)
                         }
                     };
                     let original = local.name.to_string();
@@ -1751,6 +1773,15 @@ fn transform_capability_imports<'a>(
                         return;
                     }
                     let raw = names.allocate(&format!("__supercovRaw{original}"));
+                    match alias {
+                        Some(None) => {
+                            edits.close(local.span.start, local.span.end, &format!(" as {raw}"));
+                        }
+                        Some(Some(start)) => {
+                            edits.replace(start, local.span.end, &format!(" as {raw}"));
+                        }
+                        None => edits.replace(local.span.start, local.span.end, &raw),
+                    }
                     local.name = ast.ident(&raw);
                     let wrapped_value = ast.expression_call(
                         Span::default(),
@@ -1774,16 +1805,25 @@ fn transform_capability_imports<'a>(
                     ));
                     wrapped += 1;
                 });
-            output.push(Statement::ImportDeclaration(declaration));
+            let span = declaration.span;
+            let import = Statement::ImportDeclaration(declaration);
             if !declarations.is_empty() {
-                output.push(Statement::VariableDeclaration(
-                    ast.alloc_variable_declaration(
-                        Span::default(),
-                        VariableDeclarationKind::Const,
-                        declarations,
-                        false,
-                    ),
+                let wrapping = Statement::VariableDeclaration(ast.alloc_variable_declaration(
+                    Span::default(),
+                    VariableDeclarationKind::Const,
+                    declarations,
+                    false,
                 ));
+                let text =
+                    crate::js_reconcile::print_statement(&wrapping).expect("a declaration prints");
+                if crate::js_edits::unterminated(&import, source) {
+                    edits.terminate(span.end);
+                }
+                edits.statement(next, text);
+                output.push(import);
+                output.push(wrapping);
+            } else {
+                output.push(import);
             }
         });
     if wrapped > 0 {
@@ -6731,10 +6771,17 @@ fn instrument_candidate_with_binding(
         &runtime_object,
     );
 
-    let capability = capability_wrapper.is_some();
-    if let Some(wrapper) = capability_wrapper {
-        transform_capability_imports(&allocator, &mut parsed.program, source, wrapper);
-    }
+    let mut capability_edits = Edits::new(Stage::CapabilityImports);
+    let wrapped = capability_wrapper.map_or(0, |wrapper| {
+        transform_capability_imports(
+            &allocator,
+            &mut parsed.program,
+            source,
+            wrapper,
+            &mut capability_edits,
+        )
+    });
+    plan.list.add(capability_edits);
     let limitations = Vec::new();
     let mut asserted_targets = AssertedTargetTransformer {
         ast: AstBuilder::new(&allocator),
@@ -6750,12 +6797,10 @@ fn instrument_candidate_with_binding(
         .map(|merger| merger.follows)
         .unwrap_or_default();
     follows.sort_unstable();
-    plan.header = 2;
+    // The runtime's two bindings, after the capability wrapper's import.
+    plan.header = 2 + usize::from(wrapped > 0);
     plan.trailer = probes_enabled();
     plan.dropped = follows.iter().map(|[place, _]| *place).collect();
-    if capability {
-        plan.list.unrecorded("capability imports");
-    }
     plan.list.add(std::mem::replace(
         &mut asserted_targets.edits,
         crate::js_edits::Edits::new(crate::js_edits::Stage::AssertedTarget),
@@ -7004,7 +7049,8 @@ fn instrument_strong<'a>(
         &runtime_object,
     );
     if let Some(wrapper) = capability_wrapper {
-        transform_capability_imports(allocator, program, source, wrapper);
+        let mut edits = crate::js_edits::Edits::new(crate::js_edits::Stage::CapabilityImports);
+        transform_capability_imports(allocator, program, source, wrapper, &mut edits);
     }
     let (code, map) = generate_output(program, file, source, originals, None)?;
     Ok(CandidateOutput {
@@ -15057,6 +15103,48 @@ pub(crate) mod tests {
         ];
         for (file, source) in cases {
             let (_, pieces) = reconciled(source, file);
+            let edited = LAST_EDITED
+                .with(|last| last.borrow_mut().take())
+                .expect("the edits were laid out")
+                .unwrap_or_else(|why| panic!("{file}: {why}"));
+            assert_eq!(edited, pieces, "{file}");
+        }
+    }
+
+    /// A capability import's text, recorded as edits, is the reconciler's
+    /// copy piece for piece: the wrapper's import first in the header, each
+    /// wrapped local renamed (shorthand, aliased, default, namespace), and
+    /// the wrapping `const` before the next statement's probe or after the
+    /// last import.
+    #[test]
+    fn the_capability_imports_edits_lay_out_the_reconcilers_copy() {
+        let cases = [
+            (
+                "src/a.mjs",
+                "import './setup.mjs';\nimport { ImageBuilder, ordinaryHelper } from './sdk.mjs';\nawait ImageBuilder.build({ mounts: [{ source: process.cwd(), target: '/workspace' }] });\nordinaryHelper();\n",
+            ),
+            (
+                "src/b.mjs",
+                "// lead\nimport Def, { X as Y } from \"./sdk.mjs\"\nimport * as NS from './ns.mjs';\nDef.run({ hostPath: 1, guestPath: 2 }); Y.run({ hostRoot: 1, guestRoot: 2 }); NS.go({ hostPath: 1, guestPath: 2 })\n",
+            ),
+            (
+                "src/c.ts",
+                "import type { T } from './t';\nexport function f(x: T) { return Sandbox.create({ mounts: [{ source: 'a', target: 'b' }] }); }\nimport { Sandbox } from './sdk' // last\n",
+            ),
+        ];
+        for (file, source) in cases {
+            let output =
+                super::instrument_with_import_policy(source, file, "../.supercov/w.mjs", false)
+                    .unwrap();
+            assert!(
+                output.code.contains("__supercovRaw"),
+                "{file}: {}",
+                output.code
+            );
+            let pieces = LAST_RECONCILED
+                .with(|last| last.borrow_mut().take())
+                .expect("the copy was printed")
+                .unwrap_or_else(|reason| panic!("{file}: {reason}"));
             let edited = LAST_EDITED
                 .with(|last| last.borrow_mut().take())
                 .expect("the edits were laid out")

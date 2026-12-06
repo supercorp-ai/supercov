@@ -83,6 +83,10 @@ pub(crate) enum Stage {
     /// The runtime's bindings and the registration at the top, and the
     /// `loaded()` call at the end.
     Header,
+    /// The `const` that wraps a capability import's values, right after the
+    /// import: before the author's next statement and every other
+    /// transformer's statements there.
+    CapabilityImports,
     /// A route module's handlers and a server entry's default export,
     /// wrapped to run in their request's phase: its statements go before
     /// the probes of the author's statement after them, and its wrappers
@@ -517,11 +521,6 @@ impl EditList {
             }
         }
         Wrappers(ends)
-    }
-
-    /// Something changed the program in a way no edit records.
-    pub(crate) fn unrecorded(&mut self, why: &'static str) {
-        self.unrecorded.get_or_insert(why);
     }
 
     /// A slot's wrapper goes outside the earlier transformers' wrappers of
