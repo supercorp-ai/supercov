@@ -41,11 +41,19 @@ enum Side {
     Close,
     /// Text that opens before the author's text that starts here.
     Open,
+    /// Text in place of the author's text from here to the edit's `end`,
+    /// inside whatever opens here.
+    // Group B's first caller removes this allow.
+    #[allow(dead_code)]
+    Replace,
 }
 
 #[derive(Debug)]
 struct Edit {
     at: u32,
+    /// Where the author's text resumes: past what a replacement drops,
+    /// `at` for every other edit.
+    end: u32,
     side: Side,
     stage: Stage,
     sequence: u32,
@@ -99,6 +107,7 @@ impl Edits {
         let sequence = self.items.len() as u32;
         self.items.push(Edit {
             at,
+            end: at,
             side,
             stage: self.stage,
             sequence,
@@ -137,6 +146,17 @@ impl Edits {
         self.push(at, Side::Close, Piece::Inserted(text.into()));
     }
 
+    /// Supercov's text in place of the author's from `start` to `end`. No
+    /// other edit may fall inside what it drops.
+    // Group B's first caller removes this allow.
+    #[allow(dead_code)]
+    pub(crate) fn replace(&mut self, start: u32, end: u32, text: &str) {
+        self.push(start, Side::Replace, Piece::Inserted(text.into()));
+        if let Some(edit) = self.items.last_mut() {
+            edit.end = end;
+        }
+    }
+
     /// The `;` the author's statement ending at `at` leaves out, before
     /// Supercov's statement after it. Once at each place, whoever asks.
     pub(crate) fn terminate(&mut self, at: u32) {
@@ -166,7 +186,12 @@ impl EditList {
 
     /// The program's text between `start` and `end` with the edits laid in,
     /// but for the probes of the places in `dropped` (sorted).
-    fn lay_out(mut self, start: u32, end: u32, dropped: &[usize]) -> Vec<Piece> {
+    fn lay_out(
+        mut self,
+        start: u32,
+        end: u32,
+        dropped: &[usize],
+    ) -> Result<Vec<Piece>, &'static str> {
         if !dropped.is_empty() {
             self.items.retain(|edit| {
                 edit.place
@@ -184,16 +209,19 @@ impl EditList {
                 }
                 terminated = Some(edit.at);
             }
+            if edit.at < cursor {
+                return Err("an edit inside text another edit replaced");
+            }
             if edit.at > cursor {
                 pieces.push(Piece::Source(cursor, edit.at));
-                cursor = edit.at;
             }
+            cursor = edit.end;
             pieces.push(edit.piece);
         }
         if cursor < end {
             pieces.push(Piece::Source(cursor, end));
         }
-        pieces
+        Ok(pieces)
     }
 }
 
@@ -313,9 +341,8 @@ pub(crate) fn lay_out(
     }
     plan.list.add(header);
     plan.dropped.sort_unstable();
-    Ok(plan
-        .list
-        .lay_out(program.span.start, program.span.end, &plan.dropped))
+    plan.list
+        .lay_out(program.span.start, program.span.end, &plan.dropped)
 }
 
 /// A whole number as the minifying code generator prints it: `1e3` for
@@ -363,5 +390,41 @@ mod tests {
             copy.code,
             " hit(0);x = a && /* c */ b;\n hit(1);y = a + // d\n  b;\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    /// A replacement drops the author's text it covers, inside what opens at
+    /// its start and outside what closes at its end; an edit inside the
+    /// dropped text cannot be laid out.
+    #[test]
+    fn a_replacement_takes_the_place_of_the_author_text() {
+        let mut outer = Edits::new(Stage::AssignmentNameSafety);
+        outer.open(2, "(");
+        outer.close(4, ")");
+        let mut inner = Edits::new(Stage::StatementProbe);
+        inner.replace(2, 4, "[`b`]");
+        let mut list = EditList::default();
+        list.add(outer);
+        list.add(inner);
+        assert_eq!(
+            list.lay_out(0, 6, &[]).unwrap(),
+            vec![
+                Piece::Source(0, 2),
+                Piece::Inserted("(".into()),
+                Piece::Inserted("[`b`]".into()),
+                Piece::Inserted(")".into()),
+                Piece::Source(4, 6),
+            ]
+        );
+        let mut overlapping = Edits::new(Stage::StatementProbe);
+        overlapping.replace(1, 4, "x");
+        overlapping.open(2, "y");
+        let mut list = EditList::default();
+        list.add(overlapping);
+        assert!(list.lay_out(0, 6, &[]).is_err());
     }
 }
