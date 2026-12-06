@@ -1041,9 +1041,16 @@ pub(crate) fn publish_run_with_fault(
     // publishing a large run, and only its header needs that digest.
     let report = archived.report.map(std::sync::Arc::new);
     let parts = archived.parts;
+    // A run in which nothing ran -- a build, a command that ran no measured
+    // code -- is rarely read: its query index, every file's every gap, is
+    // built by the first query that reads it (`open_or_rebuild_query_index`),
+    // as one that failed to write is, rather than by every such run.
+    let index_now = |report: &crate::coverage_report::CoverageReport| {
+        report.view.points.iter().any(|point| point.covered)
+    };
     let early_sections = report
         .as_ref()
-        .filter(|_| metadata.merged != Some(true))
+        .filter(|report| metadata.merged != Some(true) && index_now(report))
         .map(|report| {
             let report = std::sync::Arc::clone(report);
             std::thread::spawn(move || crate::coverage_index::coverage_index_sections(&report))
@@ -1153,6 +1160,9 @@ pub(crate) fn publish_run_with_fault(
             // report analyses the evidence when a file is missing.
             [
                 scope.spawn(move || {
+                    if !index_now(report) {
+                        return;
+                    }
                     let sections = early_sections.map_or_else(
                         || crate::coverage_index::coverage_index_sections(report),
                         |early| early.join().unwrap_or_else(crate::threads::rethrow),

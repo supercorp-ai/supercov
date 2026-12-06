@@ -34207,3 +34207,37 @@ fn lines_after_bindings_that_cannot_throw_are_covered_by_the_test_that_ran_them(
         assert!(read.contains("NOT COVERED"), "{line}: {read}");
     }
 }
+
+/// A run in which nothing ran -- a build, a command that runs no measured
+/// code -- publishes no query index: the first query that reads one builds
+/// it, and answers as the index written at publication did.
+#[test]
+fn a_run_in_which_nothing_ran_builds_its_index_on_the_first_query() {
+    let project = Project::empty("nothing-ran-index");
+    project.write(
+        "package.json",
+        r#"{ "name": "nothing-ran-index", "private": true, "type": "module" }"#,
+    );
+    project.write(
+        "src/total.js",
+        "export function total(items) {\n  let sum = 0;\n  for (const item of items) sum += item;\n  return sum;\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    project.supercov(&["--", "node", "-e", "0"]).succeeds();
+    // The run's directory, read without a query, which would build it.
+    let runs = project.root.join(".supercov/runs");
+    let run = std::fs::read_dir(&runs)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("run.json").is_file())
+        .expect("a published run");
+    let index = run.join("query-index.v1.bin");
+    assert!(!index.exists(), "publication wrote no index");
+    let files = project.supercov(&["runs", "latest", "files"]).succeeds();
+    assert!(files.contains("src/total.js"), "{files}");
+    assert!(index.is_file(), "the first query built the index");
+    let gaps = project.supercov(&["runs", "latest", "gaps"]).succeeds();
+    assert!(gaps.contains("src/total.js"), "{gaps}");
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(summary.contains("Lines      0.00% (0/4)"), "{summary}");
+}

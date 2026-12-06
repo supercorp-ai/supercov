@@ -411,7 +411,14 @@ function suiteRun(round, variant, suite, binary) {
   if (count !== undefined) extra[perfStat.event === 'task-clock' ? 'cpuMs' : 'instructions'] = count;
   sample(round, variant, suite.name, seconds, extra);
   keepTraces(`${round}-${variant}-${suite.name}`);
-  if (!binary || suite.build) return;
+  if (!binary) return;
+  // A build's run is read by no test: what its first query costs, the one
+  // that reads the query index (built by publication, or by that query).
+  if (suite.build) {
+    const query = run(project, binary, ['runs', 'latest', 'files', '--json'], `${round}-${variant}-${suite.name}-first-query`);
+    sample(round, variant, `${suite.name}-first-query`, query.seconds);
+    return;
+  }
   const latest = JSON.parse(
     run(project, binary, ['runs', 'latest', '--json'], `${round}-${variant}-${suite.name}-latest`)
       .stdout,
