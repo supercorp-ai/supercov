@@ -17659,6 +17659,49 @@ fn a_javascript_run_with_no_path_runs_its_suite_as_named() {
     assert!(stderr.contains("running in isolated workspace"), "{stderr}");
 }
 
+/// V8's coverage files a command keeps (NODE_V8_COVERAGE, as c8 reads them)
+/// count the author's code as they do without Supercov: no range of
+/// Supercov's own code is left in them.
+#[test]
+fn v8_coverage_files_read_as_without_supercov() {
+    let project = Project::empty("v8-coverage");
+    javascript_project(&project);
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let counts = |directory: &std::path::Path| {
+        let output = std::process::Command::new("node")
+            .args([
+                "-e",
+                "const fs = require('fs'); const out = [];\
+                 for (const f of fs.readdirSync(process.argv[1])) for (const s of JSON.parse(fs.readFileSync(process.argv[1] + '/' + f)).result)\
+                   if (s.url.endsWith('/src/cart.js')) out.push(s.functions.map((fn) => [fn.functionName, ...fn.ranges.map((r) => r.count)]));\
+                 console.log(JSON.stringify(out));",
+            ])
+            .arg(directory)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let plain = project.root.join("v8-plain");
+    let status = std::process::Command::new("node")
+        .arg("--test")
+        .current_dir(&project.root)
+        .env("NODE_V8_COVERAGE", &plain)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let measured = project.root.join("v8-measured");
+    project
+        .supercov_with(
+            &["--", "node", "--test"],
+            &[("NODE_V8_COVERAGE", measured.to_str().unwrap())],
+        )
+        .succeeds();
+    let expected = counts(&plain);
+    assert!(expected.contains("total"), "{expected}");
+    assert_eq!(counts(&measured), expected);
+}
+
 /// What a run digests to judge later whether it is current -- the tests,
 /// the dependency manifests, the configuration -- unreadable: the run ends
 /// and names the file.

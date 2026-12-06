@@ -1248,6 +1248,7 @@ fn run_javascript(
             return Err(message.into());
         }
     };
+    rewrite_v8_coverage(&workspace);
     // A server left running writes its last window when stopped. What the
     // run's settings were given to is kept, to say so when nothing came back.
     #[cfg(unix)]
@@ -3328,6 +3329,30 @@ fn judge_playwright_pass(
         .env("SUPERCOV_STRONG_RESULTS", &strong.results)
         .envs(restart.map(|path| ("SUPERCOV_STRONG_RESTART", path)))
         .envs(stopped.then_some(("SUPERCOV_STRONG_STOPPED", "1")))
+        .stdout(std::process::Stdio::null())
+        .status();
+}
+
+/// V8's coverage files a command left (NODE_V8_COVERAGE set around Supercov)
+/// read through the copies' maps, as the command's processes would have read
+/// the author's files: a process writes its file after its own exit handlers,
+/// so the files are rewritten once the command is done, before they flow back.
+fn rewrite_v8_coverage(workspace: &Path) {
+    let Some(directory) = std::env::var_os("NODE_V8_COVERAGE") else {
+        return;
+    };
+    let directory = workspace.join(directory);
+    let script = workspace.join(".supercov/node_modules/launchSupervisor.mjs");
+    let program = format!(
+        "import({}).then((module) => module.rewriteV8Coverage({}))",
+        serde_json::Value::from(crate::workspace::file_url(&script)),
+        serde_json::Value::from(directory.to_string_lossy()),
+    );
+    let _ = std::process::Command::new("node")
+        .args(["--input-type=module", "-e", &program])
+        .current_dir(workspace)
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_V8_COVERAGE")
         .stdout(std::process::Stdio::null())
         .status();
 }

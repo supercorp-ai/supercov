@@ -1,9 +1,9 @@
 import childProcess from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import Module, { syncBuiltinESMExports } from "node:module";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
 
 // In a container Supercov's `docker` launcher mounts the run's directory
@@ -796,6 +796,250 @@ function noteExit(signal, code, child, args, started) {
         ranMs: Date.now() - started,
     });
 }
+// V8's coverage of an instrumented copy, as it would be of the author's
+// file. Coverage tools that read V8's own ranges (c8, and a command that
+// keeps NODE_V8_COVERAGE's files) map each through the copy's source map; a
+// range that Supercov's code began or ended (a probe's `||`, a decision's
+// `1 && end(…)`, the block a probe opened around the author's statement)
+// read as a branch of the author's, or cut one of the author's in two. Each
+// range now starts at the author's first character in it and ends after the
+// author's last; one with none of the author's code is left out, and so is a
+// function that is all Supercov's.
+const COPY_MAP = "\n//# sourceMappingURL=data:application/json;base64,";
+const BASE64_DIGITS = new Map([..."ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"].map((digit, value) => [digit, value]));
+function decodeMappings(mappings) {
+    const lines = [];
+    const state = [0, 0, 0, 0, 0];
+    for (const text of mappings.split(";")) {
+        const segments = [];
+        state[0] = 0;
+        for (const segment of text ? text.split(",") : []) {
+            const fields = [];
+            let value = 0;
+            let shift = 0;
+            for (const character of segment) {
+                const digit = BASE64_DIGITS.get(character) ?? 0;
+                value += (digit & 31) << shift;
+                if (digit & 32) {
+                    shift += 5;
+                    continue;
+                }
+                fields.push(value & 1 ? -(value >>> 1) : value >>> 1);
+                value = 0;
+                shift = 0;
+            }
+            segments.push(fields.map((delta, index) => (state[index] += delta)));
+        }
+        lines.push(segments);
+    }
+    return lines;
+}
+// For each UTF-16 unit of a copy, whether it is the author's text: from a
+// mapped token on, as far as the copy reads as the source does, and the line
+// breaks and indentation of the lines the map places. A character of the
+// source is one unit of the copy: where Supercov's text maps to the same
+// character and reads the same (a probe's `;` placed at the author's `;`), the
+// author's is the one that reads on from its neighbours. Undefined for a file
+// that is no copy of Supercov's.
+const authoredCache = new Map();
+function authoredUnits(path) {
+    if (authoredCache.has(path))
+        return authoredCache.get(path);
+    let found;
+    try {
+        const code = readFileSync(path, "utf8");
+        const at = code.lastIndexOf(COPY_MAP);
+        if (at >= 0 && code.includes("__supercov")) {
+            const start = at + COPY_MAP.length;
+            const encoded = /^[A-Za-z0-9+/=]*/.exec(code.slice(start))[0];
+            const map = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+            const source = map?.sourcesContent?.[0];
+            if (typeof source === "string" && typeof map.mappings === "string")
+                found = { code, authored: authoredOf(code, source, decodeMappings(map.mappings)) };
+        }
+    }
+    catch {
+        found = undefined;
+    }
+    authoredCache.set(path, found);
+    return found;
+}
+function authoredOf(code, source, mappedLines) {
+    // The source's offset each unit of the copy reads, or -1.
+    const reads = new Int32Array(code.length).fill(-1);
+    const sourceLines = source.split("\n");
+    const sourceStarts = [];
+    for (let line = 0, offset = 0; line < sourceLines.length; offset += sourceLines[line].length + 1, line++)
+        sourceStarts.push(offset);
+    const lines = code.split("\n");
+    let lineStart = 0;
+    lines.forEach((text, line) => {
+        const segments = mappedLines[line] ?? [];
+        // The source's line this line keeps: Supercov's text at its start
+        // may map to the line before.
+        const sourceLine = segments.reduce((latest, segment) => (segment.length >= 4 ? Math.max(latest, segment[2]) : latest), -1);
+        if (sourceLine >= 0) {
+            const sourceText = sourceLines[sourceLine] ?? "";
+            for (let column = 0; column < text.length && (text[column] === " " || text[column] === "\t") && text[column] === sourceText[column]; column++)
+                reads[lineStart + column] = sourceStarts[sourceLine] + column;
+            if (lineStart + text.length < code.length && sourceLine + 1 < sourceLines.length)
+                reads[lineStart + text.length] = sourceStarts[sourceLine] + sourceText.length;
+        }
+        segments.forEach((segment, index) => {
+            if (segment.length < 4)
+                return;
+            const next = segments[index + 1]?.[0] ?? text.length;
+            const sourceText = sourceLines[segment[2]] ?? "";
+            for (let column = segment[0], from = segment[3]; column < next && column < text.length && text[column] === sourceText[from]; column++, from++)
+                reads[lineStart + column] = sourceStarts[segment[2]] + from;
+        });
+        lineStart += text.length + 1;
+    });
+    const readers = new Map();
+    reads.forEach((offset, unit) => {
+        if (offset < 0)
+            return;
+        const list = readers.get(offset);
+        if (list)
+            list.push(unit);
+        else
+            readers.set(offset, [unit]);
+    });
+    const authored = new Uint8Array(code.length);
+    const readsOn = (unit) => reads[unit - 1] === reads[unit] - 1 || reads[unit + 1] === reads[unit] + 1;
+    for (const units of readers.values())
+        authored[units.find(readsOn) ?? units[0]] = 1;
+    return authored;
+}
+// Whether a range ends where Supercov's probe (`S[n] === C.e || hit(n)`)
+// cut it: V8 ends a range that has no end of its own (what runs after a
+// statement that may jump) at the next range beside it, and in the copy that
+// is a probe's `||`. Nothing of the author's ends inside a probe.
+function cutByProbe(code, authored, start, end) {
+    let last = end;
+    while (last > start && !authored[last - 1])
+        last -= 1;
+    return code.startsWith("||", end) || code.slice(last, end).includes("||");
+}
+// One function's ranges, read through the copy: V8 lists them parent before
+// child, in order.
+function rangesThroughCopy(ranges, code, authored, whole) {
+    const has = (start, end) => {
+        for (let unit = start; unit < end; unit++)
+            if (authored[unit])
+                return true;
+        return false;
+    };
+    const kept = ranges.map((range, index) => (whole && index === 0) || has(range.startOffset, range.endOffset));
+    if (!kept[0])
+        return undefined;
+    const parents = [];
+    const stack = [];
+    ranges.forEach((range, index) => {
+        while (stack.length && ranges[stack.at(-1)].endOffset < range.endOffset)
+            stack.pop();
+        parents.push(stack.at(-1));
+        stack.push(index);
+    });
+    const placed = [];
+    ranges.forEach((range, index) => {
+        if (!kept[index])
+            return;
+        if (whole && index === 0) {
+            placed.push({ range, parent: undefined });
+            return;
+        }
+        let end = range.endOffset;
+        const parent = parents[index];
+        if (index > 0 && parent !== undefined && cutByProbe(code, authored, range.startOffset, end)) {
+            // As far as V8 would have taken it without Supercov's ranges:
+            // the next of the author's beside it, or its parent's end.
+            end = ranges[parent].endOffset;
+            for (let next = index + 1; next < ranges.length; next++) {
+                if (kept[next] && ranges[next].startOffset >= range.endOffset && ranges[next].startOffset < end) {
+                    end = ranges[next].startOffset;
+                    break;
+                }
+            }
+        }
+        let start = range.startOffset;
+        while (start < end && !authored[start])
+            start += 1;
+        while (end > start && !authored[end - 1])
+            end -= 1;
+        placed.push({ range: { ...range, startOffset: start, endOffset: end }, parent, index });
+    });
+    // V8 joins a range to the one before it beside it when both ran as often
+    // and nothing lies between them: here, nothing of the author's.
+    const joined = [];
+    for (const entry of placed) {
+        const before = joined.at(-1);
+        if (before && entry.parent !== undefined && before.parent === entry.parent && before.range.count === entry.range.count &&
+            before.range.endOffset <= entry.range.startOffset && !has(before.range.endOffset, entry.range.startOffset)) {
+            before.range = { ...before.range, endOffset: Math.max(before.range.endOffset, entry.range.endOffset) };
+            continue;
+        }
+        joined.push(entry);
+    }
+    return joined.map((entry) => entry.range);
+}
+function throughCopy(script) {
+    let path;
+    try {
+        path = script.url.startsWith("file:") ? fileURLToPath(script.url) : undefined;
+    }
+    catch {
+        path = undefined;
+    }
+    const found = path && authoredUnits(path);
+    if (!found)
+        return script;
+    const { code, authored } = found;
+    const functions = [];
+    script.functions.forEach((fn, functionIndex) => {
+        // The whole script's own range stays as V8 gave it.
+        const whole = functionIndex === 0 && fn.ranges[0]?.startOffset === 0;
+        const ranges = rangesThroughCopy(fn.ranges, code, authored, whole);
+        if (ranges)
+            functions.push({ ...fn, ranges });
+    });
+    return { ...script, functions };
+}
+// Every file V8 wrote into `directory`, read through the copies they cover;
+// written again only where something changed.
+export function rewriteV8Coverage(directory) {
+    let names;
+    try {
+        names = readdirSync(directory).filter((name) => /^coverage-.*\.json$/.test(name));
+    }
+    catch {
+        return;
+    }
+    for (const name of names) {
+        const path = resolve(directory, name);
+        try {
+            const report = JSON.parse(readFileSync(path, "utf8"));
+            if (!Array.isArray(report?.result))
+                continue;
+            const result = report.result.map(throughCopy);
+            if (result.every((script, index) => script === report.result[index]))
+                continue;
+            const temporary = `${path}.${process.pid}.supercov`;
+            writeFileSync(temporary, JSON.stringify({ ...report, result }));
+            renameSync(temporary, path);
+        }
+        catch { }
+    }
+}
+// The directory a child's V8 writes its coverage to, if it does.
+function childCoverageDirectory(method, args) {
+    const index = childOptionsIndex(method, args);
+    const options = index === undefined ? undefined : args[index];
+    const environment = options && typeof options === "object" && !Array.isArray(options) && options.env && typeof options.env === "object"
+        ? options.env
+        : process.env;
+    return environment.NODE_V8_COVERAGE || undefined;
+}
 function watchChild(method, args, run) {
     const started = Date.now();
     let launched;
@@ -807,10 +1051,22 @@ function watchChild(method, args, run) {
         noteExit(error?.signal, error?.status, error?.pid, args, started);
         throw error;
     }
-    if (method === "spawnSync")
-        noteExit(launched?.signal, launched?.status, launched?.pid, args, started);
+    // A child that wrote V8's coverage has its files read through the copies
+    // before the command that started it reads them (c8 does, when its child
+    // exits): this listener is the first.
+    const coverage = childCoverageDirectory(method, args);
+    if (method === "spawnSync" || method === "execSync" || method === "execFileSync") {
+        if (method === "spawnSync")
+            noteExit(launched?.signal, launched?.status, launched?.pid, args, started);
+        if (coverage)
+            rewriteV8Coverage(coverage);
+    }
     else if (typeof launched?.once === "function")
-        launched.once("exit", (code, signal) => noteExit(signal, code, launched.pid, args, started));
+        launched.once("exit", (code, signal) => {
+            noteExit(signal, code, launched.pid, args, started);
+            if (coverage)
+                rewriteV8Coverage(coverage);
+        });
     return launched;
 }
 function patchChildProcesses() {
