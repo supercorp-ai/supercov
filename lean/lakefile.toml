@@ -18,3 +18,7 @@ globs = ["CheckGen.+"]
 [[lean_exe]]
 name = "check"
 root = "CheckGen.Run"
+
+[[lean_lib]]
+name = "Theorems"
+globs = ["Theorems.+"]
