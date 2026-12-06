@@ -427,6 +427,23 @@ pub fn isolated_workspace_path(root: &Path, run_id: &str) -> Result<PathBuf, Wor
         .join(copy_layout(root)?))
 }
 
+/// Whether a directory is a linked worktree: its `.git` is a file naming a
+/// directory under the repository's `.git/worktrees`. A submodule's names one
+/// under `.git/modules`, and is part of the project.
+fn linked_worktree(path: &Path) -> bool {
+    let git = path.join(".git");
+    // Most directories have none: only those that do are read.
+    git.is_file()
+        && fs::read_to_string(git).is_ok_and(|text| {
+            text.strip_prefix("gitdir:").is_some_and(|gitdir| {
+                Path::new(gitdir.trim())
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|parent| parent == "worktrees")
+            })
+        })
+}
+
 pub(crate) fn owned_workspace_path(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
         && fs::symlink_metadata(path.join(WORKSPACE_MARKER))
@@ -731,6 +748,13 @@ fn copy_tree<Operations: WorkspaceOperations>(
         let from = entry.path();
         let metadata = fs::symlink_metadata(&from).map_err(|error| io_error(&from, error))?;
         if metadata.file_type().is_dir() && owned_workspace_path(&from) {
+            continue;
+        }
+        // Another checkout of the repository (`git worktree add`, as an
+        // agent's worktrees under `.claude/worktrees`) is not the project:
+        // copied, twenty of them made the copy 96 GB and twenty minutes, their
+        // build outputs and all.
+        if metadata.file_type().is_dir() && linked_worktree(&from) {
             continue;
         }
         let to = destination.join(&name);
