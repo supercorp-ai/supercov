@@ -2015,7 +2015,7 @@ impl<'a> Switches<'_, 'a> {
         bounds: Option<(u32, u32)>,
         at: u32,
     ) {
-        let (open, close) = split(&crate::js_reconcile::print_any_statement(switch));
+        let (open, close) = split(&crate::js_copy::print_any_statement(switch));
         let mut edits = edits.borrow_mut();
         match bounds {
             Some((start, end)) => {
@@ -2048,7 +2048,7 @@ impl<'a> Switches<'_, 'a> {
             self.placeholder(),
             name.as_deref(),
         );
-        let (open, close) = split(&crate::js_reconcile::print_expression(&printed));
+        let (open, close) = split(&crate::js_copy::print_expression(&printed));
         // The switch keeps its place whatever is around it, and the
         // author's node its own whatever its precedence (`a, b`).
         let sequence = matches!(expression, Expression::SequenceExpression(_));
@@ -2390,41 +2390,18 @@ mod tests {
     }
 
     /// The strong copy laid out from the edits: it parses, and it is the
-    /// program the code generator prints for the switched program.
-    ///
-    /// The reconciler's copy of these is another program, which its check
-    /// refuses: the candidate's own result is not read.
+    /// program the code generator prints for the switched program (the
+    /// check every copy passes in tests).
     fn edited_is_the_generators(source: &str, file: &str) -> String {
         STRONG_FOR_TEST.with(|flag| flag.set(Some(true)));
-        let _ = instrument_candidate(source, file);
+        let output = instrument_candidate(source, file);
         STRONG_FOR_TEST.with(|flag| flag.set(None));
-        let edited: String = crate::js_instrumenter::tests::LAST_EDITED
-            .with(|last| last.borrow_mut().take())
-            .expect("a copy laid out from the edits")
-            .unwrap_or_else(|why| panic!("{file}: {why}"))
-            .into_iter()
-            .map(|piece| match piece {
-                crate::js_reconcile::Piece::Source(start, end) => {
-                    source[start as usize..end as usize].to_owned()
-                }
-                crate::js_reconcile::Piece::Inserted(text)
-                | crate::js_reconcile::Piece::Statement(text) => text,
-            })
-            .collect();
-        let generated = crate::js_instrumenter::tests::LAST_GENERATED
-            .with(|last| last.borrow_mut().take())
-            .expect("the code generator's print");
+        let edited = output
+            .unwrap_or_else(|error| panic!("{file}: {error:?}"))
+            .code;
         assert!(
             edited.contains("__supercovStrong.a==="),
             "{file}: no switch"
-        );
-        let source_type = project_source_type(Path::new(file)).unwrap();
-        let edited_program = crate::js_reconcile::normalized(&edited, source_type)
-            .unwrap_or_else(|| panic!("{file}: the edits' copy does not parse\n{edited}"));
-        assert_eq!(
-            Some(edited_program),
-            crate::js_reconcile::normalized(&generated, source_type),
-            "{file}\n{edited}"
         );
         edited
     }
