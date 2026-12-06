@@ -1814,7 +1814,7 @@ fn coverage_patch_command(arguments: &[String]) -> ExitCode {
         let changed = changed_lines_against(&root, &base, &view)?;
         let patch = supercov_engine::patch_view::build(&view, &changed);
         let passed = floor.is_none_or(|ppm| patch.is_empty() || patch.meets(ppm));
-        let needs = changed_line_needs(&root, &patch, &filter_arguments)?;
+        let needs = changed_line_needs(&root, &view, &changed, &filter_arguments)?;
         if json {
             print!(
                 "{}",
@@ -1920,36 +1920,39 @@ struct ChangedLineNeed {
 /// the expression it sits on.
 fn changed_line_needs(
     root: &Path,
-    patch: &supercov_engine::patch_view::PatchView,
+    view: &supercov_engine::run_view::RunView,
+    changed: &supercov_engine::patch_view::ChangedLines,
     filter_arguments: &[String],
 ) -> Result<Vec<ChangedLineNeed>, String> {
-    let files = patch
-        .files
+    // Every changed line of a measured file, not only those the run counts
+    // as lines: a JVM run counts statements, so a changed `if` is no line of
+    // its own, yet a branch or condition on it can still need a test.
+    let files = changed
         .iter()
-        .filter(|file| !file.executable.is_empty())
+        .filter(|(file, _)| view.file(file).is_some())
         .collect::<Vec<_>>();
     let names = files
         .iter()
-        .map(|file| file.file.clone())
+        .map(|(file, _)| (*file).clone())
         .collect::<Vec<_>>();
-    let details = gaps_export::file_details(root, &patch.run, &names, filter_arguments)?;
+    let details = gaps_export::file_details(root, &view.run, &names, filter_arguments)?;
     Ok(files
         .into_iter()
         .zip(details)
-        .flat_map(|(file, detail)| {
-            let text = fs::read_to_string(root.join(&file.file)).unwrap_or_default();
+        .flat_map(|((file, lines_changed), detail)| {
+            let text = fs::read_to_string(root.join(file)).unwrap_or_default();
             let lines = text.lines().collect::<Vec<_>>();
             detail
                 .gap_lines
                 .into_iter()
-                .filter(|gap| file.executable.contains(&gap.line))
+                .filter(|gap| lines_changed.contains(&gap.line))
                 .map(|gap| ChangedLineNeed {
-                    file: file.file.clone(),
+                    file: file.clone(),
                     line: gap.line,
                     needs: if gap.state == "missing" {
                         Vec::new()
                     } else {
-                        human_query::file_gap_needs(&gap.state, &gap.obligations)
+                        merged_needs(human_query::file_gap_needs(&gap.state, &gap.obligations))
                     },
                     source: lines
                         .get(gap.line - 1)
@@ -1964,6 +1967,29 @@ fn changed_line_needs(
                 .collect::<Vec<_>>()
         })
         .collect())
+}
+
+/// A line's needs once each: what was not seen, then the tests that would
+/// show it. Two conditions of one decision usually need the same test, and
+/// a decision split in two outcomes says it was never true twice.
+fn merged_needs(needs: Vec<String>) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut tests = Vec::new();
+    for need in needs {
+        let (fact, test) = need
+            .split_once("; needs ")
+            .map_or((need.as_str(), None), |(fact, test)| (fact, Some(test)));
+        if !seen.iter().any(|each: &String| each == fact) {
+            seen.push(fact.to_owned());
+        }
+        if let Some(test) = test.map(|test| format!("needs {test}"))
+            && !tests.contains(&test)
+        {
+            tests.push(test);
+        }
+    }
+    seen.extend(tests);
+    seen
 }
 
 fn render_needs(needs: &[ChangedLineNeed]) -> String {
