@@ -91,7 +91,7 @@ jobs:
   # src/ with the test files, then kernel-check one theorem per test (SgTheorems).
   sg-theorems:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -129,7 +129,7 @@ jobs:
           lake build sg-screen SgTheorems.Speed
           files=$(python3 -c "import json; print(' '.join(sorted({r['file'] for r in map(json.loads, open('SgTests/data/tests-0e25afe.jsonl')) if r['pure']})))")
           .lake/build/bin/sg-screen $files > "$RUNNER_TEMP/screen.jsonl"
-          SG_SPEED=1 SgTests/kernel.sh "$RUNNER_TEMP/screen.jsonl" "$RUNNER_TEMP/speed.jsonl" 900 3
+          SG_SPEED=1 SgTests/kernel.sh "$RUNNER_TEMP/screen.jsonl" "$RUNNER_TEMP/speed.jsonl" 180 3
           python3 - "$RUNNER_TEMP/speed.jsonl" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
           import json, sys, statistics as st
           rows = [json.loads(l) for l in open(sys.argv[1])]

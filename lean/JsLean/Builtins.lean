@@ -37,7 +37,7 @@ def findIdxVal (xs : Array Val) (v : Val) : JS (Option Nat) := do
     if ← strictEq xs[i] v then return some i
   return none
 
-/-! ## JSON.stringify (no replacer) -/
+/-! ## JSON.stringify (no replacer, no indentation) -/
 
 def hexDigit (n : Nat) : UInt16 := (if n < 10 then 48 + n else 87 + n).toUInt16
 
@@ -61,57 +61,41 @@ def jsonQuote (s : Str) : Str := Id.run do
     else out := out.push u
   return out.push 34
 
-/-- `JSON.stringify(v, null, space)`; `none` is `undefined` (functions, undefined). `gap` is the
-indentation unit (empty: no line breaks), `ind` the current indentation (ECMA-262
-SerializeJSONObject / SerializeJSONArray). -/
-def jsonStringifyG (gap : Str) : Nat → Str → Val → JS (Option Str)
-  | 0, _, _ => unsup "JSON.stringify nesting"
-  | _, _, .undef => return none
-  | _, _, .null => return some (Str.ofString "null")
-  | _, _, .bool b => return some (Str.ofString (if b then "true" else "false"))
-  | _, _, .num f => if f.isNaN || f.isInf then return some (Str.ofString "null") else some <$> toStr (.num f)
-  | _, _, .str s => return some (jsonQuote s)
-  | _, _, .ext _ => unsup "JSON.stringify of an import"
-  | n + 1, ind, .ref a => do
+/-- `JSON.stringify(v)`; `none` is `undefined` (functions, undefined). -/
+def jsonStringify : Nat → Val → JS (Option Str)
+  | 0, _ => unsup "JSON.stringify nesting"
+  | _, .undef => return none
+  | _, .null => return some (Str.ofString "null")
+  | _, .bool b => return some (Str.ofString (if b then "true" else "false"))
+  | _, .num f => if f.isNaN || f.isInf then return some (Str.ofString "null") else some <$> toStr (.num f)
+  | _, .str s => return some (jsonQuote s)
+  | _, .ext _ => unsup "JSON.stringify of an import"
+  | n + 1, .ref a => do
     let o ← load a
-    let ind' := ind ++ gap
-    -- the separator between members, and the text around them
-    let sep : Str := if gap.isEmpty then #[44] else #[44, 10] ++ ind'
-    let wrap (op cl : UInt16) (parts : Array Str) : Str :=
-      if parts.isEmpty then #[op, cl]
-      else if gap.isEmpty then (parts.foldl (fun (acc : Str × Bool) p => (if acc.2 then acc.1 ++ sep ++ p else acc.1 ++ p, true)) (#[op], false)).1.push cl
-      else ((parts.foldl (fun (acc : Str × Bool) p => (if acc.2 then acc.1 ++ sep ++ p else acc.1 ++ p, true)) (#[op, 10] ++ ind', false)).1 ++ #[10] ++ ind).push cl
     match o.kind with
     | .native n _ => if n.startsWith "host:" then unsup "JSON.stringify of a platform object" else return none
     | .closure .. => return none
     | .array => do
       if hasHoles o then unsup "JSON.stringify of an array with holes"
-      let mut parts : Array Str := #[]
-      for x in arrayElems o do
-        parts := parts.push ((← jsonStringifyG gap n ind' x).getD (Str.ofString "null"))
-      return some (wrap 91 93 parts)
+      let mut out : Str := #[91]
+      let xs := arrayElems o
+      for h : i in [0:xs.size] do
+        if i > 0 then out := out.push 44
+        out := out ++ ((← jsonStringify n xs[i]).getD (Str.ofString "null"))
+      return some (out.push 93)
     | .plain => do
       if o.enumAccessors then unsup "JSON.stringify of an object with an accessor"
       if (← lookupSlot a (Str.ofString "toJSON")).isSome then unsup "JSON.stringify calling toJSON"
-      let mut parts : Array Str := #[]
+      let mut out : Str := #[123]
+      let mut first := true
       for (k, v) in o.props do
-        if let some sv := ← jsonStringifyG gap n ind' v then
-          parts := parts.push (jsonQuote k ++ (if gap.isEmpty then #[58] else #[58, 32]) ++ sv)
-      return some (wrap 123 125 parts)
+        if let some sv := ← jsonStringify n v then
+          if !first then out := out.push 44
+          first := false
+          out := out ++ jsonQuote k ++ #[58] ++ sv
+      return some (out.push 125)
     | .error _ => return some (Str.ofString "{}")
     | _ => unsup "JSON.stringify of a built-in object"
-
-/-- `JSON.stringify(v)`; `none` is `undefined` (functions, undefined). -/
-def jsonStringify (n : Nat) (v : Val) : JS (Option Str) := jsonStringifyG #[] n #[] v
-
-/-- The gap of `JSON.stringify`'s `space` argument: up to 10 spaces, or the first 10 code units. -/
-def jsonGap : Val → JS Str
-  | .num f => do
-    let k := if f.isNaN || f < 1 then 0 else if f ≥ 10 then 10 else f.floorK.toUInt64.toNat
-    return Array.replicate k 32
-  | .str s => return s.extract 0 10
-  | .undef | .null | .bool _ => return #[]
-  | _ => unsup "JSON.stringify with an object as space"
 
 /-! ## Globals the library implements (no callbacks needed) -/
 
@@ -142,12 +126,24 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
   | "Math.floor" => some do return .num (← toNum a0).floorK
   | "Math.ceil" => some do return .num (← toNum a0).ceilK
   | "Math.abs" => some do return .num (← toNum a0).abs
+  -- Halves round up (towards +∞), as JS does: floor(x + 0.5), keeping NaN and infinities.
+  | "Math.round" => some do
+    let x ← toNum a0
+    return .num (if x.isNaN || x.isInf then x else (x + 0.5).floor)
+  | "Math.trunc" => some do
+    let x ← toNum a0
+    return .num (if x < 0 then x.ceil else x.floor)
+  | "Math.sign" => some do
+    let x ← toNum a0
+    return .num (if x.isNaN then x else if x > 0 then 1 else if x < 0 then -1 else x)
+  | "Math.sqrt" => some do return .num (← toNum a0).sqrt
+  | "Math.pow" => some do return .num (Float.pow (← toNum a0) (← toNum (arg args 1)))
   | "Number" => some do return .num (← if args.isEmpty then pure 0 else toNum a0)
   | "String" => some do return .str (← if args.isEmpty then pure #[] else toStr a0)
   | "Boolean" => some do return .bool (truthy a0)
   | "JSON.stringify" => some do
-    unless arg args 1 matches .undef | .null do unsup "JSON.stringify with a replacer"
-    match ← jsonStringifyG (← jsonGap (arg args 2)) 64 #[] a0 with
+    if args.size > 1 && !(arg args 1 matches .undef) then unsup "JSON.stringify with a replacer or indentation" else
+    match ← jsonStringify 64 a0 with
     | some s => return .str s
     | none => return .undef
   | "Number.isInteger" => some do match a0 with | .num f => return .bool (!f.isInf && !f.isNaN && f.floorK == f) | _ => return .bool false
@@ -167,6 +163,18 @@ def isWeak (o : Obj) : Bool := o.hidden.any (·.1 == weakKey)
 /-- Values iterated by `for … of` and spread: arrays, strings, Map and Set. -/
 def iterate (v : Val) : JS (Array Val) := do
   match v with
+  | .ref a =>
+    let o ← load a
+    match o.kind with
+    -- an iterator from keys/values/entries: what it has not yielded yet
+    | .native "iter" #[.ref arr, .num i] =>
+      let xs := arrayElems (← load arr)
+      store a { o with kind := .native "iter" #[.ref arr, .num xs.size.toFloat] }
+      return xs.extract i.toUInt64.toNat xs.size
+    | _ => iterateBase v
+  | _ => iterateBase v
+where iterateBase (v : Val) : JS (Array Val) := do
+  match v with
   | .str s => return s.map (fun u => .str #[u])  -- code units; surrogate pairs not joined
   | .ref a =>
     let o ← load a
@@ -176,8 +184,34 @@ def iterate (v : Val) : JS (Array Val) := do
     | .array => return arrayElems o
     | .set es => return es
     | .map es => es.mapM fun (k, x) => newArray #[k, x]
+    -- a platform Buffer or Uint8Array: its bytes, as numbers
+    | .native "host:Buffer" #[.str s] | .native "host:Uint8Array" #[.str s] =>
+      return s.map (fun u => .num u.toNat.toFloat)
     | _ => typeError "not iterable"
   | _ => typeError "not iterable"
+
+/-- An iterator over a snapshot of values (Array, Map and Set `keys`/`values`/`entries`):
+`next()` yields them in order; `for … of` and spread read the rest. -/
+def newIter (xs : Array Val) : JS Val := do
+  let arr ← newArray xs
+  return .ref (← alloc { kind := .native "iter" #[arr, .num 0], props := #[] })
+
+/-- `it.next()` of an iterator from `newIter`. -/
+def iterNext (a : Ref) (o : Obj) : JS (Option Val) := do
+  match o.kind with
+  | .native "iter" #[.ref arr, .num i] =>
+    let xs := arrayElems (← load arr)
+    let n := i.toUInt64.toNat
+    let r ← alloc { kind := .plain, props := #[] }
+    if h : n < xs.size then
+      store a { o with kind := .native "iter" #[.ref arr, .num (i + 1)] }
+      putProp (.ref r) (Str.ofString "value") xs[n]
+      putProp (.ref r) (Str.ofString "done") (.bool false)
+    else
+      putProp (.ref r) (Str.ofString "value") .undef
+      putProp (.ref r) (Str.ofString "done") (.bool true)
+    return some (.ref r)
+  | _ => return none
 
 /-- Set a cell holding a flag; `true` when it was already set. -/
 def testAndSet (flag : Val) : JS Bool := do
@@ -338,6 +372,8 @@ def callVal (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
     match (← load a).kind with
     | .native "thenFinally" #[onFinally] => finallyStep d onFinally (arg args 0) false
     | .native "catchFinally" #[onFinally] => finallyStep d onFinally (arg args 0) true
+    -- `Function.prototype.bind`'s result: target, `this`, bound arguments.
+    | .native "bound" data => callVal0 d (data[0]?.getD .undef) (data[1]?.getD .undef) (data.extract 2 data.size ++ args)
     | _ => callVal0 d f this args
   | .ext name =>
     if name.startsWith "global:" then
@@ -516,6 +552,34 @@ def arrMethod (d : Dispatch) (a : Ref) (o : Obj) (m : String) (args : Array Val)
   | "pop" => if xs.isEmpty then return .undef else do setElems a o xs.pop; return xs.back!
   | "shift" => if xs.isEmpty then return .undef else do setElems a o (xs.extract 1 xs.size); return xs[0]!
   | "unshift" => setElems a o (args ++ xs); return .num (xs.size + args.size).toFloat
+  | "sort" | "toSorted" =>
+    -- Stable (insertion sort); `undefined` last; without a comparator, by string code units.
+    let before (x y : Val) : JS Bool := do
+      match x, y with
+      | .undef, _ => return false
+      | _, .undef => return true
+      | _, _ =>
+        if a0 matches .undef then return (← toStr x) < (← toStr y)
+        let r ← toNum (← callVal d a0 .undef #[x, y])
+        return r < 0
+    let mut out : Array Val := #[]
+    for x in xs do
+      let mut i := out.size
+      for _ in [0:out.size] do
+        if i == 0 then break
+        if ← before x out[i - 1]! then i := i - 1 else break
+      out := out.insertIdx! i x
+    if m == "sort" then
+      setElems a o out
+      return .ref a
+    newArray out
+  | "splice" =>
+    let st ← if a0 matches .undef then pure 0 else do pure (clampIdx (← toNum a0) xs.size)
+    let n ← if args.size < 2 then pure (xs.size - st) else do
+      let c ← toNum a1
+      pure (if c.isNaN || c < 0 then 0 else min (xs.size - st) c.floor.toUInt64.toNat)
+    setElems a o (xs.extract 0 st ++ args.extract 2 args.size ++ xs.extract (st + n) xs.size)
+    newArray (xs.extract st (st + n))
   | "slice" =>
     let st ← if a0 matches .undef then pure (0) else do pure (clampIdx (← toNum a0) xs.size)
     let en ← if a1 matches .undef then pure (xs.size) else do pure (clampIdx (← toNum a1) xs.size)
@@ -583,10 +647,35 @@ def arrMethod (d : Dispatch) (a : Ref) (o : Obj) (m : String) (args : Array Val)
       | .ref b => do let ob ← load b; if ob.kind matches .array then out := out ++ arrayElems ob else out := out.push v
       | _ => out := out.push v
     newArray out
-  | "keys" | "values" | "entries" => unsup s!"Array.prototype.{m} iterator"
+  | "at" => do
+    let f ← toNum a0
+    let i : Int := if f.isNaN then 0 else if f < 0 then -((-f).floor.toUInt64.toNat : Int) else (f.floor.toUInt64.toNat : Int)
+    let j := if i < 0 then (xs.size : Int) + i else i
+    return if j < 0 then .undef else xs[j.toNat]?.getD .undef
+  | "findLast" => do
+    for k in [0:xs.size] do
+      let i := xs.size - 1 - k
+      if truthy (← cb xs[i]! i) then return xs[i]!
+    return .undef
+  | "findLastIndex" => do
+    for k in [0:xs.size] do
+      let i := xs.size - 1 - k
+      if truthy (← cb xs[i]! i) then return .num i.toFloat
+    return .num (-1)
+  | "lastIndexOf" => do
+    for k in [0:xs.size] do
+      let i := xs.size - 1 - k
+      if ← strictEq xs[i]! a0 then return .num i.toFloat
+    return .num (-1)
+  | "keys" => newIter ((List.range xs.size).toArray.map fun i => .num i.toFloat)
+  | "values" => newIter xs
+  | "entries" => do
+    let mut out := #[]
+    for h : i in [0:xs.size] do out := out.push (← newArray #[.num i.toFloat, xs[i]])
+    newIter out
   | _ => unsup s!"Array.prototype.{m}"
 
-/-! ## Map and Set (iteration results become arrays) -/
+/-! ## Map and Set (iteration results are iterators over a snapshot) -/
 
 def mapMethod (a : Ref) (o : Obj) (es : Array (Val × Val)) (m : String) (args : Array Val) : JS Val := do
   let k := arg args 0
@@ -608,9 +697,9 @@ def mapMethod (a : Ref) (o : Obj) (es : Array (Val × Val)) (m : String) (args :
     | some i => store a { o with kind := .map (es.eraseIdx! i) }; return .bool true
     | none => return .bool false
   | "clear" => store a { o with kind := .map #[] }; return .undef
-  | "keys" => newArray (es.map (·.1))
-  | "values" => newArray (es.map (·.2))
-  | "entries" => do newArray (← es.mapM fun (k, v) => newArray #[k, v])
+  | "keys" => newIter (es.map (·.1))
+  | "values" => newIter (es.map (·.2))
+  | "entries" => do newIter (← es.mapM fun (k, v) => newArray #[k, v])
   | _ => unsup s!"Map.prototype.{m}"
 
 def setMethod (a : Ref) (o : Obj) (es : Array Val) (m : String) (args : Array Val) : JS Val := do
@@ -632,7 +721,8 @@ def setMethod (a : Ref) (o : Obj) (es : Array Val) (m : String) (args : Array Va
     | some i => store a { o with kind := .set (es.eraseIdx! i) }; return .bool true
     | none => return .bool false
   | "clear" => store a { o with kind := .set #[] }; return .undef
-  | "values" | "keys" => newArray es
+  | "values" | "keys" => newIter es
+  | "entries" => do newIter (← es.mapM fun k => newArray #[k, k])
   | _ => unsup s!"Set.prototype.{m}"
 
 /-- `recv.m(...args)` for everything except regular expressions (see `JsLean.Methods`). -/
@@ -665,6 +755,16 @@ def callMethodBase (d : Dispatch) (recv : Val) (m : String) (args : Array Val) :
       | .closure .. | .native .. | .classCtor .. =>
         match m with
         | "call" => callVal d recv (arg args 0) (args.extract 1 args.size)
+        | "apply" =>
+          let xs ← match arg args 1 with
+            | .undef | .null => pure #[]
+            | .ref b => do
+              let o ← load b
+              if o.kind matches .array then pure (arrayElems o) else unsup "apply with an array-like"
+            | _ => typeError "CreateListFromArrayLike called on non-object"
+          callVal d recv (arg args 0) xs
+        | "bind" =>
+          return .ref (← alloc { kind := .native "bound" (#[recv, arg args 0] ++ args.extract 1 args.size), props := #[] })
         | _ => unsup s!"Function.prototype.{m}"
       | _ => if protoNames.contains m then unsup s!"Object.prototype.{m}" else typeError s!"{m} is not a function"
   | .ext n => callVal d (.ext (n ++ "." ++ m)) recv args
@@ -693,8 +793,82 @@ def builtinGetD (d : Dispatch) (v : Val) (k : String) : JS Val := do
     | _, _ => getPropD d v (Str.ofString k)
   | _ => getPropD d v (Str.ofString k)
 
+/-- SerializeJSONProperty with a replacer and indentation (ECMA-262 §25.5.2.2): `toJSON`, then
+the replacer function called on the holder, then the value; an array replacer lists the keys of
+objects. `none`: the property is left out. -/
+def jsonSerialize (d : Dispatch) (replacer : Val) (keys : Option (Array Str)) (gap : Str) :
+    Nat → Str → Val → Str → Val → JS (Option Str)
+  | 0, _, _, _, _ => unsup "JSON.stringify nesting"
+  | n + 1, indent, holder, key, value => do
+    let mut v := value
+    if let .ref a := v then
+      if (← lookupSlot a (Str.ofString "toJSON")).isSome then
+        let f ← getProp v (Str.ofString "toJSON")
+        if ← isCallable f then v ← callVal d f v #[.str key]
+    if ← isCallable replacer then v ← callVal d replacer holder #[.str key, v]
+    match v with
+    | .ref a =>
+      let o ← load a
+      let inner := indent ++ gap
+      let sep : Str := if gap.isEmpty then #[44] else #[44, 10] ++ inner
+      let open_ : Str := if gap.isEmpty then #[] else #[10] ++ inner
+      let close : Str := if gap.isEmpty then #[] else #[10] ++ indent
+      match o.kind with
+      | .array =>
+        let xs := arrayElems o
+        if xs.isEmpty then return some (Str.ofString "[]")
+        let mut parts : Array Str := #[]
+        for h : i in [0:xs.size] do
+          let k := Str.ofString (toString i)
+          parts := parts.push ((← jsonSerialize d replacer keys gap n inner v k xs[i]).getD (Str.ofString "null"))
+        let body := parts.foldl (fun (acc : Str) p => if acc.isEmpty then p else acc ++ sep ++ p) #[]
+        return some (#[91] ++ open_ ++ body ++ close ++ #[93])
+      | .plain | .error _ =>
+        if o.enumAccessors then unsup "JSON.stringify of an object with an accessor"
+        let props : Array (Str × Val) := if o.kind matches .error _ then #[] else o.props
+        let ks : Array Str := match keys with
+          | some ks => ks.filter fun k => props.any fun p => p.1 == k
+          | none => props.map fun p => p.1
+        let colon : Str := if gap.isEmpty then #[58] else #[58, 32]
+        let mut parts : Array Str := #[]
+        for k in ks do
+          let x := (props.find? (·.1 == k)).map (·.2) |>.getD .undef
+          if let some sv ← jsonSerialize d replacer keys gap n inner v k x then
+            parts := parts.push (jsonQuote k ++ colon ++ sv)
+        if parts.isEmpty then return some (Str.ofString "{}")
+        let body := parts.foldl (fun (acc : Str) p => if acc.isEmpty then p else acc ++ sep ++ p) #[]
+        return some (#[123] ++ open_ ++ body ++ close ++ #[125])
+      | _ => jsonStringify 64 v
+    | w => jsonStringify 64 w
+
+/-- `JSON.stringify(value, replacer, space)` with a replacer or a space. -/
+def jsonStringifyWith (d : Dispatch) (args : Array Val) : JS Val := do
+  let replacer := arg args 1
+  let keys ← match replacer with
+    | .ref a => do
+      let o ← load a
+      if o.kind matches .array then
+        let mut ks : Array Str := #[]
+        for x in arrayElems o do
+          match x with
+          | .str s => if !ks.contains s then ks := ks.push s
+          | .num _ => let s ← toStr x; if !ks.contains s then ks := ks.push s
+          | _ => pure ()
+        pure (some ks)
+      else pure none
+    | _ => pure none
+  let gap : Str ← match arg args 2 with
+    | .num f => pure (Array.replicate (if f.isNaN || f < 1 then 0 else if f > 10 then 10 else f.toUInt64.toNat) 32)
+    | .str s => pure (s.extract 0 10)
+    | _ => pure #[]
+  let holder ← newObject #[(#[], arg args 0)]
+  match ← jsonSerialize d replacer keys gap 64 #[] holder #[] (arg args 0) with
+  | some s => return .str s
+  | none => return .undef
+
 /-- A global function call: the library's, or the caller's (`Ext`). -/
 def globalCall (d : Dispatch) (name : String) (args : Array Val) : JS Val :=
+  if name == "JSON.stringify" && args.size > 1 then jsonStringifyWith d args else
   match pureGlobal? name args with
   | some run => run
   | none => callVal d (.ext ("global:" ++ name)) .undef args
@@ -723,7 +897,13 @@ def newBuiltin (name : String) (args : Array Val) : JS Val := do
     unless args.isEmpty || (arg args 0 matches .undef) do unsup s!"new {name} from entries"
     let kind : Kind := if name == "WeakMap" then .map #[] else .set #[]
     return .ref (← alloc { kind, props := #[], hidden := #[(weakKey, .data (.bool true))] })
-  | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" => newError name (arg args 0)
+  | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" => do
+    let e ← newError name (arg args 0)
+    -- InstallErrorCause: an options object with an own `cause`
+    if let .ref o := arg args 1 then
+      if (← load o).props.any (·.1 == Str.ofString "cause") then
+        putProp e (Str.ofString "cause") (← getProp (.ref o) (Str.ofString "cause"))
+    return e
   | _ => unsup s!"new {name}"
 
 def newBuiltinNames : List String := ["Array", "Map", "Set", "WeakMap", "WeakSet", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError"]
@@ -802,7 +982,8 @@ def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
   let mut seen : Array Bool := Array.replicate n false
   let mut todo := #[mi]
   let mut fresh : Array Nat := #[]
-  for _ in [0:n + 1] do
+  -- Each module is pushed once per request of it: the walk ends within edges + 1 steps.
+  for _ in [0:requests.foldl (fun t r => t + r.size) (n + 1)] do
     match todo.back? with
     | none => break
     | some k =>

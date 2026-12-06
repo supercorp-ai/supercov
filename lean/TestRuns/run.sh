@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Run a node:test file in Node and, translated with the platform shims, in Lean, and compare
+# the tests' outcomes. Usage (from lean/): TestRuns/run.sh <project root> <test file, relative>
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+lean_dir=$(dirname "$here")
+bin="$lean_dir/../target/debug/supercov-lean"
+root=$1; test=$2
+work=$(mktemp -d)
+keep=${KEEP:-}
+[ -z "$keep" ] && trap 'rm -r "$work"' EXIT
+stem=$(basename "$test"); stem=${stem%%.*}
+t0=$(python3 -c "import time; print(int(time.time()*1000))")
+rootabs=$(cd "$root" && pwd -P)
+nodeflags=${NODE_FLAGS:-}
+[ -z "$nodeflags" ] && [ -d "$root/node_modules/tsx" ] && nodeflags="--import tsx"
+(cd "$root" && node $nodeflags --experimental-test-module-mocks --test --test-concurrency=1 --test-reporter="$here/reporter.mjs" "$test") > "$work/node.jsonl" 2> "$work/node.err"
+t1=$(python3 -c "import time; print(int(time.time()*1000))")
+mkdir -p "$work/src"
+targs=()
+while IFS= read -r line; do targs+=("$line"); done < <(python3 "$here/prepare.py" "$root" "$test" "$work/src" "$lean_dir/shims")
+"$bin" translate --link --out "$work/gen" --root "$work/src" "${targs[@]}" > "$work/translate.jsonl" 2> "$work/translate.err"
+grep '"ok":false\|"init":false' "$work/translate.jsonl" > "$work/refused.jsonl"
+files=$(python3 "$here/files.py" "$root")
+# Each module's Lean depends only on its own source, so it is compiled once, named by its
+# content, and imported (shims and packages are the same for every test file); only the program
+# that links them is elaborated per run.
+# Compiled against this build of JsLean: the cache is per JsLean build.
+jslean=$(cd "$lean_dir/.lake/build/lib/lean" && find JsLean.olean JsLean -name '*.olean' | sort | xargs cat | shasum -a 256 | cut -c1-16)
+cache=${TESTRUNS_CACHE:-$lean_dir/.lake/testruns-cache}/$jslean
+mkdir -p "$cache/TRC" "$cache/build/TRC"
+imports=()
+for f in "$work/gen"/Generated/M_*.lean; do
+  h=H$(shasum -a 256 "$f" | cut -c1-24)
+  imports+=("$h")
+  if [ ! -f "$cache/build/TRC/$h.olean" ]; then
+    { echo "import JsLean"; echo "set_option maxHeartbeats 0"; grep -v '^import ' "$f"; } > "$cache/TRC/$h.lean"
+    echo "$h"
+  fi
+done > "$work/misses"
+leanpath="$cache/build:$(cd "$lean_dir" && lake env printenv LEAN_PATH)"
+leanbin=$(cd "$lean_dir" && lake env sh -c 'command -v lean')
+# A module that does not compile is left out; the run then reports what it cannot find.
+(cd "$lean_dir" && xargs -P "${TESTRUNS_JOBS:-4}" -I{} sh -c \
+  'LEAN_PATH="$1" "$4" --root="$2" -o "$2/build/TRC/$3.olean.tmp" "$2/TRC/$3.lean" > "$2/TRC/$3.log" 2>&1 && mv "$2/build/TRC/$3.olean.tmp" "$2/build/TRC/$3.olean"' \
+  _ "$leanpath" "$cache" {} "$leanbin" < "$work/misses")
+{ printf "import JsLean\n"
+  for h in "${imports[@]}"; do echo "import TRC.$h"; done
+  printf "set_option maxHeartbeats 0\n"
+  grep -v '^import ' "$work/gen/Generated/Program.lean"
+  sed -e "s#GLOBALS#__shims/node/globals.mjs#; s#TESTSHIM#__shims/node/test.mjs#g; s#TESTFILE#$test#; s#PROJECTROOT#$rootabs#" "$here/Run.lean.in" | python3 -c 'import sys; sys.stdout.write(sys.stdin.read().replace("FILES", sys.argv[1]))' "$files"; } > "$work/run.lean"
+t2=$(python3 -c "import time; print(int(time.time()*1000))")
+(cd "$lean_dir" && LEAN_PATH="$leanpath" "$leanbin" --run "$work/run.lean") > "$work/lean.jsonl" 2> "$work/lean.err"
+t3=$(python3 -c "import time; print(int(time.time()*1000))")
+python3 "$here/where.py" "$work/gen" "$work/lean.jsonl"
+python3 "$here/compare.py" "$work/node.jsonl" "$work/lean.jsonl" "$work/refused.jsonl" \
+  "$(( t1 - t0 ))" "$(( t3 - t2 ))" "$test" "$(( t2 - t1 ))"
+[ -n "$keep" ] && echo "work: $work"

@@ -76,6 +76,16 @@ def asyncRun (body : AJS Val) : JS Val := do
     | other => throw other
   return .ref p
 
+/-- Record the promise of module code that awaits at its top level. Modules that import it are
+evaluated without waiting for it (a model of top-level await for the entry module, whose
+runner waits: `moduleAwaited`). -/
+def moduleAwaits (p : Val) : JS Unit :=
+  modify fun h => { h with globals := h.globals.push ("%module-await", p) }
+
+/-- The latest module promise recorded by `moduleAwaits`, if any. -/
+def moduleAwaited : JS (Option Val) := do
+  return ((← get).globals.reverse.find? (·.1 == "%module-await")).map (·.2)
+
 /-- Run one job; returns the coroutine pool with what it consumed and parked. -/
 def runJob (d : Dispatch) (pool : Array Coro) (j : Job) : JS (Array Coro) := do
   let settleTarget (target : Option Ref) (r : Except Val Val) : JS Unit :=

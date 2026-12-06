@@ -143,6 +143,21 @@ inductive Abrupt where
   | fuel
   deriving Inhabited, Repr
 
+/-- A macrotask of the event loop (`Loop.lean`): a timer (`setTimeout`, `setInterval`), an
+immediate (`setImmediate`), or an event the platform shims post (`delay` 0). It runs `fn` with
+`args` at virtual time `due`; ties go by `seq`. A loop with no `refd` task left is done (Node's
+process would exit). -/
+structure Timer where
+  id : Nat
+  due : Nat
+  seq : Nat
+  fn : Val
+  args : Array Val := #[]
+  /-- `setInterval`'s period. -/
+  every : Option Nat := none
+  refd : Bool := true
+  deriving Inhabited, Repr
+
 structure Heap where
   objs : Array Obj := #[]
   /-- The microtask queue (FIFO). -/
@@ -160,6 +175,19 @@ structure Heap where
   evaluated takes one step; at 0 the run stops with `.fuel`. The caller sets it per run
   (`setSteps`); `loopBound` and dispatch fuel only bound the definitions structurally. -/
   steps : Nat := 2000000
+  /-- The event loop's virtual clock, in milliseconds since the run started. -/
+  clock : Nat := 0
+  /-- Pending macrotasks. -/
+  timers : Array Timer := #[]
+  /-- The next timer id and ordering number. -/
+  nextTimer : Nat := 1
+  /-- Globals the platform shims define (`process`, `fetch`, `Date.now`), by dotted name; reads
+  and calls of untranslated globals look here first. -/
+  globals : Array (String × Val) := #[]
+  /-- Exceptions macrotasks threw that nothing caught (Node's `uncaughtException`). -/
+  uncaught : Array Val := #[]
+  /-- The program-wide id of the translated function running (diagnostics). -/
+  running : Nat := 0
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
@@ -357,7 +385,8 @@ def typeOf : Val → JS Val
   | .num _ => return .str (Str.ofString "number")
   | .str _ => return .str (Str.ofString "string")
   | .ref a => do match (← load a).kind with
-    | .native n _ => return .str (Str.ofString (if n.startsWith "host:" then "object" else "function"))
+    | .native n _ => return .str (Str.ofString (if n == "host:BigInt" then "bigint"
+        else if n.startsWith "host:" then "object" else "function"))
     | .closure .. | .classCtor .. => return .str (Str.ofString "function")
     | _ => return .str (Str.ofString "object")
   | .ext _ => unsup "typeof an import"
@@ -369,9 +398,14 @@ def strictEq : Val → Val → JS Bool
   | .bool a, .bool b => return a == b
   | .num a, .num b => return a == b
   | .str a, .str b => return a == b
-  | .ref a, .ref b => return a == b
-  | .ext a, .ext b => if a == b then return true else unsup "identity of imports"
-  | .ext _, _ | _, .ext _ => unsup "identity of an import"
+  | .ref a, .ref b => do
+    if a == b then return true
+    -- bigints (`bigintLit`) are values: equal digits are the same bigint
+    match (← load a).kind, (← load b).kind with
+    | .native "host:BigInt" #[.str x], .native "host:BigInt" #[.str y] => return x == y
+    | _, _ => return false
+  | .ext a, .ext b => if a == b then return true else unsup s!"identity of imports {a} and {b}"
+  | .ext n, _ | _, .ext n => unsup s!"identity of an import ({n})"
   | _, _ => return false
 
 /-- `==`, for the cases code uses: `x == null` and same-type comparisons. -/
@@ -493,7 +527,10 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
       | .error n =>
         if k == Str.ofString "message" then return .str #[]
         else if k == Str.ofString "name" then return .str n
-        else unsup s!"error property {k.toString}"
+        -- `stack` and `Error.prototype`'s methods are not modelled; any other missing
+        -- property (`code`, `cause`) is absent.
+        else if ["stack", "toString", "constructor"].contains k.toString then unsup s!"error property {k.toString}"
+        else return .undef
       | .native n _ =>
         if n.startsWith "host:" then unsup s!"property {k.toString} of a platform object"
         else if fnProtoNames.contains k.toString || k == Str.ofString "prototype" then unsup s!"function property {k.toString}"

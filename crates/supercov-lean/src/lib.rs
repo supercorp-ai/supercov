@@ -454,9 +454,6 @@ enum Place {
 #[derive(Clone)]
 enum Binding {
     Local,
-    /// A local under another Lean name: it shadows a local of an enclosing block of the same
-    /// function, and Lean does not let a `let` shadow a `let mut` there.
-    LocalAs(String),
     Cell,
     Captured(usize),
     Module(usize),
@@ -514,9 +511,15 @@ struct Ctx<'s> {
     class_privs: Vec<BTreeSet<String>>,
     /// Inside an `async` body, emitting an await-free expression as one `JS` action.
     in_js: bool,
+    /// Lean names of declarations that shadow a local of an enclosing block, by (function
+    /// depth, block depth, name): Lean does not let a `let mut` shadow another.
+    shadow_names: BTreeMap<(usize, usize, String), String>,
     /// Cells created before their declaration (frame depth, scope depth, name), because a
     /// hoisted function declaration captures them.
     precreated: BTreeSet<(usize, usize, String)>,
+    /// Inside an optional chain: the steps before its tail; a nullish optional link ends the
+    /// whole chain with `undefined` (ECMA-262 OptionalChain).
+    chain: Option<Vec<String>>,
     /// Module slots below this are the module's own; the rest are imports (read-only).
     own_slots: usize,
     /// Per module slot: the binding's name, and for imports `(specifier, imported)`.
@@ -534,6 +537,32 @@ struct Ctx<'s> {
 }
 
 /// Whether a loop body leaves the loop by `return`, or by a `break` aimed at it.
+/// Specifiers of `import("literal")` anywhere in a module, in source order.
+fn dynamic_imports(program: &Program) -> Vec<String> {
+    #[derive(Default)]
+    struct Finder {
+        specs: Vec<String>,
+    }
+    impl<'a> Visit<'a> for Finder {
+        fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+            if let Expression::StringLiteral(s) = &it.source
+                && !self.specs.iter().any(|x| x == s.value.as_str())
+            {
+                self.specs.push(s.value.to_string());
+            }
+            walk::walk_import_expression(self, it);
+        }
+    }
+    let mut f = Finder::default();
+    f.visit_program(program);
+    f.specs
+}
+
+/// The module slot name of a dynamic import's namespace.
+fn dynamic_import_local(spec: &str) -> String {
+    format!("%dyn:{spec}")
+}
+
 fn leaves_loop(body: &Statement) -> bool {
     #[derive(Default)]
     struct Finder {
@@ -604,6 +633,41 @@ fn contains_await(e: &Expression) -> bool {
     f.0
 }
 
+/// The size of Lean text after which a module's top-level code continues in a new part.
+const BODY_PART_BYTES: usize = 6000;
+
+/// Whether module code awaits at its top level (not in functions), other than `await import("m")`
+/// of a static specifier, which reads the namespace at once.
+fn top_level_awaits(s: &Statement) -> bool {
+    #[derive(Default)]
+    struct Finder(bool);
+    impl<'a> Visit<'a> for Finder {
+        fn visit_await_expression(&mut self, it: &AwaitExpression<'a>) {
+            let static_import = matches!(
+                it.argument.without_parentheses(),
+                Expression::ImportExpression(ie)
+                    if matches!(ie.source, Expression::StringLiteral(_)) && ie.options.is_none()
+            );
+            if !static_import {
+                self.0 = true;
+            }
+            walk::walk_await_expression(self, it);
+        }
+        fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+            if it.r#await {
+                self.0 = true;
+            }
+            walk::walk_for_of_statement(self, it);
+        }
+        fn visit_function(&mut self, _it: &Function<'a>, _f: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _it: &ArrowFunctionExpression<'a>) {}
+        fn visit_class_body(&mut self, _it: &ClassBody<'a>) {}
+    }
+    let mut f = Finder::default();
+    f.visit_statement(s);
+    f.0
+}
+
 impl<'s> Ctx<'s> {
     fn fresh(&mut self, base: &str) -> String {
         self.tmp += 1;
@@ -632,17 +696,45 @@ impl<'s> Ctx<'s> {
         self.module_vars.get(name).map(|i| Binding::Module(*i))
     }
 
+    /// The Lean name of a local of the current function (`shadow_names` for a shadowing one).
+    fn lname(&self, name: &str) -> String {
+        if let Some(f) = self.frames.last()
+            && let Some(i) = f
+                .scope
+                .iter()
+                .rposition(|m| matches!(m.get(name), Some(Binding::Local | Binding::Cell)))
+            && let Some(n) = self
+                .shadow_names
+                .get(&(self.frames.len(), i, name.to_string()))
+        {
+            return n.clone();
+        }
+        ident(name)
+    }
+
     fn declare(&mut self, name: &str) -> Binding {
         let cell = self
             .frames
             .last()
             .is_some_and(|f| f.info.cells.contains(name));
         let b = if cell { Binding::Cell } else { Binding::Local };
-        self.frame()
-            .scope
-            .last_mut()
-            .unwrap()
-            .insert(name.to_string(), b.clone());
+        let depth = self.frames.len();
+        let f = self.frame();
+        let at = f.scope.len() - 1;
+        // Internal names (`%home`, `%this`) keep their one Lean name.
+        let shadows = !name.starts_with('%')
+            && f.scope[..at]
+                .iter()
+                .any(|m| matches!(m.get(name), Some(Binding::Local | Binding::Cell)));
+        f.scope[at].insert(name.to_string(), b.clone());
+        let key = (depth, at, name.to_string());
+        if shadows {
+            self.tmp += 1;
+            let n = format!("{}_s{}", ident(name), self.tmp);
+            self.shadow_names.insert(key, n);
+        } else {
+            self.shadow_names.remove(&key);
+        }
         b
     }
 
@@ -650,9 +742,8 @@ impl<'s> Ctx<'s> {
 
     fn read_name(&mut self, name: &str) -> R<String> {
         Ok(match self.lookup(name) {
-            Some(Binding::Local) => format!("(pure {})", ident(name)),
-            Some(Binding::LocalAs(n)) => format!("(pure {n})"),
-            Some(Binding::Cell) => format!("(cellGet {})", ident(name)),
+            Some(Binding::Local) => format!("(pure {})", self.lname(name)),
+            Some(Binding::Cell) => format!("(cellGet {})", self.lname(name)),
             Some(Binding::Captured(i)) => format!("(cellGet (cap[{i}]!))"),
             Some(Binding::Module(i)) => {
                 self.record_slot(i);
@@ -664,7 +755,12 @@ impl<'s> Ctx<'s> {
                 "undefined" => "(pure Val.undef)".into(),
                 "NaN" => "(pure (Val.num (0.0/0.0)))".into(),
                 "Infinity" => "(pure (Val.num (1.0/0.0)))".into(),
-                _ => format!("(pure (Val.ext {}))", lean_str(&format!("global:{name}"))),
+                // Resolved on read: a global the platform shims define (`process`), else an
+                // untranslated value.
+                _ => format!(
+                    "(resolveExt (Val.ext {}))",
+                    lean_str(&format!("global:{name}"))
+                ),
             },
         })
     }
@@ -672,9 +768,8 @@ impl<'s> Ctx<'s> {
     /// Statement-level write of a name.
     fn write_name(&mut self, name: &str, value: &str) -> R<String> {
         Ok(match self.lookup(name) {
-            Some(Binding::Local) => format!("{} := {}", ident(name), value),
-            Some(Binding::LocalAs(n)) => format!("{n} := {value}"),
-            Some(Binding::Cell) => format!("cellSet {} {}", ident(name), value),
+            Some(Binding::Local) => format!("{} := {}", self.lname(name), value),
+            Some(Binding::Cell) => format!("cellSet {} {}", self.lname(name), value),
             Some(Binding::Captured(i)) => format!("cellSet (cap[{i}]!) {value}"),
             Some(Binding::Module(i)) if i < self.own_slots => {
                 format!("cellSet (mod[{i}]!) {value}")
@@ -843,7 +938,7 @@ impl<'s> Ctx<'s> {
                     UnaryOperator::UnaryPlus => format!("(do pure (Val.num (← toNum (← {a}))))"),
                     UnaryOperator::Typeof => match &u.argument {
                         Expression::Identifier(id) if self.lookup(&id.name).is_none() => {
-                            format!("(typeOfGlobal {})", lean_str(&id.name))
+                            format!("(typeOfGlobalP {})", lean_str(&id.name))
                         }
                         _ => format!("(do typeOfP (← {a}))"),
                     },
@@ -951,7 +1046,11 @@ impl<'s> Ctx<'s> {
                 }
                 let o = self.expr(&m.object)?;
                 let k = lean_str(&m.property.name);
-                if m.optional {
+                if m.optional
+                    && let Some(g) = self.chain_guard(&o)
+                {
+                    format!("(do builtinGetP d (← {g}) {k})")
+                } else if m.optional {
                     let t = self.fresh("o");
                     format!(
                         "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else builtinGetP d {t} {k})"
@@ -963,7 +1062,11 @@ impl<'s> Ctx<'s> {
             Expression::ComputedMemberExpression(m) => {
                 let o = self.expr(&m.object)?;
                 let k = self.expr(&m.expression)?;
-                if m.optional {
+                if m.optional
+                    && let Some(g) = self.chain_guard(&o)
+                {
+                    format!("(do getVP d (← {g}) (← {k}))")
+                } else if m.optional {
                     let t = self.fresh("o");
                     format!(
                         "(do let {t} ← {o}; if isNullish {t} then pure Val.undef else getVP d {t} (← {k}))"
@@ -972,14 +1075,24 @@ impl<'s> Ctx<'s> {
                     format!("(do getVP d (← {o}) (← {k}))")
                 }
             }
-            Expression::ChainExpression(c) => match &c.expression {
-                ChainElement::CallExpression(call) => self.call(call)?,
-                ChainElement::TSNonNullExpression(x) => self.expr(&x.expression)?,
-                other => {
-                    let m = other.as_member_expression().ok_or("chain")?;
-                    self.member_expr(m)?
+            Expression::ChainExpression(c) => {
+                let saved = self.chain.replace(vec![]);
+                let tail = match &c.expression {
+                    ChainElement::CallExpression(call) => self.call(call),
+                    ChainElement::TSNonNullExpression(x) => self.expr(&x.expression),
+                    other => match other.as_member_expression() {
+                        Some(m) => self.member_expr(m),
+                        None => Err("chain".into()),
+                    },
+                };
+                let steps = std::mem::replace(&mut self.chain, saved).unwrap_or_default();
+                let tail = tail?;
+                if steps.is_empty() {
+                    tail
+                } else {
+                    format!("(do {}; {tail})", steps.join("; "))
                 }
-            },
+            }
             Expression::CallExpression(call) => self.call(call)?,
             Expression::NewExpression(n) => {
                 // Translated classes construct in Lean; imports and untranslated globals become
@@ -1033,6 +1146,14 @@ impl<'s> Ctx<'s> {
             }
             Expression::AwaitExpression(a) => {
                 if !self.frames.last().is_some_and(|f| f.is_async) {
+                    // Module-level `await import("m")`: the namespace, read at once. The module
+                    // was requested and evaluated first; only the turn TLA yields is not modelled.
+                    if let Expression::ImportExpression(ie) = a.argument.without_parentheses()
+                        && let Expression::StringLiteral(lit) = &ie.source
+                        && ie.options.is_none()
+                    {
+                        return self.read_name(&dynamic_import_local(&lit.value));
+                    }
                     return refuse("await outside an async function");
                 }
                 let v = self.expr(&a.argument)?;
@@ -1054,8 +1175,21 @@ impl<'s> Ctx<'s> {
                 r?
             }
             Expression::TaggedTemplateExpression(_) => return refuse("tagged template"),
-            Expression::BigIntLiteral(_) => return refuse("bigint"),
-            Expression::ImportExpression(_) => return refuse("dynamic import"),
+            // An opaque value (`bigintLit`): only arithmetic on it leaves the model, so a
+            // module-level constant or a branch that never runs (`win32` only) costs nothing.
+            Expression::BigIntLiteral(b) => format!(
+                "(bigintLit {})",
+                lean_str(b.raw.as_ref().map_or("0", |r| r.trim_end_matches('n')))
+            ),
+            // `import("m")` of a module linked into the program: its namespace, as a resolved
+            // promise (the module was requested statically, so it has been evaluated).
+            Expression::ImportExpression(ie) => match &ie.source {
+                Expression::StringLiteral(lit) if ie.options.is_none() => {
+                    let read = self.read_name(&dynamic_import_local(&lit.value))?;
+                    format!("(do let v ← {read}; return Val.ref (← promiseResolve v))")
+                }
+                _ => return refuse("dynamic import of a computed specifier"),
+            },
             Expression::YieldExpression(_) => return refuse("yield"),
             Expression::MetaProperty(m) if m.meta.name == "import" => format!(
                 "(pure (Val.ext {}))",
@@ -1071,11 +1205,35 @@ impl<'s> Ctx<'s> {
         })
     }
 
+    /// In a chain, evaluate `v` as a step; the term reads its value.
+    fn chain_step(&mut self, v: &str) -> Option<String> {
+        let t = self.fresh("c");
+        let steps = self.chain.as_mut()?;
+        steps.push(format!("let {t} ← {v}"));
+        Some(format!("(pure {t})"))
+    }
+
+    /// In a chain, evaluate `v` as a step that ends the chain with `undefined` when nullish.
+    fn chain_guard(&mut self, v: &str) -> Option<String> {
+        let t = self.fresh("c");
+        let steps = self.chain.as_mut()?;
+        steps.push(format!("let {t} ← {v}"));
+        steps.push(format!(
+            "if isNullish {t} then return Val.undef else pure ()"
+        ));
+        Some(format!("(pure {t})"))
+    }
+
     fn member_expr(&mut self, m: &MemberExpression) -> R<String> {
         match m {
             MemberExpression::StaticMemberExpression(s) => {
                 let o = self.expr(&s.object)?;
                 let k = lean_str(&s.property.name);
+                if s.optional
+                    && let Some(g) = self.chain_guard(&o)
+                {
+                    return Ok(format!("(do builtinGetP d (← {g}) {k})"));
+                }
                 let t = self.fresh("o");
                 Ok(if s.optional {
                     format!(
@@ -1088,6 +1246,11 @@ impl<'s> Ctx<'s> {
             MemberExpression::ComputedMemberExpression(c) => {
                 let o = self.expr(&c.object)?;
                 let k = self.expr(&c.expression)?;
+                if c.optional
+                    && let Some(g) = self.chain_guard(&o)
+                {
+                    return Ok(format!("(do getVP d (← {g}) (← {k}))"));
+                }
                 let t = self.fresh("o");
                 Ok(if c.optional {
                     format!(
@@ -1113,6 +1276,11 @@ impl<'s> Ctx<'s> {
         let o = self.expr(&m.object)?;
         let name = self.private_name(&m.field.name)?;
         let home = self.read_home()?;
+        if m.optional
+            && let Some(g) = self.chain_guard(&o)
+        {
+            return Ok(format!("(do privGet (← {g}) (← {home}) {name})"));
+        }
         Ok(if m.optional {
             let t = self.fresh("o");
             format!(
@@ -1175,6 +1343,46 @@ impl<'s> Ctx<'s> {
                     ))
                 }
             }
+            Expression::StaticMemberExpression(m)
+                if self.chain.is_some() && (m.optional || c.optional) =>
+            {
+                let o = self.expr(&m.object)?;
+                let name = lean_str(&m.property.name);
+                let o = if m.optional {
+                    self.chain_guard(&o)
+                } else {
+                    self.chain_step(&o)
+                }
+                .ok_or("chain")?;
+                if c.optional {
+                    let f = self
+                        .chain_guard(&format!("(do builtinGetP d (← {o}) {name})"))
+                        .ok_or("chain")?;
+                    Ok(format!("(do callValP d (← {f}) (← {o}) {args})"))
+                } else {
+                    Ok(format!("(do callMethodP d (← {o}) {name} {args})"))
+                }
+            }
+            Expression::ComputedMemberExpression(m)
+                if self.chain.is_some() && (m.optional || c.optional) =>
+            {
+                let o = self.expr(&m.object)?;
+                let o = if m.optional {
+                    self.chain_guard(&o)
+                } else {
+                    self.chain_step(&o)
+                }
+                .ok_or("chain")?;
+                let k = self.expr(&m.expression)?;
+                let f = format!("(do getVP d (← {o}) (← {k}))");
+                let f = if c.optional {
+                    self.chain_guard(&f)
+                } else {
+                    self.chain_step(&f)
+                }
+                .ok_or("chain")?;
+                Ok(format!("(do callValP d (← {f}) (← {o}) {args})"))
+            }
             Expression::StaticMemberExpression(m) => {
                 let o = self.expr(&m.object)?;
                 let name = lean_str(&m.property.name);
@@ -1198,6 +1406,11 @@ impl<'s> Ctx<'s> {
             }
             _ => {
                 let f = self.expr(callee)?;
+                if c.optional
+                    && let Some(g) = self.chain_guard(&f)
+                {
+                    return Ok(format!("(do callValP d (← {g}) Val.undef {args})"));
+                }
                 if c.optional {
                     let t = self.fresh("f");
                     Ok(format!(
@@ -1283,12 +1496,12 @@ impl<'s> Ctx<'s> {
     fn place_write(&mut self, p: &Place, v: &str, in_expr: bool) -> R<String> {
         Ok(match p {
             Place::Name(n) => {
-                if in_expr && matches!(self.lookup(n), Some(Binding::Local | Binding::LocalAs(_))) {
+                if in_expr && matches!(self.lookup(n), Some(Binding::Local)) {
                     return refuse("assignment to a local inside an expression");
                 }
                 self.write_name(n, v)?
             }
-            Place::Member(o, k) => format!("putVD d {o} {k} {v}"),
+            Place::Member(o, k) => format!("putVP d {o} {k} {v}"),
             Place::Private(o, h, n) => format!("privSet {o} {h} {n} {v}"),
         })
     }
@@ -1398,11 +1611,9 @@ impl<'s> Ctx<'s> {
         let mut caps = Vec::new();
         for name in &info.free {
             match self.lookup(name) {
-                Some(Binding::Cell) => caps.push(ident(name)),
+                Some(Binding::Cell) => caps.push(self.lname(name)),
                 Some(Binding::Captured(i)) => caps.push(format!("cap[{i}]!")),
-                Some(Binding::Local | Binding::LocalAs(_)) => {
-                    return refuse(format!("captured non-cell {name}"))
-                }
+                Some(Binding::Local) => return refuse(format!("captured non-cell {name}")),
                 _ => {}
             }
         }
@@ -1436,7 +1647,7 @@ impl<'s> Ctx<'s> {
         } else {
             let b = self.declare(&name);
             if matches!(b, Binding::Cell) {
-                let _ = writeln!(out, "{ind}let {} ← cellNew Val.undef", ident(&name));
+                let _ = writeln!(out, "{ind}let {} ← cellNew Val.undef", self.lname(&name));
             }
             b
         };
@@ -1446,10 +1657,10 @@ impl<'s> Ctx<'s> {
         }
         match b {
             Binding::Cell => {
-                let _ = writeln!(out, "{ind}cellSet {} {f}", ident(&name));
+                let _ = writeln!(out, "{ind}cellSet {} {f}", self.lname(&name));
             }
             _ => {
-                let _ = writeln!(out, "{ind}let mut {} := {f}", ident(&name));
+                let _ = writeln!(out, "{ind}let mut {} := {f}", self.lname(&name));
             }
         }
         for l in statics {
@@ -1468,12 +1679,12 @@ impl<'s> Ctx<'s> {
             None
         };
         if matches!(b, Some(Binding::Cell)) {
-            pre.push(format!("let {} ← cellNew Val.undef", ident(name)));
+            pre.push(format!("let {} ← cellNew Val.undef", self.lname(name)));
         }
         let (lines, f, statics) = self.class_def(c, name)?;
         pre.extend(lines);
         if matches!(b, Some(Binding::Cell)) {
-            pre.push(format!("cellSet {} {f}", ident(name)));
+            pre.push(format!("cellSet {} {f}", self.lname(name)));
         }
         pre.extend(statics);
         pre.push(format!("pure {f}"));
@@ -2089,7 +2300,9 @@ impl<'s> Ctx<'s> {
                     &self.fid_hash,
                 ));
                 self.fid_hash[fid] = hash.clone();
-                self.defs[fid] = Some(def);
+                // Named for diagnostics (`functionAt`); not part of the fingerprint.
+                let label = name.replace("-/", "- /");
+                self.defs[fid] = Some(format!("/-- fn `{label}` line {line} -/\n{def}"));
                 if !opts.unreported {
                     self.reports.push(FunctionReport {
                         name: name.into(),
@@ -2178,34 +2391,44 @@ impl<'s> Ctx<'s> {
     /// Function declarations are visible before their statement: bind them first. The block's
     /// variables they capture get their cells first too, so the closures share them.
     fn hoist_functions(&mut self, stmts: &[Statement], out: &mut String, ind: &str) -> R<()> {
-        if stmts
+        // A captured `let`, `const` or class is in scope (in its dead zone) from the start of its
+        // block, so a closure made earlier in the block reaches it; with function declarations,
+        // a captured `var` of the block gets its cell first too.
+        let has_fns = stmts
             .iter()
-            .any(|s| matches!(s, Statement::FunctionDeclaration(_)))
-        {
-            let mut names = Vec::new();
-            for s in stmts {
-                match s {
-                    Statement::VariableDeclaration(v) => {
+            .any(|s| matches!(s, Statement::FunctionDeclaration(_)));
+        let mut names = Vec::new();
+        for s in stmts {
+            match s {
+                Statement::VariableDeclaration(v) => {
+                    let lexical = v.kind != VariableDeclarationKind::Var;
+                    if lexical || has_fns {
+                        let mut ns = Vec::new();
                         for d in &v.declarations {
-                            collect_binding_names(&d.id, &mut names);
+                            collect_binding_names(&d.id, &mut ns);
                         }
+                        names.extend(ns.into_iter().map(|n| (n, lexical)));
                     }
-                    Statement::ClassDeclaration(c) => names.push(class_binding_name(c)),
-                    _ => {}
                 }
+                Statement::ClassDeclaration(c) => names.push((class_binding_name(c), true)),
+                _ => {}
             }
-            let depth = self.frames.len();
-            for n in names {
-                let f = self.frames.last().ok_or("frame")?;
-                let scope_depth = f.scope.len();
-                if !f.info.cells.contains(&n) || f.scope.last().is_some_and(|m| m.contains_key(&n))
-                {
-                    continue;
-                }
-                self.declare(&n);
-                let _ = writeln!(out, "{ind}let {} ← cellNew Val.undef", ident(&n));
-                self.precreated.insert((depth, scope_depth, n));
+        }
+        let depth = self.frames.len();
+        for (n, lexical) in names {
+            let f = self.frames.last().ok_or("frame")?;
+            let scope_depth = f.scope.len();
+            if !f.info.cells.contains(&n) || f.scope.last().is_some_and(|m| m.contains_key(&n)) {
+                continue;
             }
+            self.declare(&n);
+            let make = if lexical {
+                "cellNewTDZ"
+            } else {
+                "cellNew Val.undef"
+            };
+            let _ = writeln!(out, "{ind}let {} ← {make}", self.lname(&n));
+            self.precreated.insert((depth, scope_depth, n));
         }
         // Every declaration's cell exists before any closure is made, so declarations can
         // capture each other.
@@ -2215,7 +2438,7 @@ impl<'s> Ctx<'s> {
                 let name = f.id.as_ref().ok_or("function name")?.name.to_string();
                 let b = self.declare(&name);
                 if matches!(b, Binding::Cell) {
-                    let _ = writeln!(out, "{ind}let {} ← cellNew Val.undef", ident(&name));
+                    let _ = writeln!(out, "{ind}let {} ← cellNew Val.undef", self.lname(&name));
                 }
                 fns.push((f, name, b));
             }
@@ -2238,10 +2461,10 @@ impl<'s> Ctx<'s> {
             let clo = self.closure(fid, f.span.start)?;
             match b {
                 Binding::Cell => {
-                    let _ = writeln!(out, "{ind}cellSet {} (← {clo})", ident(&name));
+                    let _ = writeln!(out, "{ind}cellSet {} (← {clo})", self.lname(&name));
                 }
                 _ => {
-                    let _ = writeln!(out, "{ind}let {} ← {clo}", ident(&name));
+                    let _ = writeln!(out, "{ind}let {} ← {clo}", self.lname(&name));
                 }
             }
         }
@@ -2261,34 +2484,16 @@ impl<'s> Ctx<'s> {
             BindingPattern::BindingIdentifier(id) => {
                 let name = id.name.to_string();
                 if self.take_precreated(&name) {
-                    let _ = writeln!(out, "{ind}cellSet {} {v}", ident(&name));
+                    let _ = writeln!(out, "{ind}cellSet {} {v}", self.lname(&name));
                     return Ok(());
                 }
-                // a local of an enclosing block of this function with the same name
-                let shadows = matches!(self.lookup(&name), Some(Binding::Local | Binding::LocalAs(_)))
-                    && !self
-                        .frames
-                        .last()
-                        .is_some_and(|f| f.scope.last().is_some_and(|s| s.contains_key(&name)));
                 match self.declare(&name) {
                     Binding::Cell => {
-                        let _ = writeln!(out, "{ind}let {} ← cellNew {v}", ident(&name));
+                        let _ = writeln!(out, "{ind}let {} ← cellNew {v}", self.lname(&name));
                     }
                     _ => {
                         let m = if mutable { "let mut" } else { "let" };
-                        let lean = if shadows {
-                            self.tmp += 1;
-                            let alias = format!("{}_s{}", ident(&name), self.tmp);
-                            self.frame()
-                                .scope
-                                .last_mut()
-                                .unwrap()
-                                .insert(name.clone(), Binding::LocalAs(alias.clone()));
-                            alias
-                        } else {
-                            ident(&name)
-                        };
-                        let _ = writeln!(out, "{ind}{m} {lean} := {v}");
+                        let _ = writeln!(out, "{ind}{m} {} := {v}", self.lname(&name));
                     }
                 }
             }
@@ -2411,6 +2616,21 @@ impl<'s> Ctx<'s> {
             Statement::VariableDeclaration(v) => {
                 let mutable = v.kind != VariableDeclarationKind::Const;
                 for d in &v.declarations {
+                    // A captured `let`/`const` is in scope (in its dead zone) while its own
+                    // initialiser runs: `const t = setInterval(() => clearInterval(t), 10)`.
+                    if let (BindingPattern::BindingIdentifier(id), Some(_)) = (&d.id, &d.init) {
+                        let n = id.name.to_string();
+                        let depth = self.frames.len();
+                        let f = self.frames.last().ok_or("frame")?;
+                        let scope_depth = f.scope.len();
+                        if f.info.cells.contains(&n)
+                            && !f.scope.last().is_some_and(|m| m.contains_key(&n))
+                        {
+                            self.declare(&n);
+                            let _ = writeln!(out, "{ind}let {} ← cellNewTDZ", self.lname(&n));
+                            self.precreated.insert((depth, scope_depth, n));
+                        }
+                    }
                     let val = match &d.init {
                         Some(e) => format!("(← {})", self.expr(e)?),
                         None => "Val.undef".into(),
@@ -2871,7 +3091,9 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         in_switch: 0,
         class_privs: vec![],
         in_js: false,
+        shadow_names: BTreeMap::new(),
         precreated: BTreeSet::new(),
+        chain: None,
         own_slots: 0,
         slot_names: vec![],
         slot_imports: vec![],
@@ -3052,6 +3274,16 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
             other => top_stmts.push(other),
         }
     }
+    // `import("m")`: a namespace import the expression reads.
+    for spec in dynamic_imports(&program) {
+        request(&mut link, &spec);
+        link.imports.push(ImportEntry {
+            specifier: spec.clone(),
+            imported: "*".into(),
+            local: dynamic_import_local(&spec),
+            used: true,
+        });
+    }
     // Variables and classes.
     for s in &top_stmts {
         let class = match s {
@@ -3159,20 +3391,32 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
     // The module's own calls are those of its top-level code (functions were reported).
     cx.calls = vec![BTreeSet::new()];
 
-    // Module evaluation: the top-level statements in order, as `body`.
+    // Module evaluation: the top-level statements in order, as `body`. Module code that awaits
+    // runs as an async body: its first `await` ends `body`, the rest runs as continuations, and
+    // the body's promise is recorded (`moduleAwaits`) for the runner to wait on.
+    let tla = top_stmts.iter().any(|s| top_level_awaits(s));
     cx.frames.push(Frame {
         info: top_info,
         cap: vec![],
         scope: vec![BTreeMap::new()],
-        // Module code has no `this` of its own (ESM: undefined) and no `await` (not modelled).
+        // Module code has no `this` of its own (ESM: undefined).
         is_arrow: true,
-        is_async: false,
+        is_async: tla,
         ctor: None,
         home: None,
     });
     let mut init_body = String::new();
+    // Where the body splits into separately compiled parts (a sync body only): Lean's compiler
+    // is superlinear in one definition's size, and module code that builds many values at its
+    // top level (schemas, tables) is long.
+    let mut cuts: Vec<usize> = vec![];
+    let mut part_start = 0usize;
     let init_result: R<()> = (|| {
         for s in &top_stmts {
+            if !tla && init_body.len() - part_start > BODY_PART_BYTES {
+                cuts.push(init_body.len());
+                part_start = init_body.len();
+            }
             match s {
                 Statement::VariableDeclaration(v) => cx.module_decl(v, &mut init_body)?,
                 Statement::ExportNamedDeclaration(e) => match &e.declaration {
@@ -3290,10 +3534,30 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         "/-- Function declarations are initialised before any module code runs. -/\ndef instantiate (lk : Link) : JS Unit := do\n    let mod := lk.mod\n    let _ := mod\n{instantiate}    pure ()\n"
     );
     match &init_result {
-        Ok(()) => {
+        Ok(()) if tla => {
             let _ = writeln!(
                 lean,
-                "/-- The module's top-level code. -/\ndef body (lk : Link) : JS Unit := do\n    let d : Dispatch := lk.d\n    let mod := lk.mod\n    let this := Val.undef\n    let cap : Array Val := #[]\n    let _ := d; let _ := mod; let _ := this; let _ := cap\n{init_body}    pure ()\n"
+                "/-- The module's top-level code, which awaits: its promise is recorded. -/\ndef body (lk : Link) : JS Unit := do\n  let p ← asyncRun do\n    let d : Dispatch := lk.d\n    let mod := lk.mod\n    let this := Val.undef\n    let cap : Array Val := #[]\n    let _ := d; let _ := mod; let _ := this; let _ := cap\n{init_body}    return Val.undef\n  moduleAwaits p\n"
+            );
+        }
+        Ok(()) => {
+            let mut bounds = vec![0];
+            bounds.extend(cuts.iter().copied());
+            bounds.push(init_body.len());
+            let parts: Vec<&str> = bounds.windows(2).map(|w| &init_body[w[0]..w[1]]).collect();
+            for (k, part) in parts.iter().enumerate() {
+                let _ = writeln!(
+                    lean,
+                    "/-- The module's top-level code, part {k}. -/\ndef body{k} (lk : Link) : JS Unit := do\n    let d : Dispatch := lk.d\n    let mod := lk.mod\n    let this := Val.undef\n    let cap : Array Val := #[]\n    let _ := d; let _ := mod; let _ := this; let _ := cap\n{part}    pure ()\n"
+                );
+            }
+            let calls: Vec<String> = (0..parts.len())
+                .map(|k| format!("  body{k} lk\n"))
+                .collect();
+            let _ = writeln!(
+                lean,
+                "/-- The module's top-level code. -/\ndef body (lk : Link) : JS Unit := do\n{}",
+                calls.concat()
             );
         }
         Err(why) => {
@@ -3479,7 +3743,54 @@ impl Ctx<'_> {
                 let _ = writeln!(out, "    cellSet (mod[{i}]!) {v}");
                 Ok(())
             }
-            _ => refuse("destructuring at module level"),
+            // Patterns as in `bind_pattern`, each name bound to its module cell.
+            BindingPattern::ObjectPattern(o) => {
+                let t = self.fresh("d");
+                let _ = writeln!(out, "    let {t} := {v}");
+                let mut keys = Vec::new();
+                for prop in &o.properties {
+                    if prop.computed {
+                        let ke = prop.key.as_expression().ok_or("computed key")?;
+                        let k = self.fresh("dk");
+                        let _ = writeln!(out, "    let {k} ← toKey (← {})", self.expr(ke)?);
+                        let get = format!("(← getPropP d {t} {k})");
+                        keys.push(k);
+                        self.bind_module(&prop.value, &get, out)?;
+                        continue;
+                    }
+                    let key = prop.key.static_name().ok_or("pattern key")?.to_string();
+                    let get = format!("(← builtinGetP d {t} {})", lean_str(&key));
+                    keys.push(format!("(Str.ofString {})", lean_str(&key)));
+                    self.bind_module(&prop.value, &get, out)?;
+                }
+                if let Some(rest) = &o.rest {
+                    let r = format!("(← objectRest {t} #[{}])", keys.join(", "));
+                    self.bind_module(&rest.argument, &r, out)?;
+                }
+                Ok(())
+            }
+            BindingPattern::ArrayPattern(a) => {
+                let t = self.fresh("d");
+                let _ = writeln!(out, "    let {t} ← iterate {v}");
+                for (i, el) in a.elements.iter().enumerate() {
+                    if let Some(el) = el {
+                        self.bind_module(el, &format!("(({t}[{i}]?).getD Val.undef)"), out)?;
+                    }
+                }
+                if let Some(rest) = &a.rest {
+                    let n = a.elements.len();
+                    let r = format!("(← newArray ({t}.extract {n} {t}.size))");
+                    self.bind_module(&rest.argument, &r, out)?;
+                }
+                Ok(())
+            }
+            BindingPattern::AssignmentPattern(ap) => {
+                let d = self.expr(&ap.right)?;
+                let t = self.fresh("dv");
+                let _ = writeln!(out, "    let {t} := {v}");
+                let w = format!("(← if {t} matches .undef then {d} else pure {t})");
+                self.bind_module(&ap.left, &w, out)
+            }
         }
     }
 }
@@ -3604,11 +3915,14 @@ enum Res {
 struct Linker<'a> {
     mods: &'a [LinkInput],
     index: HashMap<String, usize>,
+    /// Bare specifiers bound to input modules (`node:events` to a platform shim).
+    aliases: HashMap<String, usize>,
 }
 
 impl Linker<'_> {
     fn target(&self, m: usize, spec: &str) -> Option<usize> {
         resolve_specifier(&self.mods[m].path, spec, &self.index)
+            .or_else(|| self.aliases.get(spec).copied())
     }
 
     /// The slot after a module's own and import slots: its namespace object's cell.
@@ -3710,12 +4024,37 @@ impl Linker<'_> {
 /// untranslated value. Closures hold program-wide function ids (`base + fid`), and one dispatch
 /// over all modules spends one unit of fuel per call.
 pub fn link_program(ns: &str, import_prefix: &str, mods: &[LinkInput]) -> LinkedProgram {
+    link_program_aliased(ns, import_prefix, mods, &[])
+}
+
+/// `link_program` with bare specifiers bound to input modules: `(specifier, module path)`, as
+/// `("node:events", "shims/node/events.mjs")`. A `node:` specifier also binds its bare form
+/// (`events`), as Node resolves both to the same built-in.
+pub fn link_program_aliased(
+    ns: &str,
+    import_prefix: &str,
+    mods: &[LinkInput],
+    aliases: &[(String, String)],
+) -> LinkedProgram {
     let index: HashMap<String, usize> = mods
         .iter()
         .enumerate()
         .map(|(i, m)| (m.path.clone(), i))
         .collect();
-    let lk = Linker { mods, index };
+    let mut bound = HashMap::new();
+    for (spec, path) in aliases {
+        if let Some(&k) = index.get(path) {
+            bound.insert(spec.clone(), k);
+            if let Some(bare) = spec.strip_prefix("node:") {
+                bound.insert(bare.to_string(), k);
+            }
+        }
+    }
+    let lk = Linker {
+        mods,
+        index,
+        aliases: bound,
+    };
     let mut bases = vec![];
     let mut next = 0;
     for m in mods {
@@ -3762,9 +4101,13 @@ pub fn link_program(ns: &str, import_prefix: &str, mods: &[LinkInput]) -> Linked
         .collect();
     let _ = writeln!(
         out,
-        "/-- Every module's functions by program-wide id; one unit of fuel per call. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    traceCall gfid\n    let mods := (← get).modules"
+        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes). -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    traceCall gfid\n    let mods := (← get).modules\n    let outer := (← get).running\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (do"
     );
-    tree(&mut out, mods, &bases, &with_fns, "    ");
+    tree(&mut out, mods, &bases, &with_fns, "      ");
+    let _ = writeln!(
+        out,
+        "      ) fun e => do\n        -- A JavaScript throw may be caught outside: the caller runs again.\n        if e matches .throw _ then modify fun h => {{ h with running := outer }}\n        throw e\n    modify fun h => {{ h with running := outer }}\n    return r"
+    );
     // Instantiation, as data for `linkModules`: own cells, namespaces, bound imports.
     let mut linked = 0;
     let mut external = 0;

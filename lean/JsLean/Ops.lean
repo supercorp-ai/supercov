@@ -63,7 +63,19 @@ def instanceOf (x c : Val) : JS Val := do
       | "global:WeakMap", _ | "global:WeakSet", _ => return .bool false
       | "global:Array", .array => return .bool true
       | "global:Map", _ | "global:Set", _ | "global:Array", _ => return .bool false
-      | _, _ => unsup s!"instanceof {name}"
+      | "global:RegExp", k => return .bool (k matches .regex ..)
+      | "global:Promise", k => return .bool (k matches .promise ..)
+      | "global:Object", _ => return .bool true
+      | "global:Function", k => return .bool (k matches .closure .. | .classCtor .. | .native ..)
+      -- A platform object (`host:Buffer`) is an instance of its class (`global:Buffer`).
+      | n, .native h _ =>
+        if h.startsWith "host:" && n.startsWith "global:" then
+          return .bool ((h.drop 5).toString == (n.drop 7).toString ||
+            ((h.drop 5).toString == "Buffer" && (n.drop 7).toString == "Uint8Array"))
+        else unsup s!"instanceof {name}"
+      | n, _ =>
+        if n.startsWith "global:" && ["Buffer", "Uint8Array", "URL", "URLSearchParams"].contains (n.drop 7).toString
+        then return .bool false else unsup s!"instanceof {name}"
     | _ => return .bool false
   | .ref c' =>
     match (← load c').kind with
@@ -73,6 +85,11 @@ def instanceOf (x c : Val) : JS Val := do
       | _ => typeError "prototype is not an object"
     | _ => unsup "instanceof a translated function"
   | _ => typeError "Right-hand side of 'instanceof' is not callable"
+
+/-- A bigint literal: an opaque value holding its digits. Arithmetic on it, or any conversion,
+is outside the model; holding it (a module-level constant) is not. -/
+def bigintLit (digits : String) : JS Val :=
+  return .ref (← alloc { kind := .native "host:BigInt" #[.str (Str.ofString digits)], props := #[] })
 
 /-- `{ ...v }` into `o`: own enumerable properties, in order. -/
 def spreadInto (o v : Val) : JS Unit := do
@@ -84,7 +101,8 @@ def spreadInto (o v : Val) : JS Unit := do
     match src.kind with
     | .plain | .array => for (k, x) in src.props do putProp o k x
     | _ => unsup "spread of a built-in object"
-  | .str _ => unsup "spread of a string into an object"
+  -- a string's code units, under their indices
+  | .str s => for h : i in [0:s.size] do putProp o (keyOfNat i) (.str #[s[i]])
   | _ => pure ()
 
 /-- `typeof name` for a name nothing declares. -/

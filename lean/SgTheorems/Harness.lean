@@ -22,6 +22,8 @@ reaches one is not converted. -/
 def untranslated : Ext := fun name _ _ h =>
   if name.startsWith "env:" && name.endsWith "#import.meta.url" then
     (.ok (.str (Str.ofString ("file:///supergateway/" ++ ((name.drop 4).toString.dropEnd 16).toString))), h)
+  else if name == "env:project.root" || name == "env:process.cwd()" then
+    (.ok (.str (Str.ofString "/supergateway")), h)
   else if name == "env:process.platform" then (.ok (.str (Str.ofString "linux")), h)
   else if name.startsWith "env:process.env." then (.ok .undef, h)
   else (.error (.unsup s!"untranslated {name}"), h)
