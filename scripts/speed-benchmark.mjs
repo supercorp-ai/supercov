@@ -480,10 +480,10 @@ if (process.env.SPEED_DIAGNOSE === '1') {
   // profiles only.
   for (const suite of process.env.SPEED_DIAGNOSE_PASS === '0' ? [] : suites) {
     reset(`diagnose-${name}-${suite.name}`);
-    if (suite.name === 'e2e' && process.env.SPEED_SAMPLY) {
+    if ((suite.name === 'e2e' || suite.name === 'build') && process.env.SPEED_SAMPLY) {
       // The e2e run's Supercov process alone, natively profiled: its setup,
       // evidence and publication, without the browser and Node beside it.
-      await attachedProfile(project, path, ['--', ...suite.command], `diagnose-${name}-${suite.name}`, join(output, 'samply-e2e.json.gz'));
+      await attachedProfile(project, path, ['--', ...suite.command], `diagnose-${name}-${suite.name}`, join(output, `samply-${suite.name}.json.gz`));
     } else {
       run(project, path, ['--', ...suite.command], `diagnose-${name}-${suite.name}`, { SUPERCOV_PHASE_TIMING: '1' }, true);
     }
