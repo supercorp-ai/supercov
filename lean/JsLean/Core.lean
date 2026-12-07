@@ -15,13 +15,34 @@ namespace JsLean
 /-- A JavaScript string: UTF-16 code units. -/
 abbrev Str := Array UInt16
 
-/-- UTF-16 encoding. Folds over `String.toList` (not `String.foldl`, whose iterator the kernel
-cannot reduce), so proofs can evaluate it on literals. -/
-def Str.ofString (s : String) : Str :=
-  s.toList.foldl (fun acc c =>
-    let n := c.toNat
-    if n < 0x10000 then acc.push n.toUInt16
-    else let m := n - 0x10000; (acc.push (0xD800 + m / 1024).toUInt16).push (0xDC00 + m % 1024).toUInt16) #[]
+/-- UTF-8 bytes (valid, as a `String`'s are) to UTF-16 code units. Structural over the bytes, so
+the kernel evaluates it on a literal's `toByteArray`, which it builds about 20x cheaper than the
+literal's `toList` (that decodes UTF-8 through `String`'s own proofs: a 400-character literal
+took 4.5 s and gigabytes). -/
+def Str.ofUtf8 : List UInt8 → Array UInt16 → Array UInt16
+  | [], acc => acc
+  | b :: t, acc =>
+    let b := b.toNat
+    if b < 0x80 then Str.ofUtf8 t (acc.push b.toUInt16) else
+    match t with
+    | c :: t =>
+      if b < 0xE0 then Str.ofUtf8 t (acc.push ((b % 32) * 64 + c.toNat % 64).toUInt16) else
+      match t with
+      | d :: t =>
+        if b < 0xF0 then
+          Str.ofUtf8 t (acc.push ((b % 16) * 4096 + (c.toNat % 64) * 64 + d.toNat % 64).toUInt16) else
+        match t with
+        | e :: t =>
+          let n := (b % 8) * 262144 + (c.toNat % 64) * 4096 + (d.toNat % 64) * 64 + e.toNat % 64
+          let m := n - 0x10000
+          Str.ofUtf8 t ((acc.push (0xD800 + m / 1024).toUInt16).push (0xDC00 + m % 1024).toUInt16)
+        | [] => acc
+      | [] => acc
+    | [] => acc
+termination_by structural l => l
+
+/-- UTF-16 encoding (through the UTF-8 bytes: see `Str.ofUtf8`). -/
+def Str.ofString (s : String) : Str := Str.ofUtf8 s.toByteArray.data.toList #[]
 
 /-- UTF-16 code units to a `String`: a well-formed surrogate pair is one character, anything
 else one character per unit. Structural recursion, so the kernel can evaluate it. -/
