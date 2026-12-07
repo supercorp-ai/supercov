@@ -12,191 +12,19 @@ on:
 
 permissions:
   contents: read
-  # The deep report reads the compiled report of an earlier run (COMPILED_RUN).
-  actions: read
 
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
   SUPERGATEWAY_SHA: 0e25afeeefe4000b2ef99a1b7aa38675464091f4
-  # The next supergateway commit that changes one source file (src/lib/listenHost.ts): what
-  # recompiling costs after a change.
+  # The next supergateway commit that changes one source file (src/lib/listenHost.ts): what a
+  # one-file change costs.
   SUPERGATEWAY_NEXT: 7a0dfdd
-  SHARDS: "24"
-  # Compiled modules live outside lean/.lake (the toolchain cache): the modules job builds them
-  # once and the shards download them.
-  TESTRUNS_CACHE: /tmp/testruns-cache
-  # The deep embedding (translated code as IR, run by JsLean's evaluator) against the compiled
-  # run of this commit pair: run 47701332856 (its testruns-report). A commit message with [deep]
-  # runs only the deep jobs.
-  COMPILED_RUN: "47701332856"
-  DEEP_SHARDS: "12"
-  # Files the sample job runs compiled again, recording their run time alone.
-  SAMPLE_FILES: >-
-    tests/unauthenticatedWarningE2e.test.ts tests/unauthenticatedWarning.test.ts
-    tests/assertedKeepAlive.test.ts tests/accessCountInvariant.test.ts tests/anyResult.test.ts
+  SHARDS: "12"
 
 jobs:
-  # Every translated module compiled once (cold, timed per module), shared with the shards; then
-  # the next commit on that cache: what a one-file change costs to recompile.
-  modules:
-    if: ${{ !contains(github.event.head_commit.message, '[deep]') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 340
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: supercov-lean
-      - name: Install elan
-        run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.elan/toolchains
-            lean/.lake
-          key: lean-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml') }}
-          restore-keys: lean-
-      - name: Build the translator and JsLean
-        run: |
-          cargo build -p supercov-lean
-          cd lean && lake build JsLean
-      - name: supergateway at the pinned commit
-        run: |
-          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
-          git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_SHA"
-          cd "$RUNNER_TEMP/sg" && npm ci --no-audit --no-fund && npm run build
-      - name: Compile every test file's modules (cold)
-        working-directory: lean
-        run: |
-          cd "$RUNNER_TEMP/sg"
-          files=$(ls tests/*.test.ts | sort)
-          cd "$GITHUB_WORKSPACE/lean"
-          for f in $files; do
-            COMPILE_ONLY="$RUNNER_TEMP/cold.jsonl" timeout 3600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
-          done
-          du -sh "$TESTRUNS_CACHE"
-      - name: Share the module cache
-        run: tar -C /tmp -I 'zstd -T0 -3' -cf "$RUNNER_TEMP/module-cache.tar.zst" testruns-cache
-      - uses: actions/upload-artifact@v4
-        with:
-          name: module-cache
-          path: ${{ runner.temp }}/module-cache.tar.zst
-          compression-level: 0
-          retention-days: 3
-      - name: The next commit on the warm cache
-        working-directory: lean
-        run: |
-          git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_NEXT"
-          changed=$(git -C "$RUNNER_TEMP/sg" diff --name-only "$SUPERGATEWAY_SHA" "$SUPERGATEWAY_NEXT" | paste -sd, -)
-          (cd "$RUNNER_TEMP/sg" && npm ci --no-audit --no-fund && npm run build)
-          cd "$RUNNER_TEMP/sg"
-          files=$(ls tests/*.test.ts | sort)
-          cd "$GITHUB_WORKSPACE/lean"
-          for f in $files; do
-            COMPILE_ONLY="$RUNNER_TEMP/warm.jsonl" timeout 3600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
-          done
-          python3 TestRuns/compile_cost.py "$RUNNER_TEMP/cold.jsonl" "$RUNNER_TEMP/warm.jsonl" TestRuns/data/tests-0e25afe.jsonl "$changed" | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: compile-cost
-          path: |
-            ${{ runner.temp }}/cold.jsonl
-            ${{ runner.temp }}/warm.jsonl
-
-  run:
-    needs: modules
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: supercov-lean
-      - name: Install elan
-        run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.elan/toolchains
-            lean/.lake
-          key: lean-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml') }}
-          restore-keys: lean-
-      - name: Build the translator and JsLean
-        run: |
-          cargo build -p supercov-lean
-          cd lean && lake build JsLean
-      - name: supergateway at the pinned commit
-        run: |
-          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
-          git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_SHA"
-          cd "$RUNNER_TEMP/sg" && npm ci --no-audit --no-fund && npm run build
-      - uses: actions/download-artifact@v4
-        with:
-          name: module-cache
-          path: ${{ runner.temp }}
-      - name: The shared module cache
-        run: |
-          tar -C /tmp -I zstd -xf "$RUNNER_TEMP/module-cache.tar.zst"
-          rm "$RUNNER_TEMP/module-cache.tar.zst"
-      - name: This shard's test files
-        working-directory: lean
-        run: |
-          mkdir -p "$RUNNER_TEMP/results"
-          cd "$RUNNER_TEMP/sg"
-          files=$(ls tests/*.test.ts | sort | awk -v n="$SHARDS" -v s="${{ matrix.shard }}" 'NR % n == s')
-          cd "$GITHUB_WORKSPACE/lean"
-          for f in $files; do
-            out="$RUNNER_TEMP/results/$(echo "$f" | sed 's#/#__#g').out"
-            timeout 1200 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > "$out" 2>&1 || true
-            head -1 "$out" | cut -c1-300
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: testruns-${{ matrix.shard }}
-          path: ${{ runner.temp }}/results
-
-  report:
-    needs: run
-    if: ${{ always() && needs.run.result != 'skipped' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: testruns-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/results
-      - name: supergateway sources
-        run: |
-          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
-          git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_SHA"
-      - name: Report
-        run: python3 lean/TestRuns/report.py "$RUNNER_TEMP/sg" "$RUNNER_TEMP/results" "$RUNNER_TEMP/report.json" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: testruns-report
-          path: ${{ runner.temp }}/report.json
-
   # Every test file's modules converted to IR once (cold, per file), then the next commit on that
   # IR cache: what a one-file change costs when nothing is compiled.
-  deep-ir:
+  ir:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -237,7 +65,7 @@ jobs:
           files=$(ls tests/*.test.ts | sort)
           cd "$GITHUB_WORKSPACE/lean"
           for f in $files; do
-            DEEP=1 COMPILE_ONLY="$RUNNER_TEMP/deep-cold.jsonl" timeout 600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
+            CONVERT_ONLY="$RUNNER_TEMP/cold.jsonl" timeout 600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
           done
           du -sh "$TESTRUNS_IR_CACHE"
       - name: The next commit on the warm IR cache
@@ -250,19 +78,19 @@ jobs:
           files=$(ls tests/*.test.ts | sort)
           cd "$GITHUB_WORKSPACE/lean"
           for f in $files; do
-            DEEP=1 COMPILE_ONLY="$RUNNER_TEMP/deep-warm.jsonl" timeout 600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
+            CONVERT_ONLY="$RUNNER_TEMP/warm.jsonl" timeout 600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
           done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: deep-cost
+          name: ir-cost
           path: |
-            ${{ runner.temp }}/deep-cold.jsonl
-            ${{ runner.temp }}/deep-warm.jsonl
+            ${{ runner.temp }}/cold.jsonl
+            ${{ runner.temp }}/warm.jsonl
             ${{ runner.temp }}/changed.txt
 
   # Every test file run by the IR evaluator (each shard converts what it lacks first).
-  deep-run:
+  run:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -305,106 +133,43 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/results"
           cd "$RUNNER_TEMP/sg"
-          files=$(ls tests/*.test.ts | sort | awk -v n="$DEEP_SHARDS" -v s="${{ matrix.shard }}" 'NR % n == s')
+          files=$(ls tests/*.test.ts | sort | awk -v n="$SHARDS" -v s="${{ matrix.shard }}" 'NR % n == s')
           cd "$GITHUB_WORKSPACE/lean"
           for f in $files; do
             out="$RUNNER_TEMP/results/$(echo "$f" | sed 's#/#__#g').out"
-            DEEP=1 timeout 1200 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > "$out" 2>&1 || true
+            timeout 1200 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > "$out" 2>&1 || true
             head -1 "$out" | cut -c1-300
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: deep-${{ matrix.shard }}
+          name: testruns-${{ matrix.shard }}
           path: ${{ runner.temp }}/results
 
-  # A few files run compiled again on this runner type, with their run time alone, for the
-  # comparison with the evaluator (their modules compile here: the SDK's take most of the job).
-  compiled-sample:
-    if: ${{ contains(github.event.head_commit.message, '[deep]') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 340
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: supercov-lean
-      - name: Install elan
-        run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.elan/toolchains
-            lean/.lake
-          key: lean-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml') }}
-          restore-keys: lean-
-      - name: Build the translator and JsLean
-        run: |
-          cargo build -p supercov-lean
-          cd lean && lake build JsLean JsLean:shared
-      - name: supergateway at the pinned commit
-        run: |
-          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
-          git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_SHA"
-          cd "$RUNNER_TEMP/sg" && npm ci --no-audit --no-fund && npm run build
-      - name: Sample files, compiled
-        working-directory: lean
-        run: |
-          mkdir -p "$RUNNER_TEMP/sample"
-          for f in $SAMPLE_FILES; do
-            out="$RUNNER_TEMP/sample/$(echo "$f" | sed 's#/#__#g').out"
-            timeout 9000 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > "$out" 2>&1 || true
-            head -1 "$out" | cut -c1-300
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: compiled-sample
-          path: ${{ runner.temp }}/sample
-
-  deep-report:
-    needs: [deep-ir, deep-run, compiled-sample]
+  report:
+    needs: [ir, run]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
-          pattern: deep-[0-9]*
+          pattern: testruns-[0-9]*
           merge-multiple: true
           path: ${{ runner.temp }}/results
       - uses: actions/download-artifact@v4
         with:
-          name: deep-cost
+          name: ir-cost
           path: ${{ runner.temp }}/cost
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: compiled-sample
-          path: ${{ runner.temp }}/sample
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: testruns-report
-          run-id: ${{ env.COMPILED_RUN }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/compiled
       - name: supergateway sources
         run: |
           git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
           git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_SHA"
       - name: Report
         run: |
-          mkdir -p "$RUNNER_TEMP/sample"
-          python3 lean/TestRuns/deep_cost.py "$RUNNER_TEMP/cost/deep-cold.jsonl" "$RUNNER_TEMP/cost/deep-warm.jsonl" \
-            "$RUNNER_TEMP/results" lean/TestRuns/data/tests-0e25afe.jsonl "$(cat "$RUNNER_TEMP/cost/changed.txt")" \
-            "$RUNNER_TEMP/compiled/report.json" "$RUNNER_TEMP/sample" >> "$GITHUB_STEP_SUMMARY"
-          python3 lean/TestRuns/report.py "$RUNNER_TEMP/sg" "$RUNNER_TEMP/results" "$RUNNER_TEMP/deep-report.json" >> "$GITHUB_STEP_SUMMARY"
+          python3 lean/TestRuns/cost.py "$RUNNER_TEMP/cost/cold.jsonl" "$RUNNER_TEMP/cost/warm.jsonl" \
+            "$RUNNER_TEMP/results" lean/TestRuns/data/tests-0e25afe.jsonl "$(cat "$RUNNER_TEMP/cost/changed.txt")" >> "$GITHUB_STEP_SUMMARY"
+          python3 lean/TestRuns/report.py "$RUNNER_TEMP/sg" "$RUNNER_TEMP/results" "$RUNNER_TEMP/report.json" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: deep-report
-          path: ${{ runner.temp }}/deep-report.json
+          name: testruns-report
+          path: ${{ runner.temp }}/report.json

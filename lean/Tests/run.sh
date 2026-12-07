@@ -20,7 +20,7 @@ for c in "${cases[@]}"; do
   name=$(basename "$c"); stem=${name%.*}
   if [ "$(basename "$(dirname "$c")")" = platform ]; then
     for t in "$c"/*.test.mjs; do
-      r=$(cd "$lean_dir" && DEEP=1 TestRuns/run.sh "$c" "$(basename "$t")" 2>/dev/null | grep '^{')
+      r=$(cd "$lean_dir" && TestRuns/run.sh "$c" "$(basename "$t")" 2>/dev/null | grep '^{')
       if echo "$r" | python3 -c 'import json,sys; r=json.loads(sys.stdin.read()); sys.exit(0 if r["node_tests"] > 0 and r["agree"] == r["node_tests"] else 1)' 2>/dev/null
       then pass=$((pass+1)); echo "ok   $name/$(basename "$t")"
       else fail=$((fail+1)); echo "FAIL $name/$(basename "$t")"; echo "  $(echo "$r" | cut -c1-600)"; fi
