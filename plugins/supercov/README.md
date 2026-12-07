@@ -1,6 +1,6 @@
 # Supercov plugin
 
-Coverage, security and code quality for coding agents. The plugin gives your agent two skills: one measures coverage, mutation testing and code quality and turns the gaps into focused tests or fixes, the other scans for security vulnerabilities. It runs `npx supercov`, so it needs Node.js 22 or newer.
+Coverage, security and code quality for coding agents. Supercov is free and open source (MIT), and coverage needs no account or key; only the optional code-quality score uses a paid TypeSafe AI key. The plugin gives your agent two skills: one measures coverage, mutation testing and code quality and turns the gaps into focused tests or fixes, the other scans for security vulnerabilities. It runs `npx supercov`, so it needs Node.js 22 or newer.
 
 Coverage runs locally. Security and quality send source files to TypeSafe using the `TYPESAFE_API_KEY` environment variable.
 

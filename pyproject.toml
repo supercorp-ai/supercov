@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "supercov-cli"
 dynamic = ["version"]
-description = "Coverage, security and code quality for coding agents"
+description = "Free, open-source coverage for coding agents: line, branch and MC/DC per test, plus optional security and code quality"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
