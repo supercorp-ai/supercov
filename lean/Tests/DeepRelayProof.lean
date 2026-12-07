@@ -1,3 +1,4 @@
+import Lean
 import JsLean
 open JsLean JsLean.Deep
 namespace DeepRelay
@@ -55,5 +56,26 @@ def cancelled : JS Val :=
 theorem t0 : trace initialized (Str.ofString "SSE") =
     [("info", some (Str.ofString "Client initialized; SSE handshake already sent one"))] := by
   decide +kernel
+
+open Lean Elab Command Term Meta in
+/-- `#kernel_rfl n : ∀ xs, lhs = rhs` adds theorem `n` with proof `fun xs => rfl`, checked by the
+kernel's definitional equality alone. The elaborator's `rfl` gives up on the deep evaluator's run
+with a variable in it; the kernel evaluates the run (the variable is carried along, unexamined). -/
+elab "#kernel_rfl " n:ident " : " t:term : command => liftTermElabM do
+  let ty ← instantiateMVars (← elabType t)
+  let pf ← forallTelescope ty fun xs body => do
+    mkLambdaFVars xs (← mkEqRefl (body.getArg! 1))
+  addDecl (.thmDecl { name := (← getCurrNamespace) ++ n.getId, levelParams := [], type := ty, value := pf })
+
+-- t0 for every label: the initialized notification is absorbed, logged once with the label.
+#kernel_rfl t0_general : ∀ label : Str, trace initialized label =
+    [("info", some (Str.ofString "Client initialized; " ++ label ++ Str.ofString " handshake already sent one"))]
+
+-- t1 for every label: another notification is logged with the label, then sent.
+#kernel_rfl t1_general : ∀ label : Str, trace cancelled label =
+    [("info", some (Str.ofString "Stdio → " ++ label ++ Str.ofString ":")), ("send", none)]
+
+#print axioms t0_general
+#print axioms t1_general
 
 end DeepRelay
