@@ -96,7 +96,9 @@ jobs:
         shell: bash
         run: |
           test "${{ steps.merged.outputs.lines }}" = "83.33"
-          grep -q 'merging 2 parts (shard-1, shard-2)' "$GITHUB_STEP_SUMMARY"
+          # Each step has its own summary file, so the merged run is asked instead.
+          supercov runs "${{ steps.merged.outputs.run-id }}" --json | jq -e '.data.command[1] == "merge" and (.data.command | length) == 4'
+        working-directory: tests/action/fixture
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure
 
