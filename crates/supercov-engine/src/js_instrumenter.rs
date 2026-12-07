@@ -3863,6 +3863,13 @@ pub(crate) fn strong_enabled() -> bool {
     )
 }
 
+/// Whether the probes only branches read are placed: unless the run left
+/// branches out (`--metric lines`). Mutants are judged by decisions' values,
+/// so a run that lists them places every probe whatever it measures.
+fn branches_measured() -> bool {
+    crate::metric_selection::selected().branches || mutants_enabled()
+}
+
 /// Whether the mutants' probes are placed: the comparison probe and those
 /// of arithmetic, compound assignment, method calls and concise arrows.
 fn probes_enabled() -> bool {
@@ -6035,6 +6042,7 @@ fn instrument_candidate_with_binding(
     let typescript = parsed.program.source_type.is_typescript();
     let ast = AstBuilder::new(&allocator);
     let mut plan = crate::js_edits::Plan::default();
+    let branches_measured = branches_measured();
     let mut assignment_name_safety = AssignmentNameSafetyTransformer {
         ast,
         parenthesized_assignment_value: parenthesized_assignment_value.clone(),
@@ -6214,7 +6222,9 @@ fn instrument_candidate_with_binding(
                 .map(|site| (*member, site.frame.clone()))
         })
         .collect();
-    OptionalCallRecorder(&mut call_transformer).visit_program(&parsed.program);
+    if branches_measured {
+        OptionalCallRecorder(&mut call_transformer).visit_program(&parsed.program);
+    }
     let mut optional_transformer = OptionalMemberTransformer {
         ast,
         optional_select_v2: optional_select_v2.clone(),
@@ -6225,23 +6235,29 @@ fn instrument_candidate_with_binding(
         source_sensitive_functions: safety.source_sensitive_functions.clone(),
         edits: crate::js_edits::Edits::new(crate::js_edits::Stage::OptionalMember),
     };
-    optional_transformer.visit_program(&mut parsed.program);
-    plan.list.add(optional_transformer.edits);
-    call_transformer.visit_program(&mut parsed.program);
-    plan.list.add(std::mem::replace(
-        &mut call_transformer.edits,
-        crate::js_edits::Edits::new(crate::js_edits::Stage::OptionalCall),
-    ));
-    for edits in [
-        &mut call_transformer.temporaries,
-        &mut call_transformer.callee_markers,
-        &mut call_transformer.markers,
-        &mut call_transformer.root_edits,
-    ] {
+    // A run that leaves branches out (`--metric lines`) places none of the
+    // probes only branches read: optional chains and calls, defaults, loop
+    // and try outcomes, decisions, selections and switch cases. Their walks
+    // add no edit, and their places are left out of the table below.
+    if branches_measured {
+        optional_transformer.visit_program(&mut parsed.program);
+        plan.list.add(optional_transformer.edits);
+        call_transformer.visit_program(&mut parsed.program);
         plan.list.add(std::mem::replace(
-            edits,
+            &mut call_transformer.edits,
             crate::js_edits::Edits::new(crate::js_edits::Stage::OptionalCall),
         ));
+        for edits in [
+            &mut call_transformer.temporaries,
+            &mut call_transformer.callee_markers,
+            &mut call_transformer.markers,
+            &mut call_transformer.root_edits,
+        ] {
+            plan.list.add(std::mem::replace(
+                edits,
+                crate::js_edits::Edits::new(crate::js_edits::Stage::OptionalCall),
+            ));
+        }
     }
     let mut default_transformer = DefaultTransformer {
         ast,
@@ -6263,10 +6279,12 @@ fn instrument_candidate_with_binding(
         entries_edits: crate::js_edits::Edits::new(crate::js_edits::Stage::DefaultEntries),
         blocks: crate::js_edits::Edits::new(crate::js_edits::Stage::Block),
     };
-    default_transformer.visit_program(&mut parsed.program);
-    plan.list.add(default_transformer.edits);
-    plan.list.add(default_transformer.entries_edits);
-    plan.list.add(default_transformer.blocks);
+    if branches_measured {
+        default_transformer.visit_program(&mut parsed.program);
+        plan.list.add(default_transformer.edits);
+        plan.list.add(default_transformer.entries_edits);
+        plan.list.add(default_transformer.blocks);
+    }
     let mut extended_transformer = ExtendedTransformer {
         ast,
         coverage_hit_v2: probe_hit_at_v2.clone(),
@@ -6284,11 +6302,13 @@ fn instrument_candidate_with_binding(
         wraps: crate::js_edits::Edits::new(crate::js_edits::Stage::ExtendedWrap),
         previous_unterminated: None,
     };
-    extended_transformer.visit_program(&mut parsed.program);
-    plan.list.add(extended_transformer.temporaries);
-    plan.list.add(extended_transformer.entries);
-    plan.list.add(extended_transformer.blocks);
-    plan.list.add(extended_transformer.wraps);
+    if branches_measured {
+        extended_transformer.visit_program(&mut parsed.program);
+        plan.list.add(extended_transformer.temporaries);
+        plan.list.add(extended_transformer.entries);
+        plan.list.add(extended_transformer.blocks);
+        plan.list.add(extended_transformer.wraps);
+    }
     let mut transformer = ControlProbeV2Transformer {
         ast,
         decisions: &collector.decisions,
@@ -6323,7 +6343,9 @@ fn instrument_candidate_with_binding(
         arrow_body: None,
         unterminated_before: None,
     };
-    transformer.visit_program(&mut parsed.program);
+    if branches_measured {
+        transformer.visit_program(&mut parsed.program);
+    }
     for stage in [
         Stage::DecisionTemporaries,
         Stage::DecisionEntries,
@@ -6383,7 +6405,9 @@ fn instrument_candidate_with_binding(
         wrappers: plan.list.wrappers(),
         bound: u32::MAX,
     };
-    logical_transformer.visit_program(&mut parsed.program);
+    if branches_measured {
+        logical_transformer.visit_program(&mut parsed.program);
+    }
     plan.list.add(std::mem::replace(
         &mut logical_transformer.edits,
         crate::js_edits::Edits::new(crate::js_edits::Stage::Selection),
@@ -6425,9 +6449,11 @@ fn instrument_candidate_with_binding(
         wraps: crate::js_edits::Edits::new(crate::js_edits::Stage::SwitchWrap),
         previous_unterminated: None,
     };
-    switch_transformer.visit_program(&mut parsed.program);
-    plan.list.add(switch_transformer.entries);
-    plan.list.add(switch_transformer.wraps);
+    if branches_measured {
+        switch_transformer.visit_program(&mut parsed.program);
+        plan.list.add(switch_transformer.entries);
+        plan.list.add(switch_transformer.wraps);
+    }
     // The probes (with SUPERCOV_MUTANTS=1): each relational comparison of
     // the source records whether its operands were less, equal, greater or
     // unordered, and the infection probes whether Stryker's replacement
@@ -6599,13 +6625,23 @@ fn instrument_candidate_with_binding(
     // at the top of the module, where a bundler that drops a route's
     // server-only `loader` and `action` keeps it, and it carried their
     // conditions (`process.env.QSTASH_RETRIES`) into browser chunks.
+    // Without branches the table holds the statement, function and rendered
+    // points alone: no probe names a place after them.
     let point_ids = point_analysis
         .points
         .iter()
         .map(|point| point.id.clone())
-        .chain(default_point_ids.iter().cloned())
-        .chain(extra.ids.iter().cloned())
+        .chain(
+            branches_measured
+                .then(|| default_point_ids.iter().chain(&extra.ids).cloned())
+                .into_iter()
+                .flatten(),
+        )
         .collect::<Vec<_>>();
+    if !branches_measured {
+        collector.decisions.clear();
+        branches.clear();
+    }
     let point_aliases = repeated_places(&point_ids);
     let merger =
         adjacent_probe_merger(&probe_hit_at_v2, &request_transformer.named, &point_aliases);
@@ -6625,10 +6661,10 @@ fn instrument_candidate_with_binding(
     // Every module registers itself, so what the runtime reads as absent --
     // no defaults, no selections, no trees -- is left out rather than
     // written as zero or empty.
-    if default_count > 0 {
+    if default_count > 0 && branches_measured {
         registration["defaultCount"] = serde_json::json!(default_count);
     }
-    if selection_count > 0 {
+    if selection_count > 0 && branches_measured {
         registration["selectionPoints"] = serde_json::json!([selection_first, selection_count]);
     }
     if !logical_transformer.trees.is_empty() {
