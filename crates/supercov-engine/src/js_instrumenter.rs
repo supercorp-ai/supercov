@@ -10504,12 +10504,14 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
     fn visit_with_statement(&mut self, _statement: &mut WithStatement<'a>) {}
 
     // An item `instrument_assignment` takes the place of: the copy prints
-    // the list again.
+    // the list again. A call of Supercov's (a wide decision's condition) is
+    // its own transformer's text around the item, which needs no list.
     fn visit_call_expression(&mut self, call: &mut CallExpression<'a>) {
-        if call
-            .arguments
-            .iter()
-            .any(|argument| self.assigned(argument.as_expression()))
+        if !crate::js_edits::is_supercovs(call.span)
+            && call
+                .arguments
+                .iter()
+                .any(|argument| self.assigned(argument.as_expression()))
         {
             self.edits.reprint_call(call, self.source);
         }
@@ -11558,13 +11560,12 @@ fn returned_value<'s, 'a>(statements: &'s [Statement<'a>]) -> Option<&'s Express
     }
 }
 
-/// The author's property of an optional member whose object an earlier
-/// transformer put in a helper, before it is wrapped.
+/// The author's property of an optional member, before it is wrapped. The
+/// optional-chain probe, which runs first and skips what these passes skip,
+/// put every optional member's object in a helper.
 fn rebuilt_member_property(member: &ComputedMemberExpression<'_>) -> Option<Span> {
-    (member.optional
-        && crate::js_edits::is_supercovs(member.object.span())
-        && !crate::js_edits::is_supercovs(member.expression.span()))
-    .then(|| member.expression.span())
+    (member.optional && !crate::js_edits::is_supercovs(member.expression.span()))
+        .then(|| member.expression.span())
 }
 
 /// The copy prints such a member again once its author's property is
@@ -15083,6 +15084,12 @@ pub(crate) mod tests {
         let wide = (0..34)
             .map(|i| match i {
                 5 => "(g(), a5)".to_owned(),
+                7 => "o?.m?.(a7)".to_owned(),
+                8 => "(x8 ||= y8)".to_owned(),
+                10 => "(() => a10)()".to_owned(),
+                11 => "o?.[a11]".to_owned(),
+                13 => "(x13 &&= y13)".to_owned(),
+                14 => "(x14 ??= y14)".to_owned(),
                 i if i % 3 == 0 => format!("a{i} || b{i}"),
                 i => format!("a{i}"),
             })
@@ -19910,11 +19917,13 @@ export function shapes(n: number): unknown {
     #[test]
     fn a_decision_too_wide_to_encode_still_decides_the_same() {
         // Thirty-four conditions, past the 32 the encoding holds: the
-        // decision keeps the call-based form. Among them a nested `!`, a `!`
-        // and a `+` of one operand, and a `??`, each one condition.
-        let mut conditions = (0..29)
+        // decision keeps the call-based form. Among them a logical
+        // assignment, a nested `!`, a `!` and a `+` of one operand, and a
+        // `??`, each one condition.
+        let mut conditions = (0..28)
             .map(|index| format!("v[{index}]"))
             .collect::<Vec<_>>();
+        conditions.push("(v[28] ||= false)".into());
         conditions.push("!v[29]".into());
         conditions.push("!(v[30] && v[31])".into());
         conditions.push("+v[32]".into());

@@ -2814,6 +2814,7 @@ mod tests {
             "import('./lazy.js');\n",
             "const url = import.meta.url;\n",
             "importer();\nexported = 1;\n",
+            "import_x();\nexport$ = 1;\nimport.meta.hot?.accept();\n",
         ] {
             assert!(!is_es_module(path, script), "{script}");
         }
