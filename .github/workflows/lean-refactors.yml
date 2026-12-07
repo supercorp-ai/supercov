@@ -1,0 +1,45 @@
+name: Lean refactor upper bound
+
+# Every change after the pin that a test reaches (lean/SgTests/data/refactor-tasks.jsonl, from
+# changed-fns.py), classified by a Claude model as a refactor or a behaviour change
+# (lean/SgTests/classify-refactors.py), with tokens and dollars per call: the upper bound on what
+# old ≡ new proofs could skip beyond selection.
+on:
+  push:
+    branches: ["lean/**", "claude/lean-**"]
+    paths:
+      - ".github/workflows/lean-refactors.yml"
+      - "lean/SgTests/classify-refactors.py"
+      - "lean/SgTests/data/refactor-tasks.jsonl"
+
+concurrency:
+  group: lean-refactors-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - name: Classify each change
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          pip install --quiet anthropic
+          python3 lean/SgTests/classify-refactors.py lean/SgTests/data/refactor-tasks.jsonl "$RUNNER_TEMP/refactors.jsonl" 8
+          python3 - "$RUNNER_TEMP/refactors.jsonl" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import collections, json, sys
+          rs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+          print(f"### {len(rs)} changes: {dict(collections.Counter((r['kind'], r.get('verdict')) for r in rs))}")
+          print(f"cost ${sum(r.get('usd') or 0 for r in rs):.2f}; output tokens {sum(r.get('output_tokens') or 0 for r in rs)}, "
+                f"input {sum(r.get('input_tokens') or 0 for r in rs)}; errors {sum(1 for r in rs if r.get('error'))}")
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refactors
+          path: ${{ runner.temp }}/refactors.jsonl
