@@ -790,8 +790,20 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
         if (← load a).kind matches .promise .. then return ← callMethod d this m args
     if name.startsWith "global:Array.prototype." then
       let viaCall := name.endsWith ".call"
-      let m := ((name.drop 23).toString.replace ".call" "")
-      let (this, args) := if viaCall then (args.getD 0 .undef, args.extract 1 args.size) else (this, args)
+      let viaApply := name.endsWith ".apply"
+      let m := ((name.drop 23).toString.replace ".call" "").replace ".apply" ""
+      let (this, args) ← if viaCall then pure (args.getD 0 .undef, args.extract 1 args.size)
+        -- `Array.prototype.push.apply(target, items)`: the items as the arguments
+        else if viaApply then do
+          let xs ← match args.getD 1 .undef with
+            | .undef | .null => pure #[]
+            | .ref b => do
+              let o ← load b
+              if o.kind matches .array && !hasHoles o then pure (arrayElems o)
+              else unsup "apply with an array-like"
+            | _ => typeError "CreateListFromArrayLike called on non-object"
+          pure (args.getD 0 .undef, xs)
+        else pure (this, args)
       match this with
       | .ref a =>
         if (← load a).kind matches .array then return ← callMethod d this m args

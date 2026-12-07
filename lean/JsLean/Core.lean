@@ -453,6 +453,26 @@ def toStr : Val → JS Str
       if name.size == 0 then return msg
       if msg.size == 0 then return name
       return name ++ Str.ofString ": " ++ msg
+    -- An array of primitives: `Array.prototype.toString`, its elements joined with `,`
+    -- (`undefined` and `null` as empty), unless the array has its own `toString` or `join`.
+    | .array =>
+      if o.hidden.any (·.1 == Str.ofString "length") then unsup "ToString of an array with holes"
+      let mut out : Str := #[]
+      let mut first := true
+      for (k, v) in o.props do
+        if !k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then
+          if k == Str.ofString "toString" || k == Str.ofString "join" then
+            unsup "ToString of an array with its own toString or join"
+          continue
+        let s ← match v with
+          | .undef | .null => pure #[]
+          | .bool b => pure (Str.ofString (if b then "true" else "false"))
+          | .num f => match numToStr f with | .ok s => pure s | .error e => throw e
+          | .str s => pure s
+          | _ => unsup "ToString of an array of objects"
+        out := (if first then out else out ++ Str.ofString ",") ++ s
+        first := false
+      return out
     | _ => unsup "ToString of an object"
   | .ext _ => unsup "ToString of an import"
 
