@@ -330,29 +330,57 @@ class ChildStdin extends Readable {
 // (test on the command line, program), first match wins.
 export const programs = [[(line) => MCP_PEER.test(line), mcpStandIn]]
 
+// One end of a child's stdio pipe as its parent sees it, open while any process holds it: the
+// child, and every process it spawned with that stdio inherited (`stdio: 'inherit'`), which
+// writes to (or reads from) the same pipe and keeps it open after the child exits.
+class Pipe {
+  constructor(proc, name) {
+    this.proc = proc
+    this.name = name
+    this.holders = 0
+  }
+  hold() {
+    this.holders++
+  }
+  drop() {
+    this.holders--
+    if (this.holders === 0) this.proc._pipeClosed(this.name)
+  }
+}
+
+// Where a child's stdout or stderr goes: a pipe its parent reads, the test process's own
+// output (inherited by a child of the test process), or nowhere ('ignore').
+function writeTo(target, chunk) {
+  if (target instanceof Pipe) {
+    const r = target.proc[target.name]
+    if (r !== null && target.holders > 0) io(() => r.push(chunk))
+  } else if (target !== null) target.write(chunk)
+}
+
 // The stand-in's side of a child: what it reads and writes, and how it ends.
 class ChildSide {
-  constructor(parent) {
+  constructor(parent, targets, stdin) {
     this.parent = parent
     this.cwd = parent._cwd
-    this.stdin = new ChildStdin()
+    // [stdin pipe or null, stdout target, stderr target], as children it spawns inherit them
+    this.targets = targets
+    this.stdin = stdin
     this.stdout = new Writable({
       write: (chunk, _encoding, callback) => {
-        const out = parent.stdout
-        if (out !== null) io(() => out.push(chunk))
+        writeTo(targets[1], chunk)
         callback()
       },
     })
     this.stderr = new Writable({
       write: (chunk, _encoding, callback) => {
-        const err = parent.stderr
-        if (err !== null) io(() => err.push(chunk))
+        writeTo(targets[2], chunk)
         callback()
       },
     })
     this.argv = parent.spawnargs
     this.env = parent._env
     this.pid = parent.pid
+    this.ppid = parent._ppid
     this.onSignal = null
     this.process = null
     this.inst = undefined
@@ -403,16 +431,52 @@ export class ChildProcess extends EventEmitter {
       command: line,
       child: this,
     })
-    const piped = (i) => {
+    // each stdio entry: 'pipe' (also null or undefined), 'ignore', or inherited from the
+    // spawner ('inherit', its fd number, or its own stream)
+    const own = [process.stdin, process.stdout, process.stderr]
+    const mode = (i) => {
       const s = options.stdio
-      const mode = s === undefined ? 'pipe' : typeof s === 'string' ? s : s[i]
-      return mode === undefined || mode === 'pipe' || mode === 'overlapped'
+      const m = s === undefined || s === null ? 'pipe' : typeof s === 'string' ? s : s[i]
+      if (m === undefined || m === null || m === 'pipe' || m === 'overlapped') return 'pipe'
+      if (m === 'ignore') return 'ignore'
+      if (m === 'inherit' || m === i || m === own[i]) return 'inherit'
+      return outside(`spawn with stdio[${i}] ${typeof m === 'string' ? m : typeof m}`)
     }
-    const side = new ChildSide(this)
+    const modes = [mode(0), mode(1), mode(2)]
+    // the spawner: a child the model runs (its side), or the test process
+    const spawner = process._child
+    const names = ['stdin', 'stdout', 'stderr']
+    this._ppid = parentPid
+    this._pipes = [null, null, null]
+    const targets = [null, null, null]
+    this._held = []
+    for (let i = 0; i < 3; i++) {
+      if (modes[i] === 'pipe') {
+        const pipe = new Pipe(this, names[i])
+        this._pipes[i] = pipe
+        targets[i] = pipe
+      } else if (modes[i] === 'inherit') {
+        targets[i] = spawner === null ? (i === 0 ? null : own[i]) : spawner.targets[i]
+      }
+      if (targets[i] instanceof Pipe) {
+        targets[i].hold()
+        this._held.push(targets[i])
+      }
+    }
+    // the child's stdin: its own pipe, the spawner's (the same stream), or one already at its
+    // end (/dev/null)
+    let stdin
+    if (modes[0] === 'inherit') stdin = spawner === null ? process.stdin : spawner.stdin
+    else {
+      stdin = new ChildStdin()
+      if (modes[0] === 'ignore') stdin.push(null)
+    }
+    const side = new ChildSide(this, targets, stdin)
     this._side = side
     // a live child keeps its parent running
     this._parentHold = hold()
-    if (piped(0)) {
+    const stdinPipe = this._pipes[0]
+    if (stdinPipe !== null) {
       this.stdin = new Writable({
         write: (chunk, _encoding, callback) => {
           // the child closed the pipe's read end (`fs.closeSync(0)`): the write fails as I/O
@@ -420,17 +484,17 @@ export class ChildProcess extends EventEmitter {
             io(() => callback(epipe()))
             return
           }
-          if (!this._done) io(() => side.stdin.push(chunk))
+          if (stdinPipe.holders > 0) io(() => side.stdin.push(chunk))
           callback()
         },
         final: (callback) => {
-          if (!this._done) io(() => side.stdin.push(null))
+          if (stdinPipe.holders > 0) io(() => side.stdin.push(null))
           callback()
         },
       })
     }
-    if (piped(1)) this.stdout = new Readable()
-    if (piped(2)) this.stderr = new Readable()
+    if (this._pipes[1] !== null) this.stdout = new Readable()
+    if (this._pipes[2] !== null) this.stderr = new Readable()
     this.stdio = [this.stdin, this.stdout, this.stderr]
     tickLater(() => this.emit('spawn'))
     io(() => entry[1](side))
@@ -449,13 +513,33 @@ export class ChildProcess extends EventEmitter {
       if (this._side !== null && this._side.inst !== undefined) endInstance(this._side.inst)
       this.exitCode = code
       this.signalCode = signal
+      // the process is gone, so its ends of the pipes close before anything hears of it: an
+      // 'exit' listener may itself exit (and stop its own program where it is). Node destroys a
+      // child's stdin when it exits, so a process still reading that pipe (stdin inherited)
+      // reads its end; a stdout or stderr still held by one (stdout or stderr inherited) stays
+      // open, its readable ending and 'close' firing when the last holder exits. The end and
+      // 'close' come after 'exit', as they are delivered later.
+      if (this.stdin !== null) {
+        this.stdin.destroy()
+        if (this._pipes[0].holders > 1) io(() => this._side.stdin.push(null))
+      }
+      this._exitEmitted = true
+      for (const pipe of this._held) pipe.drop()
+      this._maybeClose()
       this.emit('exit', code, signal)
-      const out = this.stdout
-      const err = this.stderr
-      if (out !== null) out.push(null)
-      if (err !== null) err.push(null)
-      io(() => this.emit('close', code, signal))
     })
+  }
+  _pipeClosed(name) {
+    if (name !== 'stdin' && this[name] !== null) this[name].push(null)
+    if (this._exitEmitted) this._maybeClose()
+  }
+  _maybeClose() {
+    if (this._closed) return
+    const out = this._pipes[1]
+    const err = this._pipes[2]
+    if ((out !== null && out.holders > 0) || (err !== null && err.holders > 0)) return
+    this._closed = true
+    io(() => this.emit('close', this.exitCode, this.signalCode))
   }
   kill(signal) {
     const sig = signal === undefined ? 'SIGTERM' : signal

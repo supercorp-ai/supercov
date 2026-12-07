@@ -63,7 +63,7 @@ export class Process extends EventEmitter {
       this.env = child.env
       this._cwd = child.cwd
       this.pid = child.pid
-      this.ppid = 4242
+      this.ppid = child.ppid === undefined ? 4242 : child.ppid
       for (const name of ['stdout', 'stderr']) {
         const w = child[name]
         w.isTTY = false
