@@ -1,7 +1,7 @@
 {
-  "id": "run_d5cea05170bfc35f",
-  "startedAt": "2026-12-07T19:10:54.471Z",
-  "durationMs": 88.7,
+  "id": "run_1feb8e94e571fc51",
+  "startedAt": "2026-12-07T20:45:21.883Z",
+  "durationMs": 233.7,
   "command": [
     "python3",
     "-m",
@@ -42,10 +42,10 @@
   "timings": {
     "initializationMs": 0.2,
     "workspacePreparationMs": 0,
-    "adapterSetupMs": 3.8,
+    "adapterSetupMs": 7.3,
     "instrumentedBuildMs": 0,
-    "testCommandMs": 79.3,
-    "evidencePublicationMs": 5.3
+    "testCommandMs": 222.5,
+    "evidencePublicationMs": 3.5
   },
   "recordedBy": "4.36.0"
 }
