@@ -362,8 +362,10 @@ partial def inspectVal (v : Val) (depth : Nat) (showHidden : Bool) (rt indent cd
     | .closure .. | .classCtor .. => unsup "inspect of a function (function names are not modelled)"
     | .cell => unsup "inspect of a cell"
     | kind =>
-      if showHidden && (o.proto.isSome || !o.hidden.isEmpty || !(kind matches .plain || kind matches .array)) then
-        unsup "inspect with showHidden of an object with a prototype, hidden properties or a built-in kind"
+      -- showHidden adds own non-enumerable keys only; a plain object (a class instance included)
+      -- with none prints as without it.
+      if showHidden && (!o.hidden.isEmpty || !(kind matches .plain || (kind matches .array && o.proto.isNone))) then
+        unsup "inspect with showHidden of an object with hidden properties or a built-in kind"
       let ctor ← ctorNameOf o true
       match kind with
       | .array =>
