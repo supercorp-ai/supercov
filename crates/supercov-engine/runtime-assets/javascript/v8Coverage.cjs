@@ -55,7 +55,19 @@ function layoutOf(path) {
         return layoutCache.get(path);
     let found;
     try {
-        const code = readFileSync(path, "utf8");
+        found = layoutOfCode(path, readFileSync(path, "utf8"));
+    }
+    catch {
+        found = undefined;
+    }
+    layoutCache.set(path, found);
+    return found;
+}
+// The layout of a copy whose text is `code`: its map ends the text, and the
+// layout the frontend kept for it is laid out as the text is.
+function layoutOfCode(path, code) {
+    let found;
+    {
         const at = code.lastIndexOf(COPY_MAP);
         if (at >= 0 && code.includes("__supercov")) {
             const encoded = /^[A-Za-z0-9+/=]*/.exec(code.slice(at + COPY_MAP.length))[0];
@@ -95,10 +107,6 @@ function layoutOf(path) {
             }
         }
     }
-    catch {
-        found = undefined;
-    }
-    layoutCache.set(path, found);
     return found;
 }
 // Whether a range ends where Supercov's probe (`S[n] === C.e || hit(n)`)
@@ -336,4 +344,4 @@ function rewriteV8Coverage(directory, forNode = false) {
         catch { }
     }
 }
-module.exports = { rewriteV8Coverage };
+module.exports = { layoutOfCode, rewriteV8Coverage };
