@@ -109,3 +109,35 @@ test('TextDecoder with fatal', () => {
   assert.strictEqual(d.decode(Buffer.from([0xe2, 0x82]), { stream: true }) + d.decode(Buffer.from([0xac])), '€')
   assert.strictEqual(d.fatal, true)
 })
+
+test('for await over a ReadableStream and a response body', async () => {
+  const chunks = []
+  const s = new ReadableStream({
+    start(c) {
+      c.enqueue('a')
+      c.enqueue('b')
+      c.close()
+    },
+  })
+  for await (const x of s) chunks.push(x)
+  assert.deepEqual(chunks, ['a', 'b'])
+  assert.equal(s.locked, false)
+  const res = new Response('hello')
+  let text = ''
+  for await (const bytes of res.body) text += new TextDecoder().decode(bytes)
+  assert.equal(text, 'hello')
+  let cancelled = null
+  const t = new ReadableStream({
+    pull(c) {
+      c.enqueue('x')
+    },
+    cancel(reason) {
+      cancelled = reason ?? 'none'
+    },
+  })
+  for await (const x of t) {
+    chunks.push(x)
+    break
+  }
+  assert.equal(cancelled, 'none')
+})

@@ -20,6 +20,18 @@ class MockFunctionContext {
   constructor(impl) {
     this.calls = []
     this.impl = impl
+    this.original = impl
+    // implementations for the next calls only, by call number
+    this.once = new Map()
+    // a method mock's: puts the original method back
+    this.restoreMethod = undefined
+  }
+  mockImplementationOnce(impl, onCall) {
+    this.once.set(onCall === undefined ? this.calls.length : onCall, impl)
+  }
+  restore() {
+    if (this.restoreMethod !== undefined) this.restoreMethod()
+    else this.impl = this.original
   }
   callCount() {
     return this.calls.length
@@ -158,10 +170,14 @@ class MockTracker {
   }
   fn(original, implementation) {
     const ctx = new MockFunctionContext(implementation === undefined ? original : implementation)
+    ctx.original = original
     const f = function (...args) {
       let result
+      const n = ctx.calls.length
+      const impl = ctx.once.has(n) ? ctx.once.get(n) : ctx.impl
+      ctx.once.delete(n)
       try {
-        result = ctx.impl === undefined ? undefined : ctx.impl.apply(this, args)
+        result = impl === undefined ? undefined : impl.apply(this, args)
       } catch (error) {
         ctx.calls.push({ arguments: args, error, result: undefined, this: this })
         throw error
@@ -176,9 +192,11 @@ class MockTracker {
     const original = object[name]
     const mocked = this.fn(original, implementation)
     object[name] = mocked
-    this.restores.push(() => {
+    const restore = () => {
       object[name] = original
-    })
+    }
+    mocked.mock.restoreMethod = restore
+    this.restores.push(restore)
     return mocked
   }
   // Untranslated imports of `specifier` read these exports from now on (see `mockedExt?`).

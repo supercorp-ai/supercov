@@ -904,6 +904,13 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
       modify fun h =>
         let gs := h.globals.filter (·.1 != name)
         { h with globals := if (match x with | .ext e => e == "global:" ++ name | _ => false) then gs else gs.push (name, x) }
+    -- `globalThis.fetch = f` (a test's mock): the global `fetch` is `f` from now on; `undefined`
+    -- removes the definition (the platform's own global, if any, is read again)
+    else if n == "global:globalThis" || n == "global:global" then
+      let name := k.toString
+      modify fun h =>
+        let gs := h.globals.filter (·.1 != name)
+        { h with globals := if x matches .undef then gs else gs.push (name, x) }
     else unsup "setting a property of a primitive"
   | _ => unsup "setting a property of a primitive"
 

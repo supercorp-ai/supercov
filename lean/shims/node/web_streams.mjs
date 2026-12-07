@@ -129,6 +129,31 @@ export class ReadableStream {
   pipeThrough(pair) {
     return pipeThroughStream(this, pair)
   }
+  // `for await (const chunk of stream)`: a reader's reads; the stream is released at its end,
+  // cancelled when the loop leaves early (`preventCancel` keeps it). The key is what
+  // `Symbol.asyncIterator` stands for: globals.mjs defines it after this module ran.
+  ['@@Symbol.asyncIterator'](options) {
+    const reader = this.getReader()
+    const preventCancel = options !== undefined && options !== null && options.preventCancel === true
+    return {
+      next: () =>
+        reader.read().then((r) => {
+          if (r.done) reader.releaseLock()
+          return r
+        }),
+      return: (value) => {
+        if (reader._stream === null) return Promise.resolve({ value, done: true })
+        const cancelled = preventCancel ? Promise.resolve() : reader.cancel(value)
+        return cancelled.then(() => {
+          reader.releaseLock()
+          return { value, done: true }
+        })
+      },
+    }
+  }
+  values(options) {
+    return this['@@Symbol.asyncIterator'](options)
+  }
   getReader(options) {
     if (options !== undefined && options !== null && options.mode !== undefined) {
       throw new TypeError('a ReadableStream reader mode other than the default')

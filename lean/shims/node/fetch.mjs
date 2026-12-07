@@ -102,6 +102,17 @@ class BodyStream {
   pipeThrough(pair) {
     return pipeThroughStream(this, pair)
   }
+  // `for await (const chunk of response.body)`: the body's chunks; leaving early cancels it
+  ['@@Symbol.asyncIterator']() {
+    this.locked = true
+    return {
+      next: () => this._next(),
+      return: (value) => {
+        this.cancel()
+        return Promise.resolve({ value, done: true })
+      },
+    }
+  }
   getReader() {
     this.locked = true
     return {

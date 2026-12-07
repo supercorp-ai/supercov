@@ -38,3 +38,18 @@ test('the fake timers Date api moves Date.now with tick', (t) => {
   t.mock.timers.tick(30)
   assert.equal(Date.now(), 30)
 })
+
+test('a method mock restores itself; once implementations', (t) => {
+  const o = { f: () => 'real' }
+  const m = t.mock.method(o, 'f', () => 'fake')
+  m.mock.mockImplementationOnce(() => 'once')
+  assert.equal(o.f(), 'once')
+  assert.equal(o.f(), 'fake')
+  assert.equal(m.mock.callCount(), 2)
+  m.mock.restore()
+  assert.equal(o.f(), 'real')
+  const g = t.mock.fn(() => 1, () => 2)
+  assert.equal(g(), 2)
+  g.mock.restore()
+  assert.equal(g(), 1)
+})

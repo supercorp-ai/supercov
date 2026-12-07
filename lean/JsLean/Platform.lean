@@ -305,6 +305,8 @@ def toStrP (v : Val) : JS Str := do
   | .ref a =>
     match (← load a).kind with
     | .native "host:Buffer" #[.str s] => return (Node.utf8Decode (Node.bytesOfStr s)).getD #[]
+    -- a URL reads as its `href`
+    | .native "host:URL" ud => return (Node.urlOfData ud).href
     | _ => toStr v
   | _ => toStr v
 
