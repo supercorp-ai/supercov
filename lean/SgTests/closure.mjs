@@ -1,8 +1,12 @@
-// The src/ files a set of test files reach through relative imports (static and dynamic).
-//   node closure.mjs <repo> <test file>…   → one path per line
+// The files a set of test files reach through relative imports (static and dynamic).
+//   node closure.mjs [--all] <root> <test file>…   → one path per line
+// Without --all: the src/ files only. With --all: every reached file, the tests included (what
+// gen.sh links per test file when SG_REACHED=1).
 import fs from 'node:fs'
 import path from 'node:path'
-const [repo, ...tests] = process.argv.slice(2)
+const argv = process.argv.slice(2)
+const all = argv[0] === '--all'
+const [repo, ...tests] = all ? argv.slice(1) : argv
 const seen = new Set()
 const re = /(?:from\s+|import\s*\(\s*|import\s+)['"](\.{1,2}\/[^'"]+)['"]/g
 const visit = (rel) => {
@@ -17,4 +21,4 @@ const visit = (rel) => {
   }
 }
 for (const t of tests) visit(t)
-for (const f of [...seen].filter((f) => f.startsWith('src/')).sort()) console.log(f)
+for (const f of [...seen].filter((f) => all || f.startsWith('src/')).sort()) console.log(f)

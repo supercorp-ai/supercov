@@ -1,4 +1,5 @@
 import SgTheorems.Harness
+import SgGen
 /-! `#sg_speed "file" i`: the cost of checking one test's theorem `outcome file i = "pass"` four
 ways, as one JSON line (milliseconds):
 - `tactic`: `kernel_decide`'s own kernel evaluation of `decide` (before the declaration);
@@ -14,7 +15,7 @@ elab "#sg_speed " f:str i:num : command => do
   let file := f.getString
   let n := i.getNat
   let row ← liftTermElabM do
-    let lhs := mkApp2 (mkConst ``JsLean.Sg.outcome) (mkStrLit file) (mkNatLit n)
+    let lhs := mkApp3 (mkConst ``JsLean.Sg.outcome) (mkConst (progName file)) (mkStrLit file) (mkNatLit n)
     let goal ← mkEq lhs (mkStrLit "pass")
     let inst ← synthInstance (mkApp (mkConst ``Decidable) goal)
     let d := mkApp2 (mkConst ``Decidable.decide) goal inst
@@ -31,13 +32,13 @@ elab "#sg_speed " f:str i:num : command => do
       (.thmDecl { name, levelParams := [], type := goal, value := prf }) none) matches .ok _
     let decl ← msSince t1
     let t2 ← IO.monoNanosNow
-    let o := outcome file n
+    let o := match SgGen.programs.lookup file with | some P => outcome P file n | none => "no program"
     let o ← pure o
     let eval ← msSince t2
     return (ok && declOk, tactic, decl, eval, o == "pass")
   let (ok, tactic, decl, eval, evalOk) := row
   let stx ← match Parser.runParserCategory (← getEnv) `command
-      s!"theorem sgNative_{n}_{hash file} : JsLean.Sg.outcome {String.quote file} {n} = \"pass\" := by native_decide" with
+      s!"theorem sgNative_{n}_{hash file} : JsLean.Sg.outcome {progName file} {String.quote file} {n} = \"pass\" := by native_decide" with
     | .ok s => pure s
     | .error e => throwError e
   let t3 ← IO.monoNanosNow
