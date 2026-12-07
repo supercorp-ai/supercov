@@ -60,7 +60,11 @@ def groundHeads : List Name := [`JsLean.Node.platformValue?, `JsLean.Node.platfo
 them still match), numbers stay as written, user data stays a variable. -/
 def isAtom (e : Expr) : MetaM Bool := do
   if e.isFVar || e.isAppOf `JsLean.Str.ofString || e.isLit then return true
-  let t ← whnf (← inferType e)
+  let ty ← inferType e
+  -- a proof (a `Char`'s validity, a `Fin`'s bound) is left as it is: normalising it is
+  -- unbounded work the result never needs (`Char.ofNat 105` never finished)
+  if ← isProp ty then return true
+  let t ← whnf ty
   return t.isConstOf ``Float || t.isSort || t.isForall
 
 /-- Kernel normal form of data: weak-head normalise, then the fields of the constructor reached,

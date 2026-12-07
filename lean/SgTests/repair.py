@@ -78,7 +78,10 @@ def check(file, test, n, text):
         return False, f'test "{test}" not found' + (f" (file: {whole[0]['outcome']})" if whole else '')
     r = mine[n]
     if r.get('outcome') != 'pass':
-        return False, f"the model run of the test: {r.get('outcome')}"
+        why = f"the model run of the test: {r.get('outcome')}"
+        if (r.get('outcome') or '').startswith('fail'):
+            why += node_failure(d, file, test)
+        return False, why
     kin, kout = os.path.join(work, 'k.jsonl'), os.path.join(work, 'kout.jsonl')
     with open(kin, 'w') as f:
         f.write(json.dumps(r) + '\n')
@@ -87,6 +90,26 @@ def check(file, test, n, text):
     if not k or k[0].get('kernel') != 'true':
         return False, f"the run passes, but the kernel: {k[0].get('kernel') if k else 'no answer'}"
     return True, f"kernel {k[0].get('ms', 0):.0f} ms"
+
+def node_failure(d, file, test):
+    """What Node says when it runs `test` of the candidate tests tree `d` against the commit: the
+    model's own message is only "assertion failed", Node's has the actual and expected values."""
+    run = tempfile.mkdtemp(dir=work)
+    for x in ('src', 'package.json', 'node_modules'):
+        os.symlink(os.path.join(stage, x), os.path.join(run, x))
+    if os.path.exists(os.path.join(repo, 'tsconfig.json')):
+        os.symlink(os.path.join(repo, 'tsconfig.json'), os.path.join(run, 'tsconfig.json'))
+    # a copy: Node resolves a symlinked file's imports from its real path
+    shutil.copytree(os.path.join(d, 'tests'), os.path.join(run, 'tests'))
+    pat = '^' + re.escape(test) + '$'
+    p = sh(f"node --import tsx --test --experimental-test-module-mocks --test-reporter=spec "
+           f"--test-name-pattern={json.dumps(pat)} '{file}'", cwd=run, timeout=300)
+    out = p.stdout + p.stderr
+    lines = [l for l in out.splitlines() if l.strip()]
+    i = next((k for k, l in enumerate(lines) if 'Error' in l or 'error:' in l or 'expected' in l.lower()), None)
+    if i is None:
+        return ''
+    return '\nNode, running that test file against the change:\n' + '\n'.join(lines[i:i + 25])[:2500]
 
 def changed(a, b):
     return sum(1 for l in difflib.unified_diff(a.splitlines(), b.splitlines(), lineterm='', n=0)
