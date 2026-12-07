@@ -5010,12 +5010,14 @@ fn the_html_report_says_what_it_could_not_embed() {
 
 /// The data a report page renders from: gzip-compressed JSON, base64-encoded
 /// into its `report-data` script.
-/// Whether a fault announced firing at `place` (`file.rs:line`); any place
-/// when `place` is empty.
+/// Whether a fault announced firing at `place`: a named site, or the path
+/// a call through an unnamed helper failed at (`.../frontend-evidence:
+/// injected fault at fs`); any place when `place` is empty.
 fn fired_at(stderr: &str, place: &str) -> bool {
-    stderr
-        .lines()
-        .any(|line| line.contains("test fault at") && line.contains(place))
+    stderr.lines().any(|line| {
+        (line.contains("test fault at") || line.contains(": injected fault at"))
+            && line.contains(place)
+    })
 }
 
 fn report_data(html: &str) -> serde_json::Value {
@@ -17481,7 +17483,7 @@ fn a_javascript_run_whose_own_step_fails_says_so() {
             "fs.file_type@1",
             "fs.symlink_metadata@9",
             "fs.canonicalize@2",
-            "fs.create_dir_all@13",
+            "fs.create_dir_all@14 => /.supercov/frontend-evidence:",
             "fs.rename@5",
             "fs.open@8",
             "fs.open@9",
@@ -17789,9 +17791,15 @@ fn a_rust_run_that_cannot_put_its_wrangler_in_place_says_so() {
 #[test]
 fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
     for (fault, said) in [
-        ("fs.create_dir_all@17", "injected fault at fs"),
+        (
+            "fs.create_dir_all#rust-worker.evidence.create-dir-all",
+            "rust-worker.evidence.create-dir-all",
+        ),
         ("fs.write@7", "rust-worker-0"),
-        ("fs.create_dir_all@18", "injected fault at fs"),
+        (
+            "fs.create_dir_all#rust-worker.inspectors.create-dir-all",
+            "rust-worker.inspectors.create-dir-all",
+        ),
         ("fs.write@8", "injected fault at fs"),
         ("fs.write@9", "injected fault at fs"),
         ("fs.read_to_string@21", "wrangler.toml"),
@@ -17873,6 +17881,49 @@ fn a_javascript_run_with_no_path_runs_its_suite_as_named() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("running in isolated workspace"), "{stderr}");
+}
+
+/// V8's coverage files a command keeps (NODE_V8_COVERAGE, as c8 reads them)
+/// count the author's code as they do without Supercov: no range of
+/// Supercov's own code is left in them.
+#[test]
+fn v8_coverage_files_read_as_without_supercov() {
+    let project = Project::empty("v8-coverage");
+    javascript_project(&project);
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let counts = |directory: &std::path::Path| {
+        let output = std::process::Command::new("node")
+            .args([
+                "-e",
+                "const fs = require('fs'); const out = [];\
+                 for (const f of fs.readdirSync(process.argv[1])) for (const s of JSON.parse(fs.readFileSync(process.argv[1] + '/' + f)).result)\
+                   if (s.url.endsWith('/src/cart.js')) out.push(s.functions.map((fn) => [fn.functionName, ...fn.ranges.map((r) => r.count)]));\
+                 console.log(JSON.stringify(out));",
+            ])
+            .arg(directory)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let plain = project.root.join("v8-plain");
+    let status = std::process::Command::new("node")
+        .arg("--test")
+        .current_dir(&project.root)
+        .env("NODE_V8_COVERAGE", &plain)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let measured = project.root.join("v8-measured");
+    project
+        .supercov_with(
+            &["--", "node", "--test"],
+            &[("NODE_V8_COVERAGE", measured.to_str().unwrap())],
+        )
+        .succeeds();
+    let expected = counts(&plain);
+    assert!(expected.contains("total"), "{expected}");
+    assert_eq!(counts(&measured), expected);
 }
 
 /// What a run digests to judge later whether it is current -- the tests,
@@ -18933,7 +18984,7 @@ fn a_run_that_cannot_bring_back_what_its_tests_wrote_says_so() {
         ("fs.read_dir@54", "workspaces"),
         ("fs.read_dir@55", "/out"),
         ("fs.read#workspace.naming-the-project.read", "workspaces"),
-        ("fs.create_dir_all@18", "/out: injected fault at fs"),
+        ("fs.create_dir_all@19", "/out: injected fault at fs"),
         ("fs.write@6", "out/note.txt"),
         ("fs.copy@6", "out/data.bin"),
     ] {
@@ -19338,27 +19389,28 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
 
 /// What a JavaScript run writes into its copy before the command starts --
 /// the runtime's types, the Playwright adapter, the Playwright and Vitest
-/// configurations, Vitest's commands, an authored test kept and its
-/// instrumented form, the authored-source map, the statement exclusions, the
+/// configurations, Vitest's commands, a source's layout, an authored test
+/// kept and its instrumented form, the authored-source map, the statement exclusions, the
 /// manifest, the completion mark, a cached artifact -- each failing ends the
 /// run naming the file, and the next run is clean.
 #[cfg(unix)]
 #[test]
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
-        ("fs.rename@47", "runtime.d.mts"),
-        ("fs.rename@48", "playwright.mjs"),
-        ("fs.rename@50", "playwright.config.mjs"),
-        ("fs.rename@51", "vitest.config.mjs"),
-        ("fs.rename@54", "vitestCommands.mjs"),
-        ("fs.create_dir_all@12", ".authored/test"),
-        ("fs.rename@56", "test/cart.test.js"),
-        ("fs.rename@57", "authored-sources.json"),
-        ("fs.rename@58", "statement-exclusions.json"),
-        ("fs.rename@59", "mutants.json"),
-        ("fs.rename@60", "manifest.json"),
-        ("fs.rename@61", "instrumentation-complete"),
-        ("fs.rename@62", "injected fault at fs"),
+        ("fs.rename@49", "runtime.d.mts"),
+        ("fs.rename@50", "playwright.mjs"),
+        ("fs.rename@52", "playwright.config.mjs"),
+        ("fs.rename@53", "vitest.config.mjs"),
+        ("fs.rename@55", ".layout/src/cart.js.json"),
+        ("fs.rename@57", "vitestCommands.mjs"),
+        ("fs.create_dir_all@13", ".authored/test"),
+        ("fs.rename@59", "test/cart.test.js"),
+        ("fs.rename@60", "authored-sources.json"),
+        ("fs.rename@61", "statement-exclusions.json"),
+        ("fs.rename@62", "mutants.json"),
+        ("fs.rename@63", "manifest.json"),
+        ("fs.rename@64", "instrumentation-complete"),
+        ("fs.rename@65", "injected fault at fs"),
     ] {
         let project = Project::cart("js-copy-writes");
         project.write(".gitignore", "out/\nnode_modules/\n");

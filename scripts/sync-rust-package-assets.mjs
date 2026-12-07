@@ -84,6 +84,8 @@ const mappings = [
     "strongAvaHost.mjs",
     "tap.mjs",
     "transport.mjs",
+    "v8Coverage.cjs",
+    "v8CoverageHook.cjs",
     "vitest.mjs",
     "vitestBrowser.mjs",
     "jest.cjs",

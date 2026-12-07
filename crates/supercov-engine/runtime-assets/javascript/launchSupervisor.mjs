@@ -5,6 +5,9 @@ import Module, { syncBuiltinESMExports } from "node:module";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { types } from "node:util";
+// A child re-injected with the preload alone has its children's V8 coverage
+// read through the copies too: the hook patches once a process.
+import "./v8CoverageHook.cjs";
 
 // In a container Supercov's `docker` launcher mounts the run's directory
 // into, its user (root) owns what it creates there; a directory made with
@@ -796,6 +799,17 @@ function noteExit(signal, code, child, args, started) {
         ranMs: Date.now() - started,
     });
 }
+// The directory a child's V8 writes its coverage to, if it does.
+function childCoverageDirectory(method, args) {
+    const index = childOptionsIndex(method, args);
+    const options = index === undefined ? undefined : args[index];
+    const environment = options && typeof options === "object" && !Array.isArray(options) && options.env && typeof options.env === "object"
+        ? options.env
+        : process.env;
+    const directory = environment.NODE_V8_COVERAGE;
+    const cwd = options && typeof options === "object" && typeof options.cwd === "string" ? options.cwd : process.cwd();
+    return directory ? resolve(cwd, directory) : undefined;
+}
 function watchChild(method, args, run) {
     const started = Date.now();
     let launched;
@@ -807,8 +821,17 @@ function watchChild(method, args, run) {
         noteExit(error?.signal, error?.status, error?.pid, args, started);
         throw error;
     }
-    if (method === "spawnSync")
-        noteExit(launched?.signal, launched?.status, launched?.pid, args, started);
+    // A child that wrote V8's coverage has its files read through the copies
+    // before the command that started it reads them. A child started
+    // asynchronously is read when it exits (`ChildProcess.prototype.spawn`).
+    if (method === "spawnSync" || method === "execSync" || method === "execFileSync") {
+        if (method === "spawnSync")
+            noteExit(launched?.signal, launched?.status, launched?.pid, args, started);
+        const coverage = childCoverageDirectory(method, args);
+        // The reader loads only where a child wrote V8's coverage.
+        if (coverage)
+            Module.createRequire(import.meta.url)("./v8Coverage.cjs").rewriteV8Coverage(coverage);
+    }
     else if (typeof launched?.once === "function")
         launched.once("exit", (code, signal) => noteExit(signal, code, launched.pid, args, started));
     return launched;

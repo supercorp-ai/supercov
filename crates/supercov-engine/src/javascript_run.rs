@@ -534,10 +534,23 @@ fn node_options(preload: &Path) -> String {
     .join(" ")
 }
 
-/// Supercov's part of `NODE_OPTIONS`, without the shell's.
+/// Supercov's part of `NODE_OPTIONS`, without the shell's. Beside the
+/// preload, the hook that has V8's coverage files read through the copies is
+/// required: Node's test runner loads no `--import` preload in its own
+/// process, which reads its test files' coverage.
 fn own_node_options(preload: &Path) -> String {
+    let coverage = preload
+        .with_file_name("v8CoverageHook.cjs")
+        .display()
+        .to_string();
+    // Node splits NODE_OPTIONS at spaces, except inside double quotes.
+    let coverage = if coverage.contains(' ') {
+        format!("\"{coverage}\"")
+    } else {
+        coverage
+    };
     format!(
-        "--enable-source-maps --import={}",
+        "--enable-source-maps --import={} --require={coverage}",
         crate::workspace::file_url(preload)
     )
 }
@@ -1254,6 +1267,7 @@ fn run_javascript(
             return Err(message.into());
         }
     };
+    rewrite_v8_coverage(&workspace);
     // A server left running writes its last window when stopped. What the
     // run's settings were given to is kept, to say so when nothing came back.
     #[cfg(unix)]
@@ -3336,6 +3350,30 @@ fn judge_playwright_pass(
         .env("SUPERCOV_STRONG_RESULTS", &strong.results)
         .envs(restart.map(|path| ("SUPERCOV_STRONG_RESTART", path)))
         .envs(stopped.then_some(("SUPERCOV_STRONG_STOPPED", "1")))
+        .stdout(std::process::Stdio::null())
+        .status();
+}
+
+/// V8's coverage files a command left (NODE_V8_COVERAGE set around Supercov)
+/// read through the copies' maps, as the command's processes would have read
+/// the author's files: a process writes its file after its own exit handlers,
+/// so the files are rewritten once the command is done, before they flow back.
+fn rewrite_v8_coverage(workspace: &Path) {
+    let Some(directory) = std::env::var_os("NODE_V8_COVERAGE") else {
+        return;
+    };
+    let directory = workspace.join(directory);
+    let script = workspace.join(".supercov/node_modules/v8Coverage.cjs");
+    let program = format!(
+        "require({}).rewriteV8Coverage({})",
+        serde_json::Value::from(script.to_string_lossy()),
+        serde_json::Value::from(directory.to_string_lossy()),
+    );
+    let _ = std::process::Command::new("node")
+        .args(["-e", &program])
+        .current_dir(workspace)
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_V8_COVERAGE")
         .stdout(std::process::Stdio::null())
         .status();
 }

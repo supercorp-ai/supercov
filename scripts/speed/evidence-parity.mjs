@@ -1,0 +1,140 @@
+// Whether two binaries measure a real suite that runs the same way each time
+// the same: each binary runs it twice, in the same directory, and the
+// instrumented copies the runs executed and every answer they give
+// (answers.mjs, with every record of the evidence) are compared byte for byte.
+//
+//   node scripts/speed/evidence-parity.mjs <project> base=<binary> new=<binary>
+//
+// Two runs of one binary that differ say the suite does not run the same way
+// each time, and the binaries' answers are then not compared; copies that
+// differ, or answers that differ where each binary's own agree, fail.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+
+const projects = {
+  // node:test.
+  // Its tests import the built `dist/`, which git ignores: the build runs in
+  // the measured command, as the project's own `npm test` runs it.
+  'js-yaml': {
+    repo: 'https://github.com/nodeca/js-yaml', ref: '5.5.1',
+    setup: 'npm ci --no-audit --no-fund',
+    test: "sh -c \"npm run build && node --test 'test/core/**/*.test.mjs'\"",
+  },
+  commander: {
+    repo: 'https://github.com/tj/commander.js', ref: 'v15.1.0',
+    setup: 'npm ci --no-audit --no-fund',
+    test: 'node --test',
+  },
+  // Vitest.
+  ufo: {
+    repo: 'https://github.com/unjs/ufo', ref: 'v1.6.4',
+    setup: 'corepack enable && pnpm install --frozen-lockfile',
+    test: 'npx vitest run',
+  },
+};
+
+const [name, ...pairs] = process.argv.slice(2);
+const project = projects[name];
+assert.ok(project, `no project ${name}: ${Object.keys(projects).join(', ')}`);
+const binaries = pairs.map((pair) => {
+  const [label, path] = pair.split('=');
+  return { label, path: resolve(path) };
+});
+assert.deepEqual(binaries.map(({ label }) => label), ['base', 'new']);
+const output = resolve(process.env.PARITY_OUTPUT ?? 'evidence-parity');
+mkdirSync(join(output, 'logs'), { recursive: true });
+const answers = resolve(import.meta.dirname, 'answers.mjs');
+
+function shell(cwd, command, label, env = {}) {
+  const result = spawnSync('bash', ['-c', command], {
+    cwd, encoding: 'utf8', maxBuffer: 1 << 30, env: { ...process.env, CI: 'true', ...env },
+  });
+  writeFileSync(join(output, 'logs', `${label}.log`), `$ ${command}\nexit ${result.status}\n${result.stdout}${result.stderr}`);
+  assert.equal(result.status, 0, `${label} failed (exit ${result.status}):\n${(result.stdout + result.stderr).slice(-3000)}`);
+}
+
+// The suite as the project gives it, set up once; each run gets a copy of it
+// at the same path, so nothing a run writes differs by where it ran.
+const pristine = join(output, 'pristine');
+shell(output, `git clone -q --depth 1 --branch ${project.ref} ${project.repo} ${pristine}`, 'clone');
+shell(pristine, project.setup, 'setup');
+const directory = join(output, 'project');
+
+// Every file of the run's workspace that Supercov instrumented, by its path
+// in the project, with the hash of its bytes.
+function copies(workspaces) {
+  const found = {};
+  const walk = (path) => {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const child = join(path, entry.name);
+      if (entry.isDirectory() && entry.name !== '.supercov' && entry.name !== 'node_modules') walk(child);
+      else if (entry.isFile()) {
+        const bytes = readFileSync(child);
+        if (bytes.includes('__supercov')) found[relative(workspaces, child)] = createHash('sha256').update(bytes).digest('hex');
+      }
+    }
+  };
+  walk(workspaces);
+  return found;
+}
+
+const runs = {};
+for (const round of [1, 2]) {
+  for (const { label, path } of binaries) {
+    const key = `${label}-${round}`;
+    rmSync(directory, { recursive: true, force: true });
+    cpSync(pristine, directory, { recursive: true, verbatimSymlinks: true });
+    shell(directory, `${path} -- ${project.test}`, key, { SUPERCOV_KEEP_WORKSPACE: '1' });
+    const runsDirectory = join(directory, '.supercov', 'runs');
+    const run = readdirSync(runsDirectory)
+      .filter((entry) => statSync(join(runsDirectory, entry)).isDirectory())
+      .sort((a, b) => statSync(join(runsDirectory, b)).mtimeMs - statSync(join(runsDirectory, a)).mtimeMs)[0];
+    const file = join(output, `answers-${key}.json`);
+    const answered = spawnSync('node', [answers, path, directory, run, file], { encoding: 'utf8', maxBuffer: 1 << 30 });
+    assert.equal(answered.status, 0, `answers for ${key}: ${answered.stderr.slice(-2000)}`);
+    const workspaces = join(directory, '.supercov', 'workspaces');
+    runs[key] = { answers: readFileSync(file, 'utf8'), copies: existsSync(workspaces) ? copies(workspaces) : {} };
+  }
+}
+rmSync(directory, { recursive: true, force: true });
+
+// The lines of two answers files that differ, the first few of them.
+function differing(a, b) {
+  const [left, right] = [a.split('\n'), b.split('\n')];
+  const lines = [];
+  for (let index = 0; index < Math.max(left.length, right.length); index++)
+    if (left[index] !== right[index]) lines.push(index + 1);
+  return lines;
+}
+const rows = [];
+let failed = false;
+const copied = Object.keys(runs['base-1'].copies).length;
+const [base, next] = [runs['base-1'].copies, runs['new-1'].copies];
+const changedCopies = [...new Set([...Object.keys(base), ...Object.keys(next)])].filter((file) => base[file] !== next[file]);
+changedCopies.forEach((file) => console.log(`copy differs: ${file}`));
+const copiesDiffer = changedCopies.length > 0;
+if (copiesDiffer) failed = true;
+assert.ok(copied > 0, 'no instrumented copy was kept');
+for (const [a, b] of [['base-1', 'base-2'], ['new-1', 'new-2'], ['base-1', 'new-1'], ['base-2', 'new-2']]) {
+  const lines = differing(runs[a].answers, runs[b].answers);
+  rows.push(`| ${name} | ${a} | ${b} | ${lines.length} |`);
+  if (lines.length) console.log(`${a} against ${b}: lines ${lines.slice(0, 20).join(', ')}`);
+}
+const own = differing(runs['base-1'].answers, runs['base-2'].answers).length + differing(runs['new-1'].answers, runs['new-2'].answers).length;
+const across = differing(runs['base-1'].answers, runs['new-1'].answers).length + differing(runs['base-2'].answers, runs['new-2'].answers).length;
+if (own === 0 && across > 0) failed = true;
+const summary = [
+  `${name}: ${copied} instrumented copies, ${copiesDiffer ? 'which differ between the binaries' : 'equal byte for byte between the binaries'}.`,
+  own === 0 ? 'Each binary answers the same in both of its runs.' : 'A binary answers differently in its two runs: the suite does not run the same way each time, and the binaries are not compared.',
+  '',
+  '| Project | Run | Against | Lines that differ |',
+  '|---|---|---|---|',
+  ...rows,
+  '',
+].join('\n');
+console.log(summary);
+if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
+process.exit(failed ? 1 : 0);

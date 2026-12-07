@@ -35,6 +35,10 @@ pub(crate) enum Piece {
     /// Supercov's statements of their own: a probe, a temporary's
     /// declaration.
     Statement(String),
+    /// Supercov's text in place of the author's at this range of the
+    /// source, as laid out: `finish` makes it inserted text and keeps where
+    /// it is (`Copied::replaced`).
+    Replaced(String, u32, u32),
 }
 
 /// A space where Supercov's text follows the author's word and the two would
@@ -51,7 +55,7 @@ fn separate_tokens(source: &str, pieces: Vec<Piece>) -> Vec<Piece> {
             Piece::Source(start, end) => {
                 authors = source[*start as usize..*end as usize].chars().next_back();
             }
-            Piece::Inserted(text) | Piece::Statement(text) => {
+            Piece::Inserted(text) | Piece::Statement(text) | Piece::Replaced(text, ..) => {
                 if let (Some(left), Some(right)) = (authors, text.chars().next())
                     && word(left)
                     && word(right)
@@ -186,6 +190,23 @@ pub(crate) fn unterminated(kind: AstKind<'_>, span: Span, source: &str) -> bool 
 pub(crate) struct Copied {
     pub code: String,
     pub pieces: Vec<Piece>,
+    /// Where Supercov's text in place of the author's is: for each, the
+    /// copy's offset and length and the source's offset and length of what
+    /// it replaced, in UTF-16 units as V8 counts a script's offsets. A range
+    /// of V8's that starts in such a text starts where the author's text it
+    /// replaced does, and one that ends in it ends where that text ends.
+    pub replaced: Vec<u32>,
+}
+
+/// Supercov's text in place of the author's: `length` bytes from `offset`
+/// in the text of the piece at `piece`, in place of the source from `start`
+/// to `end`.
+struct Replacement {
+    piece: usize,
+    offset: usize,
+    length: usize,
+    start: u32,
+    end: u32,
 }
 
 /// The copy from what the program prints as, the whole source: a space
@@ -215,18 +236,29 @@ pub(crate) fn finish(
     {
         pieces.insert(after_authors, Piece::Inserted("\n".into()));
     }
-    let mut pieces = off_the_line_start(merge(pieces), source, program);
+    let (mut pieces, mut replaced) =
+        merge_inserted(off_the_line_start(merge_sources(pieces), source, program));
     // A statement of Supercov's that would begin a line begins one column in:
     // the space before it carries the mapping a tool needs to tell where it
     // starts (see `identity_map`).
     let mut line_start = true;
-    pieces.iter_mut().for_each(|piece| {
+    pieces.iter_mut().enumerate().for_each(|(index, piece)| {
         match piece {
             // The author's pieces are never empty (`EditList::lay_out`).
             Piece::Source(_, end) => line_start = source[..*end as usize].ends_with('\n'),
-            Piece::Inserted(text) => {
+            Piece::Inserted(text) | Piece::Replaced(text, ..) => {
                 if text.contains('{') {
-                    *text = spaced_blocks(text);
+                    let spaced = spaced_blocks(text);
+                    let moved = moved_by_spacing(text, &spaced);
+                    replaced
+                        .iter_mut()
+                        .filter(|replacement| replacement.piece == index)
+                        .for_each(|replacement| {
+                            let end = moved(replacement.offset + replacement.length);
+                            replacement.offset = moved(replacement.offset);
+                            replacement.length = end - replacement.offset;
+                        });
+                    *text = spaced;
                 }
                 line_start &= text.is_empty();
             }
@@ -241,16 +273,59 @@ pub(crate) fn finish(
             }
         }
     });
-    let code = pieces
-        .iter()
-        .map(|piece| match piece {
+    let mut code = String::new();
+    let mut starts = Vec::with_capacity(pieces.len());
+    pieces.iter().for_each(|piece| {
+        starts.push(code.len());
+        code.push_str(match piece {
             Piece::Source(start, end) => &source[*start as usize..*end as usize],
             // Supercov's text is on one line, but where it copies text of the
             // author's that spans lines (a mutant's copy of a template).
-            Piece::Inserted(text) | Piece::Statement(text) => text.as_str(),
+            Piece::Inserted(text) | Piece::Statement(text) | Piece::Replaced(text, ..) => {
+                text.as_str()
+            }
+        });
+    });
+    let units = |text: &str| text.encode_utf16().count() as u32;
+    let replaced = replaced
+        .iter()
+        .flat_map(|replacement| {
+            let at = starts[replacement.piece] + replacement.offset;
+            let start = replacement.start as usize;
+            [
+                units(&code[..at]),
+                units(&code[at..at + replacement.length]),
+                units(&source[..start]),
+                units(&source[start..replacement.end as usize]),
+            ]
         })
         .collect();
-    Copied { code, pieces }
+    Copied {
+        code,
+        pieces,
+        replaced,
+    }
+}
+
+/// Where each offset of `text` is in `spaced`, which `spaced_blocks` made of
+/// it: the same characters with a space after some of its `{`. The end of
+/// the text is the end of `spaced`.
+fn moved_by_spacing(text: &str, spaced: &str) -> impl Fn(usize) -> usize + use<> {
+    let mut moved = Vec::with_capacity(text.len() + 1);
+    let mut there = spaced.char_indices().peekable();
+    text.char_indices().for_each(|(at, unit)| {
+        while there.next_if(|(_, other)| *other != unit).is_some() {}
+        let (to, _) = there.next().expect("the spaced text holds each character");
+        moved.push((at, to));
+    });
+    moved.push((text.len(), spaced.len()));
+    move |offset| {
+        moved
+            .iter()
+            .find(|(at, _)| *at == offset)
+            .map(|(_, to)| *to)
+            .expect("an offset at a character of the text")
+    }
 }
 
 /// A space before each top-level function or class declaration that starts a
@@ -470,9 +545,8 @@ fn spaced_blocks(text: &str) -> String {
     }
 }
 
-/// Adjacent pieces of one kind as one, but Supercov's statements, which
-/// each keep their own start.
-fn merge(pieces: Vec<Piece>) -> Vec<Piece> {
+/// Adjacent pieces of the author's text as one.
+fn merge_sources(pieces: Vec<Piece>) -> Vec<Piece> {
     let mut merged: Vec<Piece> = Vec::with_capacity(pieces.len());
     pieces
         .into_iter()
@@ -480,10 +554,51 @@ fn merge(pieces: Vec<Piece>) -> Vec<Piece> {
             (Some(Piece::Source(_, end)), Piece::Source(start, next_end)) if *end == start => {
                 *end = next_end
             }
-            (Some(Piece::Inserted(text)), Piece::Inserted(next)) => text.push_str(&next),
             (_, piece) => merged.push(piece),
         });
     merged
+}
+
+/// Adjacent pieces of Supercov's text as one, but its statements, which each
+/// keep their own start; a text in place of the author's is one of them, and
+/// where it is is kept.
+fn merge_inserted(pieces: Vec<Piece>) -> (Vec<Piece>, Vec<Replacement>) {
+    let mut merged: Vec<Piece> = Vec::with_capacity(pieces.len());
+    let mut replaced = Vec::new();
+    pieces.into_iter().for_each(|piece| {
+        let (next, replacing) = match piece {
+            Piece::Replaced(text, start, end) => (text, Some((start, end))),
+            Piece::Inserted(text) => (text, None),
+            piece => {
+                merged.push(piece);
+                return;
+            }
+        };
+        let length = next.len();
+        let offset = match merged.pop() {
+            Some(Piece::Inserted(mut text)) => {
+                let offset = text.len();
+                text.push_str(&next);
+                merged.push(Piece::Inserted(text));
+                offset
+            }
+            before => {
+                merged.extend(before);
+                merged.push(Piece::Inserted(next));
+                0
+            }
+        };
+        if let Some((start, end)) = replacing {
+            replaced.push(Replacement {
+                piece: merged.len() - 1,
+                offset,
+                length,
+                start,
+                end,
+            });
+        }
+    });
+    (merged, replaced)
 }
 
 /// The author's text the copy holds, in order: exactly the source when nothing
@@ -494,7 +609,7 @@ pub(crate) fn authored_text(source: &str, pieces: &[Piece]) -> String {
         .iter()
         .filter_map(|piece| match piece {
             Piece::Source(start, end) => Some(&source[*start as usize..*end as usize]),
-            Piece::Inserted(_) | Piece::Statement(_) => None,
+            Piece::Inserted(_) | Piece::Statement(_) | Piece::Replaced(..) => None,
         })
         .collect()
 }
@@ -575,6 +690,38 @@ impl<'a> VisitMut<'a> for LayoutFlagsCleared {
     }
 }
 
+/// Where the author's text runs in the copy: for each of its pieces, the
+/// copy's offset, its length and the source's offset, in UTF-16 units as V8
+/// counts a script's offsets. A reader of V8's coverage of the copy turns a
+/// range back into the source's offsets with it, exactly, where a source
+/// map's nearest mapping only approximates a position between tokens.
+pub(crate) fn authored_runs(source: &str, pieces: &[Piece]) -> Vec<u32> {
+    let units = |text: &str| text.encode_utf16().count() as u32;
+    let mut runs = Vec::new();
+    // The source's UTF-16 offset of its byte offset `at`, counted on from the
+    // last one asked, or from the start where the copy moved the author's
+    // text before it (a re-export's specifier).
+    let mut cursor = (0usize, 0u32);
+    let mut copy = 0u32;
+    pieces.iter().for_each(|piece| match piece {
+        Piece::Source(start, end) => {
+            let (start, end) = (*start as usize, *end as usize);
+            if start < cursor.0 {
+                cursor = (0, 0);
+            }
+            cursor.1 += units(&source[cursor.0..start]);
+            cursor.0 = start;
+            let length = units(&source[start..end]);
+            runs.extend([copy, length, cursor.1]);
+            copy += length;
+        }
+        Piece::Inserted(text) | Piece::Statement(text) | Piece::Replaced(text, ..) => {
+            copy += units(text)
+        }
+    });
+    runs
+}
+
 /// The copy's source map: each piece of the author's text maps to itself at
 /// every token boundary and line end; what Supercov inserted maps to nothing.
 pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_sourcemap::SourceMap {
@@ -616,7 +763,7 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
     let mut last: Option<(u32, u32)> = None;
     pieces.iter().enumerate().for_each(|(index, piece)| {
         match piece {
-            Piece::Inserted(text) => {
+            Piece::Inserted(text) | Piece::Replaced(text, ..) => {
                 let units: Vec<char> = text.chars().collect();
                 let closing = units
                     .iter()
@@ -963,25 +1110,71 @@ mod tests {
         }
     }
 
-    /// Statements stay apart: each begins with its own unmapped token.
+    /// Statements stay apart: each begins with its own unmapped token. A
+    /// text in place of the author's joins Supercov's text beside it, and
+    /// where it is in that text is kept.
     #[test]
     fn adjacent_pieces_of_one_kind_merge() {
+        let (pieces, replaced) = merge_inserted(merge_sources(vec![
+            Piece::Source(0, 2),
+            Piece::Source(2, 5),
+            Piece::Inserted("a".into()),
+            Piece::Replaced("bc".into(), 5, 7),
+            Piece::Source(7, 9),
+            Piece::Replaced("d".into(), 9, 10),
+            Piece::Statement("x;".into()),
+            Piece::Statement("y;".into()),
+        ]));
         assert_eq!(
-            merge(vec![
-                Piece::Source(0, 2),
-                Piece::Source(2, 5),
-                Piece::Inserted("a".into()),
-                Piece::Inserted("b".into()),
-                Piece::Source(7, 9),
-                Piece::Statement("x;".into()),
-                Piece::Statement("y;".into()),
-            ]),
+            pieces,
             [
                 Piece::Source(0, 5),
-                Piece::Inserted("ab".into()),
+                Piece::Inserted("abc".into()),
                 Piece::Source(7, 9),
+                Piece::Inserted("d".into()),
                 Piece::Statement("x;".into()),
                 Piece::Statement("y;".into()),
+            ]
+        );
+        let places = replaced
+            .iter()
+            .map(|at| (at.piece, at.offset, at.length, at.start, at.end))
+            .collect::<Vec<_>>();
+        assert_eq!(places, [(1, 1, 2, 5, 7), (3, 0, 1, 9, 10)]);
+    }
+
+    /// Where Supercov's text in place of the author's is in the copy, in
+    /// UTF-16 units: moved by the spaces after the `{` of Supercov's text
+    /// before it and in it, the source's offsets past the author's wide
+    /// characters.
+    #[test]
+    fn a_replacement_is_placed_where_the_copy_holds_it() {
+        let source = "é = a.b;\n";
+        let allocator = Allocator::default();
+        let program = Parser::new(&allocator, source, SourceType::mjs())
+            .parse()
+            .program;
+        let member = source.find(".b").unwrap() as u32;
+        let copy = finish(
+            vec![
+                Piece::Source(0, member),
+                Piece::Inserted("{x}".into()),
+                Piece::Replaced("[(()=>{return`b`})()]".into(), member, member + 2),
+                Piece::Source(member + 2, source.len() as u32),
+            ],
+            program.span,
+            source,
+            &program,
+        );
+        assert_eq!(copy.code, "é = a{ x}[(()=>{ return`b`})()];\n");
+        let at = copy.code.find('[').unwrap();
+        assert_eq!(
+            copy.replaced,
+            [
+                copy.code[..at].encode_utf16().count() as u32,
+                "[(()=>{ return`b`})()]".len() as u32,
+                5,
+                2
             ]
         );
     }

@@ -14,16 +14,17 @@ use oxc_ast::{
     AstBuilder, AstKind, NONE,
     ast::{
         Argument, ArrayExpressionElement, ArrowFunctionExpression, AssignmentExpression,
-        AssignmentPattern, AssignmentTarget, BindingPattern, CallExpression, CatchClause,
-        ChainElement, ChainExpression, Class, ComputedMemberExpression, ConditionalExpression,
-        Declaration, DoWhileStatement, ExportDefaultDeclarationKind, Expression,
-        ExpressionStatement, ForInStatement, ForOfStatement, ForStatement, ForStatementLeft,
-        FormalParameter, FormalParameterKind, FormalParameters, Function, FunctionBody,
-        IfStatement, ImportDeclarationSpecifier, ImportOrExportKind, JSXExpression,
-        JSXExpressionContainer, LogicalExpression, NewExpression, PrivateFieldExpression, Program,
-        PropertyKey, PropertyKind, Statement, StaticMemberExpression, SwitchStatement,
-        TSGlobalDeclaration, TSModuleDeclaration, TryStatement, VariableDeclaration,
-        VariableDeclarationKind, VariableDeclarator, WhileStatement, WithStatement,
+        AssignmentPattern, AssignmentTarget, BindingPattern, BlockStatement, CallExpression,
+        CatchClause, ChainElement, ChainExpression, Class, ComputedMemberExpression,
+        ConditionalExpression, Declaration, DoWhileStatement, ExportDefaultDeclarationKind,
+        Expression, ExpressionStatement, ForInStatement, ForOfStatement, ForStatement,
+        ForStatementLeft, FormalParameter, FormalParameterKind, FormalParameters, Function,
+        FunctionBody, IfStatement, ImportDeclarationSpecifier, ImportOrExportKind, JSXExpression,
+        JSXExpressionContainer, LabeledStatement, LogicalExpression, NewExpression,
+        PrivateFieldExpression, Program, PropertyKey, PropertyKind, Statement, StaticBlock,
+        StaticMemberExpression, SwitchCase, SwitchStatement, TSGlobalDeclaration,
+        TSModuleDeclaration, TryStatement, VariableDeclaration, VariableDeclarationKind,
+        VariableDeclarator, WhileStatement, WithStatement,
     },
 };
 use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
@@ -645,8 +646,9 @@ fn generate_output(
     program: &Program<'_>,
     file: &str,
     source: &str,
-    plan: crate::js_edits::Plan,
+    mut plan: crate::js_edits::Plan,
 ) -> Result<(String, Option<serde_json::Value>), CandidateError> {
+    let continued = std::mem::take(&mut plan.continued);
     // fault-site: js-instrumenter.edits-unrecorded
     let copy = crate::fault::or(
         "edits-unrecorded",
@@ -682,11 +684,21 @@ fn generate_output(
         });
     }
     let report = std::env::var_os("SUPERCOV_COPY_REPORT_FILE");
+    let units = |at: u32| source[..at as usize].encode_utf16().count() as u32;
+    let continued = continued
+        .iter()
+        .flat_map(|(end, after)| [units(*end), units(*after)])
+        .collect::<Vec<_>>();
     match copy {
         Ok(copy) => {
             record_copy_outcome(report.as_deref(), file, None);
             let map = crate::js_copy::identity_map(source, &copy.pieces, file);
-            Ok((copy.code, Some(source_map_value(&map))))
+            let mut value = source_map_value(&map);
+            value["x_supercovAuthored"] =
+                crate::js_copy::authored_runs(source, &copy.pieces).into();
+            value["x_supercovReplaced"] = copy.replaced.into();
+            value["x_supercovContinued"] = continued.into();
+            Ok((copy.code, Some(value)))
         }
         Err(why) => {
             record_copy_outcome(report.as_deref(), file, Some(why));
@@ -6282,9 +6294,13 @@ fn instrument_candidate_with_binding(
         blocks: crate::js_edits::Edits::new(crate::js_edits::Stage::Block),
         wraps: crate::js_edits::Edits::new(crate::js_edits::Stage::ExtendedWrap),
         previous_unterminated: None,
+        continuation_ends: Vec::new(),
+        bare_blocks: HashSet::default(),
+        continued: Vec::new(),
     };
     if branches_measured {
         extended_transformer.visit_program(&mut parsed.program);
+        plan.continued = extended_transformer.continued;
         plan.list.add(extended_transformer.temporaries);
         plan.list.add(extended_transformer.entries);
         plan.list.add(extended_transformer.blocks);
@@ -8448,16 +8464,20 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
         site: &OptionalCallSiteRuntime,
     ) {
         let frame = &site.frame;
-        // A site is an optional call.
-        let opened = format!(
-            "{}[({frame}=1,`{}`)]?.(",
+        let member_text = format!(
+            "{}[({frame}=1,`{}`)]",
             if member.optional { "?." } else { "" },
             member.property.name,
         );
         // The marker first in the arguments, where an outer call whose
         // callee this call is puts its own before it (`a?.b?.()?.()`).
         let start = Self::arguments_start(call);
-        self.edits.replace(member.object.span().end, start, &opened);
+        // The member and the call's opening each in place of the author's
+        // own (V8 begins a range at the call's `?.`). A site is an optional
+        // call.
+        self.edits
+            .replace(member.object.span().end, member.span.end, &member_text);
+        self.edits.replace(member.span.end, start, "?.(");
         self.markers.open(
             start,
             &format!(
@@ -9191,6 +9211,20 @@ struct ExtendedTransformer<'a, 's> {
     /// Where the author's statement before the one being visited ends
     /// without its `;`.
     previous_unterminated: Option<u32>,
+    /// Where V8 ends its range of what runs after a statement of the list
+    /// being visited, without Supercov: past the `}` of a braced body, before
+    /// the `}` of a function's. None where that is not known (a switch's
+    /// case, a labelled statement, a static block, the program's top).
+    continuation_ends: Vec<Option<u32>>,
+    /// Where each block that is a statement of a list starts: V8 gives such
+    /// a block no range, and what runs after a statement in it runs on past
+    /// its `}`.
+    bare_blocks: HashSet<u32>,
+    /// For each loop wrapped in a `try` (`wrap_loop`), where it ends and where
+    /// V8's range of what runs after it ends without Supercov. The `try`'s
+    /// block ends that range in the copy: a reader of V8's coverage of the
+    /// copy places it as V8 would have without Supercov.
+    continued: Vec<(u32, u32)>,
 }
 
 impl<'a> ExtendedTransformer<'a, '_> {
@@ -9467,7 +9501,9 @@ impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
             program.span.end,
             self.source,
         ));
+        self.continuation_ends.push(None);
         walk_mut::walk_program(self, program);
+        self.continuation_ends.pop();
         self.leave_scope(&mut program.body);
     }
 
@@ -9478,8 +9514,47 @@ impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
             body.span.end - 1,
             self.source,
         ));
+        self.continuation_ends.push(Some(body.span.end - 1));
         walk_mut::walk_function_body(self, body);
+        self.continuation_ends.pop();
         self.leave_scope(&mut body.statements);
+    }
+
+    fn visit_block_statement(&mut self, block: &mut BlockStatement<'a>) {
+        let bare = self.bare_blocks.contains(&block.span.start);
+        if !bare {
+            // A block Supercov made of a body (an unbraced loop's) is not
+            // the author's, and does not start with the author's `{`: what V8
+            // ends there without it is not known.
+            let authors = self.source.as_bytes()[block.span.start as usize] == b'{';
+            self.continuation_ends
+                .push(authors.then_some(block.span.end));
+        }
+        walk_mut::walk_block_statement(self, block);
+        if !bare {
+            self.continuation_ends.pop();
+        }
+    }
+
+    fn visit_switch_case(&mut self, case: &mut SwitchCase<'a>) {
+        self.continuation_ends.push(None);
+        walk_mut::walk_switch_case(self, case);
+        self.continuation_ends.pop();
+    }
+
+    fn visit_static_block(&mut self, block: &mut StaticBlock<'a>) {
+        self.continuation_ends.push(None);
+        walk_mut::walk_static_block(self, block);
+        self.continuation_ends.pop();
+    }
+
+    fn visit_labeled_statement(&mut self, statement: &mut LabeledStatement<'a>) {
+        if let Statement::BlockStatement(block) = &statement.body {
+            self.bare_blocks.insert(block.span.start);
+        }
+        self.continuation_ends.push(None);
+        walk_mut::walk_labeled_statement(self, statement);
+        self.continuation_ends.pop();
     }
 
     fn visit_function(&mut self, function: &mut Function<'a>, flags: ScopeFlags) {
@@ -9513,6 +9588,9 @@ impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
             let unterminated = authors && crate::js_edits::unterminated(statement, self.source);
             let end = statement.span().end;
             self.previous_unterminated = previous;
+            if let Statement::BlockStatement(block) = statement {
+                self.bare_blocks.insert(block.span.start);
+            }
             self.visit_statement(statement);
             if authors {
                 previous = unterminated.then_some(end);
@@ -9558,7 +9636,15 @@ impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
             Some(Wrap::Try(reset, added_finally)) => {
                 self.wrap_try(statement, span, reset, added_finally);
             }
-            Some(Wrap::Loop(statements)) => self.wrap_loop(statement, span, statements),
+            Some(Wrap::Loop(statements)) => {
+                // Where V8's range after the loop ends is known: an unbraced
+                // body's loop sits in the block Supercov made of it, where it
+                // is not.
+                if let Some(after) = self.continuation_ends.last().copied().flatten() {
+                    self.continued.push((span.end, after));
+                }
+                self.wrap_loop(statement, span, statements);
+            }
             None => {}
         }
     }
