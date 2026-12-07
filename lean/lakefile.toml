@@ -22,3 +22,16 @@ root = "CheckGen.Run"
 [[lean_lib]]
 name = "Theorems"
 globs = ["Theorems.+"]
+
+# supergateway's src/ and translated test files, linked (SgTests/gen.sh writes it; not committed)
+[[lean_lib]]
+name = "SgGen"
+
+# supergateway's pure tests as theorems over SgGen (SgTests/theorems.mjs writes the T_ files)
+[[lean_lib]]
+name = "SgTheorems"
+globs = ["SgTheorems.+"]
+
+[[lean_exe]]
+name = "sg-screen"
+root = "SgTheorems.Screen"

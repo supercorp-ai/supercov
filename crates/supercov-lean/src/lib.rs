@@ -46,6 +46,10 @@ pub struct ModuleReport {
     pub link: ModuleLink,
     /// Fingerprint and calls of the module's top-level code (as for functions).
     pub init_hash: String,
+    /// `init_hash` with functions opaque (`(fn:?)`): a change inside a function leaves it alone.
+    pub init_shape_hash: String,
+    /// Fingerprint of each function id's generated Lean (as `FunctionReport::hash`), by id.
+    pub fid_hashes: Vec<String>,
     pub init_calls: Vec<(String, String)>,
 }
 
@@ -3262,6 +3266,8 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
             parse_error: Some(format!("{} parse errors", parsed.errors.len())),
             link: ModuleLink::default(),
             init_hash: String::new(),
+            init_shape_hash: String::new(),
+            fid_hashes: vec![],
             init_calls: vec![],
         };
     }
@@ -3663,6 +3669,12 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         Ok(()) => normalize_lean(&init_body, &cx.slot_names, &[], &cx.fid_hash),
         Err(why) => format!("refused: {why}"),
     });
+    // The same with every function opaque: what evaluating the module does, apart from what its
+    // functions do when called (their own fingerprints).
+    let init_shape_hash = fingerprint(&match &init_result {
+        Ok(()) => normalize_lean(&init_body, &cx.slot_names, &[], &[]),
+        Err(why) => format!("refused: {why}"),
+    });
     let init_calls: Vec<(String, String)> =
         cx.calls.pop().unwrap_or_default().into_iter().collect();
 
@@ -3814,6 +3826,8 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         parse_error: None,
         link,
         init_hash,
+        init_shape_hash,
+        fid_hashes: cx.fid_hash,
         init_calls,
     }
 }
@@ -4361,7 +4375,7 @@ pub fn link_program_aliased(
     let mut pd = String::new();
     let _ = writeln!(
         pd,
-        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes), and its\ninstance in `Heap.inst` (a shared module's function keeps the caller's). `spawnFid` starts a\nfresh instance (`spawnD`); `arityFid` answers a function's `length`. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    if gfid == spawnFid then return ← spawnD (progDispatch fuel) args\n    if gfid == arityFid then return .num (Float.ofNat (arityOf (fidArg args)))\n    let mods := (← get).modules\n    let outer := (← get).running\n    let outerInst := (← get).inst\n    let inst := gfid / progSize\n    let g := gfid % progSize\n    let _ := inst\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (do"
+        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes), and its\ninstance in `Heap.inst` (a shared module's function keeps the caller's). `spawnFid` starts a\nfresh instance (`spawnD`); `arityFid` answers a function's `length`. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    traceCall gfid\n    if gfid == spawnFid then return ← spawnD (progDispatch fuel) args\n    if gfid == arityFid then return .num (Float.ofNat (arityOf (fidArg args)))\n    let mods := (← get).modules\n    let outer := (← get).running\n    let outerInst := (← get).inst\n    let inst := gfid / progSize\n    let g := gfid % progSize\n    let _ := inst\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (do"
     );
     tree(&mut pd, mods, &bases, &with_fns, "      ");
     let _ = writeln!(

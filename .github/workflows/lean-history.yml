@@ -1,0 +1,102 @@
+name: Lean theorem history
+
+# What each supergateway commit after the pinned one costs in proof work: the pure tests'
+# theorems (lean/SgTests) carried along the history one commit after another, as a CI loop would
+# (lean/SgTests/history-seq.sh: re-check only what changed since a theorem was last checked), and
+# synthetic behaviour changes (lean/SgTests/mutations.sh): detection, and repair through the
+# Claude API. One table each.
+# (A push trigger: workflow_dispatch needs the workflow on the default branch, and this stays off it.)
+on:
+  push:
+    branches: ["lean/**", "claude/lean-**"]
+    paths:
+      - ".github/workflows/lean-history.yml"
+      - "lean/SgTests/history.sh"
+      - "lean/SgTests/history-seq.sh"
+      - "lean/SgTests/check-rev.sh"
+      - "lean/SgTests/baseline.sh"
+      - "lean/SgTests/mutations.sh"
+      - "lean/SgTests/data/mutations-*.jsonl"
+      - "lean/SgTests/repair.py"
+      - "lean/SgTests/data/routes-*.jsonl"
+
+concurrency:
+  group: lean-history-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  SUPERGATEWAY_SHA: 0e25afeeefe4000b2ef99a1b7aa38675464091f4
+  # the commits checked, each against its first parent
+  COMMITS: 0e25afeeefe4000b2ef99a1b7aa38675464091f4..origin/main
+  # runs that do not end in the model (a run cannot be interrupted)
+  SG_SKIP: "tests/configCli.test.ts:36,tests/configFile.test.ts:1"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      REPAIR_MODEL: claude-opus-5-5
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [history, mutations]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-sg-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml', 'lean/SgTests/**', 'crates/supercov-lean/src/**') }}
+          restore-keys: lean-sg-
+      - name: Claude API client (theorem repairs)
+        run: pip install --quiet anthropic
+      - name: Build the translator
+        run: cargo build -p supercov-lean --release
+      - name: supergateway at the pinned commit
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$sg"
+          git -C "$sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          (cd "$sg" && npm ci --ignore-scripts --no-audit --no-fund)
+      - name: Build the pinned program
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          files=$(python3 -c "import json; print(' '.join(sorted({r['file'] for r in map(json.loads, open('lean/SgTests/data/routes-0e25afe.jsonl')) if r['route'] != 'not'})))")
+          lean/SgTests/gen.sh "$sg" $files > /dev/null
+          (cd lean && lake build sg-screen SgTheorems.KTime)
+      - name: History, one commit after another
+        if: matrix.part == 'history'
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git -C "$sg" rev-list --reverse --topo-order "$COMMITS" > commits.txt
+          wc -l < commits.txt
+          lean/SgTests/history-seq.sh "$sg" commits.txt out
+          python3 lean/SgTests/history-table.py out >> "$GITHUB_STEP_SUMMARY"
+      - name: Synthetic behaviour changes
+        if: matrix.part == 'mutations'
+        run: |
+          lean/SgTests/mutations.sh "$RUNNER_TEMP/supergateway" out
+          python3 lean/SgTests/history-table.py out >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.part }}
+          path: out/

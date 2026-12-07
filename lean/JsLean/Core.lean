@@ -1,4 +1,5 @@
 import JsLean.NumberString
+import JsLean.FloatK
 /-!
 # JsLean: JavaScript semantics for code translated by `supercov-lean`
 
@@ -180,8 +181,49 @@ structure Timer where
   refd : Bool := true
   deriving Inhabited, Repr
 
+/-- The heap's objects by reference: a Braun tree (index 0 at the root, odd `i` in the left
+subtree at `i / 2`, even `i > 0` in the right at `i / 2 - 1`), so a read, a write or an
+allocation walks `log n` nodes. The kernel sees an `Array` as a list, where every read of the
+heap walks it from the start (and appends rebuild it): that made checking a program's run by
+evaluation quadratic in the objects it allocates. -/
+inductive ObjTree where
+  | nil
+  | node (o : Obj) (l r : ObjTree)
+  deriving Inhabited
+
+def ObjTree.get? : ObjTree → Nat → Option Obj
+  | .nil, _ => none
+  | .node o l r, i => cond (i == 0) (some o) (cond (i % 2 == 1) (l.get? (i / 2)) (r.get? (i / 2 - 1)))
+
+/-- `t` with object `i` replaced by `f` of it (unchanged if there is none). -/
+def ObjTree.modify : ObjTree → Nat → (Obj → Obj) → ObjTree
+  | .nil, _, _ => .nil
+  | .node o l r, i, f => cond (i == 0) (.node (f o) l r)
+      (cond (i % 2 == 1) (.node o (l.modify (i / 2) f) r) (.node o l (r.modify (i / 2 - 1) f)))
+
+/-- `t`, which holds objects `0 … n-1`, with `x` as object `n`. -/
+def ObjTree.snoc : ObjTree → Nat → Obj → ObjTree
+  | .nil, _, x => .node x .nil .nil
+  | .node o l r, n, x => cond (n % 2 == 1) (.node o (l.snoc (n / 2) x) r) (.node o l (r.snoc (n / 2 - 1) x))
+
+/-- Objects `0 … size-1` in a Braun tree. -/
+structure Objs where
+  size : Nat := 0
+  tree : ObjTree := .nil
+  deriving Inhabited
+
+def Objs.push (xs : Objs) (o : Obj) : Objs := ⟨xs.size + 1, xs.tree.snoc xs.size o⟩
+
+/-- References of the objects `alloc` makes start here: `treeBase + i` is object `i` of
+`Heap.tree`. Below it are `Heap.objs`, the objects made outside the monad (`Ext`
+implementations, a replay counter at 0). -/
+def treeBase : Nat := 1099511627776
+
 structure Heap where
+  /-- Objects made outside the monad, by reference `0 …` (see `treeBase`). -/
   objs : Array Obj := #[]
+  /-- The objects the run allocates, by reference `treeBase + i`. -/
+  tree : Objs := ⟨0, .nil⟩
   /-- The microtask queue (FIFO). -/
   jobs : Array Job := #[]
   /-- The next suspended `async` function's id. -/
@@ -279,24 +321,31 @@ def Coro.resume : Coro → Except Val Val → JS Unit | .mk _ k => k
 def unsup {α} (why : String) : JS α := throw (.unsup why)
 
 def alloc (o : Obj) : JS Ref := do
-  -- The size is read first and the heap updated by `modify`, where it is unshared, so the push
-  -- does not copy it.
-  let n := (← get).objs.size
-  modify fun h => { h with objs := h.objs.push o }
-  return n
+  let h ← get
+  set { h with tree := h.tree.push o }
+  return treeBase + h.tree.size
+
+/-- The object at reference `a`. -/
+def Heap.get? (h : Heap) (a : Ref) : Option Obj :=
+  cond (Nat.blt a treeBase) h.objs[a]? (h.tree.tree.get? (a - treeBase))
+
+/-- How many objects the heap holds (a bound on prototype chains). -/
+def Heap.count (h : Heap) : Nat := h.objs.size + h.tree.size
 
 def load (a : Ref) : JS Obj := do
-  match (← get).objs[a]? with
+  match (← get).get? a with
   | some o => return o
   | none => unsup "dangling reference"
 
 def store (a : Ref) (o : Obj) : JS Unit :=
-  modify fun h => { h with objs := h.objs.set! a o }
+  modify fun h => cond (Nat.blt a treeBase) { h with objs := h.objs.set! a o }
+    { h with tree := ⟨h.tree.size, h.tree.tree.modify (a - treeBase) fun _ => o⟩ }
 
 /-- Update object `a` in place (`Array.modify` takes it out of the heap first, so a property
 array the update grows is not copied). -/
 def modifyObj (a : Ref) (f : Obj → Obj) : JS Unit :=
-  modify fun h => { h with objs := h.objs.modify a f }
+  modify fun h => cond (Nat.blt a treeBase) { h with objs := h.objs.modify a f }
+    { h with tree := ⟨h.tree.size, h.tree.tree.modify (a - treeBase) f⟩ }
 
 /-! ## Cells: variables captured by closures -/
 
@@ -306,6 +355,19 @@ def tick : JS Unit := do
   match h.steps with
   | 0 => throw .fuel
   | n + 1 => set { h with steps := n }
+
+/-- Program-wide ids of the translated functions called in this process, in call order: how the
+theorem screen learns which functions a run reaches. Not part of any run's meaning. -/
+initialize callTrace : IO.Ref (Array Nat) ← IO.mkRef #[]
+
+unsafe def traceCallImpl (gfid : Nat) : JS Unit := do
+  let n := unsafeBaseIO (callTrace.modifyGet fun a => (a.size, a.push gfid))
+  if n == 0xFFFFFFFFFFFFFFFF then throw .fuel
+
+/-- A call of translated function `gfid` (linked programs' dispatch): nothing, to the run; the
+compiled code records it in `callTrace`. -/
+@[implemented_by traceCallImpl]
+def traceCall (_gfid : Nat) : JS Unit := pure ()
 
 /-- Set the run's step budget (before a call, a module's evaluation, …). -/
 def setSteps (n : Nat) : JS Unit := modify fun h => { h with steps := n }
@@ -335,7 +397,7 @@ def maxSafe : Float := 9007199254740992.0
 
 /-- `Number::toString` (exact: `JsLean.Node.numberToString`, with a fast path for integers). -/
 def numToStrS (f : Float) : Str :=
-  if f.floor == f && f.abs < maxSafe && f != 0 then
+  if f.floorK == f && f.abs < maxSafe && f != 0 then
     let n : Int := if f < 0 then -((-f).toUInt64.toNat : Int) else (f.toUInt64.toNat : Int)
     Str.ofString (toString n)
   else Str.ofString (JsLean.Node.numberToString f)
@@ -498,7 +560,7 @@ def arith (op : Float → Float → Float) (a b : Val) : JS Val := do
 def jsMod (x y : Float) : Float :=
   if y == 0 || x.isNaN || y.isNaN || x.isInf then 0.0 / 0.0
   else if y.isInf then x
-  else x - y * (if x / y < 0 then (x / y).ceil else (x / y).floor)
+  else x - y * (if x / y < 0 then (x / y).ceilK else (x / y).floorK)
 
 def lexLt (a b : Str) : Bool := Id.run do
   let n := min a.size b.size
@@ -541,6 +603,11 @@ def newObject (props : Array (Key × Val)) : JS Val := return .ref (← alloc { 
 
 def newArray (xs : Array Val) : JS Val :=
   return .ref (← alloc { kind := .array, props := xs.mapIdx fun i v => (keyOfNat i, v) })
+
+/-- `new Array(n)` before it is filled: an array of `n` holes, kept as no elements and a hidden
+`length`. Only `length`, reads (`undefined`) and `fill` apply to it; anything else that would
+tell holes from `undefined` is not modelled. -/
+def hasHoles (o : Obj) : Bool := o.kind matches .array && o.hidden.any (·.1 == Str.ofString "length")
 
 def arrayElems (o : Obj) : Array Val := o.props.filterMap fun (k, v) =>
   if k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then some v else none
@@ -585,7 +652,7 @@ def ownSlot (o : Obj) (k : Key) : Option Slot :=
 construction; the bound only keeps the definition total. -/
 def lookupSlot (a : Ref) (k : Key) : JS (Option Slot) := do
   let mut cur := a
-  for _ in [0:(← get).objs.size + 1] do
+  for _ in [0:(← get).count + 1] do
     let o ← load cur
     if let some s := ownSlot o k then return some s
     match o.proto with
@@ -599,7 +666,7 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
   | .str s =>
     if k == Str.ofString "length" then return strLen s
     if let .ok f := strToNum k then
-      if f.floor == f && f ≥ 0 && f < s.size.toFloat && numToStrS f == k then return .str #[s[f.toUInt64.toNat]!]
+      if f.floorK == f && f ≥ 0 && f < s.size.toFloat && numToStrS f == k then return .str #[s[f.toUInt64.toNat]!]
     -- `String.prototype`'s members as values are not modelled; any other name is absent.
     if stringProtoNames.contains k.toString || protoNames.contains k.toString then unsup s!"string property {k.toString}"
     return .undef
@@ -668,6 +735,7 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
   | .ref a =>
     let o ← load a
     if o.kind.isHost then unsup s!"writing {k.toString} of a platform object"
+    if hasHoles o then unsup "writing into an array with holes"
     match o.props.findIdx? (·.1 == k) with
     | some i => modifyObj a fun o => { o with props := o.props.set! i (k, x) }
     | none =>

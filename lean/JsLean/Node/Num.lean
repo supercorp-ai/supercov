@@ -21,7 +21,7 @@ def toRadixString (value : Float) (radix : Nat) : String := Id.run do
   let negative := value < 0
   let value := if negative then -value else value
   let r := radix.toFloat
-  let mut integer := value.floor
+  let mut integer := value.floorK
   let mut fraction := value - integer
   let mut delta := 0.5 * (nextDouble value - value)
   delta := max (nextDouble 0) delta
@@ -85,13 +85,17 @@ def decimalPrefix (cs : Array Nat) (i : Nat) : Option (Float × Nat) := Id.run d
   let mut s := 0
   let mut nd := 0
   let mut exp : Int := 0
-  while h : j < cs.size do
-    if isDecDigit cs[j] then s := s * 10 + (cs[j] - 48); nd := nd + 1; j := j + 1 else break
+  for _ in [0:cs.size + 1] do
+    if h : j < cs.size then
+      if isDecDigit cs[j] then s := s * 10 + (cs[j] - 48); nd := nd + 1; j := j + 1 else break
+    else break
   let mut nf := 0
   if cs[j]? == some 46 then
     let mut k := j + 1
-    while h : k < cs.size do
-      if isDecDigit cs[k] then s := s * 10 + (cs[k] - 48); nf := nf + 1; k := k + 1 else break
+    for _ in [0:cs.size + 1] do
+      if h : k < cs.size then
+        if isDecDigit cs[k] then s := s * 10 + (cs[k] - 48); nf := nf + 1; k := k + 1 else break
+      else break
     if nd + nf > 0 then j := k; exp := -(nf : Int)
   if nd + nf == 0 then return none
   if cs[j]? == some 101 || cs[j]? == some 69 then
@@ -101,8 +105,10 @@ def decimalPrefix (cs : Array Nat) (i : Nat) : Option (Float × Nat) := Id.run d
     else if cs[k]? == some 45 then neg := true; k := k + 1
     let st := k
     let mut ev := 0
-    while h : k < cs.size do
-      if isDecDigit cs[k] then ev := min (ev * 10 + (cs[k] - 48)) 100000000; k := k + 1 else break
+    for _ in [0:cs.size + 1] do
+      if h : k < cs.size then
+        if isDecDigit cs[k] then ev := min (ev * 10 + (cs[k] - 48)) 100000000; k := k + 1 else break
+      else break
     if k > st then
       j := k
       exp := exp + (if neg then -(ev : Int) else ev)
@@ -114,8 +120,10 @@ def strCodes (s : Str) : Array Nat := s.map (·.toNat)
 def parseFloatStr (s : Str) : Float := Id.run do
   let cs := strCodes s
   let mut i := 0
-  while h : i < cs.size do
-    if isStrWs cs[i] then i := i + 1 else break
+  for _ in [0:cs.size + 1] do
+    if h : i < cs.size then
+      if isStrWs cs[i] then i := i + 1 else break
+    else break
   let mut neg := false
   if cs[i]? == some 43 then i := i + 1
   else if cs[i]? == some 45 then neg := true; i := i + 1
@@ -140,8 +148,10 @@ the result depends on the CPU (see `otherRadixInt`). -/
 def parseIntStr (s : Str) (radix : Int) : Option Float := Id.run do
   let cs := strCodes s
   let mut i := 0
-  while h : i < cs.size do
-    if isStrWs cs[i] then i := i + 1 else break
+  for _ in [0:cs.size + 1] do
+    if h : i < cs.size then
+      if isStrWs cs[i] then i := i + 1 else break
+    else break
   let mut neg := false
   if cs[i]? == some 43 then i := i + 1
   else if cs[i]? == some 45 then neg := true; i := i + 1
@@ -155,10 +165,12 @@ def parseIntStr (s : Str) (radix : Int) : Option Float := Id.run do
     i := i + 2; r := 16
   let rn := r.toNat
   let mut ds : Array Nat := #[]
-  while h : i < cs.size do
-    match digitVal cs[i] with
-    | some d => if d < rn then ds := ds.push d; i := i + 1 else break
-    | none => break
+  for _ in [0:cs.size + 1] do
+    if h : i < cs.size then
+      match digitVal cs[i] with
+      | some d => if d < rn then ds := ds.push d; i := i + 1 else break
+      | none => break
+    else break
   if ds.isEmpty then return some (0.0 / 0.0)
   let v? := if rn == 10 || rn == 2 || rn == 4 || rn == 8 || rn == 16 || rn == 32 then some (exactInt ds rn) else otherRadixInt ds rn
   return v?.map fun v => if neg then -v else v
@@ -168,8 +180,12 @@ def stringToNumber (s : Str) : Float := Id.run do
   let cs := strCodes s
   let mut a := 0
   let mut b := cs.size
-  while a < b && isStrWs cs[a]! do a := a + 1
-  while b > a && isStrWs cs[b - 1]! do b := b - 1
+  for _ in [0:cs.size + 1] do
+    if !(a < b && isStrWs cs[a]!) then break
+    a := a + 1
+  for _ in [0:cs.size + 1] do
+    if !(b > a && isStrWs cs[b - 1]!) then break
+    b := b - 1
   let t := cs.extract a b
   if t.isEmpty then return 0
   if t.size > 2 && t[0]! == 48 then
@@ -188,7 +204,7 @@ def stringToNumber (s : Str) : Float := Id.run do
 
 /-- ToIntegerOrInfinity. -/
 def toIntegerOrInf (f : Float) : Float :=
-  if f.isNaN then 0 else if f.isInf then f else if f < 0 then -((-f).floor) else f.floor
+  if f.isNaN then 0 else if f.isInf then f else if f < 0 then -((-f).floorK) else f.floorK
 
 /-- ToInt32 as an `Int`. -/
 def toInt32 (f : Float) : Int :=

@@ -90,6 +90,8 @@ reaches it (with its argument known), never ahead of time. -/
   simp only [StateT.bind]
   rw [logBind]; rfl
 
+@[simp] theorem run_traceCall (g : Nat) (E : Ext) (h : Heap) :
+    run (traceCall g) E h = ((.ok (), h), #[]) := rfl
 @[simp] theorem run_get (E : Ext) (h : Heap) : run (get : JS Heap) E h = ((.ok h, h), #[]) := rfl
 @[simp] theorem run_getThe (E : Ext) (h : Heap) : run (getThe Heap : JS Heap) E h = ((.ok h, h), #[]) := rfl
 @[simp] theorem run_set (h' : Heap) (E : Ext) (h : Heap) : run (set h' : JS Unit) E h = ((.ok (), h'), #[]) := rfl
@@ -108,6 +110,54 @@ reaches it (with its argument known), never ahead of time. -/
 @[simp] theorem run_dite (c : Prop) [Decidable c] (a : c → JS α) (b : ¬c → JS α) (E : Ext) (h : Heap) :
     run (if hc : c then a hc else b hc) E h = if hc : c then run (a hc) E h else run (b hc) E h := by
   split <;> rfl
+
+/-- A `try`: the result of the protected part, or (on an abrupt completion) the handler run
+from the heap it left. -/
+def catchRes (r : Res α) (hdl : Abrupt → JS α) (E : Ext) : Res α :=
+  match r.1.1 with
+  | .ok _ => r
+  | .error e =>
+    let q := run (hdl e) E r.1.2
+    (q.1, if r.2.isEmpty then q.2 else if q.2.isEmpty then r.2 else r.2 ++ q.2)
+
+theorem run_tryCatch (m : JS α) (hdl : Abrupt → JS α) (E : Ext) (h : Heap) :
+    run (tryCatchThe Abrupt m hdl) E h = catchRes (run m E h) hdl E := by
+  simp only [run, catchRes]
+  simp only [tryCatchThe, MonadExceptOf.tryCatch]
+  unfold instMonadExceptOfAbruptJS._aux_3
+  simp only [tryCatchThe, MonadExceptOf.tryCatch, ExceptT.tryCatch, ExceptT.mk, StateT.bind, bind]
+  split
+  next a l1 heq =>
+    obtain ⟨r, h'⟩ := a
+    simp only [heq]
+    cases r
+    · simp only
+      split
+      next b l2 heq2 => simp [heq2]
+    · simp [pure, StateT.pure, logCat]
+
+@[congr] theorem catchRes_congr (r r' : Res α) (hdl : Abrupt → JS α) (E : Ext) (h : r = r') :
+    catchRes r hdl E = catchRes r' hdl E := h ▸ rfl
+
+@[simp] theorem catchRes_ok (a : α) (h : Heap) (l : Array Coro) (hdl : Abrupt → JS α) (E : Ext) :
+    catchRes ((.ok a, h), l) hdl E = ((.ok a, h), l) := rfl
+
+@[simp] theorem catchRes_error (e : Abrupt) (h : Heap) (hdl : Abrupt → JS α) (E : Ext) :
+    catchRes ((.error e, h), (#[] : Array Coro)) hdl E = run (hdl e) E h := by
+  simp [catchRes]
+
+/-- `capture m`'s result: `m`'s outcome and the coroutines it parked, as a value. -/
+def capRes (r : Res α) : Res (Except Abrupt α × Array Coro) := ((.ok (r.1.1, r.2), r.1.2), #[])
+
+theorem run_capture (m : JS α) (E : Ext) (h : Heap) : run (capture m) E h = capRes (run m E h) := by
+  simp only [run, capRes, capture]
+  split
+  next r h' l heq => simp [heq]
+
+@[congr] theorem capRes_congr (r r' : Res α) (h : r = r') : capRes r = capRes r' := h ▸ rfl
+
+@[simp] theorem capRes_result (x : Except Abrupt α) (h : Heap) (l : Array Coro) :
+    capRes ((x, h), l) = ((.ok (x, l), h), #[]) := rfl
 
 /-- `runWith`, the entry point of evaluations, is `run` from a heap. -/
 theorem runWith_eq (E : Ext) (h : Heap) (m : JS α) : runWith E h m = (run m E h).1 := rfl

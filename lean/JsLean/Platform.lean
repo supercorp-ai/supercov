@@ -81,6 +81,8 @@ def callExt (name : String) (this : Val) (args : Array Val) : JS Val := do
 `env:<path>` (`env:process.platform`, `env:process.env.HOME`). `process.env` and
 `process.versions` themselves stay untranslated values, so each variable read is its own fact. -/
 def envFact? (name : String) : Option String :=
+  -- a module's own URL (`import.meta.url`): where the program was installed
+  if name.endsWith "#import.meta.url" then some ("env:" ++ name) else
   if !name.startsWith "global:process." then none else
   let p := (name.drop 7).toString
   if ["process.platform", "process.arch", "process.version", "process.pid"].contains p ||
@@ -99,6 +101,18 @@ the recordings' and the models' as before. -/
 /-- Property reads of a shim global's members. Getters on them are not modelled. -/
 def noGetters : Dispatch := fun _ _ _ _ => unsup "a getter on a platform global"
 
+/-- `s.splitOn` a one-character separator, by structural recursion on the characters: the
+kernel cannot run `String.splitOn`'s loop (well-founded recursion over byte positions), and a
+theorem's run decides these splits by evaluation. -/
+def splitCharL (c : Char) : List Char → List (List Char)
+  | [] => [[]]
+  | x :: xs => match x == c, splitCharL c xs with
+    | true, r => [] :: r
+    | false, h :: t => (x :: h) :: t
+    | false, [] => [[x]]
+
+def splitChar (s : String) (c : Char) : List String := (splitCharL c s.toList).map String.ofList
+
 /-- A defined global for a dotted name: the value, and the receiver it was read from. -/
 def definedGlobal? (path : String) : JS (Option (Val × Val)) := do
   let gs := (← get).globals
@@ -110,7 +124,7 @@ def definedGlobal? (path : String) : JS (Option (Val × Val)) := do
   let path := if inst > 0 && (path == "process" || path.startsWith "process.") then
       if gs.any (·.1 == s!"process@{inst}") then s!"process@{inst}" ++ (path.drop 7).toString else path
     else path
-  let parts := path.splitOn "."
+  let parts := splitChar path '.'
   for n in (List.range parts.length).reverse do
     let head := ".".intercalate (parts.take (n + 1))
     if let some (_, v) := gs.find? (·.1 == head) then
@@ -129,10 +143,10 @@ a mock registered after the importer was evaluated still applies. -/
 def mockedExt? (n : String) : JS (Option (Val × Val)) := do
   let gs := (← get).globals
   if gs.isEmpty then return none
-  match (← canonName n).splitOn "#" with
+  match splitChar (← canonName n) '#' with
   | [spec, rest] =>
     let spec := if spec.startsWith "node:" then (spec.drop 5).toString else spec
-    let parts := rest.splitOn "."
+    let parts := splitChar rest '.'
     let ex := parts.headD ""
     -- Unmocked: the shim's own module, when a mocked specifier stayed unlinked (`real:<spec>`).
     let some v ← (match gs.find? (·.1 == s!"mock:{spec}#{ex}") with
@@ -159,7 +173,8 @@ def resolveExt (v : Val) : JS Val := do
     if let some (x, _) ← mockedExt? n then return x
     -- `import.meta.url`: the module's file under the project root the embedder names.
     if n.endsWith "#import.meta.url" then
-      let path := (n.splitOn "#import.meta.url").headD ""
+      -- the name less the suffix, by list operations (the kernel cannot run `splitOn`'s loop)
+      let path := String.ofList (n.toList.take (n.length - "#import.meta.url".length))
       match ← callExt "env:project.root" .undef #[] with
       | .str root => return .str (Str.ofString s!"file://{root.toString}/{path}")
       | _ => unsup "import.meta.url without a project root"

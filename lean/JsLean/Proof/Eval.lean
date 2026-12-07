@@ -48,10 +48,9 @@ def isResult (e : Expr) : Bool :=
   e.isAppOfArity ``Prod.mk 4 && (e.getArg! 2).isAppOfArity ``Prod.mk 4 &&
     (let x := (e.getArg! 2).getArg! 2; x.isAppOfArity ``Except.ok 3 || x.isAppOfArity ``Except.error 3)
 
-/-- Rewrite `e` at its head with the equation `thm`; hypotheses of `thm` are discharged by `simp`
-with the data simp set. -/
-def rewriteHead? (cfg : EvalCfg) (thm : Name) (e : Expr) : MetaM (Option Simp.Result) := do
-  let c ← mkConstWithFreshMVarLevels thm
+/-- Rewrite `e` at its head with the equation `c` (a theorem applied to nothing, or a hypothesis);
+hypotheses of `c` are discharged by `simp` with the data simp set. -/
+def rewriteHeadWith? (cfg : EvalCfg) (c : Expr) (e : Expr) : MetaM (Option Simp.Result) := do
   let (xs, bis, ty) ← forallMetaTelescopeReducing (← inferType c)
   let some (_, lhs, rhs) := ty.eq? | return none
   unless ← withReducible (isDefEq lhs e) do return none
@@ -70,8 +69,25 @@ def rewriteHead? (cfg : EvalCfg) (thm : Name) (e : Expr) : MetaM (Option Simp.Re
   if rhs.hasExprMVar || prf.hasExprMVar then return none
   return some { expr := rhs, proof? := some prf }
 
-def runLemmas : Array Name := #[``run_bind, ``run_pure, ``run_map, ``run_seqRight, ``run_discard,
-  ``run_get, ``run_getThe, ``run_set, ``run_modify, ``run_read, ``run_throw, ``run_throwThe]
+/-- `rewriteHeadWith?` with the named theorem. -/
+def rewriteHead? (cfg : EvalCfg) (thm : Name) (e : Expr) : MetaM (Option Simp.Result) := do
+  rewriteHeadWith? cfg (← mkConstWithFreshMVarLevels thm) e
+
+/-- The theorem's hypotheses that are stepping equations `∀ …, run P E h = …`: a callee given by
+its specification (a function variable `g` and `hg : ∀ …, run (g …) E h = …`) is stepped by it. -/
+def hypSteps : MetaM (Array Expr) := do
+  let mut out := #[]
+  for d in ← getLCtx do
+    if d.isImplementationDetail then continue
+    let ty ← instantiateMVars d.type
+    let ok ← forallTelescopeReducing ty fun _ b => pure <| match b.eq? with
+      | some (_, lhs, _) => lhs.isAppOfArity ``run 4
+      | none => false
+    if ok then out := out.push d.toExpr
+  return out
+
+def runLemmas : Array Name := #[``run_capture, ``run_tryCatch, ``run_bind, ``run_pure, ``run_map, ``run_seqRight, ``run_discard,
+  ``run_get, ``run_getThe, ``run_traceCall, ``run_set, ``run_modify, ``run_read, ``run_throw, ``run_throwThe]
 
 /-- Heads that `simp` (data set) steps: conditions, matches, loops over known arrays. -/
 def simpHeads : List Name := [``ite, ``dite, ``forIn, ``forIn', ``Array.mapM, ``List.mapM,
@@ -129,6 +145,23 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
       return none
     let some rr ← step cfg r | return none
     return some (← congrAt e 2 rr)
+  if e.isAppOfArity ``capRes 2 then
+    let r := e.getArg! 1
+    if isResult r then
+      if let some res ← rewriteHead? cfg ``capRes_result e then return some res
+      return none
+    let some rr ← step cfg r | return none
+    return some (← congrAt e 1 rr)
+  if e.isAppOfArity ``catchRes 4 then
+    let r := e.getArg! 1
+    if isResult r then
+      let rn ← simpData cfg r
+      if rn.expr != r then return some (← congrAt e 1 rn)
+      for thm in [``catchRes_ok, ``catchRes_error] do
+        if let some res ← rewriteHead? cfg thm e then return some res
+      return none
+    let some rr ← step cfg r | return none
+    return some (← congrAt e 1 rr)
   unless e.isAppOfArity ``run 4 do return none
   let p := e.getArg! 1
   let p' := canonJS (← whnfCore p)
@@ -136,6 +169,8 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
     return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 p'), proof? := none }
   for thm in runLemmas ++ jsStepExt.getState (← getEnv) do
     if let some res ← rewriteHead? cfg thm e then return some res
+  for hyp in ← hypSteps do
+    if let some res ← rewriteHeadWith? cfg hyp e then return some res
   let head := p.getAppFn.constName?
   let isMatch ← match head with
     | some n => pure (← getMatcherInfo? n).isSome

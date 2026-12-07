@@ -91,3 +91,145 @@ jobs:
       - name: Elaborate every generated module
         working-directory: lean
         run: lake build Generated
+
+  # supergateway's pure tests as theorems over the translated program (lean/SgTests/): translate
+  # src/ with the test files, then kernel-check one theorem per test (SgTheorems).
+  sg-theorems:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-sg-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml', 'lean/SgTests/**', 'crates/supercov-lean/src/**') }}
+          restore-keys: lean-sg-
+      - name: Build the translator
+        run: cargo build -p supercov-lean --release
+      - name: Translate supergateway with its pure tests
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$sg"
+          git -C "$sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          (cd "$sg" && npm ci --ignore-scripts --no-audit --no-fund)
+          lean/SgTests/gen.sh "$sg" $(python3 -c "import json; print(' '.join(sorted({r['file'] for r in map(json.loads, open('lean/SgTests/data/tests-0e25afe.jsonl')) if r['pure']})))") > /dev/null
+      - name: Kernel-check the theorems
+        working-directory: lean
+        run: |
+          start=$(date +%s)
+          # the support first, then each theorem file on its own, one thread, under a memory cap
+          # (files in parallel, and theorems in parallel within a file, outgrow the runner)
+          lake build SgTheorems.Harness
+          echo "### supergateway theorems" >> "$GITHUB_STEP_SUMMARY"
+          fail=0
+          for f in SgTheorems/T_*.lean; do
+            m="SgTheorems.$(basename "$f" .lean)"; t0=$(date +%s)
+            if sudo -E env PATH="$PATH" HOME="$HOME" LEAN_NUM_THREADS=1 systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 --uid=$(id -u) --gid=$(id -g) lake build "$m" > "$RUNNER_TEMP/build.txt" 2>&1
+            then r=ok; else r=FAILED; fail=1; tail -20 "$RUNNER_TEMP/build.txt"; fi
+            echo "- $m ($(grep -c '^theorem' "$f") theorems): $r, $(( $(date +%s) - t0 )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          echo "- all theorem files: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
+          grep -c "^theorem" SgTheorems/T_*.lean | awk -F: '{n+=$2} END {print "- theorems: " n}' >> "$GITHUB_STEP_SUMMARY"
+          exit $fail
+
+  # Each passing pure test's theorem checked four ways (SgTheorems/Speed.lean), in shards: one
+  # kernel at a time per runner, each under a memory cap (parallel kernels shut the runner down).
+  sg-speed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-sg-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml', 'lean/SgTests/**', 'crates/supercov-lean/src/**') }}
+          restore-keys: lean-sg-
+      - name: Build the translator
+        run: cargo build -p supercov-lean --release
+      - name: Translate supergateway with its pure tests
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$sg"
+          git -C "$sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          (cd "$sg" && npm ci --ignore-scripts --no-audit --no-fund)
+          lean/SgTests/gen.sh "$sg" $(python3 -c "import json; print(' '.join(sorted({r['file'] for r in map(json.loads, open('lean/SgTests/data/tests-0e25afe.jsonl')) if r['pure']})))") > /dev/null
+      - name: Screen, then time this shard's theorems
+        working-directory: lean
+        env:
+          SG_SKIP: "tests/configCli.test.ts:36,tests/configFile.test.ts:1"
+        run: |
+          lake build sg-screen SgTheorems.Speed
+          files=$(python3 -c "import json; print(' '.join(sorted({r['file'] for r in map(json.loads, open('SgTests/data/tests-0e25afe.jsonl')) if r['pure']})))")
+          : > "$RUNNER_TEMP/screen.jsonl"
+          for f in $files; do
+            timeout 900 .lake/build/bin/sg-screen "$f" >> "$RUNNER_TEMP/screen.jsonl" || echo "{\"file\":\"$f\",\"outcome\":\"screen exited $?\"}" >> "$RUNNER_TEMP/screen.jsonl"
+          done
+          grep '"outcome":"pass"' "$RUNNER_TEMP/screen.jsonl" | awk -v k=${{ matrix.shard }} 'NR % 6 == k' > "$RUNNER_TEMP/mine.jsonl"
+          echo "this shard: $(wc -l < "$RUNNER_TEMP/mine.jsonl") of $(grep -c '"outcome":"pass"' "$RUNNER_TEMP/screen.jsonl") passing runs"
+          export SG_MEMWRAP="sudo -E env PATH=$PATH HOME=$HOME systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 --uid=$(id -u) --gid=$(id -g)"
+          SG_SPEED=1 SgTests/kernel.sh "$RUNNER_TEMP/mine.jsonl" "$RUNNER_TEMP/speed-${{ matrix.shard }}.jsonl" 300 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sg-speed-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/speed-${{ matrix.shard }}.jsonl
+            ${{ runner.temp }}/screen.jsonl
+
+  sg-speed-summary:
+    needs: sg-speed
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sg-speed-*
+          path: speed
+          merge-multiple: true
+      - name: Summary
+        run: |
+          cat speed/speed-*.jsonl > speed.jsonl
+          python3 - speed.jsonl >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json, sys, statistics as st, collections
+          rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+          ok = [r for r in rows if r.get('kernel_ok')]
+          print(f"### Theorem check speed ({len(ok)}/{len(rows)} decided by the kernel)\n")
+          print('- not decided:', dict(collections.Counter(str(r.get('kernel', 'false')) for r in rows if not r.get('kernel_ok'))))
+          for k in ('tactic', 'decl', 'native', 'eval'):
+              v = [r[k] for r in ok if k in r]
+              if v: print(f"- {k}: median {st.median(v):.0f} ms, total {sum(v)/1000:.0f} s")
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sg-speed
+          path: speed.jsonl

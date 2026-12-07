@@ -11,7 +11,9 @@ def rotr (x : UInt32) (n : UInt32) : UInt32 := (x >>> n) ||| (x <<< (32 - n))
 def mdPad (msg : Bytes) (bigEndian : Bool) : Bytes := Id.run do
   let bits := msg.size * 8
   let mut m := msg.push 0x80
-  while m.size % 64 != 56 do m := m.push 0
+  for _ in [0:64] do
+    if !(m.size % 64 != 56) then break
+    m := m.push 0
   let lenBytes := (List.range 8).map fun i => ((bits / 2 ^ (8 * i)) % 256).toUInt8
   return m ++ (if bigEndian then lenBytes.reverse else lenBytes).toArray
 
@@ -133,7 +135,9 @@ def rotr64 (x : UInt64) (n : UInt64) : UInt64 := (x >>> n) ||| (x <<< (64 - n))
 def sha512Core (msg : Bytes) (init : Array UInt64) (outWords : Nat) : Bytes := Id.run do
   let bits := msg.size * 8
   let mut m := msg.push 0x80
-  while m.size % 128 != 112 do m := m.push 0
+  for _ in [0:128] do
+    if !(m.size % 128 != 112) then break
+    m := m.push 0
   m := m ++ ((List.range 16).map fun i => ((bits / 2 ^ (8 * (15 - i))) % 256).toUInt8).toArray
   let be64 := fun (i : Nat) => (List.range 8).foldl (fun (a : UInt64) k => (a <<< 8) ||| m[i + k]!.toUInt64) 0
   let mut h := init

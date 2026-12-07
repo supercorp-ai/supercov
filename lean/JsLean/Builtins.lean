@@ -76,6 +76,7 @@ def jsonStringify : Nat → Val → JS (Option Str)
     | .native n _ => if n.startsWith "host:" then unsup "JSON.stringify of a platform object" else return none
     | .closure .. => return none
     | .array => do
+      if hasHoles o then unsup "JSON.stringify of an array with holes"
       let mut out : Str := #[91]
       let xs := arrayElems o
       for h : i in [0:xs.size] do
@@ -131,8 +132,8 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
       if x.isNaN then return .num x
       acc := if name == "Math.max" then max acc x else min acc x
     return .num acc
-  | "Math.floor" => some do return .num (← toNum a0).floor
-  | "Math.ceil" => some do return .num (← toNum a0).ceil
+  | "Math.floor" => some do return .num (← toNum a0).floorK
+  | "Math.ceil" => some do return .num (← toNum a0).ceilK
   | "Math.abs" => some do return .num (← toNum a0).abs
   -- Halves round up (towards +∞), as JS does: floor(x + 0.5), keeping NaN and infinities.
   | "Math.round" => some do
@@ -154,7 +155,7 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
     match ← jsonStringify 64 a0 with
     | some s => return .str s
     | none => return .undef
-  | "Number.isInteger" => some do match a0 with | .num f => return .bool (!f.isInf && !f.isNaN && f.floor == f) | _ => return .bool false
+  | "Number.isInteger" => some do match a0 with | .num f => return .bool (!f.isInf && !f.isNaN && f.floorK == f) | _ => return .bool false
   | "Number.isFinite" => some do match a0 with | .num f => return .bool (!f.isInf && !f.isNaN) | _ => return .bool false
   | "Number.isNaN" => some do match a0 with | .num f => return .bool f.isNaN | _ => return .bool false
   | "isNaN" => some do return .bool (← toNum a0).isNaN
@@ -166,6 +167,13 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
   | _ => none
 
 /-! ## Calling -/
+
+/-- A `WeakMap` or `WeakSet` is a Map or Set object with this hidden marker: only `get`, `set`,
+`has`, `delete` (`add`, `has`, `delete`) apply, keys are objects, and it has no size and no
+iteration. -/
+def weakKey : Key := Str.ofString "[[weak]]"
+
+def isWeak (o : Obj) : Bool := o.hidden.any (·.1 == weakKey)
 
 /-- Values iterated by `for … of` and spread: arrays, strings, Map and Set. -/
 def iterate (v : Val) : JS (Array Val) := do
@@ -185,6 +193,8 @@ where iterateBase (v : Val) : JS (Array Val) := do
   | .str s => return s.map (fun u => .str #[u])  -- code units; surrogate pairs not joined
   | .ref a =>
     let o ← load a
+    if isWeak o then typeError "not iterable" else
+    if hasHoles o then unsup "iterating an array with holes" else
     match o.kind with
     | .array => return arrayElems o
     | .set es => return es
@@ -256,6 +266,16 @@ def callNative (name : String) (data args : Array Val) : JS Val := do
   | "thrower", #[v] => throwVal v
   | _, _ => unsup s!"built-in function {name}"
 
+/-- `Object.fromEntries(iterable)`: each entry's `[0]` (as a key) and `[1]`, in order; a repeated
+key keeps its first position and takes the last value. -/
+def objectFromEntries (v : Val) : JS Val := do
+  if v matches .undef | .null then typeError "undefined is not iterable"
+  let o ← newObject #[]
+  for e in ← iterate v do
+    if !(e matches .ref _) then typeError "Iterator value is not an entry object"
+    putV o (← getV e (.num 0)) (← getV e (.num 1))
+  return o
+
 /-- Call a closure, an import, or a built-in that calls no user code. -/
 def callVal0 (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   match f with
@@ -269,6 +289,26 @@ def callVal0 (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   | .ext name =>
     if name.startsWith "global:" then
       if let some run := pureGlobal? (name.drop 7).toString args then return ← run
+      if name == "global:Object.fromEntries" then return ← objectFromEntries (arg args 0)
+      if name == "global:isNaN" then return .bool (← toNum (arg args 0)).isNaN
+      if name == "global:isFinite" then do let f ← toNum (arg args 0); return .bool (!f.isNaN && !f.isInf)
+      if name == "global:String.fromCharCode" then
+        let mut out : Str := #[]
+        for x in args do
+          let f ← toNum x
+          if f.isNaN || f.isInf then out := out.push 0
+          else
+            if f.abs ≥ 9007199254740992 then unsup "String.fromCharCode past 2^53"
+            let t := if f < 0 then -((-f).floorK) else f.floorK
+            let i : Int := if t < 0 then -((-t).toUInt64.toNat : Int) else (t.toUInt64.toNat : Int)
+            out := out.push (i % 65536).toNat.toUInt16
+        return .str out
+      if name == "global:Object.create" then
+        unless args.size ≤ 1 || (arg args 1 matches .undef) do unsup "Object.create with properties"
+        match arg args 0 with
+        | .null => return .ref (← alloc { kind := .plain, props := #[] })
+        | .ref p => return .ref (← alloc { kind := .plain, props := #[], proto := some p })
+        | _ => typeError "Object prototype may only be an Object or null"
     let ext ← read
     let h ← get
     let (r, h') := ext name this args h
@@ -407,9 +447,9 @@ def strSplit (s sep : Str) : Array Str := Id.run do
   let mut out : Array Str := #[]
   let mut start := 0
   let mut i := 0
-  let mut guard := s.size + 1
-  while i + sep.size ≤ s.size && guard > 0 do
-    guard := guard - 1
+  -- at most `s.size + 1` rounds (a bounded `for`, not `while`, so the kernel can evaluate it)
+  for _ in [0:s.size + 1] do
+    if !(i + sep.size ≤ s.size) then break
     if s.extract i (i + sep.size) == sep then
       out := out.push (s.extract start i); i := i + sep.size; start := i
     else i := i + 1
@@ -418,7 +458,7 @@ def strSplit (s sep : Str) : Array Str := Id.run do
 def clampIdx (f : Float) (len : Nat) : Nat :=
   if f.isNaN then 0 else
   let l := len.toFloat
-  let r := if f < 0 then max 0 (l + f.ceil) else min l f.floor
+  let r := if f < 0 then max 0 (l + f.ceilK) else min l f.floorK
   r.toUInt64.toNat
 
 def asciiMap (s : Str) (f : Nat → Nat) : JS Str :=
@@ -432,7 +472,7 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
     let en ← if a1 matches .undef then pure (s.size) else do pure (clampIdx (← toNum a1) s.size)
     return .str (s.extract st en)
   | "substring" =>
-    let f := fun (v : Val) => do let x ← toNum v; return (if x.isNaN || x < 0 then 0 else (min x s.size.toFloat).floor.toUInt64.toNat)
+    let f := fun (v : Val) => do let x ← toNum v; return (if x.isNaN || x < 0 then 0 else (min x s.size.toFloat).floorK.toUInt64.toNat)
     let st ← f a0
     let en ← if a1 matches .undef then pure s.size else f a1
     return .str (s.extract (min st en) (max st en))
@@ -443,7 +483,7 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
   | "lastIndexOf" =>
     let t ← toStr a0
     let p ← if a1 matches .undef then pure (0.0 / 0.0) else toNum a1
-    let start := if p.isNaN then s.size else min s.size (if p < 0 then 0 else p.floor.toUInt64.toNat)
+    let start := if p.isNaN then s.size else min s.size (if p < 0 then 0 else p.floorK.toUInt64.toNat)
     let mut found : Float := -1
     for k in [0:start + 1] do
       let i := start - k
@@ -473,23 +513,23 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
     | _ => unsup "split by a non-string"
   | "charAt" =>
     let i ← toNum a0
-    let i := if i.isNaN then 0 else i.floor
+    let i := if i.isNaN then 0 else i.floorK
     return .str (if 0 ≤ i && i < s.size.toFloat then #[s[i.toUInt64.toNat]!] else #[])
   | "charCodeAt" =>
     let i ← toNum a0
-    let i := if i.isNaN then 0 else i.floor
+    let i := if i.isNaN then 0 else i.floorK
     return .num (if 0 ≤ i && i < s.size.toFloat then s[i.toUInt64.toNat]!.toNat.toFloat else 0.0 / 0.0)
   | "repeat" =>
     let n ← toNum a0
     if n < 0 || n.isInf then typeError "RangeError" else
-    let k := n.floor.toUInt64.toNat
+    let k := n.floorK.toUInt64.toNat
     if k * s.size > 536870888 then unsup "repeat past the maximum string length" else
     return .str ((List.replicate k s).foldl (· ++ ·) #[])
   | "padStart" | "padEnd" =>
     let target := (← toNum a0)
     let fill ← if a1 matches .undef then pure (Str.ofString " ") else toStr a1
     if target.isNaN || target ≤ s.size.toFloat || fill.isEmpty then return .str s else
-    let need := target.floor.toUInt64.toNat - s.size
+    let need := target.floorK.toUInt64.toNat - s.size
     let pad := ((List.replicate (need / fill.size + 1) fill).foldl (· ++ ·) #[]).extract 0 need
     return .str (if m == "padStart" then pad ++ s else s ++ pad)
   | "concat" => do
@@ -533,6 +573,19 @@ def arrMethod (d : Dispatch) (a : Ref) (o : Obj) (m : String) (args : Array Val)
   let xs := arrayElems o
   let a0 := arg args 0; let a1 := arg args 1
   let cb := fun (x : Val) (i : Nat) => callVal d a0 .undef #[x, .num i.toFloat, .ref a]
+  if m == "fill" then
+    -- the holes of `new Array(n)` count as elements here
+    let len := match o.hidden.find? (·.1 == Str.ofString "length") with
+      | some (_, .data (.num n)) => n.toUInt64.toNat
+      | _ => xs.size
+    let xs := if hasHoles o then Array.replicate len Val.undef else xs
+    let st ← if a1 matches .undef then pure 0 else do pure (clampIdx (← toNum a1) len)
+    let en ← if arg args 2 matches .undef then pure len else do pure (clampIdx (← toNum (arg args 2)) len)
+    if hasHoles o && (st != 0 || en != len) then unsup "filling part of an array with holes"
+    let o := { o with hidden := o.hidden.filter (·.1 != Str.ofString "length") }
+    setElems a o (xs.mapIdx fun i x => if st ≤ i && i < en then a0 else x)
+    return .ref a
+  if hasHoles o then unsup s!"Array.prototype.{m} on an array with holes"
   match m with
   | "push" => setElems a o (xs ++ args); return .num (xs.size + args.size).toFloat
   | "pop" => if xs.isEmpty then return .undef else do setElems a o xs.pop; return xs.back!
@@ -669,6 +722,9 @@ def mapMethod (a : Ref) (o : Obj) (es : Array (Val × Val)) (m : String) (args :
     let mut r := none
     for h : i in [0:es.size] do if ← sameValueZero es[i].1 k then r := some i; break
     pure r
+  if isWeak o then
+    unless ["get", "set", "has", "delete"].contains m do unsup s!"WeakMap.prototype.{m}"
+    if m == "set" && !(k matches .ref _) then typeError "Invalid value used as weak map key"
   match m with
   | "get" => return match idx with | some i => es[i]!.2 | none => .undef
   | "has" => return .bool idx.isSome
@@ -691,6 +747,9 @@ def setMethod (a : Ref) (o : Obj) (es : Array Val) (m : String) (args : Array Va
     let mut r := none
     for h : i in [0:es.size] do if ← sameValueZero es[i] k then r := some i; break
     pure r
+  if isWeak o then
+    unless ["add", "has", "delete"].contains m do unsup s!"WeakSet.prototype.{m}"
+    if m == "add" && !(k matches .ref _) then typeError "Invalid value used in weak set"
   match m with
   | "has" => return .bool idx.isSome
   | "add" =>
@@ -757,8 +816,8 @@ def builtinGet (v : Val) (k : String) : JS Val := do
   | .ref a =>
     let o ← load a
     match o.kind, k with
-    | .map es, "size" => return .num es.size.toFloat
-    | .set es, "size" => return .num es.size.toFloat
+    | .map es, "size" => if isWeak o then return .undef else return .num es.size.toFloat
+    | .set es, "size" => if isWeak o then return .undef else return .num es.size.toFloat
     | _, _ => getProp v (Str.ofString k)
   | _ => getProp v (Str.ofString k)
 
@@ -768,8 +827,8 @@ def builtinGetD (d : Dispatch) (v : Val) (k : String) : JS Val := do
   | .ref a =>
     let o ← load a
     match o.kind, k with
-    | .map es, "size" => return .num es.size.toFloat
-    | .set es, "size" => return .num es.size.toFloat
+    | .map es, "size" => if isWeak o then return .undef else return .num es.size.toFloat
+    | .set es, "size" => if isWeak o then return .undef else return .num es.size.toFloat
     | _, _ => getPropD d v (Str.ofString k)
   | _ => getPropD d v (Str.ofString k)
 
@@ -866,6 +925,17 @@ def newBuiltin (name : String) (args : Array Val) : JS Val := do
     for v in ← iterate (arg args 0) do
       if !(← containsVal es v) then es := es.push v
     return .ref (← alloc { kind := .set es, props := #[] })
+  | "Array" =>
+    match args with
+    | #[.num n] =>
+      if n.isNaN || n < 0 || n.floorK != n || n ≥ 4294967296 then throwVal (← newError "RangeError" (.str (Str.ofString "Invalid array length")))
+      if n == 0 then newArray #[]
+      else return .ref (← alloc { kind := .array, props := #[], hidden := #[(Str.ofString "length", .data (.num n))] })
+    | _ => newArray args
+  | "WeakMap" | "WeakSet" =>
+    unless args.isEmpty || (arg args 0 matches .undef) do unsup s!"new {name} from entries"
+    let kind : Kind := if name == "WeakMap" then .map #[] else .set #[]
+    return .ref (← alloc { kind, props := #[], hidden := #[(weakKey, .data (.bool true))] })
   | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" => do
     let e ← newError name (arg args 0)
     -- InstallErrorCause: an options object with an own `cause`
@@ -875,7 +945,7 @@ def newBuiltin (name : String) (args : Array Val) : JS Val := do
     return e
   | _ => unsup s!"new {name}"
 
-def newBuiltinNames : List String := ["Map", "Set", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError"]
+def newBuiltinNames : List String := ["Array", "Map", "Set", "WeakMap", "WeakSet", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError"]
 
 /-- `new c(...args)`: a translated class, a built-in the library implements, or an import or
 untranslated global (`new:<module>#<name>`, `new:global:<name>`, called through `Ext`). -/

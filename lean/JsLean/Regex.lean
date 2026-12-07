@@ -195,7 +195,7 @@ def toLength (v : Val) : JS Nat := do
   let f ← toNum v
   if f.isNaN || f ≤ 0 then return 0
   if f ≥ 9007199254740991.0 then return 9007199254740991
-  return f.floor.toUInt64.toNat
+  return f.floorK.toUInt64.toNat
 
 /-- The regex object, its compiled pattern and flags. Own properties other than `lastIndex` could
 override `exec` or `flags`, which this does not model. -/
@@ -406,7 +406,7 @@ def regexReplace (d : Dispatch) (a : Ref) (pat : Pattern) (fl : RxFlags) (s : St
 def toUint32 (v : Val) : JS Nat := do
   let f ← toNum v
   if f.isNaN || f.isInf then return 0
-  let t := if f < 0 then -((-f).floor) else f.floor
+  let t := if f < 0 then -((-f).floorK) else f.floorK
   if t.abs ≥ 9007199254740992.0 then unsup "ToUint32 of a large number"
   let n : Int := if t < 0 then -((-t).toUInt64.toNat : Int) else t.toUInt64.toNat
   return (n % 4294967296).toNat
