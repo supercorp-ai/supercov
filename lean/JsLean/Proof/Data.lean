@@ -69,6 +69,18 @@ theorem run_forIn'_range'_zero {β : Type} (s : Nat) (b : β)
     run (forIn' (List.range' s 0) b f) E h = run (pure b) E h := by
   simp
 
+/-- `Str.cat` is `++` (it differs only in how the kernel evaluates it). -/
+@[js_simp] theorem Str.cat_eq (a b : Str) : Str.cat a b = a ++ b := by
+  apply Array.ext'; simp [Str.cat]
+
+/-- `Str.rep` is the repeated `++` it replaces. -/
+theorem Str.rep_eq (s : Str) (k : Nat) : Str.rep s k = (List.replicate k s).foldl (· ++ ·) #[] := by
+  apply Array.ext'
+  simp only [Str.rep]
+  induction k with
+  | zero => rfl
+  | succ k ih => simp [List.replicate_succ', List.foldl_append, ih]
+
 end JsLean.Proof
 
 namespace JsLean.Proof

@@ -163,10 +163,10 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
   -- Halves round up (towards +∞), as JS does: floor(x + 0.5), keeping NaN and infinities.
   | "Math.round" => some do
     let x ← toNum a0
-    return .num (if x.isNaN || x.isInf then x else (x + 0.5).floor)
+    return .num (if x.isNaN || x.isInf then x else (x + 0.5).floorK)
   | "Math.trunc" => some do
     let x ← toNum a0
-    return .num (if x < 0 then x.ceil else x.floor)
+    return .num (if x < 0 then x.ceilK else x.floorK)
   | "Math.sign" => some do
     let x ← toNum a0
     return .num (if x.isNaN then x else if x > 0 then 1 else if x < 0 then -1 else x)
@@ -187,7 +187,7 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
   | "isFinite" => some do let f ← toNum a0; return .bool (!f.isNaN && !f.isInf)
   | "Number.isSafeInteger" => some do
     match a0 with
-    | .num f => return .bool (!f.isInf && !f.isNaN && f.floor == f && f.abs ≤ 9007199254740991.0)
+    | .num f => return .bool (!f.isInf && !f.isNaN && f.floorK == f && f.abs ≤ 9007199254740991.0)
     | _ => return .bool false
   | _ => none
 
@@ -617,14 +617,14 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
     if n < 0 || n.isInf then typeError "RangeError" else
     let k := n.floorK.toUInt64.toNat
     if k * s.size > 536870888 then unsup "repeat past the maximum string length" else
-    return .str ((List.replicate k s).foldl (· ++ ·) #[])
+    return .str (Str.rep s k)
   | "padStart" | "padEnd" =>
     let target := (← toNum a0)
     let fill ← if a1 matches .undef then pure (Str.ofString " ") else toStr a1
     if target.isNaN || target ≤ s.size.toFloat || fill.isEmpty then return .str s else
     let need := target.floorK.toUInt64.toNat - s.size
-    let pad := ((List.replicate (need / fill.size + 1) fill).foldl (· ++ ·) #[]).extract 0 need
-    return .str (if m == "padStart" then pad ++ s else s ++ pad)
+    let pad := (Str.rep fill (need / fill.size + 1)).extract 0 need
+    return .str (if m == "padStart" then Str.cat pad s else Str.cat s pad)
   | "concat" => do
     let mut out := s
     for a in args do out := out ++ (← toStr a)
@@ -709,7 +709,7 @@ def arrMethod (d : Dispatch) (a : Ref) (o : Obj) (m : String) (args : Array Val)
     let st ← if a0 matches .undef then pure 0 else do pure (clampIdx (← toNum a0) xs.size)
     let n ← if args.size < 2 then pure (xs.size - st) else do
       let c ← toNum a1
-      pure (if c.isNaN || c < 0 then 0 else min (xs.size - st) c.floor.toUInt64.toNat)
+      pure (if c.isNaN || c < 0 then 0 else min (xs.size - st) c.floorK.toUInt64.toNat)
     setElems a o (xs.extract 0 st ++ args.extract 2 args.size ++ xs.extract (st + n) xs.size)
     newArray (xs.extract st (st + n))
   | "slice" =>
@@ -781,7 +781,7 @@ def arrMethod (d : Dispatch) (a : Ref) (o : Obj) (m : String) (args : Array Val)
     newArray out
   | "at" => do
     let f ← toNum a0
-    let i : Int := if f.isNaN then 0 else if f < 0 then -((-f).floor.toUInt64.toNat : Int) else (f.floor.toUInt64.toNat : Int)
+    let i : Int := if f.isNaN then 0 else if f < 0 then -((-f).floorK.toUInt64.toNat : Int) else (f.floorK.toUInt64.toNat : Int)
     let j := if i < 0 then (xs.size : Int) + i else i
     return if j < 0 then .undef else xs[j.toNat]?.getD .undef
   | "findLast" => do
