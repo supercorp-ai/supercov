@@ -231,6 +231,43 @@ defineGlobal('Math.random', () => {
   return randomState / 4294967296
 })
 defineGlobal('structuredClone', (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value))))
+// `btoa` / `atob`: base64 of a string's code units (each a byte, 0-255) and back. Input Node
+// rejects with a DOMException (a unit past 255; base64 that is not well formed) is outside.
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+defineGlobal('btoa', (...args) => {
+  if (args.length === 0) throw new TypeError('The "data" argument must be specified')
+  const s = String(args[0])
+  let out = ''
+  for (let i = 0; i < s.length; i += 3) {
+    const a = s.charCodeAt(i)
+    const b = i + 1 < s.length ? s.charCodeAt(i + 1) : 0
+    const c = i + 2 < s.length ? s.charCodeAt(i + 2) : 0
+    if (a > 255 || b > 255 || c > 255) outside('btoa of a character past 255 (a DOMException)')
+    const n = (a << 16) | (b << 8) | c
+    out += B64[n >> 18] + B64[(n >> 12) & 63]
+    out += i + 1 < s.length ? B64[(n >> 6) & 63] : '='
+    out += i + 2 < s.length ? B64[n & 63] : '='
+  }
+  return out
+})
+defineGlobal('atob', (...args) => {
+  if (args.length === 0) throw new TypeError('The "data" argument must be specified')
+  let s = String(args[0]).replace(/[\t\n\f\r ]/g, '')
+  if (s.length % 4 === 0) s = s.replace(/==?$/, '')
+  if (s.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(s)) outside('atob of input that is not base64 (a DOMException)')
+  let out = ''
+  let bits = 0
+  let n = 0
+  for (const ch of s) {
+    n = (n << 6) | B64.indexOf(ch)
+    bits += 6
+    if (bits >= 8) {
+      bits -= 8
+      out += String.fromCharCode((n >> bits) & 255)
+    }
+  }
+  return out
+})
 defineGlobal('Object.is', (a, b) => (a === b ? a !== 0 || 1 / a === 1 / b : a !== a && b !== b))
 defineGlobal('fetch', fetch)
 defineGlobal('Headers', Headers)

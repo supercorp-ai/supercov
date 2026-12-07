@@ -334,6 +334,20 @@ def callVal0 (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
             let i : Int := if t < 0 then -((-t).toUInt64.toNat : Int) else (t.toUInt64.toNat : Int)
             out := out.push (i % 65536).toNat.toUInt16
         return .str out
+      -- code points to UTF-16: one unit below 0x10000, else a surrogate pair; anything but an
+      -- integer in [0, 0x10FFFF] is a RangeError naming it (as a number)
+      if name == "global:String.fromCodePoint" then
+        let mut out : Str := #[]
+        for x in args do
+          let f ← toNum x
+          if f.isNaN || f.isInf || f < 0 || f > 1114111 || f.floorK != f then
+            throwVal (← newError "RangeError" (.str (Str.ofString "Invalid code point " ++ numToStrS f)))
+          let c := f.toUInt64.toNat
+          if c < 65536 then out := out.push c.toUInt16
+          else
+            let v := c - 65536
+            out := (out.push (55296 + v / 1024).toUInt16).push (56320 + v % 1024).toUInt16
+        return .str out
       if name == "global:Object.create" then
         unless args.size ≤ 1 || (arg args 1 matches .undef) do unsup "Object.create with properties"
         match arg args 0 with

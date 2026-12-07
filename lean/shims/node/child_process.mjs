@@ -143,6 +143,12 @@ export function mcpStandIn(child) {
 
 const MCP_PEER = /(?:^|[\s/'"])[\w.-]*(?:peer|mcp-server|mcp_server)[\w.-]*\.(?:mjs|cjs|js|ts)\b/
 
+// A Node flag that loads a module before the program (`--require x`, `--import=x`, …): its name.
+function preloadFlag(flag) {
+  const name = flag.split('=')[0]
+  return ['-r', '--require', '--import', '--loader', '--experimental-loader'].includes(name) ? name : undefined
+}
+
 // `node [flags] <script> [args]` where the script is a module of the translated program (or, for
 // `dist/<name>.js`, its source `src/<name>.ts`): a fresh instance of the program runs it, with the
 // child as its process. `undefined`: not such a command.
@@ -153,7 +159,9 @@ function nodeScript(file, args, cwd) {
   while (i < args.length && args[i].startsWith('-')) {
     if (['-e', '--eval'].includes(args[i])) return evalScript(args[i + 1], args.slice(i + 2))
     if (['-p', '--print'].includes(args[i])) return undefined
-    i += ['-r', '--require', '--import', '--loader'].includes(args[i]) ? 2 : 1
+    const preload = preloadFlag(args[i])
+    if (preload !== undefined) outside(`node ${preload}: a preloaded module (the model does not run it)`)
+    i += 1
   }
   if (i >= args.length) return undefined
   const script = args[i]
@@ -420,6 +428,12 @@ export class ChildProcess extends EventEmitter {
     const line = this.spawnargs.join(' ')
     const script =
       nodeScript(file, args, options.cwd) ?? shellScript(file, args, options.cwd, this._env) ?? launcherScript(file, args, this._env, options.cwd)
+    // NODE_OPTIONS reaches every Node program the child runs: a preload in it is outside too
+    const nodeOptions = script === undefined ? undefined : this._env.NODE_OPTIONS
+    if (typeof nodeOptions === 'string') {
+      const preload = nodeOptions.split(/\s+/).map(preloadFlag).find((f) => f !== undefined)
+      if (preload !== undefined) outside(`NODE_OPTIONS ${preload}: a preloaded module (the model does not run it)`)
+    }
     const entry = script !== undefined ? [null, programInstance(script)] : programs.find(([test]) => test(line))
     if (entry === undefined) outside(`spawn of a command no stand-in models: ${line}`)
     this.pid = nextPid++
