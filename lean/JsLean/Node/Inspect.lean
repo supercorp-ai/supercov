@@ -9,9 +9,11 @@ enumerable accessors (`[Getter]`, `[Setter]`, `[Getter/Setter]`), arrays, errors
 regular expressions, promises, and the custom inspections of `URL`, `URLSearchParams` and
 `Buffer`.
 
-Errors have no stack frames in the model, so an error prints as Node prints it with
-`Error.stackTraceLimit = 0`: its `Error.prototype.toString` in brackets, renamed by
-`improveStack`, with its other own keys and its `cause` after it.
+An error prints as Node prints its stack: the `Error.prototype.toString` line, renamed by
+`improveStack`, then its frames, then its other own keys and its `cause`. The frames' text is not
+in the model (an error's `stack` is opaque), so they print as the one line `opaqueFramesLine`.
+Node elides frames a cause shares with its error ("... n lines matching cause stack trace ..."),
+which is frame text too, so a cause's frames print as the same line.
 
 `unsup`: cycles, functions (no names in the model), arrays with holes, extra keys or more than
 100 elements, `showHidden` (`%o`) beyond plain objects and arrays, subclasses of the built-ins,
@@ -278,6 +280,9 @@ partial def chainData (o : Obj) (k : String) : JS (Option Val) := do
       | some p => chainData (← load p) k
       | none => return none
 
+/-- The frames of an error's stack as `util.inspect` prints them: their text is not modelled. -/
+def opaqueFramesLine : Str := S "    at <frames not modelled>"
+
 /-- `improveStack(stack, constructor, name, '')`. -/
 def improveStack (stack ctor name : Str) : Str :=
   let len := name.size
@@ -406,7 +411,7 @@ partial def inspectVal (v : Val) (depth : Nat) (showHidden : Bool) (rt indent cd
           | none | some .undef => pure (S "Error")
           | some (.str s) => pure s
           | some _ => unsup "inspect of an error whose name is not a string"
-        -- `Error.prototype.toString` (the stack with no frames)
+        -- `Error.prototype.toString`: the stack's first line
         let msg ← match msgV with
           | none | some .undef => pure #[]
           | some (.str s) => pure s
@@ -419,8 +424,9 @@ partial def inspectVal (v : Val) (depth : Nat) (showHidden : Bool) (rt indent cd
           if k == S "name" && strIncludes toStr nm then continue
           keys := keys.push (k, e, true)
         if let some c := ownData o "cause" then keys := keys.push (S "cause", .val c, false)
-        let stack := improveStack toStr ctor nm
-        let base := reindent (#[91] ++ stack ++ #[93]) indent
+        -- the stack has frames, so it is not wrapped in brackets
+        let stack := improveStack (toStr.push 10 ++ opaqueFramesLine) ctor nm
+        let base := reindent stack indent
         if keys.isEmpty then return (base, cd)
         if rt > depth then return (S "[" ++ ctor ++ S "]", cd)
         let (out, cd') ← fmtProps keys depth showHidden (rt + 1) indent (rt + 1) (seen.push a)

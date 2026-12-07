@@ -3,8 +3,11 @@
 // `callExportDrained`.
 import { pathToFileURL } from 'node:url'
 import fs from 'node:fs'
-// Errors have no stack frames in the model; a case that prints errors asks Node for none too.
-if (fs.readFileSync(process.argv[2], 'utf8').includes('// node: Error.stackTraceLimit = 0')) Error.stackTraceLimit = 0
+// The text of an error's stack frames is not in the model: util.inspect prints them as one opaque
+// line. A case that prints errors asks Node for stacks of that shape (the first line, then that
+// line) so the rest of what it prints compares exactly.
+if (fs.readFileSync(process.argv[2], 'utf8').includes('// node: opaque stack frames'))
+  Error.prepareStackTrace = (err) => `${Error.prototype.toString.call(err)}\n    at <frames not modelled>`
 const m = await import(pathToFileURL(process.argv[2]).href)
 const log = []
 let end

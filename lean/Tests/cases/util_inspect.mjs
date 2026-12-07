@@ -1,6 +1,6 @@
 // util.inspect and util.format of errors, Maps, Sets, accessors, promises, regular expressions,
 // Buffers, typed arrays, URLs and BigInts, as Node 24 prints them.
-// node: Error.stackTraceLimit = 0
+// node: opaque stack frames
 import util, { format, inspect } from 'node:util'
 function part0(log) {
   const show = (v) => log.push(inspect(v))
