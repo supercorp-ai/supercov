@@ -37,7 +37,7 @@ partial def stuckRun (e : Expr) : Expr :=
 `if`'s proposition, or `b = true` for a `cond` or a `match` on a `Bool` `b`. -/
 partial def branchCond? (p : Expr) : MetaM (Option Expr) := do
   if p.hasLooseBVars || !p.hasFVar then return none
-  if (p.isAppOfArity ``ite 5 || p.isAppOfArity ``dite 5) && (p.getArg! 1).hasFVar && !(p.getArg! 1).hasLooseBVars then
+  if (p.isAppOf ``ite || p.isAppOf ``dite) && p.getAppNumArgs ≥ 5 && (p.getArg! 1).hasFVar && !(p.getArg! 1).hasLooseBVars then
     return some (p.getArg! 1)
   if p.isAppOfArity ``cond 4 && (p.getArg! 1).hasFVar && !(p.getArg! 1).hasLooseBVars then
     return some (← mkEq (p.getArg! 1) (mkConst ``Bool.true))

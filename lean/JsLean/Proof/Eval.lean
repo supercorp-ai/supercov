@@ -124,17 +124,29 @@ def canonJS (e : Expr) : Expr :=
       some (mkConst ``instMonadJS)
     else none
 
+/-- Which constants are data tables (`unfoldTables`), by name: classifying takes `MetaM` work. -/
+initialize tableCache : IO.Ref (Std.HashMap Name Bool) ← IO.mkRef {}
+
+/-- `js_run`'s checkpoints: they stay atoms (the kernel reads them, see `readCheckpoints`). -/
+initialize checkpointNames : IO.Ref NameSet ← IO.mkRef {}
+
+def isTable (c : Name) : MetaM Bool := do
+  if let some b := (← tableCache.get)[c]? then return b
+  let b ← do
+    if (← checkpointNames.get).contains c then pure false else
+    let some info := (← getEnv).find? c | pure false
+    if !info.isDefinition || info.levelParams.length > 0 then pure false else
+    let t := info.type
+    if t.isForall || (← isTypeFormerType t) || (← isClass? t).isSome || t.isProp then pure false else
+    pure !(← isProp t)
+  tableCache.modify (·.insert c b)
+  return b
+
 /-- Unfold constants that name data (not functions, types or instances): a module's tables. -/
 def unfoldTables (p : Expr) : MetaM Expr := do
   let mut cs : Array Name := #[]
   for c in p.getUsedConstants do
-    let some info := (← getEnv).find? c | continue
-    unless info.isDefinition do continue
-    if info.levelParams.length > 0 then continue
-    let t := info.type
-    if t.isForall || (← isTypeFormerType t) || (← isClass? t).isSome || t.isProp then continue
-    if (← isProp t) then continue
-    cs := cs.push c
+    if ← isTable c then cs := cs.push c
   if cs.isEmpty then return p
   let mut q := p
   for c in cs do
@@ -142,25 +154,30 @@ def unfoldTables (p : Expr) : MetaM Expr := do
     q := q.replace fun x => if x.isConstOf c then some v else none
   return q
 
-/-- Closed reads of a checkpoint heap's fields in `e`, each replaced by its kernel normal form. -/
+/-- Closed reads of a checkpoint in `e` (`(jsCheckpoint0).extAliases`, a module cell
+`(jsCheckpoint0).modules[2]![5]!`), each replaced by its kernel normal form: the smallest closed
+terms over a checkpoint that are not heap-sized themselves (the heap, its objects, modules or
+globals stay as they are, read only where a program reads one of their elements). -/
 def readCheckpoints (e : Expr) : MetaM Expr := do
-  unless (e.find? fun s => s.constName?.any (·.toString.contains "jsCheckpoint")).isSome do return e
-  Meta.transform e (post := fun s => do
-    if s.hasFVar || s.hasMVar || s.hasLooseBVars then return .continue
-    -- only the small fields: the objects, modules and globals are the checkpoint's bulk
-    let small := [3, 5, 6, 7, 8, 10, 13]  -- nextCoro modState extAliases steps clock nextTimer running
-    let isField ← match s with
-      | .proj ``Heap i _ => pure (small.contains i)
-      | _ => match s.getAppFn.constName? with
-        | some n => pure ((← getProjectionFnInfo? n).any (fun i => i.ctorName == ``Heap.mk && small.contains i.i) &&
-            s.getAppNumArgs == 1)
-        | none => pure false
-    if isField then return .done (← kernelNf s 1000000) else return .continue)
+  let cps ← checkpointNames.get
+  if cps.isEmpty then return e
+  let hasCp (s : Expr) := (s.find? fun x => x.constName?.any cps.contains).isSome
+  unless hasCp e do return e
+  let bulk : List Expr := [mkConst ``Heap, mkConst ``Objs, mkApp (mkConst ``Array [0]) (mkConst ``Obj),
+    mkApp (mkConst ``Array [0]) (mkApp (mkConst ``Array [0]) (mkConst ``Val)),
+    mkApp (mkConst ``Array [0]) (mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``String) (mkConst ``Val))]
+  Meta.transform e (pre := fun s => do
+    if !hasCp s then return .done s
+    if s.hasFVar || s.hasMVar || s.hasLooseBVars || s.isConst || !s.isApp && !s.isProj then return .continue
+    let t ← whnfR (← inferType s)
+    if bulk.contains t || t.isForall || t.isSort then return .continue
+    let r ← kernelNf s 1000000
+    return if r == s then .continue else .done r)
 
 /-- `if c then t else e` (or `dite`) whose condition has no variable: the kernel decides `c`, and
 the step is the branch (`if_pos` / `if_neg` with `of_decide_eq_true rfl`). -/
 def closedIte? (p : Expr) : MetaM (Option Simp.Result) := do
-  unless p.isAppOfArity ``ite 5 || p.isAppOfArity ``dite 5 do return none
+  unless (p.isAppOf ``ite || p.isAppOf ``dite) && p.getAppNumArgs == 5 do return none
   let c := p.getArg! 1
   let inst := p.getArg! 2
   if c.hasFVar || c.hasMVar || c.hasLooseBVars || inst.hasFVar || inst.hasMVar then return none
@@ -180,64 +197,110 @@ def closedIte? (p : Expr) : MetaM (Option Simp.Result) := do
     return some { expr := rhs, proof? := mkAppN (mkConst thm us) #[c, inst, h, α, t, f] }
   return none
 
+/-- Time spent per phase of `js_run` (ns), for `trace.js.run`. -/
+initialize stepTimes : IO.Ref (Std.HashMap String Nat) ← IO.mkRef {}
+
+def tm {α} (k : String) (m : MetaM α) : MetaM α := do
+  let t0 ← IO.monoNanosNow
+  try m finally
+    let t1 ← IO.monoNanosNow
+    stepTimes.modify fun t => t.insert k (t.getD k 0 + (t1 - t0))
+
 partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
   if e.isAppOfArity ``bindRes 5 then
     let r := e.getArg! 2
     if isResult r then
       -- Normalise the value and the heap before continuing with them.
-      let rn ← simpData cfg r
-      if rn.expr != r then return some (← congrAt e 2 rn)
+      let rn ← tm "simpResult" (simpData cfg r)
+      if rn.expr != r then return some (← tm "congr" (congrAt e 2 rn))
       for thm in [``bindRes_ok, ``bindRes_error] do
-        if let some res ← rewriteHead? cfg thm e then
+        if let some res ← tm "lemmas" (rewriteHead? cfg thm e) then
           return some { res with expr := res.expr.headBeta }
       return none
     let some rr ← step cfg r | return none
-    return some (← congrAt e 2 rr)
+    return some (← tm "congr" (congrAt e 2 rr))
   if e.isAppOfArity ``capRes 2 then
     let r := e.getArg! 1
     if isResult r then
-      if let some res ← rewriteHead? cfg ``capRes_result e then return some res
+      if let some res ← tm "lemmas" (rewriteHead? cfg ``capRes_result e) then return some res
       return none
     let some rr ← step cfg r | return none
-    return some (← congrAt e 1 rr)
+    return some (← tm "congr" (congrAt e 1 rr))
   if e.isAppOfArity ``catchRes 4 then
     let r := e.getArg! 1
     if isResult r then
-      let rn ← simpData cfg r
-      if rn.expr != r then return some (← congrAt e 1 rn)
+      let rn ← tm "simpResult" (simpData cfg r)
+      if rn.expr != r then return some (← tm "congr" (congrAt e 1 rn))
       for thm in [``catchRes_ok, ``catchRes_error] do
-        if let some res ← rewriteHead? cfg thm e then return some res
+        if let some res ← tm "lemmas" (rewriteHead? cfg thm e) then return some res
       return none
     let some rr ← step cfg r | return none
-    return some (← congrAt e 1 rr)
+    return some (← tm "congr" (congrAt e 1 rr))
   unless e.isAppOfArity ``run 4 do return none
   -- a closed run (start-up: modules, a test's registration) is the kernel's to evaluate whole;
   -- the heap it leaves becomes a checkpoint, an auxiliary definition `simp` treats as an atom
   -- (the kernel unfolds it to read it)
   if cfg.closedRuns && !e.hasFVar && !e.hasMVar then
-    let r ← kernelNf e 1000000
+    let r ← tm "closedRun" (kernelNf e 1000000)
     if isResult r then
       let st := r.getArg! 2
       let h := st.getArg! 3
       let r ← if h.approxDepth < 8 then pure r else do
         let mut k := 0
         while (← getEnv).contains (cfg.declName.str s!"jsCheckpoint{k}") do k := k + 1
-        let c ← mkAuxDefinition (cfg.declName.str s!"jsCheckpoint{k}") (mkConst ``Heap) h (compile := false)
+        let c ← tm "checkpoint" <| mkAuxDefinition (cfg.declName.str s!"jsCheckpoint{k}") (mkConst ``Heap) h (compile := false)
         setReducibilityStatus c.constName! .irreducible
+        checkpointNames.modify (·.insert c.constName!)
         pure (mkAppN r.getAppFn (r.getAppArgs.set! 2 (mkAppN st.getAppFn (st.getAppArgs.set! 3 c))))
       return some { expr := r, proof? := some (← mkExpectedTypeHint (← mkEqRefl r) (← mkEq e r)) }
   let p := e.getArg! 1
-  -- a field of a checkpoint (`(jsCheckpoint0).extAliases`, read after `get`) is closed: the
-  -- kernel reads it, so that what the program does with it can go on
-  let pc ← readCheckpoints p
-  if pc != p then
-    return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 pc), proof? := none }
-  let p' := canonJS (← whnfCore p)
+  -- where nothing else steps: a field of a checkpoint (`(jsCheckpoint0).extAliases`, read after
+  -- `get`) is closed, the kernel reads it
+  let readFields : Expr → MetaM (Option Simp.Result) := fun p => do
+    let pc ← tm "readCheckpoints" (readCheckpoints p)
+    if pc != p then
+      return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 pc), proof? := none }
+    return none
+  -- a program that is already a state function (`fun E h => …`, a definition unfolded through
+  -- `StateT`): applied to the run's `Ext` and heap, definitionally
+  if p.isLambda then
+    let r ← whnfCore (mkApp2 p (e.getArg! 2) (e.getArg! 3))
+    if isResult r then return some { expr := r, proof? := none }
+  -- a loop over a range whose length is not yet a literal (`(h.tree).size`, an array's size):
+  -- its value, so that the loop steps one iteration at a time
+  if p.isAppOfArity ``forIn 8 && (p.getArg! 5).isAppOfArity ``List.range' 3 then
+    let rg := p.getArg! 5
+    let n := rg.getArg! 1
+    if n.rawNatLit?.isNone && (← evalNat n).isNone then
+      let n' ← if !n.hasFVar && !n.hasMVar then kernelNf n 4 else withDefault (whnf n)
+      if let some k := n'.rawNatLit? <|> (← evalNat n') then
+        let rg' := mkAppN rg.getAppFn (rg.getAppArgs.set! 1 (mkNatLit k))
+        return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 (mkAppN p.getAppFn (p.getAppArgs.set! 5 rg'))),
+                      proof? := none }
+  -- the stepping lemmas first: most steps are a `bind`, `pure`, `get` at the head already, and
+  -- `whnfCore` of a large program (its `have`s instantiated) costs more than trying them
+  for thm in runLemmas ++ jsStepExt.getState (← getEnv) do
+    if let some res ← tm "lemmas" (rewriteHead? cfg thm e) then return some res
+  -- a match on a heap read (`match h.get? a with …` in `load`): its discriminants by the kernel,
+  -- which reads the checkpoint's object tree directly (`whnfCore` takes seconds there)
+  if cfg.closedRuns then
+    if let some mi ← match p.getAppFn.constName? with
+        | some n => getMatcherInfo? n
+        | none => pure none then
+      let args := p.getAppArgs
+      let mut args' := args
+      for k in [0:mi.numDiscrs] do
+        let i := mi.getFirstDiscrPos + k
+        let d := args[i]!
+        if d.getAppFn.isConst && (← isConstructorApp d) then continue
+        if let some d' ← tm "discr" (kernelWhnf? d) then
+          if (← isConstructorApp d') then args' := args'.set! i d'
+      if args' != args then
+        return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 (mkAppN p.getAppFn args')), proof? := none }
+  let p' := canonJS (← tm "whnfCore" (whnfCore p))
   if p' != p then
     return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 p'), proof? := none }
-  for thm in runLemmas ++ jsStepExt.getState (← getEnv) do
-    if let some res ← rewriteHead? cfg thm e then return some res
-  for hyp in ← hypSteps do
+  for hyp in ← tm "hypSteps" hypSteps do
     if let some res ← rewriteHeadWith? cfg hyp e then return some res
   let head := p.getAppFn.constName?
   let isMatch ← match head with
@@ -245,23 +308,23 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
     | none => pure false
   if isMatch then
     -- a match on constructors: its branch, definitionally (no equation lemmas needed)
-    if let .reduced p' ← Meta.reduceMatcher? p then
+    if let .reduced p' ← tm "matcher" (Meta.reduceMatcher? p) then
       return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 p'.headBeta), proof? := none }
   if isMatch || head.any (simpHeads.contains ·) then
     -- the module's own tables (`tdz`, `importNames`, …) are concrete: unfold data constants
-    let p0 ← unfoldTables p
+    let p0 ← tm "unfoldTables" (unfoldTables p)
     if p0 != p then
       return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 p0), proof? := none }
-    let r ← simpData cfg p
-    if r.expr != p then return some (← congrAt e 1 r)
+    let r ← tm "simpProgram" (simpData cfg p)
+    if r.expr != p then return some (← tm "congr" (congrAt e 1 r))
     -- what `simp` cannot decide: a condition without variables, the kernel's
-    if let some r ← closedIte? p then return some (← congrAt e 1 r)
-    return none
+    if let some r ← tm "closedIte" (closedIte? p) then return some (← tm "congr" (congrAt e 1 r))
+    return ← readFields p
   if let some n := head then
     if cfg.noUnfold.contains n then return none
-  match ← unfoldDefinition? p with
+  match ← tm "unfold" (unfoldDefinition? p) with
+  | none => readFields p
   | some p'' => return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 (canonJS p'')), proof? := none }
-  | none => return none
 
 /-- Find the outermost `run _ _ _` in `e`. -/
 partial def findRun? (e : Expr) : Option Expr :=
@@ -329,9 +392,11 @@ def jsRunMain (extra : Array Syntax) (fuel : Nat) (stopAt : Bool := false) : Tac
   let tgt ← instantiateMVars (← g.getType)
   let some r := findRun? tgt | throwError "js_run: no `run _ _ _` in the goal"
   let t0 ← IO.monoMsNow
-  let (res, n, done) ← evalLoop cfg r { expr := r } fuel
+  let (res, n, done) ← tm "loop" (evalLoop cfg r { expr := r } fuel)
   let t1 ← IO.monoMsNow
   trace[js.run] "{n} steps, {t1 - t0} ms"
+  let times ← stepTimes.get
+  trace[js.run] "phases (ms): {times.toList.map fun (k, v) => (k, v / 1000000)}"
   unless done || stopAt do
     throwError "js_run: stuck after {n} steps at{indentExpr res.expr}"
   if res.expr != r then
