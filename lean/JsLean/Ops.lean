@@ -247,8 +247,17 @@ def deleteProp (o k : Val) : JS Val := do
     let ob ← load a
     if ob.kind matches .array then
       if key.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then unsup "delete of an array element"
+      if key == Str.ofString "length" then throwTypeError "Cannot delete property 'length' of [object Array]"
     if ob.fixed.contains key then throwTypeError s!"Cannot delete property '{key.toString}' of object"
-    if ob.hidden.any (·.1 == key) then unsup "delete of a non-enumerable property"
+    if ob.hidden.any (·.1 == key) then
+      -- non-configurable: a class's `prototype`
+      if ob.kind matches .classCtor .. && key == Str.ofString "prototype" then
+        throwTypeError s!"Cannot delete property '{key.toString}' of object"
+      -- an async generator's methods (in Node on its prototype) and internal markers
+      if ob.hidden.any (·.1 == Str.ofString "@@Symbol.asyncIterator") || key == weakKey then
+        unsup "delete of a built-in hidden property"
+      store a { ob with hidden := ob.hidden.filter (·.1 != key) }
+      return .bool true
     store a (ob.dropProp key)
     return .bool true
   | .undef | .null => typeError "Cannot convert undefined or null to object"

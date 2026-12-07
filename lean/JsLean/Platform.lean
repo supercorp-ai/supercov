@@ -837,6 +837,13 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
           return ← callMethod d (← newArray #[]) m args
       | _ => pure ()
     if name == "global:JSON.stringify" then return ← globalCall d "JSON.stringify" args
+    -- `delete o[k]`, as a call: `false` for a property that cannot be deleted
+    if name == "global:Reflect.deleteProperty" then
+      let o := args.getD 0 .undef
+      unless o matches .ref _ do throwTypeError "Reflect.deleteProperty called on non-object"
+      return ← tryCatch (deleteProp o (args.getD 1 .undef)) fun e => match e with
+        | .throw _ => pure (.bool false)
+        | e => throw e
     -- `Error(msg, { cause })` called without `new` makes an error all the same.
     if ["global:Error", "global:TypeError", "global:RangeError", "global:SyntaxError",
         "global:ReferenceError"].contains name then

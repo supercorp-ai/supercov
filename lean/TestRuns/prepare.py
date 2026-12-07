@@ -301,13 +301,31 @@ def eval_key(s):
     return h
 
 
+# A file that runs `node -e` with a computed script (`exec node -e '${exit}'` over a list of
+# scripts): each of its string literals that holds a call and parses as a script is a candidate
+# (one Node process checks them); the shim runs the one whose text the spawn names.
+USES_EVAL = re.compile(r"""(?:^|['"`\s])(?:-e|--eval)(?:['"`\s]|$)""", re.M)
+LITERAL = re.compile(r"""'([^'\\\n]{3,400})'|"([^"\\\n]{3,400})"|`([^`\\$]{3,400})`""")
+CHECK = "const xs = JSON.parse(require('fs').readFileSync(0, 'utf8')); const vm = require('vm');" \
+    "console.log(JSON.stringify(xs.filter((x) => { try { new vm.Script(x); return true } catch { return false } })))"
+
 eval_files = {}
 for f in sorted(seen):
     if 'node_modules/' in f:
         continue
-    for m in EVAL.finditer(open(os.path.join(root, f)).read()):
+    src = open(os.path.join(root, f)).read()
+    for m in EVAL.finditer(src):
         code = next(g for g in m.groups() if g is not None)
         eval_files[f'__eval__/e{eval_key(code)}.mjs'] = code
+    if USES_EVAL.search(src):
+        cands = sorted({next(g for g in m.groups() if g is not None) for m in LITERAL.finditer(src)})
+        cands = [c for c in cands if '(' in c and f'__eval__/e{eval_key(c)}.mjs' not in eval_files]
+        if cands:
+            import subprocess
+            ok = json.loads(subprocess.run(['node', '-e', CHECK], input=json.dumps(cands), capture_output=True,
+                                           text=True, check=True).stdout)
+            for code in ok:
+                eval_files[f'__eval__/e{eval_key(code)}.mjs'] = code
 
 files = []
 for f in sorted(seen):
