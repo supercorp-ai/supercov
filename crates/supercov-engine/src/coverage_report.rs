@@ -3351,7 +3351,7 @@ fn create_coverage_view_with_model(
             })
             .collect::<Vec<_>>()
     };
-    let (decided, (points, branches), lines, (tests, test_files), phases) =
+    let (decided, (points, branches), lines, (mut tests, test_files), mut phases) =
         std::thread::scope(|scope| {
             let decided = scope.spawn(decide);
             let measured = scope.spawn(measure);
@@ -3375,8 +3375,28 @@ fn create_coverage_view_with_model(
     // no line, file or test reads as missing it. A run with branches but no
     // MC/DC keeps each decision's two outcomes, which are branches above.
     let set = crate::metric_selection::MetricSet::recorded(manifest.metrics.as_deref());
+    // Nor does a test or phase: a probe a narrowed run kept anyway -- one a
+    // statement is proven by, or every probe of a run that lists mutants --
+    // records outcomes and vectors no view reads.
+    let left_out = if set.branches {
+        HashSet::new()
+    } else {
+        branches
+            .iter()
+            .flat_map(|branch| &branch.meta.alternatives)
+            .map(|alternative| alternative.id.clone())
+            .collect::<HashSet<_>>()
+    };
     if !set.mcdc {
         decisions.clear();
+        for test in &mut tests {
+            test.decisions.clear();
+            test.hits.retain(|hit| !left_out.contains(hit.as_str()));
+        }
+        for phase in &mut phases {
+            phase.decisions.clear();
+            phase.hits.retain(|hit| !left_out.contains(hit.as_str()));
+        }
     }
     if !set.branches {
         branches.clear();

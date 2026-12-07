@@ -449,6 +449,11 @@ struct Collector<'a> {
     unmeasured_values: Vec<(String, usize, usize, String)>,
     /// Whether comparisons get weak mutation's value probes.
     comparisons: bool,
+    /// Whether branches are measured: unless the run left them out
+    /// (`--metric lines`), when no branch, loop or switch outcome and no
+    /// decision's conditions are probed. A run that lists its mutants judges
+    /// them by those probes, so it places them whatever it measures.
+    branches_measured: bool,
     removed: Vec<(usize, usize)>,
     /// What the type checker says of each mutated token's expression, by
     /// the token's offset: an operation is probed only where it is an
@@ -865,6 +870,19 @@ impl<'a> Collector<'a> {
                     .map(|name| self.source[name.byte_range()].to_owned());
                 self.add_point(node, PointKind::Function, label);
             }
+            // Their own statement point is added below. A condition is still
+            // one, so `&&` in it is no value.
+            "if_statement"
+            | "expression_switch_statement"
+            | "type_switch_statement"
+            | "select_statement"
+                if !self.branches_measured =>
+            {
+                if let Some(condition) = node.child_by_field_name("condition") {
+                    let bare = unparenthesized(condition);
+                    self.conditions.insert((bare.start_byte(), bare.end_byte()));
+                }
+            }
             "if_statement" => {
                 let condition = field(node, "condition");
                 let bare = unparenthesized(condition);
@@ -891,14 +909,16 @@ impl<'a> Collector<'a> {
                     Some(condition) => {
                         let bare = unparenthesized(condition);
                         self.conditions.insert((bare.start_byte(), bare.end_byte()));
-                        let probes = self.add_branch(node, "loop", &["true", "false"]);
-                        let decision = self.add_decision(condition, "loop");
-                        self.edit(
-                            condition.start_byte(),
-                            5,
-                            branch_wrapper(&alias, probes[0], probes[1], decision),
-                        );
-                        self.edit(condition.end_byte(), 5, "))".to_owned());
+                        if self.branches_measured {
+                            let probes = self.add_branch(node, "loop", &["true", "false"]);
+                            let decision = self.add_decision(condition, "loop");
+                            self.edit(
+                                condition.start_byte(),
+                                5,
+                                branch_wrapper(&alias, probes[0], probes[1], decision),
+                            );
+                            self.edit(condition.end_byte(), 5, "))".to_owned());
+                        }
                     }
                     None if is_range_loop(node) && !in_function_with_goto(node) => {
                         // A range loop's outcomes are whether it ran at all,
@@ -907,28 +927,33 @@ impl<'a> Collector<'a> {
                         // label, so `continue L` still names the loop; not in
                         // a function with a `goto`, which may not jump over a
                         // declaration.
-                        let probes = self.add_branch_named(
-                            node,
-                            "for",
-                            &[("zero", "zero iterations"), ("entered", "entered")],
-                        );
-                        let flag = format!("_scvRan{}", node.start_byte());
-                        let statement = node
-                            .parent()
-                            .filter(|parent| parent.kind() == "labeled_statement")
-                            .unwrap_or(node);
-                        self.edit(statement.start_byte(), 90, format!("var {flag} bool; "));
-                        let body = field(node, "body");
-                        self.edit(
-                            body.start_byte() + 1,
-                            100,
-                            format!(" if !{flag} {{ {flag} = true; {alias}.A({}) }};", probes[1]),
-                        );
-                        self.edit(
-                            node.end_byte(),
-                            100,
-                            format!("; if !{flag} {{ {alias}.A({}) }}", probes[0]),
-                        );
+                        if self.branches_measured {
+                            let probes = self.add_branch_named(
+                                node,
+                                "for",
+                                &[("zero", "zero iterations"), ("entered", "entered")],
+                            );
+                            let flag = format!("_scvRan{}", node.start_byte());
+                            let statement = node
+                                .parent()
+                                .filter(|parent| parent.kind() == "labeled_statement")
+                                .unwrap_or(node);
+                            self.edit(statement.start_byte(), 90, format!("var {flag} bool; "));
+                            let body = field(node, "body");
+                            self.edit(
+                                body.start_byte() + 1,
+                                100,
+                                format!(
+                                    " if !{flag} {{ {flag} = true; {alias}.A({}) }};",
+                                    probes[1]
+                                ),
+                            );
+                            self.edit(
+                                node.end_byte(),
+                                100,
+                                format!("; if !{flag} {{ {alias}.A({}) }}", probes[0]),
+                            );
+                        }
                     }
                     None => {
                         let (line, column) = self.position(node);
@@ -1051,7 +1076,8 @@ impl<'a> Collector<'a> {
                 }
             }
             "binary_expression"
-                if is_logical(node, self.source)
+                if (self.branches_measured || !self.generics)
+                    && is_logical(node, self.source)
                     && !logical_parent(node, self.source)
                     && !self
                         .conditions
@@ -1424,6 +1450,7 @@ pub fn build_go_obligations_valued(
         conditions: std::collections::HashSet::new(),
         unmeasured_values: Vec::new(),
         comparisons,
+        branches_measured: comparisons || crate::metric_selection::selected().branches,
         removed: Vec::new(),
         facts,
     };

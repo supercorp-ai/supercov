@@ -162,8 +162,16 @@ their probes: no decision, `&&`/`||`/`??` operand, optional chain, default,
 loop, `try` or `switch` probe is written into the code the tests run, so the
 suite and any build it runs do less work. The probes that stay record exactly
 as in a run of every kind: each test reaches the same lines, statements and
-functions. Other languages record every kind and leave the unmeasured ones out
-of the run.
+functions.
+
+Python, Ruby, Go, Java, Kotlin and Rust do the same: a run that leaves branches
+out probes no decision, condition, short-circuit, loop, `try`, `match`, `case`,
+`switch` or `?` outcome, and records only statements and functions. Ruby keeps
+the probe of a decision or loop whose outcome is what proves a modifier
+statement runs (`x if a && b`, `x while c`). A run with branches but without
+MC/DC places every probe in these languages: a decision's outcome there is read
+from the conditions it records. A run that lists its mutants places every probe
+whatever it measures.
 
 `merge` combines runs kind by kind: the merged run measures every kind one of
 them did, counts each kind from the runs that measured it, and says which runs

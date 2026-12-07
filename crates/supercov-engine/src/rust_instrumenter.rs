@@ -3047,13 +3047,23 @@ fn numbered_file(
         }
     }
 
+    // A run that leaves branches out (`--metric lines`) places none of the
+    // probes below: match arms, short-circuits, loop entries, `?` and
+    // decisions record only branch outcomes and conditions. A run that lists
+    // its mutants judges them by those probes, so it places them all.
+    let branches = crate::metric_selection::selected().branches
+        || VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed);
     // Match arms. One `const` per match, at the entry of the enclosing block,
     // names every arm's `not selected` and `selected` IDs in source order;
     // each arm then records itself as selected and every arm before it as
     // passed over, since a match tries its arms in order and stops at the
     // first that fits. The runtime dedupes by ID, so a hot match costs one
     // record per alternative.
-    for expression in root.descendants().filter_map(ast::MatchExpr::cast) {
+    for expression in root
+        .descendants()
+        .filter(|_| branches)
+        .filter_map(ast::MatchExpr::cast)
+    {
         if cannot_carry_probe(expression.syntax()) {
             continue;
         }
@@ -3132,7 +3142,11 @@ fn numbered_file(
     // Logical operators: the left operand alone decides whether the right one
     // runs, so wrapping it records the outcome without touching evaluation
     // order. `&&` short-circuits on false, `||` on true.
-    for binary in root.descendants().filter_map(ast::BinExpr::cast) {
+    for binary in root
+        .descendants()
+        .filter(|_| branches)
+        .filter_map(ast::BinExpr::cast)
+    {
         let short_circuits_when = match binary.op_kind() {
             Some(BinaryOp::LogicOp(LogicOp::And)) => false,
             Some(BinaryOp::LogicOp(LogicOp::Or)) => true,
@@ -3178,7 +3192,11 @@ fn numbered_file(
     // `for` loops: the iterable passes through an adapter that records, on
     // the first `next`, whether the body ran at all. `into_iter` is called
     // where the loop would have called it, on the same expression.
-    for expression in root.descendants().filter_map(ast::ForExpr::cast) {
+    for expression in root
+        .descendants()
+        .filter(|_| branches)
+        .filter_map(ast::ForExpr::cast)
+    {
         if cannot_carry_probe(expression.syntax()) {
             continue;
         }
@@ -3211,7 +3229,11 @@ fn numbered_file(
     // `while` loops: a flag beside the loop, cleared by the first body entry
     // and read once the loop is over. The condition stays as written, so
     // `while let` is covered too.
-    for expression in root.descendants().filter_map(ast::WhileExpr::cast) {
+    for expression in root
+        .descendants()
+        .filter(|_| branches)
+        .filter_map(ast::WhileExpr::cast)
+    {
         if cannot_carry_probe(expression.syntax()) {
             continue;
         }
@@ -3252,7 +3274,11 @@ fn numbered_file(
     // The try operator: the operand passes through a probe that reads which
     // way `?` will go. Every stable `Try` type is covered by the runtime's
     // `TryProbe` implementations.
-    for expression in root.descendants().filter_map(ast::TryExpr::cast) {
+    for expression in root
+        .descendants()
+        .filter(|_| branches)
+        .filter_map(ast::TryExpr::cast)
+    {
         if cannot_carry_probe(expression.syntax()) {
             continue;
         }
@@ -3281,7 +3307,11 @@ fn numbered_file(
         );
     }
 
-    for expression in root.descendants().filter_map(ast::IfExpr::cast) {
+    for expression in root
+        .descendants()
+        .filter(|_| branches)
+        .filter_map(ast::IfExpr::cast)
+    {
         let condition = expression
             .condition()
             .expect("a tree parsed without errors has every part its syntax requires");
@@ -3308,7 +3338,11 @@ fn numbered_file(
             &frame_name,
         );
     }
-    for expression in root.descendants().filter_map(ast::WhileExpr::cast) {
+    for expression in root
+        .descendants()
+        .filter(|_| branches)
+        .filter_map(ast::WhileExpr::cast)
+    {
         let condition = expression
             .condition()
             .expect("a tree parsed without errors has every part its syntax requires");
@@ -3335,7 +3369,11 @@ fn numbered_file(
             &frame_name,
         );
     }
-    for guard in root.descendants().filter_map(ast::MatchGuard::cast) {
+    for guard in root
+        .descendants()
+        .filter(|_| branches)
+        .filter_map(ast::MatchGuard::cast)
+    {
         // The grammar gives a guard its condition, and a file that does not
         // parse is refused before this.
         let condition = guard
@@ -3357,7 +3395,7 @@ fn numbered_file(
     // the panic message -- which `#[should_panic(expected = "...")]` tests
     // read -- so the original text is supplied as the message, exactly as
     // the macro would have built it.
-    for arguments in &assertions {
+    for arguments in assertions.iter().filter(|_| branches) {
         let Some(condition) = assertion_condition(root, *arguments) else {
             continue;
         };
@@ -3384,7 +3422,10 @@ fn numbered_file(
     }
     // `matches!(e, pat)` is a boolean decision wherever it stands; as a
     // condition of an `if` it is already one of that decision's atoms.
-    for expression in standalone_matches(root, &matches, &assertions) {
+    for expression in standalone_matches(root, &matches, &assertions)
+        .into_iter()
+        .filter(|_| branches)
+    {
         let frame_name = allocate_frame_name(file, &expression, "matches", &mut identifiers);
         instrument_decision(
             &mut insertions,
@@ -3395,7 +3436,10 @@ fn numbered_file(
             &frame_name,
         );
     }
-    for expression in value_decisions(root, &assertions) {
+    for expression in value_decisions(root, &assertions)
+        .into_iter()
+        .filter(|_| branches)
+    {
         let frame_name = allocate_frame_name(file, &expression, "value", &mut identifiers);
         instrument_decision(
             &mut insertions,

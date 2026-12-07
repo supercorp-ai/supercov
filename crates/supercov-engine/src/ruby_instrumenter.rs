@@ -778,6 +778,14 @@ struct Collector<'a> {
     depth: i64,
     /// Whether to place infection probes (`SUPERCOV_MUTANTS=1`).
     values: bool,
+    /// Whether branches are measured: unless the run left them out
+    /// (`--metric lines`), when a probe that records only a branch, loop or
+    /// decision outcome is not placed -- unless a statement is proven by it
+    /// (`proving`).
+    branches_measured: bool,
+    /// The outcomes and loop entries a statement is proven by (`x if a && b`,
+    /// `x while c`): their probes stay whatever the run measures.
+    proving: BTreeSet<String>,
     value_sites: BTreeMap<String, BTreeSet<String>>,
     /// Spans of `if`/`unless`/loop predicates: a value there is read only
     /// for its truth.
@@ -829,6 +837,8 @@ impl<'a> Collector<'a> {
             point_ids: BTreeSet::new(),
             point_spans: BTreeMap::new(),
             values: false,
+            branches_measured: true,
+            proving: BTreeSet::new(),
             value_sites: BTreeMap::new(),
             predicates: BTreeSet::new(),
             refined: source
@@ -1306,8 +1316,17 @@ impl<'a> Collector<'a> {
         })
     }
 
+    /// Whether a probe recording only `ids` is left out: the run does not
+    /// measure branches, and no statement is proven by any of them.
+    fn leaves_out(&self, ids: &[&str]) -> bool {
+        !self.branches_measured && !ids.iter().any(|id| self.proving.contains(*id))
+    }
+
     /// Register the first statement of a body as proven by a stdlib key.
     fn key_body(&mut self, statements: Option<StatementsNode<'_>>, index: usize, proof: KeyProof) {
+        if let KeyProof::Implied(by) = &proof {
+            self.proving.insert(by.clone());
+        }
         if let Some(first) = statements.and_then(|statements| statements.body().iter().next()) {
             self.key_statements.insert(
                 first.location().start_offset(),
@@ -1451,6 +1470,14 @@ impl<'a> Collector<'a> {
         let location = predicate.location();
         let (start, end) = (location.start_offset(), location.end_offset());
         let id = stable_id(self.file, "decision", start, end, kind);
+        let entered = loop_.as_ref().map_or("", |target| target.entered.as_str());
+        if self.leaves_out(&[
+            &format!("{id}:outcome:true"),
+            &format!("{id}:outcome:false"),
+            entered,
+        ]) {
+            return None;
+        }
         if !self.decision_ids.insert(id.clone()) {
             return None;
         }
@@ -1628,7 +1655,10 @@ impl<'a> Collector<'a> {
                         });
                 });
             }
-        } else {
+        } else if !self.leaves_out(&[
+            &format!("{outcome_id}:true"),
+            &format!("{outcome_id}:false"),
+        ]) {
             let key = self.probe_key(ProbeTarget::Decision {
                 id,
                 width: 1,
@@ -1957,6 +1987,9 @@ impl<'a> Collector<'a> {
         ) else {
             return;
         };
+        if self.leaves_out(&[&format!("{id}:zero"), &format!("{id}:entered")]) {
+            return;
+        }
         let key = self.probe_key(ProbeTarget::For {
             zero: format!("{id}:zero"),
             entered: format!("{id}:entered"),
@@ -2016,6 +2049,9 @@ impl<'a> Collector<'a> {
             self.manifest.unmeasured.push(format!("{id}:zero"));
             return;
         };
+        if self.leaves_out(&[&format!("{id}:zero"), &format!("{id}:entered")]) {
+            return;
+        }
         let key = self.probe_key(ProbeTarget::For {
             zero: format!("{id}:zero"),
             entered: format!("{id}:entered"),
@@ -2206,6 +2242,9 @@ impl<'a> Collector<'a> {
     fn no_match_probe(&mut self, id: &str, clauses: &[String], end_keyword: usize) {
         let mut ids = vec![format!("{id}:unmatched")];
         ids.extend(clauses.iter().map(|clause| format!("{clause}:missed")));
+        if self.leaves_out(&ids.iter().map(String::as_str).collect::<Vec<_>>()) {
+            return;
+        }
         let key = self.probe_key(ProbeTarget::Hits { ids });
         self.edit(
             end_keyword,
@@ -2224,6 +2263,9 @@ impl<'a> Collector<'a> {
     fn no_match_rescue(&mut self, id: &str, clauses: &[String], start: usize, end: usize) {
         let mut ids = vec![format!("{id}:unmatched")];
         ids.extend(clauses.iter().map(|clause| format!("{clause}:missed")));
+        if self.leaves_out(&ids.iter().map(String::as_str).collect::<Vec<_>>()) {
+            return;
+        }
         let key = self.probe_key(ProbeTarget::Hits { ids });
         let (line, _) = self.line_column(start);
         self.edit(start, EditRank::Opener, "begin; ".into(), end);
@@ -2421,6 +2463,9 @@ impl<'a> Collector<'a> {
         );
         self.stdlib("&.", "else", span, KeyKind::Node, vec![format!("{id}:nil")]);
         // Ruby 3.4+: the receiver's value decides, so the receiver is probed.
+        if self.leaves_out(&[&format!("{id}:nil"), &format!("{id}:called")]) {
+            return;
+        }
         let key = self.probe_key(ProbeTarget::SafeNavigation {
             nil: format!("{id}:nil"),
             called: format!("{id}:called"),
@@ -2465,6 +2510,9 @@ impl<'a> Collector<'a> {
         ) else {
             return;
         };
+        if self.leaves_out(&[&format!("{id}:short-circuit"), &format!("{id}:evaluated")]) {
+            return;
+        }
         let key = self.probe_key(ProbeTarget::Logical {
             op: op.into(),
             short_circuit: format!("{id}:short-circuit"),
@@ -2502,6 +2550,9 @@ impl<'a> Collector<'a> {
         ) else {
             return;
         };
+        if self.leaves_out(&[&format!("{id}:short-circuit"), &format!("{id}:evaluated")]) {
+            return;
+        }
         match name {
             Some(name) => {
                 let key = self.probe_key(ProbeTarget::Logical {
@@ -3937,6 +3988,7 @@ pub fn build_ruby_obligations_with(
     }
     let mut collector = Collector::new(file, source, next_probe);
     collector.values = values;
+    collector.branches_measured = values || crate::metric_selection::selected().branches;
     collector.visit(&result.node());
     Ok(collector.finish())
 }
