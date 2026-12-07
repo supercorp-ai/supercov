@@ -55,7 +55,10 @@ print(f"| cold: all | {len(base)} | {sum(m['bytes'] for m in base.values()) / 1e
 print(f"| Program elaboration, every file once | {len(cold)} | {sum(r['program_bytes'] for r in cold) / 1e6:.1f} MB | {sec(sum(r['program_ms'] for r in cold))} |")
 
 new = unique(warm)
-affected = [r for r in warm if any(m['compiled'] for m in r['modules'])]
+# A file is affected when the set of modules it links changed (not only when it was the first
+# to compile a changed module).
+cold_sets = {r['file']: {m['hash'] for m in r['modules']} for r in cold}
+affected = [r for r in warm if r['file'] in cold_sets and {m['hash'] for m in r['modules']} != cold_sets[r['file']]]
 names = sorted({m['name'] for m in new.values()})
 print(f"| next commit: recompiled modules | {len(new)} | {sum(m['bytes'] for m in new.values()) / 1e6:.2f} MB | {sec(sum(m['ms'] for m in new.values()))} |")
 print(f"| next commit: Program elaboration of affected files | {len(affected)} | | {sec(sum(r['program_ms'] for r in affected))} |")
