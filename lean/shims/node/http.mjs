@@ -4,7 +4,7 @@
 import { EventEmitter } from './events.mjs'
 import { Readable, Writable } from './stream.mjs'
 import { Server as NetServer, Socket } from './net.mjs'
-import { lookup, reach, io, refused } from './_network.mjs'
+import { lookup, reach, io, refused, ownConnection } from './_network.mjs'
 import { queueMicrotask as tickLater, outside, now } from 'lean:prim'
 
 export const STATUS_CODES = {
@@ -463,6 +463,17 @@ export class ClientRequest extends Writable {
       },
     }
     this._wire = wire
+    // a spawned program that exits closes the connection (its server sees the client go)
+    const release = ownConnection(() => {
+      if (wire.hangup !== undefined) wire.hangup()
+    })
+    for (const k of ['end', 'abort', 'refused']) {
+      const settle = wire[k]
+      wire[k] = (x) => {
+        release()
+        settle(x)
+      }
+    }
     deliver(this._target.port, this._target.hostname, { method: this.method, path: this.path, headers }, this._body, wire)
     return r
   }

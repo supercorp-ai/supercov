@@ -4,6 +4,7 @@ import { deliver, STATUS_CODES } from './http.mjs'
 import { EventEmitter } from './events.mjs'
 import { AbortController } from './abort.mjs'
 import { outside } from 'lean:prim'
+import { ownConnection } from './_network.mjs'
 import { pipeStream, pipeThroughStream } from './web_streams.mjs'
 
 export class Headers {
@@ -409,6 +410,17 @@ function fetchUrl(input, init) {
           reject(fetchFailed(error))
         }
       },
+    }
+    // a spawned program that exits closes the connection (its server sees the client go)
+    const release = ownConnection(() => {
+      if (wire.hangup !== undefined) wire.hangup()
+    })
+    for (const k of ['end', 'abort', 'refused']) {
+      const settle = wire[k]
+      wire[k] = (x) => {
+        release()
+        settle(x)
+      }
     }
     deliver(port, url.hostname, { method, path: url.pathname + url.search, headers }, body, wire)
   })

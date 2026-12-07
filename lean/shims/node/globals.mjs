@@ -36,6 +36,8 @@ export class Process extends EventEmitter {
     this.exit = (code) => exitProcess(self, code)
     // a spawned program's listening servers, closed when it exits
     this._servers = []
+    // its open outgoing connections (`ownConnection`), closed when it exits
+    this._connections = new Set()
     this.versions = { node: '24.0.0' }
     this.version = 'v24.0.0'
     this.arch = 'arm64'

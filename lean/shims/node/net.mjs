@@ -2,7 +2,7 @@
 // pairs of Duplex streams.
 import { EventEmitter } from './events.mjs'
 import { Duplex } from './stream.mjs'
-import { listen, unlisten, lookup, reach, io, refused } from './_network.mjs'
+import { listen, unlisten, lookup, reach, io, refused, ownConnection } from './_network.mjs'
 import { queueMicrotask as tickLater, hold, release, outside } from 'lean:prim'
 import * as model from 'lean:model/net'
 import { networkInterfaces, platform } from './os.mjs'
@@ -29,6 +29,7 @@ export class Socket extends Duplex {
   constructor(options) {
     super(options)
     this.peer = null
+    this._readsAtEof = true
     this.remoteAddress = '127.0.0.1'
     this.remotePort = 50000
     this.remoteFamily = 'IPv4'
@@ -213,6 +214,11 @@ export function connect(...args) {
   const socket = new Socket()
   socket.connecting = true
   socket.remotePort = port
+  const release = ownConnection(() => {
+    const peer = socket.peer
+    if (peer !== null && !peer.destroyed) io(() => peer.push(null))
+  })
+  socket.once('close', release)
   if (callback !== undefined) socket.once('connect', callback)
   io(() => {
     const server = lookup(port)

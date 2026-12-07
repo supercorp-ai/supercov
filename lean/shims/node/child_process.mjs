@@ -521,6 +521,12 @@ export class ChildProcess extends EventEmitter {
     // the process is gone: its servers stop listening
     const proc = this._side === null ? null : this._side.process
     if (proc !== null && proc !== undefined) for (const server of [...proc._servers]) server.close()
+    // and its outgoing connections close, as the OS closes a dead process's sockets
+    if (proc !== null && proc !== undefined && proc._connections !== undefined) {
+      const open = [...proc._connections]
+      proc._connections.clear()
+      for (const close of open) close()
+    }
     io(() => {
       // a program instance's process is gone (once what it wrote is delivered): its timers
       // never fire

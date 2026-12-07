@@ -96,7 +96,8 @@ export class Readable extends EventEmitter {
       const text = this._decode(chunk)
       if (typeof text !== 'string' || text.length > 0) this.emit('data', text)
     }
-    if (this._rbuf.length === 0 && this._rended && !this._endEmitted && this.readableFlowing === true) {
+    // (a net socket ends at EOF with nothing buffered even unread: net calls read(0) there)
+    if (this._rbuf.length === 0 && this._rended && !this._endEmitted && (this.readableFlowing === true || this._readsAtEof === true)) {
       if (this._decoder !== undefined) {
         const rest = this._decoder.end()
         this._decoder = undefined

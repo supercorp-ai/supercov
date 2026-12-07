@@ -33,6 +33,15 @@ export function unlisten(port) {
 // own interface addresses, the run's snapshot of them), or undefined when the server does not
 // listen there. A server on `::` (the default) takes every address, on `0.0.0.0` the IPv4 ones,
 // on one address only that one; `localhost` reaches either loopback, as Node tries both.
+// A spawned program's open outgoing connection: `close` ends it as the OS does when the program
+// exits (its peer sees it go). Returns the release for when it closes on its own.
+export function ownConnection(close) {
+  const proc = process
+  if (proc._child === null || proc._connections === undefined) return () => {}
+  proc._connections.add(close)
+  return () => proc._connections.delete(close)
+}
+
 export function reach(server, host) {
   const unbracket = (h) => (h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h)
   const h = unbracket(String(host)).toLowerCase()
