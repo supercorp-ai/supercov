@@ -2558,12 +2558,24 @@ mod tests {
     /// a source or test path that is not the project's.
     #[test]
     fn preparing_and_reloading_the_frontend_refuse_each_step_that_fails() {
+        // The directories made, each failing at its own path: the generated
+        // directory, the authored copies, the copies' layout, the evidence,
+        // the cache.
+        for (fault, path) in [
+            ("fs.create_dir_all@1", ".supercov/node_modules:"),
+            ("fs.create_dir_all@2", ".authored/src:"),
+            ("fs.create_dir_all@3", ".layout/src:"),
+            ("fs.create_dir_all@5", ".supercov/frontend-evidence:"),
+            ("fs.create_dir_all@6", ".supercov/frontend-cache-artifacts:"),
+        ] {
+            let (source_root, workspace, project) = frontend_fixture();
+            let prepared = crate::fault::during(fault, || prepare_and_reload(&workspace, &project));
+            let error = prepared.expect_err(fault).to_string().replace('\\', "/");
+            assert!(error.contains(path), "{fault}: {error}");
+            let _ = fs::remove_dir_all(source_root);
+            let _ = fs::remove_dir_all(workspace);
+        }
         for fault in [
-            // The generated directory, the authored copies, the cache.
-            "fs.create_dir_all@1",
-            "fs.create_dir_all@2",
-            "fs.create_dir_all@4",
-            "fs.create_dir_all@5",
             // A file restored from the cache: written, the old one removed.
             "fs.write@1",
             "fs.write@3",
