@@ -481,10 +481,12 @@ export class ChildProcess extends EventEmitter {
     // end (/dev/null)
     let stdin
     if (modes[0] === 'inherit') stdin = spawner === null ? process.stdin : spawner.stdin
-    else {
-      stdin = new ChildStdin()
-      if (modes[0] === 'ignore') stdin.push(null)
-    }
+    else if (modes[0] === 'ignore') {
+      // /dev/null: Node reads it as an fs.ReadStream (autoClose false), which ends at once and
+      // never emits 'close' (a pipe's socket closes after its end)
+      stdin = new ChildStdin({ autoDestroy: false })
+      stdin.push(null)
+    } else stdin = new ChildStdin()
     const side = new ChildSide(this, targets, stdin)
     this._side = side
     // a live child keeps its parent running

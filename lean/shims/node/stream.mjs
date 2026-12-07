@@ -29,6 +29,9 @@ export class Readable extends EventEmitter {
     this._readImpl = options !== undefined && options.read !== undefined ? options.read : undefined
     this._destroyImpl = options !== undefined && options.destroy !== undefined ? options.destroy : undefined
     this._objectMode = options !== undefined && (options.objectMode === true || options.readableObjectMode === true)
+    // autoDestroy false: no destroy (and no 'close') after 'end', as an fs.ReadStream with
+    // autoClose false (a process's stdin read from a file or /dev/null)
+    this._autoDestroy = !(options !== undefined && options.autoDestroy === false)
   }
   // Readable.from: an iterable's values as chunks, in object mode (a string or bytes is one
   // chunk). Values are pushed as the iterable gives them, not on demand.
@@ -107,7 +110,7 @@ export class Readable extends EventEmitter {
       this.readableEnded = true
       this.readable = false
       this.emit('end')
-      tickLater(() => {
+      if (this._autoDestroy) tickLater(() => {
         if (!this.destroyed) {
           this.destroyed = true
           this.emit('close')

@@ -54,3 +54,19 @@ test('a shell line expands $NAME and ${NAME} inside double quotes', async () => 
   const r = await report(child)
   assert.deepEqual(r.argv, ['v $HOME', 'x', 'a v $HOME b'])
 })
+
+async function stdinEvents(stdin) {
+  const child = spawn(process.execPath, [join(process.cwd(), 'stdin-peer.mjs')], { stdio: [stdin, 'pipe', 'inherit'] })
+  if (stdin === 'pipe') child.stdin.end()
+  let out = ''
+  child.stdout.setEncoding('utf8').on('data', (c) => {
+    out += c
+  })
+  await once(child, 'close')
+  return JSON.parse(out)
+}
+
+test("an ignored stdin (/dev/null) ends and never closes; a piped stdin closes after its end", async () => {
+  assert.deepEqual(await stdinEvents('ignore'), ['end'])
+  assert.deepEqual(await stdinEvents('pipe'), ['end', 'close'])
+})
