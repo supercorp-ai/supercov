@@ -39,7 +39,7 @@ inputs:
     description: Fail when MC/DC of the whole run is below this percentage.
     default: ''
   part:
-    description: 'This job runs one part of the suite (a shard, or one machine of a matrix): a name for it, unique among the parts, such as `${{ matrix.shard }}`. Its run is uploaded instead of commented on, and `supercorp-ai/supercov/merge@v4` in a later job reports the parts as one. Left out, this job reports its own run.'
+    description: 'This job runs one part of the suite (a shard, or one machine of a matrix): a name for it, unique among the parts, such as `shard-1`. Its run is uploaded instead of commented on, and `supercorp-ai/supercov/merge@v4` in a later job reports the parts as one. Left out, this job reports its own run.'
     default: ''
   version:
     description: The Supercov release to run. Defaults to the one this action was published with.

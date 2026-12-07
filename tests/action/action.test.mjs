@@ -558,3 +558,14 @@ test('setup puts the binary on the path and says which', { skip: !existsSync(bin
   assert.equal(result.path.trim(), dirname(binary));
   assert.match(result.outputs, /^version=\d+\.\d+\.\d+$/m);
 });
+
+test('no action description holds an expression or an unquoted colon the runner would read', () => {
+  for (const file of ['action.yml', 'mutants/action.yml', 'merge/action.yml', 'setup/action.yml']) {
+    for (const line of readFileSync(join(repository, file), 'utf8').split('\n')) {
+      const description = line.match(/^\s+description: (.*)$/)?.[1];
+      if (description === undefined) continue;
+      assert.doesNotMatch(description, /\$\{\{/, `${file}: ${line}`);
+      if (!description.startsWith("'")) assert.doesNotMatch(description, /: /, `${file}: ${line}`);
+    }
+  }
+});

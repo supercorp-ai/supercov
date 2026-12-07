@@ -12,7 +12,7 @@ inputs:
     description: Where to run it, relative to the repository's root.
     default: .
   base:
-    description: The commit or branch the change is compared with; only the mutants on lines changed since are tested. Defaults to the pull request's base; with none, every mutant is tested, as with `scope: all`.
+    description: 'The commit or branch the change is compared with; only the mutants on lines changed since are tested. Defaults to the pull request''s base; with none, every mutant is tested, as with `scope: all`.'
     default: ''
   scope:
     description: '`changed`: only the mutants on lines changed since `base`. `all`: every mutant of every source the tests ran.'
