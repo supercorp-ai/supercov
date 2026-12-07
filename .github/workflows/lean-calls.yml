@@ -1,0 +1,62 @@
+name: Lean theorem calls
+
+# Route 1b of generalising supergateway's instance theorems: the calls each theorem's test makes
+# into src/, with their values (lean/SgTests/capture.py, each test alone under
+# `supercov --capture-values`), for theorems stated over those functions instead of the tests.
+on:
+  push:
+    branches: ["lean/**", "claude/lean-**"]
+    paths:
+      - ".github/workflows/lean-calls.yml"
+      - "lean/SgTests/capture.py"
+
+concurrency:
+  group: lean-calls-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  SUPERGATEWAY_SHA: 0e25afeeefe4000b2ef99a1b7aa38675464091f4
+
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: capture-values
+      - run: cargo build --profile measure -p supercov
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Check out and install supergateway
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$sg"
+          git -C "$sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          printf '.supercov\n' >> "$sg/.git/info/exclude"
+          cd "$sg"
+          for attempt in 1 2 3; do npm ci --no-audit --no-fund && break; sleep 20; done
+          npm run build
+      - name: Capture each theorem's test
+        env:
+          TS_NODE_TRANSPILE_ONLY: "true"
+        run: |
+          python3 lean/SgTests/capture.py "$GITHUB_WORKSPACE/target/measure/supercov" "$RUNNER_TEMP/supergateway" \
+            lean/SgTests/data/routes-0e25afe.jsonl "$RUNNER_TEMP/calls.jsonl"
+          python3 - "$RUNNER_TEMP/calls.jsonl" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import collections, json, sys
+          rs = [json.loads(l) for l in open(sys.argv[1])]
+          print(f"### Calls into src/: {len(rs)} from {len({r['theorem'] for r in rs})} theorems' tests, "
+                f"{len({(r['file'], r['fn']) for r in rs})} functions")
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calls
+          path: ${{ runner.temp }}/calls.jsonl
