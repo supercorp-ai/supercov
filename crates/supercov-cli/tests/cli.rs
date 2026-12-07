@@ -34777,6 +34777,18 @@ test("book", () => {
         assert!(every.contains(kind), "a full run records {kind}");
         assert!(!only.contains(kind), "a lines run records no {kind}");
     }
+    // A run that lists mutants places every probe: decision mutants are
+    // judged by the decisions' values.
+    project
+        .supercov_with(
+            &["--metric", "lines", "--", "node", "--test"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    assert!(
+        records(&project.latest()).contains("\"type\":\"decision\""),
+        "a lines run with mutants records decisions"
+    );
 
     for name in ["cheap", "book"] {
         let reached = |run: &str| {
