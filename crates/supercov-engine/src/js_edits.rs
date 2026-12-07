@@ -308,9 +308,9 @@ impl Edits {
     /// Supercov's statement in pieces, the author's text in it included,
     /// before the author's text that starts at `at`.
     pub(crate) fn statement_pieces(&mut self, at: u32, pieces: Vec<Piece>) {
-        for piece in pieces {
+        pieces.into_iter().for_each(|piece| {
             self.push(at, Group::Statement, piece);
-        }
+        });
     }
 
     /// A statement point's probe before the author's text that starts at
@@ -349,8 +349,9 @@ impl Edits {
 
     /// A piece of `open_expression`'s, in the order recorded: a statement
     /// in a function Supercov runs the expression in.
-    pub(crate) fn open_expression_with(&mut self, at: u32, extent: u32, piece: Piece) {
-        self.push(at, Group::OpenExpression, piece).extent = extent;
+    pub(crate) fn open_expression_with(&mut self, at: u32, extent: u32, statement: String) {
+        self.push(at, Group::OpenExpression, Piece::Statement(statement))
+            .extent = extent;
     }
 
     /// The closing counterpart of `open_expression`, after the author's
@@ -370,8 +371,9 @@ impl Edits {
 
     /// Supercov's piece right after its `open_statement` text of the same
     /// statement, before what a later transformer opens there.
-    pub(crate) fn open_statement_with(&mut self, at: u32, extent: u32, piece: Piece) {
-        self.push(at, Group::OpenStatement, piece).extent = extent;
+    pub(crate) fn open_statement_with(&mut self, at: u32, extent: u32, statement: String) {
+        self.push(at, Group::OpenStatement, Piece::Statement(statement))
+            .extent = extent;
     }
 
     /// The closing of `open_statement`'s block, after the author's
@@ -437,7 +439,8 @@ impl Edits {
     /// Supercov's text after the author's text from `start` to `end`,
     /// closing the latest `open` at `start` that nothing closed yet.
     pub(crate) fn close(&mut self, start: u32, end: u32, text: &str) {
-        let (open, close) = self.sides();
+        // Only `open` leaves its extent open.
+        let (_, close) = self.sides();
         // A wrapper, its opening and closing paired as `wrap`'s.
         let pair = Some((self.stage, self.pairs));
         self.pairs += 1;
@@ -445,7 +448,7 @@ impl Edits {
             .items
             .iter_mut()
             .rev()
-            .find(|edit| edit.at == start && edit.group == open && edit.extent == u32::MAX)
+            .find(|edit| edit.at == start && edit.extent == u32::MAX)
         {
             opened.extent = end;
             opened.pair = pair;
@@ -525,34 +528,49 @@ impl EditList {
             .iter()
             .enumerate()
             .filter(|(_, edit)| edit.group == Group::OpenExpression && edit.pair.is_some())
-            .map(|(index, edit)| (edit.at, edit.extent, edit.stage, edit.sequence, index))
+            .map(|(index, edit)| {
+                (
+                    edit.at,
+                    edit.extent,
+                    edit.stage,
+                    edit.sequence,
+                    index,
+                    edit.slot,
+                )
+            })
             .collect::<Vec<_>>();
         opens.sort_unstable();
         let mut moved = rustc_hash::FxHashMap::default();
-        for run in opens.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            for (position, &(.., index)) in run.iter().enumerate() {
-                if !self.items[index].slot {
-                    continue;
-                }
+        // Every run of openings at one place and extent, and in each the
+        // slots (there is one, as an edit with a slot is an opening).
+        opens
+            .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
+            .flat_map(|run| {
+                run.iter()
+                    .enumerate()
+                    .map(move |(position, open)| (run, position, open))
+            })
+            .filter(|(.., open)| open.5)
+            .for_each(|(run, position, &(.., index, _))| {
                 let stage = self.items[index].stage;
                 let outer = run[..position]
                     .iter()
-                    .filter(|(.., earlier)| self.items[*earlier].stage < stage)
-                    .map(|(.., earlier)| self.items[*earlier].rank)
+                    .filter(|(.., earlier, _)| self.items[*earlier].stage < stage)
+                    .map(|(.., earlier, _)| self.items[*earlier].rank)
                     .min();
                 if let Some(rank) = outer {
                     self.items[index].rank = rank - 1;
                     moved.insert(self.items[index].pair, rank - 1);
                 }
-            }
-        }
-        for edit in &mut self.items {
-            if edit.group == Group::CloseExpression
-                && let Some(rank) = moved.get(&edit.pair)
-            {
-                edit.rank = *rank;
-            }
-        }
+            });
+        self.items
+            .iter_mut()
+            .filter(|edit| edit.group == Group::CloseExpression)
+            .for_each(|edit| {
+                if let Some(rank) = moved.get(&edit.pair) {
+                    edit.rank = *rank;
+                }
+            });
     }
 
     /// The program's text between `start` and `end` with the edits laid in,
@@ -648,27 +666,27 @@ impl Edits {
     }
 
     /// The items, from the `,` between the first and the second on, and
-    /// the `...` of a spread; where the first starts and the last ends.
-    fn items(&mut self, items: impl Iterator<Item = (Span, Option<Span>)>) -> Option<(u32, u32)> {
-        let mut range: Option<(u32, u32)> = None;
+    /// the `...` of a spread; where the first starts and the last ends. A
+    /// list is reprinted for an item of the author's in it.
+    fn items(&mut self, items: impl Iterator<Item = (Span, Option<Span>)>) -> (u32, u32) {
         // An item of Supercov's (the optional call's spread first among a
         // call's arguments) is laid out by its own transformer's edits.
-        for (item, spread) in items.filter(|(item, _)| !is_supercovs(*item)) {
-            if let Some((_, end)) = range {
-                self.replace(end, item.start, ",");
-            }
-            if let Some(argument) = spread {
-                self.replace(item.start, argument.start, "...");
-            }
-            range = Some((range.map_or(item.start, |(start, _)| start), item.end));
-        }
-        range
+        items
+            .filter(|(item, _)| !is_supercovs(*item))
+            .fold(None, |range: Option<(u32, u32)>, (item, spread)| {
+                if let Some((_, end)) = range {
+                    self.replace(end, item.start, ",");
+                }
+                if let Some(argument) = spread {
+                    self.replace(item.start, argument.start, "...");
+                }
+                Some((range.map_or(item.start, |(start, _)| start), item.end))
+            })
+            .expect("a reprinted list holds an item of the author's")
     }
 
     pub(crate) fn reprint_call(&mut self, call: &CallExpression<'_>, source: &str) {
-        let Some((first, last)) = self.items(call.arguments.iter().map(argument_spans)) else {
-            return;
-        };
+        let (first, last) = self.items(call.arguments.iter().map(argument_spans));
         // A callee of Supercov's (the optional call's sequence around the
         // author's) is parenthesized by its own transformer's edits.
         let callee = match crate::js_instrumenter::authored_span(&call.callee) {
@@ -695,13 +713,10 @@ impl Edits {
                 if first > after {
                     self.replace(after, first, "");
                 }
-                let end = call.span.end;
-                if source.as_bytes().get(end as usize - 1) == Some(&b')') {
-                    if end - 1 > last {
-                        self.replace(last, end - 1, "");
-                    }
-                } else {
-                    self.replace(last, end, ")");
+                // The call's own `)` ends it.
+                let close = call.span.end - 1;
+                if close > last {
+                    self.replace(last, close, "");
                 }
             }
             None => {
@@ -716,9 +731,7 @@ impl Edits {
     }
 
     pub(crate) fn reprint_new(&mut self, new: &NewExpression<'_>) {
-        let Some((first, last)) = self.items(new.arguments.iter().map(argument_spans)) else {
-            return;
-        };
+        let (first, last) = self.items(new.arguments.iter().map(argument_spans));
         // Only a call's arguments take an item of Supercov's (the optional
         // call's spread) and its callee a wrapper: a `new`'s are the author's.
         let callee = new.callee.span();
@@ -731,9 +744,13 @@ impl Edits {
     pub(crate) fn reprint_array(&mut self, array: &ArrayExpression<'_>) {
         let count = array.elements.len();
         let mut previous: Option<(usize, u32)> = None;
-        for (index, element) in array.elements.iter().enumerate() {
+        let items = array
+            .elements
+            .iter()
+            .enumerate()
+            .filter(|(_, element)| !matches!(element, ArrayExpressionElement::Elision(_)));
+        items.for_each(|(index, element)| {
             let (span, spread) = match element {
-                ArrayExpressionElement::Elision(_) => continue,
                 ArrayExpressionElement::SpreadElement(spread) => {
                     (spread.span, Some(spread.argument.span()))
                 }
@@ -752,11 +769,10 @@ impl Edits {
                 self.replace(span.start, argument.start, "...");
             }
             previous = Some((index, span.end));
-        }
-        if let Some((last, end)) = previous {
-            let trailing = count - 1 - last + usize::from(last + 1 < count);
-            self.replace(end, array.span.end, &format!("{}]", ",".repeat(trailing)));
-        }
+        });
+        let (last, end) = previous.expect("a reprinted array holds an item of the author's");
+        let trailing = count - 1 - last + usize::from(last + 1 < count);
+        self.replace(end, array.span.end, &format!("{}]", ",".repeat(trailing)));
     }
 }
 
@@ -804,13 +820,11 @@ fn authored_bounds(statement: &Statement<'_>) -> Option<(u32, u32)> {
     let Statement::BlockStatement(block) = statement else {
         return None;
     };
-    let first = block.body.iter().find_map(authored_bounds)?;
-    let last = block
-        .body
-        .iter()
-        .rev()
-        .find_map(authored_bounds)
-        .unwrap_or(first);
+    let mut authors = block.body.iter().filter_map(authored_bounds);
+    let first = authors
+        .next()
+        .expect("a block of Supercov's holds the author's statements");
+    let last = authors.next_back().unwrap_or(first);
     Some((first.0, last.1))
 }
 
@@ -884,14 +898,7 @@ pub(crate) fn lay_out(
     for statement in body.iter().take(plan.header) {
         // Before every opening at the author's first statement, a switch
         // around that statement included.
-        header.open_statement_with(
-            top,
-            u32::MAX,
-            Piece::Statement(
-                crate::js_copy::print_statement(statement)
-                    .expect("the printer knows the runtime's bindings"),
-            ),
-        );
+        header.open_statement_with(top, u32::MAX, crate::js_copy::print_statement(statement));
     }
     if plan.trailer {
         let last = body
@@ -909,10 +916,7 @@ pub(crate) fn lay_out(
         // After the author's last text, comments included; `finish` starts
         // it on a line of its own after a line comment that ends the file.
         let mut trailer = Edits::new(Stage::Trailer);
-        trailer.statement(
-            program.span.end,
-            crate::js_copy::print_statement(last).expect("the printer knows the trailer's call"),
-        );
+        trailer.statement(program.span.end, crate::js_copy::print_statement(last));
         plan.list.add(trailer);
     }
     plan.list.add(header);
@@ -1051,6 +1055,34 @@ mod replace_tests {
         let mut list = EditList::default();
         list.add(overlapping);
         assert!(list.lay_out(0, 6, &[]).is_err());
+    }
+
+    /// A name given after the walk reaches Supercov's text, never the
+    /// author's text a statement of Supercov's holds.
+    #[test]
+    fn a_rewrite_renames_only_supercovs_text() {
+        let mut edits = Edits::new(Stage::ValueRead);
+        edits.statement_pieces(
+            4,
+            vec![
+                Piece::Inserted("NAME(".into()),
+                Piece::Source(0, 4),
+                Piece::Statement(");".into()),
+            ],
+        );
+        edits.rewrite(|text| *text = text.replace("NAME", "__scV2"));
+        let mut list = EditList::default();
+        list.add(edits);
+        assert_eq!(
+            list.lay_out(0, 6, &[]).unwrap(),
+            vec![
+                Piece::Source(0, 4),
+                Piece::Inserted("__scV2(".into()),
+                Piece::Source(0, 4),
+                Piece::Statement(");".into()),
+                Piece::Source(4, 6),
+            ]
+        );
     }
 }
 

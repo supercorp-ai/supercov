@@ -714,11 +714,7 @@ impl<'a> VisitMut<'a> for ResumeTransformer<'a, '_> {
         self.loops.open_statement_with(
             body.start,
             body.end,
-            crate::js_copy::Piece::Statement(format!(
-                "{}({});",
-                (self.mark)("resumeV2"),
-                self.file
-            )),
+            format!("{}({});", (self.mark)("resumeV2"), self.file),
         );
         self.loops.close_statement(body.end, body.start, "}");
         let mark = self
