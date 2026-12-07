@@ -67,6 +67,7 @@ jobs:
         run: |
           Tests/deep.sh
           lake env lean Tests/DeepWsProof.lean
+          lake env lean Tests/DeepRelayProof.lean
       - name: Regular expressions against Node
         working-directory: lean/RegexTests
         run: lake build && node run.mjs --fuzz 3000
