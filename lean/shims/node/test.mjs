@@ -407,6 +407,14 @@ test.beforeEach = beforeEach
 test.afterEach = afterEach
 test.mock = mock
 
+// The top-level tests a backtest reruns (`__testNames()`: their names, one per line), as Node's
+// --test-name-pattern selects them; all when unset. `__reachStart` and `__reachEnd` record the
+// translated functions each top-level test reaches (for selecting tests by what changed); both do
+// nothing to the run.
+const testNames = __testNames()
+const selectedNames = typeof testNames === 'string' ? new Set(testNames.split('\n')) : null
+const selected = (name) => selectedNames === null || selectedNames.has(name)
+
 // A scope's items in order, including those registered while it runs. `fileDone`: the top
 // scope of a file that awaits at its top level, whose later tests run once its code finished.
 async function runScope(s, depth, outerHooks, fileDone) {
@@ -419,10 +427,17 @@ async function runScope(s, depth, outerHooks, fileDone) {
     for (; i < s.items.length; i++) {
       const t = s.items[i]
       if (t.hook) await t.fn()
+      else if (depth === 0 && !selected(t.name)) continue
       else if (t.suite !== undefined) {
         if (t.options.skip || t.options.todo) continue
+        if (depth === 0) __reachStart()
         await runScope(t.suite, depth + 1, hooks)
-      } else await runTest(t, null, depth, hooks)
+        if (depth === 0) __reachEnd(t.name)
+      } else {
+        if (depth === 0) __reachStart()
+        await runTest(t, null, depth, hooks)
+        if (depth === 0) __reachEnd(t.name)
+      }
     }
   }
   await runItems()

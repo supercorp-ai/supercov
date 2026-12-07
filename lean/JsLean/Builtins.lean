@@ -1,3 +1,4 @@
+import Std.Data.HashSet
 import JsLean.AsyncGen
 /-!
 # Built-in methods and calls
@@ -315,6 +316,72 @@ part of any run's meaning, which sees 0. `seed` keeps the call from being hoiste
 @[implemented_by wallMsImpl]
 def wallMs (_seed : Nat) : Nat := 0
 
+/-! ### Backtest instrumentation (`JSLEAN_REACH`, `TEST_NAMES_FILE`)
+
+What each top-level test reaches — the translated functions called (instance-0 ids) and the
+modules whose top-level code ran — so a backtest can select the tests a change can affect; and
+the tests a run is limited to. Neither is part of any run's meaning: to it each hook is a no-op. -/
+
+initialize reachOn : Bool ← return (← IO.getEnv "JSLEAN_REACH").isSome
+initialize reachFns : IO.Ref (Std.HashSet Nat) ← IO.mkRef {}
+initialize reachInits : IO.Ref (Std.HashSet String) ← IO.mkRef {}
+/-- What the file reached before its first test (its modules' top-level code, `before` hooks):
+part of every test's reach. -/
+initialize reachBase : IO.Ref (Option (Std.HashSet Nat × Std.HashSet String)) ← IO.mkRef none
+
+@[noinline] unsafe def reachFnImpl (g : Nat) : JS Unit := do
+  let n := unsafeBaseIO do
+    let s ← reachFns.swap {}
+    reachFns.set (s.insert g)
+    return if g == 0x1000000000000000000 then 1 else 0
+  if n == 1 then throw .fuel
+
+@[noinline] unsafe def reachInitImpl (path : String) : JS Unit := do
+  let n := unsafeBaseIO do
+    let s ← reachInits.swap {}
+    reachInits.set (s.insert path)
+    return if path.length == 0x1000000000000000000 then 1 else 0
+  if n == 1 then throw .fuel
+
+@[implemented_by reachFnImpl] def reachFn (_g : Nat) : JS Unit := pure ()
+@[implemented_by reachInitImpl] def reachInit (_path : String) : JS Unit := pure ()
+
+/-- A top-level test starts: the first time, what was reached so far becomes the file's part. -/
+@[noinline] unsafe def reachStartImpl (seed : Nat) : Nat := unsafeBaseIO do
+  if reachOn && (← reachBase.get).isNone then
+    reachBase.set (some (← reachFns.swap {}, ← reachInits.swap {}))
+  return if seed == 0x1000000000000000000 then 1 else 0
+
+/-- A top-level test ended: its reach (the file's part with its own) is appended to the file
+`JSLEAN_REACH` names, as one JSON line. -/
+@[noinline] unsafe def reachEndImpl (name : String) (seed : Nat) : Nat := unsafeBaseIO do
+  let some path ← IO.getEnv "JSLEAN_REACH" | return 0
+  let (bf, bi) := (← reachBase.get).getD ({}, {})
+  let fns := (← reachFns.swap {}).fold (fun a g => a.insert g) bf
+  let inits := (← reachInits.swap {}).fold (fun a p => a.insert p) bi
+  let q (t : String) : String := "\"" ++ (t.foldl (fun a c =>
+    if c == '"' then a ++ "\\\"" else if c == '\\' then a ++ "\\\\"
+    else if c.toNat < 32 then a ++ "\\u00" ++ (if c.toNat < 16 then "0" else "") ++ (Nat.toDigits 16 c.toNat).asString
+    else a.push c) "") ++ "\""
+  let nums := ",".intercalate ((fns.toArray.qsort (· < ·)).toList.map toString)
+  let strs := ",".intercalate ((inits.toArray.qsort (· < ·)).toList.map q)
+  let line := s!"\{\"test\":{q name},\"fns\":[{nums}],\"inits\":[{strs}]}"
+  let _ ← (do
+    let h ← IO.FS.Handle.mk path .append
+    h.putStrLn line : IO Unit).toBaseIO
+  return if seed == 0x1000000000000000000 then 1 else 0
+
+/-- The tests a run is limited to: the file `TEST_NAMES_FILE` names (one name per line). -/
+@[noinline] unsafe def testNamesImpl (seed : Nat) : Option String := unsafeBaseIO do
+  let some path ← IO.getEnv "TEST_NAMES_FILE" | return none
+  match ← (IO.FS.readFile path).toBaseIO with
+  | .ok t => return some (if seed == 0x1000000000000000000 then "" else t)
+  | .error _ => return none
+
+@[implemented_by reachStartImpl] def reachStart (_seed : Nat) : Nat := 0
+@[implemented_by reachEndImpl] def reachEnd (_name : String) (_seed : Nat) : Nat := 0
+@[implemented_by testNamesImpl] def testNames (_seed : Nat) : Option String := none
+
 /-- Call a closure, an import, or a built-in that calls no user code. -/
 def callVal0 (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   match f with
@@ -345,6 +412,13 @@ def callVal0 (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
       -- code points to UTF-16: one unit below 0x10000, else a surrogate pair; anything but an
       -- integer in [0, 0x10FFFF] is a RangeError naming it (as a number)
       if name == "global:__wallMs" then return .num (Float.ofNat (wallMs (← get).steps))
+      if name == "global:__reachStart" then return .num (Float.ofNat (reachStart (← get).steps))
+      if name == "global:__reachEnd" then
+        return .num (Float.ofNat (reachEnd (← toStr (arg args 0)).toString (← get).steps))
+      if name == "global:__testNames" then
+        return match testNames (← get).steps with
+          | some t => .str (Str.ofString t)
+          | none => .undef
       if name == "global:String.fromCodePoint" then
         let mut out : Str := #[]
         for x in args do

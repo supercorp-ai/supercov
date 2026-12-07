@@ -72,7 +72,8 @@ def runModuleDef (L : Loaded) (fuel : Nat) (pd : Dispatch) (v : Nat) (sel : Modu
 def instantiateOneD (L : Loaded) (fuel : Nat) (pd : Dispatch) (v : Nat) : JS Unit :=
   L.runModuleDef fuel pd v (·.instantiate)
 
-def runBodyD (L : Loaded) (fuel : Nat) (pd : Dispatch) (v : Nat) : JS Unit :=
+def runBodyD (L : Loaded) (fuel : Nat) (pd : Dispatch) (v : Nat) : JS Unit := do
+  if reachOn then reachInit ((L.prog.paths[v % L.prog.moduleCount]?).getD "?")
   L.runModuleDef fuel pd v (·.body)
 
 /-- Start a fresh instance of the program at the module `args[0]` names (`Program.spawnD`). -/
@@ -164,6 +165,7 @@ def progDispatch (L : Loaded) (efuel : Nat) : Nat → Dispatch
     let g := gfid % L.prog.progSize
     modify fun h => { h with running := gfid }
     if profOn then profEnter g
+    if reachOn then reachFn g
     let r ← tryCatch (withCallDepth do
       match L.owner g with
       | none => unsup "untranslated function"

@@ -17,8 +17,20 @@ nodeflags=${NODE_FLAGS:-}
 # IR_ONLY=<file>: translate (with each module's IR) only, appending what it cost to <file> (no Node
 # or Lean run).
 ir_only=${IR_ONLY:-}
-[ -z "$ir_only" ] && (cd "$root" && node $nodeflags --experimental-test-module-mocks --test --test-concurrency=1 --test-reporter="$here/reporter.mjs" "$test") > "$work/node.jsonl" 2> "$work/node.err"
+# TEST_NAMES_FILE (one top-level test name per line): only those tests run, in Node (as a name
+# pattern) and in Lean (the test shim reads the file).
+namepat=()
+if [ -n "${TEST_NAMES_FILE:-}" ]; then
+  namepat=("--test-name-pattern=$(python3 -c 'import re,sys; print("^(?:" + "|".join(re.escape(l) for l in open(sys.argv[1]).read().split("\n") if l) + ")$")' "$TEST_NAMES_FILE")")
+fi
+[ -z "$ir_only" ] && (cd "$root" && node $nodeflags --experimental-test-module-mocks --test --test-concurrency=1 ${namepat[@]+"${namepat[@]}"} --test-reporter="$here/reporter.mjs" "$test") > "$work/node.jsonl" 2> "$work/node.err"
 t1=$(python3 -c "import time; print(int(time.time()*1000))")
+# NODE_ONLY=1: the Node run alone (its time and the work dir's node.jsonl).
+if [ -n "${NODE_ONLY:-}" ]; then
+  echo "{\"file\": \"$test\", \"node_ms\": $(( t1 - t0 ))}"
+  [ -n "$keep" ] && echo "work: $work"
+  exit 0
+fi
 mkdir -p "$work/src"
 targs=()
 while IFS= read -r line; do targs+=("$line"); done < <(python3 "$here/prepare.py" "$root" "$test" "$work/src" "$lean_dir/shims")
@@ -38,6 +50,7 @@ sed -e "s#GLOBALS#__shims/node/globals.mjs#; s#TESTSHIM#__shims/node/test.mjs#g;
 t2=$(python3 -c "import time; print(int(time.time()*1000))")
 if [ -n "$ir_only" ]; then
   python3 "$here/ir_cost.py" "$test" "$work/gen/Generated" "$work/translate.jsonl" "$(( tt1 - tt0 ))" >> "$ir_only"
+  [ -n "$keep" ] && echo "work: $work"
   exit 0
 fi
 native=()

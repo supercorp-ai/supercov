@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       backtest:
-        description: "Then the history backtest: each later supergateway commit's affected tests, Lean against Node"
+        description: "Also the history backtest: per later supergateway commit, Node full, Node on reach-selected tests, Lean on those"
         type: boolean
         default: false
   push:
@@ -175,14 +175,13 @@ jobs:
           path: ${{ runner.temp }}/report.json
 
   # The history backtest (dispatch with backtest=true): supergateway's first-parent commits after
-  # the pinned one that change src/, each as a CI run would see it. The tests whose Lean run reaches
-  # a changed file run in Node and in Lean at that commit; the covered set is the tests that agreed
-  # in this run's report. Every shard takes every commit and a twelfth of its affected files.
+  # the pinned one that change src/. Per commit: Node on the full suite; Node on the tests whose
+  # reach (recorded by their Lean run at the parent) changed; Lean on those tests; and the tests
+  # that selection skips but fail. Every shard takes every commit and a twelfth of the test files.
   backtest:
-    needs: [report]
-    if: ${{ always() && inputs.backtest }}
+    if: ${{ inputs.backtest }}
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
@@ -211,17 +210,13 @@ jobs:
         run: |
           cargo build -p supercov-lean
           cd lean && lake build JsLean JsLean:shared
-      - uses: actions/download-artifact@v4
-        with:
-          name: testruns-report
-          path: ${{ runner.temp }}/baseline
       - name: supergateway with its history
         run: git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
       - name: This shard's files at each commit
         working-directory: lean
         run: |
-          python3 TestRuns/backtest.py "$RUNNER_TEMP/sg" "$RUNNER_TEMP/baseline/report.json" \
-            "$RUNNER_TEMP/backtest-${{ matrix.shard }}.jsonl" --shard ${{ matrix.shard }} --shards 12
+          python3 TestRuns/backtest.py "$RUNNER_TEMP/sg" "$RUNNER_TEMP/backtest-${{ matrix.shard }}.jsonl" \
+            --shard ${{ matrix.shard }} --shards 12
       - uses: actions/upload-artifact@v4
         if: always()
         with:
