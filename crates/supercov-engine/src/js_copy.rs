@@ -96,7 +96,8 @@ pub(crate) fn print_any_statement(statement: &Statement<'_>) -> String {
 }
 
 /// A list item's range with the comma that separates it from the next
-/// item (and the space after that comma), or from the item before it.
+/// item (and the space after that comma), or from the item before it: an
+/// item of a list that keeps another has one of the two.
 pub(crate) fn with_separator(source: &str, start: u32, end: u32) -> (u32, u32) {
     let bytes = source.as_bytes();
     let mut after = end as usize;
@@ -111,13 +112,10 @@ pub(crate) fn with_separator(source: &str, start: u32, end: u32) -> (u32, u32) {
         return (start, through as u32);
     }
     let mut before = start as usize;
-    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+    while bytes[before - 1].is_ascii_whitespace() {
         before -= 1;
     }
-    if before > 0 && bytes[before - 1] == b',' {
-        return (before as u32 - 1, end);
-    }
-    (start, end)
+    (before as u32 - 1, end)
 }
 
 /// A call's type arguments, as the minifying code generator prints them.
@@ -213,14 +211,10 @@ pub(crate) fn finish(
     source: &str,
     program: &Program<'_>,
 ) -> Copied {
-    let mut pieces = Vec::new();
-    // Before the program's own span: nothing; after it: trailing trivia.
-    if span.start > 0 {
-        pieces.push(Piece::Source(0, span.start));
-    }
-    // Once over the whole program: a space Supercov's text needs beside the
-    // author's is the same wherever the two meet.
-    pieces.extend(separate_tokens(source, emitted));
+    // The program's span is the whole source (the parser's). Once over the
+    // whole program: a space Supercov's text needs beside the author's is the
+    // same wherever the two meet.
+    let mut pieces = separate_tokens(source, emitted);
     // A line comment that ends the program, with no line break after it,
     // would take in Supercov's text after it (`// end __scF7.loaded();`):
     // that text begins a line of its own. The comment is the author's last
@@ -237,9 +231,6 @@ pub(crate) fn finish(
     {
         pieces.insert(after_authors, Piece::Inserted("\n".into()));
     }
-    if (span.end as usize) < source.len() {
-        pieces.push(Piece::Source(span.end, source.len() as u32));
-    }
     let mut pieces = off_the_line_start(merge(pieces), source, program);
     // A statement of Supercov's that would begin a line begins one column in:
     // the space before it carries the mapping a tool needs to tell where it
@@ -247,11 +238,8 @@ pub(crate) fn finish(
     let mut line_start = true;
     for piece in &mut pieces {
         match piece {
-            Piece::Source(start, end) => {
-                if start < end {
-                    line_start = source[..*end as usize].ends_with('\n');
-                }
-            }
+            // The author's pieces are never empty (`EditList::lay_out`).
+            Piece::Source(_, end) => line_start = source[..*end as usize].ends_with('\n'),
             Piece::Inserted(text) => {
                 if text.contains('{') {
                     *text = spaced_blocks(text);

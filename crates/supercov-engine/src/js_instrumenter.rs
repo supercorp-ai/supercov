@@ -10987,13 +10987,18 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
         // statement's place below, the others' names with it.
         let untouched_empty = untouched.is_empty();
         if !untouched_empty {
+            // Each handler with its `,`; a last one after another handler
+            // takes none, the one before it having taken the `,` between.
+            let mut removed = 0;
             for (_, specifier) in &handlers {
                 let (start, end) = crate::js_copy::with_separator(
                     self.source,
                     specifier.span.start,
                     specifier.span.end,
                 );
+                let start = start.max(removed);
                 self.edits.replace(start, end, "");
+                removed = end;
             }
         }
         if !untouched.is_empty() {
@@ -15258,6 +15263,24 @@ pub(crate) mod tests {
             (
                 "src/t7.mjs",
                 "export const o = { m: (a) => a ? 1 : 2, n() { return (a) => a || 1 } }\nexport default (a) => a < 1 ? 'x' : 'y'\n",
+            ),
+            ("src/empty.mjs", ""),
+            ("src/directive.js", "'use strict'\n// only a comment\n"),
+            (
+                "src/declared.ts",
+                "declare function f(): void\nexport type T = 1\n",
+            ),
+            (
+                "app/api/m1/route.ts",
+                "export { helper, GET } from './h'\nexport const PUT = async () => new Response('x')\n",
+            ),
+            (
+                "app/api/m2/route.ts",
+                "export {helper,GET} from './h'\nexport {GET as POST,other} from './h'\nexport const PUT = async () => new Response('x')\n",
+            ),
+            (
+                "app/api/m3/route.ts",
+                "export { GET , helper } from './h'\nexport { helper as h2, GET as HEAD, POST } from './h'\nexport { PATCH, DELETE, a } from './h'\nexport const PUT = async () => new Response('x')\n",
             ),
         ];
         let modes: [(&str, Option<bool>, Option<bool>); 3] = [
