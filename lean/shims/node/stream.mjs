@@ -2,6 +2,7 @@
 // Node's event order (data, end, finish, close) on the event loop. Object mode is not modelled.
 import { EventEmitter } from './events.mjs'
 import { queueMicrotask as tickLater } from 'lean:prim'
+import { StringDecoder } from './string_decoder.mjs'
 
 function decode(chunk, encoding) {
   if (encoding === null || typeof chunk === 'string') return chunk
@@ -76,9 +77,20 @@ export class Readable extends EventEmitter {
     if (this.destroyed) return
     while (this.readableFlowing === true && this._rbuf.length > 0) {
       const chunk = this._rbuf.shift()
-      this.emit('data', this._objectMode ? chunk : decode(chunk, this._rencoding))
+      if (this._objectMode) {
+        this.emit('data', chunk)
+        continue
+      }
+      // (a character split across chunks waits for its last byte, as Node's decoder holds it)
+      const text = this._decode(chunk)
+      if (typeof text !== 'string' || text.length > 0) this.emit('data', text)
     }
     if (this._rbuf.length === 0 && this._rended && !this._endEmitted && this.readableFlowing === true) {
+      if (this._decoder !== undefined) {
+        const rest = this._decoder.end()
+        this._decoder = undefined
+        if (rest.length > 0) this.emit('data', rest)
+      }
       this._endEmitted = true
       this.readableEnded = true
       this.readable = false
@@ -122,6 +134,14 @@ export class Readable extends EventEmitter {
     this._rencoding = encoding === undefined ? 'utf8' : encoding
     return this
   }
+  _decode(chunk) {
+    const e = this._rencoding
+    if (typeof chunk !== 'string' && (e === 'utf8' || e === 'utf-8')) {
+      if (this._decoder === undefined) this._decoder = new StringDecoder('utf8')
+      return this._decoder.write(chunk)
+    }
+    return decode(chunk, e)
+  }
   read() {
     if (this._rbuf.length === 0) {
       if (this._rended && !this._endEmitted) {
@@ -133,7 +153,7 @@ export class Readable extends EventEmitter {
     const chunks = this._rbuf
     this._rbuf = []
     if (this._objectMode) return chunks[0]
-    if (this._rencoding !== null) return chunks.map((c) => decode(c, this._rencoding)).join('')
+    if (this._rencoding !== null) return chunks.map((c) => this._decode(c)).join('')
     return Buffer.concat(chunks)
   }
   // `for await (const chunk of stream)`: the chunks as they flow, done at 'end'; an 'error'

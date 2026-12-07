@@ -272,6 +272,11 @@ structure Heap where
   /-- Spawned program instances a live handle keeps running (one entry per listening server):
   their unreferenced timers still fire, as a child process's do while its server listens. -/
   held : Array Nat := #[]
+  /-- Program instances with a suspended `await` (one entry per parked continuation): a spawned
+  program waiting on a promise is not idle. -/
+  waiting : Array Nat := #[]
+  /-- Spawned program instances that exit once idle, with the function that exits each. -/
+  exiters : Array (Nat × Val) := #[]
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/

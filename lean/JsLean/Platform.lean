@@ -429,10 +429,17 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     newArray h.uncaught
   -- A handle that keeps the running program instance alive (a child's listening server):
   -- `hold()` returns its token, `release(token)` lets it go.
+  -- a live handle of the running instance, or of instance `a0`
   | "lean:prim#hold" => some do
     let h ← get
-    set { h with held := h.held.push h.inst }
-    return .num h.inst.toFloat
+    let i := match a0 with | .num f => f.toUInt64.toNat | _ => h.inst
+    set { h with held := h.held.push i }
+    return .num i.toFloat
+  -- `fn` exits spawned instance `a0` once it is idle (`Loop.idleExits`)
+  | "lean:prim#exitWhenIdle" => some do
+    let i := (← toNum a0).toUInt64.toNat
+    modify fun h => { h with exiters := h.exiters.push (i, arg args 1) }
+    return .undef
   | "lean:prim#release" => some do
     let i := (← toNum a0).toUInt64.toNat
     modify fun h => { h with held := h.held.erase i }

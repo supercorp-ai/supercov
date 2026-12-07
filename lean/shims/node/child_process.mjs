@@ -8,7 +8,14 @@
 import { EventEmitter } from './events.mjs'
 import { Readable, Writable } from './stream.mjs'
 import { io } from './_network.mjs'
-import { queueMicrotask as tickLater, outside, spawn as spawnProgram } from 'lean:prim'
+import {
+  queueMicrotask as tickLater,
+  outside,
+  spawn as spawnProgram,
+  hold,
+  release,
+  exitWhenIdle,
+} from 'lean:prim'
 import { Process } from './globals.mjs'
 
 let nextPid = 40000
@@ -152,15 +159,46 @@ function nodeScript(file, args, cwd) {
   return path === undefined ? undefined : { path, argv: ['node', abs, ...args.slice(i + 1)] }
 }
 
+// A shell line's words: blanks split them, single and double quotes group them. `undefined` for
+// anything else a shell would interpret (`$`, backquotes, backslashes, pipes, redirections,
+// globs, unbalanced quotes).
+function shellWords(line) {
+  const words = []
+  let word = null
+  let i = 0
+  while (i < line.length) {
+    const c = line[i]
+    if (c === ' ' || c === '\t' || c === '\n') {
+      if (word !== null) words.push(word)
+      word = null
+      i++
+    } else if (c === "'" || c === '"') {
+      const end = line.indexOf(c, i + 1)
+      if (end === -1) return undefined
+      const quoted = line.slice(i + 1, end)
+      if (c === '"' && /[$`\\]/.test(quoted)) return undefined
+      word = (word === null ? '' : word) + quoted
+      i = end + 1
+    } else if (/[|&;<>()$`\\*?{}~]/.test(c)) {
+      return undefined
+    } else {
+      word = (word === null ? '' : word) + c
+      i++
+    }
+  }
+  if (word !== null) words.push(word)
+  return words
+}
+
 // `sh -c '[exec] node <script> [args]'` (a `shell: true` spawn of a node command): the script's
-// instance, as `nodeScript`. A line with anything a shell would interpret (quotes, `$`, pipes,
-// redirections, globs) is not such a command.
+// instance, as `nodeScript`. A line with anything else a shell would interpret is not such a
+// command.
 function shellScript(file, args, cwd) {
   if (!/(^|\/)(ba|z|da)?sh$/.test(file) || args.length !== 2 || args[0] !== '-c') return undefined
-  let line = args[1].trim()
-  if (/[|&;<>()$`\\"'*?{}~]/.test(line)) return undefined
-  if (line.startsWith('exec ')) line = line.slice(5).trim()
-  const words = line.split(/\s+/)
+  let words = shellWords(args[1])
+  if (words === undefined || words.length === 0) return undefined
+  if (words[0] === 'exec') words = words.slice(1)
+  if (words.length === 0) return undefined
   return nodeScript(words[0], words.slice(1), cwd)
 }
 
@@ -173,7 +211,34 @@ function programInstance(script) {
       else side.parent._exited(null, sig)
     }
     side.process = new Process(side)
-    spawnProgram(script.path, side.process)
+    const inst = spawnProgram(script.path, side.process)
+    // a program with nothing left to do exits, as Node's process does when its loop is empty
+    exitWhenIdle(inst, () => {
+      if (!side.parent._done) side.process.exit()
+    })
+  }
+}
+
+// A child's stdin: while it is read and has not ended, it keeps the child running.
+class ChildStdin extends Readable {
+  resume() {
+    if (this._hold === undefined && !this._endEmitted && !this.destroyed) {
+      this._hold = hold()
+      const done = () => this._unhold()
+      this.once('end', done)
+      this.once('close', done)
+    }
+    return super.resume()
+  }
+  pause() {
+    this._unhold()
+    return super.pause()
+  }
+  _unhold() {
+    if (this._hold !== undefined) {
+      release(this._hold)
+      this._hold = undefined
+    }
   }
 }
 
@@ -184,7 +249,7 @@ export const programs = [[(line) => MCP_PEER.test(line), mcpStandIn]]
 class ChildSide {
   constructor(parent) {
     this.parent = parent
-    this.stdin = new Readable()
+    this.stdin = new ChildStdin()
     this.stdout = new Writable({
       write: (chunk, _encoding, callback) => {
         const out = parent.stdout
@@ -251,6 +316,8 @@ export class ChildProcess extends EventEmitter {
     }
     const side = new ChildSide(this)
     this._side = side
+    // a live child keeps its parent running
+    this._parentHold = hold()
     if (piped(0)) {
       this.stdin = new Writable({
         write: (chunk, _encoding, callback) => {
@@ -272,6 +339,7 @@ export class ChildProcess extends EventEmitter {
   _exited(code, signal) {
     if (this._done) return
     this._done = true
+    release(this._parentHold)
     table.delete(this.pid)
     // the process is gone: its servers stop listening
     const proc = this._side === null ? null : this._side.process

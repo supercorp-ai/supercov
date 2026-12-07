@@ -50,9 +50,10 @@ def awaitV (v : Val) : AJS Val := fun k ek => do
   -- The function resumes in the program instance it was running in (a spawned child's code
   -- after an `await` still sees its own `process`), whoever runs the reaction job.
   let inst := (← get).inst
+  modify fun h => { h with waiting := h.waiting.push inst }
   let id ← park fun r => do
     let outer := (← get).inst
-    modify fun h => { h with inst := inst }
+    modify fun h => { h with inst := inst, waiting := h.waiting.erase inst }
     match r with
     | .ok x => k x
     | .error x => ek (.throw x)

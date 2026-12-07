@@ -26,6 +26,19 @@ def drainJobs (d : Dispatch) (pool : Array Coro) : JS (Array Coro) := do
   return pool
 where loopBound := 1000000
 
+/-- Spawned instances that are idle (no referenced timer of their own, no live handle, no
+suspended `await`) leave `exiters`: their exit functions, to call (a Node process exits when its
+event loop is empty). -/
+def idleExits : JS (Array Val) := do
+  let h ← get
+  if h.exiters.isEmpty then return #[]
+  let busy (i : Nat) : Bool :=
+    h.held.contains i || h.waiting.contains i || h.timers.any (fun t => t.inst == i && t.refd)
+  let (keep, idle) := h.exiters.partition (busy ·.1)
+  if idle.isEmpty then return #[]
+  set { h with exiters := keep }
+  return idle.map (·.2)
+
 /-- Take the next macrotask: the earliest (`due`, then `seq`), when a referenced one is left.
 Advances the clock to it and reschedules an interval. -/
 def nextTask : JS (Option Timer) := do
@@ -50,6 +63,13 @@ def runLoop (d : Dispatch) (m : JS α) : JS α := do
   let (r, log) ← capture m
   let mut pool ← drainJobs d log
   for _ in [0:loopBound] do
+    for fn in ← idleExits do
+      let (res, log) ← capture do
+        try discard (callVal d fn .undef #[]) catch
+          | .throw e => modify fun h => { h with uncaught := h.uncaught.push e }
+          | other => throw other
+      if let .error e := res then throw e
+      pool ← drainJobs d (pool ++ log)
     match ← nextTask with
     | none => break
     | some t =>
