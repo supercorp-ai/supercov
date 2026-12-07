@@ -23,6 +23,9 @@ permissions:
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
   SUPERGATEWAY_SHA: 0e25afeeefe4000b2ef99a1b7aa38675464091f4
+  # The theorems to run: general-0e25afe.jsonl (one per theorem: run 47811971190) or
+  # general-skip-0e25afe.jsonl (one per call of the tests whose every call has a theorem)
+  GENERAL: SgTests/data/general-skip-0e25afe.jsonl
 
 jobs:
   hist:
