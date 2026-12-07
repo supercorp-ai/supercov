@@ -33,6 +33,11 @@ initialize registerBuiltinAttribute {
   add := fun decl _ kind => jsStepExt.add decl kind
 }
 
+register_option js.closedRuns : Bool := {
+  defValue := false
+  descr := "js_run: evaluate a closed run (start-up) with the kernel, its heap kept as a checkpoint. \
+    The kernel's evaluation is unbounded: only for code it can run (no well-founded string loops)." }
+
 structure EvalCfg where
   ctx : Simp.Context
   simprocs : Simp.SimprocsArray
@@ -40,6 +45,8 @@ structure EvalCfg where
   noUnfold : NameSet := {}
   /-- The declaration being proved: checkpoints are auxiliary definitions under its name. -/
   declName : Name := `jsRun
+  /-- Evaluate closed runs with the kernel (`js.closedRuns`). -/
+  closedRuns : Bool := false
 
 def simpData (cfg : EvalCfg) (e : Expr) : MetaM Simp.Result := do
   let (r, _) ← Lean.Meta.simp e cfg.ctx cfg.simprocs
@@ -140,10 +147,13 @@ def readCheckpoints (e : Expr) : MetaM Expr := do
   unless (e.find? fun s => s.constName?.any (·.toString.contains "jsCheckpoint")).isSome do return e
   Meta.transform e (post := fun s => do
     if s.hasFVar || s.hasMVar || s.hasLooseBVars then return .continue
+    -- only the small fields: the objects, modules and globals are the checkpoint's bulk
+    let small := [3, 5, 6, 7, 8, 10, 13]  -- nextCoro modState extAliases steps clock nextTimer running
     let isField ← match s with
-      | .proj ``Heap _ _ => pure true
+      | .proj ``Heap i _ => pure (small.contains i)
       | _ => match s.getAppFn.constName? with
-        | some n => pure ((← getProjectionFnInfo? n).any (·.ctorName == ``Heap.mk) && s.getAppNumArgs == 1)
+        | some n => pure ((← getProjectionFnInfo? n).any (fun i => i.ctorName == ``Heap.mk && small.contains i.i) &&
+            s.getAppNumArgs == 1)
         | none => pure false
     if isField then return .done (← kernelNf s 1000000) else return .continue)
 
@@ -204,7 +214,7 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
   -- a closed run (start-up: modules, a test's registration) is the kernel's to evaluate whole;
   -- the heap it leaves becomes a checkpoint, an auxiliary definition `simp` treats as an atom
   -- (the kernel unfolds it to read it)
-  if !e.hasFVar && !e.hasMVar then
+  if cfg.closedRuns && !e.hasFVar && !e.hasMVar then
     let r ← kernelNf e 1000000
     if isResult r then
       let st := r.getArg! 2
@@ -225,7 +235,6 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
   let p' := canonJS (← whnfCore p)
   if p' != p then
     return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 p'), proof? := none }
-  if let some r ← closedIte? p then return some (← congrAt e 1 r)
   for thm in runLemmas ++ jsStepExt.getState (← getEnv) do
     if let some res ← rewriteHead? cfg thm e then return some res
   for hyp in ← hypSteps do
@@ -245,6 +254,8 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
       return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 p0), proof? := none }
     let r ← simpData cfg p
     if r.expr != p then return some (← congrAt e 1 r)
+    -- what `simp` cannot decide: a condition without variables, the kernel's
+    if let some r ← closedIte? p then return some (← congrAt e 1 r)
     return none
   if let some n := head then
     if cfg.noUnfold.contains n then return none
@@ -312,7 +323,8 @@ def defaultOpaque : NameSet := NameSet.empty
 and simplified), else the term it is stuck at. With `partial`, a stuck run still rewrites the
 goal with the steps taken, so a proof can go on from there (a case split, `js_split`). -/
 def jsRunMain (extra : Array Syntax) (fuel : Nat) (stopAt : Bool := false) : TacticM (Option Expr) := withMainContext do
-  let cfg := { (← mkEvalCfg extra defaultOpaque) with declName := (← Term.getDeclName?).getD `jsRun }
+  let cfg := { (← mkEvalCfg extra defaultOpaque) with
+    declName := (← Term.getDeclName?).getD `jsRun, closedRuns := js.closedRuns.get (← getOptions) }
   let g ← getMainGoal
   let tgt ← instantiateMVars (← g.getType)
   let some r := findRun? tgt | throwError "js_run: no `run _ _ _` in the goal"

@@ -55,6 +55,7 @@ import SgGen.P_{m}
 open JsLean JsLean.Sg JsLean.Proof
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0
+set_option js.closedRuns true
 #guard outcomeLifted {P} {f} {i} {orig} == "pass"
 """
 
@@ -92,7 +93,7 @@ def lean_run(src, d, name):
         out, code = str(e), -1
     ms = (time.time() - t0) * 1000
     steps = [int(x) for x in re.findall(r'\[js\.run\] (\d+) steps', out)]
-    if re.search(r'\.lean:6:\d+: error', out):  # the #guard line
+    if re.search(r'\.lean:7:\d+: error', out):  # the #guard line
         res = 'unfaithful'
     elif code == 124 or ms >= limit * 1000 - 2000:
         res = 'timeout'
