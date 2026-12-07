@@ -15,34 +15,45 @@ namespace JsLean
 /-- A JavaScript string: UTF-16 code units. -/
 abbrev Str := Array UInt16
 
-/-- UTF-8 bytes (valid, as a `String`'s are) to UTF-16 code units. Structural over the bytes, so
-the kernel evaluates it on a literal's `toByteArray`, which it builds about 20x cheaper than the
+/-- UTF-8 bytes (valid, as a `String`'s are) to UTF-16 code units. Structural over the bytes and
+consing (an `Array.push` is a walk to the end of a list in the kernel), so the kernel evaluates
+it in linear time on a literal's `toByteArray`, which it builds about 20x cheaper than the
 literal's `toList` (that decodes UTF-8 through `String`'s own proofs: a 400-character literal
 took 4.5 s and gigabytes). -/
-def Str.ofUtf8 : List UInt8 → Array UInt16 → Array UInt16
-  | [], acc => acc
-  | b :: t, acc =>
+def Str.utf8Units : List UInt8 → List UInt16
+  | [] => []
+  | b :: t =>
     let b := b.toNat
-    if b < 0x80 then Str.ofUtf8 t (acc.push b.toUInt16) else
+    if b < 0x80 then b.toUInt16 :: Str.utf8Units t else
     match t with
     | c :: t =>
-      if b < 0xE0 then Str.ofUtf8 t (acc.push ((b % 32) * 64 + c.toNat % 64).toUInt16) else
+      if b < 0xE0 then ((b % 32) * 64 + c.toNat % 64).toUInt16 :: Str.utf8Units t else
       match t with
       | d :: t =>
         if b < 0xF0 then
-          Str.ofUtf8 t (acc.push ((b % 16) * 4096 + (c.toNat % 64) * 64 + d.toNat % 64).toUInt16) else
+          ((b % 16) * 4096 + (c.toNat % 64) * 64 + d.toNat % 64).toUInt16 :: Str.utf8Units t else
         match t with
         | e :: t =>
           let n := (b % 8) * 262144 + (c.toNat % 64) * 4096 + (d.toNat % 64) * 64 + e.toNat % 64
           let m := n - 0x10000
-          Str.ofUtf8 t ((acc.push (0xD800 + m / 1024).toUInt16).push (0xDC00 + m % 1024).toUInt16)
-        | [] => acc
-      | [] => acc
-    | [] => acc
+          (0xD800 + m / 1024).toUInt16 :: (0xDC00 + m % 1024).toUInt16 :: Str.utf8Units t
+        | [] => []
+      | [] => []
+    | [] => []
 termination_by structural l => l
 
-/-- UTF-16 encoding (through the UTF-8 bytes: see `Str.ofUtf8`). -/
-def Str.ofString (s : String) : Str := Str.ofUtf8 s.toByteArray.data.toList #[]
+/-- UTF-16 encoding (through the UTF-8 bytes: see `Str.utf8Units`). -/
+def Str.ofString (s : String) : Str := ⟨Str.utf8Units s.toByteArray.data.toList⟩
+
+/-- Concatenation. The kernel evaluates `a ++ b` on arrays one `push` at a time, each a walk to
+the end of a list (quadratic); this appends the lists (linear). Compiled code appends the arrays.
+`Str.cat_eq` (`js_simp`) states it is `++`, so symbolic runs show `++`. -/
+def Str.catImpl (a b : Str) : Str := a ++ b
+@[implemented_by Str.catImpl] def Str.cat (a b : Str) : Str := ⟨a.toList ++ b.toList⟩
+
+/-- `s` repeated `k` times, linear in the kernel (see `Str.cat`). -/
+def Str.repImpl (s : Str) (k : Nat) : Str := (List.replicate k s).foldl (· ++ ·) #[]
+@[implemented_by Str.repImpl] def Str.rep (s : Str) (k : Nat) : Str := ⟨(List.replicate k s.toList).flatten⟩
 
 /-- UTF-16 code units to a `String`: a well-formed surrogate pair is one character, anything
 else one character per unit. Structural recursion, so the kernel can evaluate it. -/
@@ -742,7 +753,7 @@ def add (a b : Val) : JS Val := do
     if let some r ← bigOp (fun x y => pure (x + y)) a b then return r
     unsup "+ on an object"
   | _, _ =>
-  if isPrimStr a || isPrimStr b then return .str ((← toStr a) ++ (← toStr b))
+  if isPrimStr a || isPrimStr b then return .str (Str.cat (← toStr a) (← toStr b))
   else return .num ((← toNum a) + (← toNum b))
 
 def arith (op : Float → Float → Float) (a b : Val) : JS Val := do

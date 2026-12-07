@@ -1,0 +1,114 @@
+name: Lean general theorems over changes
+
+# The general (function-level) theorems route 1b proved, against the 21 synthetic mutations and the
+# commits after the pinned one (lean/SgTests/general-hist.py): per change that reaches a theorem's
+# function, does the theorem still hold (its test need not run), and does each break coincide with
+# the test failing in Node.
+on:
+  push:
+    branches: ["lean/**", "claude/lean-**"]
+    paths:
+      - ".github/workflows/lean-general-hist.yml"
+      - "lean/SgTests/general-hist.py"
+      - "lean/SgTests/data/general-0e25afe.jsonl"
+
+concurrency:
+  group: lean-general-hist-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  SUPERGATEWAY_SHA: 0e25afeeefe4000b2ef99a1b7aa38675464091f4
+
+jobs:
+  hist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-sg-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml', 'lean/SgTests/**', 'crates/supercov-lean/src/**') }}
+          restore-keys: lean-sg-
+      - name: Build the translator
+        run: cargo build -p supercov-lean --release
+      - name: Clone supergateway (full history, installed at the pinned commit)
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$sg"
+          git -C "$sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          (cd "$sg" && for attempt in 1 2 3; do npm ci --no-audit --no-fund && break; sleep 20; done)
+          python3 lean/SgTests/general-hist.py revisions "$sg" "$RUNNER_TEMP/revisions.txt"
+      - name: Each change against the general theorems
+        working-directory: lean
+        run: |
+          touch "$RUNNER_TEMP/hist-${{ matrix.shard }}.jsonl"
+          export SG_MEMWRAP="sudo env PATH=$PATH HOME=$HOME systemd-run --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 --uid=$(id -u) --gid=$(id -g)"
+          SG_LIMIT=300 TS_NODE_TRANSPILE_ONLY=true python3 SgTests/general-hist.py run SgTests/data/general-0e25afe.jsonl \
+            "$RUNNER_TEMP/supergateway" "$RUNNER_TEMP/revisions.txt" "$RUNNER_TEMP/hist-${{ matrix.shard }}.jsonl" ${{ matrix.shard }}/4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hist-${{ matrix.shard }}
+          path: ${{ runner.temp }}/hist-${{ matrix.shard }}.jsonl
+
+  summary:
+    needs: hist
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hist-*
+          path: h
+          merge-multiple: true
+      - name: Summary
+        run: |
+          cat h/hist-*.jsonl > hist.jsonl
+          python3 - hist.jsonl >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import collections, json, sys
+          rs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+          base = {r['baseline']: r for r in rs if 'baseline' in r}
+          revs = {r['revision']: r for r in rs if 'affected' in r and 'verdict' not in r}
+          cases = [r for r in rs if 'verdict' in r]
+          print(f"### General theorems over changes: {len(revs)} revisions, {sum(1 for r in base.values() if r['result'] == 'proved')} of {len(base)} theorems derived at the baseline\n")
+          for kind in ('mut', 'commit'):
+              rv = [r for k, r in revs.items() if k.startswith(kind)]
+              cs = [c for c in cases if c['revision'].startswith(kind)]
+              v = collections.Counter(c['verdict'] for c in cs)
+              print(f"**{'mutations' if kind == 'mut' else 'commits'}**: {len(rv)} revisions, {sum(1 for r in rv if r.get('affected'))} reach a general theorem, "
+                    f"{len(cs)} (revision, theorem) cases; errors {sum(1 for r in rv if r.get('error'))}")
+              print(f"- holds {v['holds']} (test skippable), differs {v['differs']}, not derived {v['not_derived']}")
+              br = [c for c in cs if c['verdict'] != 'holds']
+              print(f"- breaks with the test failing: {sum(1 for c in br if c['node'] == 'fail')} of {len(br)}; "
+                    f"holds while the test fails: {sum(1 for c in cs if c['verdict'] == 'holds' and c['node'] == 'fail')}; "
+                    f"node: {dict(collections.Counter(c['node'] for c in cs))}\n")
+          print('| revision | theorem | function | verdict | node |\n|---|---|---|---|---|')
+          for c in cases:
+              print(f"| {c['revision'][:14]} | {c['theorem'].split('.')[-2]}.{c['theorem'].split('.')[-1]} | {c['export']} | {c['verdict']} | {c['node']} |")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: general-hist
+          path: hist.jsonl

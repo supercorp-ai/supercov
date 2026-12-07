@@ -353,7 +353,7 @@ def timerDelay (v : Val) : JS Nat := do
     | .undef => pure 0
     | _ => toNum v
   if f.isNaN || f < 1 || f > 2147483647 then return 1
-  return f.floor.toUInt64.toNat
+  return f.floorK.toUInt64.toNat
 
 /-- Queue a macrotask; returns its id. -/
 def schedule (fn : Val) (delay : Nat) (args : Array Val) (every : Option Nat := none)
@@ -685,7 +685,7 @@ def relIndex (v : Val) (n dflt : Nat) : JS Nat := do
     let f ← toNum v
     if f.isNaN then return 0
     let i : Int := if f.isInf then (if f > 0 then n else -(n : Int)) else
-      (if f < 0 then -((-f).floor.toUInt64.toNat : Int) else (f.floor.toUInt64.toNat : Int))
+      (if f < 0 then -((-f).floorK.toUInt64.toNat : Int) else (f.floorK.toUInt64.toNat : Int))
     let r := if i < 0 then (n : Int) + i else i
     return (if r < 0 then 0 else if r > n then n else r.toNat)
 
@@ -904,7 +904,7 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
     if name == "global:BigInt" then
       match args.getD 0 .undef with
       | .num f =>
-        if f.isNaN || f.isInf || f.floor != f then
+        if f.isNaN || f.isInf || f.floorK != f then
           return ← throwVal (← newError "RangeError" (.str (Str.ofString
             s!"The number {(numToStrS f).toString} cannot be converted to a BigInt because it is not an integer")))
         if f.abs ≥ maxSafe then unsup "BigInt of a number beyond 2^53"
@@ -974,7 +974,7 @@ def constructP (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
     if name == "global:Array" then
       match args with
       | #[.num n] =>
-        if n < 0 || n.floor != n || n > 4294967295.0 then throw (.throw (← newError "RangeError" (.str (Str.ofString "Invalid array length"))))
+        if n < 0 || n.floorK != n || n > 4294967295.0 then throw (.throw (← newError "RangeError" (.str (Str.ofString "Invalid array length"))))
         if n == 0 then return ← newArray #[]
         return .ref (← alloc { kind := .native "arrayHoles" #[.num n], props := #[] })
       | _ => return ← newArray args

@@ -21,7 +21,9 @@ for kind in ('string', 'number'):
 if proved:
     print(f"- time per variant (lean process, proved): median {st.median(r['ms'] for r in proved) / 1000:.1f} s, "
           f"max {max(r['ms'] for r in proved) / 1000:.0f} s; js_run steps median {st.median(r.get('steps', 0) for r in proved):.0f}")
-    print(f"- results that do not depend on the value: {sum(1 for r in proved if ' x' not in ' ' + r['rhs'].replace('(', ' '))}")
+    dep = [r for r in proved if ' x' in ' ' + r['rhs'].replace('(', ' ')]
+    print(f"- results that do not depend on the value: {len(proved) - len(dep)}; theorems with a result that does: "
+          f"{len({r['theorem'] for r in dep})}")
 print('\n| function | variants | proved | route 2 | other | example result (term in x) |\n|---|---|---|---|---|---|')
 by = collections.defaultdict(list)
 for r in rows:
