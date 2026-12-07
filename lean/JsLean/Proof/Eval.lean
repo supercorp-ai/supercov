@@ -206,6 +206,28 @@ def tm {α} (k : String) (m : MetaM α) : MetaM α := do
     let t1 ← IO.monoNanosNow
     stepTimes.modify fun t => t.insert k (t.getD k 0 + (t1 - t0))
 
+/-- `kernelNf` with a cache: a start-up heap repeats subterms (the same prototype, closure or
+string in many objects), each normalised once and the result shared, where `kernelNf` would
+normalise every occurrence again (it never finished on some programs' start-up). -/
+partial def kernelNfShared (e : Expr) : MetaM Expr := do
+  let cache ← IO.mkRef (∅ : Std.HashMap Expr Expr)
+  let rec go (e : Expr) : MetaM Expr := do
+    if let some r := (← cache.get)[e]? then return r
+    let r ← do
+      if ← isAtom e then pure e else
+      let some w ← kernelWhnf? e | pure e
+      let f := w.getAppFn
+      let some n := f.constName? | pure w
+      let some (.ctorInfo ci) := (← getEnv).find? n | pure w
+      let args := w.getAppArgs
+      let mut out := args
+      for i in [ci.numParams:args.size] do
+        out := out.set! i (← go args[i]!)
+      pure (mkAppN f out)
+    cache.modify (·.insert e r)
+    return r
+  go e
+
 partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
   if e.isAppOfArity ``bindRes 5 then
     let r := e.getArg! 2
@@ -241,7 +263,7 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
   -- the heap it leaves becomes a checkpoint, an auxiliary definition `simp` treats as an atom
   -- (the kernel unfolds it to read it)
   if cfg.closedRuns && !e.hasFVar && !e.hasMVar then
-    let r ← tm "closedRun" (kernelNf e 1000000)
+    let r ← tm "closedRun" (kernelNfShared e)
     if isResult r then
       let st := r.getArg! 2
       let h := st.getArg! 3

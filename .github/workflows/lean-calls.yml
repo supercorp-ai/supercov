@@ -9,6 +9,8 @@ on:
     paths:
       - ".github/workflows/lean-calls.yml"
       - "lean/SgTests/capture.py"
+      - "lean/SgTests/general1b.py"
+      - "lean/SgTests/general1b-table.py"
 
 concurrency:
   group: lean-calls-${{ github.ref }}
@@ -60,3 +62,83 @@ jobs:
         with:
           name: calls
           path: ${{ runner.temp }}/calls.jsonl
+
+  general1b:
+    needs: capture
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-sg-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml', 'lean/SgTests/**', 'crates/supercov-lean/src/**') }}
+          restore-keys: lean-sg-
+      - uses: actions/download-artifact@v4
+        with:
+          name: calls
+          path: ${{ runner.temp }}
+      - name: Build the translator
+        run: cargo build -p supercov-lean --release
+      - name: Translate and build this shard's test programs
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$sg"
+          git -C "$sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          (cd "$sg" && npm ci --ignore-scripts --no-audit --no-fund)
+          python3 lean/SgTests/general1b.py variants "$RUNNER_TEMP/calls.jsonl" "$RUNNER_TEMP/variants.jsonl"
+          wc -l < "$RUNNER_TEMP/variants.jsonl"
+          files=$(python3 lean/SgTests/general1b.py files "$RUNNER_TEMP/variants.jsonl" ${{ matrix.shard }}/4)
+          echo "files: $files"
+          [ -n "$files" ] || exit 0
+          lean/SgTests/gen.sh "$sg" $files > /dev/null
+          cd lean
+          lake build SgTheorems.General $(for f in $files; do echo "SgGen.P_$(printf '%s' "${f%.ts}" | sed 's/[^A-Za-z0-9]/_/g')"; done) > "$RUNNER_TEMP/build.txt" 2>&1 || { tail -50 "$RUNNER_TEMP/build.txt"; exit 1; }
+      - name: Prove each function for every value of an argument
+        working-directory: lean
+        run: |
+          touch "$RUNNER_TEMP/general1b-${{ matrix.shard }}.jsonl"
+          export SG_MEMWRAP="sudo env PATH=$PATH HOME=$HOME systemd-run --scope --quiet -p MemoryMax=5G -p MemorySwapMax=0 --uid=$(id -u) --gid=$(id -g)"
+          SG_LIMIT=300 python3 SgTests/general1b.py run "$RUNNER_TEMP/variants.jsonl" "$RUNNER_TEMP/general1b-${{ matrix.shard }}.jsonl" ${{ matrix.shard }}/4 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: general1b-${{ matrix.shard }}
+          path: ${{ runner.temp }}/general1b-${{ matrix.shard }}.jsonl
+
+  summary1b:
+    needs: general1b
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: general1b-*
+          path: g
+          merge-multiple: true
+      - name: Summary
+        run: |
+          cat g/general1b-*.jsonl > general1b.jsonl
+          python3 lean/SgTests/general1b-table.py general1b.jsonl lean/SgTests/data/routes-0e25afe.jsonl >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: general1b
+          path: general1b.jsonl

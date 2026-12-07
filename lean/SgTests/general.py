@@ -97,7 +97,7 @@ def lean_run(src, d, name):
         res = 'unfaithful'
     elif code == 124 or ms >= limit * 1000 - 2000:
         res = 'timeout'
-    elif code == 0 and 'error' not in out:
+    elif code == 0 and ': error' not in out:
         res = 'proved'
     elif 'stuck after' in out:
         res = 'stuck'

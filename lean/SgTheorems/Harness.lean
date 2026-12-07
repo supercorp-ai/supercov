@@ -100,33 +100,60 @@ modules, the tests' registration) does not see `x`, so it stays a closed computa
 def outcomeLifted (P : Prog) (path : String) (i : Nat) (x : Val) : String :=
   outcomeOf (runWith untranslated {} (runTest P path i #[x])).1
 
-/-- A value as text, as route 1b's theorems state a function's result (`SgTests/general1b.py`
-renders a captured result the same way): strings quoted, numbers and the other primitives as
-JavaScript prints them, arrays and plain objects element by element (to `d` levels), a settled
-promise as its value, an error as its name and message, any other object by its kind. -/
-def render : Nat → Val → JS String
-  | 0, _ => return "…"
+/-- A value as route 1b's theorems state a function's result (`SgTests/general1b.py` writes a
+captured result the same way): primitives as they are (a number stays a `Float` term: neither
+the kernel nor `simp` evaluates `Float` operations, so a result computed from one is stated as
+the computation), arrays and plain objects element by element, a settled promise as its value, an
+error by name and message, any other object by its kind. -/
+inductive Shape where
+  | str (s : String)
+  | num (f : Float)
+  | bool (b : Bool)
+  | null
+  | undef
+  | arr (xs : List Shape)
+  | obj (props : List (String × Shape))
+  | rejects (x : Shape)
+  | pending
+  | error (name message : String)
+  | other (kind : String)
+  | cut
+  deriving BEq, Repr, Inhabited
+
+/-- `v` as a `Shape`, to `d` levels. -/
+def shapeOf : Nat → Val → JS Shape
+  | 0, _ => return .cut
   | d + 1, v => do
     match v with
-    | .str s => return "\"" ++ s.toString ++ "\""
+    | .str s => return .str s.toString
+    | .num f => return .num f
+    | .bool b => return .bool b
+    | .null => return .null
+    | .undef => return .undef
     | .ref a =>
       let o ← load a
       match o.kind with
-      | .array => return "[" ++ ",".intercalate (← (arrayElems o).toList.mapM (render d)) ++ "]"
-      | .plain => return "{" ++ ",".intercalate (← o.props.toList.mapM fun (k, x) => do
-          return "\"" ++ k.toString ++ "\":" ++ (← render d x)) ++ "}"
-      | .promise (.fulfilled x) _ => render d x
-      | .promise (.rejected x) _ => return "rejects " ++ (← render d x)
-      | .promise .pending _ => return "pending"
-      | .error n => return "error " ++ n.toString ++ ": " ++ (← describe v)
-      | _ => return "object"
-    | v => return (← toStr v).toString
+      | .array => return .arr (← (arrayElems o).toList.mapM (shapeOf d))
+      | .plain => return .obj (← o.props.toList.mapM fun (k, x) => do return (k.toString, ← shapeOf d x))
+      | .promise (.fulfilled x) _ => shapeOf d x
+      | .promise (.rejected x) _ => return .rejects (← shapeOf d x)
+      | .promise .pending _ => return .pending
+      | .error n => return .error n.toString (← describe v)
+      | _ => return .other "object"
+    | _ => return .other "value"
+
+/-- Outcomes compare by value (the `#guard` of a captured result). -/
+instance {ε α : Type} [BEq ε] [BEq α] : BEq (Except ε α) where
+  beq
+    | .ok a, .ok b => a == b
+    | .error a, .error b => a == b
+    | _, _ => false
 
 /-- Route 1b: what calling the export `name` of the module at `path` with `args` gives, from the
-program's start-up (the module evaluated, a closed computation), its jobs run: the result
-rendered, `throws <value>`, or why the run could not go on. -/
-def callOutcome (P : Prog) (path name : String) (args : JS (Array Val)) : String :=
-  outcomeOf (runWith untranslated {} (do
+program's start-up (the module evaluated, a closed computation), its jobs run: `.ok` the result's
+shape, `.error` the thrown value's (`throws`), or why the run could not go on. -/
+def callOutcome (P : Prog) (path name : String) (args : JS (Array Val)) : Except String (Except Shape Shape) :=
+  match (runWith untranslated {} (do
     let f ← exportOf P path name
     let r ← tryCatch (Sum.inl <$> runJobs (P.dispatch fuel) maxJobs (do
         callVal (P.dispatch fuel) f .undef (← args)))
@@ -134,8 +161,10 @@ def callOutcome (P : Prog) (path name : String) (args : JS (Array Val)) : String
         | .throw v => pure (Sum.inr v)
         | e => throw e
     match r with
-    | .inl v => render 6 v
-    | .inr v => return "throws " ++ (← render 6 v))).1
+    | .inl v => return Except.ok (← shapeOf 6 v)
+    | .inr v => return Except.error (← shapeOf 6 v))).1 with
+  | .ok r => .ok r
+  | .error e => .error (outcomeOf (.error e))
 
 /-- The names of the tests `path` records, in order. -/
 def testNames (P : Prog) (path : String) : List String :=
