@@ -121,7 +121,7 @@ gates! {
     // Node's own coverage and c8 report each shape as without Supercov. Jest
     // (79 differences), vitest-v8 (5) and vitest-istanbul (2) join the list
     // when their fixes land.
-    coverage_report_parity => "scripts/coverage-report-parity.mjs" ["--tools=node,c8"],
+    coverage_report_parity => "scripts/coverage-report-parity.mjs" ["--tools=node,c8,jest,vitest-v8,vitest-istanbul"],
     ruby_syntax_zoo => "scripts/ruby-syntax-zoo.mjs",
     rust_syntax_zoo => "scripts/rust-syntax-zoo.mjs",
     python_syntax_zoo => "scripts/python-syntax-zoo.mjs",
