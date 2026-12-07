@@ -65,6 +65,31 @@ function istanbulThroughCopies(vitest) {
         }
     };
 }
+// Vitest's v8 provider reads V8's ranges of the module Vite made of the
+// copy; it is handed the module, its map and its ranges as they would have
+// been of the author's file (v8Coverage.cjs, `vitestV8ThroughCopy`).
+function v8ThroughCopies(vitest) {
+    const provider = vitest.coverageProvider;
+    if (provider?.name !== "v8" || typeof provider.remapCoverage !== "function")
+        return;
+    const require = createRequire(import.meta.url);
+    const remap = provider.remapCoverage;
+    provider.remapCoverage = function supercovRemapCoverage(filename, wrapperLength, result, functions) {
+        let plain;
+        try {
+            const file = fileURLToPath(filename);
+            const copy = readFileSync(file, "utf8");
+            const { layoutOfCode, vitestV8ThroughCopy } = require("./v8Coverage.cjs");
+            const layout = layoutOfCode(file, copy);
+            plain = layout && vitestV8ThroughCopy(result, functions, wrapperLength, layout, copy);
+        } catch {
+            plain = undefined;
+        }
+        return plain
+            ? remap.call(this, filename, wrapperLength, plain.result, plain.functions)
+            : remap.call(this, filename, wrapperLength, result, functions);
+    };
+}
 /** Records final runner outcomes, including tests that never execute hooks. */
 export default class SupercovVitestReporter {
     reportedAttempts = new Set();
@@ -74,6 +99,7 @@ export default class SupercovVitestReporter {
     onInit(vitest) {
         this.configureProjects?.(vitest.projects);
         istanbulThroughCopies(vitest);
+        v8ThroughCopies(vitest);
         // Failures print the project's paths and code: see register.mjs.
         process.__SUPERCOV_FAILURE_OUTPUT__?.("vitest");
     }

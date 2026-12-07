@@ -66,48 +66,44 @@ function layoutOf(path) {
 // The layout of a copy whose text is `code`: its map ends the text, and the
 // layout the frontend kept for it is laid out as the text is.
 function layoutOfCode(path, code) {
-    let found;
-    {
-        const at = code.lastIndexOf(COPY_MAP);
-        if (at >= 0 && code.includes("__supercov")) {
-            const encoded = /^[A-Za-z0-9+/=]*/.exec(code.slice(at + COPY_MAP.length))[0];
-            const map = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
-            const source = map?.sourcesContent?.[0];
-            const layout = keptLayout(path);
-            const runs = layout?.x_supercovAuthored;
-            const replaced = layout?.x_supercovReplaced ?? [];
-            if (typeof source === "string" && Array.isArray(runs) && Array.isArray(replaced) && typeof map.sources?.[0] === "string") {
-                const startOf = new Int32Array(code.length).fill(-1);
-                const endOf = new Int32Array(code.length).fill(-1);
-                let consistent = true;
-                for (let index = 0; index + 2 < runs.length && consistent; index += 3) {
-                    const [copy, length, from] = [runs[index], runs[index + 1], runs[index + 2]];
-                    // A copy that another tool changed after Supercov wrote it
-                    // is no longer laid out as its map says.
-                    consistent = code.startsWith(source.slice(from, from + length), copy) && copy + length <= at;
-                    for (let unit = 0; unit < length && consistent; unit++) {
-                        startOf[copy + unit] = from + unit;
-                        endOf[copy + unit] = from + unit + 1;
-                    }
-                }
-                for (let index = 0; index + 3 < replaced.length && consistent; index += 4) {
-                    const [copy, length, from, replacedLength] = replaced.slice(index, index + 4);
-                    consistent = copy + length <= at && from + replacedLength <= source.length;
-                    for (let unit = 0; unit < length && consistent; unit++) {
-                        startOf[copy + unit] = from;
-                        endOf[copy + unit] = from + replacedLength;
-                    }
-                }
-                const pairs = Array.isArray(layout.x_supercovContinued) ? layout.x_supercovContinued : [];
-                const continued = new Map();
-                for (let index = 0; index + 1 < pairs.length; index += 2)
-                    continued.set(pairs[index], pairs[index + 1]);
-                if (consistent)
-                    found = { source, startOf, endOf, continued, file: resolve(dirname(path), map.sourceRoot ?? "", map.sources[0]) };
-            }
+    const at = code.lastIndexOf(COPY_MAP);
+    if (at < 0 || !code.includes("__supercov"))
+        return undefined;
+    const encoded = /^[A-Za-z0-9+/=]*/.exec(code.slice(at + COPY_MAP.length))[0];
+    const map = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+    const source = map?.sourcesContent?.[0];
+    const layout = keptLayout(path);
+    const runs = layout?.x_supercovAuthored;
+    const replaced = layout?.x_supercovReplaced ?? [];
+    if (typeof source !== "string" || !Array.isArray(runs) || !Array.isArray(replaced) || typeof map.sources?.[0] !== "string")
+        return undefined;
+    const startOf = new Int32Array(code.length).fill(-1);
+    const endOf = new Int32Array(code.length).fill(-1);
+    for (let index = 0; index + 2 < runs.length; index += 3) {
+        const [copy, length, from] = [runs[index], runs[index + 1], runs[index + 2]];
+        // A copy that another tool changed after Supercov wrote it is no
+        // longer laid out as its map says.
+        if (!code.startsWith(source.slice(from, from + length), copy) || copy + length > at)
+            return undefined;
+        for (let unit = 0; unit < length; unit++) {
+            startOf[copy + unit] = from + unit;
+            endOf[copy + unit] = from + unit + 1;
         }
     }
-    return found;
+    for (let index = 0; index + 3 < replaced.length; index += 4) {
+        const [copy, length, from, replacedLength] = replaced.slice(index, index + 4);
+        if (copy + length > at || from + replacedLength > source.length)
+            return undefined;
+        for (let unit = 0; unit < length; unit++) {
+            startOf[copy + unit] = from;
+            endOf[copy + unit] = from + replacedLength;
+        }
+    }
+    const pairs = Array.isArray(layout.x_supercovContinued) ? layout.x_supercovContinued : [];
+    const continued = new Map();
+    for (let index = 0; index + 1 < pairs.length; index += 2)
+        continued.set(pairs[index], pairs[index + 1]);
+    return { source, startOf, endOf, continued, replaced, at, file: resolve(dirname(path), map.sourceRoot ?? "", map.sources[0]) };
 }
 // Whether a range ends where Supercov's probe (`S[n] === C.e || hit(n)`)
 // cut it: V8 ends a range that has no end of its own (what runs after a
@@ -344,6 +340,307 @@ function rewriteV8Coverage(directory, forNode = false) {
         catch { }
     }
 }
+// Vitest's v8 provider reads V8's ranges of the module Vite made of the copy
+// (`ast-v8-to-istanbul`, over the module's code and its map onto the
+// author's file): a probe's range moved the author's counts, and the map,
+// exact only where the author's text is, placed a node that starts or ends
+// in Supercov's text (an arrow's block, a probe's parentheses) elsewhere than
+// the author's node. The module is given back as Vite would have made it of
+// the author's file: Supercov's text left out and the author's put back where
+// Supercov's stood in place of it, the rest (what Vite wrote) kept, a map as
+// Vite's (a mapping at each word's start and every other character, onto the
+// author's text, and Vite's own where it wrote text), and V8's ranges in that
+// module as they are read of a copy's (`rangesThroughCopy`). Which characters
+// of the module are the copy's is found by comparing the two texts token by
+// token. Anything it cannot place is left as Vitest read it.
+const TOKEN = /\w+|\s+|[^\w\s]/g;
+const WORD = /\w/;
+// Pairs of equal tokens of `a` and `b` in order, as many as there can be
+// (Myers' difference), or none when they differ in more than `limit` tokens.
+function commonTokens(a, b, limit = 4096) {
+    let start = 0;
+    while (start < a.length && start < b.length && a[start] === b[start])
+        start += 1;
+    let endA = a.length;
+    let endB = b.length;
+    while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+        endA -= 1;
+        endB -= 1;
+    }
+    const n = endA - start;
+    const m = endB - start;
+    const pairs = [];
+    for (let index = 0; index < start; index++)
+        pairs.push([index, index]);
+    const trace = [];
+    let v = new Int32Array(3);
+    let last = -1;
+    for (let d = 0; d <= n + m && last < 0; d++) {
+        if (d > limit)
+            return undefined;
+        const previous = v;
+        trace.push(previous);
+        v = new Int32Array(2 * d + 3);
+        const at = (array, depth, k) => array[k + depth + 1];
+        for (let k = -d; k <= d; k += 2) {
+            let x = d === 0 ? 0 : k === -d || (k !== d && at(previous, d - 1, k - 1) < at(previous, d - 1, k + 1)) ? at(previous, d - 1, k + 1) : at(previous, d - 1, k - 1) + 1;
+            let y = x - k;
+            while (x < n && y < m && a[start + x] === b[start + y]) {
+                x += 1;
+                y += 1;
+            }
+            v[k + d + 1] = x;
+            if (x >= n && y >= m) {
+                last = d;
+                break;
+            }
+        }
+        trace[d] = v;
+    }
+    if (last < 0)
+        return undefined;
+    const middle = [];
+    let x = n;
+    let y = m;
+    for (let d = last; d > 0; d--) {
+        const previous = trace[d - 1];
+        const at = (k) => previous[k + d];
+        const k = x - y;
+        const back = k === -d || (k !== d && at(k - 1) < at(k + 1)) ? k + 1 : k - 1;
+        const backX = at(back);
+        const backY = backX - back;
+        while (x > backX && y > backY && x > (back === k + 1 ? backX : backX + 1)) {
+            x -= 1;
+            y -= 1;
+            middle.push([start + x, start + y]);
+        }
+        x = backX;
+        y = backY;
+    }
+    while (x > 0 && y > 0) {
+        x -= 1;
+        y -= 1;
+        middle.push([start + x, start + y]);
+    }
+    pairs.push(...middle.reverse());
+    for (let index = 0; endA + index < a.length; index++)
+        pairs.push([endA + index, endB + index]);
+    return pairs;
+}
+function decodedMappings(mappings) {
+    const digits = new Map([...VLQ_DIGITS].map((character, value) => [character, value]));
+    const state = [0, 0, 0, 0, 0];
+    return mappings.split(";").map((line) => {
+        state[0] = 0;
+        return (line ? line.split(",") : []).map((segment) => {
+            const fields = [];
+            let value = 0;
+            let shift = 0;
+            for (const character of segment) {
+                const digit = digits.get(character);
+                value += (digit & 31) << shift;
+                if (digit & 32) {
+                    shift += 5;
+                    continue;
+                }
+                fields.push(value & 1 ? -(value >>> 1) : value >>> 1);
+                value = 0;
+                shift = 0;
+            }
+            return fields.map((delta, index) => (state[index] += delta));
+        });
+    });
+}
+function encodedMappings(lines) {
+    const state = [0, 0, 0, 0, 0];
+    return lines.map((segments) => {
+        state[0] = 0;
+        return segments.map((segment) => segment.map((value, index) => {
+            const delta = value - state[index];
+            state[index] = value;
+            return vlq(delta);
+        }).join("")).join(",");
+    }).join(";");
+}
+function vitestV8ThroughCopy(result, functions, wrapperLength, layout, copyText) {
+    const { code, map } = result ?? {};
+    if (typeof code !== "string" || typeof map?.mappings !== "string" || !Array.isArray(map.sources))
+        return undefined;
+    const { source, startOf, replaced, continued } = layout;
+    // Vite's map comment ends the module, not the copy's.
+    const tail = /\n\/\/# sourceMapping(?:Source|URL)=[^\n]*(?:\n\/\/# sourceMapping(?:Source|URL)=[^\n]*)*\s*$/.exec(code);
+    const copyTokens = copyText.slice(0, layout.at).match(TOKEN) ?? [];
+    const codeTokens = code.slice(0, tail ? tail.index : code.length).match(TOKEN) ?? [];
+    const pairs = commonTokens(copyTokens, codeTokens);
+    if (!pairs)
+        return undefined;
+    const offsets = (tokens) => {
+        const starts = new Int32Array(tokens.length);
+        let at = 0;
+        tokens.forEach((token, index) => {
+            starts[index] = at;
+            at += token.length;
+        });
+        return starts;
+    };
+    const copyStarts = offsets(copyTokens);
+    const codeStarts = offsets(codeTokens);
+    const fromCopy = new Int32Array(code.length).fill(-1);
+    for (const [inCopy, inCode] of pairs)
+        for (let unit = 0; unit < copyTokens[inCopy].length; unit++)
+            fromCopy[codeStarts[inCode] + unit] = copyStarts[inCopy] + unit;
+    // Each run of Supercov's text in place of the author's, by its first unit.
+    const replacing = new Map();
+    const inReplaced = new Uint8Array(layout.at);
+    for (let index = 0; index + 3 < replaced.length; index += 4) {
+        const [copy, length, from, replacedLength] = replaced.slice(index, index + 4);
+        replacing.set(copy, [length, from, replacedLength]);
+        inReplaced.fill(1, copy, copy + length);
+    }
+    // The module without Supercov: its text, and for each unit the author's
+    // offset or the module's unit Vite wrote it as; for each unit of the
+    // module, where a range starting at it starts and one ending after it ends.
+    const text = [];
+    const authorOf = [];
+    const writtenAs = [];
+    const startIn = new Int32Array(code.length).fill(-1);
+    const endIn = new Int32Array(code.length).fill(-1);
+    const placedAuthor = new Int32Array(source.length + 1).fill(-1);
+    for (let unit = 0; unit < code.length; unit++) {
+        const copy = fromCopy[unit];
+        const here = text.length;
+        if (copy >= 0 && inReplaced[copy]) {
+            const run = replacing.get(copy);
+            if (!run)
+                return undefined;
+            const [length, from, replacedLength] = run;
+            for (let offset = 0; offset < length; offset++)
+                if (fromCopy[unit + offset] !== copy + offset)
+                    return undefined;
+            for (let offset = 0; offset < replacedLength; offset++) {
+                text.push(source[from + offset]);
+                authorOf.push(from + offset);
+                writtenAs.push(-1);
+                placedAuthor[from + offset] = here + offset;
+            }
+            startIn.fill(here, unit, unit + length);
+            endIn.fill(here + replacedLength, unit, unit + length);
+            unit += length - 1;
+            continue;
+        }
+        if (copy >= 0 && startOf[copy] < 0)
+            continue;
+        text.push(code[unit]);
+        authorOf.push(copy >= 0 ? startOf[copy] : -1);
+        writtenAs.push(copy >= 0 ? -1 : unit);
+        if (copy >= 0)
+            placedAuthor[startOf[copy]] = here;
+        startIn[unit] = here;
+        endIn[unit] = here + 1;
+    }
+    const plain = text.join("");
+    // V8's ranges count from the start of the script Vitest ran: its wrapper,
+    // the module, and what follows it.
+    let length = wrapperLength + code.length;
+    for (const fn of functions)
+        for (const range of fn.ranges)
+            length = Math.max(length, range.endOffset);
+    const shift = plain.length - code.length;
+    const scriptStart = new Int32Array(length).fill(-1);
+    const scriptEnd = new Int32Array(length).fill(-1);
+    for (let unit = 0; unit < length; unit++) {
+        const inCode = unit - wrapperLength;
+        if (inCode < 0 || inCode >= code.length) {
+            const at = inCode < 0 ? unit : unit + shift;
+            scriptStart[unit] = at;
+            scriptEnd[unit] = at + 1;
+        }
+        else if (startIn[inCode] >= 0) {
+            scriptStart[unit] = wrapperLength + startIn[inCode];
+            scriptEnd[unit] = wrapperLength + endIn[inCode];
+        }
+    }
+    const endAfter = (authorEnd) => (authorEnd > 0 && placedAuthor[authorEnd - 1] >= 0 ? wrapperLength + placedAuthor[authorEnd - 1] + 1 : undefined);
+    const continuedIn = new Map();
+    for (const [loopEnd, rangeEnd] of continued) {
+        const [from, to] = [endAfter(loopEnd), endAfter(rangeEnd)];
+        if (from !== undefined && to !== undefined)
+            continuedIn.set(from, to);
+    }
+    const script = `${" ".repeat(wrapperLength)}${code}${" ".repeat(Math.max(0, length - wrapperLength - code.length))}`;
+    const read = [];
+    for (const fn of functions) {
+        const ranges = rangesThroughCopy(fn.ranges, { source: "", startOf: scriptStart, endOf: scriptEnd, continued: continuedIn }, script, false);
+        if (ranges)
+            read.push({ ...fn, ranges });
+    }
+    // The map, as Vite's of a module it changed only where it wrote text.
+    const authorLines = [0];
+    for (let at = source.indexOf("\n"); at >= 0; at = source.indexOf("\n", at + 1))
+        authorLines.push(at + 1);
+    const lineOf = (offset) => {
+        let low = 0;
+        let high = authorLines.length - 1;
+        while (low < high) {
+            const middle = (low + high + 1) >> 1;
+            if (authorLines[middle] <= offset)
+                low = middle;
+            else
+                high = middle - 1;
+        }
+        return low;
+    };
+    const vite = decodedMappings(map.mappings);
+    const codeLines = [0];
+    for (let at = code.indexOf("\n"); at >= 0; at = code.indexOf("\n", at + 1))
+        codeLines.push(at + 1);
+    let codeLine = 0;
+    const viteAt = (unit) => {
+        while (codeLine + 1 < codeLines.length && codeLines[codeLine + 1] <= unit)
+            codeLine += 1;
+        while (codeLine > 0 && codeLines[codeLine] > unit)
+            codeLine -= 1;
+        return vite[codeLine]?.find((segment) => segment[0] === unit - codeLines[codeLine]);
+    };
+    const lines = [[]];
+    let column = 0;
+    let inWord = false;
+    for (let at = 0; at < plain.length; at++) {
+        const character = plain[at];
+        if (character === "\n") {
+            lines.push([]);
+            column = 0;
+            inWord = false;
+            continue;
+        }
+        const author = authorOf[at];
+        if (author >= 0) {
+            // Vite starts a chunk where it changed the text before.
+            if (at > 0 && authorOf[at - 1] !== author - 1)
+                inWord = false;
+            if (!WORD.test(character) || !inWord) {
+                const line = lineOf(author);
+                lines.at(-1).push([column, 0, line, author - authorLines[line]]);
+            }
+            inWord = WORD.test(character);
+        }
+        else {
+            inWord = false;
+            const segment = viteAt(writtenAs[at]);
+            if (segment?.length >= 4)
+                lines.at(-1).push([column, ...segment.slice(1)]);
+        }
+        column += 1;
+    }
+    return {
+        result: {
+            code: plain,
+            map: { ...map, sourcesContent: map.sourcesContent ?? [source], mappings: encodedMappings(lines) },
+        },
+        functions: read,
+    };
+}
+
 // Istanbul's coverage of the copy, as Istanbul gives it of the author's file.
 // Istanbul instruments what it is given (babel-jest's babel-plugin-istanbul,
 // Vitest's istanbul provider), and it counted the copy's nodes: Supercov's probes were
@@ -475,4 +772,4 @@ function istanbulAsAuthor(copyCode, authorCode, layout, copyText) {
     return out;
 }
 
-module.exports = { istanbulAsAuthor, layoutOfCode, rewriteV8Coverage };
+module.exports = { istanbulAsAuthor, layoutOfCode, rewriteV8Coverage, vitestV8ThroughCopy };
