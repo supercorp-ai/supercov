@@ -46,7 +46,8 @@ def fingerprints(rev):
         if 'fid_hashes' in r:
             mods[r['module']] = (r['init_shape_hash'], r['fid_hashes'])
         elif 'fn' in r:
-            spans[(r['file'], r['fn'], r['line'])] = r['lines']
+            # keyed by line: the report names a method `Class.m`, the IR's table `Class#m`
+            spans[(r['file'], r['line'])] = max(r['lines'], spans.get((r['file'], r['line']), 0))
         elif 'parse_error' in r:
             parse_err.add(r['file'])
     out, src = {}, {}
@@ -69,7 +70,7 @@ def fingerprints(rev):
             seen[n] += 1
             key = n if seen[n] == 1 else f'{n}@{seen[n]}'
             fid = int(fid)
-            fns[key] = (fids[fid] if fid < len(fids) else '', int(line), spans.get((f, n, int(line)), 1))
+            fns[key] = (fids[fid] if fid < len(fids) else '', int(line), spans.get((f, int(line)), 1))
         out[f] = (init, fns)
     cache[rev] = (out, src)
     return cache[rev]
