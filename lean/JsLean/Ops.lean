@@ -125,15 +125,33 @@ is outside the model; holding it (a module-level constant) is not. -/
 def bigintLit (digits : String) : JS Val :=
   return .ref (← alloc { kind := .native "host:BigInt" #[.str (Str.ofString digits)], props := #[] })
 
-/-- `{ ...v }` into `o`: own enumerable properties, in order. -/
-def spreadInto (o v : Val) : JS Unit := do
+/-- A canonical array index key (`"0"`, `"17"`): such keys enumerate before the others. -/
+def isIndexKey (k : Key) : Bool :=
+  !k.isEmpty && k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) && (k.size == 1 || k[0]!.toNat != 48)
+
+/-- Own enumerable properties of `src` (at `v`) with their values, in insertion order
+(CopyDataProperties): an enumerable accessor's getter is called, in its place. -/
+def ownEnumValues (get : Val → Key → JS Val) (v : Val) (src : Obj) (what : String) :
+    JS (Array (Key × Val)) := do
+  if !src.enumAccessors then return src.props
+  -- Index keys go first in the key order; with accessors among them that order is not kept.
+  if src.enumAt.any (isIndexKey ·.1) || src.props.any (isIndexKey ·.1) then
+    unsup s!"{what} of an object with an accessor and index keys"
+  let mut out := #[]
+  for (k, x) in src.enumKeys do
+    match x with
+    | some x => out := out.push (k, x)
+    | none => out := out.push (k, ← get v k)
+  return out
+
+/-- `{ ...v }` into `o`: own enumerable properties, in order; `get` reads an accessor. -/
+def spreadInto (get : Val → Key → JS Val) (o v : Val) : JS Unit := do
   match v with
   | .undef | .null => pure ()
   | .ref a =>
     let src ← load a
-    if src.enumAccessors then unsup "spread of an object with an accessor"
     match src.kind with
-    | .plain | .array => for (k, x) in src.props do putProp o k x
+    | .plain | .array => for (k, x) in ← ownEnumValues get v src "spread" do putProp o k x
     | _ => unsup "spread of a built-in object"
   -- a string's code units, under their indices
   | .str s => for h : i in [0:s.size] do putProp o (keyOfNat i) (.str #[s[i]])
@@ -220,27 +238,27 @@ def deleteProp (o k : Val) : JS Val := do
     if ob.kind matches .array then
       if key.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then unsup "delete of an array element"
     if ob.hidden.any (·.1 == key) then unsup "delete of a non-enumerable property"
-    store a { ob with props := ob.props.filter (·.1 != key) }
+    store a (ob.dropProp key)
     return .bool true
   | .undef | .null => typeError "Cannot convert undefined or null to object"
   | _ => return .bool true
 
 /-- `{ a, ...rest } = v`: rest gets the own enumerable properties not named before
 (CopyDataProperties). -/
-def objectRest (v : Val) (excluded : Array Key) : JS Val := do
+def objectRest (get : Val → Key → JS Val) (v : Val) (excluded : Array Key) : JS Val := do
   match v with
   | .undef | .null => typeError "Cannot destructure undefined or null"
   | .ref a =>
     let o ← load a
-    if o.enumAccessors then unsup "object rest of an object with an accessor"
     match o.kind with
-    | .plain | .array => newObject (o.props.filter fun (k, _) => !excluded.contains k)
+    | .plain | .array => newObject ((← ownEnumValues get v o "object rest").filter fun (k, _) => !excluded.contains k)
     | _ => unsup "object rest of a built-in object"
   | .str _ => unsup "object rest of a string"
   | _ => newObject #[]
 
-/-- `get k() {}` / `set k(v) {}` in an object literal: an enumerable accessor. -/
-def defineLiteralAccessor (obj key g s : Val) : JS Unit := do
+/-- `get k() {}` / `set k(v) {}` in an object literal: an enumerable accessor (in the place of a
+data property it replaces, else last). -/
+def defineLiteralAccessor (obj key g s : Val) (enumerable : Bool := true) : JS Unit := do
   let k ← toKey key
   match obj with
   | .ref a =>
@@ -250,11 +268,20 @@ def defineLiteralAccessor (obj key g s : Val) : JS Unit := do
       | some (_, .accessor g0 s0) => (g0, s0)
       | _ => (Val.undef, Val.undef)
     let slot := Slot.accessor (if g matches .undef then g0 else g) (if s matches .undef then s0 else s)
-    let props := o.props.filter (·.1 != k)
+    -- Its place: kept if it is already an enumerable accessor, else that of the data property it
+    -- replaces, else after every own key so far.
+    let place := if !enumerable then none else match o.enumAt.find? (·.1 == k) with
+      | some (_, p) => some p
+      | none => some ((o.props.findIdx? (·.1 == k)).getD o.props.size)
+    let o := o.dropProp k
+    let enumAt := o.enumAt.filter (·.1 != k)
+    let enumAt := match place with
+      | some p => enumAt.push (k, p)
+      | none => enumAt
     let hidden := match o.hidden.findIdx? (·.1 == k) with
       | some i => o.hidden.set! i (k, slot)
       | none => o.hidden.push (k, slot)
-    store a { o with props, hidden, enumAccessors := true }
+    store a { o with hidden, enumAt, enumAccessors := !enumAt.isEmpty }
   | _ => unsup "accessor on a primitive"
 
 end JsLean

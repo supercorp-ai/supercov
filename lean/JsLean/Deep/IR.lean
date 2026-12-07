@@ -21,7 +21,7 @@ inductive Op where
   | strOfString | valStr | valNum | valBool | valExt | valRef | floatOfBits | floatOfNat
   -- Properties and calls
   | builtinGetP | getVP | getPropP | putV | putVP | putVD | callMethodP | callValP | globalCallP
-  | constructP | deleteProp | hasIn | spreadInto | objectRest | iterate | forInKeys
+  | constructP | deleteProp | hasIn | spreadIntoP | objectRestP | iterate | forInKeys
   -- Operators
   | addP | sub | mul | div | rem | expo | bitOr | bitAnd | bitXor | bitNot | shl | sar | shr
   | seqP | sneP | leqP | lneP | strictEqP | lt | gt | le | ge | typeOfP | typeOfGlobalP | instanceOf
@@ -42,7 +42,7 @@ def Op.all : Array Op := #[
   .regexNew, .bigintLit, .arg, .truthy, .isNullish, .toNum, .toStrP, .toStr, .toKey,
   .strOfString, .valStr, .valNum, .valBool, .valExt, .valRef, .floatOfBits, .floatOfNat,
   .builtinGetP, .getVP, .getPropP, .putV, .putVP, .putVD, .callMethodP, .callValP, .globalCallP,
-  .constructP, .deleteProp, .hasIn, .spreadInto, .objectRest, .iterate, .forInKeys,
+  .constructP, .deleteProp, .hasIn, .spreadIntoP, .objectRestP, .iterate, .forInKeys,
   .addP, .sub, .mul, .div, .rem, .expo, .bitOr, .bitAnd, .bitXor, .bitNot, .shl, .sar, .shr,
   .seqP, .sneP, .leqP, .lneP, .strictEqP, .lt, .gt, .le, .ge, .typeOfP, .typeOfGlobalP, .instanceOf,
   .classDefine, .classProto, .classMember, .defineMethod, .defineField, .defineAccessor,
@@ -70,8 +70,8 @@ def Op.ofName : String → Option Op
   | "putV" => some .putV | "putVP" => some .putVP | "putVD" => some .putVD
   | "callMethodP" => some .callMethodP | "callValP" => some .callValP
   | "globalCallP" => some .globalCallP | "constructP" => some .constructP
-  | "deleteProp" => some .deleteProp | "hasIn" => some .hasIn | "spreadInto" => some .spreadInto
-  | "objectRest" => some .objectRest | "iterate" => some .iterate | "forInKeys" => some .forInKeys
+  | "deleteProp" => some .deleteProp | "hasIn" => some .hasIn | "spreadIntoP" => some .spreadIntoP
+  | "objectRestP" => some .objectRestP | "iterate" => some .iterate | "forInKeys" => some .forInKeys
   | "addP" => some .addP | "sub" => some .sub | "mul" => some .mul | "div" => some .div
   | "rem" => some .rem | "expo" => some .expo | "bitOr" => some .bitOr | "bitAnd" => some .bitAnd
   | "bitXor" => some .bitXor | "bitNot" => some .bitNot | "shl" => some .shl | "sar" => some .sar

@@ -381,20 +381,15 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     newArray h.uncaught
   | "lean:prim#pendingTimers" => some do
     return .num ((← get).timers.filter (·.refd)).size.toFloat
-  -- `Object.defineProperty(o, k, { get, set, enumerable })`: an own accessor. An enumerable one
-  -- makes enumerating the object outside the model, as an object literal's accessor does.
+  -- `Object.defineProperty(o, k, { get, set, enumerable })`: an own accessor.
   | "lean:prim#defineAccessor" => some do
     let o := a0
     let k := args.getD 1 .undef
     let g := args.getD 2 .undef
     let s := args.getD 3 .undef
     let enumerable := truthy (args.getD 4 .undef)
-    let .ref a := o | typeError "Object.defineProperty called on non-object"
-    let before := (← load a).enumAccessors
-    defineLiteralAccessor o k g s
-    if !enumerable then
-      let ob ← load a
-      store a { ob with enumAccessors := before }
+    let .ref _ := o | typeError "Object.defineProperty called on non-object"
+    defineLiteralAccessor o k g s enumerable
     return o
   -- A fresh instance of the linked program at a module (a spawned child process runs it):
   -- `spawn(path, process)`, answered by the program's dispatch.
@@ -687,6 +682,12 @@ def getPropP (d : Dispatch) (v : Val) (k : Key) : JS Val := do
     | some run => return ← run
     | none => unsup s!"property {k.toString} of a platform object"
   resolveExt (← getPropD d v k)
+
+/-- `{ ...v }` into `o` (an accessor's getter is called). -/
+def spreadIntoP (d : Dispatch) (o v : Val) : JS Unit := spreadInto (getPropP d) o v
+
+/-- `{ a, ...rest } = v` (an accessor's getter is called). -/
+def objectRestP (d : Dispatch) (v : Val) (excluded : Array Key) : JS Val := objectRest (getPropP d) v excluded
 
 def getVP (d : Dispatch) (v k : Val) : JS Val := do getPropP d v (← toKey k)
 

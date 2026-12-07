@@ -930,7 +930,7 @@ impl<'s> Ctx<'s> {
                         }
                         ObjectPropertyKind::SpreadProperty(sp) => {
                             let v = self.expr(&sp.argument)?;
-                            let _ = write!(s, "; spreadInto {t} (← {v})");
+                            let _ = write!(s, "; spreadIntoP d {t} (← {v})");
                         }
                     }
                 }
@@ -1673,7 +1673,7 @@ impl<'s> Ctx<'s> {
                     }
                 }
                 if let Some(rest) = &o.rest {
-                    let r = format!("(← objectRest {src} #[{}])", keys.join(", "));
+                    let r = format!("(← objectRestP d {src} #[{}])", keys.join(", "));
                     self.assign_target(&rest.target, &r, pre, in_expr)?;
                 }
             }
@@ -2653,7 +2653,7 @@ impl<'s> Ctx<'s> {
                     self.bind_pattern(&prop.value, &get, out, ind, mutable)?;
                 }
                 if let Some(rest) = &o.rest {
-                    let r = format!("(← objectRest {t} #[{}])", keys.join(", "));
+                    let r = format!("(← objectRestP d {t} #[{}])", keys.join(", "));
                     self.bind_pattern(&rest.argument, &r, out, ind, mutable)?;
                 }
             }
@@ -3977,7 +3977,7 @@ impl Ctx<'_> {
                     self.bind_module(&prop.value, &get, out)?;
                 }
                 if let Some(rest) = &o.rest {
-                    let r = format!("(← objectRest {t} #[{}])", keys.join(", "));
+                    let r = format!("(← objectRestP d {t} #[{}])", keys.join(", "));
                     self.bind_module(&rest.argument, &r, out)?;
                 }
                 Ok(())

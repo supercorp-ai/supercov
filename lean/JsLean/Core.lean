@@ -131,10 +131,33 @@ structure Obj where
   hidden : Array (Key × Slot) := #[]
   /-- Private fields and methods, by the class constructor that declares the name and its name. -/
   privs : Array (Ref × Key × Val) := #[]
-  /-- Some accessor in `hidden` is enumerable (an object literal's `get`/`set`): enumerating own
-  keys is then outside the model, since `props` and `hidden` do not keep one insertion order. -/
+  /-- Some accessor in `hidden` is enumerable (an object literal's `get`/`set`). -/
   enumAccessors : Bool := false
+  /-- The enumerable accessors, each with its place among the own enumerable keys: the number of
+  `props` entries before it. With `props` this gives the one insertion order of own keys. -/
+  enumAt : Array (Key × Nat) := #[]
   deriving Inhabited, Repr
+
+/-- Remove the data property `k`, keeping the enumerable accessors' places. -/
+def Obj.dropProp (o : Obj) (k : Key) : Obj :=
+  match o.props.findIdx? (·.1 == k) with
+  | none => o
+  | some i =>
+    { o with props := o.props.eraseIdxIfInBounds i,
+             enumAt := o.enumAt.map fun (k', p) => (k', if p > i then p - 1 else p) }
+
+/-- Own enumerable keys in insertion order: each data property's value (`some`), or an
+enumerable accessor (`none`, read through its getter). -/
+def Obj.enumKeys (o : Obj) : Array (Key × Option Val) := Id.run do
+  if o.enumAt.isEmpty then return o.props.map fun (k, v) => (k, some v)
+  let mut out := #[]
+  for h : i in [0:o.props.size + 1] do
+    for (k, p) in o.enumAt do
+      if p == i then out := out.push (k, none)
+    if h' : i < o.props.size then
+      let (k, v) := o.props[i]
+      out := out.push (k, some v)
+  return out
 
 inductive Abrupt where
   | throw (v : Val)
@@ -667,7 +690,27 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
 
 def putProp (v : Val) (k : Key) (x : Val) : JS Unit := putPropWith (fun _ _ _ => unsup "a setter called without dispatch") v k x
 
-def putV (v k x : Val) : JS Unit := do putProp v (← toKey k) x
+/-- `k: x` in an object literal (CreateDataProperty): over an own accessor of the same name (an
+earlier `get k()`), a data property in its place. -/
+def putV (v k x : Val) : JS Unit := do
+  let key ← toKey k
+  if let .ref a := v then
+    let o ← load a
+    if let some i := o.hidden.findIdx? (·.1 == key) then
+      -- in the accessor's place: after the accessors before it at the same position
+      let p := match o.enumAt.findIdx? (·.1 == key) with
+        | some j => some (j, o.enumAt[j]!.2)
+        | none => none
+      let hidden := o.hidden.eraseIdxIfInBounds i
+      match p with
+      | some (j, pos) =>
+        let enumAt := (o.enumAt.mapIdx fun j' (k', q) =>
+          (k', if q > pos || (q == pos && j' > j) then q + 1 else q)).eraseIdxIfInBounds j
+        store a { o with hidden, enumAt, enumAccessors := !enumAt.isEmpty,
+                         props := o.props.insertIdxIfInBounds pos (key, x) }
+      | none => store a { o with hidden, props := o.props.push (key, x) }
+      return
+  putProp v key x
 
 /-! ## Errors and throw -/
 

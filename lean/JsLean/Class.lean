@@ -43,7 +43,10 @@ def setHidden (target : Val) (k : Key) (s : Slot) : JS Unit := do
   match target with
   | .ref a =>
     let o ← load a
-    let o := { o with props := o.props.filter (·.1 != k) }
+    -- a non-enumerable member: no longer an own enumerable key
+    let o := o.dropProp k
+    let enumAt := o.enumAt.filter (·.1 != k)
+    let o := { o with enumAt, enumAccessors := !enumAt.isEmpty }
     match o.hidden.findIdx? (·.1 == k) with
     | some i => store a { o with hidden := o.hidden.set! i (k, s) }
     | none => store a { o with hidden := o.hidden.push (k, s) }
