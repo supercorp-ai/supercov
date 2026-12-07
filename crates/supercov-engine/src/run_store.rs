@@ -182,6 +182,10 @@ pub struct RunMetadata {
     /// evidence was recorded under, which the evidence names as its scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured_as: Option<String>,
+    /// The coverage kinds the run measured, where `--metric` narrowed them:
+    /// absent for every kind, as a run recorded before the flag reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<Vec<String>>,
 }
 
 /// A run published from the same command as another.
@@ -267,6 +271,7 @@ fn create_analyzable_run(
         kind: "if".into(),
     };
     let manifest = CoverageManifest {
+        metrics: None,
         unmeasured: Vec::new(),
         decisions: vec![decision.clone()],
         points: vec![PointMeta {
@@ -495,6 +500,7 @@ fn create_analyzable_run(
         companions: None,
         supersedes: None,
         measured_as: None,
+        metrics: None,
     };
     fs::write(
         directory.join("run.json"),
@@ -2160,6 +2166,7 @@ mod tests {
             companions: None,
             supersedes: None,
             measured_as: None,
+            metrics: None,
         };
         fs::write(
             directory.join("run.json"),

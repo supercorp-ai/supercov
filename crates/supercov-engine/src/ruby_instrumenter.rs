@@ -807,6 +807,7 @@ impl<'a> Collector<'a> {
             source,
             line_starts,
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: Vec::new(),
                 points: Vec::new(),

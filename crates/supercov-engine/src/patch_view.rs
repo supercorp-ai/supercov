@@ -326,6 +326,7 @@ mod tests {
             })
             .collect();
         RunView {
+            not_measured: Vec::new(),
             source_neighbourhoods,
             schema_version: RUN_VIEW_SCHEMA_VERSION,
             run: "run_1".into(),

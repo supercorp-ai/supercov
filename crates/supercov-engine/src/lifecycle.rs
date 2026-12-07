@@ -1027,6 +1027,11 @@ pub(crate) fn publish_run_with_fault(
     metadata
         .recorded_by
         .get_or_insert_with(|| env!("CARGO_PKG_VERSION").to_owned());
+    // And which coverage kinds it measured, where `--metric` narrowed them; a
+    // merge says that itself.
+    if metadata.metrics.is_none() && metadata.merged != Some(true) {
+        metadata.metrics = crate::metric_selection::selected().names();
+    }
     // And which runs of its measurement it was measured after, here: a merge
     // made with no run named takes it in their place. Taking the newest run
     // of each command instead dropped all but one of four machines' shards,
@@ -1761,6 +1766,7 @@ pub(crate) fn test_run_metadata(id: &str, bytes: u64) -> RunMetadata {
         companions: None,
         supersedes: None,
         measured_as: None,
+        metrics: None,
     }
 }
 

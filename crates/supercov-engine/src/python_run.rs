@@ -614,6 +614,7 @@ fn run_direct_python_in(
             companions: None,
             supersedes: None,
             measured_as: None,
+            metrics: None,
         };
         drop(run);
         let run_directory = publish_archived_run(
@@ -1239,6 +1240,7 @@ mod tests {
             companions: None,
             supersedes: None,
             measured_as: None,
+            metrics: None,
         }
     }
 

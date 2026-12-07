@@ -411,6 +411,7 @@ mod tests {
         CoverageReportRequest {
             run_id: "run".into(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: vec![],
                 points: vec![PointMeta {

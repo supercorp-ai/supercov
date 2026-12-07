@@ -4048,6 +4048,7 @@ mod tests {
         let report = analyze_coverage_results(&CoverageReportRequest {
             run_id: "run".into(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: vec!["declined".into()],
                 decisions: vec![decision("ran", 2), decision("skipped", 5)],
                 points: vec![

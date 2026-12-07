@@ -53,6 +53,7 @@ impl PreparedRustProject {
             crate_roots: Vec::new(),
             runtime_module: String::new(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: Vec::new(),
                 points: Vec::new(),
@@ -218,6 +219,7 @@ fn collect_depinfo_files(
     workspace: &Path,
     compiled: &mut BTreeSet<String>,
 ) -> usize {
+    // fault-site: rust-project.collect-depinfo-files.read-dir
     let Ok(entries) = fs::read_dir(directory) else {
         return 0;
     };
@@ -963,6 +965,7 @@ pub fn prepare_rust_project_for(
     }
     let runtime_path = format!("crate::{runtime_module}");
     let mut manifest = CoverageManifest {
+        metrics: None,
         unmeasured: Vec::new(),
         decisions: Vec::new(),
         points: Vec::new(),
@@ -1152,6 +1155,7 @@ impl PreparedRustProject {
             crate_roots: Vec::new(),
             runtime_module: String::new(),
             manifest: CoverageManifest {
+                metrics: None,
                 unmeasured: Vec::new(),
                 decisions: Vec::new(),
                 points: Vec::new(),
@@ -1295,6 +1299,7 @@ pub(crate) fn prepare_rust_strong_project(
         crate_roots,
         runtime_module,
         manifest: CoverageManifest {
+            metrics: None,
             unmeasured: Vec::new(),
             decisions: Vec::new(),
             points: Vec::new(),

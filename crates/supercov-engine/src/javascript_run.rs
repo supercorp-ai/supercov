@@ -691,6 +691,12 @@ fn run_javascript(
         crate::source_manifest::digest(&project.root.to_string_lossy()),
         crate::source_manifest::digest(&(&project.source_files, &source_roots, probes))
     );
+    // A copy made for some coverage kinds holds only their probes: another
+    // set instruments again. Every kind keeps the key it had.
+    let frontend_cache_key = match crate::metric_selection::selected().names() {
+        Some(names) => format!("{frontend_cache_key}:{}", names.join(",")),
+        None => frontend_cache_key,
+    };
     let prior_workspace = cached_workspace_path(&root, cleanup.lock());
     let reusable_frontend = read_javascript_frontend_cache(&prior_workspace, &frontend_cache_key);
     let cached_paths = reusable_frontend
@@ -1489,6 +1495,7 @@ fn run_javascript(
             companions: None,
             supersedes: None,
             measured_as: None,
+            metrics: None,
         };
         // Each server's run is built before any is published, so each can
         // name the others: the first under the command's run id, which `runs
@@ -1771,6 +1778,7 @@ fn run_javascript(
         companions: None,
         supersedes: None,
         measured_as: None,
+        metrics: None,
     };
     // Each server's run beside the browser run, under an id of its own that
     // sorts after it: `runs latest` stays the browser run. Published first,

@@ -524,6 +524,10 @@ pub(crate) struct ReadTransformer<'a, 'n> {
     pub base: usize,
     pub nodes: &'n HashMap<SpanKey, (usize, Vec<String>)>,
     pub done: HashSet<SpanKey>,
+    /// The text each wrapper adds, with the helper's name as `mark` gives
+    /// it until the walk has named the helpers.
+    pub edits: crate::js_edits::Edits,
+    pub mark: fn(&'static str) -> String,
 }
 
 impl<'a> ReadTransformer<'a, '_> {
@@ -546,6 +550,29 @@ impl<'a> VisitMut<'a> for ReadTransformer<'a, '_> {
             Expression::ObjectExpression(_) | Expression::ArrayExpression(_)
         ) && self.nodes.contains_key(&span)
             && self.done.insert(span);
+        if tracked {
+            // Recorded before the walk: the wrapper of a literal is outside
+            // any wrapper of the literals in it.
+            let (first, keys) = &self.nodes[&span];
+            let whole = expression.span();
+            let keys = keys
+                .iter()
+                .map(|read_key| crate::js_edits::string(read_key))
+                .collect::<Vec<_>>()
+                .join(",");
+            self.edits.wrap(
+                whole.start,
+                whole.end,
+                &format!(
+                    "{}({},{},[{keys}],",
+                    (self.mark)("trackV2"),
+                    self.file,
+                    crate::js_edits::number(self.base + first)
+                ),
+                ")",
+                true,
+            );
+        }
         walk_mut::walk_expression(self, expression);
         if !tracked {
             return;
@@ -617,6 +644,12 @@ pub(crate) struct ResumeTransformer<'a, 'n> {
     /// The file's probe binding (`__scF`).
     pub file: String,
     pub helper: &'n mut dyn FnMut(&'static str) -> String,
+    /// The calls' text, around an await (`Stage::Resume`).
+    pub edits: crate::js_edits::Edits,
+    /// The `for await` bodies' blocks, outside the probes in them
+    /// (`Stage::ResumeLoop`).
+    pub loops: crate::js_edits::Edits,
+    pub mark: fn(&'static str) -> String,
 }
 
 impl<'a> ResumeTransformer<'a, '_> {
@@ -648,6 +681,17 @@ impl<'a> VisitMut<'a> for ResumeTransformer<'a, '_> {
     fn visit_class(&mut self, _: &mut oxc_ast::ast::Class<'a>) {}
 
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+        if let Expression::AwaitExpression(awaited) = expression {
+            // Before the walk: an await's call is outside that of an await
+            // in it (`await await x`).
+            self.edits.wrap(
+                awaited.span.start,
+                awaited.span.end,
+                &format!("{}({},", (self.mark)("resumeV2"), self.file),
+                ")",
+                false,
+            );
+        }
         walk_mut::walk_expression(self, expression);
         if matches!(expression, Expression::AwaitExpression(_)) {
             let awaited = expression.take_in(self.ast.allocator);
@@ -660,6 +704,19 @@ impl<'a> VisitMut<'a> for ResumeTransformer<'a, '_> {
         if !statement.r#await {
             return;
         }
+        // A top-level loop's body (this pass enters no function): the
+        // statement probe's block around the author's statement, or a
+        // statement with no point and no `;` to leave out (an empty one, a
+        // block, a label).
+        let body = statement.body.span();
+        // The block opens with the call, outside a probe's block in it.
+        self.loops.open_statement(body.start, body.end, "{");
+        self.loops.open_statement_with(
+            body.start,
+            body.end,
+            format!("{}({});", (self.mark)("resumeV2"), self.file),
+        );
+        self.loops.close_statement(body.end, body.start, "}");
         let mark = self
             .ast
             .statement_expression(Span::default(), self.call(None));

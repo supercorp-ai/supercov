@@ -426,6 +426,40 @@ fn patch_says_what_a_test_still_needs_on_each_changed_line() {
     // A line no test ran needs only that: what is inside it follows.
     assert_eq!(needs[1]["needs"], serde_json::json!([]), "{json}");
 
+    // Two conditions of one decision that one test would show are named
+    // once, each fact before the test that would show it.
+    project.git(&["checkout", "--", "src/cart.js"]);
+    project.edit(
+        "src/cart.js",
+        "  return Math.round(sum * 100) / 100;",
+        "  if (coupon && coupon.percent > 100) {\n    sum = 0;\n  }\n  return Math.round(sum * 100) / 100;",
+    );
+    project.measure(&[]);
+    let json = project
+        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
+        .json();
+    assert_eq!(json["data"]["needs"][0]["line"], 9, "{json}");
+    let needs = json["data"]["needs"][0]["needs"].as_array().unwrap();
+    let words = needs
+        .iter()
+        .map(|need| need.as_str().unwrap())
+        .collect::<Vec<_>>();
+    let once = words.iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(once.len(), words.len(), "{json}");
+    let tests = words
+        .iter()
+        .position(|need| need.starts_with("needs "))
+        .unwrap();
+    assert!(
+        words[..tests].iter().all(|need| !need.contains("needs ")),
+        "{json}"
+    );
+    assert_eq!(
+        words[tests..],
+        ["needs `coupon` true, `coupon.percent > 100` true, decision true"],
+        "{json}"
+    );
+
     // A change every test runs all of leaves nothing to say.
     project.git(&["checkout", "--", "src/cart.js"]);
     project.edit("src/cart.js", "  let sum = 0;", "  let sum = 0 * 1;");
@@ -438,6 +472,61 @@ fn patch_says_what_a_test_still_needs_on_each_changed_line() {
         .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
         .json();
     assert_eq!(covered["data"]["needs"], serde_json::json!([]), "{covered}");
+}
+
+/// A JVM run counts statements as its lines, so a changed `if` is no line
+/// of its own; a patch still lists what a test needs on it.
+#[test]
+fn a_patch_lists_what_a_changed_jvm_decision_needs() {
+    let maven = std::process::Command::new("mvn")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !maven {
+        return;
+    }
+    let project = Project::empty("patch-needs-jvm");
+    project.write("pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>example</groupId>\n  <artifactId>shipping</artifactId>\n  <version>1.0</version>\n  <properties>\n    <maven.compiler.source>17</maven.compiler.source>\n    <maven.compiler.target>17</maven.compiler.target>\n    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>\n  </properties>\n  <dependencies>\n    <dependency>\n      <groupId>org.junit.jupiter</groupId>\n      <artifactId>junit-jupiter</artifactId>\n      <version>5.10.2</version>\n      <scope>test</scope>\n    </dependency>\n  </dependencies>\n  <build>\n    <plugins>\n      <plugin>\n        <groupId>org.apache.maven.plugins</groupId>\n        <artifactId>maven-surefire-plugin</artifactId>\n        <version>3.2.5</version>\n      </plugin>\n    </plugins>\n  </build>\n</project>\n");
+    project.write(
+        "src/main/java/shop/Shipping.java",
+        "package shop;\n\npublic final class Shipping {\n    public static int cost(int weight, boolean express, boolean member) {\n        int cost = 5 + weight * 2;\n        if (express) {\n            cost *= 2;\n        }\n        return cost;\n    }\n}\n",
+    );
+    project.write("src/test/java/shop/ShippingTest.java", "package shop;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass ShippingTest {\n    @Test\n    void standard() {\n        assertEquals(9, Shipping.cost(2, false, false));\n    }\n\n    @Test\n    void members() {\n        assertEquals(9, Shipping.cost(2, false, true));\n    }\n}\n");
+    project.git(&["init", "-q"]);
+    project.commit("shipping");
+    project.edit(
+        "src/main/java/shop/Shipping.java",
+        "        return cost;",
+        "        if (member && express) {\n            cost -= 3;\n        }\n        return cost;",
+    );
+    project.supercov(&["test"]).succeeds();
+    let json = project
+        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
+        .json();
+    let needs = json["data"]["needs"].as_array().unwrap();
+    let decision = needs
+        .iter()
+        .find(|need| need["source"] == "if (member && express) {")
+        .unwrap_or_else(|| panic!("{json}"));
+    assert_eq!(decision["line"], 9, "{json}");
+    assert_eq!(decision["state"], "part", "{json}");
+    // The JVM reports the decision never true once per condition: said once.
+    assert_eq!(
+        decision["needs"],
+        serde_json::json!([
+            "decision never true",
+            "`member` was seen both ways but never deciding the result alone",
+            "`express` was never true",
+            "needs `member` true, `express` true, decision true"
+        ]),
+        "{json}"
+    );
+    assert!(
+        needs
+            .iter()
+            .any(|need| need["source"] == "cost -= 3;" && need["state"] == "missing"),
+        "{json}"
+    );
 }
 
 /// A line whose only gap is code outside measurement needs no test, so a
@@ -1789,7 +1878,7 @@ fn a_test_command_whose_separator_was_lost_is_measured() {
         .supercov(&["--exact-attribution", "frobnicate"])
         .exits(2);
     assert!(
-        flagged.contains("--exact-attribution goes before"),
+        flagged.contains("options go before the command"),
         "{flagged}"
     );
     assert_eq!(runs(), 5);
@@ -9632,6 +9721,133 @@ fn a_command_is_watched_stopped_and_passed_through_whole() {
     assert!(long.contains(&"x".repeat(70000)), "{} bytes", long.len());
 }
 
+/// A module added since the last run is measured on the next, though the
+/// target still holds the earlier build's record of what it compiled: what
+/// counts as compiled is read once the run's own build has happened, by
+/// rustdoc for doctests alone and by nextest for itself. A module whose
+/// `#[cfg]` is off stays out, as no build compiled it.
+#[test]
+fn a_module_added_since_the_last_run_is_measured() {
+    let project = Project::empty("rust-grown-module");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"grown\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "/// ```\n/// assert_eq!(grown::a::one(), 1);\n/// ```\npub mod a;\n#[cfg(feature = \"never\")]\npub mod off;\n",
+    );
+    project.write("src/a.rs", "pub fn one() -> u32 { 1 }\n");
+    project.write("src/off.rs", "pub fn off() -> u32 { 0 }\n");
+    project.git(&["init", "-q"]);
+    project.commit("one module");
+    let scope = |project: &Project| {
+        project
+            .supercov(&["runs", "latest", "scope", "--files"])
+            .succeeds()
+    };
+    project
+        .supercov(&["--", "cargo", "test", "--doc"])
+        .succeeds();
+    assert!(
+        scope(&project).contains("EXCLUDED  src/off.rs  not compiled by this build"),
+        "{}",
+        scope(&project)
+    );
+
+    let grow = |module: &str, value: u32| {
+        let lib = std::fs::read_to_string(project.root.join("src/lib.rs")).unwrap();
+        project.write(
+            "src/lib.rs",
+            &format!("{lib}/// ```\n/// assert_eq!(grown::{module}::get(), {value});\n/// ```\npub mod {module};\n"),
+        );
+        project.write(
+            &format!("src/{module}.rs"),
+            &format!("pub fn get() -> u32 {{ {value} }}\n"),
+        );
+        project.commit(module);
+    };
+    grow("b", 2);
+    let doc = project.supercov(&["--", "cargo", "test", "--doc"]);
+    let said = format!("{}{}", doc.stdout(), doc.stderr());
+    assert_eq!(doc.code(), 0, "{said}");
+    assert!(!said.contains("not compiled"), "{said}");
+    let files = scope(&project);
+    contains_all(
+        &files,
+        &[
+            "INCLUDED  src/a.rs",
+            "INCLUDED  src/b.rs",
+            "EXCLUDED  src/off.rs  not compiled by this build",
+        ],
+    );
+
+    if nextest_installed() {
+        project.write(
+            "tests/c.rs",
+            "#[test]\nfn three() {\n    assert_eq!(grown::c::get(), 3);\n}\n",
+        );
+        grow("c", 3);
+        let nextest = project.supercov(&["--", "cargo", "nextest", "run"]);
+        let said = format!("{}{}", nextest.stdout(), nextest.stderr());
+        assert_eq!(nextest.code(), 0, "{said}");
+        let files = scope(&project);
+        contains_all(
+            &files,
+            &[
+                "INCLUDED  src/c.rs",
+                "EXCLUDED  src/off.rs  not compiled by this build",
+            ],
+        );
+    }
+}
+
+/// A linked worktree inside the project (`git worktree add`, as an agent's
+/// `.claude/worktrees`) is another checkout, left out of the instrumented
+/// copy; a submodule is the project's and is copied.
+#[test]
+fn a_worktree_inside_the_project_is_not_copied() {
+    let library = Project::empty("worktree-submodule-source");
+    library.write("index.js", "module.exports = 1;\n");
+    library.git(&["init", "-q"]);
+    library.commit("library");
+
+    let project = Project::empty("worktree-inside");
+    project.write(
+        "src/one.js",
+        "module.exports = (x) => (x ? require('../vendor/lib') : 0);\n",
+    );
+    // The test runs in the copy: it sees the submodule and the rest of
+    // `.claude`, and no worktree.
+    project.write(
+        "test/one.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\nconst { existsSync } = require('node:fs');\ntest('one', () => {\n  assert.equal(require('../src/one')(true), 1);\n  assert.ok(existsSync('.claude/settings.json'), 'the rest of .claude');\n  assert.ok(!existsSync('.claude/worktrees/side'), 'the worktree');\n});\n",
+    );
+    project.write(".claude/settings.json", "{}\n");
+    project.write(".gitignore", ".claude/worktrees/\n");
+    project.git(&["init", "-q"]);
+    // git reads a verbatim Windows path (`\\?\C:\...`) as a host name.
+    let library_root = library.root.to_str().unwrap();
+    let library_root = library_root.strip_prefix(r"\\?\").unwrap_or(library_root);
+    project.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        library_root,
+        "vendor/lib",
+    ]);
+    project.commit("one");
+    project.git(&["worktree", "add", "-q", ".claude/worktrees/side"]);
+    project.write(".claude/worktrees/side/target/big.bin", "build output\n");
+
+    let ran = project.supercov(&["--", "node", "--test"]);
+    let said = format!("{}{}", ran.stdout(), ran.stderr());
+    assert_eq!(ran.code(), 0, "{said}");
+    assert!(said.contains("pass 1"), "{said}");
+}
+
 #[test]
 fn cargo_reached_in_every_form_runs_what_it_was_asked() {
     let project = Project::empty("cargo-forms");
@@ -14311,7 +14527,7 @@ fn the_wrapped_command_exits_as_it_would_alone_and_a_missing_root_is_named() {
         project
             .supercov(&["--exact-attribution", "frobnicate"])
             .exits(2)
-            .contains("--exact-attribution goes before the command")
+            .contains("options go before the command")
     );
     // Every root named missing is a mistake to name.
     let roots = project.supercov_with(
@@ -17393,13 +17609,13 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.canonicalize#13",
             "fs.canonicalize#14",
             "fs.create_dir#2",
-            "fs.read_dir#9",
+            "fs.read_dir#8",
             // The doctest runner: Supercov's own path resolved, the packages
             // it recorded listed and read, a doctest's evidence listed.
             "fs.canonicalize#15",
-            "fs.read_dir#10",
+            "fs.read_dir#9",
             "fs.read#9 => rust-owned-doctests.run-doctests.read-file",
-            "fs.read_dir#9@2",
+            "fs.read_dir#8@2",
             // The processes the run starts: Cargo's metadata, the test
             // build, rustc's libdir and sysroot, a test binary's listing,
             // the test processes and the doctests'.
@@ -17441,9 +17657,9 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 "fs.create_dir_all#8",
                 "fs.canonicalize#12",
                 "fs.canonicalize#5@3",
-                "fs.read_dir#9",
+                "fs.read_dir#8",
                 "fs.read#7",
-                "fs.read_dir#10",
+                "fs.read_dir#9",
                 // nextest's version, rustc through Cargo's configuration,
                 // the test list, Cargo's metadata, the run.
                 "spawn#rust-owned-nextest.run-nextest.launch-output-1 => rust-owned-nextest.run-nextest.launch-output-1",
@@ -22167,11 +22383,19 @@ fn a_patch_of_a_failed_or_stale_run_says_what_it_can() {
 
 /// After its build a Rust run says which files the build did not compile
 /// and reads back what its builds settled of each `#[cfg]` gate: either
-/// failing ends the run, by `cargo test` or by nextest.
+/// failing ends the run, by `cargo test` or by nextest. A target directory
+/// it cannot read declines nothing: every file stays in the denominator.
 #[test]
 fn a_rust_run_whose_step_after_the_build_fails_says_so() {
+    // The note on files not compiled comes once the tests have run: the
+    // run's third line, `cargo test`'s fifth after two of libtest's.
     for (command, fault, place) in [
-        (&["cargo", "test"][..], "diagnostics@3", "diagnostics"),
+        (&["cargo", "test"][..], "diagnostics@5", "diagnostics"),
+        (
+            &["cargo", "nextest", "run"][..],
+            "diagnostics@3",
+            "diagnostics",
+        ),
         (
             &["cargo", "test"][..],
             "fs.read_dir#rust-runtime.settle-under.read-dir",
@@ -22202,6 +22426,42 @@ fn a_rust_run_whose_step_after_the_build_fails_says_so() {
         let stderr = ran.stderr();
         assert_eq!(ran.code(), 1, "{command:?} {fault}: {stderr}");
         assert!(fired_at(&stderr, place), "{command:?} {fault}: {stderr}");
+        if fault.starts_with("diagnostics") {
+            // The line the fault took is the note on files not compiled: the
+            // tests had run and said so last (`Doc-tests` under `cargo test`,
+            // nextest's `Summary`), and that note was not written.
+            let before = stderr
+                .lines()
+                .take_while(|text| !text.contains("fault at"))
+                .last()
+                .unwrap_or_default();
+            assert!(
+                (before.contains("Doc-tests") || before.contains("Summary"))
+                    && !stderr.contains("did not compile"),
+                "{command:?} {fault}: {stderr}"
+            );
+        }
+        if command[1] == "test" && fault.starts_with("diagnostics") {
+            let unread = project.supercov_with(
+                &arguments,
+                &[(
+                    "SUPERCOV_TEST_FAULT",
+                    "fs.read_dir#rust-project.collect-depinfo-files.read-dir",
+                )],
+            );
+            let stderr = unread.stderr();
+            assert_eq!(unread.code(), 0, "{stderr}");
+            assert!(!stderr.contains("did not compile"), "{stderr}");
+            let files = project
+                .supercov(&["runs", "latest", "scope", "--files"])
+                .succeeds();
+            assert!(
+                files
+                    .lines()
+                    .any(|line| line.contains("INCLUDED") && line.contains("src/gated.rs")),
+                "{files}"
+            );
+        }
     }
 }
 
@@ -34249,4 +34509,493 @@ fn lines_after_bindings_that_cannot_throw_are_covered_by_the_test_that_ran_them(
             .succeeds();
         assert!(read.contains("NOT COVERED"), "{line}: {read}");
     }
+}
+
+/// `--metric`, repeated, picks the coverage kinds a run measures. A comma, a
+/// name that is no kind, or a flag with no kind is refused before the command
+/// runs. A run that leaves kinds out says so on its first line and in its
+/// summary, lists no number for them, and refuses a floor on them; `all`, or
+/// a set that is every kind, is a run as without the flag.
+#[test]
+fn metric_picks_the_coverage_kinds_a_run_measures() {
+    let project = Project::cart("metric-selection");
+    for (arguments, said) in [
+        (
+            vec!["--metric", "lines,branches", "--", "node", "--test"],
+            "--metric takes one kind: repeat the flag (--metric lines --metric branches)",
+        ),
+        (
+            vec!["--metric", "paths", "--", "node", "--test"],
+            "--metric paths is no coverage kind; use one of all, lines, statements, functions, branches, mcdc",
+        ),
+        (vec!["--metric"], "--metric needs a coverage kind"),
+        (
+            vec!["--metric", "--", "node", "--test"],
+            "--metric needs a coverage kind",
+        ),
+        (vec!["--metric", "lines"], "options go before the command"),
+    ] {
+        let out = project.supercov(&arguments).exits(2);
+        assert!(out.contains(said), "{arguments:?}: {out}");
+    }
+    assert!(!project.root.join(".supercov/runs").exists(), "nothing ran");
+
+    // Lines alone, after --exact-attribution, with the `--` lost on the way.
+    let ran = project.supercov(&["--exact-attribution", "--metric", "lines", "node", "--test"]);
+    ran.succeeds();
+    assert!(
+        ran.stderr().starts_with(
+            "[supercov] Measuring lines, statements, functions (branches and MC/DC off: not measured in this run)\n"
+        ),
+        "{}",
+        ran.stderr()
+    );
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    contains_all(
+        &summary,
+        &[
+            "Measuring lines, statements, functions (branches and MC/DC off: not measured in this run)",
+            "Lines      76.92% (10/13)",
+            "Branches   not measured in this run (rerun with --metric branches)",
+            "MC/DC      not measured in this run (rerun with --metric mcdc)",
+        ],
+    );
+    let json = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(
+        json["data"]["notMeasured"],
+        serde_json::json!(["branches", "mcdc"])
+    );
+    assert_eq!(json["data"]["coverage"]["branches"]["total"], 0);
+    let listed = project.supercov(&["runs", "--json"]).json();
+    assert!(
+        listed["data"]["runs"][0].get("branches").is_none(),
+        "{listed}"
+    );
+    assert!(listed["data"]["runs"][0].get("mcdc").is_none(), "{listed}");
+    let checked = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--min-lines",
+            "50",
+            "--min-mcdc",
+            "10",
+        ])
+        .exits(2);
+    contains_all(
+        &checked,
+        &[
+            "mcdc was not measured in this run; rerun with --metric mcdc to judge --min-mcdc",
+            "mcdc             n/a  0/0",
+        ],
+    );
+    project
+        .supercov(&["runs", "latest", "check", "--min-lines", "50"])
+        .succeeds();
+
+    // Branches without MC/DC, through `test`.
+    let ran = project.supercov(&["--metric", "branches", "test"]);
+    assert!(
+        ran.stderr().contains(
+            "[supercov] Measuring lines, statements, functions, branches (MC/DC off: not measured in this run)"
+        ),
+        "{}",
+        ran.stderr()
+    );
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    contains_all(
+        &summary,
+        &[
+            "Branches   50.00% (4/8)",
+            "MC/DC      not measured in this run (rerun with --metric mcdc)",
+        ],
+    );
+
+    // Every kind, however it is asked for, is a run as without the flag.
+    for every in [
+        vec!["--metric", "all"],
+        vec!["--metric", "lines", "--metric", "mcdc"],
+    ] {
+        let arguments = [every.as_slice(), &["--", "node", "--test"]].concat();
+        let ran = project.supercov(&arguments);
+        ran.succeeds();
+        assert!(!ran.stderr().contains("Measuring"), "{}", ran.stderr());
+        let summary = project.supercov(&["runs", "latest"]).succeeds();
+        contains_all(
+            &summary,
+            &["Branches   50.00% (4/8)", "MC/DC      20.00% (1/5)"],
+        );
+        let run = project.latest();
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                project
+                    .root
+                    .join(".supercov/runs")
+                    .join(&run)
+                    .join("run.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(record.get("metrics").is_none(), "{record}");
+    }
+
+    // A record whose kinds no release wrote reads as every kind.
+    let run = project.latest();
+    let path = project
+        .root
+        .join(".supercov/runs")
+        .join(&run)
+        .join("run.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["metrics"] = serde_json::json!(["paths"]);
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(summary.contains("MC/DC      20.00% (1/5)"), "{summary}");
+}
+
+/// A run that left kinds out (`--metric`) has no obligation of them anywhere:
+/// no file or line reads as missing a branch nobody measured, a decision is
+/// named as not measured, and exports leave the kind out where their format
+/// allows. Runs merge kind by kind, naming the runs that left a kind out.
+#[test]
+fn a_run_that_left_kinds_out_has_no_obligation_of_them_anywhere() {
+    let project = Project::cart("metric-obligations");
+    project
+        .supercov(&["--metric", "lines", "--", "node", "--test"])
+        .succeeds();
+    let lines_only = project.latest();
+    for query in [
+        vec!["runs", "latest", "files"],
+        vec!["runs", "latest", "gaps"],
+    ] {
+        let out = project.supercov(&query).succeeds();
+        assert!(
+            out.contains("branch outcomes 0  MC/DC conditions 0"),
+            "{query:?}: {out}"
+        );
+    }
+    let detail = project
+        .supercov(&["runs", "latest", "file", "src/cart.js"])
+        .succeeds();
+    contains_all(
+        &detail,
+        &[
+            "Branch outcomes not taken       0",
+            "MC/DC conditions not shown      0",
+        ],
+    );
+    let decision = project
+        .supercov(&["runs", "latest", "decision", "src/cart.js:13"])
+        .exits(2);
+    assert!(
+        decision.contains(
+            "src/cart.js:13: decisions were not measured in this run; rerun with --metric mcdc"
+        ),
+        "{decision}"
+    );
+    let reports = project.root.join("reports");
+    for (format, absent) in [("lcov", "BRF:"), ("jacoco", "type=\"BRANCH\"")] {
+        let path = reports.join(format);
+        project
+            .supercov(&[
+                "runs",
+                "report",
+                "--format",
+                format,
+                "--output",
+                path.to_str().unwrap(),
+            ])
+            .succeeds();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(absent), "{format}: {text}");
+    }
+    let html = reports.join("html");
+    project
+        .supercov(&[
+            "runs",
+            "report",
+            "--format",
+            "html",
+            "--output",
+            html.to_str().unwrap(),
+        ])
+        .succeeds();
+    let page = std::fs::read_to_string(html.join("index.html")).unwrap();
+    assert!(page.contains("not measured in this run"), "{page}");
+
+    // Branches without MC/DC keep the branches a test missed.
+    project
+        .supercov(&["--metric", "branches", "--", "node", "--test"])
+        .succeeds();
+    let gaps = project.supercov(&["runs", "latest", "gaps"]).succeeds();
+    assert!(
+        gaps.contains("branch outcomes 4  MC/DC conditions 0"),
+        "{gaps}"
+    );
+    // Its gate judges branches and refuses MC/DC alone.
+    project
+        .supercov(&["runs", "check", "--min-branches", "1"])
+        .succeeds();
+    let refused = project
+        .supercov(&["runs", "check", "--min-mcdc", "1"])
+        .exits(2);
+    assert!(
+        refused.contains("rerun with --metric mcdc to judge --min-mcdc"),
+        "{refused}"
+    );
+
+    // Two runs that measured lines alone merge into one that did.
+    project
+        .supercov(&["--metric", "lines", "--", "node", "--test"])
+        .succeeds();
+    let second = project.latest();
+    project
+        .supercov(&["merge", &lines_only, &second])
+        .succeeds();
+    let merged = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(
+        merged.contains("Branches   not measured in this run"),
+        "{merged}"
+    );
+    // With a run of every kind, every kind is measured, and the runs that
+    // left one out are named.
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    let every = project.latest();
+    let merging = project.supercov(&["merge", &lines_only, &every]);
+    merging.succeeds();
+    assert!(
+        merging.stderr().contains(&format!(
+            "branches: measured by 1 of 2 runs; {lines_only} did not (--metric)"
+        )),
+        "{}",
+        merging.stderr()
+    );
+    let merged = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(merged.contains("MC/DC      "), "{merged}");
+    assert!(!merged.contains("not measured in this run"), "{merged}");
+}
+
+/// A run that leaves branches out places none of their probes: its evidence
+/// records no decision and no selection, and each test reaches exactly the
+/// statements and functions it reaches in a run of every kind.
+#[test]
+fn a_lines_run_places_no_branch_probe_and_attributes_each_test_as_a_full_run() {
+    let project = Project::empty("metric-probes");
+    project.write(
+        "package.json",
+        r#"{ "name": "kinds", "private": true, "type": "module" }"#,
+    );
+    project.write(
+        "src/kinds.js",
+        r#"export function price(item = { cost: 1 }, { discount = 0 } = {}) {
+  const base = item?.cost ?? 0;
+  let total = base > 10 && discount ? base - discount : base;
+  for (const extra of item.extras ?? []) {
+    total += extra;
+  }
+  switch (item.kind) {
+    case "book":
+      total *= 0.9;
+      break;
+    default:
+      total += 0;
+  }
+  try {
+    if (total < 0) throw new Error("negative");
+  } catch (error) {
+    total = 0;
+  }
+  let label = item.name || "item";
+  label ||= "x";
+  const callback = item.onPrice?.(total);
+  while (total > 1000 && !item.capped) {
+    total -= 1000;
+  }
+  return { total, label, callback };
+}
+
+export function unused(flag) {
+  return flag ? 1 : 2;
+}
+"#,
+    );
+    project.write(
+        "test/kinds.test.js",
+        r#"import { test } from "node:test";
+import assert from "node:assert";
+import { price } from "../src/kinds.js";
+test("cheap", () => {
+  assert.equal(price().total, 1);
+});
+test("book", () => {
+  assert.equal(price({ cost: 20, kind: "book", extras: [5], name: "b" }, { discount: 2 }).total, 20.7);
+});
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("kinds");
+    let full = project.measure(&[]);
+    project
+        .supercov(&["--metric", "lines", "--", "node", "--test"])
+        .succeeds();
+    let lines = project.latest();
+
+    let records = |run: &str| {
+        use std::io::Read as _;
+        let compressed = std::fs::read(
+            project
+                .root
+                .join(".supercov/runs")
+                .join(run)
+                .join("evidence.raw.gz"),
+        )
+        .unwrap();
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(compressed.as_slice())
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    };
+    let (every, only) = (records(&full), records(&lines));
+    for kind in ["\"type\":\"decision\"", "\"type\":\"logical\""] {
+        assert!(every.contains(kind), "a full run records {kind}");
+        assert!(!only.contains(kind), "a lines run records no {kind}");
+    }
+    // A run that lists mutants places every probe: decision mutants are
+    // judged by the decisions' values.
+    project
+        .supercov_with(
+            &["--metric", "lines", "--", "node", "--test"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    assert!(
+        records(&project.latest()).contains("\"type\":\"decision\""),
+        "a lines run with mutants records decisions"
+    );
+
+    for name in ["cheap", "book"] {
+        let reached = |run: &str| {
+            let answer = project
+                .supercov(&["runs", run, "test", name, "--json", "--limit", "1000"])
+                .json();
+            let test = &answer["data"]["tests"][0];
+            let mut hits = test["hitDetails"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|hit| matches!(hit["obligation"].as_str(), Some("statement" | "function")))
+                .cloned()
+                .collect::<Vec<_>>();
+            hits.sort_by_key(|hit| hit["id"].as_str().unwrap().to_owned());
+            (test["lines"].clone(), hits)
+        };
+        let (every_lines, every_hits) = reached(&full);
+        let (only_lines, only_hits) = reached(&lines);
+        assert!(!every_hits.is_empty(), "{name} reaches code");
+        assert_eq!(every_lines, only_lines, "{name}: lines");
+        assert_eq!(every_hits, only_hits, "{name}: statements and functions");
+    }
+
+    // Merged, the branches are the full run's alone and the lines both runs'.
+    let summary = |run: &str| project.supercov(&["runs", run]).succeeds();
+    let coverage = |text: &str, kind: &str| {
+        text.lines()
+            .find(|line| line.trim_start().starts_with(kind))
+            .unwrap_or_else(|| panic!("{kind} in {text}"))
+            .to_owned()
+    };
+    let every = summary(&full);
+    project.supercov(&["merge", &full, &lines]).succeeds();
+    let merged = summary(&project.latest());
+    for kind in ["Lines ", "Branches ", "MC/DC "] {
+        assert_eq!(coverage(&merged, kind), coverage(&every, kind), "{merged}");
+    }
+
+    // A test added since a lines run, measured at every kind, is added to
+    // it: the merged run measures every kind, the branches the new run's.
+    project
+        .supercov(&["--metric", "lines", "--", "node", "--test"])
+        .succeeds();
+    let lines = project.latest();
+    project.write(
+        "test/more.test.js",
+        r#"import { test } from "node:test";
+import assert from "node:assert";
+import { unused } from "../src/kinds.js";
+test("more", () => {
+  assert.equal(unused(true), 1);
+});
+"#,
+    );
+    project
+        .supercov(&["--", "node", "--test", "test/more.test.js"])
+        .succeeds();
+    let added = project.latest();
+    let grown = project.supercov(&["merge", &lines, &added]);
+    grown.succeeds();
+    assert!(
+        grown.stderr().contains(&format!(
+            "branches: measured by 1 of 2 runs; {lines} did not (--metric)"
+        )),
+        "{}",
+        grown.stderr()
+    );
+    let merged = summary(&project.latest());
+    contains_all(&merged, &["Total       3", "Branches   ", "MC/DC      "]);
+    assert!(!merged.contains("not measured in this run"), "{merged}");
+
+    // Anything else that differs between them still refuses the merge.
+    project
+        .supercov(&["--", "node", "--test", "test/more.test.js"])
+        .succeeds();
+    rewrite_evidence(&project, |entries| {
+        let stored = entries
+            .iter_mut()
+            .find(|stored| stored.path == "manifest.json")
+            .expect("a run keeps its manifest");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&stored.contents).unwrap();
+        manifest["limitations"] = serde_json::json!([{
+            "id": "planted",
+            "kind": "source-scope",
+            "file": "src/kinds.js",
+            "line": 1,
+            "column": 0,
+            "source": "",
+            "reason": "planted"
+        }]);
+        stored.contents = serde_json::to_vec(&manifest).unwrap();
+    });
+    let differing = project.latest();
+    let refused = project.supercov(&["merge", &lines, &differing]);
+    assert_eq!(refused.code(), 2, "{}", refused.stdout());
+    assert!(
+        refused
+            .stderr()
+            .contains("Cannot merge runs with different coverage denominators"),
+        "{}",
+        refused.stderr()
+    );
+
+    // A run whose record of the kinds it measured is garbled is refused
+    // where it is read again from its evidence.
+    project
+        .supercov(&["--metric", "lines", "--", "node", "--test"])
+        .succeeds();
+    rewrite_evidence(&project, |entries| {
+        let stored = entries
+            .iter_mut()
+            .find(|stored| stored.path == "metrics.json");
+        stored.expect("a narrowed run keeps its kinds").contents = b"{".to_vec();
+    });
+    let refused = project.supercov(&["runs", "latest", "files", "--title", "cheap"]);
+    assert_ne!(refused.code(), 0, "{}", refused.stdout());
+    assert!(
+        refused.stderr().contains("metrics.json"),
+        "{}",
+        refused.stderr()
+    );
 }
