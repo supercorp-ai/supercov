@@ -1,11 +1,11 @@
-run run_d5cea05170bfc35f
+run run_1feb8e94e571fc51
 command: python3 -m pytest -q tests/test_label.py
 
 Coverage
   Lines      28.57% (4/14)
   Branches   8.33% (1/12)
   MC/DC      0.00% (0/5)
-Assertions   not assessed — npx supercov runs run_d5cea05170bfc35f assertions assess
+Assertions   not assessed — npx supercov runs run_1feb8e94e571fc51 assertions assess
 
 By test kind
   unit            1 test(s)  lines  14.29%  branches   8.33%  MC/DC   0.00%
@@ -26,9 +26,9 @@ Remaining
   Files with measurement limits     0
 
 Commands
-  npx supercov runs 'run_d5cea05170bfc35f' files
-  npx supercov runs 'run_d5cea05170bfc35f' gaps
-  npx supercov runs 'run_d5cea05170bfc35f' kinds
-  npx supercov runs 'run_d5cea05170bfc35f' runners
-  npx supercov runs 'run_d5cea05170bfc35f' scope
-  npx supercov runs run_d5cea05170bfc35f --help
+  npx supercov runs 'run_1feb8e94e571fc51' files
+  npx supercov runs 'run_1feb8e94e571fc51' gaps
+  npx supercov runs 'run_1feb8e94e571fc51' kinds
+  npx supercov runs 'run_1feb8e94e571fc51' runners
+  npx supercov runs 'run_1feb8e94e571fc51' scope
+  npx supercov runs run_1feb8e94e571fc51 --help
