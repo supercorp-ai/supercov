@@ -7,6 +7,11 @@ name: Lean test runs
 # Run it without touching the default branch: push a commit of this work to `lean-testruns/…`.
 on:
   workflow_dispatch:
+    inputs:
+      backtest:
+        description: "Then the history backtest: each later supergateway commit's affected tests, Lean against Node"
+        type: boolean
+        default: false
   push:
     branches: ["lean-testruns/**"]
 
@@ -168,3 +173,75 @@ jobs:
         with:
           name: testruns-report
           path: ${{ runner.temp }}/report.json
+
+  # The history backtest (dispatch with backtest=true): supergateway's first-parent commits after
+  # the pinned one that change src/, each as a CI run would see it. The tests whose Lean run reaches
+  # a changed file run in Node and in Lean at that commit; the covered set is the tests that agreed
+  # in this run's report. Every shard takes every commit and a twelfth of its affected files.
+  backtest:
+    needs: [report]
+    if: ${{ always() && inputs.backtest }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml') }}
+          restore-keys: lean-
+      - name: Build the translator and JsLean
+        run: |
+          cargo build -p supercov-lean
+          cd lean && lake build JsLean JsLean:shared
+      - uses: actions/download-artifact@v4
+        with:
+          name: testruns-report
+          path: ${{ runner.temp }}/baseline
+      - name: supergateway with its history
+        run: git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
+      - name: This shard's files at each commit
+        working-directory: lean
+        run: |
+          python3 TestRuns/backtest.py "$RUNNER_TEMP/sg" "$RUNNER_TEMP/baseline/report.json" \
+            "$RUNNER_TEMP/backtest-${{ matrix.shard }}.jsonl" --shard ${{ matrix.shard }} --shards 12
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backtest-${{ matrix.shard }}
+          path: ${{ runner.temp }}/backtest-${{ matrix.shard }}.jsonl
+
+  backtest-report:
+    needs: [backtest]
+    if: ${{ always() && inputs.backtest }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: backtest-[0-9]*
+          merge-multiple: true
+          path: ${{ runner.temp }}/backtest
+      - name: Report
+        run: python3 lean/TestRuns/backtest_report.py "$RUNNER_TEMP/backtest" "$RUNNER_TEMP/backtest-report.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backtest-report
+          path: ${{ runner.temp }}/backtest-report.json
