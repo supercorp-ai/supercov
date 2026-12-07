@@ -18976,7 +18976,7 @@ fn a_run_that_cannot_bring_back_what_its_tests_wrote_says_so() {
         ("fs.read_dir@54", "workspaces"),
         ("fs.read_dir@55", "/out"),
         ("fs.read#workspace.naming-the-project.read", "workspaces"),
-        ("fs.create_dir_all@18", "/out: injected fault at fs"),
+        ("fs.create_dir_all@19", "/out: injected fault at fs"),
         ("fs.write@6", "out/note.txt"),
         ("fs.copy@6", "out/data.bin"),
     ] {
