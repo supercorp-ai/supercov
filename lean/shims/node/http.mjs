@@ -243,8 +243,9 @@ export class Server extends NetServer {
         res._wire = { head() {}, data() {}, end() {}, abort() {} }
         req.aborted = true
         req.emit('aborted')
-        req.destroy()
+        // the response closes before the request, as on Node
         res.destroy()
+        req.destroy()
         socket.destroy()
       })
     if (head.headers.upgrade !== undefined && this.listenerCount('upgrade') > 0) {

@@ -944,6 +944,18 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
     if o.kind.isHost then unsup s!"writing {k.toString} of a platform object"
     if hasHoles o then unsup "writing into an array with holes"
     if o.readOnly.contains k then throwTypeError s!"Cannot assign to read only property '{k.toString}' of object"
+    -- an array's `length`: shrinking drops the elements past it (growing it makes holes)
+    if o.kind matches .array && k == Str.ofString "length" then
+      let .num n := x | unsup "an array length that is not a number"
+      if n.isNaN || n < 0 || n.floorK != n || n ≥ 4294967296 then
+        unsup "an invalid array length (a RangeError)"
+      let size := (arrayElems o).size
+      let n := n.toUInt64.toNat
+      if n > size then unsup "growing an array's length (holes)"
+      let isIndex (k : Key) := k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57)
+      let kept := o.props.filter fun (k, _) => !isIndex k || (k.toString.toNat?.getD 0) < n
+      store a { o with props := kept }
+      return
     match o.props.findIdx? (·.1 == k) with
     | some i => modifyObj a fun o => { o with props := o.props.set! i (k, x) }
     | none =>
