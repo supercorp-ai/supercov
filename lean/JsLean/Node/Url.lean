@@ -574,4 +574,58 @@ def formSerialize (ps : Array (Str × Str)) : Str := Id.run do
     out := out ++ formEncode ps[i].1 ++ #[61] ++ formEncode ps[i].2
   return out
 
+/-! ## `URL` and `URLSearchParams` objects' data -/
+
+/-- `URL` data: href, then the record's parts. -/
+def urlData (u : UrlRec) (params : Val) : Array Val :=
+  let o := fun (x : Option Str) => match x with | some s => Val.str s | none => Val.null
+  #[.str u.href, .str u.scheme, .str u.username, .str u.password, o u.host,
+    (match u.port with | some n => .num n.toFloat | none => .null),
+    o u.opq, .str (u.path.foldl (fun acc seg => acc ++ seg.push 0xFFFF) #[]),
+    o u.query, o u.fragment, params]
+
+/-- Path segments are stored joined by U+FFFF (never raw in a segment: it is percent-encoded). -/
+def splitSegs (s : Str) : Array Str := Id.run do
+  let mut out : Array Str := #[]
+  let mut cur : Str := #[]
+  for u in s do
+    if u == 0xFFFF then out := out.push cur; cur := #[] else cur := cur.push u
+  return out
+
+def urlOfData (d : Array Val) : UrlRec :=
+  let s := fun (i : Nat) => match d[i]? with | some (Val.str x) => x | _ => #[]
+  let o := fun (i : Nat) => match d[i]? with | some (Val.str x) => some x | _ => none
+  { scheme := s 1, username := s 2, password := s 3, host := o 4,
+    port := (match d[5]? with | some (Val.num f) => some f.toUInt64.toNat | _ => none),
+    opq := o 6, path := splitSegs (s 7), query := o 8, fragment := o 9 }
+
+def paramsData (url : Val) (ps : Array (Str × Str)) : Array Val :=
+  ps.foldl (fun acc (n, v) => (acc.push (.str n)).push (.str v)) #[url]
+
+def pairsOf (d : Array Val) : Array (Str × Str) := Id.run do
+  let mut out := #[]
+  for k in [0:(d.size - 1) / 2] do
+    match d[1 + 2*k]!, d[2 + 2*k]! with
+    | .str n, .str v => out := out.push (n, v)
+    | _, _ => pure ()
+  return out
+
+def urlGet (d : Array Val) (k : String) : Option (JS Val) :=
+  let u := urlOfData d
+  let str := fun (s : Str) => some (pure (Val.str s))
+  match k with
+  | "href" => str u.href
+  | "origin" => str u.origin
+  | "protocol" => str (u.scheme.push 58)
+  | "username" => str u.username
+  | "password" => str u.password
+  | "host" => str u.hostStr
+  | "hostname" => str (u.host.getD #[])
+  | "port" => str (match u.port with | some n => S (toString n) | none => #[])
+  | "pathname" => str u.pathname
+  | "search" => str (match u.query with | some q => if q.isEmpty then #[] else q.push 0 |>.pop |> (#[63] ++ ·) | none => #[])
+  | "hash" => str (match u.fragment with | some f => if f.isEmpty then #[] else #[35] ++ f | none => #[])
+  | "searchParams" => some (pure d[10]!)
+  | _ => none
+
 end JsLean.Node
