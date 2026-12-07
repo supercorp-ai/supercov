@@ -11,4 +11,5 @@ import JsLean.Check
 import JsLean.Node
 import JsLean.Platform
 import JsLean.Loop
+import JsLean.ForAwait
 import JsLean.Deep

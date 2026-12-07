@@ -1,6 +1,9 @@
-// The web `ReadableStream` (default streams, one reader at a time, a high-water mark of one chunk),
-// following the WHATWG Streams algorithms: the source's `start` runs in the constructor, `pull`
-// runs once start settles and again whenever the queue is below one chunk, `cancel` empties it.
+import { TextDecoder } from './text_decoder.mjs'
+
+// The web streams. `ReadableStream` (default streams, one reader at a time, a high-water mark of
+// one chunk) follows the WHATWG Streams algorithms: the source's `start` runs in the constructor,
+// `pull` runs once start settles and again whenever the queue is below one chunk, `cancel` empties
+// it. `WritableStream`, `TransformStream`, `TextDecoderStream` and piping are below.
 
 function settle() {
   let resolve, reject
@@ -120,6 +123,12 @@ export class ReadableStream {
   get locked() {
     return this._reader !== null
   }
+  pipeTo(writable) {
+    return pipeStream(this, writable)
+  }
+  pipeThrough(pair) {
+    return pipeThroughStream(this, pair)
+  }
   getReader(options) {
     if (options !== undefined && options !== null && options.mode !== undefined) {
       throw new TypeError('a ReadableStream reader mode other than the default')
@@ -190,5 +199,210 @@ export class ReadableStream {
       cancelled = Promise.reject(e)
     }
     return cancelled.then(() => undefined)
+  }
+}
+
+// `source.pipeTo(writable)` for any stream with `getReader()`: each chunk read is written, the
+// writable closed when the source is done, aborted when it errors (no backpressure: a write is
+// awaited before the next read).
+export function pipeStream(source, writable) {
+  const reader = source.getReader()
+  const writer = writable.getWriter()
+  const step = () =>
+    reader.read().then(
+      ({ value, done }) => {
+        if (done) return writer.close()
+        return writer.write(value).then(step)
+      },
+      (error) => {
+        writer.abort(error)
+        throw error
+      },
+    )
+  return step()
+}
+
+// `source.pipeThrough({ writable, readable })`.
+export function pipeThroughStream(source, pair) {
+  pipeStream(source, pair.writable).catch(() => {})
+  return pair.readable
+}
+
+
+// The web `WritableStream`: a sink's `start`, `write`, `close` and `abort`, one write at a time,
+// one writer.
+class WritableStreamDefaultWriter {
+  constructor(stream) {
+    if (stream._writer !== null) throw new TypeError('Invalid state: WritableStream is locked')
+    this._stream = stream
+    stream._writer = this
+  }
+  get ready() {
+    return Promise.resolve(undefined)
+  }
+  get closed() {
+    return this._stream._closed.promise
+  }
+  get desiredSize() {
+    return this._stream._state === 'writable' ? 1 : this._stream._state === 'closed' ? 0 : null
+  }
+  write(chunk) {
+    return this._stream._write(chunk)
+  }
+  close() {
+    return this._stream._close()
+  }
+  abort(reason) {
+    return this._stream._abort(reason)
+  }
+  releaseLock() {
+    if (this._stream !== null) this._stream._writer = null
+    this._stream = null
+  }
+}
+
+export class WritableStream {
+  constructor(sink) {
+    const s = sink === undefined || sink === null ? {} : sink
+    this._sink = s
+    this._state = 'writable'
+    this._storedError = undefined
+    this._writer = null
+    this._closed = settle()
+    this._closed.promise.catch(() => {})
+    const stream = this
+    this._controller = {
+      error(e) {
+        if (stream._state === 'writable') stream._fail(e)
+      },
+      signal: undefined,
+    }
+    // writes wait for `start` and for each other
+    this._chain = Promise.resolve(s.start !== undefined ? s.start.call(s, this._controller) : undefined)
+  }
+  get locked() {
+    return this._writer !== null
+  }
+  getWriter() {
+    return new WritableStreamDefaultWriter(this)
+  }
+  _fail(e) {
+    this._state = 'errored'
+    this._storedError = e
+    this._closed.reject(e)
+  }
+  _write(chunk) {
+    if (this._state !== 'writable') return Promise.reject(this._state === 'errored' ? this._storedError : new TypeError('Invalid state: WritableStream is closed'))
+    const s = this._sink
+    const run = () => {
+      if (this._state !== 'writable') throw this._storedError
+      return s.write !== undefined ? s.write.call(s, chunk, this._controller) : undefined
+    }
+    const p = this._chain.then(run)
+    this._chain = p.then(
+      () => undefined,
+      (e) => {
+        if (this._state === 'writable') this._fail(e)
+      },
+    )
+    return p.then(() => undefined)
+  }
+  _close() {
+    if (this._state !== 'writable') return Promise.reject(new TypeError('Invalid state: WritableStream is closed'))
+    this._state = 'closing'
+    const s = this._sink
+    const p = this._chain.then(() => (s.close !== undefined ? s.close.call(s) : undefined))
+    this._chain = p.then(
+      () => {
+        this._state = 'closed'
+        this._closed.resolve(undefined)
+      },
+      (e) => this._fail(e),
+    )
+    return this._chain.then(() => {
+      if (this._state === 'errored') throw this._storedError
+    })
+  }
+  _abort(reason) {
+    if (this._state === 'closed' || this._state === 'errored') return Promise.resolve(undefined)
+    this._fail(reason)
+    const s = this._sink
+    try {
+      return Promise.resolve(s.abort !== undefined ? s.abort.call(s, reason) : undefined).then(() => undefined)
+    } catch (e) {
+      return Promise.reject(e)
+    }
+  }
+  abort(reason) {
+    if (this._writer !== null) return Promise.reject(new TypeError('Invalid state: WritableStream is locked'))
+    return this._abort(reason)
+  }
+  close() {
+    if (this._writer !== null) return Promise.reject(new TypeError('Invalid state: WritableStream is locked'))
+    return this._close()
+  }
+}
+
+// The web `TransformStream`: a transformer's `start`, `transform` and `flush` between a writable
+// side and a readable side (chunks pass unchanged without `transform`).
+export class TransformStream {
+  constructor(transformer) {
+    const t = transformer === undefined || transformer === null ? {} : transformer
+    let readableController
+    this.readable = new ReadableStream({
+      start(c) {
+        readableController = c
+      },
+    })
+    const controller = {
+      enqueue(chunk) {
+        readableController.enqueue(chunk)
+      },
+      error(e) {
+        readableController.error(e)
+      },
+      terminate() {
+        readableController.close()
+      },
+      get desiredSize() {
+        return readableController.desiredSize
+      },
+    }
+    const started = t.start !== undefined ? t.start.call(t, controller) : undefined
+    this.writable = new WritableStream({
+      start() {
+        return started
+      },
+      write(chunk) {
+        if (t.transform !== undefined) return t.transform.call(t, chunk, controller)
+        controller.enqueue(chunk)
+      },
+      close() {
+        return Promise.resolve(t.flush !== undefined ? t.flush.call(t, controller) : undefined).then(() => readableController.close())
+      },
+      abort(reason) {
+        readableController.error(reason)
+      },
+    })
+  }
+}
+
+// `TextDecoderStream`: bytes in, the text they decode to out (UTF-8, split characters held over).
+export class TextDecoderStream extends TransformStream {
+  constructor(label, options) {
+    const decoder = new TextDecoder(label, options)
+    super({
+      transform(chunk, controller) {
+        const text = decoder.decode(chunk, { stream: true })
+        if (text.length > 0) controller.enqueue(text)
+      },
+      flush(controller) {
+        const text = decoder.decode()
+        if (text.length > 0) controller.enqueue(text)
+      },
+    })
+    this.encoding = decoder.encoding
+    this.fatal = decoder.fatal
+    this.ignoreBOM = decoder.ignoreBOM
   }
 }

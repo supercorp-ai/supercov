@@ -4,6 +4,7 @@ import { deliver, STATUS_CODES } from './http.mjs'
 import { EventEmitter } from './events.mjs'
 import { AbortController } from './abort.mjs'
 import { outside } from 'lean:prim'
+import { pipeStream, pipeThroughStream } from './web_streams.mjs'
 
 export class Headers {
   constructor(init) {
@@ -94,6 +95,12 @@ class BodyStream {
       }
       attempt()
     })
+  }
+  pipeTo(writable) {
+    return pipeStream(this, writable)
+  }
+  pipeThrough(pair) {
+    return pipeThroughStream(this, pair)
   }
   getReader() {
     this.locked = true
@@ -288,10 +295,12 @@ export function fetch(input, init) {
           settled = true
           reject(signal.reason)
         } else if (response !== null) response.body._fail(signal.reason)
+        // the connection closes: the server sees its client go
+        if (wire.hangup !== undefined) wire.hangup()
       })
     }
     const port = url.port === '' ? 80 : Number(url.port)
-    deliver(port, url.hostname, { method, path: url.pathname + url.search, headers }, body, {
+    const wire = {
       head: (head) => {
         response = new Response(new BodyStream(), { status: head.statusCode, statusText: head.statusMessage, headers: head.headers })
         response.type = 'basic'
@@ -321,6 +330,7 @@ export function fetch(input, init) {
           reject(fetchFailed(error))
         }
       },
-    })
+    }
+    deliver(port, url.hostname, { method, path: url.pathname + url.search, headers }, body, wire)
   })
 }

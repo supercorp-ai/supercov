@@ -113,6 +113,54 @@ export class Readable extends EventEmitter {
     if (this._rencoding !== null) return chunks.map((c) => decode(c, this._rencoding)).join('')
     return Buffer.concat(chunks)
   }
+  // `for await (const chunk of stream)`: the chunks as they flow, done at 'end'; an 'error'
+  // rejects the pending step; leaving early destroys the stream (Node's `return()`). The key is
+  // what `Symbol.asyncIterator` stands for: globals.mjs defines it after this module ran.
+  ['@@Symbol.asyncIterator']() {
+    const chunks = []
+    let ended = this._endEmitted
+    let failed = null
+    let waiting = null
+    const settle = () => {
+      if (waiting === null) return
+      const w = waiting
+      if (chunks.length > 0) w.resolve({ value: chunks.shift(), done: false })
+      else if (failed !== null) w.reject(failed.error)
+      else if (ended) w.resolve({ value: undefined, done: true })
+      else return
+      waiting = null
+    }
+    if (!ended) {
+      this.on('data', (chunk) => {
+        chunks.push(chunk)
+        settle()
+      })
+      this.on('end', () => {
+        ended = true
+        settle()
+      })
+      this.on('error', (error) => {
+        failed = { error }
+        settle()
+      })
+    }
+    const stream = this
+    return {
+      next() {
+        return new Promise((resolve, reject) => {
+          waiting = { resolve, reject }
+          settle()
+        })
+      },
+      return() {
+        stream.destroy()
+        return Promise.resolve({ value: undefined, done: true })
+      },
+      ['@@Symbol.asyncIterator']() {
+        return this
+      },
+    }
+  }
   pipe(dest) {
     this.on('data', (chunk) => dest.write(chunk))
     this.on('end', () => dest.end())

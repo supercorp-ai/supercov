@@ -235,6 +235,18 @@ export class Server extends NetServer {
         socket.destroy()
       },
     }
+    // The client went away (an aborted fetch, a destroyed request) before the response ended:
+    // what it would still have received goes nowhere, and the request and response close.
+    wire.hangup = () =>
+      io(() => {
+        if (res.writableFinished || res.destroyed) return
+        res._wire = { head() {}, data() {}, end() {}, abort() {} }
+        req.aborted = true
+        req.emit('aborted')
+        req.destroy()
+        res.destroy()
+        socket.destroy()
+      })
     if (head.headers.upgrade !== undefined && this.listenerCount('upgrade') > 0) {
       // The connection is the server's from here: what it writes on `socket` reaches the client
       // as bytes (a `101 Switching Protocols` head and the new protocol, or a refusal).
@@ -338,7 +350,7 @@ export class ClientRequest extends Writable {
       headers['content-length'] = String(length)
     if (headers.connection === undefined) headers.connection = 'keep-alive'
     let res = null
-    deliver(this._target.port, this._target.hostname, { method: this.method, path: this.path, headers }, this._body, {
+    const wire = {
       head: (head) => {
         if (this.aborted) return
         res = new IncomingMessage(this.socket)
@@ -420,7 +432,9 @@ export class ClientRequest extends Writable {
         socket.on('data', onData)
         socket.on('end', onEnd)
       },
-    })
+    }
+    this._wire = wire
+    deliver(this._target.port, this._target.hostname, { method: this.method, path: this.path, headers }, this._body, wire)
     return r
   }
   abort() {
@@ -429,6 +443,7 @@ export class ClientRequest extends Writable {
   }
   destroy(error) {
     this.aborted = true
+    if (this._wire !== undefined && this._wire.hangup !== undefined) this._wire.hangup()
     if (error) tickLater(() => this.emit('error', error))
     return super.destroy()
   }

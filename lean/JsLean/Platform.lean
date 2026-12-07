@@ -333,7 +333,7 @@ def schedule (fn : Val) (delay : Nat) (args : Array Val) (every : Option Nat := 
   let h ← get
   let id := h.nextTimer
   set { h with nextTimer := id + 1,
-               timers := h.timers.push { id, due := h.clock + delay, seq := id, fn, args, every } }
+               timers := h.timers.push { id, due := h.clock + delay, seq := id, fn, args, every, inst := h.inst } }
   return id
 
 def timerObject (cls : String) (id : Nat) : JS Val :=
@@ -419,6 +419,16 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     let h ← get
     set { h with uncaught := #[] }
     newArray h.uncaught
+  -- A handle that keeps the running program instance alive (a child's listening server):
+  -- `hold()` returns its token, `release(token)` lets it go.
+  | "lean:prim#hold" => some do
+    let h ← get
+    set { h with held := h.held.push h.inst }
+    return .num h.inst.toFloat
+  | "lean:prim#release" => some do
+    let i := (← toNum a0).toUInt64.toNat
+    modify fun h => { h with held := h.held.erase i }
+    return .undef
   | "lean:prim#pendingTimers" => some do
     return .num ((← get).timers.filter (·.refd)).size.toFloat
   -- `Object.defineProperty(o, k, { get, set, enumerable })`: an own accessor.

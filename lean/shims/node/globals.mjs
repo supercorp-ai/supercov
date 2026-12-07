@@ -3,7 +3,7 @@
 import { defineGlobal, now, env, outside, defineAccessor, defineData, defineOwn, hasOwn, ownDescriptor, getPrototypeOf, ordinaryHasInstance, objectCreate, queueMicrotask as primQueueMicrotask } from 'lean:prim'
 import { EventEmitter } from './events.mjs'
 import { fetch, Headers, Request, Response } from './fetch.mjs'
-import { ReadableStream } from './web_streams.mjs'
+import { ReadableStream, WritableStream, TransformStream, TextDecoderStream } from './web_streams.mjs'
 import * as childProcess from './child_process.mjs'
 import { Readable, Writable } from './stream.mjs'
 import './console.mjs'
@@ -27,6 +27,8 @@ export class Process extends EventEmitter {
     this.pid = 4242
     this.ppid = 4241
     this._child = child === undefined ? null : child
+    // a spawned program's listening servers, closed when it exits
+    this._servers = []
     this.versions = { node: '24.0.0' }
     this.version = 'v24.0.0'
     this.arch = 'arm64'
@@ -214,6 +216,9 @@ defineGlobal('Headers', Headers)
 defineGlobal('Response', Response)
 defineGlobal('Request', Request)
 defineGlobal('ReadableStream', ReadableStream)
+defineGlobal('WritableStream', WritableStream)
+defineGlobal('TransformStream', TransformStream)
+defineGlobal('TextDecoderStream', TextDecoderStream)
 defineGlobal('Array.from', (source, map) => {
   if (source === null || source === undefined) throw new TypeError('Array.from requires an array-like object')
   const out = []
@@ -362,6 +367,8 @@ defineGlobal('Object.prototype.hasOwnProperty.call', (o, k) => isOwn(o, k))
 defineGlobal('Symbol.for', (key) => `@@Symbol.for(${String(key)})`)
 // Well-known symbols the model consults: `instanceof` calls a `[Symbol.hasInstance]` method.
 defineGlobal('Symbol.hasInstance', '@@Symbol.hasInstance')
+// `for await` steps an object's `[Symbol.asyncIterator]()` (streams are async iterables).
+defineGlobal('Symbol.asyncIterator', '@@Symbol.asyncIterator')
 defineGlobal('Function.prototype.@@Symbol.hasInstance', function (value) { return ordinaryHasInstance(this, value) })
 let symbols = 0
 defineGlobal('Symbol', (description) => `@@Symbol(${description === undefined ? '' : String(description)})#${++symbols}`)

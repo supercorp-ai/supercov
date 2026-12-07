@@ -1,5 +1,6 @@
 import JsLean.Platform
 import JsLean.Promise
+import JsLean.ForAwait
 /-!
 # Translated code as data
 
@@ -35,6 +36,7 @@ inductive Op where
   | nadd | nsub | nmul | append | not | neg | beq | bne | idxBang | idxOpt | getD | size | extract
   | linkD | linkMod | linkBase | push | toFloat | ndiv | mkThrow
   | privGet | privSet | privDefine | privHas | ctorResult | callVal | globalCall
+  | forAwaitOpen | forAwaitStep | forAwaitClose
   deriving Inhabited, Repr, BEq, DecidableEq
 
 def Op.all : Array Op := #[
@@ -51,7 +53,8 @@ def Op.all : Array Op := #[
   .forAwaitNext, .forAwaitItems, .moduleAwaits, .pureUnit,
   .nadd, .nsub, .nmul, .append, .not, .neg, .beq, .bne, .idxBang, .idxOpt, .getD, .size, .extract,
   .linkD, .linkMod, .linkBase, .push, .toFloat, .ndiv, .mkThrow,
-  .privGet, .privSet, .privDefine, .privHas, .ctorResult, .callVal, .globalCall]
+  .privGet, .privSet, .privDefine, .privHas, .ctorResult, .callVal, .globalCall,
+  .forAwaitOpen, .forAwaitStep, .forAwaitClose]
 
 def Op.index (o : Op) : Nat := (Op.all.findIdx? (· == o)).getD 0
 
@@ -91,6 +94,8 @@ def Op.ofName : String → Option Op
   | "awaitV" => some .awaitV | "promiseResolve" => some .promiseResolve
   | "forAwaitNext" => some .forAwaitNext | "forAwaitItems" => some .forAwaitItems
   | "moduleAwaits" => some .moduleAwaits
+  | "forAwaitOpen" => some .forAwaitOpen | "forAwaitStep" => some .forAwaitStep
+  | "forAwaitClose" => some .forAwaitClose
   | "Array.size" => some .size | "Array.extract" => some .extract | "Array.push" => some .push
   | "Option.getD" => some .getD
   | "privGet" => some .privGet | "privSet" => some .privSet | "privDefine" => some .privDefine

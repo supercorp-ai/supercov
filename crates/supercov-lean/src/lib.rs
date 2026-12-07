@@ -3265,10 +3265,10 @@ impl<'s> Ctx<'s> {
         Ok(())
     }
 
-    /// `for await (x of xs)` over a sync iterable (CreateAsyncFromSyncIterator): each step
-    /// awaits the iterator result, which settles after the value's own promise; a throw from the
-    /// body closes the iterator, which awaits once more. Leaving the loop with `break` or
-    /// `return` (another close) is not modelled.
+    /// `for await (x of xs)`: `xs[Symbol.asyncIterator]()` stepped lazily, each `next()` result
+    /// awaited, or a sync iterable's values (CreateAsyncFromSyncIterator: each step settles after
+    /// the value's own promise). A throw from the body closes the iterator (its `return()`
+    /// awaited). Leaving the loop with `break` or `return` (another close) is not modelled.
     fn for_await(&mut self, f: &ForOfStatement, out: &mut String, ind: &str) -> R<()> {
         if !self.frames.last().is_some_and(|f| f.is_async) {
             return refuse("for await outside an async function");
@@ -3277,15 +3277,21 @@ impl<'s> Ctx<'s> {
             return refuse("break or return inside for await");
         }
         let it = self.expr(&f.right)?;
-        let x = self.fresh("it");
+        let iter = self.fresh("iter");
+        let flag = self.fresh("done");
         let r = self.fresh("ir");
-        let _ = writeln!(out, "{ind}for {x} in (← forAwaitItems (← {it})) do");
+        let _ = writeln!(out, "{ind}let {iter} ← forAwaitOpen d (← {it})");
+        let _ = writeln!(out, "{ind}let mut {flag} := false");
+        let _ = writeln!(out, "{ind}for _ in [0:loopBound] do");
         let inner = format!("{ind}  ");
         let _ = writeln!(out, "{inner}tick");
-        let _ = writeln!(out, "{inner}let {r} ← awaitV (← forAwaitNext {x})");
+        let _ = writeln!(out, "{inner}let {r} ← awaitV (← forAwaitStep d {iter})");
+        let _ = writeln!(out, "{inner}if truthy (← builtinGetP d {r} \"done\") then");
+        let _ = writeln!(out, "{inner}  {flag} := true");
+        let _ = writeln!(out, "{inner}  break");
         let xv = format!("(← builtinGetP d {r} \"value\")");
         self.frame().scope.push(BTreeMap::new());
-        self.loop_flags.push(String::new());
+        self.loop_flags.push(flag.clone());
         let res: R<()> = (|| {
             match &f.left {
                 ForStatementLeft::VariableDeclaration(v) => {
@@ -3302,13 +3308,15 @@ impl<'s> Ctx<'s> {
             }
             let e = self.fresh("fe");
             let _ = writeln!(out, "{inner}try");
-            let body = self.sub(&f.body, &inner)?;
-            out.push_str(&body);
+            let saved = std::mem::replace(&mut self.in_switch, 0);
+            let body = self.sub(&f.body, &inner);
+            self.in_switch = saved;
+            out.push_str(&body?);
             let _ = writeln!(out, "{inner}catch {e} =>");
             let _ = writeln!(out, "{inner}  match {e} with");
             let _ = writeln!(
                 out,
-                "{inner}  | .throw {e}v => do discard (awaitV Val.undef); throw (.throw {e}v)"
+                "{inner}  | .throw {e}v => do discard (awaitV (← forAwaitClose d {iter})); throw (.throw {e}v)"
             );
             let _ = writeln!(out, "{inner}  | other => throw other");
             Ok(())
@@ -3316,7 +3324,7 @@ impl<'s> Ctx<'s> {
         self.loop_flags.pop();
         self.frame().scope.pop();
         res?;
-        let _ = writeln!(out, "{ind}discard (awaitV (← forAwaitNext Val.undef))");
+        let _ = writeln!(out, "{ind}if !{flag} then throw .fuel");
         Ok(())
     }
 

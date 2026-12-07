@@ -30,7 +30,8 @@ where loopBound := 1000000
 Advances the clock to it and reschedules an interval. -/
 def nextTask : JS (Option Timer) := do
   let h ← get
-  if !h.timers.any (·.refd) then return none
+  -- referenced: `refd`, or scheduled by a spawned instance a handle keeps alive
+  if !h.timers.any (fun t => t.refd || (t.inst > 0 && h.held.contains t.inst)) then return none
   let pick (acc : Option Timer) (t : Timer) : Option Timer := match acc with
     | none => some t
     | some b => if t.due < b.due || (t.due == b.due && t.seq < b.seq) then some t else some b

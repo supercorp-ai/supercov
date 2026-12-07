@@ -131,6 +131,9 @@ const OPS: &[&str] = &[
     "ctorResult",
     "callVal",
     "globalCall",
+    "forAwaitOpen",
+    "forAwaitStep",
+    "forAwaitClose",
 ];
 
 /// An `Op` by its index in `OPS`.
@@ -243,7 +246,10 @@ fn op_of_name(n: &str) -> Option<Op> {
         | "privHas"
         | "ctorResult"
         | "callVal"
-        | "globalCall" => n,
+        | "globalCall"
+        | "forAwaitOpen"
+        | "forAwaitStep"
+        | "forAwaitClose" => n,
         _ => return None,
     };
     Some(op(name))

@@ -3,7 +3,7 @@
 import { EventEmitter } from './events.mjs'
 import { Duplex } from './stream.mjs'
 import { listen, unlisten, lookup, io, refused } from './_network.mjs'
-import { queueMicrotask as tickLater } from 'lean:prim'
+import { queueMicrotask as tickLater, hold, release } from 'lean:prim'
 import * as model from 'lean:model/net'
 
 export class Socket extends Duplex {
@@ -95,6 +95,13 @@ export class Server extends EventEmitter {
     }
     this._host = host === undefined ? '::' : host
     this.listening = true
+    // A spawned program's listening server keeps its process (and its unref'd timers) running.
+    const proc = process
+    if (proc._child !== null) {
+      this._hold = hold()
+      this._holder = proc
+      proc._servers.push(this)
+    }
     tickLater(() => this.emit('listening'))
     return this
   }
@@ -112,6 +119,12 @@ export class Server extends EventEmitter {
     }
     unlisten(this._port)
     this.listening = false
+    if (this._hold !== undefined) {
+      release(this._hold)
+      this._hold = undefined
+      const servers = this._holder._servers
+      servers.splice(servers.indexOf(this), 1)
+    }
     if (callback) this.once('close', callback)
     this._maybeClosed()
     return this

@@ -288,6 +288,7 @@ def callNative (name : String) (data args : Array Val) : JS Val := do
   | "nsGet", #[cell] => cellGet cell
   | "valueThunk", #[v] => return v
   | "iterResult", _ => newObject #[(Str.ofString "value", x), (Str.ofString "done", .bool false)]
+  | "iterDone", _ => newObject #[(Str.ofString "value", .undef), (Str.ofString "done", .bool true)]
   | "thrower", #[v] => throwVal v
   | _, _ => unsup s!"built-in function {name}"
 
@@ -812,9 +813,10 @@ def setMethod (a : Ref) (o : Obj) (es : Array Val) (m : String) (args : Array Va
   | _ => unsup s!"Set.prototype.{m}"
 
 /-- `map.forEach(f, thisArg)` and `set.forEach(f, thisArg)`: `f(value, key, collection)` for each
-entry, the live entries in order, so entries added by `f` are visited too. An entry deleted while
-the walk runs (the spec's walk skips the hole and keeps its place) is outside the model: the
-entries here are kept without holes. -/
+entry, the live entries in insertion order, as the spec's walk over a list with holes: an entry
+deleted before its turn is skipped, one added by `f` is visited, a key deleted and added again
+is a new entry at the end. The walk's place is the keys visited so far: the next entry is the
+first one not visited, where a visited key found after a later-visited one was added again. -/
 def mapSetForEach (d : Dispatch) (a : Ref) (args : Array Val) : JS Val := do
   let f := arg args 0
   unless ← isCallable f do unsup "Map/Set forEach of a value that is not a function"
@@ -824,19 +826,30 @@ def mapSetForEach (d : Dispatch) (a : Ref) (args : Array Val) : JS Val := do
     | .set es => return es.map fun k => (k, k)
     | _ => return #[]
   let mut seen : Array Val := #[]
-  let mut i := 0
   -- (A walk is bounded: each step visits one entry, and entries are added only by `f`.)
   for _ in [0:1000000] do
     let es ← entries
-    -- The entries visited so far must still lead the collection.
-    unless seen.size ≤ es.size && (← (List.range seen.size).allM fun j => strictEq es[j]!.1 seen[j]!) do
-      unsup "Map/Set forEach with entries deleted during the walk"
-    if h : i < es.size then
-      let (k, v) := es[i]
+    let mut next : Option (Val × Val) := none
+    let mut last : Nat := 0
+    for (k, v) in es do
+      let mut at_ : Option Nat := none
+      -- its latest visit
+      for j in [0:seen.size] do
+        if ← strictEq k seen[j]! then at_ := some j
+      match at_ with
+      | some j =>
+        if j + 1 ≥ last then last := j + 1
+        else
+          next := some (k, v)
+          break
+      | none =>
+        next := some (k, v)
+        break
+    match next with
+    | some (k, v) =>
       seen := seen.push k
       discard (callVal d f (arg args 1) #[v, k, .ref a])
-      i := i + 1
-    else return .undef
+    | none => return .undef
   unsup "Map/Set forEach past the loop bound"
 
 /-- The built-in `Set.prototype` / `Map.prototype` method `m` on the collection at `a`. -/

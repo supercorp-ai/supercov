@@ -273,6 +273,9 @@ export class ChildProcess extends EventEmitter {
     if (this._done) return
     this._done = true
     table.delete(this.pid)
+    // the process is gone: its servers stop listening
+    const proc = this._side === null ? null : this._side.process
+    if (proc !== null && proc !== undefined) for (const server of [...proc._servers]) server.close()
     io(() => {
       this.exitCode = code
       this.signalCode = signal

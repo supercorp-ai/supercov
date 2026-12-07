@@ -188,6 +188,8 @@ structure Timer where
   /-- `setInterval`'s period. -/
   every : Option Nat := none
   refd : Bool := true
+  /-- The program instance that scheduled it (`Heap.inst`). -/
+  inst : Nat := 0
   deriving Inhabited, Repr
 
 /-- The heap's objects by reference: a Braun tree (index 0 at the root, odd `i` in the left
@@ -267,6 +269,9 @@ structure Heap where
   inst : Nat := 0
   /-- Translated calls in progress (`withCallDepth`). -/
   depth : Nat := 0
+  /-- Spawned program instances a live handle keeps running (one entry per listening server):
+  their unreferenced timers still fire, as a child process's do while its server listens. -/
+  held : Array Nat := #[]
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
@@ -822,7 +827,7 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
       | .native n _ =>
         if n.startsWith "host:" then unsup s!"property {k.toString} of a platform object"
         -- An iterator is not a function: it has no `length` or `name`.
-        else if n == "iter" || n == "iterResult" then return .undef
+        else if n == "iter" || n == "iterResult" || n == "iterDone" || n == "forAwaitSync" then return .undef
         else if fnProtoNames.contains k.toString || k == Str.ofString "prototype" then unsup s!"function property {k.toString}"
         else return .undef
       | .closure .. =>

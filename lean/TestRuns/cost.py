@@ -5,9 +5,11 @@ Usage: cost.py <base.jsonl> <next.jsonl> <results dir> <node tests.jsonl> <chang
 
 `base.jsonl` / `next.jsonl`: run.sh with IR_ONLY at the base commit and at the next one (per test
 file: its modules' generated Lean hashes and what translating each, with its IR, took). A test
-file is affected when the set of modules it links changed. Its cost at the next commit is its
-translation (`translate_ms`, wall, every module of the file) plus its run (`lean_ms`: loading the
-program and its IR, and running; nothing is compiled).
+file is affected when the set of modules it links changed. The cost at the next commit is
+translating each changed module once (its IR; every other module's IR is byte-identical at both
+commits, `hash`, so it is reused) plus the affected files' runs (`lean_ms`: loading the program and
+its IR, and running; nothing is compiled). Re-translating every affected file whole, as run.sh
+does today, is shown beside it.
 """
 import collections, glob, json, os, sys
 
@@ -52,15 +54,18 @@ print('\nChanged modules: ' + (', '.join(sorted(f"`{m['name']}`" for m in new.va
 
 hashes = lambda r: {m['hash'] for m in r['modules']}
 affected = sorted(f for f in nxt if f in base and hashes(nxt[f]) != hashes(base[f]))
-translate = sum(nxt[f]['translate_ms'] for f in affected)
+whole = sum(nxt[f]['translate_ms'] for f in affected)
+translate = sum(m['micros'] for m in new.values()) / 1000
 run_aff = [runs[f]['lean_ms'] for f in affected if f in runs and runs[f].get('lean_ms') is not None]
 missing_runs = [f for f in affected if f not in runs]
 aff_node = sum(node_ms[f] for f in affected)
 total = translate + sum(run_aff)
 print(f'- Affected test files (linked modules changed): {len(affected)} of {len(nxt)}; their Node time: {sec(aff_node)}.')
-print(f'- Cost at the next commit: translating the affected files (with IR) {sec(translate)} + their runs '
-      f'{sec(sum(run_aff))} ({len(run_aff)} runs) = **{sec(total)}**'
+print(f'- Cost at the next commit: translating the {len(new)} changed modules once (with IR) {sec(translate)} + '
+      f'the affected files\' runs {sec(sum(run_aff))} ({len(run_aff)} runs) = **{sec(total)}**'
       + (f' ({len(missing_runs)} affected files without a run)' if missing_runs else '') + '.')
+print(f'- Re-translating each affected file whole instead (run.sh today, wall): {sec(whole)}, '
+      f'{sec(whole + sum(run_aff))} with the runs.')
 verdict = 'passes' if total < aff_node else 'fails'
 print(f'- Criterion 1 (translate + run < Node time of the affected tests): **{verdict}** '
       f'({sec(total)} vs {sec(aff_node)}).\n')
