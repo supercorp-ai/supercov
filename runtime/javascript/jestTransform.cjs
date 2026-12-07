@@ -224,137 +224,6 @@ function throughCopy(result, copyMap, copy) {
     return typeof result === "string" ? rewritten : { ...result, code: rewritten };
 }
 
-// Istanbul's coverage of the copy, as Istanbul gives it of the author's file.
-// A transformer that instruments what it is given (babel-jest, with
-// babel-plugin-istanbul) counted the copy's nodes: Supercov's probes were
-// statements and branches of their own, a probe's wrapper moved where a
-// branch's arm starts, and Jest read the rest through the copy's map, which
-// left out what Istanbul keeps of each item without one (its `line`) and
-// placed a function's or an arm's end inexactly. So the transformer
-// instruments the author's file too, and the copy's code keeps its counters
-// but takes the author's coverage table (`coverageData`, its hash): each
-// item of the author's is counted by the copy's item over the same text of
-// the author's (`layout`: where the author's text runs in the copy), Istanbul
-// visits both in the same order, and every other counter of the copy's
-// counts nothing. A copy whose items do not line up with the author's, item
-// for item, is left as Istanbul read it.
-const COVERAGE_DATA = "var coverageData = ";
-
-// The coverage table in an instrumented file: the counter function's name,
-// the table's text and where it starts, and the table.
-function coverageTable(code) {
-    const header = /function (cov_[A-Za-z0-9]+)\s*\(\)\s*\{\s*var path = "(?:[^"\\]|\\.)*";\s*var hash = "([0-9a-f]+)";/.exec(code);
-    if (!header)
-        return undefined;
-    const start = code.indexOf(COVERAGE_DATA, header.index) + COVERAGE_DATA.length;
-    const end = /;\s*var coverage = global\[gcv\]/g;
-    end.lastIndex = start;
-    const found = start >= COVERAGE_DATA.length ? end.exec(code) : null;
-    if (!found)
-        return undefined;
-    const text = code.slice(start, found.index);
-    let data;
-    try {
-        data = require("node:vm").runInNewContext(`(${text})`, Object.create(null), { timeout: 1000 });
-    } catch {
-        return undefined;
-    }
-    return { name: header[1], hash: header[2], hashAt: header.index + header[0].length - header[2].length - 2, start, text, data };
-}
-
-// The offset of each line's start in a text.
-function lineStarts(text) {
-    const starts = [0];
-    for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1))
-        starts.push(at + 1);
-    return starts;
-}
-
-// Each item of a coverage table as the text of the author's it covers: its
-// kind's items in order, each a key that equals the author's item's.
-function itemKeys(data, place) {
-    const range = (loc) => (loc?.start?.line === undefined ? "implicit" : place(loc));
-    const keys = (map, key) => Object.keys(map).map((id) => key(map[id]));
-    return {
-        s: keys(data.statementMap ?? {}, (loc) => range(loc)),
-        f: keys(data.fnMap ?? {}, (fn) => range(fn.loc)),
-        b: keys(data.branchMap ?? {}, (branch) => {
-            const locations = branch.locations.map(range);
-            return locations.some((location) => location === null) ? null : `${branch.type} ${locations.join("|")}`;
-        }),
-    };
-}
-
-function istanbulAsAuthor(copyCode, authorCode, layout, copyText) {
-    const copy = coverageTable(copyCode);
-    const own = coverageTable(authorCode);
-    if (!copy || !own || copy.name !== own.name)
-        return undefined;
-    const { source, startOf, endOf } = layout;
-    const authorLines = lineStarts(source);
-    const copyLines = lineStarts(copyText);
-    // An item's text, without the parentheses around it and the space
-    // inside them: Istanbul's place of a parenthesized node leaves them
-    // out, and a probe that wraps one starts before the author's `(`.
-    const key = (start, end) => {
-        for (;;) {
-            while (start < end && /\s/.test(source[start]))
-                start += 1;
-            while (end > start && /\s/.test(source[end - 1]))
-                end -= 1;
-            if (end - start < 2 || source[start] !== "(" || source[end - 1] !== ")")
-                return `${start}-${end}`;
-            start += 1;
-            end -= 1;
-        }
-    };
-    const authorKeys = itemKeys(own.data, (loc) =>
-        key(authorLines[loc.start.line - 1] + loc.start.column, authorLines[loc.end.line - 1] + loc.end.column));
-    // In the copy, from the author's first character in the item to after
-    // its last; none where the item has none of the author's text.
-    const copyKeys = itemKeys(copy.data, (loc) => {
-        const from = copyLines[loc.start.line - 1] + loc.start.column;
-        const to = copyLines[loc.end.line - 1] + loc.end.column;
-        let start = -1;
-        let end = -1;
-        for (let unit = from; unit < to && start < 0; unit++)
-            start = startOf[unit] ?? -1;
-        for (let unit = to - 1; unit >= from && end < 0; unit--)
-            end = endOf[unit] ?? -1;
-        return start < 0 || end < 0 ? null : key(start, end);
-    });
-    // Each counter of the copy's, the author's item it counts or none.
-    const counts = {};
-    for (const kind of ["s", "f", "b"]) {
-        const wanted = authorKeys[kind];
-        const counted = new Map();
-        let next = 0;
-        copyKeys[kind].forEach((found, id) => {
-            if (next < wanted.length && found === wanted[next])
-                counted.set(id, next++);
-        });
-        if (next !== wanted.length)
-            return undefined;
-        counts[kind] = counted;
-    }
-    // The author's table on as many lines as the copy's took, so the lines
-    // after it stay where the transformer's map places them.
-    const lines = copy.text.split("\n").length;
-    const table = `${own.text.replace(/\n\s*/g, " ")}${"\n".repeat(lines - 1)}`;
-    let out = `${copyCode.slice(0, copy.hashAt)}${own.hash}${copyCode.slice(copy.hashAt + own.hash.length, copy.start)}${table}`;
-    // Counters keep their columns: a renumbered one is padded inside its
-    // brackets, and one that counts nothing becomes a `0` of its width.
-    const counter = new RegExp(`\\b${copy.name}\\(\\)\\.(s|f|bT|b)\\[(\\d+)\\]((?:\\[\\d+\\])?\\+\\+)`, "g");
-    out += copyCode.slice(copy.start + copy.text.length).replace(counter, (whole, kind, id, tail) => {
-        const to = counts[kind === "bT" ? "b" : kind].get(Number(id));
-        if (to === undefined)
-            return `0${" ".repeat(whole.length - 1)}`;
-        const renumbered = `${copy.name}().${kind}[${to}`;
-        return `${renumbered}${" ".repeat(whole.length - tail.length - renumbered.length - 1)}]${tail}`;
-    });
-    return out;
-}
-
 // The project's transformer this one stands in front of, loaded as Jest
 // loads it: from the project's root, or beside Jest's own packages.
 function delegateOf(config) {
@@ -402,7 +271,9 @@ function createTransformer(config) {
     const asAuthor = (result, own, layout, source) => {
         const code = typeof result === "string" ? result : result?.code;
         const authorCode = typeof own === "string" ? own : own?.code;
-        const rewritten = typeof code === "string" && typeof authorCode === "string" ? istanbulAsAuthor(code, authorCode, layout, source) : undefined;
+        const rewritten = typeof code === "string" && typeof authorCode === "string"
+            ? require("./v8Coverage.cjs").istanbulAsAuthor(code, authorCode, layout, source)
+            : undefined;
         if (rewritten === undefined)
             return result;
         return typeof result === "string" ? rewritten : { ...result, code: rewritten };
@@ -443,4 +314,4 @@ function createTransformer(config) {
     return transformer_;
 }
 
-module.exports = { composed, createTransformer, istanbulAsAuthor, withLineEnds };
+module.exports = { composed, createTransformer, withLineEnds };
