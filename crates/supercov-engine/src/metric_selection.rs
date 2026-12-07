@@ -60,11 +60,11 @@ impl MetricSet {
     /// value with a comma, or one that names no kind, is refused with what to
     /// write instead.
     pub fn parse(values: &[String]) -> Result<Self, String> {
-        let mut set = Self {
+        let none = Self {
             branches: false,
             mcdc: false,
         };
-        for value in values {
+        values.iter().try_fold(none, |set, value| {
             if value.contains(',') {
                 let repeated = value
                     .split(',')
@@ -77,22 +77,18 @@ impl MetricSet {
                 ));
             }
             match value.as_str() {
-                "all" => return Ok(Self::ALL),
-                "lines" | "statements" | "functions" => {}
-                "branches" => set.branches = true,
-                "mcdc" => {
-                    set.branches = true;
-                    set.mcdc = true;
-                }
-                other => {
-                    return Err(format!(
-                        "--metric {other} is no coverage kind; use one of {}",
-                        NAMES.join(", ")
-                    ));
-                }
+                "all" | "mcdc" => Ok(Self::ALL),
+                "lines" | "statements" | "functions" => Ok(set),
+                "branches" => Ok(Self {
+                    branches: true,
+                    ..set
+                }),
+                other => Err(format!(
+                    "--metric {other} is no coverage kind; use one of {}",
+                    NAMES.join(", ")
+                )),
             }
-        }
-        Ok(set)
+        })
     }
 
     /// The set a run recorded (`RunMetadata::metrics`): every kind when it
@@ -183,21 +179,21 @@ impl MetricSet {
     /// A summary with the kinds the set leaves out cleared: nothing to measure
     /// there, which is what a run that never placed their probes holds, and
     /// what every view reads alongside the kinds it names as not measured.
+    /// Only a narrowed set clears, and a narrowed set never measures MC/DC
+    /// (MC/DC brings every other kind).
     pub fn clear(self, summary: &mut crate::coverage_analysis::CoverageSummary) {
         let empty = crate::coverage_analysis::CoverageCount {
             covered: 0,
             total: 0,
             percentage: 100.0,
         };
-        if !self.mcdc {
-            summary.decisions = 0;
-            summary.executed_decisions = 0;
-            summary.covered_decisions = 0;
-            summary.conditions = 0;
-            summary.covered_conditions = 0;
-            summary.condition_coverage_pct = 100.0;
-            summary.condition_outcomes = empty.clone();
-        }
+        summary.decisions = 0;
+        summary.executed_decisions = 0;
+        summary.covered_decisions = 0;
+        summary.conditions = 0;
+        summary.covered_conditions = 0;
+        summary.condition_coverage_pct = 100.0;
+        summary.condition_outcomes = empty.clone();
         if !self.branches {
             summary.branches = empty.clone();
             summary.decision_outcomes = empty.clone();

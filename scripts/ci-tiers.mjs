@@ -8,7 +8,9 @@
 // checked once, together), and each night. The slow tier (slow-tier.yml)
 // runs Self Coverage, Compatibility, React, Next.js and the release gates;
 // on a pull request only every push to a release pull request and one given
-// `full-ci` run it, and any other pull request's commit has it say so as a
+// `full-ci` run it. A ready pull request that changes engine code (crates/)
+// runs Self Coverage alone, on the tests the change can affect, its changed
+// lines held to 100%. Any other pull request's commit has it say so as a
 // passing `Slow tier`. Each tier's answer is a commit status, `Fast tier` and
 // `Slow tier`, which branch protection requires and publish.yml reads; not a
 // check of a job's name, which a run that decided to run nothing (a label's)
@@ -44,6 +46,13 @@ export const IN_FULL = 'Passed in full';
 export const ON_MAIN = 'Runs on main, after the merge';
 // Statuses only GitHub Actions posts count: anyone who can push can post one.
 const ACTIONS = 'github-actions[bot]';
+
+// The pull request events that measure an engine change: what a push or
+// marking it ready brings. A label asks for nothing new of the code.
+const ENGINE_ACTIONS = new Set(['opened', 'synchronize', 'reopened', 'ready_for_review']);
+
+/** Whether a pull request's changed files include engine code: Rust under crates/. */
+export const isEngine = (files) => files.some((file) => file.startsWith('crates/'));
 
 const isRelease = (pull) => /^Release \d+\.\d+\.\d+/u.test(pull.title ?? '') || /^release\//u.test(pull.head?.ref ?? '');
 
@@ -99,9 +108,11 @@ export const reusedDescription = (head) => `${IN_FULL} on ${head.slice(0, 12)}, 
  * main runs it (`deferred`), pending (`pending`, a release or `full-ci`
  * draft), or none (`quiet`: a label that asks for nothing). `reused`: the
  * commit a push to main reuses the tier from ([`reusedFrom`]), which it says
- * as its own status instead of running.
+ * as its own status instead of running. `engine`: the pull request changes
+ * engine code ([`isEngine`]), which runs Self Coverage alone
+ * (`selfCoverageOnly`) on the change.
  */
-export function decide(name, payload = {}, reused = '', released = '') {
+export function decide(name, payload = {}, reused = '', released = '', engine = false) {
   if (name === 'schedule') return { run: true, full: true, reason: 'the nightly run of main' };
   if (name === 'workflow_dispatch') return { run: true, full: true, reason: 'a run by hand measures in full' };
   const pull = payload.pull_request ?? {};
@@ -131,6 +142,15 @@ export function decide(name, payload = {}, reused = '', released = '') {
     // release gates (native builds and packages of the new version) run.
     if (release && released) return { run: true, full: true, released, reason: `a release pull request that changes only release files over ${released.slice(0, 12)}, which passed both tiers in full: only its release gates run` };
     return { run: true, full: true, reason: `${asked}, in full` };
+  }
+  // A change to engine code (`engine`: it changes a file under crates/) is
+  // measured by Self Coverage before it merges, on the tests it can affect,
+  // its changed lines held to 100%; the rest runs on main. With every
+  // engine pull request left to main, 381 gaps reached 4.35.0's release
+  // pull request before anything stopped on them.
+  if (engine && ENGINE_ACTIONS.has(action)) {
+    if (pull.draft) return { run: false, pending: 'A draft runs the fast tier alone: mark it ready for review to measure Self Coverage on the engine lines it changes', reason: 'a draft' };
+    return { run: true, full: false, selfCoverageOnly: true, reason: 'a change to engine code: Self Coverage holds the lines it changes to 100%, the rest runs on main after the merge' };
   }
   // Any other pull request: main runs it, in full, once it merges. Running
   // it on every pull request as well took the runners twice.
@@ -267,6 +287,22 @@ export function releaseReuse(payload) {
   }
 }
 
+/**
+ * Whether a pull request changes engine code ([`isEngine`]), from GitHub's
+ * list of its files. Where GitHub cannot say, it does: a measurement too
+ * many is better than a gap that reaches main.
+ */
+export function engineChange(payload) {
+  const pull = payload.pull_request;
+  if (!pull?.number) return false;
+  try {
+    const files = gh('api', '--paginate', `repos/${repository()}/pulls/${pull.number}/files?per_page=100`, '--jq', '.[].filename').split('\n').filter(Boolean);
+    return isEngine(files);
+  } catch {
+    return true;
+  }
+}
+
 function output(values) {
   const lines = Object.entries(values).map(([key, value]) => `${key}=${value}`).join('\n');
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines}\n`);
@@ -301,7 +337,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   if (command === 'decide') {
     const name = process.env.GITHUB_EVENT_NAME;
     const payload = event();
-    const decision = decide(name, payload, mainReuse(SLOW, name), releaseReuse(payload));
+    const decision = decide(name, payload, mainReuse(SLOW, name), releaseReuse(payload), engineChange(payload));
     // A pull request's head, or main's commit.
     const sha = payload.pull_request?.head?.sha ?? process.env.GITHUB_SHA;
     // Each night measures main again, but for Self Coverage when this commit
@@ -318,7 +354,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     if (decision.deferred) post(sha, SLOW, 'success', decision.deferred);
     if (decision.reused) post(sha, SLOW, 'success', reusedDescription(decision.reused));
     if (decision.run) post(sha, SLOW, 'pending', `Running: ${decision.reason}`);
-    output({ run: decision.run, full: Boolean(decision.full), 'self-coverage': selfCoverage, released: decision.released ?? '', sha });
+    output({ run: decision.run, full: Boolean(decision.full), 'self-coverage': selfCoverage, 'self-coverage-only': Boolean(decision.selfCoverageOnly), released: decision.released ?? '', sha });
     if (process.env.GITHUB_STEP_SUMMARY) {
       appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Slow tier\n\n${decision.run ? 'Runs' : 'Does not run'}: ${decision.reason}.${selfCoverage || !decision.run ? '' : ' Self Coverage measured this commit on its push already.'}\n`);
     }

@@ -650,7 +650,6 @@ pub(crate) struct ResumeTransformer<'a, 'n> {
     /// (`Stage::ResumeLoop`).
     pub loops: crate::js_edits::Edits,
     pub mark: fn(&'static str) -> String,
-    pub source: &'n str,
 }
 
 impl<'a> ResumeTransformer<'a, '_> {
@@ -705,24 +704,18 @@ impl<'a> VisitMut<'a> for ResumeTransformer<'a, '_> {
         if !statement.r#await {
             return;
         }
+        // A top-level loop's body (this pass enters no function): the
+        // statement probe's block around the author's statement, or a
+        // statement with no point and no `;` to leave out (an empty one, a
+        // block, a label).
         let body = statement.body.span();
-        if body.is_unspanned() {
-            self.loops.unrecorded("a `for await` body of Supercov's");
-        }
         // The block opens with the call, outside a probe's block in it.
         self.loops.open_statement(body.start, body.end, "{");
         self.loops.open_statement_with(
             body.start,
             body.end,
-            crate::js_copy::Piece::Statement(format!(
-                "{}({});",
-                (self.mark)("resumeV2"),
-                self.file
-            )),
+            format!("{}({});", (self.mark)("resumeV2"), self.file),
         );
-        if crate::js_edits::unterminated(&statement.body, self.source) {
-            self.loops.terminate(body.end);
-        }
         self.loops.close_statement(body.end, body.start, "}");
         let mark = self
             .ast
