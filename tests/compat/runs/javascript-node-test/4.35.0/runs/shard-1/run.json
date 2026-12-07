@@ -1,7 +1,7 @@
 {
-  "id": "run_184af6216548156b",
-  "startedAt": "2026-12-07T04:20:08.791Z",
-  "durationMs": 148.7,
+  "id": "run_e5e0f706eab1f6e7",
+  "startedAt": "2026-12-07T05:01:50.132Z",
+  "durationMs": 146.3,
   "command": [
     "node",
     "--test",
@@ -35,16 +35,16 @@
     "file": "evidence.raw.gz",
     "files": 10,
     "uncompressedBytes": 20219,
-    "compressedBytes": 5131
+    "compressedBytes": 5137
   },
   "isolatedBuild": true,
   "timings": {
-    "initializationMs": 6.3,
-    "workspacePreparationMs": 17,
-    "adapterSetupMs": 21.8,
+    "initializationMs": 3.6,
+    "workspacePreparationMs": 15.3,
+    "adapterSetupMs": 10.5,
     "instrumentedBuildMs": 0,
-    "testCommandMs": 86,
-    "evidencePublicationMs": 8.1
+    "testCommandMs": 112,
+    "evidencePublicationMs": 2.1
   },
   "copy": 1,
   "recordedBy": "4.35.0"

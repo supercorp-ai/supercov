@@ -1,11 +1,11 @@
-run run_5c9cfcccb26e537c
+run run_dc6b9610f14e649f
 command: python3 -m pytest -q
 
 Coverage
   Lines      71.43% (10/14)
   Branches   58.33% (7/12)
   MC/DC      40.00% (2/5)
-Assertions   not assessed — npx supercov runs run_5c9cfcccb26e537c assertions assess
+Assertions   not assessed — npx supercov runs run_dc6b9610f14e649f assertions assess
 
 By test kind
   unit            3 test(s)  lines  64.29%  branches  58.33%  MC/DC  40.00%
@@ -26,9 +26,9 @@ Remaining
   Files with measurement limits     0
 
 Commands
-  npx supercov runs 'run_5c9cfcccb26e537c' files
-  npx supercov runs 'run_5c9cfcccb26e537c' gaps
-  npx supercov runs 'run_5c9cfcccb26e537c' kinds
-  npx supercov runs 'run_5c9cfcccb26e537c' runners
-  npx supercov runs 'run_5c9cfcccb26e537c' scope
-  npx supercov runs run_5c9cfcccb26e537c --help
+  npx supercov runs 'run_dc6b9610f14e649f' files
+  npx supercov runs 'run_dc6b9610f14e649f' gaps
+  npx supercov runs 'run_dc6b9610f14e649f' kinds
+  npx supercov runs 'run_dc6b9610f14e649f' runners
+  npx supercov runs 'run_dc6b9610f14e649f' scope
+  npx supercov runs run_dc6b9610f14e649f --help
