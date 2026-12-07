@@ -68,7 +68,10 @@ def one(client, t):
         v = json.loads(m.group(0)) if m else {}
     except ValueError:
         v = {}
-    rec.update(verdict=v.get('verdict'), confidence=v.get('confidence'), why=v.get('why'))
+    if not v:
+        w = re.search(r'"verdict"\s*:\s*"(refactor|behaviour|behavior)"', text)
+        v = {'verdict': 'behaviour' if w and w.group(1) == 'behavior' else w.group(1)} if w else {}
+    rec.update(verdict=v.get('verdict'), confidence=v.get('confidence'), why=v.get('why'), tail=text[-600:])
     return rec
 
 
@@ -76,6 +79,9 @@ def main():
     import anthropic
     client = anthropic.Anthropic()
     tasks = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+    only = set(filter(None, os.environ.get('REFACTOR_IDS', '').split(',')))
+    if only:
+        tasks = [t for t in tasks if t['id'] in only]
     jobs = int(sys.argv[3]) if len(sys.argv) > 3 else 8
     with open(sys.argv[2], 'w') as out, cf.ThreadPoolExecutor(jobs) as ex:
         for rec in ex.map(lambda t: one(client, t), tasks):

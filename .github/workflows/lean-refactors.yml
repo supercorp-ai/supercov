@@ -28,6 +28,8 @@ jobs:
       - name: Classify each change
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # the six whose verdict line run 47853062025 did not parse
+          REFACTOR_IDS: c006,c009,c020,c066,c075,c176
         run: |
           pip install --quiet anthropic
           python3 lean/SgTests/classify-refactors.py lean/SgTests/data/refactor-tasks.jsonl "$RUNNER_TEMP/refactors.jsonl" 8
