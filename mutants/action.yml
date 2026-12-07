@@ -1,0 +1,57 @@
+name: Supercov Mutants
+description: 'Mutation-test the lines a pull request changed and comment with the mutants no test catches. JS, TS, Rust, Java, Kotlin, Python.'
+author: Supercorp
+branding:
+  icon: shield
+  color: green
+inputs:
+  command:
+    description: The test command the mutants are tested with, such as `npm test`, `pytest` or `cargo test`. Left out, the one `supercov test` finds in the working directory.
+    default: ''
+  working-directory:
+    description: Where to run it, relative to the repository's root.
+    default: .
+  base:
+    description: 'The commit or branch the change is compared with; only the mutants on lines changed since are tested. Defaults to the pull request''s base; with none, every mutant is tested, as with `scope: all`.'
+    default: ''
+  scope:
+    description: '`changed`: only the mutants on lines changed since `base`. `all`: every mutant of every source the tests ran.'
+    default: changed
+  budget:
+    description: 'Stop this many seconds after the step started, measuring included, keeping the verdicts reached. Left out, every mutant is tested.'
+    default: ''
+  fail-on:
+    description: 'Fail the step when a mutant ends with one of these verdicts, comma-separated: survived, timeout, no-coverage, error. Left out, the step reports and passes.'
+    default: ''
+  comment:
+    description: Whether to write the comment on a pull request. The job summary is written either way.
+    default: 'true'
+  annotate:
+    description: Whether to mark the lines of surviving mutants in the pull request's diff.
+    default: 'true'
+  title:
+    description: The comment's heading. Give each job its own when several comment on one pull request.
+    default: Mutants
+  version:
+    description: The Supercov release to run. Defaults to the one this action was published with.
+    default: ''
+  binary:
+    description: A `supercov` binary already on the runner, to use instead of downloading one.
+    default: ''
+  token:
+    description: 'The token the comment is written with. It needs `pull-requests: write`.'
+    default: ${{ github.token }}
+outputs:
+  run-id:
+    description: The run the verdicts were saved into.
+  mutants:
+    description: How many mutants were asked about.
+  killed:
+    description: How many of them a test caught, timeouts included.
+  survived:
+    description: How many no test caught.
+  score:
+    description: The mutation score, as a percentage. Empty when no mutant ran.
+runs:
+  using: node24
+  main: main.mjs

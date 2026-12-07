@@ -826,6 +826,7 @@ comment.
 | `comment`, `annotate` | `true` | Turn the comment or the marks in the diff off. |
 | `version` | the action's release | The Supercov release to run. |
 | `binary` | none | A `supercov` already on the runner, used instead of downloading one. |
+| `part` | none | This job runs one part of the suite: its run is uploaded for [`merge`](#a-suite-split-across-jobs) instead of commented on. |
 
 The default checkout fetches one commit; the step fetches the history between
 it and the base itself. It puts `supercov` on the `PATH` and sets the outputs
@@ -834,6 +835,70 @@ same run:
 
 ```yaml
       - run: supercov runs report --format html --output coverage/report
+```
+
+### Mutants on a pull request
+
+`supercorp-ai/supercov/mutants@v4` tests the mutants on the lines the pull
+request changed, as [`supercov mutants --diff`](#strong-mutation-run-the-tests-against-the-mutants)
+does, and comments with the score and each mutant no test caught. The diff
+marks each survivor's line, "Mutant survived" with the change no test noticed:
+
+```yaml
+      - uses: supercorp-ai/supercov/mutants@v4
+        with:
+          command: npm test
+```
+
+It takes the coverage step's inputs (`command`, `working-directory`, `base`,
+`title`, `comment`, `annotate`, `version`, `binary`), plus `scope: all` for
+every mutant instead of the changed lines', `budget` (seconds, measuring
+included; the verdicts reached are kept), and `fail-on`
+(`survived,no-coverage`, say) to fail the step on those verdicts. Its outputs
+are `run-id`, `mutants`, `killed`, `survived` and `score`. It measures its own
+run, so it can be its own job, in parallel with the coverage one.
+
+### A suite split across jobs
+
+Each job that runs part of the suite, a shard or one machine of a matrix,
+names its part; one job after them reports the parts as one run, in one
+comment:
+
+```yaml
+jobs:
+  test:
+    strategy:
+      matrix:
+        shard: [1, 2, 3]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: npm ci
+      - uses: supercorp-ai/supercov@v4
+        with:
+          command: npx vitest run --shard=${{ matrix.shard }}/3
+          part: shard-${{ matrix.shard }}
+  coverage:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: supercorp-ai/supercov/merge@v4
+```
+
+A part uploads its run as the workflow run's artifact `supercov-part-<name>`
+and writes only its job summary. `merge` takes `working-directory`, `base`,
+`title`, `comment`, `annotate` and the `min-*` floors, and sets the same
+outputs as the coverage step.
+
+### Only the binary
+
+`supercorp-ai/supercov/setup@v4` puts `supercov` on the `PATH`, for steps that
+run it themselves; its outputs are `path` and `version`:
+
+```yaml
+      - uses: supercorp-ai/supercov/setup@v4
+      - run: supercov quality patch
 ```
 
 ## Export for other tools

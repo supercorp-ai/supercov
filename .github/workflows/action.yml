@@ -1,10 +1,13 @@
-name: Coverage comment action
+name: Actions
 
 on:
   pull_request:
     paths:
       - action.yml
       - action/**
+      - mutants/**
+      - merge/**
+      - setup/**
       - tests/action/**
       - npm/native-targets.json
       - .github/workflows/action.yml
@@ -53,5 +56,95 @@ jobs:
           supercov runs latest
         working-directory: tests/action/fixture
       # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  # Two shards of one suite, each uploading its part, and one job reporting them together.
+  part:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: ./
+        with:
+          command: node --test --test-shard=${{ matrix.shard }}/2
+          working-directory: tests/action/fixture
+          part: shard-${{ matrix.shard }}
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  merge:
+    needs: part
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - id: merged
+        uses: ./merge
+        with:
+          working-directory: tests/action/fixture
+          title: Coverage (two shards)
+          comment: 'false'
+      - name: The merged run holds both shards
+        shell: bash
+        run: |
+          test "${{ steps.merged.outputs.lines }}" = "83.33"
+          # Each step has its own summary file, so the merged run is asked instead.
+          supercov runs "${{ steps.merged.outputs.run-id }}" --json | jq -e '.data.command[1] == "merge" and (.data.command | length) == 4'
+        working-directory: tests/action/fixture
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  mutants:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - id: mutants
+        uses: ./mutants
+        with:
+          command: node --test
+          working-directory: tests/action/fixture
+          scope: all
+          title: Mutants (${{ matrix.os }})
+          comment: ${{ matrix.os == 'ubuntu-latest' }}
+      - name: The step reports what the mutants did
+        shell: bash
+        run: |
+          test "${{ steps.mutants.outputs.mutants }}" -gt 0
+          test "${{ steps.mutants.outputs.survived }}" -gt 0
+          test -n "${{ steps.mutants.outputs.score }}"
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  setup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - id: setup
+        uses: ./setup
+      - name: The binary is on the path
+        shell: bash
+        run: |
+          supercov --version | grep -F "${{ steps.setup.outputs.version }}"
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure

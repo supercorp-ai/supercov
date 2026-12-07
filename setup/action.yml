@@ -1,0 +1,18 @@
+name: Setup Supercov
+description: 'Put the supercov binary on the job''s PATH, for steps that run it themselves.'
+author: Supercorp
+branding:
+  icon: download
+  color: green
+inputs:
+  version:
+    description: The Supercov release to install. Defaults to the one this action was published with.
+    default: ''
+outputs:
+  path:
+    description: The installed binary.
+  version:
+    description: Its version.
+runs:
+  using: node24
+  main: main.mjs

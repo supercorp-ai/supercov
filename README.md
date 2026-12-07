@@ -406,6 +406,14 @@ marks the lines in the diff, and can fail the job below a floor
 No account, no upload token and no server: the report never leaves the runner.
 See [Comment on a pull request](docs/cli.md#comment-on-a-pull-request).
 
+Three more steps share its inputs:
+
+- `supercorp-ai/supercov/mutants@v4` tests the mutants on the changed lines and
+  comments with the ones no test caught ([more](docs/cli.md#mutants-on-a-pull-request)).
+- `supercorp-ai/supercov/merge@v4` reports a suite split across jobs (shards, a
+  matrix) as one run, in one comment ([more](docs/cli.md#a-suite-split-across-jobs)).
+- `supercorp-ai/supercov/setup@v4` only puts `supercov` on the `PATH`.
+
 ## Local, private, and zero-edit
 
 Everything Supercov writes lives under one hidden `.supercov/` directory: run evidence in `.supercov/runs/<run-id>/` and the isolated build cache in `.supercov/workspaces/`. It ignores itself in Git, so there is nothing to add to your `.gitignore`.
