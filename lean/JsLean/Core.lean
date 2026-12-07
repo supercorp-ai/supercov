@@ -810,6 +810,10 @@ def inheritedReadOnly (p : Option Ref) (k : Key) : JS Bool := do
       cur := o.proto
   return false
 
+/-- The name of an error's opaque `stack` value (`.ext`, then the error's reference): equal to
+itself, a string to `typeof`, anything else outside. -/
+def opaqueStackPrefix : String := "opaque:stack#"
+
 /-- `[[Get]]` with the getter call supplied (`getProp` has none; `getPropD` calls it). -/
 def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS Val := do
   match v with
@@ -854,9 +858,12 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
       | .error n =>
         if k == Str.ofString "message" then return .str #[]
         else if k == Str.ofString "name" then return .str n
-        -- `stack` and `Error.prototype`'s methods are not modelled; any other missing
-        -- property (`code`, `cause`) is absent.
-        else if ["stack", "toString", "constructor"].contains k.toString then unsup s!"error property {k.toString}"
+        -- V8's `stack`: a string whose text is not modelled, so an opaque value equal to this
+        -- error's stack only (`opaqueStackPrefix`); its text read any way is outside the model.
+        else if k == Str.ofString "stack" then return .ext s!"{opaqueStackPrefix}{a}"
+        -- `Error.prototype`'s methods are not modelled; any other missing property (`code`,
+        -- `cause`) is absent.
+        else if ["toString", "constructor"].contains k.toString then unsup s!"error property {k.toString}"
         else return .undef
       | .native n _ =>
         if n.startsWith "host:" then unsup s!"property {k.toString} of a platform object"
@@ -887,7 +894,9 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
         else return .undef
       | _ => unsup s!"property {k.toString} of a built-in object"
   | .undef | .null => throw (.throw (.str (Str.ofString "TypeError")))
-  | .ext n => return .ext (n ++ "." ++ k.toString)
+  | .ext n =>
+    if n.startsWith opaqueStackPrefix then unsup s!"property {k.toString} of an error's stack"
+    return .ext (n ++ "." ++ k.toString)
 
 def getProp (v : Val) (k : Key) : JS Val := getPropWith (fun _ _ => unsup "a getter called without dispatch") v k
 

@@ -3,6 +3,7 @@
 import { defineGlobal, now, env, outside, defineAccessor, defineData, defineOwn, hasOwn, ownDescriptor, getPrototypeOf, ordinaryHasInstance, objectCreate, queueMicrotask as primQueueMicrotask } from 'lean:prim'
 import { EventEmitter } from './events.mjs'
 import { fetch, Headers, Request, Response } from './fetch.mjs'
+import { WebSocket } from './websocket.mjs'
 import { ReadableStream, WritableStream, TransformStream, TextDecoderStream } from './web_streams.mjs'
 import * as childProcess from './child_process.mjs'
 import { Readable, Writable } from './stream.mjs'
@@ -226,6 +227,7 @@ defineGlobal('fetch', fetch)
 defineGlobal('Headers', Headers)
 defineGlobal('Response', Response)
 defineGlobal('Request', Request)
+defineGlobal('WebSocket', WebSocket)
 defineGlobal('ReadableStream', ReadableStream)
 defineGlobal('WritableStream', WritableStream)
 defineGlobal('TransformStream', TransformStream)

@@ -944,7 +944,9 @@ def callMethodBase (d : Dispatch) (recv : Val) (m : String) (args : Array Val) :
           return .ref (← alloc { kind := .native "bound" (#[recv, arg args 0] ++ args.extract 1 args.size), props := #[] })
         | _ => unsup s!"Function.prototype.{m}"
       | _ => if protoNames.contains m then unsup s!"Object.prototype.{m}" else typeError s!"{m} is not a function"
-  | .ext n => callVal d (.ext (n ++ "." ++ m)) recv args
+  | .ext n =>
+    if n.startsWith opaqueStackPrefix then unsup s!"method {m} of an error's stack"
+    callVal d (.ext (n ++ "." ++ m)) recv args
   | .undef | .null => typeError s!"cannot read {m}"
   | _ => unsup s!"method {m} of a primitive"
 

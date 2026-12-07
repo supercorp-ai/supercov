@@ -245,6 +245,8 @@ export class WebSocket extends EventEmitter {
     this._closeMessage = reason.length === 0 ? EMPTY : Buffer.from(reason)
     this._socket.removeListener('data', this._onData)
     if (code === 1005) this.close()
+    // Node's global WebSocket echoes the status code only
+    else if (this._whatwg) this.close(code)
     else this.close(code, reason)
   }
   _pinged(data) {
@@ -405,21 +407,40 @@ function initAsClient(ws, address, protocols, options) {
   if (options.followRedirects) outside('WebSocket redirects')
   const key = randomBytes(16).toString('base64')
   const set = new Set()
-  const headers = {
+  // Node's global WebSocket (undici) sends its own opening handshake: these headers, in order.
+  const whatwg = options._whatwg === true
+  ws._whatwg = whatwg
+  const headers = whatwg ? {
+    connection: 'upgrade',
+    upgrade: 'websocket',
+    'sec-websocket-key': key,
+    'sec-websocket-version': '13',
+  } : {
     ...(options.headers === undefined ? {} : options.headers),
     'Sec-WebSocket-Version': options.protocolVersion === undefined ? 13 : options.protocolVersion,
     'Sec-WebSocket-Key': key,
     Connection: 'Upgrade',
     Upgrade: 'websocket',
   }
-  if (options.perMessageDeflate !== false) headers['Sec-WebSocket-Extensions'] = 'permessage-deflate; client_max_window_bits'
+  if (!whatwg && options.perMessageDeflate !== false) headers['Sec-WebSocket-Extensions'] = 'permessage-deflate; client_max_window_bits'
   if (protocols.length > 0) {
     for (const p of protocols) {
       if (typeof p !== 'string' || !TOKEN.test(p) || set.has(p))
         throw new SyntaxError('An invalid or duplicated subprotocol was specified')
       set.add(p)
     }
-    headers['Sec-WebSocket-Protocol'] = protocols.join(',')
+    if (whatwg) headers['sec-websocket-protocol'] = protocols.join(', ')
+    else headers['Sec-WebSocket-Protocol'] = protocols.join(',')
+  }
+  if (whatwg) {
+    headers['sec-websocket-extensions'] = 'permessage-deflate; client_max_window_bits'
+    headers.accept = '*/*'
+    headers['accept-language'] = '*'
+    headers['sec-fetch-mode'] = 'websocket'
+    headers['user-agent'] = 'node'
+    headers.pragma = 'no-cache'
+    headers['cache-control'] = 'no-cache'
+    headers['accept-encoding'] = 'gzip, deflate'
   }
   if (options.origin) headers.Origin = options.origin
   if (url.username || url.password) outside('WebSocket URL credentials')

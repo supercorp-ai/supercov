@@ -250,6 +250,8 @@ def strictEqP (a b : Val) : JS Bool := do
   | none, none => pure ()
   match a, b with
   | .ext n, v | v, .ext n =>
+    -- an error's opaque stack (a string): unequal to any value that is not a string
+    if n.startsWith opaqueStackPrefix && !(v matches .str _ | .ext _) then return false
     if isPrimitive v && (← extNotPrimitive n) then return false
     strictEq a b
   | _, _ => strictEq a b
@@ -260,7 +262,7 @@ def looseEqP (a b : Val) : JS Bool := do
   let b ← resolveOperand b
   match a, b with
   | .ext n, v | v, .ext n =>
-    if (v matches .undef | .null) && (← extNotPrimitive n) then return false
+    if (v matches .undef | .null) && (n.startsWith opaqueStackPrefix || (← extNotPrimitive n)) then return false
     looseEq a b
   | _, _ => looseEq a b
 
@@ -273,6 +275,7 @@ or a built-in constructor `"function"`. Others stay `unsup`. -/
 def typeOfP (v : Val) : JS Val := do
   match ← resolveExt v with
   | .ext n =>
+    if n.startsWith opaqueStackPrefix then return .str (Str.ofString "string")
     let name ← platformName n
     let g := if name.startsWith "global:" then some (name.drop 7).toString else none
     -- `Function.prototype` is callable; the other prototype objects are not.
