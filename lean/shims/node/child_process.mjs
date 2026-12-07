@@ -295,6 +295,15 @@ function programInstance(script) {
   }
 }
 
+// A write to a pipe whose read end is closed.
+function epipe() {
+  const error = new Error('write EPIPE')
+  error.code = 'EPIPE'
+  error.errno = -32
+  error.syscall = 'write'
+  return error
+}
+
 // A child's stdin: while it is read and has not ended, it keeps the child running.
 class ChildStdin extends Readable {
   resume() {
@@ -347,6 +356,7 @@ class ChildSide {
     this.onSignal = null
     this.process = null
     this.inst = undefined
+    this.stdinClosed = false
   }
   exit(code) {
     this.parent._exited(code, null)
@@ -405,6 +415,11 @@ export class ChildProcess extends EventEmitter {
     if (piped(0)) {
       this.stdin = new Writable({
         write: (chunk, _encoding, callback) => {
+          // the child closed the pipe's read end (`fs.closeSync(0)`): the write fails as I/O
+          if (side.stdinClosed) {
+            io(() => callback(epipe()))
+            return
+          }
           if (!this._done) io(() => side.stdin.push(chunk))
           callback()
         },

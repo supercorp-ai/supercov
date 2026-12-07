@@ -102,6 +102,7 @@ def sgenYield (s : Val) (v : Val) : AJS Val := fun k ek => do
   let id ← park fun r => do
     let outer := (← get).inst
     modify fun h => { h with inst := inst }
+    checkHalted inst
     match r with
     | .error x => ek (.throw x)
     | .ok x =>

@@ -54,6 +54,7 @@ def awaitV (v : Val) : AJS Val := fun k ek => do
   let id ← park fun r => do
     let outer := (← get).inst
     modify fun h => { h with inst := inst, waiting := h.waiting.erase inst }
+    checkHalted inst
     match r with
     | .ok x => k x
     | .error x => ek (.throw x)
@@ -146,7 +147,7 @@ def runJobs (d : Dispatch) (maxJobs : Nat) (m : JS α) : JS α := do
       if budget == 0 then throw .fuel
       budget := budget - 1
       tick
-      pool ← runJob d pool j
+      pool ← haltable (runJob d pool j) fun _ => pure pool
   match r with
   | .ok a => return a
   | .error e => throw e

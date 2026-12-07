@@ -1,6 +1,6 @@
 // The globals of a program run in Lean: `process`, `Date`, `performance.now`,
 // `structuredClone`. Evaluated before the program's own modules.
-import { defineGlobal, now, env, outside, defineAccessor, defineData, defineOwn, hasOwn, ownDescriptor, getPrototypeOf, ordinaryHasInstance, objectCreate, queueMicrotask as primQueueMicrotask } from 'lean:prim'
+import { defineGlobal, now, env, outside, defineAccessor, defineData, defineOwn, hasOwn, ownDescriptor, getPrototypeOf, ordinaryHasInstance, objectCreate, queueMicrotask as primQueueMicrotask, halt } from 'lean:prim'
 import { EventEmitter } from './events.mjs'
 import { fetch, Headers, Request, Response } from './fetch.mjs'
 import { WebSocket } from './websocket.mjs'
@@ -97,10 +97,11 @@ export class Process extends EventEmitter {
   }
   exit(code) {
     if (this._child !== null) {
-      // A child's exit: the parent sees it; code that runs after it in the same turn still runs
-      // in the model (Node stops at once).
+      // A child's exit: the parent sees it, and the program stops here, as Node's process does
+      // (no code after it runs, nor anything it scheduled)
       const status = code === undefined ? (this.exitCode === undefined ? 0 : this.exitCode) : code
       this._child.exit(status)
+      halt(this._child.inst)
       return
     }
     const error = new Error('process.exit(' + String(code) + ') in a program run in Lean')

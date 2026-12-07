@@ -283,6 +283,9 @@ structure Heap where
   /-- Spawned program instances that have exited: what their code still schedules never runs (a
   process that exited runs nothing more). -/
   ended : Array Nat := #[]
+  /-- Spawned program instances that called `process.exit`: none of their code runs again, not
+  even the rest of the turn that called it (Node stops the process at once). -/
+  halted : Array Nat := #[]
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
@@ -346,6 +349,33 @@ def Coro.id : Coro → Nat | .mk id _ => id
 def Coro.resume : Coro → Except Val Val → JS Unit | .mk _ k => k
 
 def unsup {α} (why : String) : JS α := throw (.unsup why)
+
+/-- What unwinds a spawned instance that called `process.exit`: not a JavaScript throw, so its
+`catch` clauses pass it (its `finally` blocks still run: a gap), up to the step of the event loop
+that ran it, which ends there (`haltable`). -/
+def haltMark : String := "process.exit: the program stops here"
+
+/-- Whether `e` is the unwinding of `process.exit`. -/
+def isHalt : Abrupt → Bool
+  | .unsup why => why == haltMark
+  | _ => false
+
+/-- Unwind if instance `i` has halted (code of it about to run again). -/
+def checkHalted (i : Nat) : JS Unit := do
+  if i > 0 && (← get).halted.contains i then throw (.unsup haltMark)
+
+/-- Run a step of the event loop (a macrotask, a job, a spawned program's start). If it is
+unwound by `process.exit` (`haltMark`), it ends there: `otherwise` of the instance that halted,
+run in the instance the step started in. -/
+def haltable {α} (m : JS α) (otherwise : Nat → JS α) : JS α := do
+  let inst := (← get).inst
+  try m catch
+    | .unsup why =>
+      if why != haltMark then throw (.unsup why)
+      let halted := (← get).inst
+      modify fun h => { h with inst }
+      otherwise halted
+    | other => throw other
 
 def alloc (o : Obj) : JS Ref := do
   let h ← get

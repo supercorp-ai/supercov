@@ -98,6 +98,7 @@ def opJS (o : Op) (a : Array DV) : JS DV := do
   | .newArray => vOf (newArray (← (g 0).vs))
   | .newClosure => vOf (newClosure (← (g 0).n) (← (g 1).vs))
   | .newFunction => vOf (newFunction (← (g 0).n) (← (g 1).vs))
+  | .negate => vOf (negate (← (g 0).v))
   | .regexNew => vOf (regexNew (← (g 0).s) (← (g 1).s))
   | .bigintLit => vOf (bigintLit (← (g 0).s))
   | .arg => return .val (arg (← (g 0).vs) (← (g 1).n))

@@ -234,8 +234,18 @@ export function readdirSync(path, options) {
   return names.sort()
 }
 
+// Closing a descriptor: only a spawned program's fd 0 once its stdin stream is destroyed (which
+// alone leaves the fd open, as on Node): the pipe's read end closes, and what its parent writes
+// to the pipe after fails with EPIPE.
+export function closeSync(fd) {
+  const side = process._child
+  if (fd !== 0 || side === null || !process.stdin.destroyed) outside(`closeSync of descriptor ${fd}`)
+  side.stdinClosed = true
+}
+
 export default {
   readFileSync,
+  closeSync,
   writeFileSync,
   appendFileSync,
   existsSync,

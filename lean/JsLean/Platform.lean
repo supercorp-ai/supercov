@@ -454,14 +454,16 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     modify fun h => { h with exiters := h.exiters.push (i, arg args 1) }
     return .undef
   -- spawned instance `a0` has exited (a signal, `process.exit`): its timers never fire, its
-  -- handles and suspended awaits no longer keep anything running
+  -- handles and suspended awaits no longer keep anything running, and its code a later delivery
+  -- reaches does not run (`checkHalted`)
   | "lean:prim#endInstance" => some do
     let i := (← toNum a0).toUInt64.toNat
     if i == 0 then unsup "ending the test process"
     modify fun h => { h with
       timers := h.timers.filter (·.inst != i), held := h.held.filter (· != i),
       waiting := h.waiting.filter (· != i), exiters := h.exiters.filter (·.1 != i),
-      crashers := h.crashers.filter (·.1 != i), ended := h.ended.push i }
+      crashers := h.crashers.filter (·.1 != i), ended := h.ended.push i,
+      halted := h.halted.push i }
     return .undef
   -- `fn(error)` ends spawned instance `a0` when a macrotask of it throws (`Loop.runLoop`)
   | "lean:prim#onCrash" => some do
@@ -486,7 +488,18 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     return o
   -- A fresh instance of the linked program at a module (a spawned child process runs it):
   -- `spawn(path, process)`, answered by the program's dispatch.
-  | "lean:prim#spawn" => some do d spawnFid .undef #[] args
+  -- a program that calls `process.exit` while its modules are evaluated stops there: its
+  -- instance is still what the spawn returns
+  | "lean:prim#spawn" => some do haltable (d spawnFid .undef #[] args) fun i => pure (.num i.toFloat)
+  -- `process.exit` of spawned instance `a0` (else the running one; its exit already reported):
+  -- it runs nothing more, and if it is the one running it stops here (`haltMark`)
+  | "lean:prim#halt" => some do
+    let h ← get
+    let i := match a0 with | .num f => f.toUInt64.toNat | _ => h.inst
+    if i == 0 then unsup "halting the test process"
+    set { h with halted := h.halted.push i }
+    if h.inst == i then throw (.unsup haltMark)
+    return .undef
   -- Whether a function is a class or a built-in constructor (`new`-able, with a prototype) rather
   -- than an arrow or a plain function: `assert.throws` tells an error class from a validator so.
   | "lean:prim#isClass" => some do
@@ -1061,6 +1074,34 @@ def objectMethod? (d : Dispatch) (a : Ref) (m : String) (args : Array Val) : JS 
     return none
   | _ => return none
 
+/-- `n` in radix `r` (2 to 36), with JavaScript's lowercase digits. -/
+def radixDigits (r n : Nat) : String := Id.run do
+  if n == 0 then return "0"
+  let mut n := n
+  let mut acc : List Char := []
+  for _ in [0:n.log2 + 1] do
+    if n == 0 then break
+    let d := n % r
+    acc := (if d < 10 then Char.ofNat (48 + d) else Char.ofNat (87 + d)) :: acc
+    n := n / r
+  return String.ofList acc
+
+/-- A bigint's own methods: `toString(radix?)` and `valueOf()`. -/
+def bigintMethod? (recv : Val) (digits : Str) (m : String) (args : Array Val) : Option (JS Val) :=
+  match m with
+  | "valueOf" => some (pure recv)
+  | "toString" => some do
+    match (args[0]? : Option Val) with
+    | none | some Val.undef => return .str digits
+    | some (Val.num r) =>
+      if r.floorK != r || r < 2 || r > 36 then
+        throwVal (← newError "RangeError" (.str (Str.ofString "toString() radix argument must be between 2 and 36")))
+      let some i := digits.toString.toInt? | unsup "a bigint's digits"
+      let sign := if i < 0 then "-" else ""
+      return .str (Str.ofString (sign ++ radixDigits r.toUInt64.toNat i.natAbs))
+    | some _ => unsup "BigInt.prototype.toString with a radix that is not a number"
+  | _ => none
+
 def callMethodP (d : Dispatch) (recv : Val) (m : String) (args : Array Val) : JS Val := do
   match recv with
   | .ref a =>
@@ -1073,6 +1114,8 @@ def callMethodP (d : Dispatch) (recv : Val) (m : String) (args : Array Val) : JS
         | none => unsup s!"method {m} of a timer"
       | .native "host:Buffer" #[.str s] =>
         if let some run := bufferExtra? a (Node.bytesOfStr s) m args then return ← run
+      | .native "host:BigInt" #[.str s] =>
+        if let some run := bigintMethod? recv s m args then return ← run
       | _ => pure ()
       match Node.platformMethod? a o m args with
       | some run => return ← run

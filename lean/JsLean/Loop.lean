@@ -22,7 +22,7 @@ def drainJobs (d : Dispatch) (pool : Array Coro) : JS (Array Coro) := do
     set { h with jobs := #[] }
     for j in h.jobs do
       tick
-      pool ← runJob d pool j
+      pool ← haltable (runJob d pool j) fun _ => pure pool
   return pool
 where loopBound := 1000000
 
@@ -64,20 +64,20 @@ def runLoop (d : Dispatch) (m : JS α) : JS α := do
   let mut pool ← drainJobs d log
   for _ in [0:loopBound] do
     for fn in ← idleExits do
-      let (res, log) ← capture do
+      let (res, log) ← capture <| haltable (m := do
         try discard (callVal d fn .undef #[]) catch
           | .throw e => modify fun h => { h with uncaught := h.uncaught.push e }
-          | other => throw other
+          | other => throw other) fun _ => pure ()
       if let .error e := res then throw e
       pool ← drainJobs d (pool ++ log)
     match ← nextTask with
     | none => break
     | some t =>
       tick
-      let (res, log) ← capture do
+      let (res, log) ← capture <| haltable (m := do
         try discard (callVal d t.fn .undef t.args) catch
           | .throw e => routeUncaught d t.inst e
-          | other => throw other
+          | other => throw other) fun _ => pure ()
       if let .error e := res then throw e
       pool ← drainJobs d (pool ++ log)
   match r with

@@ -1056,7 +1056,7 @@ impl<'s> Ctx<'s> {
                 match u.operator {
                     UnaryOperator::LogicalNot => format!("(do pure (Val.bool !(truthy (← {a}))))"),
                     UnaryOperator::UnaryNegation => {
-                        format!("(do pure (Val.num (-(← toNum (← {a})))))")
+                        format!("(do negate (← {a}))")
                     }
                     UnaryOperator::UnaryPlus => format!("(do pure (Val.num (← toNum (← {a}))))"),
                     UnaryOperator::Typeof => match &u.argument {
@@ -4770,12 +4770,12 @@ pub fn link_program_aliased(
     let mut pd = String::new();
     let _ = writeln!(
         pd,
-        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes), and its\ninstance in `Heap.inst` (a shared module's function keeps the caller's). `spawnFid` starts a\nfresh instance (`spawnD`); `arityFid` answers a function's `length`. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    traceCall gfid\n    if gfid == spawnFid then return ← spawnD (progDispatch fuel) args\n    if gfid == arityFid then return .num (Float.ofNat (arityOf (fidArg args)))\n    if gfid == nameFid then unsup \"a function's name in the compiled program\"\n    let mods := (← get).modules\n    let outer := (← get).running\n    let outerInst := (← get).inst\n    let inst := gfid / progSize\n    let g := gfid % progSize\n    let _ := inst\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (withCallDepth do"
+        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes), and its\ninstance in `Heap.inst` (a shared module's function keeps the caller's). `spawnFid` starts a\nfresh instance (`spawnD`); `arityFid` answers a function's `length`. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    traceCall gfid\n    if gfid == spawnFid then return ← spawnD (progDispatch fuel) args\n    if gfid == arityFid then return .num (Float.ofNat (arityOf (fidArg args)))\n    if gfid == nameFid then unsup \"a function's name in the compiled program\"\n    let mods := (← get).modules\n    let outer := (← get).running\n    let outerInst := (← get).inst\n    let inst := gfid / progSize\n    let g := gfid % progSize\n    -- an instance that exited runs nothing more: its own code stops, and a call into it from\n    -- elsewhere does nothing\n    checkHalted outerInst\n    if inst > 0 && (← get).halted.contains inst then return .undef\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (withCallDepth do"
     );
     tree(&mut pd, mods, &bases, &with_fns, "      ");
     let _ = writeln!(
         pd,
-        "      ) fun e => do\n        -- A JavaScript throw may be caught outside: the caller runs again.\n        if e matches .throw _ then modify fun h => {{ h with running := outer, inst := outerInst }}\n        throw e\n    modify fun h => {{ h with running := outer, inst := outerInst }}\n    return r"
+        "      ) fun e => do\n        -- A JavaScript throw may be caught outside: the caller runs again.\n        if e matches .throw _ then modify fun h => {{ h with running := outer, inst := outerInst }}\n        -- `process.exit` in an instance this call entered from another: the caller goes on\n        if inst > 0 && inst != outerInst && isHalt e then\n          modify fun h => {{ h with running := outer, inst := outerInst }}\n          return .undef\n        throw e\n    modify fun h => {{ h with running := outer, inst := outerInst }}\n    return r"
     );
     // Instantiation, as data for `linkModules`: own cells, namespaces, bound imports.
     let mut linked = 0;

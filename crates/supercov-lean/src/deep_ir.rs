@@ -146,6 +146,7 @@ const OPS: &[&str] = &[
     "sgenYield",
     "forOfIter",
     "newFunction",
+    "negate",
 ];
 
 /// An `Op` by its index in `OPS`.
@@ -273,7 +274,8 @@ fn op_of_name(n: &str) -> Option<Op> {
         | "sgenArgs"
         | "sgenYield"
         | "forOfIter"
-        | "newFunction" => n,
+        | "newFunction"
+        | "negate" => n,
         _ => return None,
     };
     Some(op(name))

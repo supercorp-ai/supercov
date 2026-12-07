@@ -218,6 +218,11 @@ def bitOr (a b : Val) : JS Val := do
   return ofInt32 (signed32 ((← toUint32Of a).toUInt32 ||| (← toUint32Of b).toUInt32))
 def bitXor (a b : Val) : JS Val := do
   return ofInt32 (signed32 ((← toUint32Of a).toUInt32 ^^^ (← toUint32Of b).toUInt32))
+/-- Unary `-`: a bigint's negation, else the number's. -/
+def negate (a : Val) : JS Val := do
+  if let some i ← bigOf? a then return ← newBig (-i)
+  return .num (-(← toNum a))
+
 def bitNot (a : Val) : JS Val := do
   return ofInt32 (signed32 (~~~ (← toUint32Of a).toUInt32))
 /-- `<<`: the count is taken modulo 32. -/

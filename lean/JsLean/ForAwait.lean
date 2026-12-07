@@ -89,6 +89,7 @@ def agenSuspend (s : Val) (state : Nat) : AJS Val := fun k ek => do
   let id ← park fun r => do
     let outer := (← get).inst
     modify fun h => { h with inst := inst }
+    checkHalted inst
     agenResume s r k ek
     modify fun h => { h with inst := outer }
   agenSet s { (← agenGet s) with state, coro := id }
