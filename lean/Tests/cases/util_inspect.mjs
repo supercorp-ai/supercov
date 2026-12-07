@@ -77,6 +77,26 @@ function part7(log) {
   log.push(format('[gw] Child:', { jsonrpc: '2.0', id: 1, error: { code: -32601, message: 'Method not found' } }))
   log.push(util.format('%O', [new Map([['a', [1, 2]]]), new Set(['x'])]))
 }
+class Point { constructor(x, y) { this.x = x; this.y = y } }
+class Empty {}
+class McpError extends Error {
+  constructor(code, message) { super(`MCP error ${code}: ${message}`); this.code = code; this.name = 'McpError' }
+}
+class Unnamed extends Error { constructor(m) { super(m); this.data = [1] } }
+class SseError extends Error { constructor(code, m) { super(`SSE error: ${m}`); this.code = code } }
+const Anon = class { constructor() { this.a = 1 } }
+function part8(log) {
+  log.push(inspect(new Point(1, 2)))
+  log.push(inspect(new Empty()))
+  log.push(inspect({ a: { b: { p: new Point(0, [new Empty()]) } } }))
+  log.push(inspect(new McpError(-32000, 'Connection closed')))
+  log.push(inspect(new Unnamed('x')))
+  log.push(inspect(new SseError(404, 'Not Found')))
+  log.push(inspect(new Anon()))
+  log.push(format('%s | %O | %o', new Point(3, 4), new Point(5, 6), new Empty()))
+  log.push(format('Error:', new McpError(1, 'bad'), new Point(1, 1)))
+  log.push(inspect([new Point(1, 2), new Map([[new Empty(), new Point(0, 0)]])]))
+}
 export function main(log) {
   part0(log)
   part1(log)
@@ -86,4 +106,5 @@ export function main(log) {
   part5(log)
   part6(log)
   part7(log)
+  part8(log)
 }
