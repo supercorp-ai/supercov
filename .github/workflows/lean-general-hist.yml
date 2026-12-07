@@ -11,6 +11,7 @@ on:
       - ".github/workflows/lean-general-hist.yml"
       - "lean/SgTests/general-hist.py"
       - "lean/SgTests/data/general-0e25afe.jsonl"
+      - "lean/SgTests/data/general-skip-0e25afe.jsonl"
 
 concurrency:
   group: lean-general-hist-${{ github.ref }}
@@ -65,7 +66,7 @@ jobs:
         run: |
           touch "$RUNNER_TEMP/hist-${{ matrix.shard }}.jsonl"
           export SG_MEMWRAP="sudo env PATH=$PATH HOME=$HOME systemd-run --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 --uid=$(id -u) --gid=$(id -g)"
-          SG_LIMIT=300 TS_NODE_TRANSPILE_ONLY=true python3 SgTests/general-hist.py run SgTests/data/general-0e25afe.jsonl \
+          SG_LIMIT=300 TS_NODE_TRANSPILE_ONLY=true python3 SgTests/general-hist.py run "$GENERAL" \
             "$RUNNER_TEMP/supergateway" "$RUNNER_TEMP/revisions.txt" "$RUNNER_TEMP/hist-${{ matrix.shard }}.jsonl" ${{ matrix.shard }}/4
       - uses: actions/upload-artifact@v4
         if: always()
@@ -104,6 +105,19 @@ jobs:
               print(f"- breaks with the test failing: {sum(1 for c in br if c['node'] == 'fail')} of {len(br)}; "
                     f"holds while the test fails: {sum(1 for c in cs if c['verdict'] == 'holds' and c['node'] == 'fail')}; "
                     f"node: {dict(collections.Counter(c['node'] for c in cs))}\n")
+          # a test is skippable at a revision when every theorem of its calls holds (an unaffected one holds)
+          tests = sorted({c['theorem'] for c in cases} | {b['theorem'] for b in base.values()})
+          print('| test | revisions reaching it | skippable (all hold) | skippable while the test fails | not skippable, test fails | not skippable, test passes |\n|---|---|---|---|---|---|')
+          for t in tests:
+              by = collections.defaultdict(list)
+              for c in cases:
+                  if c['theorem'] == t:
+                      by[c['revision']].append(c)
+              sk = [v for v in by.values() if all(c['verdict'] == 'holds' for c in v)]
+              ns = [v for v in by.values() if not all(c['verdict'] == 'holds' for c in v)]
+              fail = lambda v: any(c['node'] == 'fail' for c in v)
+              print(f"| {t.split('.')[-2]}.{t.split('.')[-1]} | {len(by)} | {len(sk)} | {sum(1 for v in sk if fail(v))} | {sum(1 for v in ns if fail(v))} | {sum(1 for v in ns if not fail(v))} |")
+          print()
           print('| revision | theorem | function | verdict | node |\n|---|---|---|---|---|')
           for c in cases:
               print(f"| {c['revision'][:14]} | {c['theorem'].split('.')[-2]}.{c['theorem'].split('.')[-1]} | {c['export']} | {c['verdict']} | {c['node']} |")

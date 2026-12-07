@@ -1,11 +1,14 @@
 """The general (function-level) theorems against code changes: synthetic mutations and history.
 
   python3 general-hist.py prepare <general1b.jsonl> <out general.jsonl>
+  python3 general-hist.py prepare-tests <general1b.jsonl> <out general.jsonl> <theorem>…
   python3 general-hist.py revisions <supergateway clone> <out revisions.txt>
   python3 general-hist.py run <general.jsonl> <supergateway clone> <revisions.txt> <out.jsonl> [shard k/n]
 
 prepare: one general theorem per (theorem, function) from route 1b's proved variants (lift first,
 else a proved route 2 path with its conditions).
+prepare-tests: every distinct call the named theorems' tests make, one general theorem each (lift
+first, else a proved path), so a test is skippable at a revision when all of its hold.
 revisions: the mutations (data/mutations-*.jsonl, each applied alone to the pinned src/) and the
 commits after the pinned one (first-parent order of origin/main), one per line (`mut m01`, `commit <sha>`).
 run: the result term of every general theorem at the pinned commit (the baseline), then per
@@ -43,6 +46,23 @@ def prepare(src_f, out_f):
         for k in sorted(best):
             o.write(json.dumps({x: best[k].get(x) for x in keep}) + '\n')
     print(len(best), 'general theorems over', len({k[0] for k in best}), 'theorems')
+
+
+def prepare_tests(src_f, out_f, theorems):
+    rows = [json.loads(l) for l in open(src_f) if l.strip()]
+    best = {}
+    for r in rows:
+        if r['result'] != 'proved' or r['theorem'] not in theorems:
+            continue
+        k = (r['theorem'], r['module'], r['export'], json.dumps(r['args']))
+        if k not in best or (best[k]['route'] != 'lift' and r['route'] == 'lift'):
+            best[k] = r
+    keep = ['theorem', 'file_test', 'i', 'test', 'module', 'export', 'args', 'captured', 'leaf', 'kind', 'value',
+            'variant', 'route', 'hyps', 'rhs']
+    with open(out_f, 'w') as o:
+        for k in sorted(best):
+            o.write(json.dumps({x: best[k].get(x) for x in keep}) + '\n')
+    print(len(best), 'general theorems (one per call) over', len({k[0] for k in best}), 'tests')
 
 
 def revisions(repo, out_f):
@@ -227,6 +247,8 @@ def main():
     cmd = sys.argv[1]
     if cmd == 'prepare':
         prepare(sys.argv[2], sys.argv[3])
+    elif cmd == 'prepare-tests':
+        prepare_tests(sys.argv[2], sys.argv[3], set(sys.argv[4:]))
     elif cmd == 'revisions':
         revisions(sys.argv[2], sys.argv[3])
     else:
