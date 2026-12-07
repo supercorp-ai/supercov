@@ -109,7 +109,7 @@ def variants(calls_f, out_f):
                 seen.add(key)
                 out.write(json.dumps({
                     'theorem': r['theorem'], 'file_test': r['file_test'], 'i': r['i'], 'test': r['test'],
-                    'module': r['file'], 'export': r['export'], 'args': r['args'], 'result': r['result'],
+                    'module': r['file'], 'export': r['export'], 'args': r['args'], 'captured': r['result'],
                     'leaf': list(at), 'kind': kind, 'value': value,
                     'variant': f"{r['file']}#{r['export']}({json.dumps(r['args'])[:200]})@{list(at)}"}) + '\n')
 
@@ -132,7 +132,7 @@ def source(r, route, hyps=()):
     call = lambda x: f"callOutcome {P} {lean_str(r['module'])} {lean_str(r['export'])} (do pure #[{', '.join(val(a, at, x, (j,)) for j, a in enumerate(r['args']))}])"
     lit = f'(Str.ofString {lean_str(r["value"])})' if r['kind'] == 'string' else flt(r['value'])
     s = HEAD.format(m=m, P=P, mod=lean_str(r['module']), ex=lean_str(r['export']),
-                    lit=', '.join(val(a, at, lit, (j,)) for j, a in enumerate(r['args'])), res=shape(r['result']))
+                    lit=', '.join(val(a, at, lit, (j,)) for j, a in enumerate(r['args'])), res=shape(r['captured']))
     if route != 'lift':
         s += f"set_option js.splitFuel {os.environ.get('SG_SPLIT_FUEL', '50000')}\n"
         s += f"set_option js.splitDepth {os.environ.get('SG_SPLIT_DEPTH', '3')}\n"

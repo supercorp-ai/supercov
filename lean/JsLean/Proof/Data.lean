@@ -32,6 +32,43 @@ theorem run_forIn_range'_zero {β : Type} (s : Nat) (b : β) (f : Nat → β →
     run (forIn (List.range' s 0) b f) E h = run (pure b) E h := by
   rw [forIn_range'_zero]
 
+/-! `mapM` over the indices of a range with their membership proofs (`.attach`: an array built
+by index) and `forIn'` over a range (`for h : i in [a:b]`), at the head of a run, one element at
+a time. -/
+theorem run_mapM_range'_attach_succ {α : Type} (s n : Nat) (f : {x // x ∈ List.range' s (n+1)} → JS α) (E h) :
+    run (List.mapM f (List.range' s (n+1)).attach) E h = run (do
+      let b ← f ⟨s, by simp [List.mem_range'_1]⟩
+      let bs ← List.mapM (fun (x : {x // x ∈ List.range' (s+1) n}) =>
+        f ⟨x.1, by have := x.2; simp [List.mem_range'_1] at this ⊢; omega⟩) (List.range' (s+1) n).attach
+      pure (b :: bs)) E h := by
+  congr 1
+  change List.mapM f (List.attach (s :: List.range' (s+1) n)) = _
+  rw [List.attach_cons]
+  refine (List.mapM_cons (f := f) ..).trans ?_
+  congr 1; funext b; congr 1
+  generalize (List.range' (s + 1) n).attach = l
+  induction l with
+  | nil => rfl
+  | cons a l ih => exact (List.mapM_cons (f := f) ..).trans (by rw [ih, List.mapM_cons]; rfl)
+
+theorem run_mapM_range'_attach_zero {α : Type} (s : Nat) (f : {x // x ∈ List.range' s 0} → JS α) (E h) :
+    run (List.mapM f (List.range' s 0).attach) E h = run (pure []) E h := rfl
+
+theorem run_forIn'_range'_succ {β : Type} (s n : Nat) (b : β)
+    (f : (a : Nat) → a ∈ List.range' s (n+1) → β → JS (ForInStep β)) (E h) :
+    run (forIn' (List.range' s (n+1)) b f) E h = run (do
+      match ← f s (by simp [List.mem_range'_1]) b with
+      | .done b => pure b
+      | .yield b => forIn' (List.range' (s+1) n) b (fun a m b =>
+          f a (by simp [List.mem_range'_1] at m ⊢; omega) b)) E h := by
+  simp only [List.range'_succ, List.forIn'_cons]
+  rfl
+
+theorem run_forIn'_range'_zero {β : Type} (s : Nat) (b : β)
+    (f : (a : Nat) → a ∈ List.range' s 0 → β → JS (ForInStep β)) (E h) :
+    run (forIn' (List.range' s 0) b f) E h = run (pure b) E h := by
+  simp
+
 end JsLean.Proof
 
 namespace JsLean.Proof

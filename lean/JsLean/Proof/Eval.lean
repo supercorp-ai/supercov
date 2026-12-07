@@ -97,7 +97,8 @@ def hypSteps : MetaM (Array Expr) := do
 
 def runLemmas : Array Name := #[``run_capture, ``run_tryCatch, ``run_bind, ``run_pure, ``run_map, ``run_seqRight, ``run_discard,
   ``run_get, ``run_getThe, ``run_traceCall, ``run_set, ``run_modify, ``run_read, ``run_throw, ``run_throwThe,
-  ``run_forIn_range'_succ, ``run_forIn_range'_zero]
+  ``run_forIn_range'_succ, ``run_forIn_range'_zero,
+  ``run_mapM_range'_attach_succ, ``run_mapM_range'_attach_zero, ``run_forIn'_range'_succ, ``run_forIn'_range'_zero]
 
 /-- Heads that `simp` (data set) steps: conditions, matches, loops over known arrays. -/
 def simpHeads : List Name := [``ite, ``dite, ``forIn, ``forIn', ``Array.mapM, ``List.mapM,
