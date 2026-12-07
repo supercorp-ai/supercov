@@ -361,20 +361,25 @@ npx supercov mutants --diff origin/main --format markdown --output mutants.md
   and the output says so. A base git does not know, as in a shallow checkout,
   exits `2`: fetch it (`fetch-depth: 0`).
 
-In GitHub Actions, after the tests:
+In GitHub Actions, one step tests the change's mutants, comments with the
+survivors and marks their lines in the diff; it fetches the base itself:
 
 ```yaml
-- uses: actions/checkout@v6
-  with:
-    fetch-depth: 0 # the base and the merge base
-- run: npx supercov -- npm test
-- run: npx supercov runs latest mutants test --diff origin/${{ github.base_ref }}
-- run: npx supercov runs latest mutants --diff origin/${{ github.base_ref }} --format markdown --output mutants.md
-- run: gh pr comment ${{ github.event.number }} --body-file mutants.md --edit-last --create-if-none
-  env:
-    GH_TOKEN: ${{ github.token }}
-- run: npx supercov runs latest mutants test --diff origin/${{ github.base_ref }} --fail-on survived
+permissions:
+  contents: read
+  pull-requests: write
+
+steps:
+  - uses: actions/checkout@v6
+  - run: npm ci
+  - uses: supercorp-ai/supercov/mutants@v4
+    with:
+      command: npm test
+      fail-on: survived
 ```
+
+See [Mutants on a pull request](cli.md#mutants-on-a-pull-request) for its
+inputs and outputs.
 
 ### Critical code and accepted mutants
 
