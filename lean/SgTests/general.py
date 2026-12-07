@@ -67,7 +67,7 @@ def source(r, route, hyps=()):
     ty = 'Str' if r['kind'] == 'string' else 'Float'
     s = HEAD.format(m=m, P=P, f=f, i=r['i'], orig=value(r, literal(r)))
     if route != 'lift':
-        s += f"set_option js.splitFuel {os.environ.get('SG_SPLIT_FUEL', '2000')}\n"
+        s += f"set_option js.splitFuel {os.environ.get('SG_SPLIT_FUEL', '50000')}\n"
         s += f"set_option js.splitDepth {os.environ.get('SG_SPLIT_DEPTH', '3')}\n"
     hs = ''.join(f' (h{k} : {h})' for k, h in enumerate(hyps))
     tac = {'lift': 'js_run', 'explore': 'js_split?', 'path': 'js_split'}[route]
