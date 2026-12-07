@@ -76,3 +76,34 @@ test('a server reads a request body with for await', async () => {
   assert.equal(await response.text(), 'POST hi')
   server.close()
 })
+
+test('break out of for await closes the iterator, and a stream it read stops', async () => {
+  const seen = []
+  const source = {
+    [Symbol.asyncIterator]() {
+      let i = 0
+      return {
+        next: async () => ({ value: i++, done: false }),
+        return: async () => {
+          seen.push('closed')
+          return { done: true }
+        },
+      }
+    },
+  }
+  for await (const x of source) {
+    if (x === 2) break
+    seen.push(x)
+  }
+  seen.push('after')
+  assert.deepEqual(seen, [0, 1, 'closed', 'after'])
+  const s = new PassThrough()
+  s.write('a')
+  s.write('b')
+  for await (const chunk of s) {
+    seen.push(String(chunk))
+    break
+  }
+  await new Promise((resolve) => setTimeout(resolve, 1))
+  assert.equal(s.destroyed, true)
+})

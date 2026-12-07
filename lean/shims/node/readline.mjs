@@ -1,9 +1,10 @@
 // node:readline for programs run in Lean: `createInterface({ input })` splits what the input
 // stream yields into lines ('\n', '\r\n' or '\r' ends one) and emits each as 'line', then
-// 'close' when the input ends; `for await` over it yields the lines. No terminal, prompt or
+// 'close' when the input ends; `for await` over it yields the lines. Bytes are decoded as UTF-8. No terminal, prompt or
 // output side is modelled.
 import { EventEmitter } from './events.mjs'
 import { outside } from 'lean:prim'
+import { StringDecoder } from './string_decoder.mjs'
 
 export class Interface extends EventEmitter {
   constructor(options) {
@@ -17,7 +18,9 @@ export class Interface extends EventEmitter {
     this.line = ''
     this._rest = ''
     this._sawCR = false
-    this._onData = (chunk) => this._feed(typeof chunk === 'string' ? chunk : chunk.toString('utf8'))
+    // bytes decoded as a stream: a character split across chunks is held over
+    const decoder = new StringDecoder('utf8')
+    this._onData = (chunk) => this._feed(typeof chunk === 'string' ? chunk : decoder.write(chunk))
     this._onEnd = () => {
       if (this._rest.length > 0) {
         const last = this._rest

@@ -209,6 +209,17 @@ class DateShim {
 }
 defineGlobal('Date', DateShim)
 defineGlobal('performance', { now: () => now(), timeOrigin: epoch })
+// `Math.random`: a fixed sequence (a 32-bit xorshift from a constant seed), so a run is
+// deterministic; a test passes in Node whatever values it draws.
+let randomState = 0x9e3779b9
+defineGlobal('Math.random', () => {
+  let x = randomState
+  x ^= x << 13
+  x ^= x >>> 17
+  x ^= x << 5
+  randomState = x >>> 0
+  return randomState / 4294967296
+})
 defineGlobal('structuredClone', (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value))))
 defineGlobal('Object.is', (a, b) => (a === b ? a !== 0 || 1 / a === 1 / b : a !== a && b !== b))
 defineGlobal('fetch', fetch)

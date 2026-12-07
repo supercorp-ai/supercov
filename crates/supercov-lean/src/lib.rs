@@ -543,7 +543,9 @@ struct Ctx<'s> {
     frames: Vec<Frame>,
     tmp: usize,
     loop_flags: Vec<String>,
-    in_switch: usize,
+    /// The switches being emitted inside the innermost loop, innermost last: each one's flag
+    /// for a `continue` of that loop from inside it (a switch is a one-pass loop).
+    switch_conts: Vec<String>,
     /// Private names of the classes being emitted, innermost last.
     class_privs: Vec<BTreeSet<String>>,
     /// Inside an `async` body, emitting an await-free expression as one `JS` action.
@@ -600,18 +602,20 @@ fn dynamic_import_local(spec: &str) -> String {
     format!("%dyn:{spec}")
 }
 
-fn leaves_loop(body: &Statement) -> bool {
-    #[derive(Default)]
+/// Whether a loop body leaves the function or an outer statement: a `return` (not in a nested
+/// function), a labelled `break`, or with `breaks` an unlabelled `break` of the loop itself.
+fn leaves(body: &Statement, breaks: bool) -> bool {
     struct Finder {
         found: bool,
         depth: usize,
+        breaks: bool,
     }
     impl<'a> Visit<'a> for Finder {
         fn visit_return_statement(&mut self, _it: &ReturnStatement<'a>) {
             self.found = true;
         }
         fn visit_break_statement(&mut self, it: &BreakStatement<'a>) {
-            if self.depth == 0 || it.label.is_some() {
+            if (self.breaks && self.depth == 0) || it.label.is_some() {
                 self.found = true;
             }
         }
@@ -648,7 +652,11 @@ fn leaves_loop(body: &Statement) -> bool {
             self.depth -= 1;
         }
     }
-    let mut f = Finder::default();
+    let mut f = Finder {
+        found: false,
+        depth: 0,
+        breaks,
+    };
     f.visit_statement(body);
     f.found
 }
@@ -915,7 +923,7 @@ impl<'s> Ctx<'s> {
                     }
                 }
                 if parts.is_empty() {
-                    "(pure (Val.str #[]))".into()
+                    "(pure (Val.str (Str.ofString \"\")))".into()
                 } else {
                     format!("(do pure (Val.str ({})))", parts.join(" ++ "))
                 }
@@ -1272,7 +1280,32 @@ impl<'s> Ctx<'s> {
                 self.frame().scope.pop();
                 r?
             }
-            Expression::TaggedTemplateExpression(_) => return refuse("tagged template"),
+            // `String.raw` (the global's) only: the raw strings with the substitutions between,
+            // each as `String(x)`. Other tags need template objects (frozen, one per site).
+            Expression::TaggedTemplateExpression(t) => {
+                let is_raw = matches!(&t.tag, Expression::StaticMemberExpression(m)
+                    if m.property.name == "raw"
+                        && matches!(&m.object, Expression::Identifier(o) if o.name == "String")
+                        && self.lookup("String").is_none());
+                if !is_raw || t.type_arguments.is_some() {
+                    return refuse("tagged template");
+                }
+                let mut parts = Vec::new();
+                for (i, q) in t.quasi.quasis.iter().enumerate() {
+                    let raw = q.value.raw.as_str();
+                    if !raw.is_empty() {
+                        parts.push(format!("(Str.ofString {})", lean_str(raw)));
+                    }
+                    if let Some(x) = t.quasi.expressions.get(i) {
+                        parts.push(format!("(← toStrP (← {}))", self.expr(x)?));
+                    }
+                }
+                if parts.is_empty() {
+                    "(pure (Val.str (Str.ofString \"\")))".into()
+                } else {
+                    format!("(do pure (Val.str ({})))", parts.join(" ++ "))
+                }
+            }
             // An opaque value (`bigintLit`): only arithmetic on it leaves the model, so a
             // module-level constant or a branch that never runs (`win32` only) costs nothing.
             Expression::BigIntLiteral(b) => format!(
@@ -2545,11 +2578,11 @@ impl<'s> Ctx<'s> {
             home: opts.home,
         });
         let saved_flags = std::mem::take(&mut self.loop_flags);
-        let saved_switch = std::mem::replace(&mut self.in_switch, 0);
+        let saved_switch = std::mem::take(&mut self.switch_conts);
         let saved_js = std::mem::replace(&mut self.in_js, false);
         let result = body(self);
         self.loop_flags = saved_flags;
-        self.in_switch = saved_switch;
+        self.switch_conts = saved_switch;
         self.in_js = saved_js;
         let frame = self.frames.pop().expect("frame");
         let calls = self.calls.pop().unwrap_or_default();
@@ -3088,6 +3121,7 @@ impl<'s> Ctx<'s> {
                 let _ = writeln!(out, "{ind}  tick");
                 self.frame().scope.push(BTreeMap::new());
                 self.loop_flags.push(String::new());
+                let saved_switch = std::mem::take(&mut self.switch_conts);
                 let r: R<()> = (|| {
                     let inner = format!("{ind}  ");
                     match &f.left {
@@ -3111,6 +3145,7 @@ impl<'s> Ctx<'s> {
                     out.push_str(&body);
                     Ok(())
                 })();
+                self.switch_conts = saved_switch;
                 self.loop_flags.pop();
                 self.frame().scope.pop();
                 r?
@@ -3122,6 +3157,7 @@ impl<'s> Ctx<'s> {
                 let _ = writeln!(out, "{ind}  tick");
                 self.frame().scope.push(BTreeMap::new());
                 self.loop_flags.push(String::new());
+                let saved_switch = std::mem::take(&mut self.switch_conts);
                 let r: R<()> = (|| {
                     let inner = format!("{ind}  ");
                     match &f.left {
@@ -3135,6 +3171,7 @@ impl<'s> Ctx<'s> {
                     out.push_str(&body);
                     Ok(())
                 })();
+                self.switch_conts = saved_switch;
                 self.loop_flags.pop();
                 self.frame().scope.pop();
                 r?
@@ -3158,10 +3195,16 @@ impl<'s> Ctx<'s> {
                 if c.label.is_some() {
                     return refuse("labelled continue");
                 }
-                if self.in_switch > 0 {
-                    return refuse("continue inside switch");
+                match self.switch_conts.last() {
+                    // out of the switch's one-pass loop, then on with the enclosing loop
+                    Some(cont) => {
+                        let _ = writeln!(out, "{ind}{cont} := true");
+                        let _ = writeln!(out, "{ind}break");
+                    }
+                    None => {
+                        let _ = writeln!(out, "{ind}continue");
+                    }
                 }
-                let _ = writeln!(out, "{ind}continue");
             }
             Statement::TryStatement(t) => {
                 let _ = writeln!(out, "{ind}try");
@@ -3217,8 +3260,12 @@ impl<'s> Ctx<'s> {
                 {
                     return refuse("default case not last");
                 }
+                let cont = self.fresh("cont");
+                let cont_decl = format!("{ind}let mut {cont} := false\n");
+                let cont_at = out.len();
+                out.push_str(&cont_decl);
                 let _ = writeln!(out, "{ind}for _ in [0:1] do");
-                self.in_switch += 1;
+                self.switch_conts.push(cont.clone());
                 self.loop_flags.push(String::new());
                 let r: R<()> = (|| {
                     let inner = format!("{ind}  ");
@@ -3249,8 +3296,23 @@ impl<'s> Ctx<'s> {
                     Ok(())
                 })();
                 self.loop_flags.pop();
-                self.in_switch -= 1;
-                r?
+                self.switch_conts.pop();
+                r?;
+                if !out[cont_at + cont_decl.len()..].contains(&format!("{cont} := true")) {
+                    out.replace_range(cont_at..cont_at + cont_decl.len(), "");
+                    return Ok(());
+                }
+                // a `continue` inside it: of the enclosing loop (through an enclosing switch)
+                let _ = writeln!(out, "{ind}if {cont} then");
+                match self.switch_conts.last() {
+                    Some(outer) => {
+                        let _ = writeln!(out, "{ind}  {outer} := true");
+                        let _ = writeln!(out, "{ind}  break");
+                    }
+                    None => {
+                        let _ = writeln!(out, "{ind}  continue");
+                    }
+                }
             }
             Statement::LabeledStatement(_) => return refuse("label"),
             Statement::ClassDeclaration(c) => self.class_decl(c, out, ind)?,
@@ -3267,21 +3329,23 @@ impl<'s> Ctx<'s> {
 
     /// `for await (x of xs)`: `xs[Symbol.asyncIterator]()` stepped lazily, each `next()` result
     /// awaited, or a sync iterable's values (CreateAsyncFromSyncIterator: each step settles after
-    /// the value's own promise). A throw from the body closes the iterator (its `return()`
-    /// awaited). Leaving the loop with `break` or `return` (another close) is not modelled.
+    /// the value's own promise). A throw from the body or a `break` closes the iterator (its
+    /// `return()` awaited). Leaving the loop with `return` (another close) is not modelled.
     fn for_await(&mut self, f: &ForOfStatement, out: &mut String, ind: &str) -> R<()> {
         if !self.frames.last().is_some_and(|f| f.is_async) {
             return refuse("for await outside an async function");
         }
-        if leaves_loop(&f.body) {
-            return refuse("break or return inside for await");
+        if leaves(&f.body, false) {
+            return refuse("return or a labelled break inside for await");
         }
         let it = self.expr(&f.right)?;
         let iter = self.fresh("iter");
         let flag = self.fresh("done");
+        let brk = self.fresh("broke");
         let r = self.fresh("ir");
         let _ = writeln!(out, "{ind}let {iter} ← forAwaitOpen d (← {it})");
         let _ = writeln!(out, "{ind}let mut {flag} := false");
+        let _ = writeln!(out, "{ind}let mut {brk} := false");
         let _ = writeln!(out, "{ind}for _ in [0:loopBound] do");
         let inner = format!("{ind}  ");
         let _ = writeln!(out, "{inner}tick");
@@ -3291,7 +3355,8 @@ impl<'s> Ctx<'s> {
         let _ = writeln!(out, "{inner}  break");
         let xv = format!("(← builtinGetP d {r} \"value\")");
         self.frame().scope.push(BTreeMap::new());
-        self.loop_flags.push(flag.clone());
+        // a `break` in the body leaves through `brk`: the iterator is closed after the loop
+        self.loop_flags.push(brk.clone());
         let res: R<()> = (|| {
             match &f.left {
                 ForStatementLeft::VariableDeclaration(v) => {
@@ -3308,9 +3373,9 @@ impl<'s> Ctx<'s> {
             }
             let e = self.fresh("fe");
             let _ = writeln!(out, "{inner}try");
-            let saved = std::mem::replace(&mut self.in_switch, 0);
+            let saved = std::mem::take(&mut self.switch_conts);
             let body = self.sub(&f.body, &inner);
-            self.in_switch = saved;
+            self.switch_conts = saved;
             out.push_str(&body?);
             let _ = writeln!(out, "{inner}catch {e} =>");
             let _ = writeln!(out, "{inner}  match {e} with");
@@ -3324,7 +3389,9 @@ impl<'s> Ctx<'s> {
         self.loop_flags.pop();
         self.frame().scope.pop();
         res?;
-        let _ = writeln!(out, "{ind}if !{flag} then throw .fuel");
+        let _ = writeln!(out, "{ind}if !{flag} && !{brk} then throw .fuel");
+        let _ = writeln!(out, "{ind}if {brk} then");
+        let _ = writeln!(out, "{ind}  discard (awaitV (← forAwaitClose d {iter}))");
         Ok(())
     }
 
@@ -3405,9 +3472,9 @@ impl<'s> Ctx<'s> {
         }
         let _ = writeln!(out, "{inner}{first} := false");
         self.loop_flags.push(flag.clone());
-        let saved = std::mem::replace(&mut self.in_switch, 0);
+        let saved = std::mem::take(&mut self.switch_conts);
         let b = self.sub(body, ind);
-        self.in_switch = saved;
+        self.switch_conts = saved;
         self.loop_flags.pop();
         out.push_str(&b?);
         let _ = writeln!(out, "{ind}if !{flag} then throw .fuel");
@@ -3457,7 +3524,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         frames: vec![],
         tmp: 0,
         loop_flags: vec![],
-        in_switch: 0,
+        switch_conts: vec![],
         class_privs: vec![],
         in_js: false,
         shadow_names: BTreeMap::new(),

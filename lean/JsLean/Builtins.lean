@@ -507,6 +507,14 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
     let st := clampIdx (← if a0 matches .undef then pure 0 else toNum a0) s.size
     let en ← if a1 matches .undef then pure (s.size) else do pure (clampIdx (← toNum a1) s.size)
     return .str (s.extract st en)
+  -- Annex B `substr(start, length)`: a negative start counts from the end.
+  | "substr" =>
+    let st := clampIdx (← if a0 matches .undef then pure 0 else toNum a0) s.size
+    let room := s.size - st
+    let len ← if a1 matches .undef then pure room else do
+      let l ← toNum a1
+      pure (if l.isNaN || l ≤ 0 then 0 else if l ≥ room.toFloat then room else l.floorK.toUInt64.toNat)
+    return .str (s.extract st (st + len))
   | "substring" =>
     let f := fun (v : Val) => do let x ← toNum v; return (if x.isNaN || x < 0 then 0 else (min x s.size.toFloat).floorK.toUInt64.toNat)
     let st ← f a0

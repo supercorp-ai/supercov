@@ -66,6 +66,9 @@ def platformName (n : String) : JS String := do
     let rest := if rest.startsWith "default" then (rest.drop 7).toString
       else if rest.startsWith "*" then (rest.drop 1).toString else "." ++ rest
     return "global:process" ++ rest
+  -- `globalThis.x` (and Node's `global.x`) is the global `x`.
+  if n.startsWith "global:globalThis." then return "global:" ++ (n.drop 18).toString
+  if n.startsWith "global:global." then return "global:" ++ (n.drop 14).toString
   return n
 
 /-- Ask the caller's `Ext` directly. -/
@@ -181,6 +184,11 @@ def resolveExt (v : Val) : JS Val := do
     let name ← platformName n
     if name.startsWith "global:" then
       if let some (x, _) ← definedGlobal? (name.drop 7).toString then return x
+      -- a property of the global object Node does not define (`globalThis.window`): absent
+      if n.startsWith "global:globalThis." || n.startsWith "global:global." then
+        let first := String.ofList ((name.drop 7).toString.toList.takeWhile (· != '.'))
+        unless nodeGlobalNames.contains first || (← get).globals.any (·.1 == first) do
+          return .undef
     if let some fact := envFact? name then return ← callExt fact .undef #[]
     return (Node.platformValue? name).getD v
   | _ => return v

@@ -42,3 +42,17 @@ test('close mid-chunk: the lines of that chunk still come, later chunks do not',
   await new Promise((resolve) => setTimeout(resolve, 5))
   assert.deepEqual(lines, ['go', 'stop', 'after'])
 })
+
+test('a character split across chunks arrives whole', async () => {
+  const input = new PassThrough()
+  const rl = createInterface({ input })
+  const lines = []
+  rl.on('line', (line) => lines.push(line))
+  const closed = new Promise((resolve) => rl.on('close', resolve))
+  const bytes = Buffer.from('é€\n')
+  input.write(bytes.subarray(0, 1))
+  input.write(bytes.subarray(1, 3))
+  input.end(bytes.subarray(3))
+  await closed
+  assert.deepEqual(lines, ['é€'])
+})
