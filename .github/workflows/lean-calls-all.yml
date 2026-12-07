@@ -1,0 +1,86 @@
+name: Lean calls of every test
+
+# The calls every supergateway test makes into src/ (pure and impure; lean/SgTests/capture.py over
+# tests-0e25afe.jsonl), for the coverage gap: which calls of which tests lack a general theorem,
+# ranked by Node seconds.
+on:
+  push:
+    branches: ["lean/**", "claude/lean-**"]
+    paths:
+      - ".github/workflows/lean-calls-all.yml"
+
+concurrency:
+  group: lean-calls-all-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  SUPERGATEWAY_SHA: 0e25afeeefe4000b2ef99a1b7aa38675464091f4
+
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: capture-values
+      - run: cargo build --profile measure -p supercov
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Check out and install supergateway
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$sg"
+          git -C "$sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          printf '.supercov\n' >> "$sg/.git/info/exclude"
+          cd "$sg"
+          for attempt in 1 2 3; do npm ci --no-audit --no-fund && break; sleep 20; done
+          npm run build
+      - name: Capture each test
+        env:
+          TS_NODE_TRANSPILE_ONLY: "true"
+        run: |
+          python3 lean/SgTests/capture.py "$GITHUB_WORKSPACE/target/measure/supercov" "$RUNNER_TEMP/supergateway" \
+            lean/SgTests/data/tests-0e25afe.jsonl "$RUNNER_TEMP/calls-all-${{ matrix.shard }}.jsonl" ${{ matrix.shard }}/6
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: calls-all-${{ matrix.shard }}
+          path: ${{ runner.temp }}/calls-all-${{ matrix.shard }}.jsonl
+
+  merge:
+    needs: capture
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: calls-all-*
+          path: c
+          merge-multiple: true
+      - name: Summary
+        run: |
+          cat c/calls-all-*.jsonl > calls-all.jsonl
+          python3 - calls-all.jsonl >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json, sys
+          rs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+          ts = [r for r in rs if 'tested' in r]
+          cs = [r for r in rs if 'tested' not in r]
+          print(f"### {len(ts)} tests captured, {sum(1 for t in ts if t['calls'])} with calls into src/; "
+                f"{len(cs)} calls, {len({(c['file'], c.get('export') or c.get('fn')) for c in cs})} functions")
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calls-all
+          path: calls-all.jsonl
