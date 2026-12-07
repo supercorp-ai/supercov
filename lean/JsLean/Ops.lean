@@ -42,7 +42,7 @@ def absentGlobalNames : List String :=
   ["window", "document", "self", "location", "Deno", "Bun", "importScripts",
    "WorkerGlobalScope", "XMLHttpRequest", "localStorage", "sessionStorage"]
 
-/-- `k in o` for own properties of plain objects and arrays. -/
+/-- `k in o` for own properties of plain objects, arrays and functions. -/
 def hasIn (k o : Val) : JS Val := do
   match o with
   | .ref a =>
@@ -52,6 +52,17 @@ def hasIn (k o : Val) : JS Val := do
     if protoNames.contains key.toString then unsup "`in` on a prototype name"
     match ob.kind with
     | .plain | .array => return .bool false
+    -- A function's own `name` and `length`, and Function.prototype's methods; a class's own
+    -- `prototype` (a function's depends on how it was written).
+    | .closure .. | .classCtor .. =>
+      let k := key.toString
+      if k == "name" || k == "length" || k == "call" || k == "apply" || k == "bind" then
+        return .bool true
+      if k == "prototype" then
+        match ob.kind with
+        | .classCtor .. => return .bool true
+        | _ => unsup "`prototype` in a function"
+      return .bool false
     | _ => unsup "`in` on a built-in object"
   -- `name in globalThis`: Node's globals and those the shims define are there; a browser's or
   -- another runtime's (`document`, `Deno`) are not. Others are outside the model.

@@ -726,6 +726,8 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
       if let some (g, recv) ← definedGlobal? (name.drop 7).toString then
         return ← callVal d g (if this matches .undef then recv else this) args
     if name == "global:String" && args.size > 0 then return .str (← toStrP args[0]!)
+    -- `Array(n)` called is `new Array(n)`.
+    if name == "global:Array" then return ← newBuiltin "Array" args
     if isLoopPrim name then
       if let some run := loopPrim? d name args then return ← run
     if name == "global:process.cwd" then return ← callExt "env:process.cwd()" .undef #[]

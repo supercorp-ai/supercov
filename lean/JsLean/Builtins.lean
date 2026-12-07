@@ -1095,10 +1095,16 @@ def keyLt (a b : Key) : Bool := Id.run do
     if a[i]! != b[i]! then return a[i]!.toNat < b[i]!.toNat
   return a.size < b.size
 
+/-- Insert into a list sorted by `keyLt`, after equal keys. Structural, so the kernel evaluates it
+(a theorem's run builds namespaces; `Array.qsort` is well-founded recursion it cannot unfold). -/
+def insertByKey (e : Key × Val) : List (Key × Val) → List (Key × Val)
+  | [] => [e]
+  | x :: xs => if keyLt e.1 x.1 then e :: x :: xs else x :: insertByKey e xs
+
 /-- A module namespace object: each export an enumerable getter reading the exporter's cell
 (live), the exports in code-unit order of their names. -/
 def newNamespace (entries : Array (String × Val)) : JS Val := do
-  let entries := (entries.map fun (k, c) => (Str.ofString k, c)).qsort (fun a b => keyLt a.1 b.1)
+  let entries := (entries.toList.foldl (fun acc (k, c) => insertByKey (Str.ofString k, c) acc) []).toArray
   let mut hidden := #[]
   for (k, cell) in entries do
     let g ← alloc { kind := .native "nsGet" #[cell], props := #[] }

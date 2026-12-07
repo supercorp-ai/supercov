@@ -111,7 +111,7 @@ def progDispatch (L : Loaded) (efuel : Nat) : Nat → Dispatch
     let inst := gfid / L.prog.progSize
     let g := gfid % L.prog.progSize
     modify fun h => { h with running := gfid }
-    let r ← tryCatch (do
+    let r ← tryCatch (withCallDepth do
       match L.owner g with
       | none => unsup "untranslated function"
       | some (k, f) =>

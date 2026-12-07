@@ -1,4 +1,4 @@
-// The globals of a program run in Lean: `process`, `Date.now`, `performance.now`,
+// The globals of a program run in Lean: `process`, `Date`, `performance.now`,
 // `structuredClone`. Evaluated before the program's own modules.
 import { defineGlobal, now, env, outside, defineAccessor, defineData, defineOwn, hasOwn, ownDescriptor, getPrototypeOf, ordinaryHasInstance, objectCreate, queueMicrotask as primQueueMicrotask } from 'lean:prim'
 import { EventEmitter } from './events.mjs'
@@ -107,7 +107,6 @@ export class Process extends EventEmitter {
 
 export const process = new Process()
 defineGlobal('process', process)
-defineGlobal('Date.now', () => epoch + now())
 // `Date` in UTC: a time value (ms since the epoch), now from the model's clock. What needs the
 // local time zone (components, a date-time without an offset, local getters) is outside.
 const MS_DAY = 86400000
@@ -319,14 +318,34 @@ defineGlobal('Object.getOwnPropertyDescriptor', (o, k) => {
   return { value: d[0], writable: d[1], enumerable: d[2], configurable: d[3] }
 })
 defineGlobal('Object.getPrototypeOf', (o) => getPrototypeOf(o))
-defineGlobal('Object.defineProperty', (o, k, desc) => {
-  if ((typeof o !== 'object' && typeof o !== 'function') || o === null) throw new TypeError('Object.defineProperty called on non-object')
+const isObject = (x) => (typeof x === 'object' && x !== null) || typeof x === 'function'
+const defineFrom = (o, k, desc) => {
+  if (!isObject(desc)) throw new TypeError(`Property description must be an object: ${String(desc)}`)
   if (desc.get !== undefined || desc.set !== undefined) {
     if ('value' in desc || 'writable' in desc) throw new TypeError('Invalid property descriptor. Cannot both specify accessors and a value or writable attribute')
     if (desc.configurable === false) outside('Object.defineProperty of a fixed accessor')
     return defineAccessor(o, k, desc.get, desc.set, desc.enumerable === true)
   }
   return defineOwn(o, k, 'value' in desc, desc.value, desc.writable, desc.enumerable, desc.configurable)
+}
+defineGlobal('Object.defineProperty', (o, k, desc) => {
+  if (!isObject(o)) throw new TypeError('Object.defineProperty called on non-object')
+  return defineFrom(o, k, desc)
+})
+// Each own enumerable property of `props` describes one property of `o`; every description is
+// read before any is defined (ObjectDefineProperties).
+const defineAll = (o, props) => {
+  if (props === null || props === undefined) throw new TypeError('Cannot convert undefined or null to object')
+  const descs = Object.keys(props).map((k) => [k, props[k]])
+  for (const [k, desc] of descs) {
+    if (!isObject(desc)) throw new TypeError(`Property description must be an object: ${String(desc)}`)
+  }
+  for (const [k, desc] of descs) defineFrom(o, k, desc)
+  return o
+}
+defineGlobal('Object.defineProperties', (o, props) => {
+  if (!isObject(o)) throw new TypeError('Object.defineProperties called on non-object')
+  return defineAll(o, props)
 })
 // Freezing is recorded, not enforced: a later write to a frozen object succeeds in the model
 // (it throws in strict-mode JavaScript). Programs freeze constants they never write.
@@ -358,9 +377,10 @@ defineGlobal('crypto.randomInt', (min, max) => {
   draws++
   return min + ((draws * 7919) % span)
 })
-// `Object.create(proto)`: `null` (a dictionary; the model's plain objects inherit nothing it
-// reads as own data, so an empty object), `Object.prototype`, or an object as the prototype.
+// `Object.create(proto, props)`: `null` (a dictionary; the model's plain objects inherit nothing
+// it reads as own data, so an empty object), `Object.prototype`, or an object as the prototype;
+// `props` described as for Object.defineProperties.
 defineGlobal('Object.create', (proto, properties) => {
-  if (properties !== undefined) outside('Object.create with property descriptors')
-  return objectCreate(proto)
+  const o = objectCreate(proto)
+  return properties === undefined ? o : defineAll(o, properties)
 })

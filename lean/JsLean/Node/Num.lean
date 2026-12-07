@@ -65,57 +65,6 @@ def toRadixString (value : Float) (radix : Nat) : String := Id.run do
 
 /-! ## Parsing -/
 
-def isDecDigit (c : Nat) : Bool := 48 ≤ c && c ≤ 57
-
-/-- Digit value in radix 36, or none. -/
-def digitVal (c : Nat) : Option Nat :=
-  if 48 ≤ c && c ≤ 57 then some (c - 48)
-  else if 97 ≤ c && c ≤ 122 then some (c - 87)
-  else if 65 ≤ c && c ≤ 90 then some (c - 55)
-  else none
-
-/-- StrWhiteSpaceChar: WhiteSpace and LineTerminator. -/
-def isStrWs (c : Nat) : Bool := isWs c.toUInt16
-
-/-- The longest `StrUnsignedDecimalLiteral` prefix of `cs` from `i`: `(value, end)`, or none. -/
-def decimalPrefix (cs : Array Nat) (i : Nat) : Option (Float × Nat) := Id.run do
-  let inf := "Infinity".toList.map (·.toNat)
-  if (cs.extract i (i + 8)).toList == inf then return some (1.0 / 0.0, i + 8)
-  let mut j := i
-  let mut s := 0
-  let mut nd := 0
-  let mut exp : Int := 0
-  for _ in [0:cs.size + 1] do
-    if h : j < cs.size then
-      if isDecDigit cs[j] then s := s * 10 + (cs[j] - 48); nd := nd + 1; j := j + 1 else break
-    else break
-  let mut nf := 0
-  if cs[j]? == some 46 then
-    let mut k := j + 1
-    for _ in [0:cs.size + 1] do
-      if h : k < cs.size then
-        if isDecDigit cs[k] then s := s * 10 + (cs[k] - 48); nf := nf + 1; k := k + 1 else break
-      else break
-    if nd + nf > 0 then j := k; exp := -(nf : Int)
-  if nd + nf == 0 then return none
-  if cs[j]? == some 101 || cs[j]? == some 69 then
-    let mut k := j + 1
-    let mut neg := false
-    if cs[k]? == some 43 then k := k + 1
-    else if cs[k]? == some 45 then neg := true; k := k + 1
-    let st := k
-    let mut ev := 0
-    for _ in [0:cs.size + 1] do
-      if h : k < cs.size then
-        if isDecDigit cs[k] then ev := min (ev * 10 + (cs[k] - 48)) 100000000; k := k + 1 else break
-      else break
-    if k > st then
-      j := k
-      exp := exp + (if neg then -(ev : Int) else ev)
-  return some (decToFloat s exp, j)
-
-def strCodes (s : Str) : Array Nat := s.map (·.toNat)
-
 /-- `parseFloat(string)` after ToString. -/
 def parseFloatStr (s : Str) : Float := Id.run do
   let cs := strCodes s
@@ -130,11 +79,6 @@ def parseFloatStr (s : Str) : Float := Id.run do
   match decimalPrefix cs i with
   | some (v, _) => return if neg then -v else v
   | none => return 0.0 / 0.0
-
-/-- Integer digits in a power-of-two or decimal radix, exactly rounded. -/
-def exactInt (ds : Array Nat) (radix : Nat) : Float :=
-  let v := ds.foldl (fun a d => a * radix + d) 0
-  ratToFloat v 1
 
 /-- Other radices: V8 accumulates 32-bit parts in a double with `result * multiplier + part`, which
 C++ compilers fuse into one rounding on some CPUs (arm64) and not on others (x86-64). The two agree
@@ -174,33 +118,6 @@ def parseIntStr (s : Str) (radix : Int) : Option Float := Id.run do
   if ds.isEmpty then return some (0.0 / 0.0)
   let v? := if rn == 10 || rn == 2 || rn == 4 || rn == 8 || rn == 16 || rn == 32 then some (exactInt ds rn) else otherRadixInt ds rn
   return v?.map fun v => if neg then -v else v
-
-/-- StringToNumber (ECMA-262 7.1.4.1.1): decimal, `0x`/`0o`/`0b`, `Infinity`, empty. -/
-def stringToNumber (s : Str) : Float := Id.run do
-  let cs := strCodes s
-  let mut a := 0
-  let mut b := cs.size
-  for _ in [0:cs.size + 1] do
-    if !(a < b && isStrWs cs[a]!) then break
-    a := a + 1
-  for _ in [0:cs.size + 1] do
-    if !(b > a && isStrWs cs[b - 1]!) then break
-    b := b - 1
-  let t := cs.extract a b
-  if t.isEmpty then return 0
-  if t.size > 2 && t[0]! == 48 then
-    let rdx := match t[1]! with | 120 | 88 => 16 | 111 | 79 => 8 | 98 | 66 => 2 | _ => 0
-    if rdx != 0 then
-      let ds := (t.extract 2 t.size).filterMap fun c => (digitVal c).filter (· < rdx)
-      if ds.size != t.size - 2 then return 0.0 / 0.0
-      return exactInt ds rdx
-  let mut i := 0
-  let mut neg := false
-  if t[0]! == 43 then i := 1
-  else if t[0]! == 45 then neg := true; i := 1
-  match decimalPrefix t i with
-  | some (v, e) => if e == t.size then return (if neg then -v else v) else return 0.0 / 0.0
-  | none => return 0.0 / 0.0
 
 /-- ToIntegerOrInfinity. -/
 def toIntegerOrInf (f : Float) : Float :=

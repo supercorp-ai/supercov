@@ -82,8 +82,10 @@ class MockTimers {
     }
     for (const api of apis) {
       if (api === 'Date') {
-        this.saved.push(['Date.now', getGlobal('Date.now')])
-        defineGlobal('Date.now', () => self.now)
+        // `Date.now` is a property of the `Date` global (a test may mock it the same way).
+        const original = Date.now
+        this.saved.push([() => (Date.now = original)])
+        Date.now = () => self.now
         continue
       }
       this.saved.push([api, getGlobal(api)])
@@ -139,7 +141,10 @@ class MockTimers {
   }
   reset() {
     if (!this.enabled) return
-    for (const [name, value] of this.saved.reverse()) defineGlobal(name, value)
+    for (const [name, value] of this.saved.reverse()) {
+      if (typeof name === 'function') name()
+      else defineGlobal(name, value)
+    }
     this.saved = []
     this.queue = []
     this.enabled = false
