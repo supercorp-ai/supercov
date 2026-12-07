@@ -303,7 +303,11 @@ assert.equal(lib.attempt(() => 1), 1);
 assert.equal(lib.attempt(() => { throw new Error('x'); }), 'caught');`,
   },
 };
-const chosen = process.argv.slice(2);
+// `--tools=node,c8` measures the tools named, each of them; with none named,
+// every tool.
+const toolsArgument = process.argv.slice(2).find((argument) => argument.startsWith('--tools='));
+const chosen = process.argv.slice(2).filter((argument) => argument !== toolsArgument);
+const only = toolsArgument?.slice('--tools='.length).split(',');
 for (const name of chosen) assert.ok(shapes[name], `no shape named ${name}`);
 const names = chosen.length ? chosen : Object.keys(shapes);
 
@@ -493,8 +497,7 @@ function differences(expected, actual) {
 
 const report = [];
 try {
-  // PARITY_TOOLS=node,c8 measures those tools alone.
-  const only = process.env.PARITY_TOOLS?.split(',');
+  for (const tool of only ?? []) assert.ok(tools[tool], `no tool named ${tool}`);
   for (const [tool, measure] of Object.entries(tools).filter(([tool]) => !only || only.includes(tool))) {
     const out = (variant) => {
       const directory = resolve(temporary, `${tool}-${variant}`);
@@ -518,7 +521,7 @@ try {
   }
   const counts = report.map((entry) => entry.split('\n')[0]);
   assert.equal(report.length, 0, `coverage reports differ under Supercov (each listed above):\n${counts.join('\n')}`);
-  console.log(`every coverage tool reports ${names.length} shapes as it does without Supercov`);
+  console.log(`${only ? only.join(', ') : 'every coverage tool'} report${only?.length === 1 ? 's' : ''} ${names.length} shapes as without Supercov`);
 } finally {
   rmSync(temporary, { recursive: true, force: true });
 }
