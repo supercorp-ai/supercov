@@ -5,6 +5,3 @@
   against 4.34.0's 26.5 ms. Copies are byte for byte what they were, except
   that a comment between an operator's operands now stays where it was
   written.
-- A strong pass prints each mutant's branch as Supercov's own text, and
-  files whose switched copy did not run before (a conditional `if` test, a
-  switch after a `return` with no `;`) now get verdicts.
