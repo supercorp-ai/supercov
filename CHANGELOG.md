@@ -1,5 +1,21 @@
 # Changelog
 
+## 4.36.0
+
+**Added**
+
+- Three more GitHub Actions beside the coverage one:
+  `supercorp-ai/supercov/mutants@v4` tests the mutants on a pull request's
+  changed lines and comments with the ones no test caught, marking their
+  lines in the diff; `supercorp-ai/supercov/merge@v4` reports a suite split
+  across jobs as one run, from the coverage step's new `part` input; and
+  `supercorp-ai/supercov/setup@v4` only puts `supercov` on the `PATH`.
+
+**Changed**
+
+- The coverage action is listed on GitHub Marketplace as "Supercov Coverage
+  Report" (it was "Supercov Coverage Comment"); `uses:` is unchanged.
+
 ## 4.35.0
 
 **Added**
