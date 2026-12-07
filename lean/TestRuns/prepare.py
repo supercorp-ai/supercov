@@ -158,10 +158,22 @@ MOCK_URL = re.compile(r'''new URL\(\s*['"]([^'"]+)['"]\s*,\s*import\.meta\.url\s
 SCRIPT = re.compile(r'''(?:['"`]|['"`](?:exec )?node )((?:\./)?[\w@][\w./@-]*\.(?:mjs|js|ts))(?=['"`\s])''')
 
 
+# A script named by a template (`node tests/helpers/${peer}.mjs`): its directory and extension;
+# each string literal of the file that names such a script there (`'reverse-peer'`) is one.
+SCRIPT_TEMPLATE = re.compile(r'''`(?:exec )?(?:node )?((?:\./)?[\w@][\w./@-]*/)\$\{\w+\}(\.(?:mjs|js|ts))(?=[`\s])''')
+LITERAL = re.compile(r'''['"]([\w.@-]+)['"]''')
+
+
 def scripts(f, src):
     out = []
     if 'node_modules/' in f:
         return out
+    for m in SCRIPT_TEMPLATE.finditer(src):
+        d, ext = os.path.normpath(m.group(1)), m.group(2)
+        for name in sorted(set(LITERAL.findall(src))):
+            c = os.path.join(d, name + ext)
+            if os.path.isfile(os.path.join(root, c)) and c != f and c not in out:
+                out.append(c)
     for m in SCRIPT.finditer(src):
         p = os.path.normpath(m.group(1))
         cands = [p, os.path.normpath(os.path.join(os.path.dirname(f), p))]
