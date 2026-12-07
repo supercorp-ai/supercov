@@ -2,7 +2,7 @@
 // what a release requires of the statuses of its tree.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { beyondRelease, decide, IN_FULL, ON_MAIN, missing, verdict } from '../../scripts/ci-tiers.mjs';
+import { beyondRelease, decide, IN_FULL, isEngine, ON_MAIN, missing, verdict } from '../../scripts/ci-tiers.mjs';
 
 const pull = (fields = {}) => ({ title: 'Measure the thing', head: { ref: 'feature/x', sha: 'abc' }, labels: [], draft: false, ...fields });
 
@@ -37,6 +37,26 @@ test('full-ci and a release pull request run it on the pull request as well, in 
   assert.deepEqual([decide('schedule').run, decide('schedule').full], [true, true]);
   assert.deepEqual([decide('workflow_dispatch').run, decide('workflow_dispatch').full], [true, true]);
   assert.deepEqual([decide('push').run, decide('push').full], [true, true]);
+});
+
+test('a ready pull request that changes engine code runs Self Coverage alone, on the change; a draft waits until it is ready', () => {
+  for (const action of ['opened', 'synchronize', 'reopened', 'ready_for_review']) {
+    const decided = decide('pull_request', { action, pull_request: pull() }, '', '', true);
+    assert.deepEqual([decided.run, decided.full, decided.selfCoverageOnly, decided.deferred], [true, false, true, undefined]);
+  }
+  const draft = decide('pull_request', { action: 'synchronize', pull_request: pull({ draft: true }) }, '', '', true);
+  assert.equal(draft.run, false);
+  assert.match(draft.pending, /ready for review/u);
+  // A label asks for nothing new of the code.
+  assert.equal(decide('pull_request', { action: 'labeled', label: { name: 'ready' }, pull_request: pull() }, '', '', true).quiet, true);
+  // full-ci and a release still run everything, in full.
+  const everything = decide('pull_request', { action: 'labeled', label: { name: 'full-ci' }, pull_request: pull({ labels: [{ name: 'full-ci' }] }) }, '', '', true);
+  assert.deepEqual([everything.run, everything.full, everything.selfCoverageOnly], [true, true, undefined]);
+  assert.equal(decide('pull_request', { action: 'synchronize', pull_request: pull({ title: 'Release 4.36.0' }) }, '', '', true).full, true);
+  // What passes is not "in full": a release still needs main's run.
+  assert.equal(verdict({ decide: { result: 'success' }, 'self-coverage': { result: 'success' }, compatibility: { result: 'skipped' } }, false).description.startsWith(IN_FULL), false);
+  assert.equal(isEngine(['crates/supercov-engine/src/lib.rs', 'README.md']), true);
+  assert.equal(isEngine(['scripts/ci-tiers.mjs', 'docs/cli.md', 'runtime/node/runtime.mjs']), false);
 });
 
 test('a tier passes when no job failed or was cancelled, and says whether every test ran', () => {
