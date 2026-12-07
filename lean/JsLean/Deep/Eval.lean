@@ -184,6 +184,10 @@ def opJS (o : Op) (a : Array DV) : JS DV := do
   | .forAwaitStep => vOf (forAwaitStep (← (g 0).d) (← (g 1).v))
   | .forAwaitClose => vOf (forAwaitClose (← (g 0).d) (← (g 1).v))
   | .moduleAwaits => uOf (moduleAwaits (← (g 0).v))
+  | .agenNew => vOf agenNew
+  | .agenObject => vOf (agenObject (← (g 0).v))
+  | .agenIsReturn => return .bool (← agenIsReturn (← (g 0).v))
+  | .agenStart | .agenYield => bad "a generator suspension outside an async body"
   | .pureUnit => return .unit
   | .nadd => match g 0, g 1 with
     | .nat x, .nat y => return .nat (x + y)
@@ -264,16 +268,20 @@ nested construct leaves it: in `JS` an `asyncRun` body, in `AJS` a `liftJS` step
 class DeepM (m : Type → Type) extends Monad m, MonadExceptOf Abrupt m, MonadFinally m where
   js {α} : JS α → m α
   await : Val → m Val
+  /-- A suspension point of an async generator body. -/
+  ajs : AJS Val → m Val
   isAsync : Bool
 
 instance : DeepM JS where
   js x := x
   await _ := bad "await outside an async body"
+  ajs _ := bad "a generator suspension outside an async body"
   isAsync := false
 
 instance : DeepM AJS where
   js x := liftJS x
   await v := awaitV v
+  ajs x := x
   isAsync := true
 
 /-- Does `p` match `x`? Binds the pattern's variables. -/
@@ -301,7 +309,7 @@ def matchPat (p : Pat) (x : DV) (l : Locals) : Option Locals :=
 
 section
 variable {m : Type → Type} [DeepM m] (M : Module)
-  (hook : Nat → Expr → StateT Locals m DV)
+  (hook : Nat → Option DV → Expr → StateT Locals m DV)
 
 abbrev EM (m : Type → Type) := StateT Locals m
 
@@ -312,6 +320,12 @@ def liftOp (o : Op) (a : Array DV) : EM m DV := fun l => do
   | .awaitV => match a[0]? with
     | some (DV.val v) => return (DV.val (← DeepM.await v), l)
     | _ => DeepM.js (bad "await of a non-value")
+  | .agenStart => match a[0]? with
+    | some (DV.val s) => return (DV.val (← DeepM.ajs (agenStart s)), l)
+    | _ => DeepM.js (bad "agenStart of a non-value")
+  | .agenYield => match a[0]?, a[1]? with
+    | some (DV.val s), some (DV.val v) => return (DV.val (← DeepM.ajs (agenYield s v)), l)
+    | _, _ => DeepM.js (bad "agenYield of a non-value")
   | _ => return (← DeepM.js (opJS o a), l)
 
 mutual
@@ -364,8 +378,11 @@ def evalE : Nat → Expr → EM m DV
       match alts.findSome? fun (p, b) => (matchPat p v l).map (·, b) with
       | some (l', b) => set l'; evalE fuel b
       | none => failE "no match arm"
-    | .liftJS x => if DeepM.isAsync m then hook fuel x else evalE fuel x
-    | .async x => if DeepM.isAsync m then failE "asyncRun in an async body" else hook fuel x
+    | .liftJS x => if DeepM.isAsync m then hook fuel none x else evalE fuel x
+    | .async x => if DeepM.isAsync m then failE "asyncRun in an async body" else hook fuel none x
+    | .agen s x => do
+      if DeepM.isAsync m then failE "agenRun in an async body" else
+      hook fuel (some (← evalE fuel s)) x
     | .range lo hi => do
       let a ← evalE fuel lo
       let b ← evalE fuel hi
@@ -453,22 +470,25 @@ end
 
 /-- Expression evaluation in `JS` where an `async` body cannot occur (inside `liftJS`). -/
 def evalPlain (M : Module) (fuel : Nat) (e : Expr) : EM JS DV :=
-  evalE (m := JS) M (fun _ _ => fun _ => bad "asyncRun inside liftJS") fuel e
+  evalE (m := JS) M (fun _ _ _ => fun _ => bad "asyncRun inside liftJS") fuel e
 
 /-- An `async` body: `liftJS` steps run in `JS`. -/
 def evalAsync (M : Module) (fuel : Nat) (e : Expr) : EM AJS DV :=
-  evalE (m := AJS) M (fun f x => fun l => liftJS ((evalPlain M f x).run l)) fuel e
+  evalE (m := AJS) M (fun f _ x => fun l => liftJS ((evalPlain M f x).run l)) fuel e
 
 /-- A function body or module code: `asyncRun` bodies run in `AJS`, returning the promise. -/
 def evalSync (M : Module) (fuel : Nat) (e : Expr) : EM JS DV :=
-  evalE (m := JS) M (fun f x => fun l => do
-    let p ← asyncRun (do
+  evalE (m := JS) M (fun f s x => fun l => do
+    let body : AJS Val := do
       let (v, _) ← (evalAsync M f x).run l
       match v with
       | .val v => pure v
       | .unit => pure .undef
-      | _ => liftJS (bad "async body result"))
-    return (.val p, l)) fuel e
+      | _ => liftJS (bad "async body result")
+    match s with
+    | none => return (.val (← asyncRun body), l)
+    | some (.val s) => agenRun s body; return (.unit, l)
+    | some _ => bad "agenRun of a non-value") fuel e
 
 /-- Run definition `i` of module `M` on its parameters. -/
 def runDef (M : Module) (fuel : Nat) (i : Nat) (params : Array DV) : JS DV := do

@@ -37,6 +37,7 @@ inductive Op where
   | linkD | linkMod | linkBase | push | toFloat | ndiv | mkThrow
   | privGet | privSet | privDefine | privHas | ctorResult | callVal | globalCall
   | forAwaitOpen | forAwaitStep | forAwaitClose
+  | agenNew | agenObject | agenIsReturn | agenStart | agenYield
   deriving Inhabited, Repr, BEq, DecidableEq
 
 def Op.all : Array Op := #[
@@ -54,7 +55,8 @@ def Op.all : Array Op := #[
   .nadd, .nsub, .nmul, .append, .not, .neg, .beq, .bne, .idxBang, .idxOpt, .getD, .size, .extract,
   .linkD, .linkMod, .linkBase, .push, .toFloat, .ndiv, .mkThrow,
   .privGet, .privSet, .privDefine, .privHas, .ctorResult, .callVal, .globalCall,
-  .forAwaitOpen, .forAwaitStep, .forAwaitClose]
+  .forAwaitOpen, .forAwaitStep, .forAwaitClose,
+  .agenNew, .agenObject, .agenIsReturn, .agenStart, .agenYield]
 
 def Op.index (o : Op) : Nat := (Op.all.findIdx? (· == o)).getD 0
 
@@ -96,6 +98,9 @@ def Op.ofName : String → Option Op
   | "moduleAwaits" => some .moduleAwaits
   | "forAwaitOpen" => some .forAwaitOpen | "forAwaitStep" => some .forAwaitStep
   | "forAwaitClose" => some .forAwaitClose
+  | "agenNew" => some .agenNew | "agenObject" => some .agenObject
+  | "agenIsReturn" => some .agenIsReturn | "agenStart" => some .agenStart
+  | "agenYield" => some .agenYield
   | "Array.size" => some .size | "Array.extract" => some .extract | "Array.push" => some .push
   | "Option.getD" => some .getD
   | "privGet" => some .privGet | "privSet" => some .privSet | "privDefine" => some .privDefine
@@ -154,6 +159,8 @@ inductive Expr where
   | letE (slot : Nat) (v b : Expr)
   /-- `asyncRun e`: `e` is an `async` body. -/
   | async (b : Expr)
+  /-- `agenRun s e`: `e` is an async generator body, its state `s`. -/
+  | agen (s b : Expr)
   deriving Inhabited
 
 inductive Stmt where
@@ -295,6 +302,7 @@ partial def Writer.expr (w : Writer) : Expr → Writer
   | .range lo hi => ((w.byte 13).expr lo).expr hi
   | .letE s v b => (((w.byte 14).nat s).expr v).expr b
   | .async b => (w.byte 15).expr b
+  | .agen s b => ((w.byte 16).expr s).expr b
 
 partial def Writer.stmt (w : Writer) : Stmt → Writer
   | .expr e => (w.byte 0).expr e
@@ -441,6 +449,7 @@ partial def expr : Reader Expr := do
   | 13 => return .range (← expr) (← expr)
   | 14 => return .letE (← nat) (← expr) (← expr)
   | 15 => return .async (← expr)
+  | 16 => return .agen (← expr) (← expr)
   | t => throw s!"bad expression tag {t}"
 
 partial def stmt : Reader Stmt := do

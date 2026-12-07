@@ -496,6 +496,8 @@ struct Frame {
     scope: Vec<BTreeMap<String, Binding>>,
     is_arrow: bool,
     is_async: bool,
+    /// An async generator body (`yield` suspends it; its state is the local `agS`).
+    agen: bool,
     /// A class constructor: whether derived, its new.target variable, and the TypeScript
     /// parameter properties it assigns after `super(...)` (derived) or the parameters (base).
     ctor: Option<CtorFrame>,
@@ -516,6 +518,8 @@ struct FnOpts {
     /// 0: function, 1: arrow with a block body, 2: arrow with an expression body.
     arrow: u8,
     is_async: bool,
+    /// An `async function*`: `is_async` too.
+    agen: bool,
     ctor: Option<bool>,
     home: Option<bool>,
     /// Whether it is a function of the source (a synthetic default constructor is not).
@@ -662,11 +666,15 @@ fn leaves(body: &Statement, breaks: bool) -> bool {
 }
 
 /// Whether an expression awaits (not counting functions inside it).
+/// Whether an expression suspends its function: an `await`, or a `yield` (async generators).
 fn contains_await(e: &Expression) -> bool {
     #[derive(Default)]
     struct Finder(bool);
     impl<'a> Visit<'a> for Finder {
         fn visit_await_expression(&mut self, _it: &AwaitExpression<'a>) {
+            self.0 = true;
+        }
+        fn visit_yield_expression(&mut self, _it: &YieldExpression<'a>) {
             self.0 = true;
         }
         fn visit_function(&mut self, _it: &Function<'a>, _f: oxc_syntax::scope::ScopeFlags) {}
@@ -1222,21 +1230,10 @@ impl<'s> Ctx<'s> {
                     f.id.as_ref()
                         .map(|i| i.name.to_string())
                         .unwrap_or_else(|| self.fresh("fn"));
-                if f.generator {
-                    let fid =
-                        self.refused_fn(&name, f.span.start, f.span.end, "generator function");
+                let fid = self.function_of(&name, f)?;
+                if f.generator && !f.r#async {
                     return self.closure(fid, f.span.start);
                 }
-                let body = f.body.as_ref().ok_or("function without a body")?;
-                let fid = self.function(
-                    &name,
-                    f.span.start,
-                    &f.params,
-                    body,
-                    0,
-                    f.span.end,
-                    f.r#async,
-                )?;
                 if let Some(n) = js_name {
                     self.js_names.insert(fid, n);
                 }
@@ -1321,7 +1318,19 @@ impl<'s> Ctx<'s> {
                 }
                 _ => return refuse("dynamic import of a computed specifier"),
             },
-            Expression::YieldExpression(_) => return refuse("yield"),
+            Expression::YieldExpression(y) => {
+                if !self.frames.last().is_some_and(|f| f.agen) {
+                    return refuse("yield");
+                }
+                if y.delegate {
+                    return refuse("yield*");
+                }
+                let v = match &y.argument {
+                    Some(a) => self.expr(a)?,
+                    None => "(pure Val.undef)".into(),
+                };
+                format!("(agenYield agS (← {v}))")
+            }
             Expression::MetaProperty(m) if m.meta.name == "import" => format!(
                 "(pure (Val.ext {}))",
                 lean_str(&format!("{}#import.meta", self.path))
@@ -2191,12 +2200,13 @@ impl<'s> Ctx<'s> {
 
     fn method_fn(&mut self, m: &MethodDefinition, name: &str) -> R<usize> {
         let f = &m.value;
-        if f.generator {
+        if f.generator && !f.r#async {
             return Ok(self.refused_fn(name, f.span.start, f.span.end, "generator method"));
         }
         let body = f.body.as_ref().ok_or("method without a body")?;
         let opts = FnOpts {
             is_async: f.r#async,
+            agen: f.generator,
             home: Some(m.r#static),
             ..FnOpts::default()
         };
@@ -2522,6 +2532,37 @@ impl<'s> Ctx<'s> {
         Ok(fid)
     }
 
+    /// A function declaration or expression: a sync generator is refused.
+    fn function_of(&mut self, name: &str, f: &Function) -> R<usize> {
+        if f.generator && !f.r#async {
+            return Ok(self.refused_fn(name, f.span.start, f.span.end, "generator function"));
+        }
+        let body = f.body.as_ref().ok_or("function without a body")?;
+        if !f.generator {
+            return self.function(
+                name,
+                f.span.start,
+                &f.params,
+                body,
+                0,
+                f.span.end,
+                f.r#async,
+            );
+        }
+        let opts = FnOpts {
+            is_async: true,
+            agen: true,
+            ..FnOpts::default()
+        };
+        let fid = self.emit_fn(name, f.span.start, f.span.end, opts, |cx| {
+            let mut out = cx.prologue()?;
+            out.push_str(&cx.function_body(&f.params, body, false)?);
+            Ok(out)
+        })?;
+        self.arities.insert(fid, arity(&f.params));
+        Ok(fid)
+    }
+
     /// Emit a function definition whose body `body` produces, in a new frame keyed by `start`
     /// (the scope-analysis key). Refusals are recorded, not returned.
     fn record(&mut self, c: (String, String)) {
@@ -2570,6 +2611,7 @@ impl<'s> Ctx<'s> {
             scope: vec![BTreeMap::new()],
             is_arrow: opts.arrow > 0,
             is_async: opts.is_async,
+            agen: opts.agen,
             ctor: opts.ctor.map(|derived| CtorFrame {
                 derived,
                 new_target: String::new(),
@@ -2599,7 +2641,34 @@ impl<'s> Ctx<'s> {
             None => "Val.undef",
         };
         let _ = derived;
-        let run = if opts.is_async { "asyncRun do" } else { "do" };
+        let run = if opts.is_async && !opts.agen {
+            "asyncRun do"
+        } else {
+            "do"
+        };
+        let tail = if opts.agen {
+            "(← agenObject agS)"
+        } else {
+            tail
+        };
+        // An async generator: its state, then its body run to its start (the first request).
+        let result = result.map(|text| {
+            if !opts.agen {
+                return text;
+            }
+            let mut out = String::from(
+                "    let agS ← agenNew\n    agenRun agS do\n      discard (← agenStart agS)\n",
+            );
+            for line in text.lines() {
+                if !line.is_empty() {
+                    out.push_str("  ");
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("      return Val.undef\n");
+            out
+        });
         if self.fid_hash.len() <= fid {
             self.fid_hash.resize(fid + 1, String::new());
         }
@@ -2759,20 +2828,7 @@ impl<'s> Ctx<'s> {
             }
         }
         for (f, name, b) in fns {
-            let fid = if f.generator {
-                self.refused_fn(&name, f.span.start, f.span.end, "generator function")
-            } else {
-                let body = f.body.as_ref().ok_or("function body")?;
-                self.function(
-                    &name,
-                    f.span.start,
-                    &f.params,
-                    body,
-                    0,
-                    f.span.end,
-                    f.r#async,
-                )?
-            };
+            let fid = self.function_of(&name, f)?;
             self.js_names.insert(fid, name.clone());
             let clo = self.closure(fid, f.span.start)?;
             match b {
@@ -2968,7 +3024,12 @@ impl<'s> Ctx<'s> {
                     .frames
                     .last()
                     .and_then(|f| f.ctor.as_ref().map(|c| c.derived));
+                let agen = self.frames.last().is_some_and(|f| f.agen);
                 match (&r.argument, ctor) {
+                    // An async generator's `return x` awaits `x`.
+                    (Some(e), None) if agen => {
+                        let _ = writeln!(out, "{ind}return (← awaitV (← {}))", self.expr(e)?);
+                    }
                     (Some(e), None) => {
                         let _ = writeln!(out, "{ind}return (← {})", self.expr(e)?);
                     }
@@ -3018,10 +3079,13 @@ impl<'s> Ctx<'s> {
                     if let Some(init) = &f.init {
                         match init {
                             ForStatementInit::VariableDeclaration(v) => {
-                                if v.kind != VariableDeclarationKind::Let
-                                    && v.kind != VariableDeclarationKind::Var
+                                // A `const` is a `let` the loop never assigns.
+                                let lexical = v.kind != VariableDeclarationKind::Var;
+                                if lexical
+                                    && v.kind != VariableDeclarationKind::Let
+                                    && v.kind != VariableDeclarationKind::Const
                                 {
-                                    return refuse("const in a for loop head");
+                                    return refuse("using declaration in a for loop head");
                                 }
                                 for d in &v.declarations {
                                     let captured = match &d.id {
@@ -3044,7 +3108,7 @@ impl<'s> Ctx<'s> {
                                         (None, _) => "Val.undef".into(),
                                     };
                                     match captured {
-                                        Some(name) if v.kind == VariableDeclarationKind::Let => {
+                                        Some(name) if lexical => {
                                             if !matches!(self.declare(&name), Binding::Cell) {
                                                 return refuse(
                                                     "for-loop variable captured by a closure (per-iteration binding)",
@@ -3068,9 +3132,7 @@ impl<'s> Ctx<'s> {
                                         None => match &d.id {
                                             // Its own Lean name: a sibling loop's variable of the
                                             // same name is another `let mut`.
-                                            BindingPattern::BindingIdentifier(id)
-                                                if v.kind == VariableDeclarationKind::Let =>
-                                            {
+                                            BindingPattern::BindingIdentifier(id) if lexical => {
                                                 let name = id.name.to_string();
                                                 let b = self.declare(&name);
                                                 self.tmp += 1;
@@ -3220,6 +3282,13 @@ impl<'s> Ctx<'s> {
                     let _ = writeln!(out, "{ind}  match {e} with");
                     let _ = writeln!(out, "{ind}  | .throw {e}v => do");
                     let inner = format!("{ind}      ");
+                    // A generator's `return()` passes its `catch` clauses (to its `finally`s).
+                    if self.frames.last().is_some_and(|f| f.agen) {
+                        let _ = writeln!(
+                            out,
+                            "{inner}if (← agenIsReturn {e}v) then throw (.throw {e}v)"
+                        );
+                    }
                     self.frame().scope.push(BTreeMap::new());
                     let r: R<()> = (|| {
                         let mut hb = String::new();
@@ -3799,7 +3868,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         let lines = cx.line_of(f.span.end) - line + 1;
         cx.callable
             .push((name.clone(), line, fid, format!("cellGet (mod[{slot}]!)")));
-        if f.generator {
+        if f.generator && !f.r#async {
             cx.reports.push(FunctionReport {
                 name,
                 line,
@@ -3811,9 +3880,11 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
             });
             continue;
         }
-        let Some(body) = &f.body else { continue };
+        if f.body.is_none() {
+            continue;
+        }
         // Translate into a fresh slot, then move it to the reserved id.
-        let tmp_fid = match cx.function(&name, start, &f.params, body, 0, f.span.end, f.r#async) {
+        let tmp_fid = match cx.function_of(&name, f) {
             Ok(i) => i,
             Err(_) => continue,
         };
@@ -3853,6 +3924,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         // Module code has no `this` of its own (ESM: undefined).
         is_arrow: true,
         is_async: tla,
+        agen: false,
         ctor: None,
         home: None,
     });

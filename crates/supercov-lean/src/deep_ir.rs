@@ -134,6 +134,11 @@ const OPS: &[&str] = &[
     "forAwaitOpen",
     "forAwaitStep",
     "forAwaitClose",
+    "agenNew",
+    "agenObject",
+    "agenIsReturn",
+    "agenStart",
+    "agenYield",
 ];
 
 /// An `Op` by its index in `OPS`.
@@ -249,7 +254,12 @@ fn op_of_name(n: &str) -> Option<Op> {
         | "globalCall"
         | "forAwaitOpen"
         | "forAwaitStep"
-        | "forAwaitClose" => n,
+        | "forAwaitClose"
+        | "agenNew"
+        | "agenObject"
+        | "agenIsReturn"
+        | "agenStart"
+        | "agenYield" => n,
         _ => return None,
     };
     Some(op(name))
@@ -310,6 +320,7 @@ pub enum Expr {
     Range(Box<Expr>, Box<Expr>),
     LetE(usize, Box<Expr>, Box<Expr>),
     Async(Box<Expr>),
+    Agen(Box<Expr>, Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -1675,6 +1686,12 @@ impl St<'_> {
             ("pure", [a]) => return self.term(a),
             ("liftJS", [a]) => return Ok(Expr::LiftJS(Box::new(self.term(a)?))),
             ("asyncRun", [a]) => return Ok(Expr::Async(Box::new(self.term(a)?))),
+            ("agenRun", [st, a]) => {
+                return Ok(Expr::Agen(
+                    Box::new(self.term(st)?),
+                    Box::new(self.term(a)?),
+                ));
+            }
             _ => {}
         }
         if let Some(o) = op_of_name(n) {
@@ -2238,6 +2255,11 @@ impl W {
                 self.byte(15);
                 self.expr(b)
             }
+            Expr::Agen(st, b) => {
+                self.byte(16);
+                self.expr(st);
+                self.expr(b)
+            }
         }
     }
     fn stmt(&mut self, s: &Stmt) {
@@ -2478,6 +2500,7 @@ fn expr_text(e: &Expr) -> String {
         Expr::Range(a, b) => format!("(Expr.range {} {})", expr_text(a), expr_text(b)),
         Expr::LetE(s, v, b) => format!("(Expr.letE {s} {} {})", expr_text(v), expr_text(b)),
         Expr::Async(b) => format!("(Expr.async {})", expr_text(b)),
+        Expr::Agen(st, b) => format!("(Expr.agen {} {})", expr_text(st), expr_text(b)),
     }
 }
 

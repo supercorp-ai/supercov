@@ -1,4 +1,4 @@
-import JsLean.Core
+import JsLean.AsyncGen
 /-!
 # Built-in methods and calls
 
@@ -290,6 +290,11 @@ def callNative (name : String) (data args : Array Val) : JS Val := do
   | "iterResult", _ => newObject #[(Str.ofString "value", x), (Str.ofString "done", .bool false)]
   | "iterDone", _ => newObject #[(Str.ofString "value", .undef), (Str.ofString "done", .bool true)]
   | "thrower", #[v] => throwVal v
+  | "agenNext", #[s] => agenRequest s 0 x
+  | "agenThrow", #[s] => agenRequest s 1 x
+  | "agenReturn", #[s] => agenRequest s 2 x
+  | "agenReturned", #[s] => do agenComplete s (.ok x); return .undef
+  | "agenReturnRejected", #[s] => do agenComplete s (.error x); return .undef
   | _, _ => unsup s!"built-in function {name}"
 
 /-- `Object.fromEntries(iterable)`: each entry's `[0]` (as a key) and `[1]`, in order; a repeated

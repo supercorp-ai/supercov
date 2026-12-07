@@ -29,6 +29,29 @@ export class Readable extends EventEmitter {
     this._destroyImpl = options !== undefined && options.destroy !== undefined ? options.destroy : undefined
     this._objectMode = options !== undefined && (options.objectMode === true || options.readableObjectMode === true)
   }
+  // Readable.from: an iterable's values as chunks, in object mode (a string or bytes is one
+  // chunk). Values are pushed as the iterable gives them, not on demand.
+  static from(iterable, options) {
+    const r = new Readable({ objectMode: true, ...options })
+    if (typeof iterable === 'string' || iterable instanceof Uint8Array) {
+      r.push(iterable)
+      r.push(null)
+    } else if (iterable['@@Symbol.asyncIterator'] !== undefined) {
+      const pump = async () => {
+        try {
+          for await (const x of iterable) r.push(x)
+          r.push(null)
+        } catch (e) {
+          r.destroy(e)
+        }
+      }
+      pump()
+    } else {
+      for (const x of iterable) r.push(x)
+      r.push(null)
+    }
+    return r
+  }
   push(chunk, encoding) {
     if (chunk === null) {
       this._rended = true

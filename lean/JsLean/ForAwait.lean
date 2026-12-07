@@ -50,4 +50,53 @@ def forAwaitClose (d : Dispatch) (it : Val) : JS Val := do
   if r matches .undef || r matches .null then return .undef
   callVal d r it #[]
 
+/-! ## Async generator bodies (the queue is in `AsyncGen.lean`) -/
+
+/-- A suspended body resumed by a request: `next(x)` goes on with `x`, `throw(x)` throws it,
+`return(x)` awaits `x` and returns it (a mark thrown through the body's `finally` blocks). -/
+def agenResume (s : Val) (r : Except Val Val) (k : Val → JS Unit) (ek : Abrupt → JS Unit) :
+    JS Unit := do
+  match r with
+  | .error x => ek (.throw x)
+  | .ok x =>
+    if (← agenGet s).mode == 2 then
+      awaitV x (fun v => do ek (.throw (← agenReturnMark v))) ek
+    else k x
+
+/-- Suspend until the body is resumed (at its start, or at a `yield` no request waits for). -/
+def agenSuspend (s : Val) (state : Nat) : AJS Val := fun k ek => do
+  -- it resumes in the program instance it runs in (as `awaitV`), whoever makes the request
+  let inst := (← get).inst
+  let id ← park fun r => do
+    let outer := (← get).inst
+    modify fun h => { h with inst := inst }
+    agenResume s r k ek
+    modify fun h => { h with inst := outer }
+  agenSet s { (← agenGet s) with state, coro := id }
+
+/-- The start of a generator body: it runs at the first request. -/
+def agenStart (s : Val) : AJS Val := agenSuspend s 0
+
+/-- `yield v`: `v` awaited, the first request answered with it; the body goes on at once
+with the next request if one waits, else suspends. -/
+def agenYield (s : Val) (v : Val) : AJS Val := do
+  let v ← awaitV v
+  fun k ek => do
+    agenSettleFirst s (.ok v) false 2
+    let g ← agenGet s
+    match g.queue[0]? with
+    | some (mode, x, _) =>
+      agenSet s { g with mode }
+      agenResume s (if mode == 1 then .error x else .ok x) k ek
+    | none => agenSuspend s 1 k ek
+
+/-- An async generator's body: run to its start; its completion answers a request. -/
+def agenRun (s : Val) (body : AJS Val) : JS Unit :=
+  body (fun v => agenComplete s (.ok v)) fun
+    | .throw x => do
+      match ← agenReturnValue? x with
+      | some v => agenComplete s (.ok v)
+      | none => agenComplete s (.error x)
+    | other => throw other
+
 end JsLean
