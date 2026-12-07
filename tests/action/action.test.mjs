@@ -448,10 +448,10 @@ async function artifactService() {
         assert.equal(call.hash, `sha256:${createHash('sha256').update(artifact.data).digest('hex')}`);
         reply.end(JSON.stringify({ ok: true, artifactId: String(artifact.id) }));
       } else if (method === 'ListArtifacts') {
-        reply.end(JSON.stringify({ artifacts: [...artifacts.values()].map((each) => ({ workflowRunBackendId: 'run-1', workflowJobRunBackendId: each.job, databaseId: String(each.id), name: each.name })) }));
+        reply.end(JSON.stringify({ artifacts: [...artifacts.values()].map((each) => ({ workflow_run_backend_id: 'run-1', workflow_job_run_backend_id: each.job, database_id: String(each.id), name: each.name })) }));
       } else if (method === 'GetSignedArtifactURL') {
-        // The service answers only for the job the token names.
-        assert.equal(call.workflowJobRunBackendId, 'job-1');
+        // Asked by the job that uploaded it.
+        assert.equal(call.workflowJobRunBackendId, artifacts.get(call.name).job);
         reply.end(JSON.stringify({ signedUrl: `${url}/blob/${encodeURIComponent(call.name)}` }));
       } else {
         reply.writeHead(404);

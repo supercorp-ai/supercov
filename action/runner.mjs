@@ -247,11 +247,18 @@ function artifactService() {
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': 'supercov-action' },
       body: JSON.stringify(body),
     });
-    if (!reply.ok) throw new Error(`artifact service ${method}: ${reply.status} ${await reply.text()}`);
-    return reply.json();
+    if (!reply.ok) throw new Error(`artifact service ${method} ${JSON.stringify(body)}: ${reply.status} ${await reply.text()}`);
+    return camel(await reply.json());
   };
   return { ids, call };
 }
+
+/// The service answers in either spelling of a field: `signed_upload_url` or `signedUploadUrl`.
+const camel = (value) => {
+  if (Array.isArray(value)) return value.map(camel);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, each]) => [key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()), camel(each)]));
+};
 
 /// Uploads one run's directory as the workflow run's artifact `name`.
 export async function uploadRun(name, directory) {
@@ -263,7 +270,7 @@ export async function uploadRun(name, directory) {
   const archive = zip(entries);
   const created = await call('CreateArtifact', { ...ids, name, version: 4 });
   if (!created.ok) throw new Error(`the artifact ${name} could not be created`);
-  const put = await fetch(created.signedUploadUrl ?? created.signed_upload_url, {
+  const put = await fetch(created.signedUploadUrl, {
     method: 'PUT',
     headers: { 'x-ms-blob-type': 'BlockBlob', 'x-ms-version': '2023-11-03', 'content-type': 'application/zip' },
     body: archive,
@@ -286,9 +293,13 @@ export async function downloadRuns(prefix, runs) {
   }
   const found = [];
   for (const artifact of [...newest.values()].sort((a, b) => a.name.localeCompare(b.name))) {
-    // Asked as this job: the token's scope is this job, whichever job uploaded the artifact.
-    const signed = await call('GetSignedArtifactURL', { ...ids, name: artifact.name });
-    const archive = await download(signed.signedUrl ?? signed.signed_url);
+    // Asked by the job that uploaded it, as `actions/download-artifact` asks.
+    const signed = await call('GetSignedArtifactURL', {
+      workflowRunBackendId: artifact.workflowRunBackendId,
+      workflowJobRunBackendId: artifact.workflowJobRunBackendId,
+      name: artifact.name,
+    });
+    const archive = await download(signed.signedUrl);
     let id;
     for (const entry of unzip(archive)) {
       const [directory, file, ...rest] = entry.name.split('/');
