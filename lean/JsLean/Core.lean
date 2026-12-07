@@ -230,8 +230,9 @@ def Objs.push (xs : Objs) (o : Obj) : Objs := ⟨xs.size + 1, xs.tree.snoc xs.si
 
 /-- References of the objects `alloc` makes start here: `treeBase + i` is object `i` of
 `Heap.tree`. Below it are `Heap.objs`, the objects made outside the monad (`Ext`
-implementations, a replay counter at 0). -/
-def treeBase : Nat := 1099511627776
+implementations, a replay counter at 0). Not inlined: compiled code would rebuild the literal
+(past 2^32) from its digits at every heap access; as a constant it is built once. -/
+@[noinline] def treeBase : Nat := 1099511627776
 
 structure Heap where
   /-- Objects made outside the monad, by reference `0 …` (see `treeBase`). -/
