@@ -33683,7 +33683,9 @@ fn a_command_held_up_past_its_budget_is_ended_by_the_budget_s_deadline() {
 /// one for the next pass -- not errors, and not a pass that ran nothing.
 /// A pass that does not end once its budget is spent is ended in time. The
 /// budget is the whole command's: what `supercov mutants` spent measuring
-/// is not the pass's, and a budget measuring spent runs nothing.
+/// is not the pass's, and a budget measuring spent runs nothing. A pass that
+/// gates on its verdicts and is out of budget before it judged them all
+/// exits 2, however it got there: its gate went unjudged.
 #[cfg(unix)]
 #[test]
 fn a_budget_ends_the_pass_and_leaves_the_rest_for_the_next() {
@@ -33753,9 +33755,13 @@ fn a_budget_ends_the_pass_and_leaves_the_rest_for_the_next() {
     assert!(reply["summary"]["killed"].as_u64() > Some(0), "{reply}");
     assert_eq!(reply["budget"]["left"].as_u64(), Some(left), "{reply}");
     assert!(slow_ids().is_empty(), "{:?}", slow_ids());
-    // A pass that lingers once its budget is spent.
+    // A pass that lingers once its budget is spent. Ten seconds: what comes
+    // before the pass (reading the run, planning, clearing what the last
+    // pass left) takes milliseconds, and a second of it ran out before the
+    // pass began on a loaded runner under Self Coverage; slow.js's mutants
+    // are judged 40 s in, so the budget still stops the pass.
     let lingering = project.supercov_with(
-        &["runs", "latest", "mutants", "test", "--budget", "1"],
+        &["runs", "latest", "mutants", "test", "--budget", "10"],
         &[("SUPERCOV_TEST_FAULT", "strong-pass-lingers")],
     );
     let said = lingering.stderr();
@@ -33776,13 +33782,20 @@ fn a_budget_ends_the_pass_and_leaves_the_rest_for_the_next() {
             "mutants",
             "test",
             "--budget",
-            "1",
+            "10",
             "--fail-on",
             "survived",
         ],
         &[("SUPERCOV_TEST_FAULT", "strong-pass-lingers")],
     );
-    assert_eq!(gated.code(), 2, "{}", gated.stderr());
+    let said = gated.stderr();
+    assert_eq!(gated.code(), 2, "{said}");
+    assert!(
+        said.contains(
+            "did not end within 8 s of being told to stop (its budget spent), so it is ended (exit 2)"
+        ),
+        "{said}"
+    );
     let critical = project.supercov_with(
         &[
             "runs",
@@ -33790,16 +33803,25 @@ fn a_budget_ends_the_pass_and_leaves_the_rest_for_the_next() {
             "mutants",
             "test",
             "--budget",
-            "1",
+            "10",
             "--critical",
             "src/**",
         ],
         &[("SUPERCOV_TEST_FAULT", "strong-pass-lingers")],
     );
-    assert_eq!(critical.code(), 2, "{}", critical.stderr());
+    let said = critical.stderr();
+    assert_eq!(critical.code(), 2, "{said}");
+    assert!(
+        said.contains(
+            "did not end within 8 s of being told to stop (its budget spent), so it is ended (exit 2)"
+        ),
+        "{said}"
+    );
     // Measured first, as the latest run recorded no values for its
     // mutants: measuring, which takes two seconds here, spends the budget,
-    // and the pass runs nothing.
+    // and the pass runs nothing. It gates, and judged nothing: not a pass
+    // that passed, nor one the verdicts saved earlier answer, but a request
+    // it could not complete.
     let started = std::time::Instant::now();
     let measured = project.supercov(&[
         "mutants",
@@ -33807,14 +33829,20 @@ fn a_budget_ends_the_pass_and_leaves_the_rest_for_the_next() {
         "src/slow.js",
         "--budget",
         "1",
+        "--fail-on",
+        "survived",
         "--",
         "sh",
         "-c",
         "sleep 2 && npx vitest run",
     ]);
     let (out, said) = (measured.stdout(), measured.stderr());
-    assert_eq!(measured.code(), 0, "{out}\n{said}");
+    assert_eq!(measured.code(), 2, "{out}\n{said}");
     assert!(said.contains("measuring first"), "{said}");
+    assert!(
+        said.contains("[supercov] the budget was spent before the pass judged 2 mutant(s), so its gate (--fail-on, --critical) went unjudged: the next pass runs them\n"),
+        "{said}"
+    );
     assert!(
         out.contains("  budget of 1 s spent: 2 mutant(s) left without a verdict")
             && out.contains(" s of the 1 s budget, which leaves the pass 0 s\n"),

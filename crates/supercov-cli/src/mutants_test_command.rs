@@ -1400,6 +1400,19 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
     if let Some(failed) = failed_command(&run.id, run.metadata.test_exit_code, &narrowed) {
         reasons.push(failed);
     }
+    // A pass that gates on its verdicts, its budget spent before it judged
+    // them all (before it began, where what came before spent it): its gate
+    // went unjudged, as where the budget ends a pass that lingers
+    // (`budget_end_code`), and the verdicts saved earlier do not answer it.
+    let unjudged = executed
+        .budget_left
+        .filter(|_| GATED.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(0);
+    if unjudged > 0 {
+        reasons.push(format!(
+            "the budget was spent before the pass judged {unjudged} mutant(s), so its gate (--fail-on, --critical) went unjudged: the next pass runs them"
+        ));
+    }
     // A pass that had mutants to run and ran none of them (where it had the
     // time to: a budget spent first leaves them for the next pass).
     let ran_any = running.iter().any(|id| {
