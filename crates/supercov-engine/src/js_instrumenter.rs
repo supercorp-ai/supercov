@@ -3544,14 +3544,9 @@ impl<'a> AssertedTargetTransformer<'a> {
         outer: Span,
         (inner, non_null): (Span, bool),
     ) {
-        let right = assignment.right.span();
-        if [outer, inner, right, assignment.span]
-            .into_iter()
-            .any(crate::js_edits::is_supercovs)
-        {
-            self.edits
-                .unrecorded("an assertion taken off a target of Supercov's");
-        }
+        // The value's own text: a decision's wrapper may stand in its place.
+        let right =
+            authored_span(&assignment.right).expect("an assignment's value is the author's");
         self.reprinted = Some(outer);
         self.edits.replace(assignment.span.start, inner.start, "(");
         // After a non-null target the printer puts a space, as it keeps
@@ -3660,10 +3655,6 @@ impl<'a> VisitMut<'a> for AssertedTargetTransformer<'a> {
         }
         if target.span() != outer && self.reprinted != Some(outer) {
             let inner = target.span();
-            if crate::js_edits::is_supercovs(inner) || crate::js_edits::is_supercovs(outer) {
-                self.edits
-                    .unrecorded("an assertion taken off a target of Supercov's");
-            }
             self.edits.replace(outer.start, inner.start, "");
             self.edits.replace(inner.end, outer.end, "");
         }
@@ -5046,10 +5037,6 @@ impl<'a> InfectionProbeTransformer<'a, '_> {
         let middle = (!method.optional).then_some((link.property.span.end, link.property.name));
         self.edits
             .wrap(chain.span.start, chain.span.end, "(((", ")", false);
-        if base.start != chain.span.start {
-            self.edits
-                .unrecorded("an optional method's chain before its base");
-        }
         let (at, mut text) = test(base.end);
         match middle {
             None => {
@@ -5166,30 +5153,26 @@ impl<'a> VisitMut<'a> for InfectionProbeTransformer<'a, '_> {
                 Some(Statement::ReturnStatement(statement)) => statement.argument.as_ref(),
                 _ => arrow.get_expression(),
             };
+            // An arrow site is a concise body's: its value is the
+            // author's expression, or a wrapper around it.
+            let value = value.expect("an arrow site's body is its value");
+            let authored = authored_span(value).expect("an arrow's value is the author's");
             // What a decision or a selection put in the concise body's
             // place reaches to the arrow's end.
-            let authored = value.and_then(|value| match authored_span(value) {
-                Some(span) if crate::js_edits::is_supercovs(value.span()) => {
-                    Some(Span::new(span.start, arrow.span.end))
-                }
-                span => span,
-            });
-            match authored {
-                Some(span) if !span.is_unspanned() => {
-                    let value_v2 = helper_mark("valueV2");
-                    let site = self.site(arrow.span, "arrow");
-                    self.edits.wrap(
-                        span.start,
-                        span.end,
-                        &format!("{value_v2}({},", crate::js_edits::string(&site)),
-                        ")",
-                        true,
-                    );
-                }
-                _ => self
-                    .edits
-                    .unrecorded("an arrow probe's value of Supercov's"),
-            }
+            let span = if crate::js_edits::is_supercovs(value.span()) {
+                Span::new(authored.start, arrow.span.end)
+            } else {
+                authored
+            };
+            let value_v2 = helper_mark("valueV2");
+            let site = self.site(arrow.span, "arrow");
+            self.edits.wrap(
+                span.start,
+                span.end,
+                &format!("{value_v2}({},", crate::js_edits::string(&site)),
+                ")",
+                true,
+            );
         }
         walk_mut::walk_arrow_function_expression(self, arrow);
         if !wrapped {
@@ -6165,7 +6148,6 @@ fn instrument_candidate_with_binding(
         edits: crate::js_edits::Edits::new(crate::js_edits::Stage::StatementProbe),
         blocks: crate::js_edits::Edits::new(crate::js_edits::Stage::Block),
         directive_end: None,
-        expression_body: false,
     };
     statement_transformer.visit_program(&mut parsed.program);
     plan.list.add(statement_transformer.edits);
@@ -6376,10 +6358,6 @@ fn instrument_candidate_with_binding(
         after_declaration_text: Vec::new(),
         after_declarations: Edits::new(Stage::SelectionRecords),
         arrow_body: None,
-        decision_frames: decision_frames
-            .iter()
-            .map(|(span, _)| span_key(*span))
-            .collect(),
         wrappers: plan.list.wrappers(),
         bound: u32::MAX,
     };
@@ -6512,7 +6490,6 @@ fn instrument_candidate_with_binding(
             edits: resume_edits,
             loops: loop_edits,
             mark: helper_mark,
-            source,
         };
         resume.visit_program(&mut parsed.program);
         resume_edits = resume.edits;
@@ -7497,8 +7474,6 @@ struct StatementProbeTransformer<'a> {
     /// The end of the last directive of the body whose statements come next,
     /// where it leaves out its `;`.
     directive_end: Option<u32>,
-    /// The statements next visited are an arrow's expression body.
-    expression_body: bool,
 }
 
 impl<'a> StatementProbeTransformer<'a> {
@@ -7573,12 +7548,9 @@ impl<'a> StatementProbeTransformer<'a> {
         // The block takes the statement's span, so its braces map to the
         // statement's own start and end: a coverage tool mapping the copy back
         // (nyc, Jest) dropped a statement whose end was a brace of nowhere.
+        // The author's statement: this pass runs on the author's program,
+        // and a block has no point (`executable_statement`).
         let span = statement.span();
-        if crate::js_edits::is_supercovs(span) || matches!(statement, Statement::BlockStatement(_))
-        {
-            self.edits
-                .unrecorded("a probe's block around a block or Supercov's statement");
-        }
         let start = crate::js_edits::statement_start(statement);
         self.edits.open_statement(start, span.end, "{");
         for target in &ids {
@@ -7603,15 +7575,11 @@ impl<'a> VisitMut<'a> for StatementProbeTransformer<'a> {
         let mut instrumented = self.ast.vec_with_capacity(original.len() * 2);
         // Where the author's statement before ends without its `;`.
         let mut previous_unterminated = self.directive_end.take();
-        let expression_body = std::mem::take(&mut self.expression_body);
         for mut statement in original {
             let ids = self.take_statement_ids(&statement);
             self.visit_statement(&mut statement);
+            // An arrow's expression body has no point (`enter_statement`).
             if !ids.is_empty() {
-                if crate::js_edits::is_supercovs(statement.span()) || expression_body {
-                    self.edits
-                        .unrecorded("a probe before Supercov's statement or in an expression body");
-                }
                 let start = crate::js_edits::statement_start(&statement);
                 for target in &ids {
                     let text = self.probe_text(target);
@@ -7655,9 +7623,7 @@ impl<'a> VisitMut<'a> for StatementProbeTransformer<'a> {
             return;
         }
         self.within(0, |this| {
-            this.expression_body = function.expression;
-            walk_mut::walk_arrow_function_expression(this, function);
-            this.expression_body = false;
+            walk_mut::walk_arrow_function_expression(this, function)
         });
     }
 
@@ -9694,9 +9660,8 @@ struct LogicalValueTransformer<'a, 's> {
     /// The expression of the arrow whose body is about to be walked, where
     /// the function probe made `{probe;return expression;}` of it.
     arrow_body: Option<Span>,
-    /// The expressions the decisions run in a function of Supercov's, and
-    /// the selections' `let` that goes first in each.
-    decision_frames: HashSet<SpanKey>,
+    /// The selections' `let` that goes first in each function of Supercov's
+    /// a decision runs its expression in.
     frame_temporaries: HashMap<SpanKey, String>,
     /// As the decisions' `wrappers` and `bound`.
     wrappers: crate::js_edits::Wrappers,
@@ -9764,11 +9729,8 @@ impl<'a> LogicalValueTransformer<'a, '_> {
     /// whatever is around the author's own expression.
     fn record_operand(&mut self, operand: &Expression<'a>, open: &str, close: &str) {
         let slot = crate::js_edits::is_supercovs(operand.span());
-        let span = authored_span(operand).unwrap_or_else(|| {
-            self.edits
-                .unrecorded("a selection operand of Supercov's alone");
-            Span::default()
-        });
+        // A wrapper of an earlier transformer's holds the author's operand.
+        let span = authored_span(operand).expect("a selection's operand is the author's");
         let end = if slot {
             self.wrappers.extent(span.start, span.end, self.bound)
         } else {
@@ -10295,8 +10257,10 @@ impl<'a> LogicalValueTransformer<'a, '_> {
         };
         right_arguments.push(Argument::from(mark));
         let right = self.call(right_helper, right_arguments);
+        // The author's assignment, its value measured: its text the
+        // author's, as an assertion taken off its target reads it.
         let measured_assignment = self.ast.expression_assignment(
-            Span::default(),
+            assignment.span,
             assignment.operator,
             assignment.left,
             right,
@@ -10333,26 +10297,19 @@ impl<'a> VisitMut<'a> for LogicalValueTransformer<'a, '_> {
         // an arrow's expression, or a decision's frame around an expression.
         let frame = match self.arrow_body.take() {
             Some(span) => Some(MadeBody::Arrow(span)),
+            // Supercov's only other functions are the decisions' frames
+            // (`wrap_inline_frame`): `{let …;return expression}`.
             None if crate::js_edits::is_supercovs(body.span) => {
                 let returned = body
                     .statements
                     .iter()
                     .find_map(|statement| match statement {
-                        Statement::ReturnStatement(returned) => {
-                            returned.argument.as_ref().and_then(authored_span)
-                        }
+                        Statement::ReturnStatement(returned) => returned.argument.as_ref(),
                         _ => None,
-                    });
-                match returned {
-                    Some(span) if self.decision_frames.contains(&span_key(span)) => {
-                        Some(MadeBody::Frame(span))
-                    }
-                    _ => {
-                        self.edits
-                            .unrecorded("a selection's temporaries in a function of Supercov's");
-                        None
-                    }
-                }
+                    })
+                    .and_then(authored_span)
+                    .expect("a decision's frame returns the author's expression");
+                Some(MadeBody::Frame(returned))
             }
             None => None,
         };
@@ -10876,11 +10833,10 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             .expression_identifier(Span::default(), self.ast.ident(name))
     }
 
-    /// The wrapper's text around an author's value.
-    fn record_wrap(&mut self, span: Span) {
-        if span.is_unspanned() {
-            self.edits.unrecorded("a handler of Supercov's wrapped");
-        }
+    /// The wrapper's text around an author's value: outside any wrapper an
+    /// earlier transformer put around it.
+    fn record_wrap(&mut self, value: &Expression<'a>) {
+        let span = authored_span(value).expect("a handler's value is the author's");
         self.edits.wrap(
             span.start,
             span.end,
@@ -10950,7 +10906,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                     return;
                 }
                 if let Some(initializer) = &mut declarator.init {
-                    self.record_wrap(initializer.span());
+                    self.record_wrap(initializer);
                     let original = initializer.take_in(self.ast.allocator);
                     *initializer = self.wrap_expression(original);
                     self.used = true;
@@ -11107,20 +11063,13 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
                 );
                 output.push(import);
             } else {
-                if source
-                    .value
-                    .bytes()
-                    .any(|byte| byte < 0x20 || b"\"\\".contains(&byte))
-                {
-                    self.edits
-                        .unrecorded("a handler's module that needs escapes");
-                }
+                // The module as the code generator prints an import's.
                 let pieces = vec![
                     crate::js_copy::Piece::Inserted("import {".into()),
                     crate::js_copy::Piece::Source(local.start, local.end),
                     crate::js_copy::Piece::Inserted(format!(
-                        " as {original_name}}} from \"{}\";",
-                        source.value
+                        " as {original_name}}} from {};",
+                        crate::js_copy::print_module(&source.value)
                     )),
                 ];
                 self.added.push((output.len(), pieces, self.next));
@@ -11190,7 +11139,7 @@ impl<'a> RouteRequestPhaseTransformer<'a, '_> {
             return;
         }
         if export.declaration.is_expression() {
-            self.record_wrap(export.declaration.span());
+            self.record_wrap(export.declaration.to_expression());
             let original = export
                 .declaration
                 .take_in(self.ast.allocator)
@@ -11295,11 +11244,9 @@ impl<'a> RequestPhaseTransformer<'a> {
             return;
         }
         let expression = argument.to_expression_mut();
+        // A function, a name or a member: an earlier transformer's
+        // replacement is a call, no callback candidate.
         let span = expression.span();
-        if span.is_unspanned() {
-            self.edits
-                .unrecorded("a request callback of Supercov's wrapped");
-        }
         self.edits.wrap(
             span.start,
             span.end,
@@ -11583,13 +11530,10 @@ fn record_rebuilt_member(
     if !crate::js_edits::is_supercovs(member.expression.span()) {
         return;
     }
-    let (Some(object), Some(close)) = (
-        authored_span(&member.object),
-        source[property.end as usize..].find(']'),
-    ) else {
-        edits.unrecorded("a member of Supercov's printed again");
-        return;
-    };
+    let object = authored_span(&member.object).expect("a member's object is the author's");
+    let close = source[property.end as usize..]
+        .find(']')
+        .expect("the author's member closes its brackets");
     let open = if member.optional { "?.[" } else { "[" };
     edits.replace(object.end, property.start, open);
     edits.replace(property.end, property.end + close as u32 + 1, "]");
@@ -12023,11 +11967,8 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
     /// earlier transformer's there, which a wrapper then goes outside of.
     fn authored(&mut self, expression: &Expression<'a>) -> (Span, bool) {
         let slot = crate::js_edits::is_supercovs(expression.span());
-        let span = authored_span(expression).unwrap_or_else(|| {
-            self.conditions
-                .unrecorded("a decision's expression of Supercov's alone");
-            Span::default()
-        });
+        // A wrapper of an earlier transformer's holds the author's expression.
+        let span = authored_span(expression).expect("a decision's expression is the author's");
         if !slot {
             return (span, false);
         }
@@ -12050,18 +11991,13 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             self.blocks.close(start, end, "}");
             return;
         };
-        let authors = !crate::js_edits::is_supercovs(block.span)
-            && self.source.as_bytes().get(block.span.start as usize) == Some(&b'{');
         let first = block.body.iter().find_map(authored_statement);
         // In the author's block, or the statement probe's or this
-        // transformer's around one statement: before what was there.
+        // transformer's around one statement: before what was there. A block
+        // of Supercov's is around an author's statement, so one with none is
+        // the author's empty block: before its `}`.
         let Some(first) = first else {
-            if authors {
-                self.entries.statement(block.span.end - 1, text);
-            } else {
-                self.entries
-                    .unrecorded("a decision's record in a block of nothing");
-            }
+            self.entries.statement(block.span.end - 1, text);
             return;
         };
         self.entries.statement(statement_start(first), text);
@@ -15194,6 +15130,134 @@ pub(crate) mod tests {
             (
                 "src/lists.ts",
                 "export function l<T>(f: <U>(x: boolean, y?: number) => U, a: number, b: number) {\n  f<number>(a < b)\n  f<string>(a < b, a + b)\n  return f < T > (a < b)\n}\n",
+            ),
+            (
+                "src/t10.ts",
+                "let x: any = 0\n;(x as any) = x < 1\nexport { x }\n",
+            ),
+            (
+                "src/t11.ts",
+                "let x: any = 0\n;((x as any)) = x ? 1 : 2\nexport { x }\n",
+            ),
+            (
+                "src/t12.ts",
+                "let x: any = 0\n;(x! as any) = x && 1\nexport { x }\n",
+            ),
+            (
+                "src/t13.ts",
+                "let x: any = 0\n;(x as any) ||= 1\nexport { x }\n",
+            ),
+            (
+                "src/t14.ts",
+                "let x: any = 0\n;(x as any) ??= x < 2\nexport { x }\n",
+            ),
+            (
+                "src/t15.ts",
+                "let x: any = 0\nconst g = () => (x as any) = 1\nexport { x }\n",
+            ),
+            (
+                "src/s1.mjs",
+                "export function f(a = b ?? 1, { c = a || 2 } = {}, b) { return a ?? c }\nexport const g = (a = 1 ?? 2) => a || (a && b)\nexport class K { x = this.y ?? 1; static z = 0 || 1; m(p = p ?? 0) { return p } }\nexport const h = (x) => x ? (x ?? 1) : (x || 2)\nexport const i = (x) => [x ?? 1].map((y) => y || 0)\nexport function j(x) { switch (x ?? 0) { case x || 1: return x && 1 } return (() => x ?? 2)() }\nexport const k = async (x) => (await x) ?? (x ? 1 : 2)\nexport const l = (x) => { for (const y of x ?? []) if (y || x) return y ?? x }\nexport const m = (o) => o?.a ?? o?.b?.() ?? (o && o.c)\n",
+            ),
+            (
+                "app/api/w/route.ts",
+                "import { h, k } from './h'\nconst on = process.env.X\nexport const GET = on ? h : k\nexport const POST = on || h\nexport const PUT = (0, h)\nexport const DELETE = on && h\nexport const PATCH = h ?? k\nexport const HEAD = on ? async () => new Response(on < 1 ? 'a' : 'b') : k\n",
+            ),
+            (
+                "server.mjs",
+                "import http from 'node:http'\nconst on = process.env.X\nhttp.createServer(on ? (q, r) => r.end('a') : (q, r) => r.end(on < 1 ? 'b' : 'c')).listen(0)\nhttp.createServer(on || ((q, r) => r.end())).listen(0)\n",
+            ),
+            (
+                "app/routes/w.tsx",
+                "const on = process.env.X\nexport const loader = on ? async () => ({ a: 1 }) : async () => ({ a: on < 1 })\nexport const action = on || (async () => null)\nexport default function () { return null }\n",
+            ),
+            (
+                "app/api/v/route.ts",
+                "import { o, a, b } from './h'\nexport const GET = a + b\nexport const POST = o?.h\nexport const PUT = o?.m()\nexport const DELETE = a < b\nexport const PATCH = o.list.filter(x => x)\nexport const HEAD = o?.[a]\n",
+            ),
+            (
+                "server.ts",
+                "import http from 'node:http'\nimport { o } from './h'\nhttp.createServer(o?.handler).listen(0)\nhttp.createServer(o?.[0]).listen(0)\nhttp.createServer(o.a?.b).listen(0)\nexport default o?.fetch\n",
+            ),
+            (
+                "src/tla.mjs",
+                "const xs = [1]\nawait 0\nfor await (const x of xs) console.log(x)\nfor await (const x of xs) l: console.log(x)\nfor await (const x of xs) ;\nfor await (const x of xs) { }\nexport async function f(ys) { eval('1'); for await (const y of ys) console.log(y)\n  for await (const y of ys) if (y) console.log(y) }\nfor await (const x of xs) if (x) console.log(x); else ;\n",
+            ),
+            (
+                "src/rc.mjs",
+                "let x = 0\nexport function r(o, a, b, f, g, C) {\n  o?.m(a < b, a + b)\n  o?.m?.(a < b)\n  o.n?.m(a + b)\n  ;(a ? f : g)(a < b, a * b)\n  ;(a || f)(a + b)\n  new (o?.C)(a < b)\n  new (a ? C : C)(a + b)\n  f(x = a, a < b)\n  o?.m(x = 1)\n  new C(x = 2, ...[a + b])\n  ;[x = 3, a < b]\n  o?.[a](a < b)\n  f?.(a)?.(a + b)\n  return (o?.m)(a - b)\n}\n",
+            ),
+            (
+                "src/rl0.mjs",
+                "let x = 0\nexport function r(o, a, f, C) {\n  f(x ||= a)\n}\n",
+            ),
+            (
+                "src/rl1.mjs",
+                "let x = 0\nexport function r(o, a, f, C) {\n  o?.m(x ??= 1, a)\n}\n",
+            ),
+            (
+                "src/rl2.mjs",
+                "let x = 0\nexport function r(o, a, f, C) {\n  o.n?.m(x &&= a)\n}\n",
+            ),
+            (
+                "src/rl3.mjs",
+                "let x = 0\nexport function r(o, a, f, C) {\n  new (o?.C)(x ||= 2)\n}\n",
+            ),
+            (
+                "src/rl4.mjs",
+                "let x = 0\nexport function r(o, a, f, C) {\n  new C(x ??= a)\n}\n",
+            ),
+            (
+                "src/rl5.mjs",
+                "let x = 0\nexport function r(o, a, f, C) {\n  ;[x ||= 1, , a]\n}\n",
+            ),
+            (
+                "src/rl6.mjs",
+                "let x = 0\nexport function r(o, a, f, C) {\n  ;(a ? f : o.g)(x ||= 3)\n}\n",
+            ),
+            (
+                "src/rl7.mjs",
+                "let x = 0\nexport function r(o, a, f, C) {\n  f?.(x ||= 4)\n}\n",
+            ),
+            (
+                "src/rl8.mjs",
+                "let x = 0\nexport function r(o, a, f, C) {\n  return [(o?.m)(x ??= 5)]\n}\n",
+            ),
+            (
+                "src/t2.mjs",
+                "export const a = (x) => x < 1\nexport const b = (x) => (x, x + 1)\nexport const c = async (x) => await x\nexport const d = (x) => ({ x })\nexport const e = (x) => x ? 1 : 2\nexport const f = (x) => x && x.y\nexport const g = (x) => x.map(y => y)\nexport const h = x => x?.m()\n",
+            ),
+            (
+                "src/t3.mjs",
+                "export function f(a) {\n  { a++ }\n  l: { a++ }\n  if (a) { } else ;\n  while (a) {}\n  for (;a;) ;\n  do ; while (a < 0)\n  if (a) ;\n  try { a++ } catch { } finally { }\n  switch (a) { case 1: { } }\n  return a\n}\n",
+            ),
+            (
+                "src/t4.mjs",
+                "export function s(a, b, c) {\n  const x = a ?? b\n  const y = (a || b) ?? (c && a)\n  const z = a < b || c\n  const w = (a ? b : c) || a\n  const v = a?.b ?? c\n  return [x, y, z, w, v]\n}\n",
+            ),
+            (
+                "src/t5.mjs",
+                "export function m(o, a, b) {\n  o[a < b] = 1\n  o?.[a + b]\n  o[a ? b : a]\n  o[a && b] += 1\n  return o[(a, b)] ?? o?.[a]?.[b < a]\n}\n",
+            ),
+            (
+                "app/api/x/route.ts",
+                "export { GET } from \"./h\\\\x\"\nexport const PUT = async () => new Response('x')\n",
+            ),
+            (
+                "app/api/y/route.ts",
+                "export { GET, POST } from \"./h\\\\y\"\nexport const PUT = async () => new Response('x')\n",
+            ),
+            (
+                "app/api/z/route.ts",
+                "import { make } from './m'\nexport const GET = make(async () => new Response('x'))\nexport const POST = (async () => new Response('y'))\nexport const PUT = make()\n",
+            ),
+            (
+                "src/t6.mjs",
+                "export async function* g(xs, f) {\n  for await (const x of xs) ;\n  for await (const x of xs) f(x)\n  for (const x of xs) yield x < 1\n  const r = (() => xs.length > 0 ? 1 : 2)()\n  return r\n}\n",
+            ),
+            (
+                "src/t7.mjs",
+                "export const o = { m: (a) => a ? 1 : 2, n() { return (a) => a || 1 } }\nexport default (a) => a < 1 ? 'x' : 'y'\n",
             ),
         ];
         let modes: [(&str, Option<bool>, Option<bool>); 3] = [

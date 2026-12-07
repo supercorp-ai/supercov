@@ -65,8 +65,6 @@
 //! - `reprint_call`, `reprint_new` and `reprint_array`: a list printed
 //!   again, joined with `,`, when an item's node is replaced rather than
 //!   wrapped.
-//! - `unrecorded(why)`: a change with no edit; the file cannot be laid out,
-//!   and runs as written, unmeasured.
 
 use crate::js_copy::Piece;
 use oxc_ast::AstKind;
@@ -259,9 +257,6 @@ pub(crate) struct Edits {
     stage: Stage,
     items: Vec<Edit>,
     pairs: u32,
-    /// Why some of the transformer's change has no edit: the copy cannot
-    /// then be laid out.
-    unrecorded: Option<&'static str>,
 }
 
 impl Edits {
@@ -270,7 +265,6 @@ impl Edits {
             stage,
             items: Vec::new(),
             pairs: 0,
-            unrecorded: None,
         }
     }
 
@@ -282,11 +276,6 @@ impl Edits {
                 rewrite(text);
             }
         }
-    }
-
-    /// The transformer changed the program in a way it records no edit for.
-    pub(crate) fn unrecorded(&mut self, why: &'static str) {
-        self.unrecorded.get_or_insert(why);
     }
 
     fn push(&mut self, at: u32, group: Group, piece: Piece) -> &mut Edit {
@@ -507,15 +496,11 @@ impl Wrappers {
 #[derive(Debug, Default)]
 pub(crate) struct EditList {
     items: Vec<Edit>,
-    unrecorded: Option<&'static str>,
 }
 
 impl EditList {
     pub(crate) fn add(&mut self, edits: Edits) {
         self.items.extend(edits.items);
-        if let Some(why) = edits.unrecorded {
-            self.unrecorded.get_or_insert(why);
-        }
     }
 
     /// Where the wrappers recorded so far end, by where they open.
@@ -666,10 +651,9 @@ impl Edits {
     /// the `...` of a spread; where the first starts and the last ends.
     fn items(&mut self, items: impl Iterator<Item = (Span, Option<Span>)>) -> Option<(u32, u32)> {
         let mut range: Option<(u32, u32)> = None;
-        for (item, spread) in items {
-            if is_supercovs(item) || spread.is_some_and(is_supercovs) {
-                self.unrecorded("a reprinted list's item of Supercov's");
-            }
+        // An item of Supercov's (the optional call's spread first among a
+        // call's arguments) is laid out by its own transformer's edits.
+        for (item, spread) in items.filter(|(item, _)| !is_supercovs(*item)) {
             if let Some((_, end)) = range {
                 self.replace(end, item.start, ",");
             }
@@ -685,11 +669,15 @@ impl Edits {
         let Some((first, last)) = self.items(call.arguments.iter().map(argument_spans)) else {
             return;
         };
-        if is_supercovs(call.callee.span()) {
-            self.unrecorded("a reprinted call's callee of Supercov's");
-        }
-        self.operand(&call.callee);
-        let callee = call.callee.span().end;
+        // A callee of Supercov's (the optional call's sequence around the
+        // author's) is parenthesized by its own transformer's edits.
+        let callee = match crate::js_instrumenter::authored_span(&call.callee) {
+            Some(authored) if is_supercovs(call.callee.span()) => authored.end,
+            _ => {
+                self.operand(&call.callee);
+                call.callee.span().end
+            }
+        };
         let open = if call.optional { "?.(" } else { "(" };
         let types = call
             .type_arguments
@@ -731,10 +719,9 @@ impl Edits {
         let Some((first, last)) = self.items(new.arguments.iter().map(argument_spans)) else {
             return;
         };
+        // Only a call's arguments take an item of Supercov's (the optional
+        // call's spread) and its callee a wrapper: a `new`'s are the author's.
         let callee = new.callee.span();
-        if is_supercovs(callee) {
-            self.unrecorded("a reprinted call's callee of Supercov's");
-        }
         self.replace(new.span.start, callee.start, "new ");
         self.operand(&new.callee);
         self.replace(callee.end, first, "(");
@@ -756,9 +743,6 @@ impl Edits {
                     None,
                 ),
             };
-            if is_supercovs(span) {
-                self.unrecorded("a reprinted list's item of Supercov's");
-            }
             let (from, text) = match previous {
                 None => (array.span.start, format!("[{}", ",".repeat(index))),
                 Some((before, end)) => (end, ",".repeat(index - before)),
@@ -882,9 +866,6 @@ pub(crate) fn lay_out(
     program: &Program<'_>,
     source: &str,
 ) -> Result<Vec<Piece>, &'static str> {
-    if let Some(why) = plan.list.unrecorded {
-        return Err(why);
-    }
     let body = &program.body;
     let mut header = Edits::new(Stage::Header);
     // The author's statements, and the blocks of Supercov's around them (a

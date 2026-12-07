@@ -133,6 +133,24 @@ pub(crate) fn print_string(value: &str) -> String {
     printed(|p| literal.print(p, Context::default()))
 }
 
+/// A module's name as the code generator prints an import's: in quotes, as
+/// a module's name cannot be a template.
+pub(crate) fn print_module(value: &str) -> String {
+    let allocator = Allocator::default();
+    let ast = oxc_ast::AstBuilder::new(&allocator);
+    let source = ast.string_literal(Span::default(), ast.str(value), None);
+    let import = ast.import_declaration(
+        Span::default(),
+        None,
+        source,
+        None,
+        oxc_ast::NONE,
+        ImportOrExportKind::Value,
+    );
+    let text = printed(|p| import.print(p, Context::default()));
+    text["import".len()..].trim_end_matches(';').to_owned()
+}
+
 /// An expression of Supercov's with none of the author's nodes in it, as
 /// the minifying code generator prints it on its own.
 pub(crate) fn print_expression(expression: &Expression<'_>) -> String {
