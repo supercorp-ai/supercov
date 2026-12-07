@@ -390,7 +390,7 @@ const SCRIPTS_OF_ENGINE_INTEGRATIONS = () =>
 
 const BROWSER_WORKER = 'a_browser_worker_bootstraps_when_playwright_is_launched_by_a_unit_test';
 const TOOLING = [
-  'scripts/**', 'tests/release/**', 'tests/runtime/**', 'tests/action/**', 'action/**', 'action.yml',
+  'scripts/**', 'tests/release/**', 'tests/runtime/**', 'tests/action/**', 'action/**', 'action.yml', 'mutants/**', 'merge/**', 'setup/**',
   'runtime/**', 'crates/*/assets/**', 'crates/*/runtime-assets/**', 'crates/*/test-assets/**', 'docs/**',
   'plugins/**', 'bin/**', 'npm/**', 'packaging/**', 'cmd/**', '*.md', 'package.json', 'package-lock.json',
 ];

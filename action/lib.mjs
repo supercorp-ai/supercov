@@ -1,7 +1,7 @@
 // What the action does that needs no runner: choosing a native package, reading it out of an npm
 // archive, and writing the comment. `main.mjs` does the rest.
 import { createHash } from 'node:crypto';
-import { gunzipSync } from 'node:zlib';
+import { deflateRawSync, gunzipSync, inflateRawSync } from 'node:zlib';
 
 /// The native package for a machine, from `npm/native-targets.json`.
 export function nativeTarget(targets, { platform, arch, libc }) {
@@ -101,7 +101,7 @@ function needItem(need, links) {
 ///
 /// `links` turns a file and a range into an address, or is absent where there is no commit to
 /// point at. `base` is the commit the change is measured from, for the command that lists the rest.
-export function comment({ title, command, version, failed, summary, patch, needs, patchError, servers = [], floors = [], links, base, limit = 20 }) {
+export function comment({ title, command, origin, version, failed, summary, patch, needs, patchError, servers = [], floors = [], links, base, limit = 20 }) {
   const lines = [marker(title), `### ${title}`, ''];
   if (failed !== undefined) {
     lines.push(`The test command ${inline(command)} failed (exit ${failed}), so there is no coverage to report for this commit.`);
@@ -123,9 +123,13 @@ export function comment({ title, command, version, failed, summary, patch, needs
     }
     for (const floor of floors) lines.push('', `**Below the floor:** ${floor}`);
   }
-  lines.push('', `<sub>Measured by <a href="${HOME}">Supercov</a> ${version} running ${inline(command)} · <a href="${HOME}">Add it to your repository</a></sub>`);
+  lines.push('', footer(version, origin ?? `running ${inline(command)}`));
   return `${lines.join('\n')}\n`;
 }
+
+/// The line under every report: what wrote it, and where to add it.
+export const footer = (version, what) =>
+  `<sub>Measured by <a href="${HOME}">Supercov</a> ${version} ${what} · <a href="${HOME}">Add it to your repository</a></sub>`;
 
 /// One run's changed lines: how many need a test and the checklist of them, then the run's totals.
 function measured(lines, { summary, patch, needs, patchError, links, base, limit }) {
@@ -189,4 +193,116 @@ export function needAnnotations(left, inRepository, limit = 30) {
 export function input(environment, name, fallback = '') {
   const value = environment[`INPUT_${name.toUpperCase()}`];
   return value === undefined || value.trim() === '' ? fallback : value.trim();
+}
+
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+function crc32(data) {
+  let c = 0xffffffff;
+  for (const byte of data) c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/// A zip archive of the entries, each `{ name, data }`, deflated: what an artifact holds.
+export function zip(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const { name, data } of entries) {
+    const path = Buffer.from(name, 'utf8');
+    const packed = deflateRawSync(data);
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(packed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(path.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(packed.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(path.length, 28);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, path, packed);
+    centrals.push(central, path);
+    offset += local.length + path.length + packed.length;
+  }
+  const directory = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
+/// The files of a zip archive, by its central directory: stored and deflated entries.
+export function unzip(archive) {
+  let end = archive.length - 22;
+  while (end >= 0 && archive.readUInt32LE(end) !== 0x06054b50) end -= 1;
+  if (end < 0) throw new Error('the artifact is no zip archive');
+  const count = archive.readUInt16LE(end + 10);
+  let at = archive.readUInt32LE(end + 16);
+  const out = [];
+  for (let n = 0; n < count; n += 1) {
+    if (archive.readUInt32LE(at) !== 0x02014b50) throw new Error('the artifact\'s zip directory is damaged');
+    const method = archive.readUInt16LE(at + 10);
+    const packedSize = archive.readUInt32LE(at + 20);
+    const nameLength = archive.readUInt16LE(at + 28);
+    const extraLength = archive.readUInt16LE(at + 30);
+    const commentLength = archive.readUInt16LE(at + 32);
+    const local = archive.readUInt32LE(at + 42);
+    const name = archive.subarray(at + 46, at + 46 + nameLength).toString('utf8');
+    const start = local + 30 + archive.readUInt16LE(local + 26) + archive.readUInt16LE(local + 28);
+    const packed = archive.subarray(start, start + packedSize);
+    if (!name.endsWith('/')) {
+      if (method !== 0 && method !== 8) throw new Error(`${name}: zip method ${method} is not read`);
+      out.push({ name, data: method === 8 ? inflateRawSync(packed) : Buffer.from(packed) });
+    }
+    at += 46 + nameLength + extraLength + commentLength;
+  }
+  return out;
+}
+
+/// The workflow run and job the artifact service knows this job by, from the runtime token's scope.
+export function backendIds(token) {
+  const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+  for (const scope of String(payload.scp ?? '').split(' ')) {
+    const [kind, workflowRunBackendId, workflowJobRunBackendId] = scope.split(':');
+    if (kind === 'Actions.Results' && workflowRunBackendId && workflowJobRunBackendId) return { workflowRunBackendId, workflowJobRunBackendId };
+  }
+  throw new Error('the runtime token names no workflow run for artifacts');
+}
+
+/// A mutation score, a fraction, as a percentage with two decimals, never rounded up; empty where
+/// no mutant ran.
+export function mutationScore(fraction) {
+  if (typeof fraction !== 'number') return '';
+  return (Math.floor(fraction * 10000) / 100).toFixed(2);
+}
+
+/// Each mutant the tests let survive, marked on its line in the pull request's diff, at most
+/// `limit` of them.
+export function mutantAnnotations(survivors, inRepository, limit = 30) {
+  return survivors.slice(0, limit).flatMap((survivor) => {
+    const at = String(survivor.place ?? '').lastIndexOf(':');
+    if (at < 0) return [];
+    const file = survivor.place.slice(0, at);
+    const line = Number(survivor.place.slice(at + 1));
+    if (!Number.isInteger(line)) return [];
+    return [`::warning file=${property(inRepository(file))},line=${line},endLine=${line},title=Mutant survived::${message(`No test fails when ${survivor.change}.`)}`];
+  });
 }

@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { annotation, changedNeeds, comment, input, marker, nativeTarget, needAnnotations, partAnnotation, percentage, ranges, unpack, verify, metricOptions } from '../../action/lib.mjs';
+import { annotation, backendIds, changedNeeds, comment, input, marker, mutantAnnotations, mutationScore, nativeTarget, needAnnotations, partAnnotation, percentage, ranges, unpack, unzip, verify, metricOptions, zip } from '../../action/lib.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`);
@@ -239,7 +239,7 @@ async function api(status = 200) {
   return { comments, calls, url: `http://127.0.0.1:${server.address().port}`, close: () => server.close() };
 }
 
-function act({ root, base, head }, url, inputs = {}) {
+function act({ root, base, head }, url, inputs = {}, entry = 'action/main.mjs') {
   const files = temporary('supercov-action-files-');
   const event = join(files, 'event.json');
   writeFileSync(event, JSON.stringify({ pull_request: { number: 7, base: { sha: base }, head: { sha: head } } }));
@@ -262,7 +262,7 @@ function act({ root, base, head }, url, inputs = {}) {
     ...inputs,
   };
   return new Promise((done) => {
-    const child = spawn(process.execPath, [join(repository, 'action/main.mjs')], { cwd: root, env: environment });
+    const child = spawn(process.execPath, [join(repository, entry)], { cwd: root, env: environment });
     let output = '';
     child.stdout.on('data', (chunk) => (output += chunk));
     child.stderr.on('data', (chunk) => (output += chunk));
@@ -318,7 +318,7 @@ test('a floor the change misses fails the step and is said in the comment', { sk
     const body = github.comments[0].body;
     assert.match(body, /\*\*Below the floor:\*\* branches 50\.00%, below 90%/);
     assert.match(body, /\*\*Below the floor:\*\* changed lines 75\.00%, below 80%/);
-    assert.match(result.output, /::error title=Coverage below the floor::changed lines 75\.00%, below 80%/);
+    assert.match(result.output, /::error title=Coverage below the floor::changed lines 75\.00%25, below 80%25/);
   } finally {
     github.close();
   }
@@ -385,4 +385,176 @@ test('a Supercov from before supercov test is not asked to find the command', { 
   } finally {
     github.close();
   }
+});
+
+test('a run passes between jobs as a zip archive, read back file for file', () => {
+  const entries = [
+    { name: 'run_0123abcd/run.json', data: Buffer.from('{"run":"run_0123abcd"}') },
+    { name: 'run_0123abcd/evidence.raw.gz', data: gzipSync(Buffer.from('evidence '.repeat(4000))) },
+    { name: 'run_0123abcd/empty', data: Buffer.alloc(0) },
+  ];
+  const archive = zip(entries);
+  assert.deepEqual(unzip(archive).map(({ name, data }) => [name, data.toString('base64')]), entries.map(({ name, data }) => [name, data.toString('base64')]));
+  assert.throws(() => unzip(Buffer.from('not a zip archive at all, nothing in it')), /no zip archive/);
+});
+
+const runtimeToken = (scope) => `e30.${Buffer.from(JSON.stringify({ scp: scope })).toString('base64url')}.signature`;
+
+test('the artifact service knows the job by the runtime token\'s scope', () => {
+  assert.deepEqual(backendIds(runtimeToken('Actions.ExampleScope Actions.Results:run-1:job-2')), { workflowRunBackendId: 'run-1', workflowJobRunBackendId: 'job-2' });
+  assert.throws(() => backendIds(runtimeToken('Actions.ExampleScope')), /names no workflow run/);
+});
+
+test('a surviving mutant is marked on its line, and a score is never rounded up', () => {
+  assert.deepEqual(mutantAnnotations([{ place: 'src/a.js:8', change: 'a === b → false' }, { place: 'nowhere' }], (file) => `web/${file}`), [
+    '::warning file=web/src/a.js,line=8,endLine=8,title=Mutant survived::No test fails when a === b → false.',
+  ]);
+  assert.equal(mutationScore(2 / 3), '66.66');
+  assert.equal(mutationScore(1), '100.00');
+  assert.equal(mutationScore(null), '');
+});
+
+/// Stands where the workflow run's artifact service and its blob storage would.
+async function artifactService() {
+  const artifacts = new Map();
+  const server = http.createServer((request, reply) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(chunk));
+    request.on('end', () => {
+      const body = Buffer.concat(chunks);
+      const url = `http://127.0.0.1:${server.address().port}`;
+      const [, kind, name] = request.url.split('/');
+      if (kind === 'blob') {
+        if (request.method === 'PUT') {
+          assert.equal(request.headers['x-ms-blob-type'], 'BlockBlob');
+          artifacts.get(decodeURIComponent(name)).data = body;
+          reply.end();
+        } else {
+          reply.end(artifacts.get(decodeURIComponent(name)).data);
+        }
+        return;
+      }
+      assert.equal(request.headers.authorization, `Bearer ${service.token}`);
+      const call = JSON.parse(body.toString('utf8'));
+      const method = request.url.split('/').at(-1);
+      reply.setHeader('content-type', 'application/json');
+      if (method === 'CreateArtifact') {
+        assert.equal(call.workflowRunBackendId, 'run-1');
+        artifacts.set(call.name, { name: call.name, job: call.workflowJobRunBackendId, id: artifacts.size + 1 });
+        reply.end(JSON.stringify({ ok: true, signedUploadUrl: `${url}/blob/${encodeURIComponent(call.name)}` }));
+      } else if (method === 'FinalizeArtifact') {
+        const artifact = artifacts.get(call.name);
+        assert.equal(Number(call.size), artifact.data.length);
+        assert.equal(call.hash, `sha256:${createHash('sha256').update(artifact.data).digest('hex')}`);
+        reply.end(JSON.stringify({ ok: true, artifactId: String(artifact.id) }));
+      } else if (method === 'ListArtifacts') {
+        reply.end(JSON.stringify({ artifacts: [...artifacts.values()].map((each) => ({ workflowRunBackendId: 'run-1', workflowJobRunBackendId: each.job, databaseId: String(each.id), name: each.name })) }));
+      } else if (method === 'GetSignedArtifactURL') {
+        reply.end(JSON.stringify({ signedUrl: `${url}/blob/${encodeURIComponent(call.name)}` }));
+      } else {
+        reply.writeHead(404);
+        reply.end('{}');
+      }
+    });
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  const service = {
+    artifacts,
+    token: runtimeToken('Actions.Results:run-1:job-1'),
+    url: `http://127.0.0.1:${server.address().port}/`,
+    close: () => server.close(),
+  };
+  return service;
+}
+
+test('the parts of a suite, each uploaded by its job, are reported as one run', { skip: !existsSync(binary) && `no binary at ${binary}` }, async () => {
+  const change = project();
+  const github = await api();
+  const service = await artifactService();
+  try {
+    const job = (inputs) => ({ ACTIONS_RUNTIME_TOKEN: service.token, ACTIONS_RESULTS_URL: service.url, ...inputs });
+    writeFileSync(join(change.root, 'web/test/total.test.js'), "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { discounted } from '../src/price.js';\n\ntest('half', () => {\n  assert.equal(discounted(10, 'half'), 5);\n});\n");
+    const first = await act(change, github.url, job({ INPUT_PART: 'one', INPUT_COMMAND: 'node --test test/price.test.js' }));
+    assert.equal(first.status, 0, first.output);
+    const second = await act(change, github.url, job({ INPUT_PART: 'two', INPUT_COMMAND: 'node --test test/total.test.js' }));
+    assert.equal(second.status, 0, second.output);
+    assert.deepEqual([...service.artifacts.keys()], ['supercov-part-one', 'supercov-part-two']);
+    // A part writes no comment; its summary is its own.
+    assert.equal(github.comments.length, 0);
+    assert.match(first.summary, /### Coverage \(one\)/);
+
+    // The merging job starts from a checkout with no run of its own.
+    rmSync(join(change.root, 'web/.supercov'), { recursive: true, force: true });
+    const merged = await act(change, github.url, job({ INPUT_COMMAND: '' }), 'merge/main.mjs');
+    assert.equal(merged.status, 0, merged.output);
+    assert.equal(github.comments.length, 1);
+    const body = github.comments[0].body;
+    assert.match(body, /merging 2 parts \(one, two\)/);
+    // Each part ran one half of the change; together they ran all of it.
+    assert.match(body, /Every changed line is tested/);
+    assert.match(merged.outputs, /^changed-lines=100\.00$/m);
+  } finally {
+    github.close();
+    service.close();
+  }
+});
+
+test('a merge with no part to merge says how to give it one', { skip: !existsSync(binary) && `no binary at ${binary}` }, async () => {
+  const change = project();
+  const github = await api();
+  const service = await artifactService();
+  try {
+    const result = await act(change, github.url, { ACTIONS_RUNTIME_TOKEN: service.token, ACTIONS_RESULTS_URL: service.url }, 'merge/main.mjs');
+    assert.equal(result.status, 2);
+    assert.match(result.output, /no part to merge: give each job of the suite the coverage action with `part`/);
+  } finally {
+    github.close();
+    service.close();
+  }
+});
+
+test('the mutants on a change are tested, and the ones no test catches are said and marked', { skip: !existsSync(binary) && `no binary at ${binary}` }, async () => {
+  const change = project();
+  const github = await api();
+  try {
+    const result = await act(change, github.url, { INPUT_TITLE: 'Mutants' }, 'mutants/main.mjs');
+    assert.equal(result.status, 0, result.output);
+    assert.equal(github.comments.length, 1);
+    const body = github.comments[0].body;
+    assert.ok(body.startsWith(marker('Mutants')));
+    assert.match(body, /### Mutants\n\n\*\*\d+ mutants\*\* on/);
+    assert.match(body, /survived/);
+    assert.match(body, /testing `node --test` with mutants/);
+    assert.match(result.output, /::warning file=web\/src\/price\.js,line=\d+,endLine=\d+,title=Mutant survived::/);
+    assert.match(result.outputs, /^survived=[1-9]\d*$/m);
+    assert.match(result.outputs, /^score=\d+\.\d\d$/m);
+
+    const gated = await act(change, github.url, { INPUT_TITLE: 'Mutants', 'INPUT_FAIL-ON': 'survived' }, 'mutants/main.mjs');
+    assert.equal(gated.status, 1, gated.output);
+    assert.match(gated.output, /::error title=Mutants the tests do not catch::/);
+    // The same comment, written over.
+    assert.equal(github.comments.length, 1);
+  } finally {
+    github.close();
+  }
+});
+
+test('a mutants input a shell would read is refused before one does', { skip: !existsSync(binary) && `no binary at ${binary}` }, async () => {
+  const change = project();
+  const github = await api();
+  try {
+    const result = await act(change, github.url, { 'INPUT_FAIL-ON': 'survived; touch x' }, 'mutants/main.mjs');
+    assert.equal(result.status, 2);
+    assert.match(result.output, /fail-on: .* is no list of verdicts/);
+  } finally {
+    github.close();
+  }
+});
+
+test('setup puts the binary on the path and says which', { skip: !existsSync(binary) && `no binary at ${binary}` }, async () => {
+  const change = project();
+  const result = await act(change, 'http://127.0.0.1:9', {}, 'setup/main.mjs');
+  assert.equal(result.status, 0, result.output);
+  assert.equal(result.path.trim(), dirname(binary));
+  assert.match(result.outputs, /^version=\d+\.\d+\.\d+$/m);
 });

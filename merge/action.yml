@@ -1,0 +1,55 @@
+name: Supercov Merge
+description: 'Report the parts of a sharded or matrix test suite as one: the coverage of every part, in one pull request comment.'
+author: Supercorp
+branding:
+  icon: git-merge
+  color: green
+inputs:
+  working-directory:
+    description: The directory the parts ran in, relative to the repository's root.
+    default: .
+  base:
+    description: The commit or branch the change is compared with. Defaults to the pull request's base; with none, only whole-run coverage is reported.
+    default: ''
+  comment:
+    description: Whether to write the comment on a pull request. The job summary is written either way.
+    default: 'true'
+  annotate:
+    description: Whether to mark changed lines no test ran in the pull request's diff.
+    default: 'true'
+  title:
+    description: The comment's heading.
+    default: Coverage
+  min-changed-lines:
+    description: Fail when less than this percentage of the changed lines is covered.
+    default: ''
+  min-lines:
+    description: Fail when line coverage of the merged run is below this percentage.
+    default: ''
+  min-branches:
+    description: Fail when branch coverage of the merged run is below this percentage.
+    default: ''
+  min-mcdc:
+    description: Fail when MC/DC of the merged run is below this percentage.
+    default: ''
+  version:
+    description: The Supercov release to run. Defaults to the one this action was published with.
+    default: ''
+  binary:
+    description: A `supercov` binary already on the runner, to use instead of downloading one.
+    default: ''
+  token:
+    description: 'The token the comment is written with. It needs `pull-requests: write`.'
+    default: ${{ github.token }}
+outputs:
+  run-id:
+    description: The merged run, for later `supercov runs <id>` queries in the same job.
+  lines:
+    description: Line coverage of the merged run, as a percentage.
+  branches:
+    description: Branch coverage of the merged run, as a percentage.
+  changed-lines:
+    description: Coverage of the changed lines, as a percentage. Empty when nothing executable changed.
+runs:
+  using: node24
+  main: main.mjs
