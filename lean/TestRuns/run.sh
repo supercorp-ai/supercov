@@ -44,7 +44,32 @@ if [ "${TESTRUNS_NATIVE:-1}" != 0 ] && (cd "$lean_dir" && lake build -q JsLean:s
   native=(--load-dynlib="$lean_dir/.lake/build/lib/libjslean_JsLean.dylib")
   [ -f "${native[0]#*=}" ] || native=(--load-dynlib="$lean_dir/.lake/build/lib/libjslean_JsLean.so")
 fi
-(cd "$lean_dir" && lake env lean "${native[@]}" --run "$work/run.lean") > "$work/lean.jsonl" 2> "$work/lean.err"
+# The run, under a memory limit (TESTRUNS_MAX_RSS_MB, resident memory of the process tree): a run
+# past it is stopped and reported, rather than taking the machine (and a CI shard's other files)
+# down with it. A run that dies without reporting (a native stack overflow) is reported too.
+(cd "$lean_dir" && exec lake env lean "${native[@]}" --run "$work/run.lean") > "$work/lean.jsonl" 2> "$work/lean.err" &
+lean_pid=$!
+max_rss_kb=$(( ${TESTRUNS_MAX_RSS_MB:-4096} * 1024 ))
+over=""
+tree_rss() {
+  ps -axo pid=,ppid=,rss= | awk -v root="$1" '
+    { parent[$1] = $2; rss[$1] = $3 }
+    END { for (p in parent) { q = p; while (q != "" && q != root && q in parent && q != 1) q = parent[q]; if (q == root) s += rss[p] } print s + 0 }'
+}
+while kill -0 "$lean_pid" 2>/dev/null; do
+  if [ "$(tree_rss "$lean_pid")" -gt "$max_rss_kb" ]; then
+    over=1
+    pkill -TERM -P "$lean_pid" 2>/dev/null; kill -TERM "$lean_pid" 2>/dev/null
+    break
+  fi
+  sleep 0.2
+done
+lean_status=0; wait "$lean_pid" || lean_status=$?
+if [ -n "$over" ]; then
+  echo "OUTSIDE memory: the run passed ${TESTRUNS_MAX_RSS_MB:-4096} MB" >> "$work/lean.jsonl"
+elif [ "$lean_status" != 0 ] && ! grep -q '^OUTSIDE\|^LEAN THREW\|^FUEL\|^{' "$work/lean.jsonl"; then
+  echo "CRASHED: $(grep -v '^deep load ms' "$work/lean.err" | grep . | tail -1 | cut -c1-200) (exit $lean_status)" >> "$work/lean.jsonl"
+fi
 t3=$(python3 -c "import time; print(int(time.time()*1000))")
 python3 "$here/where.py" "$work/gen" "$work/lean.jsonl"
 python3 "$here/compare.py" "$work/node.jsonl" "$work/lean.jsonl" "$work/refused.jsonl" \
