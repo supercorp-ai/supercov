@@ -56,6 +56,42 @@ jobs:
           path: target/measure/supercov
           retention-days: 3
 
+  # The base's and the head's binaries on real suites that run the same way
+  # each time: the instrumented copies each executed and every answer each
+  # gives, every record of the evidence among them, compared byte for byte
+  # (scripts/speed/evidence-parity.mjs).
+  evidence:
+    needs: build
+    name: Evidence ${{ matrix.project }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [js-yaml, commander, ufo]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: supercov-*
+          path: binaries
+      - run: chmod +x binaries/*/supercov
+      - name: Compare
+        env:
+          PARITY_OUTPUT: ${{ runner.temp }}/parity
+        run: node scripts/speed/evidence-parity.mjs ${{ matrix.project }} base=binaries/supercov-base/supercov new=binaries/supercov-new/supercov
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-${{ matrix.project }}
+          path: |
+            ${{ runner.temp }}/parity/answers-*.json
+            ${{ runner.temp }}/parity/logs/
+          retention-days: 7
+
   measure:
     needs: build
     name: Measure ${{ matrix.label }}
