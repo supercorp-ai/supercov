@@ -1,7 +1,7 @@
 import JsLean
 /-! WsProof's `no_origin_accepts` over the deep embedding: the same theorem about supergateway's
 `websocketOrigin.ts` (parent of 8b15183), with the translated module as data (`wsIR`, its IR
-as `TestRuns/DeepConvert.lean --lean` prints it from `Theorems/WsBase.lean`) run by the IR
+as `supercov-lean ir --lean` prints it from `Theorems/WsBase.lean`) run by the IR
 evaluator instead of the module's own Lean definitions. -/
 open JsLean JsLean.Deep
 

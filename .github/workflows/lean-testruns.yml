@@ -22,13 +22,11 @@ env:
   SHARDS: "12"
 
 jobs:
-  # Every test file's modules converted to IR once (cold, per file), then the next commit on that
-  # IR cache: what a one-file change costs when nothing is compiled.
+  # Every test file translated (with its modules' IR) at the pinned commit and at the next one:
+  # what a one-file change costs when nothing is compiled.
   ir:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    env:
-      TESTRUNS_IR_CACHE: /tmp/testruns-ir
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -58,17 +56,16 @@ jobs:
           git clone --quiet https://github.com/supercorp-ai/supergateway.git "$RUNNER_TEMP/sg"
           git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_SHA"
           cd "$RUNNER_TEMP/sg" && npm ci --no-audit --no-fund && npm run build
-      - name: Convert every test file's modules (cold)
+      - name: Translate every test file
         working-directory: lean
         run: |
           cd "$RUNNER_TEMP/sg"
           files=$(ls tests/*.test.ts | sort)
           cd "$GITHUB_WORKSPACE/lean"
           for f in $files; do
-            CONVERT_ONLY="$RUNNER_TEMP/cold.jsonl" timeout 600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
+            IR_ONLY="$RUNNER_TEMP/base.jsonl" timeout 600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
           done
-          du -sh "$TESTRUNS_IR_CACHE"
-      - name: The next commit on the warm IR cache
+      - name: The next commit
         working-directory: lean
         run: |
           git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_NEXT"
@@ -78,18 +75,18 @@ jobs:
           files=$(ls tests/*.test.ts | sort)
           cd "$GITHUB_WORKSPACE/lean"
           for f in $files; do
-            CONVERT_ONLY="$RUNNER_TEMP/warm.jsonl" timeout 600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
+            IR_ONLY="$RUNNER_TEMP/next.jsonl" timeout 600 TestRuns/run.sh "$RUNNER_TEMP/sg" "$f" > /dev/null 2>&1 || echo "failed: $f"
           done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: ir-cost
           path: |
-            ${{ runner.temp }}/cold.jsonl
-            ${{ runner.temp }}/warm.jsonl
+            ${{ runner.temp }}/base.jsonl
+            ${{ runner.temp }}/next.jsonl
             ${{ runner.temp }}/changed.txt
 
-  # Every test file run by the IR evaluator (each shard converts what it lacks first).
+  # Every test file run by the IR evaluator.
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -97,8 +94,6 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
-    env:
-      TESTRUNS_IR_CACHE: /tmp/testruns-ir
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -166,7 +161,7 @@ jobs:
           git -C "$RUNNER_TEMP/sg" checkout --quiet "$SUPERGATEWAY_SHA"
       - name: Report
         run: |
-          python3 lean/TestRuns/cost.py "$RUNNER_TEMP/cost/cold.jsonl" "$RUNNER_TEMP/cost/warm.jsonl" \
+          python3 lean/TestRuns/cost.py "$RUNNER_TEMP/cost/base.jsonl" "$RUNNER_TEMP/cost/next.jsonl" \
             "$RUNNER_TEMP/results" lean/TestRuns/data/tests-0e25afe.jsonl "$(cat "$RUNNER_TEMP/cost/changed.txt")" >> "$GITHUB_STEP_SUMMARY"
           python3 lean/TestRuns/report.py "$RUNNER_TEMP/sg" "$RUNNER_TEMP/results" "$RUNNER_TEMP/report.json" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

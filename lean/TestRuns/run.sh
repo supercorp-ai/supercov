@@ -14,53 +14,29 @@ t0=$(python3 -c "import time; print(int(time.time()*1000))")
 rootabs=$(cd "$root" && pwd -P)
 nodeflags=${NODE_FLAGS:-}
 [ -z "$nodeflags" ] && [ -d "$root/node_modules/tsx" ] && nodeflags="--import tsx"
-# CONVERT_ONLY=<file>: translate and convert to IR only, appending what it cost to <file> (no Node
+# IR_ONLY=<file>: translate (with each module's IR) only, appending what it cost to <file> (no Node
 # or Lean run).
-convert_only=${CONVERT_ONLY:-}
-[ -z "$convert_only" ] && (cd "$root" && node $nodeflags --experimental-test-module-mocks --test --test-concurrency=1 --test-reporter="$here/reporter.mjs" "$test") > "$work/node.jsonl" 2> "$work/node.err"
+ir_only=${IR_ONLY:-}
+[ -z "$ir_only" ] && (cd "$root" && node $nodeflags --experimental-test-module-mocks --test --test-concurrency=1 --test-reporter="$here/reporter.mjs" "$test") > "$work/node.jsonl" 2> "$work/node.err"
 t1=$(python3 -c "import time; print(int(time.time()*1000))")
 mkdir -p "$work/src"
 targs=()
 while IFS= read -r line; do targs+=("$line"); done < <(python3 "$here/prepare.py" "$root" "$test" "$work/src" "$lean_dir/shims")
-"$bin" translate --link --out "$work/gen" --root "$work/src" "${targs[@]}" > "$work/translate.jsonl" 2> "$work/translate.err"
+# Nothing is compiled: the translator writes each module's deep IR beside its Lean (gen/ir/), and
+# the IR evaluator, native code in JsLean, runs it.
+tt0=$(python3 -c "import time; print(int(time.time()*1000))")
+"$bin" translate --link --ir --out "$work/gen" --root "$work/src" "${targs[@]}" > "$work/translate.jsonl" 2> "$work/translate.err"
+tt1=$(python3 -c "import time; print(int(time.time()*1000))")
 grep '"ok":false\|"init":false' "$work/translate.jsonl" > "$work/refused.jsonl"
 files=$(python3 "$here/files.py" "$root")
-# Nothing is compiled: each module's Lean is converted once to the deep IR (named by its content,
-# per converter version) and run by the IR evaluator, which is native code in JsLean.
-irv=$(cat "$here/DeepConvert.lean" "$lean_dir/JsLean/Deep/IR.lean" | shasum -a 256 | cut -c1-16)
-ircache=${TESTRUNS_IR_CACHE:-$lean_dir/.lake/testruns-ir}/$irv
-mkdir -p "$ircache/src" "$work/ir"
-: > "$work/misses"
-for f in "$work/gen"/Generated/M_*.lean; do
-  h=H$(shasum -a 256 "$f" | cut -c1-24)
-  m=$(basename "$f" .lean)
-  echo "$h $m $(wc -c < "$f")" >> "$work/modules"
-  if [ ! -f "$ircache/$h.ir" ]; then cp "$f" "$ircache/src/$h.lean"; echo "$ircache/src/$h.lean" >> "$work/misses"; fi
-  ln -s "$ircache/$h.ir" "$work/ir/$m.ir"
-done
-tc0=$(python3 -c "import time; print(int(time.time()*1000))")
-# The program that links them is read from Program.lean when the run starts.
-if [ -s "$work/misses" ]; then
-  (cd "$lean_dir" && lake env lean --run TestRuns/DeepConvert.lean "$ircache" $(cat "$work/misses")) > "$work/convert.log" 2>&1
-fi
-tc1=$(python3 -c "import time; print(int(time.time()*1000))")
 sed -e "s#GLOBALS#__shims/node/globals.mjs#; s#TESTSHIM#__shims/node/test.mjs#g; s#TESTFILE#$test#; s#PROJECTROOT#$rootabs#" \
     -e "s#Program.progDispatch fuel#L.progDispatch fuel fuel#; s#Program.evaluate fuel#L.evaluate fuel fuel#g" \
     -e "s#Program.moduleIndex#L.moduleIndex#g; s#Program.callExport fuel#L.callExport fuel fuel#g" \
-    -e "s#^def main : IO Unit := do#def main : IO Unit := do\n  let l0 ← IO.monoMsNow\n  let L ← Deep.loadProgram \"$work/gen/Generated/Program.lean\" \"$work/ir\"\n  IO.eprintln s!\"deep load ms {(← IO.monoMsNow) - l0}\"#" \
+    -e "s#^def main : IO Unit := do#def main : IO Unit := do\n  let l0 ← IO.monoMsNow\n  let L ← Deep.loadProgram \"$work/gen/Generated/Program.lean\" \"$work/gen/ir\"\n  IO.eprintln s!\"deep load ms {(← IO.monoMsNow) - l0}\"#" \
     "$here/Run.lean.in" | python3 -c 'import sys; sys.stdout.write("import JsLean\n" + sys.stdin.read().replace("FILES", sys.argv[1]))' "$files" > "$work/run.lean"
 t2=$(python3 -c "import time; print(int(time.time()*1000))")
-if [ -n "$convert_only" ]; then
-  python3 - "$test" "$work/modules" "$work/misses" "$(( tc1 - tc0 ))" "$(wc -c < "$work/gen/Generated/Program.lean")" >> "$convert_only" <<'PY'
-import json, sys
-test, modules, misses, convert_ms, program_bytes = sys.argv[1:]
-miss = set(l.strip().rsplit('/', 1)[-1][:-5] for l in open(misses) if l.strip())
-mods = [dict(zip(['hash', 'name', 'bytes'], l.split())) for l in open(modules)]
-for m in mods:
-  m['bytes'] = int(m['bytes']); m['converted'] = m['hash'] in miss
-print(json.dumps({'file': test, 'convert_ms': int(convert_ms), 'program_bytes': int(program_bytes),
-                'converted': sum(m['converted'] for m in mods), 'modules': mods}))
-PY
+if [ -n "$ir_only" ]; then
+  python3 "$here/ir_cost.py" "$test" "$work/gen/Generated" "$work/translate.jsonl" "$(( tt1 - tt0 ))" >> "$ir_only"
   exit 0
 fi
 native=()

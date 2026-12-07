@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The differential checks of run.sh through the deep embedding: each case is translated as a
-# linked program, converted to IR (TestRuns/DeepConvert.lean) and run by the IR evaluator
+# linked program with each module's IR (`translate --ir`) and run by the IR evaluator
 # (Tests/DeepLinked.lean); its log must equal Node's.
 # Usage (from lean/): Tests/deep.sh [case…]   Needs target/debug/supercov-lean and a built JsLean.
 set -u
@@ -25,12 +25,12 @@ for c in "${cases[@]}"; do
   first=$(head -1 "$main")
   if [[ $first == "// expect: "* ]]; then want=${first#// expect: }
   else want=$(node "$here/node-run.mjs" "$main" 2>&1); fi
-  "$bin" translate --link --out "$work/$stem" --root "$root" "${files[@]}" > "$work/$stem.jsonl"
+  "$bin" translate --link --ir --out "$work/$stem" --root "$root" "${files[@]}" > "$work/$stem.jsonl" 2> "$work/$stem.err"
   if [[ $first != "// expect: "* ]] && grep -q '"ok":false\|"init":false' "$work/$stem.jsonl"; then
     echo "FAIL $name: not translated: $(grep '"ok":false\|"init":false' "$work/$stem.jsonl" | head -3)"; fail=$((fail+1)); continue
   fi
-  if ! (cd "$lean_dir" && lake env lean --run TestRuns/DeepConvert.lean "$work/$stem/ir" "$work/$stem"/Generated/M_*.lean) > "$work/$stem.conv" 2>&1; then
-    echo "FAIL $name: not converted: $(head -3 "$work/$stem.conv")"; fail=$((fail+1)); continue
+  if grep -q "no IR" "$work/$stem.err"; then
+    echo "FAIL $name: no IR: $(grep "no IR" "$work/$stem.err" | head -3)"; fail=$((fail+1)); continue
   fi
   got=$(cd "$lean_dir" && lake env lean "${native[@]}" --run Tests/DeepLinked.lean "$work/$stem/Generated/Program.lean" "$work/$stem/ir" "$entry" 2>&1 | tail -1)
   if [ "$got" == "$want" ]; then pass=$((pass+1)); echo "ok   $name"

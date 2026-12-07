@@ -6,6 +6,8 @@
 //! only maps syntax to library calls, deterministically, in one pass. A construct it does not map
 //! refuses the function it is in (with the reason), never the whole module.
 
+pub mod deep_ir;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
