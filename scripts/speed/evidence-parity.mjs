@@ -16,10 +16,12 @@ import { join, relative, resolve } from 'node:path';
 
 const projects = {
   // node:test.
+  // Its tests import the built `dist/`, which git ignores: the build runs in
+  // the measured command, as the project's own `npm test` runs it.
   'js-yaml': {
     repo: 'https://github.com/nodeca/js-yaml', ref: '5.5.1',
-    setup: 'npm ci --no-audit --no-fund && npm run build',
-    test: "node --test 'test/core/**/*.test.mjs'",
+    setup: 'npm ci --no-audit --no-fund',
+    test: "sh -c \"npm run build && node --test 'test/core/**/*.test.mjs'\"",
   },
   commander: {
     repo: 'https://github.com/tj/commander.js', ref: 'v15.1.0',
