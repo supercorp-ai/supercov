@@ -5010,12 +5010,14 @@ fn the_html_report_says_what_it_could_not_embed() {
 
 /// The data a report page renders from: gzip-compressed JSON, base64-encoded
 /// into its `report-data` script.
-/// Whether a fault announced firing at `place` (`file.rs:line`); any place
-/// when `place` is empty.
+/// Whether a fault announced firing at `place`: a named site, or the path
+/// a call through an unnamed helper failed at (`.../frontend-evidence:
+/// injected fault at fs`); any place when `place` is empty.
 fn fired_at(stderr: &str, place: &str) -> bool {
-    stderr
-        .lines()
-        .any(|line| line.contains("test fault at") && line.contains(place))
+    stderr.lines().any(|line| {
+        (line.contains("test fault at") || line.contains(": injected fault at"))
+            && line.contains(place)
+    })
 }
 
 fn report_data(html: &str) -> serde_json::Value {
@@ -17481,7 +17483,7 @@ fn a_javascript_run_whose_own_step_fails_says_so() {
             "fs.file_type@1",
             "fs.symlink_metadata@9",
             "fs.canonicalize@2",
-            "fs.create_dir_all@13",
+            "fs.create_dir_all@14 => /.supercov/frontend-evidence:",
             "fs.rename@5",
             "fs.open@8",
             "fs.open@9",

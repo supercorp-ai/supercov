@@ -2558,15 +2558,37 @@ mod tests {
     /// a source or test path that is not the project's.
     #[test]
     fn preparing_and_reloading_the_frontend_refuse_each_step_that_fails() {
-        // The directories made, each failing at its own path: the generated
-        // directory, the authored copies, the copies' layout, the evidence,
-        // the cache.
+        // Each step failing at its own path, so a step added before it moves
+        // the count and fails here instead of failing another step unseen.
         for (fault, path) in [
+            // The directories made: the generated directory, the authored
+            // copies, the copies' layout, the evidence, the cache.
             ("fs.create_dir_all@1", ".supercov/node_modules:"),
             ("fs.create_dir_all@2", ".authored/src:"),
             ("fs.create_dir_all@3", ".layout/src:"),
             ("fs.create_dir_all@5", ".supercov/frontend-evidence:"),
             ("fs.create_dir_all@6", ".supercov/frontend-cache-artifacts:"),
+            // A file restored from the cache: written, the old one removed.
+            ("fs.write@1", "-restore-"),
+            ("fs.write@3", "-restore-"),
+            ("fs.remove_file@1", "frontend-evidence/mutants.json:"),
+            // Read for the cache: its marker, the manifest, an authored copy,
+            // the runtime, a source.
+            ("fs.read@1", "frontend-evidence/mutants.json:"),
+            ("fs.read@2", "frontend-evidence/statement-exclusions.json:"),
+            ("fs.read@3", "instrumentation-complete:"),
+            ("fs.read@5", ".authored/src/example.mjs:"),
+            ("fs.read@40", "node_modules/strongJestHost.mjs:"),
+            // Read back to adapt: Playwright's runtime, the loader, a source.
+            ("fs.read_to_string@1", "node_modules/playwright.mjs:"),
+            ("fs.read_to_string@2", "node_modules/resolve-loader.mjs:"),
+            ("fs.read_to_string@4", "/src/example.mjs:"),
+            // Written atomically: made, written, renamed into place.
+            ("fs.open_with@1", "-write-"),
+            ("fs.write_all@1", "-write-"),
+            ("fs.rename@1", "node_modules/package.json:"),
+            ("fs.rename@35", "node_modules/strongVitestHost.mjs:"),
+            ("fs.rename@36", "node_modules/tap.mjs:"),
         ] {
             let (source_root, workspace, project) = frontend_fixture();
             let prepared = crate::fault::during(fault, || prepare_and_reload(&workspace, &project));
@@ -2576,27 +2598,6 @@ mod tests {
             let _ = fs::remove_dir_all(workspace);
         }
         for fault in [
-            // A file restored from the cache: written, the old one removed.
-            "fs.write@1",
-            "fs.write@3",
-            "fs.remove_file@1",
-            // Read for the cache: its marker, the manifest, an authored copy,
-            // the runtime, a source.
-            "fs.read@1",
-            "fs.read@2",
-            "fs.read@3",
-            "fs.read@5",
-            "fs.read@40",
-            // Read back to adapt: Playwright's runtime, the loader, a source.
-            "fs.read_to_string@1",
-            "fs.read_to_string@2",
-            "fs.read_to_string@4",
-            // Written atomically: made, written, renamed into place.
-            "fs.open_with@1",
-            "fs.write_all@1",
-            "fs.rename@1",
-            "fs.rename@35",
-            "fs.rename@36",
             // A path the project does not hold: an authored copy's, a
             // source's, a test file's.
             "javascript-source-path#javascript-frontend.write-authored",
