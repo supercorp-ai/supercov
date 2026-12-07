@@ -62,6 +62,8 @@ export class IncomingMessage extends Readable {
 }
 
 // A response's wire: where its head and body go (the client side), set by the server.
+const IN_FLIGHT_LIMIT = 8 * 1024 * 1024
+
 export class ServerResponse extends Writable {
   constructor(req) {
     super()
@@ -166,7 +168,17 @@ export class ServerResponse extends Writable {
     const bytes = typeof chunk === 'string' ? Buffer.from(chunk, encoding) : chunk
     if (!this.headersSent) this._sendHead(false, 0)
     const wire = this._wire
-    if (bytes.length > 0) io(() => wire.data(bytes))
+    if (bytes.length > 0) {
+      // how much a response can write before the connection pushes back depends on the OS's
+      // socket buffers: past 8 MiB written and not yet delivered (a loop writing until `write`
+      // returns false) is outside
+      this._inFlight = (this._inFlight ?? 0) + bytes.length
+      if (this._inFlight > IN_FLIGHT_LIMIT) outside('an HTTP response written past 8 MiB without yielding (backpressure from OS socket buffers)')
+      io(() => {
+        this._inFlight -= bytes.length
+        wire.data(bytes)
+      })
+    }
     callback()
   }
   write(chunk, encoding, callback) {
@@ -385,12 +397,15 @@ export class ClientRequest extends Writable {
         this.emit('close')
       },
       abort: (error) => {
-        const e = error === undefined || error === null ? Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) : error
+        const reset = (message) => Object.assign(new Error(message), { code: 'ECONNRESET' })
         if (res !== null) {
+          // a response cut off after its head: 'aborted', and an ECONNRESET 'aborted' error that
+          // Node emits only to a response with 'error' listeners (IncomingMessage's onError)
           res.aborted = true
           res.emit('aborted')
-          res.destroy(e)
-        } else this.emit('error', e)
+          const e = error === undefined || error === null ? reset('aborted') : error
+          res.destroy(res.listenerCount('error') > 0 ? e : undefined)
+        } else this.emit('error', error === undefined || error === null ? reset('socket hang up') : error)
         this.emit('close')
       },
       refused: (error) => {

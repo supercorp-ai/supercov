@@ -1,9 +1,11 @@
 import { TextDecoder } from './text_decoder.mjs'
+import { outside } from 'lean:prim'
 
-// The web streams. `ReadableStream` (default streams, one reader at a time, a high-water mark of
-// one chunk) follows the WHATWG Streams algorithms: the source's `start` runs in the constructor,
-// `pull` runs once start settles and again whenever the queue is below one chunk, `cancel` empties
-// it. `WritableStream`, `TransformStream`, `TextDecoderStream` and piping are below.
+// The web streams. `ReadableStream` (default streams, one reader at a time, the strategy's
+// high-water mark in chunks, 1 by default) follows the WHATWG Streams algorithms: the source's
+// `start` runs in the constructor, `pull` runs once start settles and again whenever the queue is
+// below the mark or a read is waiting, `cancel` empties it. `WritableStream`, `TransformStream`,
+// `TextDecoderStream` and piping are below.
 
 function settle() {
   let resolve, reject
@@ -22,7 +24,7 @@ class ReadableStreamDefaultController {
     const s = this._stream
     if (s._state === 'errored') return null
     if (s._state === 'closed') return 0
-    return 1 - s._queue.length
+    return s._hwm - s._queue.length
   }
   enqueue(chunk) {
     const s = this._stream
@@ -110,6 +112,12 @@ export class ReadableStream {
     this._pullAgain = false
     this._disturbed = false
     this._reader = null
+    // the queuing strategy: a high-water mark counted in chunks (1 unless given; 0 pulls only
+    // for a pending read); chunk sizes (`size`) are outside
+    const hwm = strategy === undefined || strategy === null ? undefined : strategy.highWaterMark
+    if (strategy !== undefined && strategy !== null && strategy.size !== undefined) outside('a ReadableStream strategy with a size function')
+    if (hwm !== undefined && !(typeof hwm === 'number' && hwm >= 0)) outside('a ReadableStream high-water mark that is not a non-negative number')
+    this._hwm = hwm === undefined ? 1 : hwm
     this._controller = new ReadableStreamDefaultController(this)
     const started = src.start !== undefined ? src.start.call(src, this._controller) : undefined
     Promise.resolve(started).then(
@@ -167,7 +175,7 @@ export class ReadableStream {
   _shouldPull() {
     if (!this._started || this._closeRequested || this._state !== 'readable') return false
     if (this._reader !== null && this._reader._requests.length > 0) return true
-    return 1 - this._queue.length > 0
+    return this._hwm - this._queue.length > 0
   }
   _pullIfNeeded() {
     if (this._source.pull === undefined || !this._shouldPull()) return

@@ -141,3 +141,19 @@ test('for await over a ReadableStream and a response body', async () => {
   }
   assert.equal(cancelled, 'none')
 })
+
+test('a high-water mark of 0 pulls only for a read; 2 pulls two ahead', async () => {
+  const log = []
+  let n = 0
+  const lazy = new ReadableStream({ pull: (c) => (log.push(`pull ${n}`), c.enqueue(n++)) }, { highWaterMark: 0 })
+  await new Promise((r) => setTimeout(r, 5))
+  log.push('read')
+  const reader = lazy.getReader()
+  log.push((await reader.read()).value)
+  await new Promise((r) => setTimeout(r, 5))
+  let m = 0
+  const eager = new ReadableStream({ pull: (c) => (log.push(`eager ${m}`), c.enqueue(m++)) }, { highWaterMark: 2 })
+  await new Promise((r) => setTimeout(r, 5))
+  log.push(eager.locked)
+  assert.deepEqual(log, ['read', 'pull 0', 0, 'eager 0', 'eager 1', false])
+})

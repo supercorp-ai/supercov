@@ -57,7 +57,18 @@ export class Readable extends EventEmitter {
     if (chunk === null) {
       this._rended = true
     } else {
-      this._rbuf.push(this._objectMode ? chunk : toChunk(chunk, encoding))
+      const c = this._objectMode ? chunk : toChunk(chunk, encoding)
+      // Node's addChunk: a flowing stream with nothing buffered hands a chunk pushed from
+      // outside `_read` to its 'data' listeners at once
+      if (this.readableFlowing === true && this._rbuf.length === 0 && !this._inRead && !this.destroyed && !this._rended && this.listenerCount('data') > 0) {
+        if (this._objectMode) this.emit('data', c)
+        else {
+          const text = this._decode(c)
+          if (typeof text !== 'string' || text.length > 0) this.emit('data', text)
+        }
+        return true
+      }
+      this._rbuf.push(c)
     }
     this._schedule()
     return true
@@ -102,7 +113,14 @@ export class Readable extends EventEmitter {
         }
       })
     }
-    if (this.readableFlowing === true && !this._rended && this._readImpl !== undefined) this._readImpl.call(this, 16384)
+    if (this.readableFlowing === true && !this._rended && this._readImpl !== undefined) {
+      this._inRead = true
+      try {
+        this._readImpl.call(this, 16384)
+      } finally {
+        this._inRead = false
+      }
+    }
   }
   on(name, listener) {
     super.on(name, listener)
@@ -215,6 +233,8 @@ export class Readable extends EventEmitter {
   destroy(error) {
     if (this.destroyed) return this
     this.destroyed = true
+    // a Duplex's buffered writes fail
+    dropBuffered(this)
     const finish = () => {
       if (error) this.emit('error', error)
       this.emit('close')
@@ -225,40 +245,173 @@ export class Readable extends EventEmitter {
   }
 }
 
+// The writable side, as Node's Writable keeps it: one `_write` at a time, later chunks buffered
+// until it calls back; `writableLength` counts what is buffered or being written, `write`
+// returns whether that is under the high-water mark once the write has started, and 'drain'
+// follows once a full buffer empties. `end` finishes once every buffered chunk is written. Corking is not modelled (a
+// corked write goes straight on), nor `_writev`.
+function initWritable(stream, options) {
+  const o = options === undefined || options === null ? {} : options
+  stream._writeImpl = o.write !== undefined ? o.write : undefined
+  stream._finalImpl = o.final !== undefined ? o.final : undefined
+  stream._wObjectMode = o.objectMode === true || o.writableObjectMode === true
+  const hwm = o.writableHighWaterMark !== undefined ? o.writableHighWaterMark : o.highWaterMark
+  stream.writableHighWaterMark = hwm !== undefined ? hwm : stream._wObjectMode ? 16 : 16384
+  stream.writable = true
+  stream.writableEnded = false
+  stream.writableFinished = false
+  stream.writableLength = 0
+  stream._wbuf = []
+  stream._writing = false
+  stream._needDrain = false
+  stream._afterTick = null
+  stream._endCb = undefined
+  stream._finalCalled = false
+}
+
+function destroyedError() {
+  const error = new Error('Cannot call write after a stream was destroyed')
+  error.code = 'ERR_STREAM_DESTROYED'
+  return error
+}
+
+function writeChunk(stream, chunk, encoding, callback) {
+  const cb = typeof encoding === 'function' ? encoding : callback
+  const enc = typeof encoding === 'string' ? encoding : 'utf8'
+  if (stream.writableEnded) {
+    const error = new Error('write after end')
+    error.code = 'ERR_STREAM_WRITE_AFTER_END'
+    tickLater(() => {
+      if (cb) cb(error)
+      stream.emit('error', error)
+    })
+    return false
+  }
+  if (stream.destroyed) {
+    const error = destroyedError()
+    if (cb) tickLater(() => cb(error))
+    return false
+  }
+  const data = stream._wObjectMode ? chunk : toChunk(chunk, enc)
+  const len = stream._wObjectMode ? 1 : data.length
+  stream.writableLength += len
+  if (stream._writing) stream._wbuf.push([data, enc, cb, len])
+  else doWrite(stream, data, enc, cb, len)
+  // measured after the write starts, as Node 24 does: a chunk over the mark that is written
+  // synchronously leaves nothing buffered, so `write` returns true
+  const ret = stream.writableLength < stream.writableHighWaterMark
+  if (!ret) stream._needDrain = true
+  return ret && !stream.destroyed
+}
+
+function doWrite(stream, data, enc, cb, len) {
+  stream._writing = true
+  let sync = true
+  let called = false
+  stream._write(data, enc, (error) => {
+    if (called) return
+    called = true
+    stream._writing = false
+    stream.writableLength -= len
+    if (error) {
+      const fail = () => {
+        if (cb) cb(error)
+        stream.destroy(error)
+      }
+      if (sync) tickLater(fail)
+      else fail()
+      return
+    }
+    if (stream._wbuf.length > 0 && !stream.destroyed) {
+      const [d, e, c, l] = stream._wbuf.shift()
+      doWrite(stream, d, e, c, l)
+    }
+    if (sync) {
+      // writes that complete synchronously with the same callback share one later tick
+      const info = stream._afterTick
+      if (info !== null && info.cb === cb) info.count++
+      else {
+        const next = { cb, count: 1 }
+        stream._afterTick = next
+        tickLater(() => {
+          if (stream._afterTick === next) stream._afterTick = null
+          afterWrite(stream, next.cb, next.count)
+        })
+      }
+    } else afterWrite(stream, cb, 1)
+  })
+  sync = false
+}
+
+function afterWrite(stream, cb, count) {
+  if (!stream.writableEnded && !stream.destroyed && stream.writableLength === 0 && stream._needDrain) {
+    stream._needDrain = false
+    stream.emit('drain')
+  }
+  for (let i = 0; i < count; i++) if (cb) cb(null)
+  finishMaybe(stream)
+}
+
+function endWritable(stream, chunk, encoding, callback) {
+  const cb = typeof chunk === 'function' ? chunk : typeof encoding === 'function' ? encoding : callback
+  // Node writes the last chunk internally: an instance's patched `write` does not see it.
+  if (chunk !== undefined && chunk !== null && typeof chunk !== 'function')
+    writeChunk(stream, chunk, typeof encoding === 'string' ? encoding : undefined)
+  if (stream.writableEnded) {
+    if (cb) tickLater(cb)
+    return stream
+  }
+  stream.writableEnded = true
+  stream.writable = false
+  stream._endCb = cb
+  finishMaybe(stream)
+  return stream
+}
+
+// Once ended with nothing buffered or being written: `_final`, then 'finish' and 'close'.
+function finishMaybe(stream) {
+  if (!stream.writableEnded || stream._finalCalled || stream._writing || stream._wbuf.length > 0 || stream.destroyed) return
+  stream._finalCalled = true
+  const cb = stream._endCb
+  const done = () => {
+    stream.writableFinished = true
+    stream.emit('finish')
+    if (cb) cb()
+    tickLater(() => {
+      if (!stream.destroyed) {
+        stream.destroyed = true
+        stream.emit('close')
+      }
+    })
+  }
+  if (stream._finalImpl !== undefined) stream._finalImpl.call(stream, () => tickLater(done))
+  else tickLater(done)
+}
+
+// A destroyed stream's buffered writes are dropped; their callbacks are never called (Node 24
+// calls them only on an error), and a write after it fails with ERR_STREAM_DESTROYED.
+function dropBuffered(stream) {
+  const buffered = stream._wbuf
+  if (buffered === undefined || buffered.length === 0) return
+  stream._wbuf = []
+  for (const [, , , len] of buffered) stream.writableLength -= len
+}
+
 export class Writable extends EventEmitter {
   constructor(options) {
     super()
-    this._writeImpl = options !== undefined && options.write !== undefined ? options.write : undefined
-    this._finalImpl = options !== undefined && options.final !== undefined ? options.final : undefined
-    this.writable = true
-    this.writableEnded = false
-    this.writableFinished = false
+    initWritable(this, options)
     this.destroyed = false
-    this.writableLength = 0
-    this.writableNeedDrain = false
-    this.writableHighWaterMark = 16384
+  }
+  get writableNeedDrain() {
+    return !this.destroyed && !this.writableEnded && this._needDrain === true
   }
   _write(chunk, encoding, callback) {
     if (this._writeImpl !== undefined) this._writeImpl.call(this, chunk, encoding, callback)
     else callback()
   }
   write(chunk, encoding, callback) {
-    const cb = typeof encoding === 'function' ? encoding : callback
-    const enc = typeof encoding === 'string' ? encoding : 'utf8'
-    if (this.writableEnded) {
-      const error = new Error('write after end')
-      error.code = 'ERR_STREAM_WRITE_AFTER_END'
-      tickLater(() => {
-        if (cb) cb(error)
-        this.emit('error', error)
-      })
-      return false
-    }
-    this._write(toChunk(chunk, enc), enc, (error) => {
-      if (cb) cb(error === undefined ? null : error)
-      if (error) this.emit('error', error)
-    })
-    return true
+    return writeChunk(this, chunk, encoding, callback)
   }
   cork() {}
   uncork() {}
@@ -266,35 +419,13 @@ export class Writable extends EventEmitter {
     return this
   }
   end(chunk, encoding, callback) {
-    const cb = typeof chunk === 'function' ? chunk : typeof encoding === 'function' ? encoding : callback
-    // Node writes the last chunk internally: an instance's patched `write` does not see it.
-    if (chunk !== undefined && chunk !== null && typeof chunk !== 'function')
-      Writable.prototype.write.call(this, chunk, typeof encoding === 'string' ? encoding : undefined)
-    if (this.writableEnded) {
-      if (cb) tickLater(cb)
-      return this
-    }
-    this.writableEnded = true
-    this.writable = false
-    const done = () => {
-      this.writableFinished = true
-      this.emit('finish')
-      if (cb) cb()
-      tickLater(() => {
-        if (!this.destroyed) {
-          this.destroyed = true
-          this.emit('close')
-        }
-      })
-    }
-    if (this._finalImpl !== undefined) this._finalImpl.call(this, () => tickLater(done))
-    else tickLater(done)
-    return this
+    return endWritable(this, chunk, encoding, callback)
   }
   destroy(error) {
     if (this.destroyed) return this
     this.destroyed = true
     this.writable = false
+    dropBuffered(this)
     tickLater(() => {
       if (error) this.emit('error', error)
       this.emit('close')
@@ -306,24 +437,20 @@ export class Writable extends EventEmitter {
 export class Duplex extends Readable {
   constructor(options) {
     super(options)
-    this._writeImpl = options !== undefined && options.write !== undefined ? options.write : undefined
-    this._finalImpl = options !== undefined && options.final !== undefined ? options.final : undefined
-    this.writable = true
-    this.writableEnded = false
-    this.writableFinished = false
-    this.writableLength = 0
-    this.writableNeedDrain = false
-    this.writableHighWaterMark = 16384
+    initWritable(this, options)
+  }
+  get writableNeedDrain() {
+    return !this.destroyed && !this.writableEnded && this._needDrain === true
   }
   _write(chunk, encoding, callback) {
     if (this._writeImpl !== undefined) this._writeImpl.call(this, chunk, encoding, callback)
     else callback()
   }
   write(chunk, encoding, callback) {
-    return Writable.prototype.write.call(this, chunk, encoding, callback)
+    return writeChunk(this, chunk, encoding, callback)
   }
   end(chunk, encoding, callback) {
-    return Writable.prototype.end.call(this, chunk, encoding, callback)
+    return endWritable(this, chunk, encoding, callback)
   }
   cork() {}
   uncork() {}
@@ -349,15 +476,24 @@ export class Transform extends Duplex {
     })
   }
   end(chunk, encoding, callback) {
-    const r = Writable.prototype.end.call(this, chunk, encoding, callback)
-    const finish = () => this.push(null)
-    if (this._flushImpl !== undefined)
-      this._flushImpl.call(this, (error, data) => {
-        if (data !== undefined && data !== null) this.push(data)
-        finish()
-      })
-    else finish()
-    return r
+    if (!this._flushWired) {
+      this._flushWired = true
+      const own = this._finalImpl
+      this._finalImpl = (cb) => {
+        const finish = () => {
+          this.push(null)
+          if (own !== undefined) own.call(this, cb)
+          else cb()
+        }
+        if (this._flushImpl !== undefined)
+          this._flushImpl.call(this, (error, data) => {
+            if (data !== undefined && data !== null) this.push(data)
+            finish()
+          })
+        else finish()
+      }
+    }
+    return endWritable(this, chunk, encoding, callback)
   }
 }
 
