@@ -15,6 +15,7 @@ import {
   hold,
   release,
   exitWhenIdle,
+  endInstance,
 } from 'lean:prim'
 import { Process } from './globals.mjs'
 
@@ -146,7 +147,8 @@ function nodeScript(file, args, cwd) {
   if (base !== 'node' && file !== process.execPath) return undefined
   let i = 0
   while (i < args.length && args[i].startsWith('-')) {
-    if (['-e', '--eval', '-p', '--print'].includes(args[i])) return undefined
+    if (['-e', '--eval'].includes(args[i])) return evalScript(args[i + 1], args.slice(i + 2))
+    if (['-p', '--print'].includes(args[i])) return undefined
     i += ['-r', '--require', '--import', '--loader'].includes(args[i]) ? 2 : 1
   }
   if (i >= args.length) return undefined
@@ -159,6 +161,21 @@ function nodeScript(file, args, cwd) {
   if (rel.startsWith('dist/') && rel.endsWith('.js')) candidates.push('src/' + rel.slice(5, -3) + '.ts')
   const path = candidates.find((p) => spawnProgram(p))
   return path === undefined ? undefined : { path, argv: ['node', abs, ...args.slice(i + 1)] }
+}
+
+// The key of a `node -e` script's module (TestRuns/prepare.py's `eval_key`).
+function evalKey(code) {
+  let h = 0
+  for (let i = 0; i < code.length; i++) h = (h * 31 + code.charCodeAt(i)) % 4294967296
+  return h
+}
+
+// `node -e <code> [args]`: the module the test run made of a literal script (an ES module, where
+// Node runs the code as a CommonJS script), with `process.argv` the node binary and the args.
+function evalScript(code, args) {
+  if (typeof code !== 'string') return undefined
+  const path = `__eval__/e${evalKey(code)}.mjs`
+  return spawnProgram(path) ? { path, argv: ['node', ...args] } : undefined
 }
 
 // A shell line's words: blanks split them, single and double quotes group them. `undefined` for
@@ -214,6 +231,7 @@ function programInstance(script) {
     }
     side.process = new Process(side)
     const inst = spawnProgram(script.path, side.process)
+    side.inst = inst
     // a program with nothing left to do exits, as Node's process does when its loop is empty
     exitWhenIdle(inst, () => {
       if (!side.parent._done) side.process.exit()
@@ -271,6 +289,7 @@ class ChildSide {
     this.pid = parent.pid
     this.onSignal = null
     this.process = null
+    this.inst = undefined
   }
   exit(code) {
     this.parent._exited(code, null)
@@ -343,6 +362,8 @@ export class ChildProcess extends EventEmitter {
     this._done = true
     release(this._parentHold)
     table.delete(this.pid)
+    // a program instance's process is gone: its timers never fire
+    if (this._side !== null && this._side.inst !== undefined) endInstance(this._side.inst)
     // the process is gone: its servers stop listening
     const proc = this._side === null ? null : this._side.process
     if (proc !== null && proc !== undefined) for (const server of [...proc._servers]) server.close()

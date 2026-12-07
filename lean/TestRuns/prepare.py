@@ -287,12 +287,38 @@ def rewrite(f, src):
     return IMPORT.sub(imp, MOCK_URL.sub(url, src))
 
 
+# `node -e <script>` with a literal script: the script as a module of its own
+# (`__eval__/e<hash>.mjs`), which a spawned `node -e` runs as a fresh instance of the program. The
+# hash is the child_process shim's `evalKey`: h = (31 h + unit) mod 2^32 over UTF-16 code units.
+EVAL = re.compile(r"""['"](?:-e|--eval)['"]\s*,\s*(?:'([^'\\\n]*)'|"([^"\\\n]*)"|`([^`\\$]*)`)""")
+
+
+def eval_key(s):
+    h = 0
+    b = s.encode('utf-16-le')
+    for i in range(0, len(b), 2):
+        h = (h * 31 + int.from_bytes(b[i:i + 2], 'little')) % 4294967296
+    return h
+
+
+eval_files = {}
+for f in sorted(seen):
+    if 'node_modules/' in f:
+        continue
+    for m in EVAL.finditer(open(os.path.join(root, f)).read()):
+        code = next(g for g in m.groups() if g is not None)
+        eval_files[f'__eval__/e{eval_key(code)}.mjs'] = code
+
 files = []
 for f in sorted(seen):
     dst = os.path.join(work, f)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     src = substitute(f, open(os.path.join(root, f)).read())
     open(dst, 'w').write(rewrite(f, src) if mocked_files else src)
+    files.append(f)
+for f, code in sorted(eval_files.items()):
+    os.makedirs(os.path.join(work, '__eval__'), exist_ok=True)
+    open(os.path.join(work, f), 'w').write(code + '\n')
     files.append(f)
 shim_files = []
 for dirpath, _, names in os.walk(shims):

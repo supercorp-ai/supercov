@@ -442,6 +442,15 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     let i := (← toNum a0).toUInt64.toNat
     modify fun h => { h with exiters := h.exiters.push (i, arg args 1) }
     return .undef
+  -- spawned instance `a0` has exited (a signal, `process.exit`): its timers never fire, its
+  -- handles and suspended awaits no longer keep anything running
+  | "lean:prim#endInstance" => some do
+    let i := (← toNum a0).toUInt64.toNat
+    if i == 0 then unsup "ending the test process"
+    modify fun h => { h with
+      timers := h.timers.filter (·.inst != i), held := h.held.filter (· != i),
+      waiting := h.waiting.filter (· != i), exiters := h.exiters.filter (·.1 != i) }
+    return .undef
   | "lean:prim#release" => some do
     let i := (← toNum a0).toUInt64.toNat
     modify fun h => { h with held := h.held.erase i }
@@ -751,7 +760,14 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
         throwTypeError s!"Method {(name.drop 7).toString.replace ".call" ""} called on incompatible receiver"
     if name.startsWith "global:" then
       if let some (g, recv) ← definedGlobal? (name.drop 7).toString then
-        return ← callVal d g (if this matches .undef then recv else this) args
+        let recv := if this matches .undef then recv else this
+        -- An array method of a global's array (`process.argv.slice(2)`)
+        if let .ext m := g then
+          if m.startsWith "global:Array.prototype." && !((m.drop 23).toString.contains '.') then
+            if let .ref a := recv then
+              if (← load a).kind matches .array then
+                return ← callMethod d recv (m.drop 23).toString args
+        return ← callVal d g recv args
     if name == "global:String" && args.size > 0 then return .str (← toStrP args[0]!)
     -- `Array(n)` called is `new Array(n)`.
     if name == "global:Array" then return ← newBuiltin "Array" args
