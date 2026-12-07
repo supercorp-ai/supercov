@@ -42,8 +42,12 @@ for rel in sorted(t for t in tracked if t and t != 'package.json' and not t.star
             entries.append(f'({lean_str(p)}, {lean_str(open(p, encoding="utf-8").read())})')
         except UnicodeDecodeError:
             pass
-# The project root's directory listing (yargs finds package.json by walking up with escalade).
+# The project root's directory listing (yargs finds package.json by walking up with escalade), and
+# yargs' locales (y18n tries the locale's own file, then its language's).
 entries.append(f'({lean_str("/__lean/dir:" + root)}, {lean_str(json.dumps(sorted(os.listdir(root))))})')
+locales = os.path.join(root, 'node_modules/yargs/locales')
+if os.path.isdir(locales):
+    entries.append(f'({lean_str("/__lean/dir:" + locales)}, {lean_str(json.dumps(sorted(os.listdir(locales))))})')
 OS_FACTS = ("const os = require('os'); process.stdout.write(JSON.stringify({ tmpdir: os.tmpdir(), "
             "homedir: os.homedir(), hostname: os.hostname(), networkInterfaces: os.networkInterfaces(), "
             "platform: os.platform(), type: os.type(), arch: os.arch(), release: os.release() }))")

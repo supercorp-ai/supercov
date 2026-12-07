@@ -63,6 +63,11 @@ def hasIn (k o : Val) : JS Val := do
         | .classCtor .. => return .bool true
         | _ => unsup "`prototype` in a function"
       return .bool false
+    -- An error: past its own properties and its classes' members, `name` and `message` of
+    -- Error.prototype and V8's own `stack`.
+    | .error _ =>
+      let k := key.toString
+      return .bool (k == "name" || k == "message" || k == "stack")
     | _ => unsup "`in` on a built-in object"
   -- `name in globalThis`: Node's globals and those the shims define are there; a browser's or
   -- another runtime's (`document`, `Deno`) are not. Others are outside the model.

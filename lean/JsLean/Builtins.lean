@@ -573,8 +573,8 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
     let e ← if a1 matches .undef then pure (s.size) else do pure (clampIdx (← toNum a1) s.size)
     return .bool (t.size ≤ e && s.extract (e - t.size) e == t)
   | "trim" => return .str s.trim
-  | "trimStart" => return .str (s.toList.dropWhile isWs).toArray
-  | "trimEnd" => return .str ((s.toList.reverse.dropWhile isWs).reverse).toArray
+  | "trimStart" | "trimLeft" => return .str (s.toList.dropWhile isWs).toArray
+  | "trimEnd" | "trimRight" => return .str ((s.toList.reverse.dropWhile isWs).reverse).toArray
   | "toLowerCase" => return .str (← asciiMap s fun n => if 65 ≤ n && n ≤ 90 then n + 32 else n)
   | "toUpperCase" => return .str (← asciiMap s fun n => if 97 ≤ n && n ≤ 122 then n - 32 else n)
   | "split" =>

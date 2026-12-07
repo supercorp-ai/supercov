@@ -837,6 +837,12 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
           return ← callMethod d (← newArray #[]) m args
       | _ => pure ()
     if name == "global:JSON.stringify" then return ← globalCall d "JSON.stringify" args
+    -- `Error.captureStackTrace(error)`: sets the error's `stack`, which the model never reads (a
+    -- read of an error's `stack` is outside); another object would get a `stack` it would read
+    if name == "global:Error.captureStackTrace" then
+      if let .ref a := args.getD 0 .undef then
+        if (← load a).kind matches .error _ then return .undef
+      unsup "Error.captureStackTrace of an object that is not an error"
     -- `delete o[k]`, as a call: `false` for a property that cannot be deleted
     if name == "global:Reflect.deleteProperty" then
       let o := args.getD 0 .undef
@@ -874,6 +880,22 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
       if let some run := Node.platformCall? "global:Buffer.alloc" this #[args.getD 0 .undef] then return ← run
     if let some r ← inspectOptions? name args then return r
     if let some run := Node.platformCall? name this args then return ← run
+    -- `format.apply(util, args)`, `format.call(util, x)` on a function a model implements: the
+    -- function with that `this` and those arguments.
+    let viaApply := name.endsWith ".apply"
+    if name.startsWith "node:" && (viaApply || name.endsWith ".call") then
+      let base := (name.take (name.length - (if viaApply then 6 else 5))).toString
+      let (this', args') ← if !viaApply then pure (args.getD 0 .undef, args.extract 1 args.size)
+        else do
+          let xs ← match args.getD 1 .undef with
+            | .undef | .null => pure #[]
+            | .ref b => do
+              let o ← load b
+              if o.kind matches .array && !hasHoles o then pure (arrayElems o)
+              else unsup "apply with an array-like"
+            | _ => typeError "CreateListFromArrayLike called on non-object"
+          pure (args.getD 0 .undef, xs)
+      if let some run := Node.platformCall? base this' args' then return ← run
   callVal d f this args
 
 def constructP (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do

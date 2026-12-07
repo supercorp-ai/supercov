@@ -116,12 +116,19 @@ export function appendFileSync(path, data, options) {
   writeFileSync(path, (before === undefined ? '' : before) + textOf(data, options), options)
 }
 
+// A path the harness's listing of its directory does not name (the run made no file there).
+function unlisted(p) {
+  if (p in files || dirs[p] === true) return false
+  const names = listing(parent(p))
+  return names !== undefined && !names.includes(p.slice(p.lastIndexOf('/') + 1))
+}
+
 export function existsSync(path) {
   const p = absolute(path)
   if (p in files || dirs[p] === true) return true
   if (hidden(p)) return false
   if (snapshot(p) !== undefined || listing(p) !== undefined) return true
-  if (dirs[parent(p)] === true) return false
+  if (dirs[parent(p)] === true || unlisted(p)) return false
   outside(`existsSync of a file not snapshotted: ${path}`)
 }
 
@@ -207,7 +214,7 @@ export function statSync(path) {
   if (isDir(p)) return new Stats(true, 0)
   const text = fileText(p)
   if (text !== undefined) return new Stats(false, Buffer.from(text).length)
-  if (hidden(p) || dirs[parent(p)] === true) throw fsError('ENOENT', 'stat', String(path), 'no such file or directory')
+  if (hidden(p) || dirs[parent(p)] === true || unlisted(p)) throw fsError('ENOENT', 'stat', String(path), 'no such file or directory')
   outside(`statSync of a path not snapshotted: ${path}`)
 }
 
