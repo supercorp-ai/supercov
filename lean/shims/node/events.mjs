@@ -1,4 +1,8 @@
 // node:events for programs run in Lean: EventEmitter with Node's listener semantics, `once`.
+// Errors an `'error'` event with no listener threw (what a process that dies of one prints says
+// so).
+export const unhandledErrors = new WeakSet()
+
 export class EventEmitter {
   constructor() {
     this._events = new Map()
@@ -63,7 +67,10 @@ export class EventEmitter {
     if (list === undefined || list.length === 0) {
       if (name === 'error') {
         const error = args[0]
-        if (error instanceof Error) throw error
+        if (error instanceof Error) {
+          unhandledErrors.add(error)
+          throw error
+        }
         const wrapped = new Error('Unhandled error. (' + String(error) + ')')
         wrapped.code = 'ERR_UNHANDLED_ERROR'
         wrapped.context = error

@@ -62,7 +62,7 @@ for r in done:
     stopped = r.get('not_run_in_lean') or 0
     if not stopped:
         continue
-    msgs = [m for m in r.get('lean_output', []) if m.startswith(('OUTSIDE', 'FUEL', 'LEAN THREW'))]
+    msgs = [m for m in r.get('lean_output', []) if m.startswith(('OUTSIDE', 'FUEL', 'LEAN THREW', 'CRASHED', 'STALLED'))]
     reason = re.sub(r' AT .*$', '', msgs[0]) if msgs else 'tests did not run in Lean (no message)'
     blockers[reason] += stopped
     blocker_files[reason].append(r['file'])
@@ -150,7 +150,7 @@ if timed:
     print('|---|---|---|---|---|---|')
     for f, sec in sorted(secs.items(), key=lambda x: -x[1])[:30]:
         r = byfile.get(f, {})
-        msgs = [m for m in r.get('lean_output', []) if m.startswith(('OUTSIDE', 'FUEL', 'LEAN THREW'))]
+        msgs = [m for m in r.get('lean_output', []) if m.startswith(('OUTSIDE', 'FUEL', 'LEAN THREW', 'CRASHED', 'STALLED'))]
         print(f"| {f} | {sec:.1f} | {ran(r)}/{r.get('agree')} of {r.get('node_tests')} | {r.get('node_ms')} | {r.get('lean_ms')} | {(msgs[0] if msgs else '').replace('|', '/')[:110]} |")
     print('\n#### Tests whose subject is the real OS (checkable only against a model of the OS)\n')
     by = collections.defaultdict(list)

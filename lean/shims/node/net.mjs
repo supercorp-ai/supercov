@@ -3,8 +3,27 @@
 import { EventEmitter } from './events.mjs'
 import { Duplex } from './stream.mjs'
 import { listen, unlisten, lookup, io, refused } from './_network.mjs'
-import { queueMicrotask as tickLater, hold, release } from 'lean:prim'
+import { queueMicrotask as tickLater, hold, release, outside } from 'lean:prim'
 import * as model from 'lean:model/net'
+import { networkInterfaces, platform } from './os.mjs'
+
+// An IPv4 address that is not one of this machine's (the run's snapshot of its interfaces) and
+// not the wildcard: listening on it fails, as the OS refuses to bind it.
+function unavailable(host, port) {
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host) || host === '0.0.0.0') return undefined
+  for (const addresses of Object.values(networkInterfaces()))
+    for (const a of addresses) if (a.address === host) return undefined
+  const errno = { darwin: -49, linux: -99 }[platform()]
+  if (errno === undefined) outside(`listen on an unavailable address on ${platform()}`)
+  // Node names the port only when one was asked for
+  const error = new Error(`listen EADDRNOTAVAIL: address not available ${host}${port === 0 ? '' : ':' + port}`)
+  error.code = 'EADDRNOTAVAIL'
+  error.errno = errno
+  error.syscall = 'listen'
+  error.address = host
+  if (port !== 0) error.port = port
+  return error
+}
 
 export class Socket extends Duplex {
   constructor(options) {
@@ -87,6 +106,11 @@ export class Server extends EventEmitter {
       }
     }
     if (callback !== undefined) this.once('listening', callback)
+    const notAvailable = host === undefined ? undefined : unavailable(host, port)
+    if (notAvailable !== undefined) {
+      tickLater(() => this.emit('error', notAvailable))
+      return this
+    }
     try {
       this._port = listen(this, port)
     } catch (error) {

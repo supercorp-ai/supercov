@@ -49,3 +49,39 @@ test('node -e with a timer that never ends runs until a signal stops it', async 
   assert.equal(code, null)
   assert.equal(signal, 'SIGTERM')
 })
+
+const crash = async (mode) => {
+  const child = spawn('node', ['crash-peer.mjs', mode])
+  let out = ''
+  let err = ''
+  child.stdout.setEncoding('utf8').on('data', (c) => {
+    out += c
+  })
+  child.stderr.setEncoding('utf8').on('data', (c) => {
+    err += c
+  })
+  const [code, signal] = await once(child, 'close')
+  return { code, signal, out, err }
+}
+
+test('a child dies of an exception its timer threw: exit code 1, the error on its stderr', async () => {
+  const r = await crash('throw')
+  assert.equal(r.code, 1)
+  assert.equal(r.signal, null)
+  assert.ok(r.err.includes('TypeError: boom\n'))
+  assert.equal(r.out, '')
+})
+
+test('an uncaughtException listener sees the exception instead', async () => {
+  const r = await crash('survive')
+  assert.equal(r.code, 4)
+  assert.equal(r.out, 'caught later')
+  assert.ok(!r.err.includes('Error'))
+})
+
+test('listening on an address the machine lacks: an unhandled error event ends the child', async () => {
+  const r = await crash('listen')
+  assert.equal(r.code, 1)
+  assert.ok(r.err.includes("throw er; // Unhandled 'error' event"))
+  assert.match(r.err, /^Error: listen EADDRNOTAVAIL: address not available 10\.255\.255\.1$/m)
+})

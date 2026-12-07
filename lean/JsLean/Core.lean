@@ -277,6 +277,9 @@ structure Heap where
   waiting : Array Nat := #[]
   /-- Spawned program instances that exit once idle, with the function that exits each. -/
   exiters : Array (Nat × Val) := #[]
+  /-- Spawned program instances that die of an exception their macrotask threw (a Node process
+  exits on an uncaught exception), with the function that ends each. -/
+  crashers : Array (Nat × Val) := #[]
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/

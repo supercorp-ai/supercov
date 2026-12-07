@@ -5,7 +5,7 @@
 // an MCP stdio server answering initialize, tools/list and tools/call with fixed JSON-RPC; it
 // stands in for a command line naming an MCP peer script. A command no stand-in matches is
 // outside the model.
-import { EventEmitter } from './events.mjs'
+import { EventEmitter, unhandledErrors } from './events.mjs'
 import { Readable, Writable } from './stream.mjs'
 import { io } from './_network.mjs'
 import {
@@ -16,6 +16,7 @@ import {
   release,
   exitWhenIdle,
   endInstance,
+  onCrash,
 } from 'lean:prim'
 import { Process } from './globals.mjs'
 
@@ -232,6 +233,23 @@ function programInstance(script) {
     side.process = new Process(side)
     const inst = spawnProgram(script.path, side.process)
     side.inst = inst
+    // an exception nothing caught: the process's 'uncaughtException' listeners, else it dies
+    // with exit code 1, its stderr saying why (the lines of Node's report the model knows: not
+    // its source line or stack frames)
+    onCrash(inst, (error) => {
+      const proc = side.process
+      if (proc.listenerCount('uncaughtException') > 0) {
+        proc.emit('uncaughtException', error, 'uncaughtException')
+        return
+      }
+      if (side.parent._done) return
+      if (error instanceof Error) {
+        const head = error.message === '' ? error.name : `${error.name}: ${error.message}`
+        const event = unhandledErrors.has(error) ? "    throw er; // Unhandled 'error' event\n    ^\n\n" : ''
+        side.stderr.write(`${event}${head}\n`)
+      }
+      side.parent._exited(1, null)
+    })
     // a program with nothing left to do exits, as Node's process does when its loop is empty
     exitWhenIdle(inst, () => {
       if (!side.parent._done) side.process.exit()
@@ -362,12 +380,13 @@ export class ChildProcess extends EventEmitter {
     this._done = true
     release(this._parentHold)
     table.delete(this.pid)
-    // a program instance's process is gone: its timers never fire
-    if (this._side !== null && this._side.inst !== undefined) endInstance(this._side.inst)
     // the process is gone: its servers stop listening
     const proc = this._side === null ? null : this._side.process
     if (proc !== null && proc !== undefined) for (const server of [...proc._servers]) server.close()
     io(() => {
+      // a program instance's process is gone (once what it wrote is delivered): its timers
+      // never fire
+      if (this._side !== null && this._side.inst !== undefined) endInstance(this._side.inst)
       this.exitCode = code
       this.signalCode = signal
       this.emit('exit', code, signal)

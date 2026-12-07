@@ -431,6 +431,13 @@ export async function __runTestsAfter(fileDone) {
   return results
 }
 
+// The test running now, by its name and its parents' (`a > b`), or `undefined`.
+export function __current() {
+  const names = []
+  for (let c = current; c !== null && c !== undefined; c = c.parent) names.unshift(c.name)
+  return names.length === 0 ? undefined : names.join(' > ')
+}
+
 export function __results() {
   return results
 }

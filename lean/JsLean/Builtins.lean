@@ -411,11 +411,34 @@ def promiseGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
   | "Promise.race" => some (combinator none)
   | _ => none
 
+/-- An exception nothing caught, thrown by a task of program instance `i`: the instance's crash,
+if it has one (a spawned child dies of it), else the program's `uncaughtException`. -/
+def routeUncaught (d : Dispatch) (i : Nat) (e : Val) : JS Unit := do
+  let hp : Heap ← get
+  match (if i == 0 then none else hp.crashers.find? (·.1 == i)) with
+  | some (_, fn) =>
+    try discard (callVal0 d fn .undef #[e]) catch
+      | .throw e2 => modify fun (h : Heap) => { h with uncaught := h.uncaught.push e2 }
+      | other => throw other
+  | none => modify fun (h : Heap) => { h with uncaught := h.uncaught.push e }
+where discard {β} (m : JS β) : JS Unit := do let _ ← m
+
 /-- Call any callable value. -/
 def callVal (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   match f with
   | .ref a =>
     match (← load a).kind with
+    -- A `queueMicrotask` callback, run in the instance that queued it: what it throws is
+    -- uncaught there.
+    | .native "instTask" #[fn, .num i] =>
+      let i := i.toUInt64.toNat
+      let outer := (← get).inst
+      modify fun h => { h with inst := i }
+      try discard (callVal0 d fn .undef #[]) catch
+        | .throw e => modify (fun h => { h with inst := outer }) *> routeUncaught d i e
+        | other => throw other
+      modify fun h => { h with inst := outer }
+      return .undef
     | .native "thenFinally" #[onFinally] => finallyStep d onFinally (arg args 0) false
     | .native "catchFinally" #[onFinally] => finallyStep d onFinally (arg args 0) true
     -- `Function.prototype.bind`'s result: target, `this`, bound arguments.

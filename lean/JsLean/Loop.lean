@@ -76,7 +76,7 @@ def runLoop (d : Dispatch) (m : JS α) : JS α := do
       tick
       let (res, log) ← capture do
         try discard (callVal d t.fn .undef t.args) catch
-          | .throw e => modify fun h => { h with uncaught := h.uncaught.push e }
+          | .throw e => routeUncaught d t.inst e
           | other => throw other
       if let .error e := res then throw e
       pool ← drainJobs d (pool ++ log)

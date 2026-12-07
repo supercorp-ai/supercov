@@ -399,7 +399,8 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
   | "global:clearTimeout" | "global:clearInterval" | "global:clearImmediate" => some do
     clearTimer a0; return .undef
   | "global:queueMicrotask" => some do
-    enqueue (.reaction (.fn (← fnArg)) .undef false none)
+    let task ← alloc { kind := .native "instTask" #[← fnArg, .num (← get).inst.toFloat], props := #[] }
+    enqueue (.reaction (.fn (.ref task)) .undef false none)
     return .undef
   -- The shims' primitives.
   | "lean:prim#defineGlobal" => some do
@@ -449,7 +450,13 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     if i == 0 then unsup "ending the test process"
     modify fun h => { h with
       timers := h.timers.filter (·.inst != i), held := h.held.filter (· != i),
-      waiting := h.waiting.filter (· != i), exiters := h.exiters.filter (·.1 != i) }
+      waiting := h.waiting.filter (· != i), exiters := h.exiters.filter (·.1 != i),
+      crashers := h.crashers.filter (·.1 != i) }
+    return .undef
+  -- `fn(error)` ends spawned instance `a0` when a macrotask of it throws (`Loop.runLoop`)
+  | "lean:prim#onCrash" => some do
+    let i := (← toNum a0).toUInt64.toNat
+    modify fun h => { h with crashers := h.crashers.push (i, arg args 1) }
     return .undef
   | "lean:prim#release" => some do
     let i := (← toNum a0).toUInt64.toNat

@@ -41,12 +41,18 @@ def main : IO Unit := do
       match ← moduleAwaited with
       | some p => Program.callExport fuel "TESTSHIM" "__runTestsAfter" .undef #[p]
       | none => Program.callExport fuel "TESTSHIM" "__runTests" .undef #[]
-    let _ := r
     let results ← Program.callExport fuel "TESTSHIM" "__results" .undef #[]
     let n ← toNum (← getProp results (Str.ofString "length"))
     let mut lines := #[]
     for i in [0:n.toUInt64.toNat] do
       lines := lines.push (← resultLine (← getProp results (keyOfNat i)))
+    -- The loop emptied with the tests still running: nothing left that could settle what the
+    -- running test awaits (in Node, something outside the model would have).
+    if let .ref a := r then
+      if (← load a).kind matches .promise .pending _ then
+        let cur ← Program.callExport fuel "TESTSHIM" "__current" .undef #[]
+        let name := match cur with | .str s => s.toString | _ => "(between tests)"
+        lines := lines.push s!"STALLED {name}: the event loop emptied while it awaited"
     return "\n".intercalate lines.toList
   -- The test process's own kept output (console.log and the like): what a run that stopped
   -- early printed on the way, for lean.err.
