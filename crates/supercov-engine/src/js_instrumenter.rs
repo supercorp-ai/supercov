@@ -6296,7 +6296,6 @@ fn instrument_candidate_with_binding(
         previous_unterminated: None,
         continuation_ends: Vec::new(),
         bare_blocks: HashSet::default(),
-        listed: false,
         continued: Vec::new(),
     };
     if branches_measured {
@@ -9221,8 +9220,6 @@ struct ExtendedTransformer<'a, 's> {
     /// a block no range, and what runs after a statement in it runs on past
     /// its `}`.
     bare_blocks: HashSet<u32>,
-    /// Whether the statement being visited is one of a list's.
-    listed: bool,
     /// For each loop wrapped in a `try` (`wrap_loop`), where it ends and where
     /// V8's range of what runs after it ends without Supercov. The `try`'s
     /// block ends that range in the copy: a reader of V8's coverage of the
@@ -9527,9 +9524,9 @@ impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
         let bare = self.bare_blocks.contains(&block.span.start);
         if !bare {
             // A block Supercov made of a body (an unbraced loop's) is not
-            // the author's: what V8 ends there without it is not known.
-            let authors = !crate::js_edits::is_supercovs(block.span)
-                && self.source.as_bytes()[block.span.start as usize] == b'{';
+            // the author's, and does not start with the author's `{`: what V8
+            // ends there without it is not known.
+            let authors = self.source.as_bytes()[block.span.start as usize] == b'{';
             self.continuation_ends
                 .push(authors.then_some(block.span.end));
         }
@@ -9594,7 +9591,6 @@ impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
             if let Statement::BlockStatement(block) = statement {
                 self.bare_blocks.insert(block.span.start);
             }
-            self.listed = true;
             self.visit_statement(statement);
             if authors {
                 previous = unterminated.then_some(end);
@@ -9607,7 +9603,6 @@ impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
         // The author's statement before, where it leaves out its `;`: the
         // block a wrap makes of this one needs it.
         let previous = self.previous_unterminated.take();
-        let listed = std::mem::take(&mut self.listed);
         // What Supercov adds around the statement takes its span (see
         // `wrap_bare`), so its braces map to the statement's own ends. The
         // construct is instrumented as it is found, before the walk below
@@ -9642,10 +9637,11 @@ impl<'a> VisitMut<'a> for ExtendedTransformer<'a, '_> {
                 self.wrap_try(statement, span, reset, added_finally);
             }
             Some(Wrap::Loop(statements)) => {
-                // A loop that is not a list's statement (an unbraced body)
-                // is all of V8's range around it: nothing runs after it there.
-                if listed && let Some(Some(after)) = self.continuation_ends.last() {
-                    self.continued.push((span.end, *after));
+                // Where V8's range after the loop ends is known: an unbraced
+                // body's loop sits in the block Supercov made of it, where it
+                // is not.
+                if let Some(after) = self.continuation_ends.last().copied().flatten() {
+                    self.continued.push((span.end, after));
                 }
                 self.wrap_loop(statement, span, statements);
             }

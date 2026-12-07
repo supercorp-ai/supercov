@@ -894,11 +894,7 @@ fn inline_instrumentation_map(
     if !code.starts_with("#!") && mappings.starts_with(';') {
         mappings.insert_str(0, "AAAA,C");
         if code.starts_with(crate::js_instrumenter::RUNTIME_LOADER_START) {
-            let mut moved = Some(serde_json::Value::Object(std::mem::take(object)));
-            move_authored(&mut moved, &code, 0, 0, "\n");
-            if let Some(serde_json::Value::Object(moved)) = moved {
-                *object = moved;
-            }
+            move_layout(object, &code, 0, 0, "\n");
             code = std::borrow::Cow::Owned(format!("\n{code}"));
             mappings.insert(6, ';');
         }
@@ -1170,9 +1166,19 @@ fn move_authored(
     removed: usize,
     inserted: &str,
 ) {
-    let Some(object) = map.as_mut().and_then(|map| map.as_object_mut()) else {
-        return;
-    };
+    if let Some(object) = map.as_mut().and_then(|map| map.as_object_mut()) {
+        move_layout(object, code, at, removed, inserted);
+    }
+}
+
+/// `move_authored` on the map's fields themselves.
+fn move_layout(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    code: &str,
+    at: usize,
+    removed: usize,
+    inserted: &str,
+) {
     let units = |text: &str| text.encode_utf16().count() as u64;
     let start = units(&code[..at]);
     let end = start + units(&code[at..at + removed]);
@@ -1180,28 +1186,30 @@ fn move_authored(
     let moved = LAYOUT_FIELDS
         .iter()
         .filter_map(|(field, size)| {
-            let entries = object.get(*field)?.as_array()?;
-            Some((
-                field,
-                entries
-                    .chunks(*size)
-                    .map(|entry| {
-                        let mut entry = entry
-                            .iter()
-                            .map(|value| value.as_u64().unwrap_or(0))
-                            .collect::<Vec<_>>();
-                        let [copy, length] = [entry[0], entry[1]];
-                        if copy >= end {
-                            entry[0] = (copy as i64 + delta) as u64;
-                            Some(entry)
-                        } else if copy + length <= start {
-                            Some(entry)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Option<Vec<_>>>(),
-            ))
+            let entries = object.get(*field).and_then(serde_json::Value::as_array);
+            entries.map(|entries| {
+                (
+                    field,
+                    entries
+                        .chunks(*size)
+                        .map(|entry| {
+                            let mut entry = entry
+                                .iter()
+                                .map(|value| value.as_u64().unwrap_or(0))
+                                .collect::<Vec<_>>();
+                            let [copy, length] = [entry[0], entry[1]];
+                            if copy >= end {
+                                entry[0] = (copy as i64 + delta) as u64;
+                                Some(entry)
+                            } else if copy + length <= start {
+                                Some(entry)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Option<Vec<_>>>(),
+                )
+            })
         })
         .collect::<Vec<_>>();
     if moved.iter().all(|(_, entries)| entries.is_some()) {
