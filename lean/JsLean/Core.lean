@@ -190,6 +190,9 @@ structure Timer where
   refd : Bool := true
   /-- The program instance that scheduled it (`Heap.inst`). -/
   inst : Nat := 0
+  /-- What `process.getActiveResourcesInfo()` lists it as while it is referenced: `Timeout`
+  (`setTimeout`, `setInterval`), `Immediate`, or nothing (an event the platform posts). -/
+  resource : String := ""
   deriving Inhabited, Repr
 
 /-- The heap's objects by reference: a Braun tree (index 0 at the root, odd `i` in the left

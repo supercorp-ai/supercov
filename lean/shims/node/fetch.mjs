@@ -138,6 +138,32 @@ class BodyStream {
     this._wake()
     return Promise.resolve()
   }
+  // Two streams that each get every chunk this one does from here on (`clone()`); this one is
+  // read through them.
+  _tee() {
+    const a = new BodyStream()
+    const b = new BodyStream()
+    const pump = () =>
+      this._next().then(
+        ({ value, done }) => {
+          if (done) {
+            a._end()
+            b._end()
+            return
+          }
+          a._push(value)
+          b._push(value)
+          pump()
+        },
+        (error) => {
+          a._fail(error)
+          b._fail(error)
+        },
+      )
+    this.locked = true
+    pump()
+    return [a, b]
+  }
   async _all() {
     this.used = true
     const parts = []
@@ -148,6 +174,16 @@ class BodyStream {
     }
     return Buffer.concat(parts)
   }
+}
+
+// `clone()` of a request or response: its body split in two, one half for each.
+function splitBody(owner, what) {
+  const body = owner._body !== undefined ? owner._body : owner.body
+  if (body === null) return [null, null]
+  if (owner.bodyUsed || body.locked) throw new TypeError(`${what}.clone: Body has already been consumed.`)
+  if (body instanceof BodyStream) return body._tee()
+  if (typeof body.tee === 'function') return body.tee()
+  outside(`${what}.clone of a body that cannot be split`)
 }
 
 // Everything a body holds, read to the end: a response's own stream or a web ReadableStream.
@@ -200,7 +236,15 @@ export class Response {
     return JSON.parse(await this.text())
   }
   clone() {
-    return this
+    const [mine, theirs] = splitBody(this, 'Response')
+    const copy = new Response(null, { status: this.status, statusText: this.statusText, headers: this.headers })
+    copy.ok = this.ok
+    copy.redirected = this.redirected
+    copy.type = this.type
+    copy.url = this.url
+    this.body = mine
+    copy.body = theirs
+    return copy
   }
   // The body is the serialized bytes (no text content type); `application/json` only when the
   // init's headers have no content type.
@@ -250,6 +294,13 @@ export class Request {
   get body() {
     return this._body
   }
+  clone() {
+    const [mine, theirs] = splitBody(this, 'Request')
+    const copy = new Request(this)
+    this._body = mine
+    copy._body = theirs
+    return copy
+  }
   get bodyUsed() {
     if (this.body === null) return false
     return this.body instanceof BodyStream ? this.body.used : this.body._disturbed === true
@@ -274,7 +325,18 @@ function fetchFailed(cause) {
   return error
 }
 
+// `fetch(request)`: the request's method, headers, signal and body (an `init` overrides them, as
+// `new Request(request, init)`); its body is read whole before it is sent.
 export function fetch(input, init) {
+  if (!(input instanceof Request)) return fetchUrl(input, init)
+  const request = init === undefined ? input : new Request(input, init)
+  const opts = { method: request.method, headers: request.headers, signal: request.signal }
+  if (request.body === null) return fetchUrl(request.url, opts)
+  if (request.bodyUsed) return Promise.reject(new TypeError('Body is unusable: Body has already been read'))
+  return readAll(request.body).then((bytes) => fetchUrl(request.url, { ...opts, body: bytes }))
+}
+
+function fetchUrl(input, init) {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : String(input.url !== undefined ? input.url : input.href))
   const method = init !== undefined && init.method !== undefined ? String(init.method).toUpperCase() : 'GET'
   const given = new Headers(init === undefined ? undefined : init.headers)
@@ -302,13 +364,15 @@ export function fetch(input, init) {
       return
     }
     let response = null
+    // the stream the wire fills (a clone reads it through branches)
+    let stream = null
     let settled = false
     if (signal !== undefined && signal !== null && signal.addEventListener !== undefined) {
       signal.addEventListener('abort', () => {
         if (!settled) {
           settled = true
           reject(signal.reason)
-        } else if (response !== null) response.body._fail(signal.reason)
+        } else if (response !== null) stream._fail(signal.reason)
         // the connection closes: the server sees its client go
         if (wire.hangup !== undefined) wire.hangup()
       })
@@ -316,7 +380,8 @@ export function fetch(input, init) {
     const port = url.port === '' ? 80 : Number(url.port)
     const wire = {
       head: (head) => {
-        response = new Response(new BodyStream(), { status: head.statusCode, statusText: head.statusMessage, headers: head.headers })
+        stream = new BodyStream()
+        response = new Response(stream, { status: head.statusCode, statusText: head.statusMessage, headers: head.headers })
         response.type = 'basic'
         response.url = url.href
         if (!settled) {
@@ -325,14 +390,14 @@ export function fetch(input, init) {
         }
       },
       data: (bytes) => {
-        if (response !== null) response.body._push(bytes)
+        if (response !== null) stream._push(bytes)
       },
       end: () => {
-        if (response !== null) response.body._end()
+        if (response !== null) stream._end()
       },
       abort: (error) => {
         const e = fetchFailed(Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }))
-        if (response !== null) response.body._fail(e)
+        if (response !== null) stream._fail(e)
         else if (!settled) {
           settled = true
           reject(e)

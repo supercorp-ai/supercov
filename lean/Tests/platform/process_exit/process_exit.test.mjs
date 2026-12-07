@@ -46,3 +46,9 @@ test('process.exit in a listener: the listeners after it do not run', async () =
   assert.equal(code, 6)
   assert.equal(out, 'got stop ')
 })
+
+test('process.exit, cwd and nextTick work called on their own', async () => {
+  const { code, out } = await run(['unbound'])
+  assert.equal(code, 7)
+  assert.equal(out, 'true ')
+})

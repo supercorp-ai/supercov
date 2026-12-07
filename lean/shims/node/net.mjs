@@ -2,7 +2,7 @@
 // pairs of Duplex streams.
 import { EventEmitter } from './events.mjs'
 import { Duplex } from './stream.mjs'
-import { listen, unlisten, lookup, io, refused } from './_network.mjs'
+import { listen, unlisten, lookup, reach, io, refused } from './_network.mjs'
 import { queueMicrotask as tickLater, hold, release, outside } from 'lean:prim'
 import * as model from 'lean:model/net'
 import { networkInterfaces, platform } from './os.mjs'
@@ -169,8 +169,15 @@ export class Server extends EventEmitter {
     return this
   }
   // A client connected: the server's end of the socket.
-  _accept(clientSocket) {
+  // `from`: how the connection arrives (`reach`)
+  _accept(clientSocket, from) {
     const serverSocket = new Socket()
+    if (from !== undefined && from !== 'loopback') {
+      // a connection from this machine to its own address: both ends have that address
+      serverSocket.remoteAddress = from
+      serverSocket.remoteFamily = from.includes(':') ? 'IPv6' : 'IPv4'
+      serverSocket.localAddress = from
+    }
     serverSocket.peer = clientSocket
     clientSocket.peer = serverSocket
     serverSocket.localPort = this._port
@@ -210,11 +217,12 @@ export function connect(...args) {
   io(() => {
     const server = lookup(port)
     socket.connecting = false
-    if (server === undefined || !(server instanceof Server)) {
+    const from = server instanceof Server ? reach(server, host) : undefined
+    if (from === undefined) {
       socket.destroy(refused(port, host === 'localhost' ? '::1' : host))
       return
     }
-    server._accept(socket)
+    server._accept(socket, from)
     socket.emit('connect')
     socket.emit('ready')
   })
