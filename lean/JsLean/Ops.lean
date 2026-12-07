@@ -112,6 +112,8 @@ def instanceOf (x c : Val) : JS Val := do
       | "global:RegExp", k => return .bool (k matches .regex ..)
       | "global:Promise", k => return .bool (k matches .promise ..)
       | "global:Object", _ => return .bool true
+      -- No object is a primitive wrapper: `new String(…)` and `extends String` are refused.
+      | "global:String", _ | "global:Number", _ | "global:Boolean", _ => return .bool false
       | "global:Function", k => return .bool (k matches .closure .. | .classCtor .. | .native ..)
       -- A platform object (`host:Buffer`) is an instance of its class (`global:Buffer`).
       | n, .native h _ =>

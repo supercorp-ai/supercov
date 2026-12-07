@@ -264,7 +264,11 @@ impl<'a> Visit<'a> for Collector {
         }
         self.nested(it.span.start, |c| {
             c.declared.insert(THIS.into());
-            if let Some(id) = &it.id {
+            // A function expression's name is its own; a declaration's (its recursive calls)
+            // is the enclosing scope's binding, captured.
+            if let Some(id) = &it.id
+                && !it.is_declaration()
+            {
                 c.declared.insert(id.name.to_string());
             }
             c.visit_formal_parameters(&it.params);

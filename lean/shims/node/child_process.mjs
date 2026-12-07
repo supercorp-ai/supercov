@@ -71,6 +71,8 @@ function ps(args) {
           if (n === 'ppid') return String(entry.ppid).padStart(5)
           if (n === 'pgid') return String(entry.pgid).padStart(5)
           if (n === 'stat') return 'S'
+          // Every process of the table is the test user's: a root-owned process is outside the model
+          if (n === 'uid') return '  501'
           if (n === 'command' || n === 'args') return entry.command
           outside(`ps column ${n}`)
         })

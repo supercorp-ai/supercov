@@ -890,10 +890,10 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
       | some (.data _) =>
         if ← inheritedReadOnly o.proto k then
           throwTypeError s!"Cannot assign to read only property '{k.toString}' of object"
-        if protoNames.contains k.toString then unsup "setting a prototype name"
+        if k.toString == "__proto__" then unsup "setting __proto__"
         modifyObj a fun o => { o with props := o.props.push (k, x) }
       | _ =>
-        if protoNames.contains k.toString then unsup "setting a prototype name"
+        if k.toString == "__proto__" then unsup "setting __proto__"
         modifyObj a fun o => { o with props := o.props.push (k, x) }
   | .undef | .null => throw (.throw (.str (Str.ofString "TypeError")))
   -- `Set.prototype.add = f` (a test's mock): calls of `set.add` call `f` until the built-in is
