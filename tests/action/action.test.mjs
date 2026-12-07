@@ -440,7 +440,7 @@ async function artifactService() {
       reply.setHeader('content-type', 'application/json');
       if (method === 'CreateArtifact') {
         assert.equal(call.workflowRunBackendId, 'run-1');
-        artifacts.set(call.name, { name: call.name, job: call.workflowJobRunBackendId, id: artifacts.size + 1 });
+        artifacts.set(call.name, { name: call.name, job: `job-${artifacts.size + 2}`, id: artifacts.size + 1 });
         reply.end(JSON.stringify({ ok: true, signedUploadUrl: `${url}/blob/${encodeURIComponent(call.name)}` }));
       } else if (method === 'FinalizeArtifact') {
         const artifact = artifacts.get(call.name);
@@ -450,6 +450,8 @@ async function artifactService() {
       } else if (method === 'ListArtifacts') {
         reply.end(JSON.stringify({ artifacts: [...artifacts.values()].map((each) => ({ workflowRunBackendId: 'run-1', workflowJobRunBackendId: each.job, databaseId: String(each.id), name: each.name })) }));
       } else if (method === 'GetSignedArtifactURL') {
+        // The service answers only for the job the token names.
+        assert.equal(call.workflowJobRunBackendId, 'job-1');
         reply.end(JSON.stringify({ signedUrl: `${url}/blob/${encodeURIComponent(call.name)}` }));
       } else {
         reply.writeHead(404);

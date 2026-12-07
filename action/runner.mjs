@@ -286,11 +286,8 @@ export async function downloadRuns(prefix, runs) {
   }
   const found = [];
   for (const artifact of [...newest.values()].sort((a, b) => a.name.localeCompare(b.name))) {
-    const signed = await call('GetSignedArtifactURL', {
-      workflowRunBackendId: artifact.workflowRunBackendId,
-      workflowJobRunBackendId: artifact.workflowJobRunBackendId,
-      name: artifact.name,
-    });
+    // Asked as this job: the token's scope is this job, whichever job uploaded the artifact.
+    const signed = await call('GetSignedArtifactURL', { ...ids, name: artifact.name });
     const archive = await download(signed.signedUrl ?? signed.signed_url);
     let id;
     for (const entry of unzip(archive)) {
