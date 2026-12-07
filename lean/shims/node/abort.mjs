@@ -63,7 +63,9 @@ export class EventTarget {
   dispatchEvent(event) {
     event.target = this
     event.currentTarget = this
-    const handler = this['on' + event.type]
+    // a plain EventTarget has no on<type> handlers (eventsource calls its own onmessage, then
+    // dispatches); of the targets modelled only AbortSignal has one, onabort
+    const handler = this instanceof AbortSignal && event.type === 'abort' ? this.onabort : undefined
     if (typeof handler === 'function') handler.call(this, event)
     const list = this._listeners[event.type]
     if (list !== undefined) {
