@@ -79,6 +79,7 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "strongVitestHost.mjs",
     "tap.mjs",
     "transport.mjs",
+    "v8Coverage.cjs",
     "vitest.mjs",
     "vitestBrowser.mjs",
     "vitestReporter.mjs",
@@ -878,6 +879,11 @@ fn inline_instrumentation_map(
     if !code.starts_with("#!") && mappings.starts_with(';') {
         mappings.insert_str(0, "AAAA,C");
         if code.starts_with(crate::js_instrumenter::RUNTIME_LOADER_START) {
+            let mut moved = Some(serde_json::Value::Object(std::mem::take(object)));
+            move_authored(&mut moved, &code, 0, 0, "\n");
+            if let Some(serde_json::Value::Object(moved)) = moved {
+                *object = moved;
+            }
             code = std::borrow::Cow::Owned(format!("\n{code}"));
             mappings.insert(6, ';');
         }
@@ -1101,6 +1107,7 @@ fn bootstrap_loader(
         }
         Some(lines.join(";"))
     });
+    move_authored(&mut output.map, &output.code, offset, 0, &loader);
     output.code.insert_str(offset, &loader);
 }
 
@@ -1118,6 +1125,84 @@ fn edit_mappings(map: &mut Option<serde_json::Value>, edit: impl FnOnce(&str) ->
         Some(edited) => *mappings = serde_json::Value::String(edited),
         None => *map = None,
     }
+}
+
+/// The fields of a copy's map that say where its text is: the author's runs
+/// (`x_supercovAuthored`: the copy's offset, the length and the source's
+/// offset of each) and Supercov's texts in place of the author's
+/// (`x_supercovReplaced`: the copy's offset and length, the source's offset
+/// and length), with how many numbers each entry is, in UTF-16 units.
+const LAYOUT_FIELDS: [(&str, usize); 2] = [("x_supercovAuthored", 3), ("x_supercovReplaced", 4)];
+
+/// The copy's layout fields (`LAYOUT_FIELDS`) once `code` has `removed` bytes
+/// at byte `at` replaced by `inserted`: an entry after the change moves with
+/// it. A change inside the copy's text an entry places leaves the copy laid
+/// out otherwise than the fields say, and they are dropped: readers of V8's
+/// coverage then leave the file as V8 gave it.
+fn move_authored(
+    map: &mut Option<serde_json::Value>,
+    code: &str,
+    at: usize,
+    removed: usize,
+    inserted: &str,
+) {
+    let Some(object) = map.as_mut().and_then(|map| map.as_object_mut()) else {
+        return;
+    };
+    let units = |text: &str| text.encode_utf16().count() as u64;
+    let start = units(&code[..at]);
+    let end = start + units(&code[at..at + removed]);
+    let delta = units(inserted) as i64 - (end - start) as i64;
+    let moved = LAYOUT_FIELDS
+        .iter()
+        .filter_map(|(field, size)| {
+            let entries = object.get(*field)?.as_array()?;
+            Some((
+                field,
+                entries
+                    .chunks(*size)
+                    .map(|entry| {
+                        let mut entry = entry
+                            .iter()
+                            .map(|value| value.as_u64().unwrap_or(0))
+                            .collect::<Vec<_>>();
+                        let [copy, length] = [entry[0], entry[1]];
+                        if copy >= end {
+                            entry[0] = (copy as i64 + delta) as u64;
+                            Some(entry)
+                        } else if copy + length <= start {
+                            Some(entry)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    if moved.iter().all(|(_, entries)| entries.is_some()) {
+        moved.into_iter().for_each(|(field, entries)| {
+            object.insert(
+                (*field).into(),
+                entries
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+        });
+    } else {
+        remove_layout(object);
+    }
+}
+
+/// The copy's layout fields gone from its map: the copy is no longer laid
+/// out as they say.
+fn remove_layout(object: &mut serde_json::Map<String, serde_json::Value>) {
+    LAYOUT_FIELDS.iter().for_each(|(field, _)| {
+        object.remove(*field);
+    });
 }
 
 /// Every `from` in the copy written `to`, the map's later positions on each
@@ -1138,6 +1223,24 @@ fn replace_keeping_map(output: &mut crate::js_instrumenter::CandidateOutput, fro
             rest = &rest[at + from.len()..];
         }
     }
+    // The author's runs move with each replacement, the last first, so each
+    // is placed by offsets the ones before it have not moved.
+    let mut authored = output.map.clone();
+    output
+        .code
+        .match_indices(from)
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .for_each(|at| move_authored(&mut authored, &output.code, at, from.len(), to));
+    // Supercov's own fields, moved: the map is rebuilt without them.
+    let layout = authored
+        .and_then(|map| map.as_object().cloned())
+        .into_iter()
+        .flatten()
+        .filter(|(field, _)| field.starts_with("x_supercov"))
+        .collect::<Vec<_>>();
     output.code = output.code.replace(from, to);
     let map = output
         .map
@@ -1175,8 +1278,12 @@ fn replace_keeping_map(output: &mut crate::js_instrumenter::CandidateOutput, fro
         tokens.into_boxed_slice(),
         None,
     );
-    output.map =
-        Some(serde_json::from_str(&moved.to_json_string()).expect("a source map serializes"));
+    let mut map: serde_json::Value =
+        serde_json::from_str(&moved.to_json_string()).expect("a source map serializes");
+    layout
+        .into_iter()
+        .for_each(|(field, value)| map[&field] = value);
+    output.map = Some(map);
 }
 
 /// Sprockets reads a file's `//= require` and `//= link` directives only from
@@ -1244,6 +1351,11 @@ fn keep_directives_first(source: &str, output: &mut crate::js_instrumenter::Cand
             .all(|index| segments[*index].is_empty())
             .then(|| reorder(segments).join(";"))
     });
+    // The author's directive lines move: the copy is no longer laid out as
+    // its runs say.
+    if let Some(map) = output.map.as_mut().and_then(|map| map.as_object_mut()) {
+        remove_layout(map);
+    }
     output.code = reorder(lines).join("\n");
 }
 
@@ -1469,6 +1581,7 @@ fn bootstrap_runtime(
         }
         Some(lines.join(";"))
     });
+    move_authored(&mut output.map, &output.code, offset, 0, &prelude);
     output.code.insert_str(offset, &prelude);
 }
 
@@ -2089,6 +2202,16 @@ fn instrument_source(
         path.extension().and_then(|value| value.to_str()),
         Some("ts" | "tsx" | "mts" | "cts")
     ) {
+        let at = output.code.strip_prefix("#!").map_or(0, |rest| {
+            rest.find('\n').map_or(output.code.len(), |end| end + 3)
+        });
+        move_authored(
+            &mut output.map,
+            &output.code,
+            at,
+            0,
+            GENERATED_SOURCE_BANNER,
+        );
         output.code = generated_source_banner(&output.code);
     }
     // Attach the instrumentation source map inline, pointed at the
@@ -2731,6 +2854,175 @@ mod tests {
         assert_eq!(fs::read(workspace.join("src/new.js")).unwrap(), b"again");
     }
 
+    /// The map of a copy the frontend wrote, checked against the copy: each
+    /// of the author's runs is the source's text, each text in place of the
+    /// author's lies in the copy and the source, each in order.
+    fn checked_layout(code: &str) -> serde_json::Value {
+        use base64::Engine as _;
+        let encoded = code.rsplit("base64,").next().unwrap().trim_end();
+        let map: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+        )
+        .unwrap();
+        let copy: Vec<u16> = code[..code.rfind("\n//# sourceMappingURL").unwrap()]
+            .encode_utf16()
+            .collect();
+        let source: Vec<u16> = map["sourcesContent"][0]
+            .as_str()
+            .unwrap()
+            .encode_utf16()
+            .collect();
+        let numbers = |field: &str| -> Vec<usize> {
+            map[field]
+                .as_array()
+                .unwrap_or_else(|| panic!("{field} in {map}"))
+                .iter()
+                .map(|value| value.as_u64().unwrap() as usize)
+                .collect()
+        };
+        let mut covered = 0;
+        for run in numbers("x_supercovAuthored").chunks(3) {
+            let [at, length, from] = [run[0], run[1], run[2]];
+            assert_eq!(
+                copy[at..at + length],
+                source[from..from + length],
+                "{run:?}"
+            );
+            covered += length;
+        }
+        for run in numbers("x_supercovReplaced").chunks(4) {
+            let [at, length, from, replaced] = [run[0], run[1], run[2], run[3]];
+            assert!(at + length <= copy.len() && from + replaced <= source.len());
+            covered += replaced;
+        }
+        assert!(covered <= source.len());
+        map
+    }
+
+    /// Each copy's map says where the author's text runs in it, where its
+    /// own text stands in place of the author's, and, for a loop wrapped in
+    /// a `try`, where V8's range after the loop ends without Supercov: once
+    /// the frontend's own edits (the loader, a banner, a longer runtime
+    /// path) are made too.
+    #[test]
+    fn a_copys_map_says_where_the_authors_text_is() {
+        let (source_root, workspace, _) = frontend_fixture();
+        let loops = "export function chain(value) {\n  return value?.call?.();\n}\n\
+export function inIf(xs) {\n  if (xs) {\n    for (const x of xs) { return x; }\n  }\n  return 0;\n}\n\
+export function inBody(xs) {\n  for (const x of xs) { return x; }\n}\n\
+export function inBare(xs) {\n  { for (const x in xs) { return x; } }\n}\n\
+export function inCase(xs) {\n  switch (xs.length) { case 1: for (const x of xs) { return x; } }\n}\n\
+export function unbraced(xs) {\n  if (xs) for (const x of xs) { return x; }\n}\n\
+export function labelled(xs) {\n  outer: for (const x of xs) { break outer; }\n  l: { for (const x of xs) { break l; } }\n}\n\
+export class K { static { for (const x of [1]) { break; } } }\n\
+for (const x of [1]) { break; }\n";
+        let typed = "export function only(xs: number[]): number {\n  for (const x of xs) { return x; }\n  return 0;\n}\n";
+        for root in [&source_root, &workspace] {
+            fs::write(root.join("src/loops.mjs"), loops).unwrap();
+            fs::write(root.join("src/typed.ts"), typed).unwrap();
+        }
+        let project = discover_coverage_project(
+            &source_root,
+            &BTreeMap::new(),
+            &["node".into(), "--test".into()],
+        )
+        .unwrap();
+        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        let ends_after = |source: &str, text: &str, nth: usize| {
+            source.match_indices(text).nth(nth).unwrap().0 + text.len()
+        };
+        let map = checked_layout(&fs::read_to_string(workspace.join("src/loops.mjs")).unwrap());
+        let replaced = map["x_supercovReplaced"].as_array().unwrap();
+        let places = replaced
+            .chunks(4)
+            .map(|run| {
+                let (from, length) = (
+                    run[2].as_u64().unwrap() as usize,
+                    run[3].as_u64().unwrap() as usize,
+                );
+                &loops[from..from + length]
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            places.windows(2).any(|pair| pair == ["?.call", "?.("]),
+            "{places:?}"
+        );
+        // Past the `}` of the braced body around the loop, before a
+        // function's; nothing in a case, a labelled block, a static block,
+        // the program's top, or for a loop that is a body itself.
+        let body_end = |nth| ends_after(loops, "\n}", nth) - 1;
+        let expected = [
+            (
+                ends_after(loops, "return x; }", 0),
+                ends_after(loops, "\n  }", 0),
+            ),
+            (ends_after(loops, "return x; }", 1), body_end(2)),
+            (ends_after(loops, "return x; }", 2), body_end(3)),
+            (ends_after(loops, "break outer; }", 0), body_end(6)),
+        ]
+        .into_iter()
+        .flat_map(|(end, after)| [end as u64, after as u64])
+        .collect::<Vec<_>>();
+        assert_eq!(map["x_supercovContinued"], serde_json::json!(expected));
+        // A TypeScript copy: a banner above the author's text, its runtime's
+        // path written in.
+        let typed_code = fs::read_to_string(workspace.join("src/typed.ts")).unwrap();
+        assert!(
+            typed_code.starts_with(GENERATED_SOURCE_BANNER),
+            "{typed_code}"
+        );
+        let map = checked_layout(&typed_code);
+        assert_eq!(
+            map["x_supercovContinued"],
+            serde_json::json!([
+                ends_after(typed, "return x; }", 0),
+                ends_after(typed, "\n  return 0;\n", 0)
+            ])
+        );
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    /// An edit of the copy after its layout moves the layout's entries after
+    /// it and keeps those before; one inside the copy's text an entry places
+    /// drops the layout.
+    #[test]
+    fn an_edit_of_the_copy_moves_its_layout_or_drops_it() {
+        let code = "ab__cdé";
+        let layout = || {
+            Some(serde_json::json!({
+                "mappings": "",
+                "x_supercovAuthored": [0, 2, 0, 5, 1, 2],
+                "x_supercovReplaced": [2, 2, 2, 0],
+                "x_supercovContinued": [1, 2],
+            }))
+        };
+        let mut moved = layout();
+        move_authored(&mut moved, code, 4, 0, "xyz");
+        let moved = moved.unwrap();
+        assert_eq!(
+            moved["x_supercovAuthored"],
+            serde_json::json!([0, 2, 0, 8, 1, 2])
+        );
+        assert_eq!(moved["x_supercovReplaced"], serde_json::json!([2, 2, 2, 0]));
+        assert_eq!(moved["x_supercovContinued"], serde_json::json!([1, 2]));
+        let mut dropped = layout();
+        move_authored(&mut dropped, code, 3, 1, "");
+        let dropped = dropped.unwrap();
+        assert!(
+            dropped.get("x_supercovAuthored").is_none()
+                && dropped.get("x_supercovReplaced").is_none()
+        );
+        let mut none = None;
+        move_authored(&mut none, code, 0, 0, "x");
+        assert!(none.is_none());
+        let mut bare = Some(serde_json::json!({ "mappings": "" }));
+        move_authored(&mut bare, code, 0, 0, "x");
+        assert_eq!(bare, Some(serde_json::json!({ "mappings": "" })));
+    }
+
     // Sprockets reads directives only from the comments a file opens with.
     #[test]
     fn sprockets_directives_stay_where_sprockets_reads_them() {
@@ -2738,11 +3030,14 @@ mod tests {
         let mut output: crate::js_instrumenter::CandidateOutput = serde_json::from_value(serde_json::json!({
             "engine": "", "complete": true, "supportedSurface": "",
             "code": "(() => { runtime(); })();\nconst __b = 1;\n// The manifest.\n//= link_tree ../images\n//= link_tree ../builds\n",
-            "map": { "version": 3, "mappings": "AAAA;AACA;;;;" },
+            "map": { "version": 3, "mappings": "AAAA;AACA;;;;", "x_supercovAuthored": [0, 1, 0], "x_supercovReplaced": [] },
             "decisions": [], "points": [], "branches": [], "coverageLimitations": [], "limitations": []
         }))
         .unwrap();
         keep_directives_first(source, &mut output);
+        // The author's lines moved: the map no longer says where they are.
+        let map = output.map.as_ref().unwrap();
+        assert!(map.get("x_supercovAuthored").is_none() && map.get("x_supercovReplaced").is_none());
         assert!(
             output
                 .code

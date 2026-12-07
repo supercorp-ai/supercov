@@ -534,10 +534,23 @@ fn node_options(preload: &Path) -> String {
     .join(" ")
 }
 
-/// Supercov's part of `NODE_OPTIONS`, without the shell's.
+/// Supercov's part of `NODE_OPTIONS`, without the shell's. Beside the
+/// preload, what reads V8's coverage files through the copies is required:
+/// Node's test runner loads no `--import` preload in its own process, which
+/// reads its test files' coverage.
 fn own_node_options(preload: &Path) -> String {
+    let coverage = preload
+        .with_file_name("v8Coverage.cjs")
+        .display()
+        .to_string();
+    // Node splits NODE_OPTIONS at spaces, except inside double quotes.
+    let coverage = if coverage.contains(' ') {
+        format!("\"{coverage}\"")
+    } else {
+        coverage
+    };
     format!(
-        "--enable-source-maps --import={}",
+        "--enable-source-maps --import={} --require={coverage}",
         crate::workspace::file_url(preload)
     )
 }
@@ -3350,14 +3363,14 @@ fn rewrite_v8_coverage(workspace: &Path) {
         return;
     };
     let directory = workspace.join(directory);
-    let script = workspace.join(".supercov/node_modules/launchSupervisor.mjs");
+    let script = workspace.join(".supercov/node_modules/v8Coverage.cjs");
     let program = format!(
-        "import({}).then((module) => module.rewriteV8Coverage({}))",
-        serde_json::Value::from(crate::workspace::file_url(&script)),
+        "require({}).rewriteV8Coverage({})",
+        serde_json::Value::from(script.to_string_lossy()),
         serde_json::Value::from(directory.to_string_lossy()),
     );
     let _ = std::process::Command::new("node")
-        .args(["--input-type=module", "-e", &program])
+        .args(["-e", &program])
         .current_dir(workspace)
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_V8_COVERAGE")

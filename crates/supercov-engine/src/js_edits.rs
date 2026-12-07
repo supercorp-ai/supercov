@@ -615,9 +615,13 @@ impl EditList {
             if edit.group == Group::Replace {
                 cursor = edit.end;
                 replaced = Some((edit.at, edit.end));
-                if matches!(&edit.piece, Piece::Inserted(text) if text.is_empty()) {
-                    continue;
+                match edit.piece {
+                    Piece::Inserted(text) if !text.is_empty() => {
+                        pieces.push(Piece::Replaced(text, edit.at, edit.end));
+                    }
+                    _ => {}
                 }
+                continue;
             }
             pieces.push(edit.piece);
         }
@@ -866,6 +870,10 @@ pub(crate) fn is_supercovs(span: Span) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct Plan {
     pub(crate) list: EditList,
+    /// For each loop Supercov wraps in a `try`, where the loop ends and
+    /// where V8's range of what runs after it ends without Supercov (see
+    /// `ExtendedTransformer::continued`).
+    pub(crate) continued: Vec<(u32, u32)>,
     pub(crate) header: usize,
     /// Where the header goes, if before the author's first statement.
     pub(crate) top: Option<u32>,
@@ -1044,7 +1052,7 @@ mod replace_tests {
             vec![
                 Piece::Source(0, 2),
                 Piece::Inserted("(".into()),
-                Piece::Inserted("[`b`]".into()),
+                Piece::Replaced("[`b`]".into(), 2, 4),
                 Piece::Inserted(")".into()),
                 Piece::Source(4, 6),
             ]
@@ -1102,7 +1110,7 @@ mod order_tests {
             .into_iter()
             .map(|piece| match piece {
                 Piece::Source(start, end) => source[start as usize..end as usize].to_owned(),
-                Piece::Inserted(text) | Piece::Statement(text) => text,
+                Piece::Inserted(text) | Piece::Statement(text) | Piece::Replaced(text, ..) => text,
             })
             .collect()
     }

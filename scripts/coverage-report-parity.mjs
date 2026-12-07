@@ -493,7 +493,9 @@ function differences(expected, actual) {
 
 const report = [];
 try {
-  for (const [tool, measure] of Object.entries(tools)) {
+  // PARITY_TOOLS=node,c8 measures those tools alone.
+  const only = process.env.PARITY_TOOLS?.split(',');
+  for (const [tool, measure] of Object.entries(tools).filter(([tool]) => !only || only.includes(tool))) {
     const out = (variant) => {
       const directory = resolve(temporary, `${tool}-${variant}`);
       mkdirSync(directory, { recursive: true });
