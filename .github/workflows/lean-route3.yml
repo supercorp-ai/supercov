@@ -1,0 +1,117 @@
+name: Lean theorem route 3
+
+# Route 3 of generalising supergateway's instance theorems: where routes 1, 1b and 2 stop (a regular
+# expression or case mapping applied to the lifted value), a hosted Claude model states and proves the
+# general theorem with Lean as its checker (lean/SgTests/route3.py). Records tokens, dollars and
+# attempts per task.
+on:
+  push:
+    branches: ["lean/**", "claude/lean-**"]
+    paths:
+      - ".github/workflows/lean-route3.yml"
+      - "lean/SgTests/route3.py"
+      - "lean/SgTests/data/route3-tasks.jsonl"
+
+concurrency:
+  group: lean-route3-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  SUPERGATEWAY_SHA: 0e25afeeefe4000b2ef99a1b7aa38675464091f4
+
+jobs:
+  route3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      # the pilot: one task per function; drop it to run all 21
+      ROUTE3_ONE_PER_FUNCTION: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-sg-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml', 'lean/SgTests/**', 'crates/supercov-lean/src/**') }}
+          restore-keys: lean-sg-
+      - name: Build the translator
+        run: cargo build -p supercov-lean --release
+      - name: Translate and build this shard's test programs
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$sg"
+          git -C "$sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          (cd "$sg" && npm ci --ignore-scripts --no-audit --no-fund)
+          files=$(python3 lean/SgTests/route3.py files lean/SgTests/data/route3-tasks.jsonl ${{ matrix.shard }}/4)
+          echo "files: $files"
+          [ -n "$files" ] || exit 0
+          lean/SgTests/gen.sh "$sg" $files > /dev/null
+          cd lean
+          lake build SgTheorems.General $(for f in $files; do echo "SgGen.P_$(printf '%s' "${f%.ts}" | sed 's/[^A-Za-z0-9]/_/g')"; done) > "$RUNNER_TEMP/build.txt" 2>&1 || { tail -50 "$RUNNER_TEMP/build.txt"; exit 1; }
+      - name: The model writes each general theorem
+        working-directory: lean
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          pip install --quiet anthropic
+          touch "$RUNNER_TEMP/route3-${{ matrix.shard }}.jsonl"
+          export SG_MEMWRAP="sudo env PATH=$PATH HOME=$HOME systemd-run --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 --uid=$(id -u) --gid=$(id -g)"
+          SG_LIMIT=300 python3 SgTests/route3.py run SgTests/data/route3-tasks.jsonl "$RUNNER_TEMP/supergateway" "$RUNNER_TEMP/route3-${{ matrix.shard }}.jsonl" ${{ matrix.shard }}/4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: route3-${{ matrix.shard }}
+          path: ${{ runner.temp }}/route3-${{ matrix.shard }}.jsonl
+
+  summary:
+    needs: route3
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: route3-*
+          path: r
+          merge-multiple: true
+      - name: Summary
+        run: |
+          cat r/route3-*.jsonl > route3.jsonl
+          python3 - route3.jsonl >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import collections, json, sys
+          rs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+          ok = [r for r in rs if r.get('accepted')]
+          print(f"### Route 3: {len(ok)} of {len(rs)} tasks accepted, {len({r['theorem'] for r in ok})} theorems\n")
+          print(f"- dollars {sum(r.get('dollars', 0) for r in rs):.2f}; tokens in {sum(r.get('input_tokens', 0) for r in rs)}, "
+                f"out {sum(r.get('output_tokens', 0) for r in rs)}, cache read {sum(r.get('cache_read_tokens', 0) for r in rs)}, "
+                f"cache write {sum(r.get('cache_write_tokens', 0) for r in rs)}")
+          print(f"- lean_check attempts {sum(r.get('attempts', 0) for r in rs)}, turns {sum(r.get('turns', 0) for r in rs)}\n")
+          print('| function | theorem | accepted | attempts | turns | $ | hypotheses | stop |\n|---|---|---|---|---|---|---|---|')
+          for r in sorted(rs, key=lambda r: (r['export'], r['theorem'])):
+              h = '; '.join((r.get('statement') or {}).get('hypotheses', []))[:120].replace('|', '\\|')
+              print(f"| {r['export']} | {r['theorem'].split('.')[-2:]} | {r.get('accepted')} | {r.get('attempts')} | {r.get('turns')} | "
+                    f"{r.get('dollars')} | {h} | {r.get('stop', '')} |")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: route3
+          path: route3.jsonl
