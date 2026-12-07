@@ -2501,9 +2501,17 @@ mod tests {
         // Node's as it is.
         let plain = r"C:\Users\runner\hook.cjs";
         assert_eq!(node_option_value(plain), plain);
-        assert!(
-            own_node_options(Path::new("/a b/.supercov/node_modules/register.mjs"))
-                .ends_with(r#"--require="/a b/.supercov/node_modules/v8CoverageHook.cjs""#)
+        // The hook's path, joined by this platform's separator, reaches Node
+        // whole.
+        let preload = Path::new("/a b/.supercov/node_modules/register.mjs");
+        let options = own_node_options(preload);
+        let (_, require) = options.split_once(" --require=").unwrap();
+        assert_eq!(
+            as_node_reads(require),
+            preload
+                .with_file_name("v8CoverageHook.cjs")
+                .display()
+                .to_string()
         );
     }
 
