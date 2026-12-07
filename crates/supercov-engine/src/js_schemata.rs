@@ -1937,6 +1937,12 @@ struct Switches<'p, 'a> {
     edits: std::cell::RefCell<crate::js_edits::Edits>,
     /// The switches on a body's or a `case`'s statements.
     bodies: std::cell::RefCell<crate::js_edits::Edits>,
+    /// The source, for where a statement leaves its `;` out.
+    source: &'a str,
+    /// By where a statement starts: the end of the author's statement before
+    /// it, which leaves its `;` out. A switch that opens there, with `(`,
+    /// puts that `;` in, or the two would read as one call.
+    unterminated_before: HashMap<u32, u32>,
 }
 
 /// Where the author's node goes in a switch printed to split its text.
@@ -2049,6 +2055,9 @@ impl<'a> Switches<'_, 'a> {
             name.as_deref(),
         );
         let (open, close) = split(&crate::js_copy::print_expression(&printed));
+        if let Some(&end) = self.unterminated_before.get(&span.start) {
+            self.edits.borrow_mut().terminate(end);
+        }
         // The switch keeps its place whatever is around it, and the
         // author's node its own whatever its precedence (`a, b`).
         let sequence = matches!(expression, Expression::SequenceExpression(_));
@@ -2243,6 +2252,16 @@ fn statements_bounds(statements: &[Statement<'_>]) -> Option<(u32, u32)> {
 }
 
 impl<'a> VisitMut<'a> for Switches<'_, 'a> {
+    fn visit_statements(&mut self, statements: &mut oxc_allocator::Vec<'a, Statement<'a>>) {
+        for pair in statements.windows(2) {
+            if crate::js_edits::unterminated(&pair[0], self.source) {
+                self.unterminated_before
+                    .insert(pair[1].span().start, pair[0].span().end);
+            }
+        }
+        walk_mut::walk_statements(self, statements);
+    }
+
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
         let key = PlaceKey::Node(expression.address());
         walk_mut::walk_expression(self, expression);
@@ -2306,6 +2325,8 @@ pub(crate) fn place<'a>(
         bodies: std::cell::RefCell::new(crate::js_edits::Edits::new(
             crate::js_edits::Stage::StrongBody,
         )),
+        source: program.source_text,
+        unterminated_before: HashMap::default(),
     };
     switches.visit_program(program);
     let mutants = plans
