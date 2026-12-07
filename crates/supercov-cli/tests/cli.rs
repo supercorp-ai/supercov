@@ -22340,11 +22340,19 @@ fn a_patch_of_a_failed_or_stale_run_says_what_it_can() {
 
 /// After its build a Rust run says which files the build did not compile
 /// and reads back what its builds settled of each `#[cfg]` gate: either
-/// failing ends the run, by `cargo test` or by nextest.
+/// failing ends the run, by `cargo test` or by nextest. A target directory
+/// it cannot read declines nothing: every file stays in the denominator.
 #[test]
 fn a_rust_run_whose_step_after_the_build_fails_says_so() {
+    // The note on files not compiled comes once the tests have run: the
+    // run's third line, `cargo test`'s fifth after two of libtest's.
     for (command, fault, place) in [
-        (&["cargo", "test"][..], "diagnostics@3", "diagnostics"),
+        (&["cargo", "test"][..], "diagnostics@5", "diagnostics"),
+        (
+            &["cargo", "nextest", "run"][..],
+            "diagnostics@3",
+            "diagnostics",
+        ),
         (
             &["cargo", "test"][..],
             "fs.read_dir#rust-runtime.settle-under.read-dir",
@@ -22375,6 +22383,42 @@ fn a_rust_run_whose_step_after_the_build_fails_says_so() {
         let stderr = ran.stderr();
         assert_eq!(ran.code(), 1, "{command:?} {fault}: {stderr}");
         assert!(fired_at(&stderr, place), "{command:?} {fault}: {stderr}");
+        if fault.starts_with("diagnostics") {
+            // The line the fault took is the note on files not compiled: the
+            // tests had run and said so last (`Doc-tests` under `cargo test`,
+            // nextest's `Summary`), and that note was not written.
+            let before = stderr
+                .lines()
+                .take_while(|text| !text.contains("fault at"))
+                .last()
+                .unwrap_or_default();
+            assert!(
+                (before.contains("Doc-tests") || before.contains("Summary"))
+                    && !stderr.contains("did not compile"),
+                "{command:?} {fault}: {stderr}"
+            );
+        }
+        if command[1] == "test" && fault.starts_with("diagnostics") {
+            let unread = project.supercov_with(
+                &arguments,
+                &[(
+                    "SUPERCOV_TEST_FAULT",
+                    "fs.read_dir#rust-project.collect-depinfo-files.read-dir",
+                )],
+            );
+            let stderr = unread.stderr();
+            assert_eq!(unread.code(), 0, "{stderr}");
+            assert!(!stderr.contains("did not compile"), "{stderr}");
+            let files = project
+                .supercov(&["runs", "latest", "scope", "--files"])
+                .succeeds();
+            assert!(
+                files
+                    .lines()
+                    .any(|line| line.contains("INCLUDED") && line.contains("src/gated.rs")),
+                "{files}"
+            );
+        }
     }
 }
 
