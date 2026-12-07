@@ -572,15 +572,35 @@ fn diffs_with_the_newest_and_merges_only_with_its_own_release(
         let diff = installed.answers("diff", &["diff", installed.id("full"), newest_id]);
         assert!(diff.contains("Nothing was gained or lost."), "{diff}");
 
-        // Releases instrument differently, so their runs do not merge; the
-        // refusal names the release and what to do.
-        let refused = installed
-            .supercov(&["merge", installed.id("shard-1"), newest_id])
-            .exits(2);
-        assert!(
-            refused.contains("instruments differently") && refused.contains("Measure it again"),
-            "{refused}"
-        );
+        // Releases that instrument differently do not merge; the refusal
+        // names the release and what to do. A release that changed nothing
+        // the instrumenter does (one that only changed the GitHub Actions,
+        // say) merges with the one before it.
+        let instrumenter = |run: &Path| -> String {
+            let metadata: Value =
+                serde_json::from_str(&fs::read_to_string(run.join("run.json")).unwrap()).unwrap();
+            metadata["integrity"]["fingerprint"]["instrumenter"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let alike = instrumenter(&recording.directory.join("runs/shard-1"))
+            == instrumenter(&stored)
+            && !instrumenter(&stored).is_empty();
+        if alike {
+            let merged = installed
+                .supercov(&["merge", installed.id("shard-1"), newest_id])
+                .exits(0);
+            assert!(merged.contains("merged run run_"), "{merged}");
+        } else {
+            let refused = installed
+                .supercov(&["merge", installed.id("shard-1"), newest_id])
+                .exits(2);
+            assert!(
+                refused.contains("instruments differently") && refused.contains("Measure it again"),
+                "{refused}"
+            );
+        }
     }
 }
 
