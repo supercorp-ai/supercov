@@ -17789,9 +17789,15 @@ fn a_rust_run_that_cannot_put_its_wrangler_in_place_says_so() {
 #[test]
 fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
     for (fault, said) in [
-        ("fs.create_dir_all@17", "injected fault at fs"),
+        (
+            "fs.create_dir_all#rust-worker.evidence.create-dir-all",
+            "rust-worker.evidence.create-dir-all",
+        ),
         ("fs.write@7", "rust-worker-0"),
-        ("fs.create_dir_all@18", "injected fault at fs"),
+        (
+            "fs.create_dir_all#rust-worker.inspectors.create-dir-all",
+            "rust-worker.inspectors.create-dir-all",
+        ),
         ("fs.write@8", "injected fault at fs"),
         ("fs.write@9", "injected fault at fs"),
         ("fs.read_to_string@21", "wrangler.toml"),

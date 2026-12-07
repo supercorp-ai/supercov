@@ -1111,9 +1111,11 @@ impl RustWorkerServer {
                 .join(run_id)
                 .join(format!("rust-worker-{index}"));
             let evidence = directory.join("evidence");
+            // fault-site: rust-worker.evidence.create-dir-all
             fs::create_dir_all(&evidence).map_err(|error| error.to_string())?;
             let hook = write_hook(&directory)?;
             let notes = directory.join("inspectors");
+            // fault-site: rust-worker.inspectors.create-dir-all
             fs::create_dir_all(&notes).map_err(|error| error.to_string())?;
             let others = {
                 let evidence = evidence.clone();
