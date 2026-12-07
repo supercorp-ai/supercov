@@ -85,3 +85,26 @@ test('listening on an address the machine lacks: an unhandled error event ends t
   assert.ok(r.err.includes("throw er; // Unhandled 'error' event"))
   assert.match(r.err, /^Error: listen EADDRNOTAVAIL: address not available 10\.255\.255\.1$/m)
 })
+
+test('a child that exited runs nothing more, whatever reaches it after', async (t) => {
+  const { createServer } = await import('node:http')
+  let res
+  const server = createServer((req, r) => {
+    res = r
+    r.writeHead(200, { 'content-type': 'text/plain' })
+    r.flushHeaders()
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const child = spawn('node', ['exited-reader.mjs', String(server.address().port)], { stdio: 'pipe' })
+  let out = ''
+  child.stdout.setEncoding('utf8').on('data', (c) => {
+    out += c
+  })
+  const [code] = await once(child, 'close')
+  res.end('body')
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(code, 0)
+  assert.equal(out, 'headers ')
+})

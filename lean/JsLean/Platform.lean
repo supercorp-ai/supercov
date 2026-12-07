@@ -348,6 +348,10 @@ def timerDelay (v : Val) : JS Nat := do
 def schedule (fn : Val) (delay : Nat) (args : Array Val) (every : Option Nat := none) : JS Nat := do
   let h ← get
   let id := h.nextTimer
+  -- an instance that exited schedules nothing (its pending deliveries may still call its code)
+  if h.inst > 0 && h.ended.contains h.inst then
+    set { h with nextTimer := id + 1 }
+    return id
   set { h with nextTimer := id + 1,
                timers := h.timers.push { id, due := h.clock + delay, seq := id, fn, args, every, inst := h.inst } }
   return id
@@ -457,7 +461,7 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     modify fun h => { h with
       timers := h.timers.filter (·.inst != i), held := h.held.filter (· != i),
       waiting := h.waiting.filter (· != i), exiters := h.exiters.filter (·.1 != i),
-      crashers := h.crashers.filter (·.1 != i) }
+      crashers := h.crashers.filter (·.1 != i), ended := h.ended.push i }
     return .undef
   -- `fn(error)` ends spawned instance `a0` when a macrotask of it throws (`Loop.runLoop`)
   | "lean:prim#onCrash" => some do

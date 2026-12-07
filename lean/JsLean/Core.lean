@@ -280,6 +280,9 @@ structure Heap where
   /-- Spawned program instances that die of an exception their macrotask threw (a Node process
   exits on an uncaught exception), with the function that ends each. -/
   crashers : Array (Nat × Val) := #[]
+  /-- Spawned program instances that have exited: what their code still schedules never runs (a
+  process that exited runs nothing more). -/
+  ended : Array Nat := #[]
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
