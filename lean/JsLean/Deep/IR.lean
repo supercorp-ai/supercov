@@ -192,6 +192,8 @@ structure Module where
   functionValue : Array (Nat × Expr)
   exports : Array (String × Bool × Nat)
   functions : Array (String × Nat × Nat)
+  /-- Each function's `name` by id; `?` where the source does not decide it. -/
+  names : Array String := #[]
   deriving Inhabited
 
 /-- A linked program (`Program.lean`'s tables) over its modules. -/
@@ -329,7 +331,8 @@ def Writer.module (w : Writer) (m : Module) : Writer :=
   let w := (w.optNat m.instantiate).optNat m.body
   let w := w.arr m.functionValue fun w (n, e) => (w.nat n).expr e
   let w := w.arr m.exports fun w (n, b, k) => ((w.str n).bool b).nat k
-  w.arr m.functions fun w (n, l, f) => ((w.str n).nat l).nat f
+  let w := w.arr m.functions fun w (n, l, f) => ((w.str n).nat l).nat f
+  w.arr m.names Writer.str
 
 /-! ## Decoding -/
 
@@ -474,8 +477,9 @@ def module : Reader Module := do
   let functionValue ← arr do return (← nat, ← expr)
   let exports ← arr do return (← str, ← bool, ← nat)
   let functions ← arr do return (← str, ← nat, ← nat)
+  let names ← arr str
   return { name, defs, fns, arities, tdz, importNames, importCanon, instantiate, body,
-           functionValue, exports, functions }
+           functionValue, exports, functions, names }
 
 def run {α} (r : Reader α) (b : ByteArray) : Except String α :=
   ((ReaderT.run r b).run 0).map (·.1)

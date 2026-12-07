@@ -800,6 +800,15 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
         if protoNames.contains k.toString then unsup "setting a prototype name"
         modifyObj a fun o => { o with props := o.props.push (k, x) }
   | .undef | .null => throw (.throw (.str (Str.ofString "TypeError")))
+  -- `Set.prototype.add = f` (a test's mock): calls of `set.add` call `f` until the built-in is
+  -- put back.
+  | .ext n =>
+    if (n == "global:Set.prototype" || n == "global:Map.prototype") && setMapMethodNames.contains k.toString then
+      let name := (n.drop 7).toString ++ "." ++ k.toString
+      modify fun h =>
+        let gs := h.globals.filter (·.1 != name)
+        { h with globals := if (match x with | .ext e => e == "global:" ++ name | _ => false) then gs else gs.push (name, x) }
+    else unsup "setting a property of a primitive"
   | _ => unsup "setting a property of a primitive"
 
 def putProp (v : Val) (k : Key) (x : Val) : JS Unit := putPropWith (fun _ _ _ => unsup "a setter called without dispatch") v k x

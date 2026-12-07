@@ -32,6 +32,7 @@ ALIASES = {
     'content-type': 'npm/content_type.mjs',
     'ws': 'npm/ws.mjs',
     'lean-mcp-ajv-provider': 'npm/mcp_ajv_provider.mjs',
+    '@hono/node-server': 'npm/hono_node_server.mjs',
 }
 # Node builtins answer to their bare names too.
 for _spec, _rel in list(ALIASES.items()):
@@ -215,7 +216,8 @@ packages = {}
 # bundles too large to compile per test file, or CommonJS behind an ES-module face.
 FOLLOWED = {'@modelcontextprotocol/sdk', 'eventsource', 'eventsource-parser', 'yargs', 'yargs-parser', 'cliui',
             'y18n', 'escalade', 'string-width', 'strip-ansi', 'wrap-ansi', 'ansi-regex', 'ansi-styles', 'emoji-regex',
-            'jsonc-parser', '@modelcontextprotocol/server', '@modelcontextprotocol/client', '@modelcontextprotocol/core'}
+            'jsonc-parser', '@modelcontextprotocol/server', '@modelcontextprotocol/client', '@modelcontextprotocol/core',
+            '@modelcontextprotocol/node'}
 
 
 def bare_ok(spec):
@@ -239,7 +241,28 @@ for f in seen:
         if r:
             mocked_files.add(r)
 packages.clear()
-seen = closure(mocked_files)
+
+
+def first_mocks(src):
+    """Where the test file first mocks each file."""
+    first = {}
+    for m in re.finditer(r'mock\.module\(\s*' + MOCK_URL.pattern, src):
+        r = resolve(test, m.group(1))
+        if r and r not in first:
+            first[r] = m.start()
+    return first
+
+
+def real_import(m, first):
+    """A dynamic `import()` in the test file above its mock of that file: the real module."""
+    if not (m.group(2) and m.group(2).startswith('.')):
+        return None
+    r = resolve(test, m.group(2))
+    return r if r in first and m.start() < first[r] else None
+
+
+test_src = open(os.path.join(root, test)).read()
+seen = closure(mocked_files - {r for m in IMPORT.finditer(test_src) if (r := real_import(m, first_mocks(test_src)))})
 
 
 def rewrite(f, src):
@@ -247,10 +270,17 @@ def rewrite(f, src):
         r = resolve(f, m.group(1))
         return f"'mock-file:{r}'" if r in mocked_files else m.group(0)
 
+    # A dynamic `import()` in the test file above its mock of that file gets the real module, as
+    # in Node.
+    first = first_mocks(src) if f == test else {}
+
     def imp(m):
         spec = next(g for g in m.groups() if g)
         if spec.startswith('.') and resolve(f, spec) in mocked_files:
-            return m.group(0).replace(spec, 'mock-file:' + resolve(f, spec))
+            r = resolve(f, spec)
+            if f == test and real_import(m, first):
+                return m.group(0)
+            return m.group(0).replace(spec, 'mock-file:' + r)
         return m.group(0)
 
     return IMPORT.sub(imp, MOCK_URL.sub(url, src))

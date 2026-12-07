@@ -1,0 +1,194 @@
+// The web `ReadableStream` (default streams, one reader at a time, a high-water mark of one chunk),
+// following the WHATWG Streams algorithms: the source's `start` runs in the constructor, `pull`
+// runs once start settles and again whenever the queue is below one chunk, `cancel` empties it.
+
+function settle() {
+  let resolve, reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+class ReadableStreamDefaultController {
+  constructor(stream) {
+    this._stream = stream
+  }
+  get desiredSize() {
+    const s = this._stream
+    if (s._state === 'errored') return null
+    if (s._state === 'closed') return 0
+    return 1 - s._queue.length
+  }
+  enqueue(chunk) {
+    const s = this._stream
+    if (s._closeRequested || s._state !== 'readable') throw new TypeError('Invalid state: Controller is already closed')
+    const request = s._reader !== null ? s._reader._requests.shift() : undefined
+    if (request !== undefined) request.resolve({ value: chunk, done: false })
+    else s._queue.push(chunk)
+    s._pullIfNeeded()
+  }
+  close() {
+    const s = this._stream
+    if (s._closeRequested || s._state !== 'readable') throw new TypeError('Invalid state: Controller is already closed')
+    s._closeRequested = true
+    if (s._queue.length === 0) s._close()
+  }
+  error(e) {
+    const s = this._stream
+    if (s._state === 'readable') s._error(e)
+  }
+}
+
+class ReadableStreamDefaultReader {
+  constructor(stream) {
+    if (stream._reader !== null) throw new TypeError('Invalid state: ReadableStream is locked')
+    this._stream = stream
+    this._requests = []
+    this._closed = settle()
+    this._closed.promise.catch(() => {})
+    stream._reader = this
+    if (stream._state === 'closed') this._closed.resolve(undefined)
+    else if (stream._state === 'errored') this._closed.reject(stream._storedError)
+  }
+  get closed() {
+    return this._closed.promise
+  }
+  read() {
+    const s = this._stream
+    if (s === null) return Promise.reject(new TypeError('Invalid state: The reader is not attached to a stream'))
+    s._disturbed = true
+    if (s._state === 'closed') return Promise.resolve({ value: undefined, done: true })
+    if (s._state === 'errored') return Promise.reject(s._storedError)
+    if (s._queue.length > 0) {
+      const value = s._queue.shift()
+      if (s._closeRequested && s._queue.length === 0) s._close()
+      else s._pullIfNeeded()
+      // (Node builds this result with `done` first; a pending read's has `value` first.)
+      return Promise.resolve({ done: false, value })
+    }
+    const request = settle()
+    this._requests.push(request)
+    s._pullIfNeeded()
+    return request.promise
+  }
+  cancel(reason) {
+    if (this._stream === null) return Promise.reject(new TypeError('Invalid state: The reader is not attached to a stream'))
+    return this._stream._cancel(reason)
+  }
+  releaseLock() {
+    const s = this._stream
+    if (s === null) return
+    const error = new TypeError('Invalid state: Releasing reader')
+    for (const r of this._requests) r.reject(error)
+    this._requests = []
+    if (s._state === 'readable') this._closed.reject(error)
+    else {
+      this._closed = settle()
+      this._closed.promise.catch(() => {})
+      this._closed.reject(error)
+    }
+    s._reader = null
+    this._stream = null
+  }
+}
+
+export class ReadableStream {
+  constructor(source, strategy) {
+    const src = source === undefined || source === null ? {} : source
+    this._source = src
+    this._queue = []
+    this._state = 'readable'
+    this._storedError = undefined
+    this._closeRequested = false
+    this._started = false
+    this._pulling = false
+    this._pullAgain = false
+    this._disturbed = false
+    this._reader = null
+    this._controller = new ReadableStreamDefaultController(this)
+    const started = src.start !== undefined ? src.start.call(src, this._controller) : undefined
+    Promise.resolve(started).then(
+      () => {
+        this._started = true
+        this._pullIfNeeded()
+      },
+      (e) => this._controller.error(e),
+    )
+  }
+  get locked() {
+    return this._reader !== null
+  }
+  getReader(options) {
+    if (options !== undefined && options !== null && options.mode !== undefined) {
+      throw new TypeError('a ReadableStream reader mode other than the default')
+    }
+    return new ReadableStreamDefaultReader(this)
+  }
+  cancel(reason) {
+    if (this._reader !== null) return Promise.reject(new TypeError('Invalid state: ReadableStream is locked'))
+    return this._cancel(reason)
+  }
+  _shouldPull() {
+    if (!this._started || this._closeRequested || this._state !== 'readable') return false
+    if (this._reader !== null && this._reader._requests.length > 0) return true
+    return 1 - this._queue.length > 0
+  }
+  _pullIfNeeded() {
+    if (this._source.pull === undefined || !this._shouldPull()) return
+    if (this._pulling) {
+      this._pullAgain = true
+      return
+    }
+    this._pulling = true
+    let pulled
+    try {
+      pulled = Promise.resolve(this._source.pull.call(this._source, this._controller))
+    } catch (e) {
+      pulled = Promise.reject(e)
+    }
+    pulled.then(
+      () => {
+        this._pulling = false
+        if (this._pullAgain) {
+          this._pullAgain = false
+          this._pullIfNeeded()
+        }
+      },
+      (e) => this._controller.error(e),
+    )
+  }
+  _close() {
+    this._state = 'closed'
+    const reader = this._reader
+    if (reader === null) return
+    for (const r of reader._requests) r.resolve({ value: undefined, done: true })
+    reader._requests = []
+    reader._closed.resolve(undefined)
+  }
+  _error(e) {
+    this._state = 'errored'
+    this._storedError = e
+    this._queue = []
+    const reader = this._reader
+    if (reader === null) return
+    for (const r of reader._requests) r.reject(e)
+    reader._requests = []
+    reader._closed.reject(e)
+  }
+  _cancel(reason) {
+    this._disturbed = true
+    if (this._state === 'closed') return Promise.resolve(undefined)
+    if (this._state === 'errored') return Promise.reject(this._storedError)
+    this._queue = []
+    this._close()
+    let cancelled
+    try {
+      cancelled = Promise.resolve(this._source.cancel !== undefined ? this._source.cancel.call(this._source, reason) : undefined)
+    } catch (e) {
+      cancelled = Promise.reject(e)
+    }
+    return cancelled.then(() => undefined)
+  }
+}

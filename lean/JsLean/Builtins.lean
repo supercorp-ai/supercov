@@ -440,6 +440,9 @@ def newPromiseWith (d : Dispatch) (executor : Val) : JS Val := do
 function's id is the first argument). -/
 def arityFid : Nat := 1152921504606846977
 
+/-- The reserved id a linked program's dispatch answers with a function's `name`. -/
+def nameFid : Nat := 1152921504606846978
+
 def fidArg (args : Array Val) : Nat :=
   match args[0]? with
   | some (Val.num f) => f.toUInt64.toNat
@@ -450,6 +453,13 @@ def getPropD (d : Dispatch) (v : Val) (k : Key) : JS Val := do
     if let .ref a := v then
       if let .closure fid _ := (← load a).kind then
         return ← d arityFid .undef #[] #[.num (Float.ofNat fid)]
+  if k == Str.ofString "name" then
+    if let .ref a := v then
+      let o ← load a
+      if let .closure fid _ := o.kind then
+        -- An own `name` (set by `Object.defineProperty`) first.
+        if o.props.all (·.1 != k) && o.hidden.all (·.1 != k) then
+          return ← d nameFid .undef #[] #[.num (Float.ofNat fid)]
   getPropWith (fun g recv => callVal d g recv #[]) v k
 
 def getVD (d : Dispatch) (v k : Val) : JS Val := do getPropD d v (← toKey k)
@@ -544,6 +554,18 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
     let i ← toNum a0
     let i := if i.isNaN then 0 else i.floorK
     return .num (if 0 ≤ i && i < s.size.toFloat then s[i.toUInt64.toNat]!.toNat.toFloat else 0.0 / 0.0)
+  -- The code point at a UTF-16 index: a surrogate pair read as one; `undefined` out of range.
+  | "codePointAt" =>
+    let x ← toNum a0
+    let i := if x.isNaN then 0 else if x < 0 then -((-x).floorK) else x.floorK
+    if i < 0 || i ≥ s.size.toFloat then return .undef
+    let k := i.toUInt64.toNat
+    let hi := s[k]!.toNat
+    if 0xD800 ≤ hi && hi ≤ 0xDBFF && k + 1 < s.size then
+      let lo := s[k + 1]!.toNat
+      if 0xDC00 ≤ lo && lo ≤ 0xDFFF then
+        return .num ((hi - 0xD800) * 0x400 + (lo - 0xDC00) + 0x10000).toFloat
+    return .num hi.toFloat
   | "repeat" =>
     let n ← toNum a0
     if n < 0 || n.isInf then typeError "RangeError" else
@@ -789,6 +811,43 @@ def setMethod (a : Ref) (o : Obj) (es : Array Val) (m : String) (args : Array Va
   | "entries" => do newIter (← es.mapM fun k => newArray #[k, k])
   | _ => unsup s!"Set.prototype.{m}"
 
+/-- `map.forEach(f, thisArg)` and `set.forEach(f, thisArg)`: `f(value, key, collection)` for each
+entry, the live entries in order, so entries added by `f` are visited too. An entry deleted while
+the walk runs (the spec's walk skips the hole and keeps its place) is outside the model: the
+entries here are kept without holes. -/
+def mapSetForEach (d : Dispatch) (a : Ref) (args : Array Val) : JS Val := do
+  let f := arg args 0
+  unless ← isCallable f do unsup "Map/Set forEach of a value that is not a function"
+  let entries : JS (Array (Val × Val)) := do
+    match (← load a).kind with
+    | .map es => return es
+    | .set es => return es.map fun k => (k, k)
+    | _ => return #[]
+  let mut seen : Array Val := #[]
+  let mut i := 0
+  -- (A walk is bounded: each step visits one entry, and entries are added only by `f`.)
+  for _ in [0:1000000] do
+    let es ← entries
+    -- The entries visited so far must still lead the collection.
+    unless seen.size ≤ es.size && (← (List.range seen.size).allM fun j => strictEq es[j]!.1 seen[j]!) do
+      unsup "Map/Set forEach with entries deleted during the walk"
+    if h : i < es.size then
+      let (k, v) := es[i]
+      seen := seen.push k
+      discard (callVal d f (arg args 1) #[v, k, .ref a])
+      i := i + 1
+    else return .undef
+  unsup "Map/Set forEach past the loop bound"
+
+/-- The built-in `Set.prototype` / `Map.prototype` method `m` on the collection at `a`. -/
+def setMapBuiltin (d : Dispatch) (a : Ref) (m : String) (args : Array Val) : JS Val := do
+  let o ← load a
+  if m == "forEach" && !isWeak o then return ← mapSetForEach d a args
+  match o.kind with
+  | .map es => mapMethod a o es m args
+  | .set es => setMethod a o es m args
+  | _ => unsup s!"{m} of a value that is not a Map or Set"
+
 /-- `recv.m(...args)` for everything except regular expressions (see `JsLean.Methods`). -/
 def callMethodBase (d : Dispatch) (recv : Val) (m : String) (args : Array Val) : JS Val := do
   match recv with
@@ -803,8 +862,13 @@ def callMethodBase (d : Dispatch) (recv : Val) (m : String) (args : Array Val) :
       let o ← load a
       match o.kind with
       | .array => arrMethod d a o m args
-      | .map es => mapMethod a o es m args
-      | .set es => setMethod a o es m args
+      | .map _ | .set _ =>
+        -- A method the program replaced on `Set.prototype` / `Map.prototype` (a test's mock).
+        let proto := if o.kind matches .set _ then "Set.prototype." else "Map.prototype."
+        let gs := (← get).globals
+        match (if isWeak o then none else gs.find? (·.1 == proto ++ m)) with
+        | some (_, f) => callVal d f recv args
+        | none => setMapBuiltin d a m args
       | .promise .. =>
         match m with
         | "then" => promiseThen a (arg args 0) (arg args 1)
@@ -932,7 +996,14 @@ def jsonStringifyWith (d : Dispatch) (args : Array Val) : JS Val := do
 
 /-- A global function call: the library's, or the caller's (`Ext`). -/
 def globalCall (d : Dispatch) (name : String) (args : Array Val) : JS Val :=
-  if name == "JSON.stringify" && args.size > 1 then jsonStringifyWith d args else
+  if name == "JSON.stringify" then
+    if args.size > 1 then jsonStringifyWith d args
+    -- A `toJSON` method (a `Date`) needs calling: the serializer with the dispatch.
+    else tryCatch (match pureGlobal? name args with | some run => run | none => jsonStringifyWith d args)
+      fun e => match e with
+        | .unsup "JSON.stringify calling toJSON" => jsonStringifyWith d args
+        | e => throw e
+  else
   match pureGlobal? name args with
   | some run => run
   | none => callVal d (.ext ("global:" ++ name)) .undef args
@@ -1018,13 +1089,23 @@ def standaloneCells (tdz : Array Bool) (imports : Array String) (canon : Array S
     cells := cells.push (← extCell value? n (canon[i]?.getD n))
   return own ++ cells
 
-/-- A module namespace object: each export a getter reading the exporter's cell (live). -/
+/-- Code-unit order of keys (a module namespace lists its exports so). -/
+def keyLt (a b : Key) : Bool := Id.run do
+  for i in [0:min a.size b.size] do
+    if a[i]! != b[i]! then return a[i]!.toNat < b[i]!.toNat
+  return a.size < b.size
+
+/-- A module namespace object: each export an enumerable getter reading the exporter's cell
+(live), the exports in code-unit order of their names. -/
 def newNamespace (entries : Array (String × Val)) : JS Val := do
+  let entries := (entries.map fun (k, c) => (Str.ofString k, c)).qsort (fun a b => keyLt a.1 b.1)
   let mut hidden := #[]
   for (k, cell) in entries do
     let g ← alloc { kind := .native "nsGet" #[cell], props := #[] }
-    hidden := hidden.push (Str.ofString k, Slot.accessor (.ref g) .undef)
-  return .ref (← alloc { kind := .plain, props := #[], hidden })
+    hidden := hidden.push (k, Slot.accessor (.ref g) .undef)
+  let o : Obj := { kind := .plain, props := #[], hidden, enumAt := hidden.map (·.1, 0),
+                   enumAccessors := !hidden.isEmpty }
+  return .ref (← alloc o)
 
 /-- What a module's import slot is bound to in a linked program: module `k`'s slot `s` (its own
 cell, or with `s` past its own cells, its namespace cell), or an untranslated value. -/

@@ -2,6 +2,8 @@
 // servers). Bodies stream: `res.body.getReader()` sees each chunk as the server writes it.
 import { deliver, STATUS_CODES } from './http.mjs'
 import { EventEmitter } from './events.mjs'
+import { AbortController } from './abort.mjs'
+import { outside } from 'lean:prim'
 
 export class Headers {
   constructor(init) {
@@ -127,32 +129,51 @@ class BodyStream {
   }
 }
 
+// Everything a body holds, read to the end: a response's own stream or a web ReadableStream.
+async function readAll(body) {
+  if (body === null) return Buffer.alloc(0)
+  if (body instanceof BodyStream) return body._all()
+  const reader = body.getReader()
+  const parts = []
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    parts.push(typeof value === 'string' ? Buffer.from(value) : value)
+  }
+  return Buffer.concat(parts)
+}
+
 export class Response {
+  // `body` is null, text, bytes, a web ReadableStream, or (from fetch) the stream the wire fills.
   constructor(body, init) {
     this.status = init !== undefined && init.status !== undefined ? init.status : 200
     this.statusText = init !== undefined && init.statusText !== undefined ? init.statusText : ''
     this.headers = new Headers(init === undefined ? undefined : init.headers)
     this.ok = this.status >= 200 && this.status < 300
     this.redirected = false
-    this.type = 'basic'
+    this.type = 'default'
     this.url = ''
-    this.body = new BodyStream()
-    if (body !== undefined && body !== null) {
+    if (body === undefined || body === null) this.body = null
+    else if (typeof body === 'string' || body instanceof Uint8Array) {
+      this.body = new BodyStream()
       this.body._push(typeof body === 'string' ? Buffer.from(body) : body)
-    }
-    if (body !== null) this.body._end()
+      this.body._end()
+      if (typeof body === 'string' && !this.headers.has('content-type')) this.headers.set('content-type', 'text/plain;charset=UTF-8')
+    } else if (body instanceof BodyStream || (typeof body === 'object' && typeof body.getReader === 'function')) this.body = body
+    else outside('a Response body that is not text, bytes or a stream')
   }
   get bodyUsed() {
-    return this.body !== null && this.body.used
+    if (this.body === null) return false
+    return this.body instanceof BodyStream ? this.body.used : this.body._disturbed === true
   }
   async arrayBuffer() {
-    return this.body._all()
+    return readAll(this.body)
   }
   async bytes() {
-    return this.body._all()
+    return readAll(this.body)
   }
   async text() {
-    return (await this.body._all()).toString('utf8')
+    return (await readAll(this.body)).toString('utf8')
   }
   async json() {
     return JSON.parse(await this.text())
@@ -160,8 +181,69 @@ export class Response {
   clone() {
     return this
   }
+  // The body is the serialized bytes (no text content type); `application/json` only when the
+  // init's headers have no content type.
   static json(data, init) {
-    return new Response(JSON.stringify(data), { ...init, headers: { 'content-type': 'application/json', ...(init && init.headers) } })
+    const text = JSON.stringify(data)
+    if (text === undefined) throw new TypeError('Value is not JSON serializable')
+    const res = new Response(Buffer.from(text), init)
+    if (!res.headers.has('content-type')) res.headers.set('content-type', 'application/json')
+    return res
+  }
+}
+
+const METHODS = ['DELETE', 'GET', 'HEAD', 'OPTIONS', 'POST', 'PUT']
+
+// A web `Request`: a URL, a method, headers, a body (text or bytes) and a signal.
+export class Request {
+  constructor(input, init) {
+    const from = input instanceof Request ? input : undefined
+    const opts = init === undefined || init === null ? {} : init
+    this.url = from !== undefined ? from.url : new URL(String(input)).href
+    const method = opts.method !== undefined ? String(opts.method) : from !== undefined ? from.method : 'GET'
+    this.method = METHODS.includes(method.toUpperCase()) ? method.toUpperCase() : method
+    this.headers = new Headers(opts.headers !== undefined ? opts.headers : from !== undefined ? from.headers : undefined)
+    this.signal = opts.signal !== undefined && opts.signal !== null ? opts.signal
+      : from !== undefined ? from.signal : new AbortController().signal
+    this.redirect = opts.redirect !== undefined ? opts.redirect : 'follow'
+    const body = opts.body !== undefined ? opts.body : null
+    if (body !== null && (this.method === 'GET' || this.method === 'HEAD')) {
+      throw new TypeError('Request with GET/HEAD method cannot have body.')
+    }
+    const stream = body !== null && typeof body === 'object' && !(body instanceof Uint8Array) && typeof body.getReader === 'function'
+    if (body !== null && !stream && typeof body !== 'string' && !Buffer.isBuffer(body) && !(body instanceof Uint8Array)) {
+      outside('a Request body that is not text, bytes or a stream')
+    }
+    if (typeof body === 'string' && !this.headers.has('content-type')) {
+      this.headers.set('content-type', 'text/plain;charset=UTF-8')
+    }
+    if (from !== undefined && opts.body === undefined) this._body = from.body
+    else {
+      this._body = body === null ? null : stream ? body : new BodyStream()
+      if (body !== null && !stream) {
+        this._body._push(typeof body === 'string' ? Buffer.from(body) : body)
+        this._body._end()
+      }
+    }
+  }
+  get body() {
+    return this._body
+  }
+  get bodyUsed() {
+    if (this.body === null) return false
+    return this.body instanceof BodyStream ? this.body.used : this.body._disturbed === true
+  }
+  async arrayBuffer() {
+    return readAll(this.body)
+  }
+  async bytes() {
+    return this.arrayBuffer()
+  }
+  async text() {
+    return (await this.arrayBuffer()).toString('utf8')
+  }
+  async json() {
+    return JSON.parse(await this.text())
   }
 }
 
@@ -211,7 +293,8 @@ export function fetch(input, init) {
     const port = url.port === '' ? 80 : Number(url.port)
     deliver(port, url.hostname, { method, path: url.pathname + url.search, headers }, body, {
       head: (head) => {
-        response = new Response(null, { status: head.statusCode, statusText: head.statusMessage, headers: head.headers })
+        response = new Response(new BodyStream(), { status: head.statusCode, statusText: head.statusMessage, headers: head.headers })
+        response.type = 'basic'
         response.url = url.href
         if (!settled) {
           settled = true

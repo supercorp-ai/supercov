@@ -207,6 +207,7 @@ def extNotPrimitive (ext : String) : JS Bool := do
   return name.endsWith "#*" || name == "global:process.env" || name == "global:process.versions" ||
   name.startsWith "global:Array.prototype." || name.startsWith "global:Promise.prototype." ||
   name.startsWith "global:Set.prototype." || name.startsWith "global:Map.prototype." ||
+  name.startsWith "global:Timeout.prototype." ||
   (name.startsWith "global:" && globalObjects.contains (name.drop 7).toString) ||
   (Node.platformCall? name .undef #[]).isSome ||
   (Node.platformCall? name .undef #[.str (Str.ofString "")]).isSome
@@ -215,12 +216,30 @@ def isPrimitive : Val → Bool
   | .undef | .null | .bool _ | .num _ | .str _ => true
   | _ => false
 
+/-- An operand of `===` / `==` resolved. A built-in `Set.prototype` / `Map.prototype` method
+value stays itself: it was read before the program replaced that method (a read after reaches the
+replacement), and resolving its name again would give the replacement. -/
+def resolveOperand (v : Val) : JS Val := do
+  match v with
+  | .ext n =>
+    if n.startsWith "global:Set.prototype." || n.startsWith "global:Map.prototype." then return v
+    resolveExt v
+  | _ => return v
+
 /-- `===` that resolves imports the models know and compares an import known not to be a
 primitive with a primitive as unequal. Two different untranslated imports, or an import and an
 object, stay `unsup` (they may be the same object). -/
 def strictEqP (a b : Val) : JS Bool := do
-  let a ← resolveExt a
-  let b ← resolveExt b
+  let a ← resolveOperand a
+  let b ← resolveOperand b
+  -- A built-in Set/Map method is itself and nothing else (no program value is a built-in).
+  let builtinMethod (v : Val) : Option String := match v with
+    | .ext n => if n.startsWith "global:Set.prototype." || n.startsWith "global:Map.prototype." then some n else none
+    | _ => none
+  match builtinMethod a, builtinMethod b with
+  | some x, some y => return x == y
+  | some _, none | none, some _ => return false
+  | none, none => pure ()
   match a, b with
   | .ext n, v | v, .ext n =>
     if isPrimitive v && (← extNotPrimitive n) then return false
@@ -229,8 +248,8 @@ def strictEqP (a b : Val) : JS Bool := do
 
 /-- `==`: `f == null` is `false` for an import known not to be a primitive. -/
 def looseEqP (a b : Val) : JS Bool := do
-  let a ← resolveExt a
-  let b ← resolveExt b
+  let a ← resolveOperand a
+  let b ← resolveOperand b
   match a, b with
   | .ext n, v | v, .ext n =>
     if (v matches .undef | .null) && (← extNotPrimitive n) then return false
@@ -688,6 +707,21 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
     if let some (g, recv) ← mockedExt? name then
       return ← callVal d g (if this matches .undef then recv else this) args
     let name ← platformName name
+    -- A built-in `Set.prototype` / `Map.prototype` method read as a value (`const add =
+    -- Set.prototype.add`, `add.call(s, x)`): the built-in, whatever the program put there since.
+    if name.startsWith "global:Set.prototype." || name.startsWith "global:Map.prototype." then
+      let rest := (name.drop 21).toString
+      let viaCall := rest.endsWith ".call"
+      let m := if viaCall then (rest.take (rest.length - 5)).toString else rest
+      if setMapMethodNames.contains m then
+        let (this, args) := if viaCall then (args.getD 0 .undef, args.extract 1 args.size) else (this, args)
+        let wantSet := name.startsWith "global:Set."
+        if let .ref a := this then
+          match (← load a).kind with
+          | .set _ => if wantSet then return ← setMapBuiltin d a m args
+          | .map _ => if !wantSet then return ← setMapBuiltin d a m args
+          | _ => pure ()
+        throwTypeError s!"Method {(name.drop 7).toString.replace ".call" ""} called on incompatible receiver"
     if name.startsWith "global:" then
       if let some (g, recv) ← definedGlobal? (name.drop 7).toString then
         return ← callVal d g (if this matches .undef then recv else this) args
@@ -710,6 +744,14 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
         | some run => abs := abs.push (← run)
         | none => abs := abs.push a
       if let some run := Node.platformCall? name this abs then return ← run
+    if name.startsWith "global:Timeout.prototype." then
+      let m := (name.drop 25).toString
+      if let .ref a := this then
+        match (← load a).kind with
+        | .native "host:Timeout" #[.num f] | .native "host:Immediate" #[.num f] =>
+          if let some run := timerMethod? a f.toUInt64.toNat m then return ← run
+        | _ => pure ()
+      unsup s!"Timeout.prototype.{m} called on another value"
     -- An `Array.prototype` method called with an explicit `this` (`[].slice.call(xs, 1)`).
     if name.startsWith "global:Promise.prototype." then
       let viaCall := name.endsWith ".call"
@@ -730,7 +772,7 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
             "findIndex"].contains m then
           return ← callMethod d (← newArray #[]) m args
       | _ => pure ()
-    if name == "global:JSON.stringify" && args.size > 1 then return ← jsonStringifyWith d args
+    if name == "global:JSON.stringify" then return ← globalCall d "JSON.stringify" args
     -- `Error(msg, { cause })` called without `new` makes an error all the same.
     if ["global:Error", "global:TypeError", "global:RangeError", "global:SyntaxError",
         "global:ReferenceError"].contains name then
@@ -766,6 +808,16 @@ def callValP (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
 def constructP (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
   if let .ext name := c then
     if let some (g, _) ← mockedExt? name then return ← construct d g args
+    -- `new Set(xs)` / `new Map(xs)` while the program has replaced `Set.prototype.add` /
+    -- `Map.prototype.set`: the constructor calls it once per element, as the spec's does.
+    if (name == "global:Set" || name == "global:Map") && !(arg args 0 matches .undef | .null) then
+      let m := if name == "global:Set" then "Set.prototype.add" else "Map.prototype.set"
+      if let some (_, f) := (← get).globals.find? (·.1 == m) then
+        let coll ← construct d c #[]
+        for x in ← iterate (arg args 0) do
+          if name == "global:Set" then discard (callVal d f coll #[x])
+          else discard (callVal d f coll #[← getV x (.num 0), ← getV x (.num 1)])
+        return coll
     if name.startsWith "global:" then
       if let some (g, _) ← definedGlobal? (name.drop 7).toString then return ← construct d g args
     -- `new RegExp(pattern, flags)`: a pattern string is the source as a literal writes it; a
@@ -814,7 +866,12 @@ def getPropP (d : Dispatch) (v : Val) (k : Key) : JS Val := do
   if let some (a, o) ← platformHost? v then
     match Node.platformGet? a o k with
     | some run => return ← run
-    | none => unsup s!"property {k.toString} of a platform object"
+    | none =>
+      -- A timer's method read before it is called (`timer.unref?.()`).
+      if (o.kind matches .native "host:Timeout" _ | .native "host:Immediate" _) &&
+          ["ref", "unref", "hasRef", "refresh", "close"].contains k.toString then
+        return .ext ("global:Timeout.prototype." ++ k.toString)
+      unsup s!"property {k.toString} of a platform object"
   resolveExt (← getPropD d v k)
 
 /-- `x instanceof c`: a `Symbol.hasInstance` method on `c` (own or inherited, as a class's

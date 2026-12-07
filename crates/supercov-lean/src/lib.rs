@@ -277,7 +277,9 @@ impl<'a> Visit<'a> for Collector {
             // `(x) => (y = f(x), y)`: the body is an expression (the translator emits it as one),
             // not the statement oxc wraps it in.
             match (it.expression, it.body.statements.first()) {
-                (true, Some(Statement::ExpressionStatement(e))) => c.visit_expression(&e.expression),
+                (true, Some(Statement::ExpressionStatement(e))) => {
+                    c.visit_expression(&e.expression)
+                }
                 _ => c.visit_function_body(&it.body),
             }
         });
@@ -529,6 +531,11 @@ struct Ctx<'s> {
     defs: Vec<Option<String>>,
     /// Each function's `length`: its parameters before the first default or rest.
     arities: BTreeMap<usize, usize>,
+    /// Each function's `name` where the source decides it (declarations, named expressions,
+    /// the binding or key an anonymous one is defined at, call arguments). Others are unknown.
+    js_names: BTreeMap<usize, String>,
+    /// The name the anonymous function or class about to be translated takes (NamedEvaluation).
+    name_hint: Option<String>,
     reports: Vec<FunctionReport>,
     pending: Vec<usize>,
     frames: Vec<Frame>,
@@ -814,6 +821,22 @@ impl<'s> Ctx<'s> {
         })
     }
 
+    /// `e` as the value a binding or key named `name` is given: an anonymous function defined
+    /// right there takes that name (the spec's NamedEvaluation); anything else is `expr`.
+    fn named_expr(&mut self, e: &Expression, name: &str) -> R<String> {
+        let anonymous = match e.without_parentheses() {
+            Expression::ArrowFunctionExpression(_) => true,
+            Expression::FunctionExpression(f) => f.id.is_none(),
+            _ => false,
+        };
+        if anonymous {
+            self.name_hint = Some(name.to_string());
+        }
+        let r = self.expr(e);
+        self.name_hint = None;
+        r
+    }
+
     fn args(&mut self, args: &[Argument]) -> R<String> {
         let mut parts = Vec::new();
         let mut spread = false;
@@ -825,7 +848,8 @@ impl<'s> Ctx<'s> {
                 }
                 _ => {
                     let e = a.as_expression().ok_or("argument")?;
-                    parts.push(format!("#[← {}]", self.expr(e)?));
+                    // An anonymous function passed as an argument has the empty name.
+                    parts.push(format!("#[← {}]", self.named_expr(e, "")?));
                 }
             }
         }
@@ -939,7 +963,26 @@ impl<'s> Ctx<'s> {
                                     _ => return refuse("object key"),
                                 }
                             };
-                            let v = self.expr(&p.value)?;
+                            // A static key names an anonymous function defined as its value
+                            // (`get k` / `set k` for accessors); a computed one is unknown here.
+                            let key_name = match (&p.key, p.computed) {
+                                (PropertyKey::StaticIdentifier(id), false) => {
+                                    Some(id.name.to_string())
+                                }
+                                (PropertyKey::StringLiteral(s), false) => Some(s.value.to_string()),
+                                _ => None,
+                            };
+                            let v = match key_name {
+                                Some(k) => {
+                                    let n = match p.kind {
+                                        PropertyKind::Init => k,
+                                        PropertyKind::Get => format!("get {k}"),
+                                        PropertyKind::Set => format!("set {k}"),
+                                    };
+                                    self.named_expr(&p.value, &n)?
+                                }
+                                None => self.expr(&p.value)?,
+                            };
                             match p.kind {
                                 PropertyKind::Init => {
                                     let _ = write!(s, "; putV {t} {key} (← {v})");
@@ -1141,6 +1184,7 @@ impl<'s> Ctx<'s> {
                 format!("(do constructP d (← {callee}) {args})")
             }
             Expression::ArrowFunctionExpression(a) => {
+                let js_name = self.name_hint.take();
                 let name = self.fresh("arrow");
                 let fid = self.function(
                     &name,
@@ -1151,9 +1195,19 @@ impl<'s> Ctx<'s> {
                     a.span.end,
                     a.r#async,
                 )?;
+                if let Some(n) = js_name {
+                    self.js_names.insert(fid, n);
+                }
                 self.closure(fid, a.span.start)?
             }
             Expression::FunctionExpression(f) => {
+                let js_name = match &f.id {
+                    Some(id) => {
+                        self.name_hint = None;
+                        Some(id.name.to_string())
+                    }
+                    None => self.name_hint.take(),
+                };
                 let name =
                     f.id.as_ref()
                         .map(|i| i.name.to_string())
@@ -1173,6 +1227,9 @@ impl<'s> Ctx<'s> {
                     f.span.end,
                     f.r#async,
                 )?;
+                if let Some(n) = js_name {
+                    self.js_names.insert(fid, n);
+                }
                 self.closure(fid, f.span.start)?
             }
             Expression::AssignmentExpression(a) => {
@@ -1238,7 +1295,9 @@ impl<'s> Ctx<'s> {
             Expression::MetaProperty(_) => {
                 let f = self.frames.last().ok_or("frame")?;
                 match (&f.ctor, f.is_arrow) {
-                    (Some(c), false) if !c.new_target.is_empty() => format!("(pure {})", c.new_target),
+                    (Some(c), false) if !c.new_target.is_empty() => {
+                        format!("(pure {})", c.new_target)
+                    }
                     _ => return refuse("new.target outside a class constructor's own body"),
                 }
             }
@@ -1603,7 +1662,13 @@ impl<'s> Ctx<'s> {
                     AssignmentOperator::LogicalAnd => format!("truthy {o}"),
                     _ => format!("isNullish {o}"),
                 };
-                let rhs = self.expr(&a.right)?;
+                let rhs = match &place {
+                    Place::Name(n) => {
+                        let n = n.clone();
+                        self.named_expr(&a.right, &n)?
+                    }
+                    _ => self.expr(&a.right)?,
+                };
                 let n = self.fresh("an");
                 let w = self.place_write(&place, &n, true);
                 match w {
@@ -1622,7 +1687,17 @@ impl<'s> Ctx<'s> {
             }
         };
         match op {
-            None => pre.push(format!("let {v} ← {}", self.expr(&a.right)?)),
+            None => {
+                // `x = () => …` names the function `x` (not `o.x = …`).
+                let rhs = match &place {
+                    Place::Name(n) => {
+                        let n = n.clone();
+                        self.named_expr(&a.right, &n)?
+                    }
+                    _ => self.expr(&a.right)?,
+                };
+                pre.push(format!("let {v} ← {rhs}"))
+            }
             Some(f) => {
                 let old = self.place_read(&place)?;
                 let o = self.fresh("ao");
@@ -1684,7 +1759,7 @@ impl<'s> Ctx<'s> {
                             pre.push(format!("let {x} := {get}"));
                             let val = match &p.init {
                                 Some(init) => {
-                                    let dflt = self.expr(init)?;
+                                    let dflt = self.named_expr(init, &name)?;
                                     format!("(← if {x} matches .undef then {dflt} else pure {x})")
                                 }
                                 None => x,
@@ -1988,6 +2063,14 @@ impl<'s> Ctx<'s> {
                     let target = if m.r#static { &f } else { &proto };
                     let (key, kname) = self.member_key(&m.key, m.computed)?;
                     let fid = self.method_fn(m, &format!("{cname}.{kname}"))?;
+                    if !m.computed && !matches!(m.key, PropertyKey::NumericLiteral(_)) {
+                        let n = match m.kind {
+                            MethodDefinitionKind::Get => format!("get {kname}"),
+                            MethodDefinitionKind::Set => format!("set {kname}"),
+                            _ => kname.clone(),
+                        };
+                        self.js_names.insert(fid, n);
+                    }
                     if let Some((slot, n)) = &module_class
                         && !m.computed
                         && !matches!(m.key, PropertyKey::PrivateIdentifier(_))
@@ -2125,9 +2208,9 @@ impl<'s> Ctx<'s> {
                         && !p.declare
                         && p.r#type == PropertyDefinitionType::PropertyDefinition =>
                 {
-                    Some(StaticItem::Field(&**p))
+                    Some(StaticItem::Field(p))
                 }
-                ClassElement::StaticBlock(b) if is_static => Some(StaticItem::Block(&**b)),
+                ClassElement::StaticBlock(b) if is_static => Some(StaticItem::Block(b)),
                 _ => None,
             })
             .collect();
@@ -2168,6 +2251,7 @@ impl<'s> Ctx<'s> {
                     continue;
                 };
                 let fid = cx.method_fn(m, &format!("{cname}.#{}", id.name))?;
+                cx.js_names.insert(fid, format!("#{}", id.name));
                 let clo = cx.closure(fid, m.value.span.start)?;
                 let _ = writeln!(
                     out,
@@ -2192,9 +2276,17 @@ impl<'s> Ctx<'s> {
                         continue;
                     }
                 };
-                let v = match &p.value {
-                    Some(e) => format!("(← {})", cx.expr(e)?),
-                    None => "Val.undef".into(),
+                // A field's key names an anonymous function defined as its value.
+                let field_name = match (&p.key, p.computed) {
+                    (PropertyKey::StaticIdentifier(id), false) => Some(id.name.to_string()),
+                    (PropertyKey::StringLiteral(s), false) => Some(s.value.to_string()),
+                    (PropertyKey::PrivateIdentifier(id), _) => Some(format!("#{}", id.name)),
+                    _ => None,
+                };
+                let v = match (&p.value, field_name) {
+                    (Some(e), Some(n)) => format!("(← {})", cx.named_expr(e, &n)?),
+                    (Some(e), None) => format!("(← {})", cx.expr(e)?),
+                    (None, _) => "Val.undef".into(),
                 };
                 match &p.key {
                     PropertyKey::PrivateIdentifier(id) => {
@@ -2646,6 +2738,7 @@ impl<'s> Ctx<'s> {
                     f.r#async,
                 )?
             };
+            self.js_names.insert(fid, name.clone());
             let clo = self.closure(fid, f.span.start)?;
             match b {
                 Binding::Cell => {
@@ -2731,7 +2824,12 @@ impl<'s> Ctx<'s> {
                 }
             }
             BindingPattern::AssignmentPattern(ap) => {
-                let d = self.expr(&ap.right)?;
+                let d = match &ap.left {
+                    BindingPattern::BindingIdentifier(id) => {
+                        self.named_expr(&ap.right, &id.name)?
+                    }
+                    _ => self.expr(&ap.right)?,
+                };
                 let t = self.fresh("dv");
                 let _ = writeln!(out, "{ind}let {t} := {v}");
                 let w = format!("(← if {t} matches .undef then {d} else pure {t})");
@@ -2819,9 +2917,12 @@ impl<'s> Ctx<'s> {
                             self.precreated.insert((depth, scope_depth, n));
                         }
                     }
-                    let val = match &d.init {
-                        Some(e) => format!("(← {})", self.expr(e)?),
-                        None => "Val.undef".into(),
+                    let val = match (&d.init, &d.id) {
+                        (Some(e), BindingPattern::BindingIdentifier(id)) => {
+                            format!("(← {})", self.named_expr(e, &id.name)?)
+                        }
+                        (Some(e), _) => format!("(← {})", self.expr(e)?),
+                        (None, _) => "Val.undef".into(),
                     };
                     self.bind_pattern(&d.id, &val, out, ind, mutable)?;
                 }
@@ -2900,9 +3001,12 @@ impl<'s> Ctx<'s> {
                                             .then(|| id.name.to_string()),
                                         _ => None,
                                     };
-                                    let val = match &d.init {
-                                        Some(e) => format!("(← {})", self.expr(e)?),
-                                        None => "Val.undef".into(),
+                                    let val = match (&d.init, &d.id) {
+                                        (Some(e), BindingPattern::BindingIdentifier(id)) => {
+                                            format!("(← {})", self.named_expr(e, &id.name)?)
+                                        }
+                                        (Some(e), _) => format!("(← {})", self.expr(e)?),
+                                        (None, _) => "Val.undef".into(),
                                     };
                                     match captured {
                                         Some(name) if v.kind == VariableDeclarationKind::Let => {
@@ -3336,6 +3440,8 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         module_vars: BTreeMap::new(),
         defs: vec![],
         arities: BTreeMap::new(),
+        js_names: BTreeMap::new(),
+        name_hint: None,
         reports: vec![],
         pending: vec![],
         frames: vec![],
@@ -3639,9 +3745,21 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
             cx.defs[fid] =
                 Some(text.replacen(&format!("def f{tmp_fid} "), &format!("def f{fid} "), 1));
         }
+        // A declaration's name; `export default function () {}` is named `default`.
+        cx.js_names.insert(
+            fid,
+            if name == "%default" {
+                "default".into()
+            } else {
+                name.clone()
+            },
+        );
         cx.fid_hash[fid] = cx.fid_hash[tmp_fid].clone();
         if let Some(n) = cx.arities.get(&tmp_fid).copied() {
             cx.arities.insert(fid, n);
+        }
+        if let Some(n) = cx.js_names.get(&tmp_fid).cloned() {
+            cx.js_names.insert(fid, n);
         }
     }
     // The module's own calls are those of its top-level code (functions were reported).
@@ -3697,7 +3815,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
                     if let ExportDefaultDeclarationKind::ClassDeclaration(c) = &e.declaration {
                         cx.class_decl(c, &mut init_body, "    ")?;
                     } else if let Some(x) = e.declaration.as_expression() {
-                        let v = cx.expr(x)?;
+                        let v = cx.named_expr(x, "default")?;
                         let slot = cx.module_vars["%default"];
                         let _ = writeln!(init_body, "    cellSet (mod[{slot}]!) (← {v})");
                     } else if !matches!(
@@ -3760,9 +3878,21 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         "/-- Each function's `length` by id. -/\ndef arities : Array Nat := #[{}]\n",
         arities.join(", ")
     );
+    // `?` marks a name the source does not decide (a real `?` name is recorded as unknown too).
+    let names: Vec<String> = (0..cx.defs.len())
+        .map(|i| match cx.js_names.get(&i) {
+            Some(n) if n != "?" => lean_str(n),
+            _ => "\"?\"".to_string(),
+        })
+        .collect();
     let _ = writeln!(
         lean,
-        "/-- The module run on its own: its functions call each other with one unit of fuel per call. -/\ndef localDispatch : Nat → Array Val → Dispatch\n  | 0, _ => fun _ _ _ _ => throw .fuel\n  | fuel + 1, mod => fun fid this cap args => do\n    tick\n    dispatchL ⟨localDispatch fuel mod, mod, 0⟩ fid this cap args\n\ndef dispatch (fuel : Nat) (mod : Array Val) : Dispatch := localDispatch fuel mod\n"
+        "/-- Each function's `name` by id (`?`: not decided by the source). -/\ndef names : Array String := #[{}]\n",
+        names.join(", ")
+    );
+    let _ = writeln!(
+        lean,
+        "/-- The module run on its own: its functions call each other with one unit of fuel per call. -/\ndef localDispatch : Nat → Array Val → Dispatch\n  | 0, _ => fun _ _ _ _ => throw .fuel\n  | fuel + 1, mod => fun fid this cap args => do\n    tick\n    if fid == arityFid then return .num (Float.ofNat ((arities[fidArg args]?).getD 0))\n    if fid == nameFid then\n      let n := (names[fidArg args]?).getD \"?\"\n      if n == \"?\" then unsup \"the name of a function the source does not name statically\"\n      return .str (Str.ofString n)\n    dispatchL ⟨localDispatch fuel mod, mod, 0⟩ fid this cap args\n\ndef dispatch (fuel : Nat) (mod : Array Val) : Dispatch := localDispatch fuel mod\n"
     );
     let tdz: Vec<&str> = own
         .iter()
@@ -3988,9 +4118,12 @@ impl Ctx<'_> {
                 ) => Some((id.name.to_string(), e.span().start, self.defs.len())),
                 _ => None,
             };
-            let val = match &d.init {
-                Some(e) => format!("(← {})", self.expr(e)?),
-                None => "Val.undef".into(),
+            let val = match (&d.init, &d.id) {
+                (Some(e), BindingPattern::BindingIdentifier(id)) => {
+                    format!("(← {})", self.named_expr(e, &id.name)?)
+                }
+                (Some(e), _) => format!("(← {})", self.expr(e)?),
+                (None, _) => "Val.undef".into(),
             };
             self.bind_module(&d.id, &val, out)?;
             if let Some((name, start, fid)) = fn_init {
@@ -4061,7 +4194,12 @@ impl Ctx<'_> {
                 Ok(())
             }
             BindingPattern::AssignmentPattern(ap) => {
-                let d = self.expr(&ap.right)?;
+                let d = match &ap.left {
+                    BindingPattern::BindingIdentifier(id) => {
+                        self.named_expr(&ap.right, &id.name)?
+                    }
+                    _ => self.expr(&ap.right)?,
+                };
                 let t = self.fresh("dv");
                 let _ = writeln!(out, "    let {t} := {v}");
                 let w = format!("(← if {t} matches .undef then {d} else pure {t})");
@@ -4424,7 +4562,7 @@ pub fn link_program_aliased(
     let mut pd = String::new();
     let _ = writeln!(
         pd,
-        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes), and its\ninstance in `Heap.inst` (a shared module's function keeps the caller's). `spawnFid` starts a\nfresh instance (`spawnD`); `arityFid` answers a function's `length`. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    traceCall gfid\n    if gfid == spawnFid then return ← spawnD (progDispatch fuel) args\n    if gfid == arityFid then return .num (Float.ofNat (arityOf (fidArg args)))\n    let mods := (← get).modules\n    let outer := (← get).running\n    let outerInst := (← get).inst\n    let inst := gfid / progSize\n    let g := gfid % progSize\n    let _ := inst\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (do"
+        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes), and its\ninstance in `Heap.inst` (a shared module's function keeps the caller's). `spawnFid` starts a\nfresh instance (`spawnD`); `arityFid` answers a function's `length`. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    traceCall gfid\n    if gfid == spawnFid then return ← spawnD (progDispatch fuel) args\n    if gfid == arityFid then return .num (Float.ofNat (arityOf (fidArg args)))\n    if gfid == nameFid then unsup \"a function's name in the compiled program\"\n    let mods := (← get).modules\n    let outer := (← get).running\n    let outerInst := (← get).inst\n    let inst := gfid / progSize\n    let g := gfid % progSize\n    let _ := inst\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (do"
     );
     tree(&mut pd, mods, &bases, &with_fns, "      ");
     let _ = writeln!(

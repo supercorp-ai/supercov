@@ -436,7 +436,7 @@ def parseFile (env : Environment) (path : String) : IO (Array Syntax) := do
 
 def skipped : List String :=
   ["dispatchL", "localDispatch", "dispatch", "init", "functionValue", "arities", "tdz",
-   "importNames", "importCanon", "functions", "exports", "loopBound"]
+   "importNames", "importCanon", "functions", "exports", "loopBound", "names"]
 
 def convertModule (name : String) (cmds : Array Syntax) : Except String Deep.Module := do
   let ds := defsOf cmds
@@ -497,7 +497,8 @@ def convertModule (name : String) (cmds : Array Syntax) : Except String Deep.Mod
     importNames := (← table "importNames").arr!.map DV.str!,
     importCanon := (← table "importCanon").arr!.map DV.str!,
     instantiate := defIdx["instantiate"]?, body := defIdx["body"]?,
-    functionValue := fv, exports, functions }
+    functionValue := fv, exports, functions,
+    names := (← table "names").arr!.map DV.str! }
 
 /-! ## The IR as Lean text (for proofs: the kernel reads a term, not a file) -/
 
@@ -605,7 +606,8 @@ def moduleText (defName : String) (m : Deep.Module) : String :=
   body := {optText m.body}
   functionValue := {arrText m.functionValue fun (n, e) => s!"({n}, {exprText e})"}
   exports := {arrText m.exports fun (n, b, k) => s!"({q n}, {b}, {k})"}
-  functions := {arrText m.functions fun (n, l, f) => s!"({q n}, {l}, {f})"} }"
+  functions := {arrText m.functions fun (n, l, f) => s!"({q n}, {l}, {f})"}
+  names := {arrText m.names q} }"
 
 end DeepConvert
 

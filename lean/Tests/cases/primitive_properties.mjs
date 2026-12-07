@@ -2,6 +2,7 @@
 // arrays (`x.then` in an isPromise check, `xs[-1]`), Object.keys of primitives,
 // Number.isSafeInteger, and `new Array(n).fill(v)`.
 export function main(log) {
+  log.push(codePoints())
   const isPromise = (p) => !!p && !!p.then && typeof p.then === 'function'
   log.push([isPromise('abc'), isPromise(3), isPromise([1]), isPromise(true), isPromise(Promise.resolve(1))])
   const xs = [1, 2, 3]
@@ -15,4 +16,8 @@ export function main(log) {
   } catch (e) {
     log.push(e instanceof TypeError)
   }
+}
+export function codePoints() {
+  const s = 'a\u00e9\u{1F600}' + '\u{1F601}'.slice(0, 1) + 'x'
+  return [0, 1, 2, 3, 4, 5, 6, -1, -0.5, 1.9, NaN, '2'].map((i) => s.codePointAt(i))
 }

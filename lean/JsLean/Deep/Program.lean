@@ -46,6 +46,12 @@ def arityOf (L : Loaded) (gfid : Nat) : Nat :=
   | some (k, f) => (L.mods[k]!.arities[f]?).getD 0
   | none => 0
 
+/-- A function's `name` (`?`: not decided by the source). -/
+def nameOf (L : Loaded) (gfid : Nat) : String :=
+  match L.owner (gfid % L.prog.progSize) with
+  | some (k, f) => (L.mods[k]!.names[f]?).getD "?"
+  | none => "?"
+
 def moduleIndex (L : Loaded) (path : String) : Option Nat := L.prog.paths.findIdx? (· == path)
 
 def linkOf (L : Loaded) (pd : Dispatch) (mods : Array (Array Val)) (v : Nat) : Link :=
@@ -94,6 +100,10 @@ def progDispatch (L : Loaded) (efuel : Nat) : Nat → Dispatch
     tick
     if gfid == spawnFid then return ← L.spawnD efuel (progDispatch L efuel fuel) args
     if gfid == arityFid then return .num (Float.ofNat (L.arityOf (fidArg args)))
+    if gfid == nameFid then
+      let n := L.nameOf (fidArg args)
+      if n == "?" then unsup "the name of a function the source does not name statically"
+      return .str (Str.ofString n)
     let mods := (← get).modules
     let outer := (← get).running
     let outerInst := (← get).inst

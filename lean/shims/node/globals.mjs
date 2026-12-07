@@ -2,7 +2,8 @@
 // `structuredClone`. Evaluated before the program's own modules.
 import { defineGlobal, now, env, outside, defineAccessor, defineData, defineOwn, hasOwn, ownDescriptor, getPrototypeOf, ordinaryHasInstance, objectCreate, queueMicrotask as primQueueMicrotask } from 'lean:prim'
 import { EventEmitter } from './events.mjs'
-import { fetch, Headers, Response } from './fetch.mjs'
+import { fetch, Headers, Request, Response } from './fetch.mjs'
+import { ReadableStream } from './web_streams.mjs'
 import * as childProcess from './child_process.mjs'
 import { Readable, Writable } from './stream.mjs'
 import './console.mjs'
@@ -107,12 +108,113 @@ export class Process extends EventEmitter {
 export const process = new Process()
 defineGlobal('process', process)
 defineGlobal('Date.now', () => epoch + now())
+// `Date` in UTC: a time value (ms since the epoch), now from the model's clock. What needs the
+// local time zone (components, a date-time without an offset, local getters) is outside.
+const MS_DAY = 86400000
+const daysFromCivil = (y, m, d) => {
+  y -= m <= 2 ? 1 : 0
+  const era = Math.floor(y / 400)
+  const yoe = y - era * 400
+  const doy = Math.floor((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy
+  return era * 146097 + doe - 719468
+}
+const civilFromDays = (z) => {
+  z += 719468
+  const era = Math.floor(z / 146097)
+  const doe = z - era * 146097
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365)
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100))
+  const mp = Math.floor((5 * doy + 2) / 153)
+  const d = doy - Math.floor((153 * mp + 2) / 5) + 1
+  const m = mp + (mp < 10 ? 3 : -9)
+  return [yoe + era * 400 + (m <= 2 ? 1 : 0), m, d]
+}
+const timeClip = (t) => (!Number.isFinite(t) || Math.abs(t) > 8.64e15 ? NaN : Math.trunc(t) + 0)
+const utc = (y, mo, d, h, mi, s, ms) =>
+  daysFromCivil(y + Math.floor(mo / 12), (((mo % 12) + 12) % 12) + 1, 1) * MS_DAY + (d - 1) * MS_DAY + ((h * 60 + mi) * 60 + s) * 1000 + ms
+const ISO = /^([+-]\d{6}|\d{4})(?:-(\d{2})(?:-(\d{2}))?)?(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2})?)?$/
+// The date time string format (ECMA-262 §21.4.1.32): a date alone is UTC, a date-time without
+// an offset is local time.
+const parseIso = (text) => {
+  const m = ISO.exec(text)
+  if (m === null) return NaN
+  if (m[4] !== undefined && m[8] === undefined) outside('Date of a date-time without an offset (local time)')
+  const year = Number(m[1])
+  if (m[1] === '-000000') return NaN
+  const month = m[2] === undefined ? 1 : Number(m[2])
+  const day = m[3] === undefined ? 1 : Number(m[3])
+  const hour = m[4] === undefined ? 0 : Number(m[4])
+  const minute = m[5] === undefined ? 0 : Number(m[5])
+  const second = m[6] === undefined ? 0 : Number(m[6])
+  const ms = m[7] === undefined ? 0 : Number(m[7].slice(0, 3).padEnd(3, '0'))
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 24 || minute > 59 || second > 59) return NaN
+  if (hour === 24 && (minute !== 0 || second !== 0 || ms !== 0)) return NaN
+  // V8 takes any day up to 31 in any month (`2021-02-29` is 1 March).
+  let t = utc(year, month - 1, day, hour, minute, second, ms)
+  if (m[8] !== undefined && m[8] !== 'Z') {
+    const sign = m[8][0] === '-' ? -1 : 1
+    const oh = Number(m[8].slice(1, 3)), om = Number(m[8].slice(4, 6))
+    if (oh > 23 || om > 59) return NaN
+    t -= sign * (oh * 60 + om) * 60000
+  }
+  return timeClip(t)
+}
+const pad = (n, w) => String(n).padStart(w, '0')
+class DateShim {
+  #t
+  constructor(...args) {
+    if (args.length === 0) this.#t = epoch + now()
+    else if (args.length === 1) {
+      const v = args[0]
+      if (v instanceof DateShim) this.#t = v.getTime()
+      else if (typeof v === 'string') this.#t = parseIso(v)
+      else if (typeof v === 'number') this.#t = timeClip(v)
+      else outside('Date of a value that is not a number, string or Date')
+    } else outside('Date from components (local time)')
+  }
+  getTime() { return this.#t }
+  valueOf() { return this.#t }
+  #parts() {
+    const t = this.#t
+    const days = Math.floor(t / MS_DAY)
+    const [y, m, d] = civilFromDays(days)
+    const ms = t - days * MS_DAY
+    return { y, m, d, h: Math.floor(ms / 3600000), mi: Math.floor(ms / 60000) % 60, s: Math.floor(ms / 1000) % 60, ms: ms % 1000, wd: (((days + 4) % 7) + 7) % 7 }
+  }
+  getUTCFullYear() { return Number.isNaN(this.#t) ? NaN : this.#parts().y }
+  getUTCMonth() { return Number.isNaN(this.#t) ? NaN : this.#parts().m - 1 }
+  getUTCDate() { return Number.isNaN(this.#t) ? NaN : this.#parts().d }
+  getUTCDay() { return Number.isNaN(this.#t) ? NaN : this.#parts().wd }
+  getUTCHours() { return Number.isNaN(this.#t) ? NaN : this.#parts().h }
+  getUTCMinutes() { return Number.isNaN(this.#t) ? NaN : this.#parts().mi }
+  getUTCSeconds() { return Number.isNaN(this.#t) ? NaN : this.#parts().s }
+  getUTCMilliseconds() { return Number.isNaN(this.#t) ? NaN : this.#parts().ms }
+  toISOString() {
+    if (Number.isNaN(this.#t)) throw new RangeError('Invalid time value')
+    const p = this.#parts()
+    const year = p.y >= 0 && p.y <= 9999 ? pad(p.y, 4) : (p.y < 0 ? '-' : '+') + pad(Math.abs(p.y), 6)
+    return `${year}-${pad(p.m, 2)}-${pad(p.d, 2)}T${pad(p.h, 2)}:${pad(p.mi, 2)}:${pad(p.s, 2)}.${pad(p.ms, 3)}Z`
+  }
+  toJSON() { return Number.isNaN(this.#t) ? null : this.toISOString() }
+  static now() { return epoch + now() }
+  static parse(text) { return parseIso(String(text)) }
+  static UTC(y, mo = 0, d = 1, h = 0, mi = 0, s = 0, ms = 0) {
+    const args = [y, mo, d, h, mi, s, ms].map(Number)
+    if (args.some((x) => !Number.isFinite(x))) return NaN
+    const [yy, ...rest] = args.map(Math.trunc)
+    return timeClip(utc(yy >= 0 && yy <= 99 ? 1900 + yy : yy, ...rest))
+  }
+}
+defineGlobal('Date', DateShim)
 defineGlobal('performance', { now: () => now(), timeOrigin: epoch })
 defineGlobal('structuredClone', (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value))))
 defineGlobal('Object.is', (a, b) => (a === b ? a !== 0 || 1 / a === 1 / b : a !== a && b !== b))
 defineGlobal('fetch', fetch)
 defineGlobal('Headers', Headers)
 defineGlobal('Response', Response)
+defineGlobal('Request', Request)
+defineGlobal('ReadableStream', ReadableStream)
 defineGlobal('Array.from', (source, map) => {
   if (source === null || source === undefined) throw new TypeError('Array.from requires an array-like object')
   const out = []
