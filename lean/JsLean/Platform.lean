@@ -181,6 +181,17 @@ def resolveExt (v : Val) : JS Val := do
       match ← callExt "env:project.root" .undef #[] with
       | .str root => return .str (Str.ofString s!"file://{root.toString}/{path}")
       | _ => unsup "import.meta.url without a project root"
+    -- `import.meta.filename` and `import.meta.dirname`: the module's file and its directory
+    if n.endsWith "#import.meta.filename" || n.endsWith "#import.meta.dirname" then
+      let dirOnly := n.endsWith "#import.meta.dirname"
+      let suffix := if dirOnly then "#import.meta.dirname" else "#import.meta.filename"
+      let path := n.toList.take (n.length - suffix.length)
+      let path := if dirOnly then ((path.reverse.dropWhile (· != '/')).drop 1).reverse else path
+      match ← callExt "env:project.root" .undef #[] with
+      | .str root =>
+        let rest := String.ofList path
+        return .str (Str.ofString (if rest.isEmpty then root.toString else s!"{root.toString}/{rest}"))
+      | _ => unsup "import.meta without a project root"
     let name ← platformName n
     if name.startsWith "global:" then
       if let some (x, _) ← definedGlobal? (name.drop 7).toString then return x
@@ -345,7 +356,8 @@ def timerDelay (v : Val) : JS Nat := do
   return f.floor.toUInt64.toNat
 
 /-- Queue a macrotask; returns its id. -/
-def schedule (fn : Val) (delay : Nat) (args : Array Val) (every : Option Nat := none) : JS Nat := do
+def schedule (fn : Val) (delay : Nat) (args : Array Val) (every : Option Nat := none)
+    (resource : String := "") : JS Nat := do
   let h ← get
   let id := h.nextTimer
   -- an instance that exited schedules nothing (its pending deliveries may still call its code)
@@ -353,7 +365,7 @@ def schedule (fn : Val) (delay : Nat) (args : Array Val) (every : Option Nat := 
     set { h with nextTimer := id + 1 }
     return id
   set { h with nextTimer := id + 1,
-               timers := h.timers.push { id, due := h.clock + delay, seq := id, fn, args, every, inst := h.inst } }
+               timers := h.timers.push { id, due := h.clock + delay, seq := id, fn, args, every, inst := h.inst, resource } }
   return id
 
 def timerObject (cls : String) (id : Nat) : JS Val :=
@@ -398,14 +410,14 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
   match name with
   | "global:setTimeout" => some do
     let f ← fnArg
-    timerObject "Timeout" (← schedule f (← timerDelay (args[1]?.getD .undef)) (args.extract 2 args.size))
+    timerObject "Timeout" (← schedule f (← timerDelay (args[1]?.getD .undef)) (args.extract 2 args.size) (resource := "Timeout"))
   | "global:setInterval" => some do
     let f ← fnArg
     let ms ← timerDelay (args[1]?.getD .undef)
-    timerObject "Timeout" (← schedule f ms (args.extract 2 args.size) (some ms))
+    timerObject "Timeout" (← schedule f ms (args.extract 2 args.size) (some ms) "Timeout")
   | "global:setImmediate" => some do
     let f ← fnArg
-    timerObject "Immediate" (← schedule f 0 (args.extract 1 args.size))
+    timerObject "Immediate" (← schedule f 0 (args.extract 1 args.size) (resource := "Immediate"))
   | "global:clearTimeout" | "global:clearInterval" | "global:clearImmediate" => some do
     clearTimer a0; return .undef
   | "global:queueMicrotask" => some do
@@ -476,6 +488,12 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     return .undef
   | "lean:prim#pendingTimers" => some do
     return .num ((← get).timers.filter (·.refd)).size.toFloat
+  -- the running instance's referenced timers and immediates, as `process.getActiveResourcesInfo`
+  -- names them, in the order they were scheduled
+  | "lean:prim#activeTimers" => some do
+    let h ← get
+    newArray ((h.timers.filter fun t => t.refd && t.inst == h.inst && t.resource != "").qsort
+      (·.seq < ·.seq) |>.map fun t => .str (Str.ofString t.resource))
   -- `Object.defineProperty(o, k, { get, set, enumerable })`: an own accessor.
   | "lean:prim#defineAccessor" => some do
     let o := a0

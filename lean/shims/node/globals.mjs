@@ -1,6 +1,6 @@
 // The globals of a program run in Lean: `process`, `Date`, `performance.now`,
 // `structuredClone`. Evaluated before the program's own modules.
-import { defineGlobal, now, env, outside, defineAccessor, defineData, defineOwn, hasOwn, ownDescriptor, getPrototypeOf, ordinaryHasInstance, objectCreate, queueMicrotask as primQueueMicrotask, halt } from 'lean:prim'
+import { defineGlobal, now, env, outside, defineAccessor, defineData, defineOwn, hasOwn, ownDescriptor, getPrototypeOf, ordinaryHasInstance, objectCreate, queueMicrotask as primQueueMicrotask, halt, activeTimers } from 'lean:prim'
 import { EventEmitter } from './events.mjs'
 import { fetch, Headers, Request, Response } from './fetch.mjs'
 import { WebSocket } from './websocket.mjs'
@@ -28,6 +28,12 @@ export class Process extends EventEmitter {
     this.pid = 4242
     this.ppid = 4241
     this._child = child === undefined ? null : child
+    // Node's process functions work called on their own (`exit: process.exit` in a library's
+    // platform shim), so these do not depend on `this`.
+    const self = this
+    this.cwd = () => (self._cwd === undefined ? env('cwd()') : self._cwd)
+    this.nextTick = (fn, ...args) => primQueueMicrotask(() => fn(...args))
+    this.exit = (code) => exitProcess(self, code)
     // a spawned program's listening servers, closed when it exits
     this._servers = []
     this.versions = { node: '24.0.0' }
@@ -73,12 +79,6 @@ export class Process extends EventEmitter {
     const text = typeof warning === 'string' ? warning : warning.message
     this.stderr.write(`(node:${this.pid}) ${type === undefined ? 'Warning' : type}: ${text}\n`)
   }
-  cwd() {
-    return this._cwd === undefined ? env('cwd()') : this._cwd
-  }
-  nextTick(fn, ...args) {
-    primQueueMicrotask(() => fn(...args))
-  }
   hrtime(previous) {
     const ms = now()
     const s = Math.floor(ms / 1000)
@@ -92,22 +92,29 @@ export class Process extends EventEmitter {
   memoryUsage() {
     return { rss: 50000000, heapTotal: 20000000, heapUsed: 10000000, external: 1000000, arrayBuffers: 100000 }
   }
+  // The timers and immediates that hold the event loop open. Node also lists its handles and
+  // requests (sockets, pipes, file reads), which the model does not name.
+  getActiveResourcesInfo() {
+    return activeTimers()
+  }
   kill(pid, signal) {
     return childProcess.killPid(pid, signal)
   }
-  exit(code) {
-    if (this._child !== null) {
-      // A child's exit: the parent sees it, and the program stops here, as Node's process does
-      // (no code after it runs, nor anything it scheduled)
-      const status = code === undefined ? (this.exitCode === undefined ? 0 : this.exitCode) : code
-      this._child.exit(status)
-      halt(this._child.inst)
-      return
-    }
-    const error = new Error('process.exit(' + String(code) + ') in a program run in Lean')
-    error.code = 'ERR_PROCESS_EXIT'
-    throw error
+}
+
+// `process.exit(code)`
+function exitProcess(proc, code) {
+  if (proc._child !== null) {
+    // A child's exit: the parent sees it, and the program stops here, as Node's process does
+    // (no code after it runs, nor anything it scheduled)
+    const status = code === undefined ? (proc.exitCode === undefined ? 0 : proc.exitCode) : code
+    proc._child.exit(status)
+    halt(proc._child.inst)
+    return
   }
+  const error = new Error('process.exit(' + String(code) + ') in a program run in Lean')
+  error.code = 'ERR_PROCESS_EXIT'
+  throw error
 }
 
 export const process = new Process()

@@ -35,3 +35,11 @@ if (mode === 'data') {
   })
   process.stdin.on('data', () => process.stdout.write('second '))
 }
+if (mode === 'unbound') {
+  // process functions taken off the object still work (a library's platform shim does this)
+  const { exit, cwd, nextTick } = process
+  nextTick(() => {
+    process.stdout.write(`${cwd() === process.cwd()} `)
+    exit(7)
+  })
+}

@@ -4,8 +4,8 @@
 import { EventEmitter } from './events.mjs'
 import { Readable, Writable } from './stream.mjs'
 import { Server as NetServer, Socket } from './net.mjs'
-import { lookup, io, refused } from './_network.mjs'
-import { queueMicrotask as tickLater, outside } from 'lean:prim'
+import { lookup, reach, io, refused } from './_network.mjs'
+import { queueMicrotask as tickLater, outside, now } from 'lean:prim'
 
 export const STATUS_CODES = {
   100: 'Continue', 101: 'Switching Protocols', 200: 'OK', 201: 'Created', 202: 'Accepted',
@@ -150,7 +150,9 @@ export class ServerResponse extends Writable {
     }
     headers['date'] = 'Thu, 01 Jan 2026 00:00:00 GMT'
     headers['connection'] = 'keep-alive'
-    headers['keep-alive'] = 'timeout=5'
+    // the server's keepAliveTimeout, in whole seconds, as a hint to the client
+    const keepAlive = this._server === undefined ? 5000 : this._server.keepAliveTimeout
+    if (typeof keepAlive === 'number' && keepAlive > 0) headers['keep-alive'] = `timeout=${Math.floor(keepAlive / 1000)}`
     this.headersSent = true
     const head = {
       statusCode: this.statusCode,
@@ -213,16 +215,17 @@ export class Server extends NetServer {
   }
   closeIdleConnections() {}
   // One request from a client: `wire` receives the response.
-  _request(head, body, wire) {
+  _request(head, body, wire, from) {
     const clientSocket = new Socket()
-    const socket = this._accept(clientSocket)
-    socket.remoteAddress = '127.0.0.1'
+    const socket = this._accept(clientSocket, from)
+    if (from === undefined || from === 'loopback') socket.remoteAddress = '127.0.0.1'
     const req = new IncomingMessage(socket)
     req.method = head.method
     req.url = head.path
     req.headers = head.headers
     for (const k of Object.keys(head.headers)) req.rawHeaders.push(k, String(head.headers[k]))
     const res = new ServerResponse(req)
+    res._server = this
     res._wire = {
       head: wire.head,
       data: wire.data,
@@ -243,8 +246,9 @@ export class Server extends NetServer {
         res._wire = { head() {}, data() {}, end() {}, abort() {} }
         req.aborted = true
         req.emit('aborted')
-        req.destroy()
+        // the response closes before the request, as on Node
         res.destroy()
+        req.destroy()
         socket.destroy()
       })
     if (head.headers.upgrade !== undefined && this.listenerCount('upgrade') > 0) {
@@ -272,11 +276,12 @@ export function createServer(options, handler) {
 export function deliver(port, host, head, body, wire) {
   io(() => {
     const server = lookup(port)
-    if (server === undefined || !(server instanceof Server) || !server.listening) {
+    const from = server instanceof Server && server.listening ? reach(server, host) : undefined
+    if (from === undefined) {
       wire.refused(refused(port, host))
       return
     }
-    server._request(head, body, wire)
+    server._request(head, body, wire, from)
   })
 }
 
@@ -287,6 +292,7 @@ function parseTarget(input, options) {
   let path = '/'
   let method = 'GET'
   let headers = {}
+  let agent
   const apply = (o) => {
     if (o === undefined || o === null) return
     if (o.protocol !== undefined) protocol = o.protocol
@@ -296,6 +302,7 @@ function parseTarget(input, options) {
     if (o.path !== undefined) path = o.path
     if (o.method !== undefined) method = String(o.method).toUpperCase()
     if (o.headers !== undefined) headers = lowerHeaders(o.headers)
+    if (o.agent !== undefined) agent = o.agent
   }
   if (typeof input === 'string' || (input !== null && typeof input === 'object' && input.href !== undefined)) {
     const u = new URL(String(typeof input === 'string' ? input : input.href))
@@ -305,7 +312,7 @@ function parseTarget(input, options) {
     path = u.pathname + u.search
     apply(options)
   } else apply(input)
-  return { protocol, hostname, port, path, method, headers }
+  return { protocol, hostname, port, path, method, headers, agent }
 }
 
 export class ClientRequest extends Writable {
@@ -349,6 +356,11 @@ export class ClientRequest extends Writable {
     if (length > 0 && headers['content-length'] === undefined && headers['transfer-encoding'] === undefined)
       headers['content-length'] = String(length)
     if (headers.connection === undefined) headers.connection = 'keep-alive'
+    // a keep-alive agent's idle connection to the same server, while the server keeps it open
+    const agent = this._target.agent
+    const pooled = agent instanceof Agent && agent.keepAlive
+    const key = `${this._target.hostname}:${this._target.port}`
+    if (pooled) this.reusedSocket = agent._reuse(key, lookup(this._target.port))
     let res = null
     const wire = {
       head: (head) => {
@@ -367,6 +379,8 @@ export class ClientRequest extends Writable {
         if (res !== null && !this.aborted) {
           res.complete = true
           res.push(null)
+          // the connection goes back to the agent, idle
+          if (pooled && res.headers.connection !== 'close') agent._release(key, lookup(this._target.port), res.headers['keep-alive'])
         }
         this.emit('close')
       },
@@ -463,11 +477,40 @@ export function get(input, options, callback) {
   return req
 }
 
+// An agent's connections: with `keepAlive`, one that went idle is used again by the next
+// request to the same server, unless the server closed it (its `keepAliveTimeout` passed, or it
+// stopped listening) or the agent was destroyed.
 export class Agent {
   constructor(options) {
     this.options = options
+    this.keepAlive = options !== undefined && options !== null && options.keepAlive === true
+    this._idle = new Map()
   }
-  destroy() {}
+  // A connection whose response ended: the server keeps it for its keepAliveTimeout. The agent
+  // drops it when the server's `Keep-Alive: timeout=N` hint less a second is not positive, and
+  // with its own `timeout` option keeps it at most that long (or the hint less a second).
+  _release(key, server, hint) {
+    if (server === undefined) return
+    let limit = server.keepAliveTimeout
+    let agentTimeout = this.options !== undefined && this.options !== null && this.options.timeout ? this.options.timeout : 0
+    const m = hint === undefined ? null : /^timeout=(\d+)/.exec(hint)
+    if (m !== null) {
+      const hinted = Number(m[1]) * 1000 - 1000
+      if (hinted <= 0) return
+      if (hinted < agentTimeout) agentTimeout = hinted
+    }
+    if (agentTimeout > 0 && agentTimeout < limit) limit = agentTimeout
+    this._idle.set(key, { server, at: now(), limit })
+  }
+  _reuse(key, server) {
+    const idle = this._idle.get(key)
+    if (idle === undefined) return false
+    this._idle.delete(key)
+    return idle.server === server && server.listening && now() - idle.at < idle.limit
+  }
+  destroy() {
+    this._idle.clear()
+  }
 }
 export const globalAgent = new Agent()
 
