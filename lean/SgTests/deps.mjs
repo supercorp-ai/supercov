@@ -1,7 +1,7 @@
 // Function-level dependency hashes of the theorems.
 //
-// A theorem's run reaches a set of translated functions (the screen's `calls`: program-wide ids)
-// and evaluates a set of modules (`modules`). Its dependencies are the fingerprints of those
+// A theorem's run reaches a set of translated functions (the screen's `calls`: ids in its test
+// file's own program) and evaluates a set of modules (`modules`). Its dependencies are the fingerprints of those
 // functions' generated Lean and of those modules' top-level code (the translator's `fid_hashes`
 // and `init_shape_hash`: normalised so that renumbering and moved code do not change them, nested
 // functions by their own fingerprint, other modules' bindings by name). Given the same model
@@ -17,17 +17,20 @@ const lines = (f) => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(
 const modulesOf = (gen) => lines(gen).filter((r) => r.module !== undefined)
 
 function record(genF, screenF, routesF) {
-  const mods = modulesOf(genF)
-  const byGfid = (g) => {
-    let lo = 0
-    for (let k = 0; k < mods.length; k++) if (mods[k].base <= g) lo = k
-    return mods[lo]
-  }
+  // each test file is its own program: the screen's ids index that program's modules
+  const progs = new Map()
+  for (const m of modulesOf(genF)) (progs.get(m.program) ?? progs.set(m.program, []).get(m.program)).push(m)
   const screen = new Map(lines(screenF).filter((r) => r.i !== undefined).map((r) => [r.file + '\0' + r.i, r]))
   for (const r of lines(routesF)) {
     if (r.route === 'not') continue
     const s = screen.get(r.file + '\0' + r.i)
     if (!s?.calls) continue
+    const mods = progs.get(r.file)
+    const byGfid = (g) => {
+      let lo = 0
+      for (let k = 0; k < mods.length; k++) if (mods[k].base <= g) lo = k
+      return mods[lo]
+    }
     const modules = {}
     for (const m of s.modules) modules[mods[m].module] = mods[m].init_shape_hash
     const functions = {}
