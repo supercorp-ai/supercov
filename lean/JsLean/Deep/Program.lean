@@ -1,3 +1,4 @@
+import Std.Data.HashMap
 import JsLean.Deep.Eval
 /-!
 # A linked program as data
@@ -92,6 +93,57 @@ def spawnD (L : Loaded) (fuel : Nat) (pd : Dispatch) (args : Array Val) : JS Val
   modify fun h => { h with inst := outer }
   return .num inst.toFloat
 
+/-! ## A function-level profile (`JSLEAN_PROFILE` set): real time per translated function, for
+finding what a run spends its time on. Not part of any run's meaning: each hook is `pure ()` to it. -/
+
+initialize profOn : Bool ← return (← IO.getEnv "JSLEAN_PROFILE").isSome
+/-- The calls running: function (instance-0 id), start (ns), time spent in its callees (ns). -/
+initialize profStack : IO.Ref (Array (Nat × Nat × Nat)) ← IO.mkRef #[]
+/-- Per function: calls, inclusive ns, self ns. -/
+initialize profTable : IO.Ref (Std.HashMap Nat (Nat × Nat × Nat)) ← IO.mkRef {}
+
+@[noinline] unsafe def profEnterImpl (g : Nat) : JS Unit := do
+  if profOn then
+    let n := unsafeBaseIO do
+      let t ← IO.monoNanosNow
+      let st ← profStack.swap #[]
+      profStack.set (st.push (g, t, 0))
+      return if g == 0x1000000000000000000 then t + 1 else t
+    if n == 0xFFFFFFFFFFFFFFFFFF then throw .fuel
+
+@[noinline] unsafe def profExitImpl (g : Nat) : JS Unit := do
+  if profOn then
+    let n := unsafeBaseIO do
+      let t ← IO.monoNanosNow
+      let st ← profStack.swap #[]
+      match st.back? with
+      | none => profStack.set st; return t
+      | some (g', t0, child) =>
+        let st := st.pop
+        let incl := t - t0
+        let st := match st.back? with
+          | some (pg, pt, pc) => st.pop.push (pg, pt, pc + incl)
+          | none => st
+        profStack.set st
+        let m ← profTable.swap {}
+        let (c, i, s) := m.getD g' (0, 0, 0)
+        profTable.set (m.insert g' (c + 1, i + incl, s + (incl - child)))
+        return if g == 0x1000000000000000000 then t + 1 else t
+    if n == 0xFFFFFFFFFFFFFFFFFF then throw .fuel
+
+@[implemented_by profEnterImpl] def profEnter (_g : Nat) : JS Unit := pure ()
+@[implemented_by profExitImpl] def profExit (_g : Nat) : JS Unit := pure ()
+
+/-- Write the profile (function, module, calls, inclusive ms, self ms; by self time) to `path`. -/
+def profDump (L : Loaded) (path : String) : IO Unit := do
+  unless profOn do return
+  let rows := (← profTable.get).toArray.qsort (fun a b => a.2.2.2 > b.2.2.2)
+  let mut out := "self_ms\tincl_ms\tcalls\tfunction\tmodule\n"
+  for (g, c, i, s) in rows do
+    let m := match L.owner g with | some (k, _) => (L.prog.paths[k]?).getD "?" | none => "?"
+    out := out ++ s!"{s / 1000000}\t{i / 1000000}\t{c}\t{L.nameOf g}#{g}\t{m}\n"
+  IO.FS.writeFile path out
+
 /-- Every module's functions by program-wide id; one unit of fuel per call (`Program.progDispatch`).
 `efuel` bounds the evaluator's recursion on a function's syntax. -/
 def progDispatch (L : Loaded) (efuel : Nat) : Nat → Dispatch
@@ -111,6 +163,7 @@ def progDispatch (L : Loaded) (efuel : Nat) : Nat → Dispatch
     let inst := gfid / L.prog.progSize
     let g := gfid % L.prog.progSize
     modify fun h => { h with running := gfid }
+    if profOn then profEnter g
     let r ← tryCatch (withCallDepth do
       match L.owner g with
       | none => unsup "untranslated function"
@@ -127,8 +180,10 @@ def progDispatch (L : Loaded) (efuel : Nat) : Nat → Dispatch
           | .val v => pure v
           | _ => bad "a function returned a non-value"
       ) fun e => do
+        if profOn then profExit g
         if e matches .throw _ then modify fun h => { h with running := outer, inst := outerInst }
         throw e
+    if profOn then profExit g
     modify fun h => { h with running := outer, inst := outerInst }
     return r
 

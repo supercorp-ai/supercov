@@ -32,6 +32,7 @@ files=$(python3 "$here/files.py" "$root")
 sed -e "s#GLOBALS#__shims/node/globals.mjs#; s#TESTSHIM#__shims/node/test.mjs#g; s#TESTFILE#$test#; s#PROJECTROOT#$rootabs#" \
     -e "s#Program.progDispatch fuel#L.progDispatch fuel fuel#; s#Program.evaluate fuel#L.evaluate fuel fuel#g" \
     -e "s#Program.moduleIndex#L.moduleIndex#g; s#Program.callExport fuel#L.callExport fuel fuel#g" \
+    -e "s#^  IO.eprintln s!\"lean ms#  L.profDump \"$work/profile.tsv\"\n  IO.eprintln s!\"lean ms#" \
     -e "s#^def main : IO Unit := do#def main : IO Unit := do\n  let l0 ← IO.monoMsNow\n  let L ← Deep.loadProgram \"$work/gen/Generated/Program.lean\" \"$work/gen/ir\"\n  IO.eprintln s!\"deep load ms {(← IO.monoMsNow) - l0}\"#" \
     "$here/Run.lean.in" | python3 -c 'import sys; sys.stdout.write("import JsLean\n" + sys.stdin.read().replace("FILES", sys.argv[1]))' "$files" > "$work/run.lean"
 t2=$(python3 -c "import time; print(int(time.time()*1000))")

@@ -307,6 +307,14 @@ def objectFromEntries (v : Val) : JS Val := do
     putV o (← getV e (.num 0)) (← getV e (.num 1))
   return o
 
+/-- Real elapsed milliseconds, for timing a run (`__wallMs()`, which only the test shim calls): not
+part of any run's meaning, which sees 0. `seed` keeps the call from being hoisted as a constant. -/
+@[noinline] unsafe def wallMsImpl (seed : Nat) : Nat :=
+  unsafeBaseIO (do let t ← IO.monoMsNow; return if seed == 0x1000000000000000000 then t + 1 else t)
+
+@[implemented_by wallMsImpl]
+def wallMs (_seed : Nat) : Nat := 0
+
 /-- Call a closure, an import, or a built-in that calls no user code. -/
 def callVal0 (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   match f with
@@ -336,6 +344,7 @@ def callVal0 (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
         return .str out
       -- code points to UTF-16: one unit below 0x10000, else a surrogate pair; anything but an
       -- integer in [0, 0x10FFFF] is a RangeError naming it (as a number)
+      if name == "global:__wallMs" then return .num (Float.ofNat (wallMs (← get).steps))
       if name == "global:String.fromCodePoint" then
         let mut out : Str := #[]
         for x in args do

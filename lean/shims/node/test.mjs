@@ -305,6 +305,8 @@ async function runTest(t, parent, depth, hooks = { beforeEach: [], afterEach: []
   }
   const outer = current
   current = ctx
+  // real time the test took to evaluate, for the runs' cost breakdown (0 to the run's meaning)
+  const started = __wallMs()
   let failure = null
   try {
     for (const each of hooks.beforeEach) await each(ctx)
@@ -338,6 +340,7 @@ async function runTest(t, parent, depth, hooks = { beforeEach: [], afterEach: []
     error: failure === null ? undefined : message(failure),
     skip: ctx.skipped,
     todo: ctx.todoed,
+    wall: __wallMs() - started,
   })
 }
 
