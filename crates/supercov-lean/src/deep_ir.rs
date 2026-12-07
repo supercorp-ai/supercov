@@ -140,6 +140,11 @@ const OPS: &[&str] = &[
     "agenIsReturn",
     "agenStart",
     "agenYield",
+    "sgenNew",
+    "sgenBodyState",
+    "sgenArgs",
+    "sgenYield",
+    "forOfIter",
 ];
 
 /// An `Op` by its index in `OPS`.
@@ -261,7 +266,12 @@ fn op_of_name(n: &str) -> Option<Op> {
         | "agenObject"
         | "agenIsReturn"
         | "agenStart"
-        | "agenYield" => n,
+        | "agenYield"
+        | "sgenNew"
+        | "sgenBodyState"
+        | "sgenArgs"
+        | "sgenYield"
+        | "forOfIter" => n,
         _ => return None,
     };
     Some(op(name))
@@ -323,6 +333,7 @@ pub enum Expr {
     LetE(usize, Box<Expr>, Box<Expr>),
     Async(Box<Expr>),
     Agen(Box<Expr>, Box<Expr>),
+    Sgen(Box<Expr>, Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -1694,6 +1705,12 @@ impl St<'_> {
                     Box::new(self.term(a)?),
                 ));
             }
+            ("sgenRun", [st, a]) => {
+                return Ok(Expr::Sgen(
+                    Box::new(self.term(st)?),
+                    Box::new(self.term(a)?),
+                ));
+            }
             _ => {}
         }
         if let Some(o) = op_of_name(n) {
@@ -2262,6 +2279,11 @@ impl W {
                 self.expr(st);
                 self.expr(b)
             }
+            Expr::Sgen(st, b) => {
+                self.byte(17);
+                self.expr(st);
+                self.expr(b)
+            }
         }
     }
     fn stmt(&mut self, s: &Stmt) {
@@ -2503,6 +2525,7 @@ fn expr_text(e: &Expr) -> String {
         Expr::LetE(s, v, b) => format!("(Expr.letE {s} {} {})", expr_text(v), expr_text(b)),
         Expr::Async(b) => format!("(Expr.async {})", expr_text(b)),
         Expr::Agen(st, b) => format!("(Expr.agen {} {})", expr_text(st), expr_text(b)),
+        Expr::Sgen(st, b) => format!("(Expr.sgen {} {})", expr_text(st), expr_text(b)),
     }
 }
 

@@ -12,4 +12,5 @@ import JsLean.Node
 import JsLean.Platform
 import JsLean.Loop
 import JsLean.ForAwait
+import JsLean.SyncGen
 import JsLean.Deep

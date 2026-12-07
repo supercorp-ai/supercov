@@ -1,6 +1,7 @@
 import JsLean.Platform
 import JsLean.Promise
 import JsLean.ForAwait
+import JsLean.SyncGen
 /-!
 # Translated code as data
 
@@ -38,6 +39,7 @@ inductive Op where
   | privGet | privSet | privDefine | privHas | ctorResult | callVal | globalCall
   | forAwaitOpen | forAwaitStep | forAwaitClose | iterableOf
   | agenNew | agenObject | agenIsReturn | agenStart | agenYield
+  | sgenNew | sgenBodyState | sgenArgs | sgenYield | forOfIter
   deriving Inhabited, Repr, BEq, DecidableEq
 
 def Op.all : Array Op := #[
@@ -56,7 +58,8 @@ def Op.all : Array Op := #[
   .linkD, .linkMod, .linkBase, .push, .toFloat, .ndiv, .mkThrow,
   .privGet, .privSet, .privDefine, .privHas, .ctorResult, .callVal, .globalCall,
   .forAwaitOpen, .forAwaitStep, .forAwaitClose, .iterableOf,
-  .agenNew, .agenObject, .agenIsReturn, .agenStart, .agenYield]
+  .agenNew, .agenObject, .agenIsReturn, .agenStart, .agenYield,
+  .sgenNew, .sgenBodyState, .sgenArgs, .sgenYield, .forOfIter]
 
 def Op.index (o : Op) : Nat := (Op.all.findIdx? (· == o)).getD 0
 
@@ -101,6 +104,8 @@ def Op.ofName : String → Option Op
   | "agenNew" => some .agenNew | "agenObject" => some .agenObject
   | "agenIsReturn" => some .agenIsReturn | "agenStart" => some .agenStart
   | "agenYield" => some .agenYield
+  | "sgenNew" => some .sgenNew | "sgenBodyState" => some .sgenBodyState
+  | "sgenArgs" => some .sgenArgs | "sgenYield" => some .sgenYield | "forOfIter" => some .forOfIter
   | "Array.size" => some .size | "Array.extract" => some .extract | "Array.push" => some .push
   | "Option.getD" => some .getD
   | "privGet" => some .privGet | "privSet" => some .privSet | "privDefine" => some .privDefine
@@ -125,6 +130,8 @@ inductive DV where
   | disp (d : Dispatch)
   | abrupt (a : Abrupt)
   | range (lo hi : Nat)
+  /-- A `for … of` over a generator (never in a module's IR: made by `forOfIter`). -/
+  | gen (s : Val) (first : Option (Val × Coro))
   deriving Inhabited
 
 /-- Patterns of `match` and `matches`. -/
@@ -161,6 +168,8 @@ inductive Expr where
   | async (b : Expr)
   /-- `agenRun s e`: `e` is an async generator body, its state `s`. -/
   | agen (s b : Expr)
+  /-- `sgenRun s e`: `e` is a sync generator body, its state `s`. -/
+  | sgen (s b : Expr)
   deriving Inhabited
 
 inductive Stmt where
@@ -303,6 +312,7 @@ partial def Writer.expr (w : Writer) : Expr → Writer
   | .letE s v b => (((w.byte 14).nat s).expr v).expr b
   | .async b => (w.byte 15).expr b
   | .agen s b => ((w.byte 16).expr s).expr b
+  | .sgen s b => ((w.byte 17).expr s).expr b
 
 partial def Writer.stmt (w : Writer) : Stmt → Writer
   | .expr e => (w.byte 0).expr e
@@ -450,6 +460,7 @@ partial def expr : Reader Expr := do
   | 14 => return .letE (← nat) (← expr) (← expr)
   | 15 => return .async (← expr)
   | 16 => return .agen (← expr) (← expr)
+  | 17 => return .sgen (← expr) (← expr)
   | t => throw s!"bad expression tag {t}"
 
 partial def stmt : Reader Stmt := do

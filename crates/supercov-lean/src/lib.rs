@@ -502,6 +502,8 @@ struct Frame {
     is_async: bool,
     /// An async generator body (`yield` suspends it; its state is the local `agS`).
     agen: bool,
+    /// A sync generator body (`yield` parks it for its `for … of`; its state is `sgS`).
+    sgen: bool,
     /// A class constructor: whether derived, its new.target variable, and the TypeScript
     /// parameter properties it assigns after `super(...)` (derived) or the parameters (base).
     ctor: Option<CtorFrame>,
@@ -524,6 +526,8 @@ struct FnOpts {
     is_async: bool,
     /// An `async function*`: `is_async` too.
     agen: bool,
+    /// A `function*`: its body is emitted as an async body (`is_async` too), run by `sgenRun`.
+    sgen: bool,
     ctor: Option<bool>,
     home: Option<bool>,
     /// Whether it is a function of the source (a synthetic default constructor is not).
@@ -1336,7 +1340,8 @@ impl<'s> Ctx<'s> {
                 _ => return refuse("dynamic import of a computed specifier"),
             },
             Expression::YieldExpression(y) => {
-                if !self.frames.last().is_some_and(|f| f.agen) {
+                let sgen = self.frames.last().is_some_and(|f| f.sgen);
+                if !self.frames.last().is_some_and(|f| f.agen || f.sgen) {
                     return refuse("yield");
                 }
                 if y.delegate {
@@ -1346,7 +1351,11 @@ impl<'s> Ctx<'s> {
                     Some(a) => self.expr(a)?,
                     None => "(pure Val.undef)".into(),
                 };
-                format!("(agenYield agS (← {v}))")
+                if sgen {
+                    format!("(sgenYield sgS (← {v}))")
+                } else {
+                    format!("(agenYield agS (← {v}))")
+                }
             }
             Expression::MetaProperty(m) if m.meta.name == "import" => format!(
                 "(pure (Val.ext {}))",
@@ -2233,13 +2242,11 @@ impl<'s> Ctx<'s> {
 
     fn method_fn(&mut self, m: &MethodDefinition, name: &str) -> R<usize> {
         let f = &m.value;
-        if f.generator && !f.r#async {
-            return Ok(self.refused_fn(name, f.span.start, f.span.end, "generator method"));
-        }
         let body = f.body.as_ref().ok_or("method without a body")?;
         let opts = FnOpts {
-            is_async: f.r#async,
-            agen: f.generator,
+            is_async: f.r#async || f.generator,
+            agen: f.generator && f.r#async,
+            sgen: f.generator && !f.r#async,
             home: Some(m.r#static),
             ..FnOpts::default()
         };
@@ -2515,29 +2522,6 @@ impl<'s> Ctx<'s> {
         refuse("super outside a class member")
     }
 
-    /// A function outside the translated subset: an id whose calls are `unsup`, and its report.
-    fn refused_fn(&mut self, name: &str, start: u32, end: u32, why: &str) -> usize {
-        let fid = self.defs.len();
-        self.defs.push(None);
-        let line = self.line_of(start);
-        let lines = (self.line_of(end) + 1).saturating_sub(line).max(1);
-        let hash = fingerprint(&format!("refused: {why}"));
-        if self.fid_hash.len() <= fid {
-            self.fid_hash.resize(fid + 1, String::new());
-        }
-        self.fid_hash[fid] = hash.clone();
-        self.reports.push(FunctionReport {
-            name: name.into(),
-            line,
-            lines,
-            translated: false,
-            reason: Some(why.into()),
-            hash,
-            calls: vec![],
-        });
-        fid
-    }
-
     /// A function expression, declaration, arrow or method.
     #[allow(clippy::too_many_arguments)]
     fn function(
@@ -2567,9 +2551,6 @@ impl<'s> Ctx<'s> {
 
     /// A function declaration or expression: a sync generator is refused.
     fn function_of(&mut self, name: &str, f: &Function) -> R<usize> {
-        if f.generator && !f.r#async {
-            return Ok(self.refused_fn(name, f.span.start, f.span.end, "generator function"));
-        }
         let body = f.body.as_ref().ok_or("function without a body")?;
         if !f.generator {
             return self.function(
@@ -2584,7 +2565,8 @@ impl<'s> Ctx<'s> {
         }
         let opts = FnOpts {
             is_async: true,
-            agen: true,
+            agen: f.r#async,
+            sgen: !f.r#async,
             ..FnOpts::default()
         };
         let fid = self.emit_fn(name, f.span.start, f.span.end, opts, |cx| {
@@ -2645,6 +2627,7 @@ impl<'s> Ctx<'s> {
             is_arrow: opts.arrow > 0,
             is_async: opts.is_async,
             agen: opts.agen,
+            sgen: opts.sgen,
             ctor: opts.ctor.map(|derived| CtorFrame {
                 derived,
                 new_target: String::new(),
@@ -2674,7 +2657,7 @@ impl<'s> Ctx<'s> {
             None => "Val.undef",
         };
         let _ = derived;
-        let run = if opts.is_async && !opts.agen {
+        let run = if opts.is_async && !opts.agen && !opts.sgen {
             "asyncRun do"
         } else {
             "do"
@@ -2685,7 +2668,23 @@ impl<'s> Ctx<'s> {
             tail
         };
         // An async generator: its state, then its body run to its start (the first request).
+        // A sync generator: called by the program, its generator object (the body not started);
+        // called with its state as one more argument (by the `for … of` running it), its body.
         let result = result.map(|text| {
+            if opts.sgen {
+                let mut out = format!(
+                    "    let sgS ← sgenBodyState args\n    if isNullish sgS then return (← sgenNew (lk.base + {fid}) cap this args)\n    let args := sgenArgs args\n    let _ := args\n    sgenRun sgS do\n"
+                );
+                for line in text.lines() {
+                    if !line.is_empty() {
+                        out.push_str("  ");
+                    }
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                out.push_str("      return Val.undef\n");
+                return out;
+            }
             if !opts.agen {
                 return text;
             }
@@ -3212,10 +3211,7 @@ impl<'s> Ctx<'s> {
             Statement::ForOfStatement(f) => {
                 let it = self.expr(&f.right)?;
                 let x = self.fresh("it");
-                let _ = writeln!(
-                    out,
-                    "{ind}for {x} in (← iterate (← iterableOf d (← {it}))) do"
-                );
+                let _ = writeln!(out, "{ind}for {x} in (← forOfIter d (← {it})) do");
                 let _ = writeln!(out, "{ind}  tick");
                 self.frame().scope.push(BTreeMap::new());
                 self.loop_flags.push(String::new());
@@ -3319,7 +3315,7 @@ impl<'s> Ctx<'s> {
                     let _ = writeln!(out, "{ind}  | .throw {e}v => do");
                     let inner = format!("{ind}      ");
                     // A generator's `return()` passes its `catch` clauses (to its `finally`s).
-                    if self.frames.last().is_some_and(|f| f.agen) {
+                    if self.frames.last().is_some_and(|f| f.agen || f.sgen) {
                         let _ = writeln!(
                             out,
                             "{inner}if (← agenIsReturn {e}v) then throw (.throw {e}v)"
@@ -3902,21 +3898,8 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         );
         let start = f.span.start;
         let line = cx.line_of(start);
-        let lines = cx.line_of(f.span.end) - line + 1;
         cx.callable
             .push((name.clone(), line, fid, format!("cellGet (mod[{slot}]!)")));
-        if f.generator && !f.r#async {
-            cx.reports.push(FunctionReport {
-                name,
-                line,
-                lines,
-                translated: false,
-                reason: Some("generator function".into()),
-                hash: fingerprint("refused: generator function"),
-                calls: vec![],
-            });
-            continue;
-        }
         if f.body.is_none() {
             continue;
         }
@@ -3927,8 +3910,15 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         };
         let def = cx.defs[tmp_fid].take();
         if let Some(text) = def {
-            cx.defs[fid] =
-                Some(text.replacen(&format!("def f{tmp_fid} "), &format!("def f{fid} "), 1));
+            // (a generator function names itself: its generator object runs it)
+            cx.defs[fid] = Some(
+                text.replacen(&format!("def f{tmp_fid} "), &format!("def f{fid} "), 1)
+                    .replacen(
+                        &format!("sgenNew (lk.base + {tmp_fid}) "),
+                        &format!("sgenNew (lk.base + {fid}) "),
+                        1,
+                    ),
+            );
         }
         // A declaration's name; `export default function () {}` is named `default`.
         cx.js_names.insert(
@@ -3962,6 +3952,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         is_arrow: true,
         is_async: tla,
         agen: false,
+        sgen: false,
         ctor: None,
         home: None,
     });

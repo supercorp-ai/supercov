@@ -189,6 +189,14 @@ def opJS (o : Op) (a : Array DV) : JS DV := do
   | .agenObject => vOf (agenObject (← (g 0).v))
   | .agenIsReturn => return .bool (← agenIsReturn (← (g 0).v))
   | .agenStart | .agenYield => bad "a generator suspension outside an async body"
+  | .sgenNew => vOf (sgenNew (← (g 0).n) (← (g 1).vs) (← (g 2).v) (← (g 3).vs))
+  | .sgenBodyState => vOf (sgenBodyState (← (g 0).vs))
+  | .sgenArgs => return .vals (sgenArgs (← (g 0).vs))
+  | .sgenYield => bad "a generator suspension outside a generator body"
+  | .forOfIter => do
+    match ← forOfIter (← (g 0).d) (← (g 1).v) with
+    | .vals xs => return .vals xs
+    | .gen s first => return .gen s first
   | .pureUnit => return .unit
   | .nadd => match g 0, g 1 with
     | .nat x, .nat y => return .nat (x + y)
@@ -327,6 +335,9 @@ def liftOp (o : Op) (a : Array DV) : EM m DV := fun l => do
   | .agenYield => match a[0]?, a[1]? with
     | some (DV.val s), some (DV.val v) => return (DV.val (← DeepM.ajs (agenYield s v)), l)
     | _, _ => DeepM.js (bad "agenYield of a non-value")
+  | .sgenYield => match a[0]?, a[1]? with
+    | some (DV.val s), some (DV.val v) => return (DV.val (← DeepM.ajs (sgenYield s v)), l)
+    | _, _ => DeepM.js (bad "sgenYield of a non-value")
   | _ => return (← DeepM.js (opJS o a), l)
 
 mutual
@@ -384,6 +395,10 @@ def evalE : Nat → Expr → EM m DV
     | .agen s x => do
       if DeepM.isAsync m then failE "agenRun in an async body" else
       hook fuel (some (← evalE fuel s)) x
+    -- a sync generator's body: the hook tells it from an async generator's by the `tup`
+    | .sgen s x => do
+      if DeepM.isAsync m then failE "sgenRun in an async body" else
+      hook fuel (some (.tup .unit (← evalE fuel s))) x
     | .range lo hi => do
       let a ← evalE fuel lo
       let b ← evalE fuel hi
@@ -444,6 +459,25 @@ def evalStmt : Nat → Stmt → EM m Flow
         for i in [lo:hi] do
           if let some f ← step (.nat i) then return f
         return .next .unit
+      -- a generator: the loop body between its steps; leaving early closes it (IteratorClose:
+      -- after a throw the throw wins over one from `return()`)
+      | .gen s first =>
+        let jsE {α} (x : JS α) : EM m α := fun l => do return (← DeepM.js x, l)
+        let mut cur := first
+        for _ in [0:genStepBound] do
+          match cur with
+          | none => return .next .unit
+          | some (x, c) =>
+            let r ← tryCatch (do pure (Except.ok (← step (.val x)))) (fun e => pure (Except.error e))
+            match r with
+            | .error e =>
+              tryCatch (do discard (jsE (sgenResume s c 2))) (fun _ => pure ())
+              throw e
+            | .ok (some f) =>
+              discard (jsE (sgenResume s c 2))
+              return f
+            | .ok none => cur ← jsE (sgenResume s c 0)
+        failE "a generator iterated past the step bound"
       | _ => failE "for over a non-collection"
     | .ret e => do return .ret (← evalE fuel e)
     | .brk => pure .brk
@@ -489,6 +523,7 @@ def evalSync (M : Module) (fuel : Nat) (e : Expr) : EM JS DV :=
     match s with
     | none => return (.val (← asyncRun body), l)
     | some (.val s) => agenRun s body; return (.unit, l)
+    | some (.tup .unit (.val s)) => sgenRun s body; return (.unit, l)
     | some _ => bad "agenRun of a non-value") fuel e
 
 /-- Run definition `i` of module `M` on its parameters. -/

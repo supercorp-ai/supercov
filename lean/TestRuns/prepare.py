@@ -34,6 +34,7 @@ ALIASES = {
     'ws': 'npm/ws.mjs',
     'lean-mcp-ajv-provider': 'npm/mcp_ajv_provider.mjs',
     '@hono/node-server': 'npm/hono_node_server.mjs',
+    'cross-spawn': 'npm/cross_spawn.mjs',
 }
 # Node builtins answer to their bare names too.
 for _spec, _rel in list(ALIASES.items()):

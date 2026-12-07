@@ -334,7 +334,8 @@ export class ChildProcess extends EventEmitter {
   _start(file, args, options) {
     this.spawnfile = file
     this.spawnargs = [file, ...args]
-    this._env = options.env === undefined ? {} : options.env
+    // no env option: the child inherits a copy of the parent's environment, as Node's spawn does
+    this._env = options.env === undefined ? { ...process.env } : options.env
     const line = this.spawnargs.join(' ')
     const script = nodeScript(file, args, options.cwd) ?? shellScript(file, args, options.cwd)
     const entry = script !== undefined ? [null, programInstance(script)] : programs.find(([test]) => test(line))

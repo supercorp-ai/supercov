@@ -216,6 +216,7 @@ def extNotPrimitive (ext : String) : JS Bool := do
   name.startsWith "global:Array.prototype." || name.startsWith "global:Promise.prototype." ||
   name.startsWith "global:Set.prototype." || name.startsWith "global:Map.prototype." ||
   name.startsWith "global:Timeout.prototype." ||
+  (name.startsWith "global:" && name.endsWith ".prototype") ||
   (name.startsWith "global:" && globalObjects.contains (name.drop 7).toString) ||
   (Node.platformCall? name .undef #[]).isSome ||
   (Node.platformCall? name .undef #[.str (Str.ofString "")]).isSome
@@ -252,6 +253,8 @@ def strictEqP (a b : Val) : JS Bool := do
   | .ext n, v | v, .ext n =>
     -- an error's opaque stack (a string): unequal to any value that is not a string
     if n.startsWith opaqueStackPrefix && !(v matches .str _ | .ext _) then return false
+    -- a built-in prototype is never a program's object (getPrototypeOf gives it as `.ext`)
+    if n.startsWith "global:" && n.endsWith ".prototype" && v matches .ref _ then return false
     if isPrimitive v && (← extNotPrimitive n) then return false
     strictEq a b
   | _, _ => strictEq a b
