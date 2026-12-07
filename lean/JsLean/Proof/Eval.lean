@@ -89,7 +89,8 @@ def hypSteps : MetaM (Array Expr) := do
   return out
 
 def runLemmas : Array Name := #[``run_capture, ``run_tryCatch, ``run_bind, ``run_pure, ``run_map, ``run_seqRight, ``run_discard,
-  ``run_get, ``run_getThe, ``run_traceCall, ``run_set, ``run_modify, ``run_read, ``run_throw, ``run_throwThe]
+  ``run_get, ``run_getThe, ``run_traceCall, ``run_set, ``run_modify, ``run_read, ``run_throw, ``run_throwThe,
+  ``run_forIn_range'_succ, ``run_forIn_range'_zero]
 
 /-- Heads that `simp` (data set) steps: conditions, matches, loops over known arrays. -/
 def simpHeads : List Name := [``ite, ``dite, ``forIn, ``forIn', ``Array.mapM, ``List.mapM,
@@ -133,6 +134,41 @@ def unfoldTables (p : Expr) : MetaM Expr := do
     let some v := ((← getEnv).find? c).bind (·.value?) | continue
     q := q.replace fun x => if x.isConstOf c then some v else none
   return q
+
+/-- Closed reads of a checkpoint heap's fields in `e`, each replaced by its kernel normal form. -/
+def readCheckpoints (e : Expr) : MetaM Expr := do
+  unless (e.find? fun s => s.constName?.any (·.toString.contains "jsCheckpoint")).isSome do return e
+  Meta.transform e (post := fun s => do
+    if s.hasFVar || s.hasMVar || s.hasLooseBVars then return .continue
+    let isField ← match s with
+      | .proj ``Heap _ _ => pure true
+      | _ => match s.getAppFn.constName? with
+        | some n => pure ((← getProjectionFnInfo? n).any (·.ctorName == ``Heap.mk) && s.getAppNumArgs == 1)
+        | none => pure false
+    if isField then return .done (← kernelNf s 1000000) else return .continue)
+
+/-- `if c then t else e` (or `dite`) whose condition has no variable: the kernel decides `c`, and
+the step is the branch (`if_pos` / `if_neg` with `of_decide_eq_true rfl`). -/
+def closedIte? (p : Expr) : MetaM (Option Simp.Result) := do
+  unless p.isAppOfArity ``ite 5 || p.isAppOfArity ``dite 5 do return none
+  let c := p.getArg! 1
+  let inst := p.getArg! 2
+  if c.hasFVar || c.hasMVar || c.hasLooseBVars || inst.hasFVar || inst.hasMVar then return none
+  let b ← kernelNf (mkApp2 (mkConst ``Decidable.decide) c inst) 1000000
+  let us := p.getAppFn.constLevels!
+  let (α, t, f) := (p.getArg! 0, p.getArg! 3, p.getArg! 4)
+  let isD := p.isAppOfArity ``dite 5
+  if b.isConstOf ``Bool.true then
+    let h := mkApp3 (mkConst ``of_decide_eq_true) c inst (← mkEqRefl (mkConst ``Bool.true))
+    let thm := if isD then ``dif_pos else ``if_pos
+    let rhs := if isD then (mkApp t h).headBeta else t
+    return some { expr := rhs, proof? := mkAppN (mkConst thm us) #[c, inst, h, α, t, f] }
+  if b.isConstOf ``Bool.false then
+    let h := mkApp3 (mkConst ``of_decide_eq_false) c inst (← mkEqRefl (mkConst ``Bool.false))
+    let thm := if isD then ``dif_neg else ``if_neg
+    let rhs := if isD then (mkApp f h).headBeta else f
+    return some { expr := rhs, proof? := mkAppN (mkConst thm us) #[c, inst, h, α, t, f] }
+  return none
 
 partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
   if e.isAppOfArity ``bindRes 5 then
@@ -181,9 +217,15 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
         pure (mkAppN r.getAppFn (r.getAppArgs.set! 2 (mkAppN st.getAppFn (st.getAppArgs.set! 3 c))))
       return some { expr := r, proof? := some (← mkExpectedTypeHint (← mkEqRefl r) (← mkEq e r)) }
   let p := e.getArg! 1
+  -- a field of a checkpoint (`(jsCheckpoint0).extAliases`, read after `get`) is closed: the
+  -- kernel reads it, so that what the program does with it can go on
+  let pc ← readCheckpoints p
+  if pc != p then
+    return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 pc), proof? := none }
   let p' := canonJS (← whnfCore p)
   if p' != p then
     return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 p'), proof? := none }
+  if let some r ← closedIte? p then return some (← congrAt e 1 r)
   for thm in runLemmas ++ jsStepExt.getState (← getEnv) do
     if let some res ← rewriteHead? cfg thm e then return some res
   for hyp in ← hypSteps do
@@ -227,7 +269,12 @@ partial def evalLoop (cfg : EvalCfg) (e : Expr) (acc : Simp.Result) (fuel : Nat)
     MetaM (Simp.Result × Nat × Bool) := do
   if isResult e then return (acc, n, true)
   if fuel == 0 then return (acc, n, false)
-  match ← step cfg e with
+  let r? ← tryCatchRuntimeEx (step cfg e) fun ex => do
+    let some r := findRun? e | throw ex
+    let r := if r.isAppOfArity ``run 4 then r else (findRun? (r.getArg! 1)).getD r
+    let hd := if r.isAppOfArity ``run 4 then (r.getArg! 1).getAppFn else r.getAppFn
+    throwError "js_run: step {n} failed at {hd} ({(toString (← ppExpr (if r.isAppOfArity ``run 4 then r.getArg! 1 else r))).take 600}): {ex.toMessageData}"
+  match r? with
   | none => return (acc, n, false)
   | some r =>
     let acc ← acc.mkEqTrans r

@@ -11,6 +11,7 @@ on:
       - "lean/SgTests/general.py"
       - "lean/SgTests/lift.mjs"
       - "lean/SgTheorems/General.lean"
+      - "lean/JsLean/Proof/**"
 
 concurrency:
   group: lean-general-${{ github.ref }}
