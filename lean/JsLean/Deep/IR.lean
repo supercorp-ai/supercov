@@ -39,7 +39,7 @@ inductive Op where
   | privGet | privSet | privDefine | privHas | ctorResult | callVal | globalCall
   | forAwaitOpen | forAwaitStep | forAwaitClose | iterableOf
   | agenNew | agenObject | agenIsReturn | agenStart | agenYield
-  | sgenNew | sgenBodyState | sgenArgs | sgenYield | forOfIter
+  | sgenNew | sgenBodyState | sgenArgs | sgenYield | forOfIter | newFunction
   deriving Inhabited, Repr, BEq, DecidableEq
 
 def Op.all : Array Op := #[
@@ -59,7 +59,7 @@ def Op.all : Array Op := #[
   .privGet, .privSet, .privDefine, .privHas, .ctorResult, .callVal, .globalCall,
   .forAwaitOpen, .forAwaitStep, .forAwaitClose, .iterableOf,
   .agenNew, .agenObject, .agenIsReturn, .agenStart, .agenYield,
-  .sgenNew, .sgenBodyState, .sgenArgs, .sgenYield, .forOfIter]
+  .sgenNew, .sgenBodyState, .sgenArgs, .sgenYield, .forOfIter, .newFunction]
 
 def Op.index (o : Op) : Nat := (Op.all.findIdx? (· == o)).getD 0
 
@@ -106,6 +106,7 @@ def Op.ofName : String → Option Op
   | "agenYield" => some .agenYield
   | "sgenNew" => some .sgenNew | "sgenBodyState" => some .sgenBodyState
   | "sgenArgs" => some .sgenArgs | "sgenYield" => some .sgenYield | "forOfIter" => some .forOfIter
+  | "newFunction" => some .newFunction
   | "Array.size" => some .size | "Array.extract" => some .extract | "Array.push" => some .push
   | "Option.getD" => some .getD
   | "privGet" => some .privGet | "privSet" => some .privSet | "privDefine" => some .privDefine

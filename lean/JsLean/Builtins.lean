@@ -453,6 +453,15 @@ def callVal (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
 def newClosure (fid : Nat) (captured : Array Val) : JS Val :=
   return .ref (← alloc { kind := .closure fid captured, props := #[] })
 
+/-- An ordinary `function` (not arrow, method, async or generator): a closure with its own
+non-enumerable `prototype`, a fresh object whose non-enumerable `constructor` is the function.
+`new` constructs only a closure that has one. -/
+def newFunction (fid : Nat) (captured : Array Val) : JS Val := do
+  let f ← alloc { kind := .closure fid captured, props := #[] }
+  let p ← alloc { kind := .plain, props := #[], hidden := #[(Str.ofString "constructor", .data (.ref f))] }
+  store f { (← load f) with hidden := #[(Str.ofString "prototype", .data (.ref p))] }
+  return .ref f
+
 /-- `new Promise(executor)`. -/
 def newPromiseWith (d : Dispatch) (executor : Val) : JS Val := do
   if !(← isCallable executor) then typeError "Promise resolver is not a function"
@@ -1107,7 +1116,21 @@ def construct (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
   | .ref a =>
     match (← load a).kind with
     | .classCtor fid cap _ _ => d fid c cap args
-    | .closure .. => unsup "new on a function that is not a class"
+    | .closure .. =>
+      -- [[Construct]] of an ordinary function (OrdinaryCreateFromConstructor): `this` is an
+      -- object inheriting from its `prototype` (an object, else Object.prototype); an object the
+      -- call returns replaces it. Arrows, methods, async functions and generators have no
+      -- `prototype` and are not constructors.
+      match ownSlot (← load a) (Str.ofString "prototype") with
+      | none => typeError "not a constructor"
+      | some (.accessor ..) => unsup "new on a function whose prototype is an accessor"
+      | some (.data pv) =>
+        if pv matches .ext _ then unsup "new on a function whose prototype is an import"
+        let proto := match pv with | .ref p => some p | _ => none
+        let obj ← alloc { kind := .plain, props := #[], proto }
+        match ← callVal d c (.ref obj) args with
+        | .ref r => return .ref r
+        | _ => return .ref obj
     | _ => typeError "not a constructor"
   | _ => typeError "not a constructor"
 

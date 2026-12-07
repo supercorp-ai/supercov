@@ -552,6 +552,9 @@ struct Ctx<'s> {
     name_hint: Option<String>,
     /// The `name` of the class expression being translated (declarations use their binding).
     class_name: Option<String>,
+    /// The start of a function expression that is an object literal's method or accessor (not
+    /// a constructor: no `prototype`).
+    method_value: Option<u32>,
     reports: Vec<FunctionReport>,
     pending: Vec<usize>,
     frames: Vec<Frame>,
@@ -1005,6 +1008,11 @@ impl<'s> Ctx<'s> {
                                 (PropertyKey::StringLiteral(s), false) => Some(s.value.to_string()),
                                 _ => None,
                             };
+                            if p.method || p.kind != PropertyKind::Init {
+                                if let Expression::FunctionExpression(f) = &p.value {
+                                    self.method_value = Some(f.span.start);
+                                }
+                            }
                             let v = match key_name {
                                 Some(k) => {
                                     let n = match p.kind {
@@ -1252,7 +1260,12 @@ impl<'s> Ctx<'s> {
                 if let Some(n) = js_name {
                     self.js_names.insert(fid, n);
                 }
-                self.closure(fid, f.span.start)?
+                if self.method_value == Some(f.span.start) {
+                    self.method_value = None;
+                    self.closure(fid, f.span.start)?
+                } else {
+                    self.function_closure(fid, f)?
+                }
             }
             Expression::AssignmentExpression(a) => {
                 let (lines, v) = self.assignment(a, true)?;
@@ -1915,6 +1928,18 @@ impl<'s> Ctx<'s> {
         Ok(format!(
             "(newClosure (lk.base + {fid}) {})",
             self.captures(start)?
+        ))
+    }
+
+    /// A `function` declaration's or expression's closure: an ordinary function (neither async
+    /// nor a generator) has its own `prototype` and is a constructor (`newFunction`).
+    fn function_closure(&mut self, fid: usize, f: &Function) -> R<String> {
+        if f.r#async || f.generator {
+            return self.closure(fid, f.span.start);
+        }
+        Ok(format!(
+            "(newFunction (lk.base + {fid}) {})",
+            self.captures(f.span.start)?
         ))
     }
 
@@ -2862,7 +2887,7 @@ impl<'s> Ctx<'s> {
         for (f, name, b) in fns {
             let fid = self.function_of(&name, f)?;
             self.js_names.insert(fid, name.clone());
-            let clo = self.closure(fid, f.span.start)?;
+            let clo = self.function_closure(fid, f)?;
             match b {
                 Binding::Cell => {
                     let _ = writeln!(out, "{ind}cellSet {} (← {clo})", self.lname(&name));
@@ -3621,6 +3646,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         js_names: BTreeMap::new(),
         name_hint: None,
         class_name: None,
+        method_value: None,
         reports: vec![],
         pending: vec![],
         frames: vec![],
@@ -3894,7 +3920,12 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         let slot = cx.module_vars[&name];
         let _ = writeln!(
             instantiate,
-            "    cellSet (mod[{slot}]!) (← newClosure (lk.base + {fid}) #[])"
+            "    cellSet (mod[{slot}]!) (← {} (lk.base + {fid}) #[])",
+            if f.r#async || f.generator {
+                "newClosure"
+            } else {
+                "newFunction"
+            }
         );
         let start = f.span.start;
         let line = cx.line_of(start);

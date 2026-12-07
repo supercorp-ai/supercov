@@ -393,6 +393,17 @@ export function describe(name, options, fn) {
 }
 export const suite = describe
 
+// node:test's `test` carries the module's other exports as properties (`test.before(…)`).
+test.test = test
+test.it = test
+test.describe = describe
+test.suite = describe
+test.before = before
+test.after = after
+test.beforeEach = beforeEach
+test.afterEach = afterEach
+test.mock = mock
+
 // A scope's items in order, including those registered while it runs. `fileDone`: the top
 // scope of a file that awaits at its top level, whose later tests run once its code finished.
 async function runScope(s, depth, outerHooks, fileDone) {

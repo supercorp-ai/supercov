@@ -213,13 +213,14 @@ def closure(skip):
 
 
 packages = {}
-# Packages translated with the project: the MCP SDK and the event-stream parsers its HTTP
+# Packages translated with the project: the MCP SDK (and the earlier SDK a test installs under an
+# alias) and the event-stream parsers its HTTP
 # transports use, yargs and its ES-module helpers. Others stay untranslated imports (calls into them are outside the model):
 # bundles too large to compile per test file, or CommonJS behind an ES-module face.
 FOLLOWED = {'@modelcontextprotocol/sdk', 'eventsource', 'eventsource-parser', 'yargs', 'yargs-parser', 'cliui',
             'y18n', 'escalade', 'string-width', 'strip-ansi', 'wrap-ansi', 'ansi-regex', 'ansi-styles', 'emoji-regex',
             'jsonc-parser', '@modelcontextprotocol/server', '@modelcontextprotocol/client', '@modelcontextprotocol/core',
-            '@modelcontextprotocol/node'}
+            '@modelcontextprotocol/node', 'prev-modelcontextprotocol-sdk'}
 
 
 def bare_ok(spec):

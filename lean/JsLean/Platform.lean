@@ -1050,6 +1050,8 @@ def objectMethod? (d : Dispatch) (a : Ref) (m : String) (args : Array Val) : JS 
       unsup s!"method {m} of an array with holes"
     return none
   | .plain =>
+    -- an accessor (a bundler's re-export getter) is read by the ordinary method call
+    if let some (.accessor ..) ← lookupSlot a (Str.ofString m) then return none
     if let .ext n ← getPropD noGetters (.ref a) (Str.ofString m) then
       return some (← callValP d (.ext n) (.ref a) args)
     return none
