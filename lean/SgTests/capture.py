@@ -8,7 +8,7 @@ test's; `supercov runs <run> values` gives them. One JSON line per call of a `sr
 the capture's record with the theorem's fields added: file, i, test, n, theorem. Given the tests
 list (tests-*.jsonl, every test) instead, theorem is null, and one line per test
 (`{"tested": …, "calls": n, "ms": Node ms}`) also records tests that made no call."""
-import json, os, re, subprocess, sys, tempfile
+import json, os, re, shlex, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from general import shard  # noqa: E402
 
@@ -28,9 +28,13 @@ with open(out_f, 'w') as out:
         env = dict(os.environ, SUPERCOV_CAPTURE_VALUES='1', SUPERCOV_RUN_ID_FILE=idf)
         why = ''
         try:
-            p = subprocess.run([binary, '--', 'node', '--import', 'tsx', '--test', '--experimental-test-module-mocks',
-                                f'--test-name-pattern={pat}', r['file']], cwd=checkout, env=env,
-                               capture_output=True, text=True, timeout=600)
+            cmd = ['node', '--import', 'tsx', '--test', '--experimental-test-module-mocks', f'--test-name-pattern={pat}',
+                   r['file']]
+            if os.environ.get('CAPTURE_BUILD'):
+                # supercov's isolated copy leaves out dist/: end-to-end tests that spawn `node dist/index.js`
+                # fail there unless the measured command builds it (from the instrumented sources)
+                cmd = ['sh', '-c', 'npm run build >/dev/null 2>&1 && ' + shlex.join(cmd)]
+            p = subprocess.run([binary, '--', *cmd], cwd=checkout, env=env, capture_output=True, text=True, timeout=600)
             why = f'{p.returncode} {(p.stderr or p.stdout)[-300:]}'
         except subprocess.TimeoutExpired:
             why = 'timeout'
@@ -53,6 +57,7 @@ with open(out_f, 'w') as out:
             out.write(json.dumps(rec) + '\n')
             n += 1
         if 'route' not in r:
-            out.write(json.dumps({'tested': r['file'], 'test': r['test'], 'calls': n, 'ms': r.get('ms')}) + '\n')
+            out.write(json.dumps({'tested': r['file'], 'test': r['test'], 'calls': n, 'ms': r.get('ms'),
+                                  'passed': p.returncode == 0 if why != 'timeout' else None}) + '\n')
         out.flush()
         print(r['file'], r['test'][:60], n, 'calls', flush=True)

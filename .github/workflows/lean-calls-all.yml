@@ -50,6 +50,7 @@ jobs:
       - name: Capture each test
         env:
           TS_NODE_TRANSPILE_ONLY: "true"
+          CAPTURE_BUILD: "1"
         run: |
           python3 lean/SgTests/capture.py "$GITHUB_WORKSPACE/target/measure/supercov" "$RUNNER_TEMP/supergateway" \
             lean/SgTests/data/tests-0e25afe.jsonl "$RUNNER_TEMP/calls-all-${{ matrix.shard }}.jsonl" ${{ matrix.shard }}/6
@@ -77,6 +78,7 @@ jobs:
           rs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
           ts = [r for r in rs if 'tested' in r]
           cs = [r for r in rs if 'tested' not in r]
+          print(f"passed under capture: {sum(1 for t in ts if t.get('passed'))} of {len(ts)}\n")
           print(f"### {len(ts)} tests captured, {sum(1 for t in ts if t['calls'])} with calls into src/; "
                 f"{len(cs)} calls, {len({(c['file'], c.get('export') or c.get('fn')) for c in cs})} functions")
           EOF
