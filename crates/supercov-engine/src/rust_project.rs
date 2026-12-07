@@ -219,6 +219,7 @@ fn collect_depinfo_files(
     workspace: &Path,
     compiled: &mut BTreeSet<String>,
 ) -> usize {
+    // fault-site: rust-project.collect-depinfo-files.read-dir
     let Ok(entries) = fs::read_dir(directory) else {
         return 0;
     };

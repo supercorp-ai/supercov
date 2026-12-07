@@ -14,7 +14,11 @@ name: Slow tier
 #     `full-ci` when it is added, in full. A release pull request cut from
 #     a commit of main that passed both tiers in full, changing only release
 #     files over it (the version, the changelog, the new recordings), runs
-#     its release gates alone: the rest is the same code, measured there. Any other pull request's commit is
+#     its release gates alone: the rest is the same code, measured there. A
+#     ready pull request that changes engine code (crates/) runs Self
+#     Coverage alone on every push, on the tests the change can affect, its
+#     changed lines held to 100% (a draft waits, pending, until it is marked
+#     ready). Any other pull request's commit is
 #     given `Slow tier` success, "runs on main, after the merge", and runs
 #     nothing;
 #   - each night on main, in full;
@@ -54,6 +58,7 @@ jobs:
       run: ${{ steps.decide.outputs.run }}
       full: ${{ steps.decide.outputs.full }}
       self-coverage: ${{ steps.decide.outputs.self-coverage }}
+      self-coverage-only: ${{ steps.decide.outputs.self-coverage-only }}
       released: ${{ steps.decide.outputs.released }}
       sha: ${{ steps.decide.outputs.sha }}
     steps:
@@ -75,7 +80,7 @@ jobs:
 
   compatibility:
     needs: decide
-    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == ''
+    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == '' && needs.decide.outputs.self-coverage-only != 'true'
     uses: ./.github/workflows/compatibility.yml
     permissions:
       contents: read
@@ -84,7 +89,7 @@ jobs:
 
   react:
     needs: decide
-    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == ''
+    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == '' && needs.decide.outputs.self-coverage-only != 'true'
     uses: ./.github/workflows/react-compatibility.yml
     permissions:
       contents: read
@@ -92,7 +97,7 @@ jobs:
 
   next:
     needs: decide
-    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == ''
+    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == '' && needs.decide.outputs.self-coverage-only != 'true'
     uses: ./.github/workflows/next-compatibility.yml
     permissions:
       contents: read
@@ -100,7 +105,7 @@ jobs:
 
   release-gates:
     needs: decide
-    if: needs.decide.outputs.run == 'true'
+    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.self-coverage-only != 'true'
     uses: ./.github/workflows/release-gates.yml
     permissions:
       contents: read

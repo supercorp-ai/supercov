@@ -157,9 +157,17 @@ JaCoCo no `BRANCH` counter. Cobertura's `branch-rate` attribute and Istanbul's
 `coverage-summary.json` `branches` entry are required by their formats and read
 as they do for code with no branches.
 
+In JavaScript and TypeScript, a run that leaves branches out places none of
+their probes: no decision, `&&`/`||`/`??` operand, optional chain, default,
+loop, `try` or `switch` probe is written into the code the tests run, so the
+suite and any build it runs do less work. The probes that stay record exactly
+as in a run of every kind: each test reaches the same lines, statements and
+functions. Other languages record every kind and leave the unmeasured ones out
+of the run.
+
 `merge` combines runs kind by kind: the merged run measures every kind one of
-them did, and says which runs left each out. A run that left out a kind
-another measured is counted there from what it recorded.
+them did, counts each kind from the runs that measured it, and says which runs
+left each out.
 
 ### Let Supercov find the command
 

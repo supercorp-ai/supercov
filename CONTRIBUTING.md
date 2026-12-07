@@ -66,9 +66,16 @@ better merged into one branch first and run in full there
 
 ### Running the slow tier on a pull request
 
-On a pull request the slow tier says it runs on main: its `Slow tier` status
-passes as "Runs on main, after the merge", and nothing runs. It runs on the
-pull request as well, in full on every platform:
+A pull request that changes engine code (a file under `crates/`) runs Self
+Coverage alone on every push once it is ready for review: the affected tests,
+with the lines it adds or changes held to 100%. Its `Slow tier` status waits on
+that measurement, and a draft's stays pending until it is marked ready.
+Compatibility, React, Next.js and the release gates run on main after the
+merge.
+
+On any other pull request the slow tier says it runs on main: its `Slow tier`
+status passes as "Runs on main, after the merge", and nothing runs. It runs on
+the pull request as well, in full on every platform:
 
 - on every push to a release pull request (titled `Release <v>`, or on a
   `release/` branch);

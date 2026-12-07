@@ -784,6 +784,71 @@ const UNRUN_WORKER: &str = "rust-worker-not-run#";
 
 /// Each manifest with the unrun-Worker notes no run shares dropped, and the
 /// notes every run shares, which stand.
+/// The manifest of runs that measured different coverage kinds: a run that
+/// left branches out has neither decisions nor branches, and its probe tables
+/// number its statement and function points alone. Everything else must be
+/// the same in every run, and decisions and branches the same in every run
+/// that measured them. The merged manifest has the widest run's obligations,
+/// its scope the latest run's when the runs were judged against it, and
+/// every run's probe tables, which name each run's evidence.
+fn manifest_by_kind(
+    manifests: &[&[u8]],
+    sets: &[crate::metric_selection::MetricSet],
+    union: crate::metric_selection::MetricSet,
+    latest: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    let parsed = manifests
+        .iter()
+        .map(|manifest| {
+            serde_json::from_slice::<Value>(manifest).expect("a stored manifest is JSON")
+        })
+        .collect::<Vec<_>>();
+    let widest = sets
+        .iter()
+        .position(|set| *set == union)
+        .expect("the kinds a run can leave out are nested: the union is one run's");
+    // Each manifest as the widest run's would read: its own tables aside (and
+    // its scope, of runs judged against the latest), and a run without
+    // branches given the widest run's decisions and branches, which it has
+    // none of.
+    let comparable = |(manifest, set): (&Value, &crate::metric_selection::MetricSet)| {
+        let mut value = manifest.clone();
+        let object = value
+            .as_object_mut()
+            .expect("a stored manifest is an object");
+        object.remove("probeTables");
+        if latest.is_some() {
+            object.remove("scope");
+        }
+        for field in ["decisions", "branches"]
+            .into_iter()
+            .filter(|_| !set.branches)
+        {
+            object.insert(field.into(), parsed[widest][field].clone());
+        }
+        value
+    };
+    let first = comparable((&parsed[widest], &union));
+    if parsed.iter().zip(sets).any(|run| comparable(run) != first) {
+        return Err("Cannot merge runs with different coverage denominators".into());
+    }
+    let mut merged = parsed[widest].clone();
+    if let Some(latest) = latest {
+        merged["scope"] = parsed[latest]["scope"].clone();
+    }
+    // Every run's tables: each names its own run's evidence. A language
+    // without tables has none to add.
+    merged["probeTables"] = Value::Object(
+        parsed
+            .iter()
+            .filter_map(|manifest| manifest["probeTables"].as_object())
+            .flatten()
+            .map(|(key, table)| (key.clone(), table.clone()))
+            .collect(),
+    );
+    Ok(serde_json::to_vec(&merged).expect("a manifest serializes"))
+}
+
 fn settle_unrun_workers(manifests: &[Option<&[u8]>]) -> (Vec<Option<Vec<u8>>>, BTreeSet<String>) {
     let parsed = manifests
         .iter()
@@ -1099,7 +1164,19 @@ pub fn merge_runs(
         .map(|manifest| manifest.as_deref().expect(HELD))
         .collect::<Vec<_>>();
     let mut manifest = manifests[0];
-    if let Some(Grown { latest, .. }) = grown {
+    let by_kind = if sets.iter().any(|set| *set != union) {
+        Some(manifest_by_kind(
+            &manifests,
+            &sets,
+            union,
+            grown.as_ref().map(|grown| grown.latest),
+        )?)
+    } else {
+        None
+    };
+    if let Some(by_kind) = &by_kind {
+        manifest = by_kind;
+    } else if let Some(Grown { latest, .. }) = grown {
         // A test file added since is one more entry in the scope's list of
         // what is not source. What is measured has to be the same.
         let measured = |manifest: &[u8]| {
