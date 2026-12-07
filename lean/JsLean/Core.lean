@@ -442,6 +442,12 @@ def typeOf : Val → JS Val
 
 /-! ## Operators -/
 
+/-- A bigint's digits (`bigintLit`). Not a pattern on the literal kind: Lean cannot generate
+equation lemmas for that match, and proofs step `strictEq` by its equations. -/
+def bigintDigits? : Kind → Option Str
+  | .native n d => if n == "host:BigInt" && d.size == 1 then (match d[0]! with | .str x => some x | _ => none) else none
+  | _ => none
+
 def strictEq : Val → Val → JS Bool
   | .undef, .undef | .null, .null => return true
   | .bool a, .bool b => return a == b
@@ -450,8 +456,8 @@ def strictEq : Val → Val → JS Bool
   | .ref a, .ref b => do
     if a == b then return true
     -- bigints (`bigintLit`) are values: equal digits are the same bigint
-    match (← load a).kind, (← load b).kind with
-    | .native "host:BigInt" #[.str x], .native "host:BigInt" #[.str y] => return x == y
+    match bigintDigits? (← load a).kind, bigintDigits? (← load b).kind with
+    | some x, some y => return x == y
     | _, _ => return false
   | .ext a, .ext b => if a == b then return true else unsup s!"identity of imports {a} and {b}"
   | .ext n, _ | _, .ext n => unsup s!"identity of an import ({n})"

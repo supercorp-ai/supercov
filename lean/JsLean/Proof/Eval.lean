@@ -38,6 +38,8 @@ structure EvalCfg where
   simprocs : Simp.SimprocsArray
   /-- Definitions `js_run` must not unfold (they are stepped by lemmas, or kept abstract). -/
   noUnfold : NameSet := {}
+  /-- The declaration being proved: checkpoints are auxiliary definitions under its name. -/
+  declName : Name := `jsRun
 
 def simpData (cfg : EvalCfg) (e : Expr) : MetaM Simp.Result := do
   let (r, _) ← Lean.Meta.simp e cfg.ctx cfg.simprocs
@@ -163,6 +165,21 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
     let some rr ← step cfg r | return none
     return some (← congrAt e 1 rr)
   unless e.isAppOfArity ``run 4 do return none
+  -- a closed run (start-up: modules, a test's registration) is the kernel's to evaluate whole;
+  -- the heap it leaves becomes a checkpoint, an auxiliary definition `simp` treats as an atom
+  -- (the kernel unfolds it to read it)
+  if !e.hasFVar && !e.hasMVar then
+    let r ← kernelNf e 1000000
+    if isResult r then
+      let st := r.getArg! 2
+      let h := st.getArg! 3
+      let r ← if h.approxDepth < 8 then pure r else do
+        let mut k := 0
+        while (← getEnv).contains (cfg.declName.str s!"jsCheckpoint{k}") do k := k + 1
+        let c ← mkAuxDefinition (cfg.declName.str s!"jsCheckpoint{k}") (mkConst ``Heap) h (compile := false)
+        setReducibilityStatus c.constName! .irreducible
+        pure (mkAppN r.getAppFn (r.getAppArgs.set! 2 (mkAppN st.getAppFn (st.getAppArgs.set! 3 c))))
+      return some { expr := r, proof? := some (← mkExpectedTypeHint (← mkEqRefl r) (← mkEq e r)) }
   let p := e.getArg! 1
   let p' := canonJS (← whnfCore p)
   if p' != p then
@@ -175,6 +192,10 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
   let isMatch ← match head with
     | some n => pure (← getMatcherInfo? n).isSome
     | none => pure false
+  if isMatch then
+    -- a match on constructors: its branch, definitionally (no equation lemmas needed)
+    if let .reduced p' ← Meta.reduceMatcher? p then
+      return some { expr := mkAppN e.getAppFn (e.getAppArgs.set! 1 p'.headBeta), proof? := none }
   if isMatch || head.any (simpHeads.contains ·) then
     -- the module's own tables (`tdz`, `importNames`, …) are concrete: unfold data constants
     let p0 ← unfoldTables p
@@ -191,7 +212,10 @@ partial def step (cfg : EvalCfg) (e : Expr) : MetaM (Option Simp.Result) := do
 
 /-- Find the outermost `run _ _ _` in `e`. -/
 partial def findRun? (e : Expr) : Option Expr :=
-  if e.isAppOfArity ``run 4 && !e.hasLooseBVars then some e
+  -- a run in progress (`js_run_partial` left it there) before any `run` inside it
+  if (e.isAppOfArity ``bindRes 5 || e.isAppOfArity ``catchRes 4 || e.isAppOfArity ``capRes 2) &&
+    !e.hasLooseBVars then some e
+  else if e.isAppOfArity ``run 4 && !e.hasLooseBVars then some e
   else match e with
     | .app f a => (findRun? f).orElse fun _ => findRun? a
     | .mdata _ b => findRun? b
@@ -237,34 +261,41 @@ def mkEvalCfg (extra : Array Syntax) (noUnfold : NameSet) : TacticM EvalCfg := d
 
 def defaultOpaque : NameSet := NameSet.empty
 
+/-- Run `js_run` on the main goal: `none` when the run ended (the goal rewritten with its result
+and simplified), else the term it is stuck at. With `partial`, a stuck run still rewrites the
+goal with the steps taken, so a proof can go on from there (a case split, `js_split`). -/
+def jsRunMain (extra : Array Syntax) (fuel : Nat) (stopAt : Bool := false) : TacticM (Option Expr) := withMainContext do
+  let cfg := { (← mkEvalCfg extra defaultOpaque) with declName := (← Term.getDeclName?).getD `jsRun }
+  let g ← getMainGoal
+  let tgt ← instantiateMVars (← g.getType)
+  let some r := findRun? tgt | throwError "js_run: no `run _ _ _` in the goal"
+  let t0 ← IO.monoMsNow
+  let (res, n, done) ← evalLoop cfg r { expr := r } fuel
+  let t1 ← IO.monoMsNow
+  trace[js.run] "{n} steps, {t1 - t0} ms"
+  unless done || stopAt do
+    throwError "js_run: stuck after {n} steps at{indentExpr res.expr}"
+  if res.expr != r then
+    let heq ← mkExpectedTypeHint (← res.getProof' r) (← mkEq r res.expr)
+    let rw ← g.rewrite tgt heq
+    let g' ← g.replaceTargetEq rw.eNew rw.eqProof
+    replaceMainGoal (g' :: rw.mvarIds)
+  unless done do return some res.expr
+  -- finish the goal with the data simp set
+  let (r?, _) ← simpTarget (← getMainGoal) cfg.ctx cfg.simprocs
+  match r? with
+  | none => replaceMainGoal []
+  | some g'' => replaceMainGoal [g'']
+  return none
+
 /-- `js_run [defs, lemmas]`: evaluate the first `run P E h` in the goal to its result and
 rewrite the goal with it, then simplify the goal with the data simp set. `defs` are unfolded
 where `simp` meets them (the theorem's `Ext`, its scenario's definitions). -/
 syntax (name := jsRun) "js_run" (ppSpace num)? (" [" term,* "]")? : tactic
 
 elab_rules : tactic
-  | `(tactic| js_run $[$f]? $[ [$ts,*]]?) => withMainContext do
-    let fuel := (f.map (·.getNat)).getD 100000
-    let extra := (ts.map (·.getElems.map (·.raw))).getD #[]
-    let cfg ← mkEvalCfg extra defaultOpaque
-    let g ← getMainGoal
-    let tgt ← instantiateMVars (← g.getType)
-    let some r := findRun? tgt | throwError "js_run: no `run _ _ _` in the goal"
-    let t0 ← IO.monoMsNow
-    let (res, n, done) ← evalLoop cfg r { expr := r } fuel
-    let t1 ← IO.monoMsNow
-    trace[js.run] "{n} steps, {t1 - t0} ms"
-    unless done do
-      throwError "js_run: stuck after {n} steps at{indentExpr res.expr}"
-    let heq ← mkExpectedTypeHint (← res.getProof' r) (← mkEq r res.expr)
-    let rw ← g.rewrite tgt heq
-    let g' ← g.replaceTargetEq rw.eNew rw.eqProof
-    replaceMainGoal (g' :: rw.mvarIds)
-    -- finish the goal with the data simp set
-    let (r?, _) ← simpTarget (← getMainGoal) cfg.ctx cfg.simprocs
-    match r? with
-    | none => replaceMainGoal []
-    | some g'' => replaceMainGoal [g'']
+  | `(tactic| js_run $[$f]? $[ [$ts,*]]?) => do
+    discard <| jsRunMain ((ts.map (·.getElems.map (·.raw))).getD #[]) ((f.map (·.getNat)).getD 100000)
 
 initialize registerTraceClass `js.run
 

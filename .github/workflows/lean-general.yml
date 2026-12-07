@@ -1,0 +1,100 @@
+name: Lean theorem generalisation
+
+# Generalising supergateway's instance theorems (lean/SgTests/general.py): each constant a
+# theorem's test uses, lifted to a variable (lean/SgTests/lift.mjs), and the test proved for every
+# value of it by symbolic evaluation. One table: how many generalise, how, and at what cost.
+on:
+  push:
+    branches: ["lean/**", "claude/lean-**"]
+    paths:
+      - ".github/workflows/lean-general.yml"
+      - "lean/SgTests/general.py"
+      - "lean/SgTests/lift.mjs"
+      - "lean/SgTheorems/General.lean"
+
+concurrency:
+  group: lean-general-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  SUPERGATEWAY_SHA: 0e25afeeefe4000b2ef99a1b7aa38675464091f4
+
+jobs:
+  general:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supercov-lean
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            lean/.lake
+          key: lean-sg-${{ hashFiles('lean/lean-toolchain', 'lean/JsLean/**', 'lean/lakefile.toml', 'lean/SgTests/**', 'crates/supercov-lean/src/**') }}
+          restore-keys: lean-sg-
+      - name: Build the translator
+        run: cargo build -p supercov-lean --release
+      - name: Lift, translate and build this shard's variants
+        run: |
+          sg="$RUNNER_TEMP/supergateway"
+          git clone --quiet https://github.com/supercorp-ai/supergateway.git "$sg"
+          git -C "$sg" checkout --quiet "$SUPERGATEWAY_SHA"
+          (cd "$sg" && npm ci --ignore-scripts --no-audit --no-fund)
+          lift="$RUNNER_TEMP/lift"; mkdir -p "$lift"; cp -R "$sg/tests" "$lift/tests"
+          node lean/SgTests/lift.mjs "$sg" "$sg" lean/SgTests/data/routes-0e25afe.jsonl "$lift" > "$RUNNER_TEMP/manifest.jsonl"
+          wc -l < "$RUNNER_TEMP/manifest.jsonl"
+          files=$(python3 lean/SgTests/general.py files "$RUNNER_TEMP/manifest.jsonl" ${{ matrix.shard }}/8)
+          SG_TESTS_FROM="$lift" lean/SgTests/gen.sh "$sg" $files > /dev/null
+          cd lean
+          lake build SgTheorems.General $(for f in $files; do echo "SgGen.P_$(printf '%s' "${f%.ts}" | sed 's/[^A-Za-z0-9]/_/g')"; done) > "$RUNNER_TEMP/build.txt" 2>&1 || { tail -50 "$RUNNER_TEMP/build.txt"; exit 1; }
+      - name: Prove each variant for every value
+        working-directory: lean
+        run: |
+          export SG_MEMWRAP="sudo -E env PATH=$PATH HOME=$HOME systemd-run --scope --quiet -p MemoryMax=5G -p MemorySwapMax=0 --uid=$(id -u) --gid=$(id -g)"
+          SG_LIMIT=400 python3 SgTests/general.py run "$RUNNER_TEMP/manifest.jsonl" "$RUNNER_TEMP/general-${{ matrix.shard }}.jsonl" ${{ matrix.shard }}/8 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: general-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/general-${{ matrix.shard }}.jsonl
+            ${{ runner.temp }}/manifest.jsonl
+
+  summary:
+    needs: general
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: general-*
+          path: g
+          merge-multiple: true
+      - name: Summary
+        run: |
+          cat g/general-*.jsonl > general.jsonl
+          python3 lean/SgTests/general-table.py general.jsonl lean/SgTests/data/routes-0e25afe.jsonl >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: general
+          path: general.jsonl
