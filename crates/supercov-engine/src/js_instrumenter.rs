@@ -12590,6 +12590,27 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             return None;
         }
 
+        // Diagnostic only (Speed): branches without MC/DC record each
+        // decision's outcome alone, its test as one condition.
+        if reads != DecisionReads::Values
+            && std::env::var("SUPERCOV_DIAG_LEVEL").as_deref() == Ok("branch")
+        {
+            let frame = if reads == DecisionReads::Frame {
+                self.scratch_for("_scF", plan.inline_frame)
+            } else {
+                String::new()
+            };
+            let applied = AppliedDecision {
+                index: plan.index,
+                frame,
+                values: Vec::new(),
+                inline: plan.inline_frame,
+                forced: [Some(1), Some(2)],
+            };
+            let original = test.take_in(self.ast.allocator);
+            *test = self.instrument_condition(original, &applied, 0);
+            return Some(applied);
+        }
         // Numbered as `instrument_conditions` numbers them, on the same tree.
         let shape = value_shape(test, &mut 0);
         let forced = [shape.forced_vector(false), shape.forced_vector(true)];
