@@ -24,7 +24,7 @@ inductive Op where
   | constructP | deleteProp | hasIn | spreadIntoP | objectRestP | iterate | forInKeys
   -- Operators
   | addP | sub | mul | div | rem | expo | bitOr | bitAnd | bitXor | bitNot | shl | sar | shr
-  | seqP | sneP | leqP | lneP | strictEqP | lt | gt | le | ge | typeOfP | typeOfGlobalP | instanceOf
+  | seqP | sneP | leqP | lneP | strictEqP | lt | gt | le | ge | typeOfP | typeOfGlobalP | instanceOfP
   -- Classes
   | classDefine | classProto | classMember | defineMethod | defineField | defineAccessor
   | defineLiteralAccessor | checkThis | allocThis | runFields | superCall | superGet
@@ -44,7 +44,7 @@ def Op.all : Array Op := #[
   .builtinGetP, .getVP, .getPropP, .putV, .putVP, .putVD, .callMethodP, .callValP, .globalCallP,
   .constructP, .deleteProp, .hasIn, .spreadIntoP, .objectRestP, .iterate, .forInKeys,
   .addP, .sub, .mul, .div, .rem, .expo, .bitOr, .bitAnd, .bitXor, .bitNot, .shl, .sar, .shr,
-  .seqP, .sneP, .leqP, .lneP, .strictEqP, .lt, .gt, .le, .ge, .typeOfP, .typeOfGlobalP, .instanceOf,
+  .seqP, .sneP, .leqP, .lneP, .strictEqP, .lt, .gt, .le, .ge, .typeOfP, .typeOfGlobalP, .instanceOfP,
   .classDefine, .classProto, .classMember, .defineMethod, .defineField, .defineAccessor,
   .defineLiteralAccessor, .checkThis, .allocThis, .runFields, .superCall, .superGet,
   .tick, .throwVal, .unsup, .typeError, .throwAbrupt, .discard, .awaitV, .promiseResolve,
@@ -79,7 +79,7 @@ def Op.ofName : String → Option Op
   | "seqP" => some .seqP | "sneP" => some .sneP | "leqP" => some .leqP | "lneP" => some .lneP
   | "strictEqP" => some .strictEqP | "lt" => some .lt | "gt" => some .gt | "le" => some .le
   | "ge" => some .ge | "typeOfP" => some .typeOfP | "typeOfGlobalP" => some .typeOfGlobalP
-  | "instanceOf" => some .instanceOf
+  | "instanceOfP" => some .instanceOfP
   | "classDefine" => some .classDefine | "classProto" => some .classProto
   | "classMember" => some .classMember | "defineMethod" => some .defineMethod
   | "defineField" => some .defineField | "defineAccessor" => some .defineAccessor

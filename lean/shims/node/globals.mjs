@@ -1,6 +1,6 @@
 // The globals of a program run in Lean: `process`, `Date.now`, `performance.now`,
 // `structuredClone`. Evaluated before the program's own modules.
-import { defineGlobal, now, env, outside, defineAccessor, defineData, queueMicrotask as primQueueMicrotask } from 'lean:prim'
+import { defineGlobal, now, env, outside, defineAccessor, defineData, defineOwn, hasOwn, ownDescriptor, getPrototypeOf, ordinaryHasInstance, objectCreate, queueMicrotask as primQueueMicrotask } from 'lean:prim'
 import { EventEmitter } from './events.mjs'
 import { fetch, Headers, Response } from './fetch.mjs'
 import * as childProcess from './child_process.mjs'
@@ -197,14 +197,26 @@ defineGlobal('crypto.randomUUID', () => {
 // Own data properties, as the model keeps them (enumerable, writable, configurable). A
 // descriptor that would make an accessor or a non-enumerable property is outside the model.
 const ownKeys = (o) => (o === null || o === undefined ? [] : Object.keys(o))
+// An own property, enumerable or not (a heap object's are known to the model; others by their keys).
+const isOwn = (o, k) => {
+  const own = hasOwn(o, k)
+  return own === undefined ? ownKeys(o).includes(String(k)) : own
+}
 defineGlobal('Object.hasOwn', (o, k) => {
   if (o === null || o === undefined) throw new TypeError('Cannot convert undefined or null to object')
-  return ownKeys(o).includes(String(k))
+  return isOwn(o, k)
 })
 defineGlobal('Object.getOwnPropertyDescriptor', (o, k) => {
-  if (!ownKeys(o).includes(String(k))) return undefined
-  return { value: o[k], writable: true, enumerable: true, configurable: true }
+  const d = ownDescriptor(o, k)
+  if (d === undefined) return undefined
+  if (d === null) {
+    if (!ownKeys(o).includes(String(k))) return undefined
+    return { value: o[k], writable: true, enumerable: true, configurable: true }
+  }
+  if (d.length === 5) return { get: d[0], set: d[1], enumerable: d[2], configurable: d[3] }
+  return { value: d[0], writable: d[1], enumerable: d[2], configurable: d[3] }
 })
+defineGlobal('Object.getPrototypeOf', (o) => getPrototypeOf(o))
 defineGlobal('Object.defineProperty', (o, k, desc) => {
   if ((typeof o !== 'object' && typeof o !== 'function') || o === null) throw new TypeError('Object.defineProperty called on non-object')
   if (desc.get !== undefined || desc.set !== undefined) {
@@ -212,11 +224,7 @@ defineGlobal('Object.defineProperty', (o, k, desc) => {
     if (desc.configurable === false) outside('Object.defineProperty of a fixed accessor')
     return defineAccessor(o, k, desc.get, desc.set, desc.enumerable === true)
   }
-  const exists = ownKeys(o).includes(String(k))
-  if (desc.writable === false || desc.configurable === false || desc.enumerable === false || (!exists && desc.enumerable !== true))
-    outside('Object.defineProperty of a non-enumerable, read-only or fixed property')
-  if ('value' in desc) o[k] = desc.value
-  return o
+  return defineOwn(o, k, 'value' in desc, desc.value, desc.writable, desc.enumerable, desc.configurable)
 })
 // Freezing is recorded, not enforced: a later write to a frozen object succeeds in the model
 // (it throws in strict-mode JavaScript). Programs freeze constants they never write.
@@ -226,11 +234,14 @@ defineGlobal('Object.freeze', (o) => {
   return o
 })
 defineGlobal('Object.isFrozen', (o) => (typeof o !== 'object' && typeof o !== 'function') || o === null || frozen.has(o))
-defineGlobal('Object.prototype.hasOwnProperty.call', (o, k) => ownKeys(o).includes(String(k)))
+defineGlobal('Object.prototype.hasOwnProperty.call', (o, k) => isOwn(o, k))
 // Symbols as property keys: a reserved string, the same for the same registered key
 // (`Symbol.for`), a new one per `Symbol()` call. Not modelled: `typeof` (it says "string"), and
 // their absence from `Object.keys` and JSON.
 defineGlobal('Symbol.for', (key) => `@@Symbol.for(${String(key)})`)
+// Well-known symbols the model consults: `instanceof` calls a `[Symbol.hasInstance]` method.
+defineGlobal('Symbol.hasInstance', '@@Symbol.hasInstance')
+defineGlobal('Function.prototype.@@Symbol.hasInstance', function (value) { return ordinaryHasInstance(this, value) })
 let symbols = 0
 defineGlobal('Symbol', (description) => `@@Symbol(${description === undefined ? '' : String(description)})#${++symbols}`)
 // `crypto.randomInt(min, max)`: a fixed sequence through the range (a stride prime to most
@@ -245,10 +256,9 @@ defineGlobal('crypto.randomInt', (min, max) => {
   draws++
   return min + ((draws * 7919) % span)
 })
-// `Object.create(null)`: an object with no prototype, used as a dictionary. The model's plain
-// objects inherit nothing it reads as own data, so it is an empty object here.
+// `Object.create(proto)`: `null` (a dictionary; the model's plain objects inherit nothing it
+// reads as own data, so an empty object), `Object.prototype`, or an object as the prototype.
 defineGlobal('Object.create', (proto, properties) => {
-  if (proto !== null) outside('Object.create with a prototype')
   if (properties !== undefined) outside('Object.create with property descriptors')
-  return {}
+  return objectCreate(proto)
 })

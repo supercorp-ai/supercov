@@ -126,10 +126,6 @@ is outside the model; holding it (a module-level constant) is not. -/
 def bigintLit (digits : String) : JS Val :=
   return .ref (← alloc { kind := .native "host:BigInt" #[.str (Str.ofString digits)], props := #[] })
 
-/-- A canonical array index key (`"0"`, `"17"`): such keys enumerate before the others. -/
-def isIndexKey (k : Key) : Bool :=
-  !k.isEmpty && k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) && (k.size == 1 || k[0]!.toNat != 48)
-
 /-- Own enumerable properties of `src` (at `v`) with their values, in insertion order
 (CopyDataProperties): an enumerable accessor's getter is called, in its place. -/
 def ownEnumValues (get : Val → Key → JS Val) (v : Val) (src : Obj) (what : String) :
@@ -238,6 +234,7 @@ def deleteProp (o k : Val) : JS Val := do
     let ob ← load a
     if ob.kind matches .array then
       if key.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then unsup "delete of an array element"
+    if ob.fixed.contains key then throwTypeError s!"Cannot delete property '{key.toString}' of object"
     if ob.hidden.any (·.1 == key) then unsup "delete of a non-enumerable property"
     store a (ob.dropProp key)
     return .bool true

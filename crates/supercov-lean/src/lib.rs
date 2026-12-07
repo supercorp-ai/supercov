@@ -274,7 +274,12 @@ impl<'a> Visit<'a> for Collector {
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
         self.nested(it.span.start, |c| {
             c.visit_formal_parameters(&it.params);
-            c.visit_function_body(&it.body);
+            // `(x) => (y = f(x), y)`: the body is an expression (the translator emits it as one),
+            // not the statement oxc wraps it in.
+            match (it.expression, it.body.statements.first()) {
+                (true, Some(Statement::ExpressionStatement(e))) => c.visit_expression(&e.expression),
+                _ => c.visit_function_body(&it.body),
+            }
         });
     }
     fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
@@ -383,6 +388,12 @@ impl<'a> Visit<'a> for Collector {
                                 c.visit_expression(v);
                             }
                         }
+                        // `static { … }`: its statements run in the static initialiser.
+                        ClassElement::StaticBlock(b) if is_static => {
+                            for st in &b.body {
+                                c.visit_statement(st);
+                            }
+                        }
                         ClassElement::MethodDefinition(m)
                             if !is_static && is_instance_private_method(m) =>
                         {
@@ -422,6 +433,21 @@ const THIS: &str = "%this";
 /// The name of the variable holding the class whose members are being defined: the start of a
 /// `super` lookup and the identity of its private names.
 const HOME: &str = "%home";
+
+/// What a class's field initialiser runs, in source order.
+enum StaticItem<'b, 'a> {
+    Field(&'b PropertyDefinition<'a>),
+    Block(&'b StaticBlock<'a>),
+}
+
+impl StaticItem<'_, '_> {
+    fn span(&self) -> Span {
+        match self {
+            StaticItem::Field(p) => p.span,
+            StaticItem::Block(b) => b.span,
+        }
+    }
+}
 
 fn is_instance_private_method(m: &MethodDefinition) -> bool {
     !m.r#static
@@ -989,7 +1015,7 @@ impl<'s> Ctx<'s> {
                     BinaryOperator::Equality => "leqP",
                     BinaryOperator::Inequality => "lneP",
                     BinaryOperator::In => "hasIn",
-                    BinaryOperator::Instanceof => "instanceOf",
+                    BinaryOperator::Instanceof => "instanceOfP d",
                     BinaryOperator::Exponential => "expo",
                     BinaryOperator::ShiftLeft => "shl",
                     BinaryOperator::ShiftRight => "sar",
@@ -1208,7 +1234,14 @@ impl<'s> Ctx<'s> {
                 "(pure (Val.ext {}))",
                 lean_str(&format!("{}#import.meta", self.path))
             ),
-            Expression::MetaProperty(_) => return refuse("new.target"),
+            // `new.target` in a class constructor's own body: the constructor `new` was applied to.
+            Expression::MetaProperty(_) => {
+                let f = self.frames.last().ok_or("frame")?;
+                match (&f.ctor, f.is_arrow) {
+                    (Some(c), false) if !c.new_target.is_empty() => format!("(pure {})", c.new_target),
+                    _ => return refuse("new.target outside a class constructor's own body"),
+                }
+            }
             other => {
                 return refuse(format!(
                     "expression at {}",
@@ -2007,7 +2040,8 @@ impl<'s> Ctx<'s> {
                         return refuse("computed field name");
                     }
                 }
-                ClassElement::StaticBlock(_) => return refuse("static block"),
+                // run, with the static fields, by the static initialiser (`fields_fn`)
+                ClassElement::StaticBlock(_) => {}
                 ClassElement::AccessorProperty(_) => return refuse("accessor field"),
                 ClassElement::TSIndexSignature(_) => {}
             }
@@ -2080,7 +2114,8 @@ impl<'s> Ctx<'s> {
                 }
             }
         }
-        let fields: Vec<&PropertyDefinition> = c
+        // Fields and (static) `static { … }` blocks, in source order.
+        let fields: Vec<StaticItem> = c
             .body
             .body
             .iter()
@@ -2090,8 +2125,9 @@ impl<'s> Ctx<'s> {
                         && !p.declare
                         && p.r#type == PropertyDefinitionType::PropertyDefinition =>
                 {
-                    Some(&**p)
+                    Some(StaticItem::Field(&**p))
                 }
+                ClassElement::StaticBlock(b) if is_static => Some(StaticItem::Block(&**b)),
                 _ => None,
             })
             .collect();
@@ -2115,7 +2151,7 @@ impl<'s> Ctx<'s> {
         let key = fields_key(c, is_static);
         let label = if is_static { "<static>" } else { "<fields>" };
         let (start, end) = match (fields.first(), fields.last()) {
-            (Some(a), Some(b)) => (a.span.start, b.span.end),
+            (Some(a), Some(b)) => (a.span().start, b.span().end),
             _ => (c.span.start, c.span.start),
         };
         let opts = FnOpts {
@@ -2142,7 +2178,20 @@ impl<'s> Ctx<'s> {
             for n in &param_props {
                 let _ = writeln!(out, "{ind}defineField this {} Val.undef", js_str(n));
             }
-            for p in &fields {
+            for item in &fields {
+                let p = match item {
+                    StaticItem::Field(p) => p,
+                    StaticItem::Block(b) => {
+                        let _ = writeln!(out, "{ind}do");
+                        let mut inner = String::new();
+                        cx.block(&b.body, &mut inner, &format!("{ind}  "))?;
+                        if inner.is_empty() {
+                            let _ = writeln!(inner, "{ind}  pure ()");
+                        }
+                        out.push_str(&inner);
+                        continue;
+                    }
+                };
                 let v = match &p.value {
                     Some(e) => format!("(← {})", cx.expr(e)?),
                     None => "Val.undef".into(),

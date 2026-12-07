@@ -137,6 +137,11 @@ structure Obj where
   /-- The enumerable accessors, each with its place among the own enumerable keys: the number of
   `props` entries before it. With `props` this gives the one insertion order of own keys. -/
   enumAt : Array (Key × Nat) := #[]
+  /-- Own data properties that are not writable (`Object.defineProperty` with `writable: false`):
+  assigning to one, own or inherited, is a TypeError. -/
+  readOnly : Array Key := #[]
+  /-- Own properties that are not configurable: deleting one is a TypeError. -/
+  fixed : Array Key := #[]
   deriving Inhabited, Repr
 
 /-- Remove the data property `k`, keeping the enumerable accessors' places. -/
@@ -146,6 +151,10 @@ def Obj.dropProp (o : Obj) (k : Key) : Obj :=
   | some i =>
     { o with props := o.props.eraseIdxIfInBounds i,
              enumAt := o.enumAt.map fun (k', p) => (k', if p > i then p - 1 else p) }
+
+/-- A canonical array index key (`"0"`, `"17"`): such keys enumerate before the others. -/
+def isIndexKey (k : Key) : Bool :=
+  !k.isEmpty && k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) && (k.size == 1 || k[0]!.toNat != 48)
 
 /-- Own enumerable keys in insertion order: each data property's value (`some`), or an
 enumerable accessor (`none`, read through its getter). -/
@@ -632,6 +641,10 @@ def arrayMethodNames : List String :=
   ["slice", "map", "filter", "forEach", "join", "indexOf", "includes", "concat", "some", "every",
    "reduce", "find", "findIndex", "push", "pop", "shift", "unshift", "splice", "reverse", "sort"]
 
+/-- Methods of `Set.prototype` and `Map.prototype` (`size` is an accessor, read elsewhere). -/
+def setMapMethodNames : List String :=
+  ["has", "get", "set", "add", "delete", "clear", "forEach", "keys", "values", "entries"]
+
 /-- Every member of `Array.prototype` (those not in `arrayMethodNames` are outside the model as values). -/
 def arrayProtoNames : List String :=
   ["at", "concat", "copyWithin", "entries", "every", "fill", "filter", "find", "findIndex", "findLast",
@@ -659,6 +672,24 @@ def lookupSlot (a : Ref) (k : Key) : JS (Option Slot) := do
     | some p => cur := p
     | none => return none
   return none
+
+/-- Throw a `TypeError` with this message (as `typeError`, which comes later). -/
+def throwTypeError {α} (msg : String) : JS α := do
+  let o : Obj := { kind := .error (Str.ofString "TypeError"),
+                   props := #[(Str.ofString "message", .str (Str.ofString msg))] }
+  throw (.throw (.ref (← alloc o)))
+
+/-- Whether the object along the chain from `p` that owns `k` holds it read-only. -/
+def inheritedReadOnly (p : Option Ref) (k : Key) : JS Bool := do
+  let mut cur := p
+  for _ in [0:(← get).count + 1] do
+    match cur with
+    | none => return false
+    | some a =>
+      let o ← load a
+      if (ownSlot o k).isSome then return o.readOnly.contains k
+      cur := o.proto
+  return false
 
 /-- `[[Get]]` with the getter call supplied (`getProp` has none; `getPropD` calls it). -/
 def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS Val := do
@@ -720,6 +751,15 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
         if ["then", "catch", "finally"].contains k.toString then return .ext ("global:Promise.prototype." ++ k.toString)
         else if protoNames.contains k.toString then unsup s!"property {k.toString} of a promise"
         else return .undef
+      -- A method read as a value (`typeof set.has`): the prototype's function.
+      | .set .. =>
+        if setMapMethodNames.contains k.toString then return .ext ("global:Set.prototype." ++ k.toString)
+        else if protoNames.contains k.toString then unsup s!"property {k.toString} of a set"
+        else return .undef
+      | .map .. =>
+        if setMapMethodNames.contains k.toString then return .ext ("global:Map.prototype." ++ k.toString)
+        else if protoNames.contains k.toString then unsup s!"property {k.toString} of a map"
+        else return .undef
       | _ => unsup s!"property {k.toString} of a built-in object"
   | .undef | .null => throw (.throw (.str (Str.ofString "TypeError")))
   | .ext n => return .ext (n ++ "." ++ k.toString)
@@ -736,6 +776,7 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
     let o ← load a
     if o.kind.isHost then unsup s!"writing {k.toString} of a platform object"
     if hasHoles o then unsup "writing into an array with holes"
+    if o.readOnly.contains k then throwTypeError s!"Cannot assign to read only property '{k.toString}' of object"
     match o.props.findIdx? (·.1 == k) with
     | some i => modifyObj a fun o => { o with props := o.props.set! i (k, x) }
     | none =>
@@ -750,6 +791,11 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
         | none => pure none
       match inherited with
       | some (.accessor _ s) => if s matches .undef then throw (.throw (.str (Str.ofString "TypeError"))) else callSetter s v x
+      | some (.data _) =>
+        if ← inheritedReadOnly o.proto k then
+          throwTypeError s!"Cannot assign to read only property '{k.toString}' of object"
+        if protoNames.contains k.toString then unsup "setting a prototype name"
+        modifyObj a fun o => { o with props := o.props.push (k, x) }
       | _ =>
         if protoNames.contains k.toString then unsup "setting a prototype name"
         modifyObj a fun o => { o with props := o.props.push (k, x) }

@@ -4,6 +4,8 @@
 # is compared with that instead of Node (TypeScript-only syntax Node cannot strip).
 # A directory under Tests/linked is a program: its modules are translated with `--link` and
 # `main` of its main.mjs runs with the program linked (imports bound across modules).
+# A directory under Tests/platform is a small node:test project: TestRuns runs each of its test
+# files in Node and, with the platform shims (lean/shims), in Lean; every test must agree.
 # Usage (from lean/): Tests/run.sh [case…]   Needs target/debug/supercov-lean and a built JsLean.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -12,10 +14,19 @@ bin="$lean_dir/../target/debug/supercov-lean"
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 cases=("$@")
-if [ ${#cases[@]} -eq 0 ]; then cases=("$here"/cases/* "$here"/linked/*); fi
+if [ ${#cases[@]} -eq 0 ]; then cases=("$here"/cases/* "$here"/linked/* "$here"/platform/*); fi
 pass=0; fail=0
 for c in "${cases[@]}"; do
   name=$(basename "$c"); stem=${name%.*}
+  if [ "$(basename "$(dirname "$c")")" = platform ]; then
+    for t in "$c"/*.test.mjs; do
+      r=$(cd "$lean_dir" && DEEP=1 TestRuns/run.sh "$c" "$(basename "$t")" 2>/dev/null | grep '^{')
+      if echo "$r" | python3 -c 'import json,sys; r=json.loads(sys.stdin.read()); sys.exit(0 if r["node_tests"] > 0 and r["agree"] == r["node_tests"] else 1)' 2>/dev/null
+      then pass=$((pass+1)); echo "ok   $name/$(basename "$t")"
+      else fail=$((fail+1)); echo "FAIL $name/$(basename "$t")"; echo "  $(echo "$r" | cut -c1-600)"; fi
+    done
+    continue
+  fi
   if [ -d "$c" ]; then
     want=$(node "$here/node-run.mjs" "$c/main.mjs" 2>&1)
     "$bin" translate --link --out "$work/$stem" --root "$c" "$c"/*.mjs > "$work/$stem.jsonl"

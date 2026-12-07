@@ -206,6 +206,7 @@ def extNotPrimitive (ext : String) : JS Bool := do
   let name ← platformName ext
   return name.endsWith "#*" || name == "global:process.env" || name == "global:process.versions" ||
   name.startsWith "global:Array.prototype." || name.startsWith "global:Promise.prototype." ||
+  name.startsWith "global:Set.prototype." || name.startsWith "global:Map.prototype." ||
   (name.startsWith "global:" && globalObjects.contains (name.drop 7).toString) ||
   (Node.platformCall? name .undef #[]).isSome ||
   (Node.platformCall? name .undef #[.str (Str.ofString "")]).isSome
@@ -247,6 +248,11 @@ def typeOfP (v : Val) : JS Val := do
   | .ext n =>
     let name ← platformName n
     let g := if name.startsWith "global:" then some (name.drop 7).toString else none
+    -- `Function.prototype` is callable; the other prototype objects are not.
+    if name == "global:Function.prototype" then return .str (Str.ofString "function")
+    if name.startsWith "global:" && name.endsWith ".prototype" &&
+        (splitChar (name.drop 7).toString '.').length == 2 then
+      return .str (Str.ofString "object")
     if name.endsWith "#*" || g.any globalNonFunctions.contains ||
         name == "global:process.env" || name == "global:process.versions" then
       return .str (Str.ofString "object")
@@ -429,6 +435,119 @@ def loopPrim? (d : Dispatch) (name : String) (args : Array Val) : Option (JS Val
     | some i => store a { o with props := o.props.set! i (k, x) }
     | none => store a { o with props := o.props.push (k, x) }
     return a0
+  -- `Object.defineProperty(o, k, desc)` with a data descriptor: `(o, k, hasValue, value,
+  -- writable, enumerable, configurable)`, an attribute `undefined` when the descriptor leaves it
+  -- out (then the property's current one, or `false` for a new property).
+  | "lean:prim#defineOwn" => some do
+    let .ref a := a0 | typeError "Object.defineProperty called on non-object"
+    let k ← toKey (args.getD 1 .undef)
+    let o : Obj ← load a
+    if o.kind.isHost then unsup "Object.defineProperty on a platform object"
+    if o.kind matches .array then unsup "Object.defineProperty on an array"
+    if o.fixed.contains k then unsup "redefining a non-configurable property"
+    let cur : Option (Val × Bool) := match o.props.find? (·.1 == k) with
+      | some (_, x) => some (x, true)
+      | none => match o.hidden.find? (·.1 == k) with
+        | some (_, .data x) => some (x, false)
+        | _ => none
+    if (o.hidden.find? (·.1 == k)).any (·.2 matches .accessor ..) then
+      unsup "redefining an accessor as a data property"
+    let flag (i : Nat) (dflt : Bool) : Bool :=
+      match args.getD i .undef with | .undef => dflt | v => truthy v
+    let value := if truthy (args.getD 2 .undef) then args.getD 3 .undef else (cur.map (·.1)).getD .undef
+    let writable : Bool := flag 4 (cur.isSome && !o.readOnly.contains k)
+    let enumerable : Bool := flag 5 ((cur.map (·.2)).getD false)
+    let configurable : Bool := flag 6 cur.isSome
+    let o' : Obj := match enumerable with
+      | true =>
+        match o.props.findIdx? (·.1 == k) with
+        | some i => { o with props := o.props.set! i (k, value) }
+        | none => { o with hidden := o.hidden.filter (·.1 != k), props := o.props.push (k, value) }
+      | false =>
+        let o : Obj := o.dropProp k
+        match o.hidden.findIdx? (·.1 == k) with
+        | some i => { o with hidden := o.hidden.set! i (k, .data value) }
+        | none => { o with hidden := o.hidden.push (k, .data value) }
+    let readOnly := o'.readOnly.filter (· != k)
+    store a { o' with readOnly := cond writable readOnly (readOnly.push k),
+                      fixed := cond configurable o'.fixed (o'.fixed.push k) }
+    return a0
+  -- `[[GetOwnProperty]]` present (`Object.hasOwn`): enumerable or not. `undefined` for a value
+  -- that is not a heap object (the shim decides those).
+  | "lean:prim#hasOwn" => some do
+    let k ← toKey (args.getD 1 .undef)
+    -- A built-in global (a constructor, `Function.prototype`): none of a program's own names.
+    if let .ext n := a0 then
+      let name ← platformName n
+      if name.startsWith "global:" then
+        if ["prototype", "length", "name", "constructor", "captureStackTrace", "stackTraceLimit",
+            "call", "apply", "bind", "toString", "valueOf", "hasOwnProperty"].contains k.toString ||
+            k.toString.startsWith "@@" || (← definedGlobal? s!"{(name.drop 7).toString}.{k.toString}").isSome then
+          unsup s!"own property {k.toString} of a built-in"
+        return .bool false
+    let .ref a := a0 | return .undef
+    let k ← toKey (args.getD 1 .undef)
+    let o : Obj ← load a
+    if (ownSlot o k).isSome then return .bool true
+    match o.kind with
+    | .array => return .bool (k == Str.ofString "length")
+    | .closure .. | .classCtor .. =>
+      if ["length", "name"].contains k.toString then unsup "own property of a function's length or name"
+      return .bool false
+    | _ => return .bool false
+  -- `Object.getOwnPropertyDescriptor` as `[value, writable, enumerable, configurable]` or
+  -- `[get, set, enumerable, configurable, "accessor"]`; `undefined` when there is none, `null`
+  -- for a value that is not a heap object.
+  | "lean:prim#ownDescriptor" => some do
+    let .ref a := a0 | return .null
+    let k ← toKey (args.getD 1 .undef)
+    let o : Obj ← load a
+    let configurable := Val.bool !(o.fixed.contains k)
+    match o.props.find? (·.1 == k) with
+    | some (_, x) => newArray #[x, .bool !(o.readOnly.contains k), .bool true, configurable]
+    | none =>
+      match o.hidden.find? (·.1 == k) with
+      | some (_, .data x) => newArray #[x, .bool !(o.readOnly.contains k), .bool false, configurable]
+      | some (_, .accessor g s) =>
+        newArray #[g, s, .bool (o.enumAt.any (·.1 == k)), configurable, .str (Str.ofString "accessor")]
+      | none =>
+        if o.kind matches .array && k == Str.ofString "length" then unsup "descriptor of an array's length"
+        return .undef
+  -- `Object.getPrototypeOf`.
+  | "lean:prim#getPrototypeOf" => some do
+    match a0 with
+    | .ref a =>
+      let o : Obj ← load a
+      if let some p := o.proto then return .ref p
+      match o.kind with
+      | .classCtor _ _ parent _ => return if parent matches .undef then .ext "global:Function.prototype" else parent
+      | .closure .. => return .ext "global:Function.prototype"
+      | .plain => return .ext "global:Object.prototype"
+      | .array => return .ext "global:Array.prototype"
+      | .error n => return .ext s!"global:{n.toString}.prototype"
+      | _ => unsup "Object.getPrototypeOf of a built-in object"
+    | .ext n =>
+      let name ← platformName n
+      if name == "global:Function.prototype" then return .ext "global:Object.prototype"
+      if name == "global:Object.prototype" then return .null
+      let g := (name.drop 7).toString
+      if name.startsWith "global:" && globalObjects.contains g && !globalNonFunctions.contains g then
+        return .ext "global:Function.prototype"
+      unsup s!"Object.getPrototypeOf of {name}"
+    | .undef | .null => typeError "Cannot convert undefined or null to object"
+    | _ => unsup "Object.getPrototypeOf of a primitive"
+  -- `Object.create(proto)`.
+  | "lean:prim#objectCreate" => some do
+    match a0 with
+    | .null => newObject #[]
+    | .ref p => return .ref (← alloc { kind := .plain, props := #[], proto := some p })
+    | .ext n =>
+      if (← platformName n) == "global:Object.prototype" then newObject #[]
+      else unsup s!"Object.create with the prototype {n}"
+    | _ => typeError "Object prototype may only be an Object or null"
+  -- OrdinaryHasInstance (`Function.prototype[Symbol.hasInstance]`): `(constructor, value)`.
+  | "lean:prim#ordinaryHasInstance" => some do
+    instanceOf (args.getD 1 .undef) a0
   -- A shim reaching what it does not model: the run is outside the model.
   | "lean:prim#outside" => some do unsup (← toStr (args.getD 0 .undef)).toString
   | _ => none
@@ -697,6 +816,16 @@ def getPropP (d : Dispatch) (v : Val) (k : Key) : JS Val := do
     | some run => return ← run
     | none => unsup s!"property {k.toString} of a platform object"
   resolveExt (← getPropD d v k)
+
+/-- `x instanceof c`: a `Symbol.hasInstance` method on `c` (own or inherited, as a class's
+`static [Symbol.hasInstance]`) decides, else OrdinaryHasInstance. -/
+def instanceOfP (d : Dispatch) (x c : Val) : JS Val := do
+  if let .ref a := c then
+    let key := Str.ofString "@@Symbol.hasInstance"
+    if (← lookupSlot a key).isSome then
+      let h ← getPropP d c key
+      if !(h matches .undef | .null) then return .bool (truthy (← callValP d h c #[x]))
+  instanceOf x c
 
 /-- `{ ...v }` into `o` (an accessor's getter is called). -/
 def spreadIntoP (d : Dispatch) (o v : Val) : JS Unit := spreadInto (getPropP d) o v

@@ -1,5 +1,5 @@
 """The files a run may read, as a Lean list literal of (absolute path, text): the project's
-package.json, the root's directory listing (`/__lean/dir:<root>`), and `/__lean/os.json`, what node:os reports on this machine (Node's view of it)."""
+package.json and its other checked-in JSON files (data a test reads, under 64 kB), the root's directory listing (`/__lean/dir:<root>`), and `/__lean/os.json`, what node:os reports on this machine (Node's view of it)."""
 import json, os, subprocess, sys
 
 root = os.path.realpath(sys.argv[1])
@@ -29,6 +29,19 @@ for rel in ['package.json', 'node_modules/yargs/locales/en.json']:
     p = os.path.join(root, rel)
     if os.path.isfile(p):
         entries.append(f'({lean_str(p)}, {lean_str(open(p, encoding="utf-8").read())})')
+# The project's checked-in JSON (fixtures, baselines a test reads): what git tracks, as Node sees it.
+try:
+    tracked = subprocess.run(['git', '-C', root, 'ls-files', '-z', '--', '*.json'], capture_output=True,
+                             text=True, check=True).stdout.split('\0')
+except (OSError, subprocess.CalledProcessError):
+    tracked = []
+for rel in sorted(t for t in tracked if t and t != 'package.json' and not t.startswith('node_modules/')):
+    p = os.path.join(root, rel)
+    if os.path.isfile(p) and os.path.getsize(p) < 65536:
+        try:
+            entries.append(f'({lean_str(p)}, {lean_str(open(p, encoding="utf-8").read())})')
+        except UnicodeDecodeError:
+            pass
 # The project root's directory listing (yargs finds package.json by walking up with escalade).
 entries.append(f'({lean_str("/__lean/dir:" + root)}, {lean_str(json.dumps(sorted(os.listdir(root))))})')
 OS_FACTS = ("const os = require('os'); process.stdout.write(JSON.stringify({ tmpdir: os.tmpdir(), "

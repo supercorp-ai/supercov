@@ -106,7 +106,11 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
     match a0 with
     | .ref a => do
       let o ← load a
-      if o.enumAccessors then unsup s!"{name} of an object with an accessor"
+      if o.enumAccessors then
+        if name != "Object.keys" then unsup s!"{name} of an object with an accessor"
+        if o.props.any (isIndexKey ·.1) || o.enumAt.any (isIndexKey ·.1) then
+          unsup "Object.keys of an object with an accessor and index keys"
+        return ← newArray (o.enumKeys.map (.str ·.1))
       match name with
       | "Object.keys" => newArray (o.props.map (.str ·.1))
       | "Object.values" => newArray (o.props.map (·.2))
@@ -121,6 +125,27 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
       | _ => do newArray (← (ks.zip s).mapM fun (k, u) => newArray #[.str k, .str #[u]])
     | .num _ | .bool _ => newArray #[]
     | _ => unsup s!"{name} of a primitive"
+  -- Own string keys, enumerable or not. Exact where their one order is known: only enumerable
+  -- ones (accessors in their places), only non-enumerable ones, or an array's indices.
+  | "Object.getOwnPropertyNames" => some do
+    match a0 with
+    | .ref a => do
+      let o ← load a
+      let names (ks : Array Key) : JS Val := newArray ((ks.filter (!·.toString.startsWith "@@")).map .str)
+      match o.kind with
+      | .plain =>
+        let nonEnum := o.hidden.filter fun (k, _) => !o.enumAt.any (·.1 == k)
+        if o.props.any (isIndexKey ·.1) || o.enumAt.any (isIndexKey ·.1) then
+          unsup "Object.getOwnPropertyNames of an object with index keys"
+        if nonEnum.isEmpty then names (o.enumKeys.map (·.1))
+        else if o.props.isEmpty && o.enumAt.isEmpty then names (o.hidden.map (·.1))
+        else unsup "Object.getOwnPropertyNames of an object with enumerable and non-enumerable properties"
+      | .array =>
+        if hasHoles o || !o.hidden.isEmpty || o.props.any (!isIndexKey ·.1) then unsup "Object.getOwnPropertyNames of an array with holes or extra properties"
+        names (o.props.map (·.1) |>.push (Str.ofString "length"))
+      | _ => unsup "Object.getOwnPropertyNames of a built-in object"
+    | .undef | .null => typeError "Cannot convert undefined or null to object"
+    | _ => unsup "Object.getOwnPropertyNames of a primitive"
   | "Array.isArray" => some do
     match a0 with
     | .ref a => return .bool ((← load a).kind matches .array)
