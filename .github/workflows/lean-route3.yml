@@ -27,9 +27,6 @@ jobs:
   route3:
     runs-on: ubuntu-latest
     timeout-minutes: 330
-    env:
-      # the pilot: one task per function; drop it to run all 21
-      ROUTE3_ONE_PER_FUNCTION: "1"
     strategy:
       fail-fast: false
       matrix:
