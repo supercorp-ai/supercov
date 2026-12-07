@@ -380,6 +380,8 @@ defineGlobal('Symbol.for', (key) => `@@Symbol.for(${String(key)})`)
 defineGlobal('Symbol.hasInstance', '@@Symbol.hasInstance')
 // `for await` steps an object's `[Symbol.asyncIterator]()` (streams are async iterables).
 defineGlobal('Symbol.asyncIterator', '@@Symbol.asyncIterator')
+// for-of, spread and destructuring call an object's `[Symbol.iterator]()`.
+defineGlobal('Symbol.iterator', '@@Symbol.iterator')
 defineGlobal('Function.prototype.@@Symbol.hasInstance', function (value) { return ordinaryHasInstance(this, value) })
 let symbols = 0
 defineGlobal('Symbol', (description) => `@@Symbol(${description === undefined ? '' : String(description)})#${++symbols}`)

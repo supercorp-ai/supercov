@@ -546,6 +546,8 @@ struct Ctx<'s> {
     js_names: BTreeMap<usize, String>,
     /// The name the anonymous function or class about to be translated takes (NamedEvaluation).
     name_hint: Option<String>,
+    /// The `name` of the class expression being translated (declarations use their binding).
+    class_name: Option<String>,
     reports: Vec<FunctionReport>,
     pending: Vec<usize>,
     frames: Vec<Frame>,
@@ -849,6 +851,7 @@ impl<'s> Ctx<'s> {
         let anonymous = match e.without_parentheses() {
             Expression::ArrowFunctionExpression(_) => true,
             Expression::FunctionExpression(f) => f.id.is_none(),
+            Expression::ClassExpression(c) => c.id.is_none(),
             _ => false,
         };
         if anonymous {
@@ -866,7 +869,10 @@ impl<'s> Ctx<'s> {
             match a {
                 Argument::SpreadElement(s) => {
                     spread = true;
-                    parts.push(format!("(← iterate (← {}))", self.expr(&s.argument)?));
+                    parts.push(format!(
+                        "(← iterate (← iterableOf d (← {})))",
+                        self.expr(&s.argument)?
+                    ));
                 }
                 _ => {
                     let e = a.as_expression().ok_or("argument")?;
@@ -952,9 +958,10 @@ impl<'s> Ctx<'s> {
                 let mut parts = Vec::new();
                 for el in &a.elements {
                     match el {
-                        ArrayExpressionElement::SpreadElement(s) => {
-                            parts.push(format!("(← iterate (← {}))", self.expr(&s.argument)?))
-                        }
+                        ArrayExpressionElement::SpreadElement(s) => parts.push(format!(
+                            "(← iterate (← iterableOf d (← {})))",
+                            self.expr(&s.argument)?
+                        )),
                         ArrayExpressionElement::Elision(_) => return refuse("array hole"),
                         _ => {
                             let x = el.as_expression().ok_or("array element")?;
@@ -1276,6 +1283,12 @@ impl<'s> Ctx<'s> {
                     c.id.as_ref()
                         .map(|i| i.name.to_string())
                         .unwrap_or_else(|| "(anonymous class)".into());
+                // The constructor's `name`: its own, the binding's (NamedEvaluation), or "".
+                let hint = self.name_hint.take();
+                self.class_name = Some(match &c.id {
+                    Some(id) => id.name.to_string(),
+                    None => hint.unwrap_or_default(),
+                });
                 self.frame().scope.push(BTreeMap::new());
                 let r = self.class_expr(c, &name);
                 self.frame().scope.pop();
@@ -1776,7 +1789,7 @@ impl<'s> Ctx<'s> {
         match t {
             AssignmentTarget::ArrayAssignmentTarget(a) => {
                 let it = self.fresh("d");
-                pre.push(format!("let {it} ← iterate {v}"));
+                pre.push(format!("let {it} ← iterate (← iterableOf d {v})"));
                 for (i, el) in a.elements.iter().enumerate() {
                     if let Some(el) = el {
                         let x = format!("(({it}[{i}]?).getD Val.undef)");
@@ -1985,6 +1998,11 @@ impl<'s> Ctx<'s> {
     /// ClassDefinitionEvaluation as `do` lines: returns the lines, the variable holding the
     /// class, and the lines running its static field initialisers.
     fn class_def(&mut self, c: &Class, cname: &str) -> R<(Vec<String>, String, Vec<String>)> {
+        // A declaration is named by its binding (`export default class {}`: "default").
+        let js_name = self.class_name.take().unwrap_or_else(|| match cname {
+            "%default" => "default".into(),
+            n => n.into(),
+        });
         if !c.decorators.is_empty() {
             return refuse("decorator");
         }
@@ -2000,12 +2018,17 @@ impl<'s> Ctx<'s> {
             }
         }
         self.class_privs.push(privs);
-        let r = self.class_def_inner(c, cname);
+        let r = self.class_def_inner(c, cname, &js_name);
         self.class_privs.pop();
         r
     }
 
-    fn class_def_inner(&mut self, c: &Class, cname: &str) -> R<(Vec<String>, String, Vec<String>)> {
+    fn class_def_inner(
+        &mut self,
+        c: &Class,
+        cname: &str,
+        js_name: &str,
+    ) -> R<(Vec<String>, String, Vec<String>)> {
         // Only the declaration itself, not classes inside it, is reachable from a module slot.
         let module_class = self.module_class.take();
         let mut lines = Vec::new();
@@ -2090,6 +2113,12 @@ impl<'s> Ctx<'s> {
         let f = self.fresh("cls");
         lines.push(format!(
             "let {f} ← classDefine (lk.base + {ctor_fid}) {caps} {derived} {par} {fields}"
+        ));
+        // `name`, an own non-enumerable data property; a static `name` member replaces it.
+        lines.push(format!(
+            "defineMethod {f} {} {}",
+            js_str("name"),
+            js_str(js_name)
         ));
         lines.push(format!("cellSet {home} {f}"));
         let proto = self.fresh("proto");
@@ -2900,7 +2929,7 @@ impl<'s> Ctx<'s> {
             }
             BindingPattern::ArrayPattern(a) => {
                 let t = self.fresh("d");
-                let _ = writeln!(out, "{ind}let {t} ← iterate {v}");
+                let _ = writeln!(out, "{ind}let {t} ← iterate (← iterableOf d {v})");
                 for (i, el) in a.elements.iter().enumerate() {
                     if let Some(el) = el {
                         self.bind_pattern(
@@ -3183,7 +3212,10 @@ impl<'s> Ctx<'s> {
             Statement::ForOfStatement(f) => {
                 let it = self.expr(&f.right)?;
                 let x = self.fresh("it");
-                let _ = writeln!(out, "{ind}for {x} in (← iterate (← {it})) do");
+                let _ = writeln!(
+                    out,
+                    "{ind}for {x} in (← iterate (← iterableOf d (← {it}))) do"
+                );
                 let _ = writeln!(out, "{ind}  tick");
                 self.frame().scope.push(BTreeMap::new());
                 self.loop_flags.push(String::new());
@@ -3592,6 +3624,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         arities: BTreeMap::new(),
         js_names: BTreeMap::new(),
         name_hint: None,
+        class_name: None,
         reports: vec![],
         pending: vec![],
         frames: vec![],
@@ -4333,7 +4366,7 @@ impl Ctx<'_> {
             }
             BindingPattern::ArrayPattern(a) => {
                 let t = self.fresh("d");
-                let _ = writeln!(out, "    let {t} ← iterate {v}");
+                let _ = writeln!(out, "    let {t} ← iterate (← iterableOf d {v})");
                 for (i, el) in a.elements.iter().enumerate() {
                     if let Some(el) = el {
                         self.bind_module(el, &format!("(({t}[{i}]?).getD Val.undef)"), out)?;

@@ -92,7 +92,7 @@ export function readFileSync(path, options) {
   const p = absolute(path)
   const text = fileText(p)
   if (text === undefined) {
-    if (dirs[p] === true || p in removed || (dirs[parent(p)] === true && !(p in files))) throw fsError('ENOENT', 'open', String(path), 'no such file or directory')
+    if (dirs[p] === true || p in removed || (dirs[parent(p)] === true && !(p in files)) || unlisted(p)) throw fsError('ENOENT', 'open', String(path), 'no such file or directory')
     outside(`readFileSync of a file not snapshotted: ${path}`)
   }
   const encoding = typeof options === 'string' ? options : options !== undefined && options !== null ? options.encoding : undefined
@@ -119,6 +119,8 @@ export function appendFileSync(path, data, options) {
 // A path the harness's listing of its directory does not name (the run made no file there).
 function unlisted(p) {
   if (p in files || dirs[p] === true) return false
+  // a path files.py found absent (a name a test joins to the temporary directory)
+  if (snapshot('/__lean/absent:' + p) !== undefined) return true
   const names = listing(parent(p))
   return names !== undefined && !names.includes(p.slice(p.lastIndexOf('/') + 1))
 }

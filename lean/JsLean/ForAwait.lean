@@ -10,6 +10,25 @@ namespace JsLean
 /-- The key `[Symbol.asyncIterator]` stands for (the platform shims' well-known symbols). -/
 def asyncIteratorKey : Key := Str.ofString "@@Symbol.asyncIterator"
 
+/-- The key `[Symbol.iterator]` stands for. -/
+def iteratorKey : Key := Str.ofString "@@Symbol.iterator"
+
+/-- GetIterator(xs, sync) for an object with its own `[Symbol.iterator]` (own or inherited): the
+iterator it returns, which must be a built-in one over a snapshot (an array's, a Map's or a Set's
+`values()`/`entries()`/`keys()`), so `iterate` reads it whole with no `next()` of the program's
+running. Built-in iterables and anything else are returned as they are for `iterate`. -/
+def iterableOf (d : Dispatch) (v : Val) : JS Val := do
+  let .ref a := v | return v
+  match (← load a).kind with
+  | .array | .set _ | .map _ | .native .. => return v
+  | _ =>
+    let m ← getPropP d v iteratorKey
+    if m matches .undef || m matches .null then return v
+    let it ← callVal d m v #[]
+    if let .ref b := it then
+      if let .native "iter" _ := (← load b).kind then return it
+    unsup "an iterator a program defines (only a built-in iterator over a snapshot is modelled)"
+
 /-- GetIterator(xs, async): the async iterator, or a sync iterable's values behind a marker. -/
 def forAwaitOpen (d : Dispatch) (v : Val) : JS Val := do
   if let .ref a := v then

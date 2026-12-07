@@ -181,6 +181,7 @@ def opJS (o : Op) (a : Array DV) : JS DV := do
   | .forAwaitNext => vOf (forAwaitNext (← (g 0).v))
   | .forAwaitItems => return .vals (← forAwaitItems (← (g 0).v))
   | .forAwaitOpen => vOf (forAwaitOpen (← (g 0).d) (← (g 1).v))
+  | .iterableOf => vOf (iterableOf (← (g 0).d) (← (g 1).v))
   | .forAwaitStep => vOf (forAwaitStep (← (g 0).d) (← (g 1).v))
   | .forAwaitClose => vOf (forAwaitClose (← (g 0).d) (← (g 1).v))
   | .moduleAwaits => uOf (moduleAwaits (← (g 0).v))

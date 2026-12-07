@@ -134,6 +134,7 @@ const OPS: &[&str] = &[
     "forAwaitOpen",
     "forAwaitStep",
     "forAwaitClose",
+    "iterableOf",
     "agenNew",
     "agenObject",
     "agenIsReturn",
@@ -255,6 +256,7 @@ fn op_of_name(n: &str) -> Option<Op> {
         | "forAwaitOpen"
         | "forAwaitStep"
         | "forAwaitClose"
+        | "iterableOf"
         | "agenNew"
         | "agenObject"
         | "agenIsReturn"

@@ -36,7 +36,7 @@ inductive Op where
   | nadd | nsub | nmul | append | not | neg | beq | bne | idxBang | idxOpt | getD | size | extract
   | linkD | linkMod | linkBase | push | toFloat | ndiv | mkThrow
   | privGet | privSet | privDefine | privHas | ctorResult | callVal | globalCall
-  | forAwaitOpen | forAwaitStep | forAwaitClose
+  | forAwaitOpen | forAwaitStep | forAwaitClose | iterableOf
   | agenNew | agenObject | agenIsReturn | agenStart | agenYield
   deriving Inhabited, Repr, BEq, DecidableEq
 
@@ -55,7 +55,7 @@ def Op.all : Array Op := #[
   .nadd, .nsub, .nmul, .append, .not, .neg, .beq, .bne, .idxBang, .idxOpt, .getD, .size, .extract,
   .linkD, .linkMod, .linkBase, .push, .toFloat, .ndiv, .mkThrow,
   .privGet, .privSet, .privDefine, .privHas, .ctorResult, .callVal, .globalCall,
-  .forAwaitOpen, .forAwaitStep, .forAwaitClose,
+  .forAwaitOpen, .forAwaitStep, .forAwaitClose, .iterableOf,
   .agenNew, .agenObject, .agenIsReturn, .agenStart, .agenYield]
 
 def Op.index (o : Op) : Nat := (Op.all.findIdx? (· == o)).getD 0
@@ -97,7 +97,7 @@ def Op.ofName : String → Option Op
   | "forAwaitNext" => some .forAwaitNext | "forAwaitItems" => some .forAwaitItems
   | "moduleAwaits" => some .moduleAwaits
   | "forAwaitOpen" => some .forAwaitOpen | "forAwaitStep" => some .forAwaitStep
-  | "forAwaitClose" => some .forAwaitClose
+  | "forAwaitClose" => some .forAwaitClose | "iterableOf" => some .iterableOf
   | "agenNew" => some .agenNew | "agenObject" => some .agenObject
   | "agenIsReturn" => some .agenIsReturn | "agenStart" => some .agenStart
   | "agenYield" => some .agenYield

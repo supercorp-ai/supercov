@@ -57,6 +57,8 @@ def main : IO Unit := do
   -- The test process's own kept output (console.log and the like): what a run that stopped
   -- early printed on the way, for lean.err.
   let kept : JS (Array String) := tryCatch (do
+      -- the test process's own, whichever instance ran last
+      modify fun h => { h with inst := 0 }
       let mut out := #[]
       if let some (pv, _) ← definedGlobal? "process" then
         let o ← getProp pv (Str.ofString "output")

@@ -52,6 +52,9 @@ export class Headers {
   values() {
     return this.entries().map((e) => e[1])
   }
+  ['@@Symbol.iterator']() {
+    return this.entries().values()
+  }
   getSetCookie() {
     const v = this._map.get('set-cookie')
     return v === undefined ? [] : [v]

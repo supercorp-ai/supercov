@@ -819,6 +819,7 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
       if f.floorK == f && f ≥ 0 && f < s.size.toFloat && numToStrS f == k then return .str #[s[f.toUInt64.toNat]!]
     -- `String.prototype`'s members as values are not modelled; any other name is absent.
     if stringProtoNames.contains k.toString || protoNames.contains k.toString then unsup s!"string property {k.toString}"
+    if k == Str.ofString "@@Symbol.iterator" then unsup "a string's [Symbol.iterator]"
     return .undef
   | .num _ | .bool _ =>
     if numberProtoNames.contains k.toString || protoNames.contains k.toString then unsup s!"property {k.toString} of a primitive"
@@ -834,6 +835,11 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
         | .array => return .num (arrayElems o).size.toFloat
         | _ => pure ()
       if protoNames.contains k.toString then unsup s!"prototype property {k.toString}"
+      -- A built-in iterable's `[Symbol.iterator]` method is not modelled as a value.
+      if k == Str.ofString "@@Symbol.iterator" then
+        match o.kind with
+        | .array | .set _ | .map _ | .native .. => unsup "a built-in [Symbol.iterator]"
+        | _ => pure ()
       match o.kind with
       | .plain => return .undef
       | .array =>
