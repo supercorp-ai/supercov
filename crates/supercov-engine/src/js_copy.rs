@@ -37,57 +37,44 @@ pub(crate) enum Piece {
     Statement(String),
 }
 
-/// A space where Supercov's text meets the author's and the two would run
-/// into one token: a word into a word (`delete[1]` whose operand Supercov
-/// replaced: `delete __scOS16(…)`), `+` into `+`, `-` into `-`.
+/// A space where Supercov's text follows the author's word and the two would
+/// run into one token: `delete[1]?.r` whose operand Supercov replaced reads
+/// `delete __scOS16(…)`. Supercov's text ends in punctuation, so only its
+/// start can meet a word of the author's.
 fn separate_tokens(source: &str, pieces: Vec<Piece>) -> Vec<Piece> {
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || !c.is_ascii();
-    let joins = |left: char, right: char| {
-        (word(left) && word(right))
-            || (left == '+' && right == '+')
-            || (left == '-' && right == '-')
-    };
+    let word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
-    let mut last: Option<(char, bool)> = None;
-    for piece in pieces {
-        let piece_text = match &piece {
-            Piece::Source(start, end) => &source[*start as usize..*end as usize],
-            Piece::Inserted(text) | Piece::Statement(text) => text.as_str(),
-        };
-        let inserted = !matches!(piece, Piece::Source(..));
-        if let (Some((left, left_inserted)), Some(right)) = (last, piece_text.chars().next())
-            && (left_inserted || inserted)
-            && joins(left, right)
-        {
-            out.push(Piece::Inserted(" ".into()));
-        }
-        if let Some(c) = piece_text.chars().next_back() {
-            last = Some((c, inserted));
+    // The author's last character, where the piece before is the author's.
+    let mut authors: Option<char> = None;
+    pieces.into_iter().for_each(|piece| {
+        match &piece {
+            Piece::Source(start, end) => {
+                authors = source[*start as usize..*end as usize].chars().next_back();
+            }
+            Piece::Inserted(text) | Piece::Statement(text) => {
+                if let (Some(left), Some(right)) = (authors, text.chars().next())
+                    && word(left)
+                    && word(right)
+                {
+                    out.push(Piece::Inserted(" ".into()));
+                }
+                authors = None;
+            }
         }
         out.push(piece);
-    }
+    });
     out
 }
 
-/// One of Supercov's top-level statements, as the minifying code generator prints
-/// it.
-pub(crate) fn print_statement(statement: &Statement<'_>) -> Option<String> {
-    let ctx = Context::default();
-    let mut text = match statement {
-        Statement::ExpressionStatement(node) => printed(|p| node.print(p, ctx)),
-        Statement::VariableDeclaration(node) => printed(|p| {
-            node.print(p, ctx);
-            p.print_str(";");
-        }),
-        Statement::ImportDeclaration(node) => printed(|p| node.print(p, ctx)),
-        Statement::BlockStatement(node) => printed(|p| node.print(p, ctx)),
-        Statement::IfStatement(node) => printed(|p| node.print(p, ctx)),
-        _ => return None,
-    };
-    if !text.ends_with(';') && !text.ends_with('}') {
+/// One of Supercov's statements, as the minifying code generator prints it
+/// among others: ended by its `;` or `}`.
+pub(crate) fn print_statement(statement: &Statement<'_>) -> String {
+    // The minifying generator leaves a statement's `;` to whatever follows.
+    let mut text = print_any_statement(statement);
+    if !text.ends_with('}') {
         text.push(';');
     }
-    Some(text)
+    text
 }
 
 /// Any statement of Supercov's, as the minifying code generator prints it.
@@ -96,7 +83,8 @@ pub(crate) fn print_any_statement(statement: &Statement<'_>) -> String {
 }
 
 /// A list item's range with the comma that separates it from the next
-/// item (and the space after that comma), or from the item before it.
+/// item (and the space after that comma), or from the item before it: an
+/// item of a list that keeps another has one of the two.
 pub(crate) fn with_separator(source: &str, start: u32, end: u32) -> (u32, u32) {
     let bytes = source.as_bytes();
     let mut after = end as usize;
@@ -111,13 +99,10 @@ pub(crate) fn with_separator(source: &str, start: u32, end: u32) -> (u32, u32) {
         return (start, through as u32);
     }
     let mut before = start as usize;
-    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+    while bytes[before - 1].is_ascii_whitespace() {
         before -= 1;
     }
-    if before > 0 && bytes[before - 1] == b',' {
-        return (before as u32 - 1, end);
-    }
-    (start, end)
+    (before as u32 - 1, end)
 }
 
 /// A call's type arguments, as the minifying code generator prints them.
@@ -131,6 +116,24 @@ pub(crate) fn print_string(value: &str) -> String {
     let ast = oxc_ast::AstBuilder::new(&allocator);
     let literal = ast.string_literal(Span::default(), ast.str(value), None);
     printed(|p| literal.print(p, Context::default()))
+}
+
+/// A module's name as the code generator prints an import's: in quotes, as
+/// a module's name cannot be a template.
+pub(crate) fn print_module(value: &str) -> String {
+    let allocator = Allocator::default();
+    let ast = oxc_ast::AstBuilder::new(&allocator);
+    let source = ast.string_literal(Span::default(), ast.str(value), None);
+    let import = ast.import_declaration(
+        Span::default(),
+        None,
+        source,
+        None,
+        oxc_ast::NONE,
+        ImportOrExportKind::Value,
+    );
+    let text = printed(|p| import.print(p, Context::default()));
+    text["import".len()..].trim_end_matches(';').to_owned()
 }
 
 /// An expression of Supercov's with none of the author's nodes in it, as
@@ -185,24 +188,17 @@ pub(crate) struct Copied {
     pub pieces: Vec<Piece>,
 }
 
-/// The copy from what the program prints as, between its own span's ends:
-/// the text before and after it as written, a space wherever Supercov's text
-/// and the author's would run into one token, and Supercov's statements and
-/// blocks spaced as a coverage tool reading the map needs them.
+/// The copy from what the program prints as, the whole source: a space
+/// wherever Supercov's text and the author's would run into one token, and
+/// Supercov's statements and blocks spaced as a coverage tool reading the
+/// map needs them.
 pub(crate) fn finish(
     emitted: Vec<Piece>,
     span: Span,
     source: &str,
     program: &Program<'_>,
 ) -> Copied {
-    let mut pieces = Vec::new();
-    // Before the program's own span: nothing; after it: trailing trivia.
-    if span.start > 0 {
-        pieces.push(Piece::Source(0, span.start));
-    }
-    // Once over the whole program: a space Supercov's text needs beside the
-    // author's is the same wherever the two meet.
-    pieces.extend(separate_tokens(source, emitted));
+    let mut pieces = separate_tokens(source, emitted);
     // A line comment that ends the program, with no line break after it,
     // would take in Supercov's text after it (`// end __scF7.loaded();`):
     // that text begins a line of its own. The comment is the author's last
@@ -219,21 +215,15 @@ pub(crate) fn finish(
     {
         pieces.insert(after_authors, Piece::Inserted("\n".into()));
     }
-    if (span.end as usize) < source.len() {
-        pieces.push(Piece::Source(span.end, source.len() as u32));
-    }
     let mut pieces = off_the_line_start(merge(pieces), source, program);
     // A statement of Supercov's that would begin a line begins one column in:
     // the space before it carries the mapping a tool needs to tell where it
     // starts (see `identity_map`).
     let mut line_start = true;
-    for piece in &mut pieces {
+    pieces.iter_mut().for_each(|piece| {
         match piece {
-            Piece::Source(start, end) => {
-                if start < end {
-                    line_start = source[..*end as usize].ends_with('\n');
-                }
-            }
+            // The author's pieces are never empty (`EditList::lay_out`).
+            Piece::Source(_, end) => line_start = source[..*end as usize].ends_with('\n'),
             Piece::Inserted(text) => {
                 if text.contains('{') {
                     *text = spaced_blocks(text);
@@ -250,16 +240,16 @@ pub(crate) fn finish(
                 line_start = false;
             }
         }
-    }
-    let mut code = String::new();
-    for piece in &pieces {
-        match piece {
-            Piece::Source(start, end) => code.push_str(&source[*start as usize..*end as usize]),
+    });
+    let code = pieces
+        .iter()
+        .map(|piece| match piece {
+            Piece::Source(start, end) => &source[*start as usize..*end as usize],
             // Supercov's text is on one line, but where it copies text of the
             // author's that spans lines (a mutant's copy of a template).
-            Piece::Inserted(text) | Piece::Statement(text) => code.push_str(text),
-        }
-    }
+            Piece::Inserted(text) | Piece::Statement(text) => text.as_str(),
+        })
+        .collect();
     Copied { code, pieces }
 }
 
@@ -274,7 +264,7 @@ pub(crate) fn finish(
 fn off_the_line_start(pieces: Vec<Piece>, source: &str, program: &Program<'_>) -> Vec<Piece> {
     let mut starts = Vec::new();
     let mut after_signature = false;
-    for statement in &program.body {
+    program.body.iter().for_each(|statement| {
         let declares = match statement {
             Statement::FunctionDeclaration(function) => !function.declare,
             Statement::ClassDeclaration(class) => !class.declare,
@@ -290,15 +280,15 @@ fn off_the_line_start(pieces: Vec<Piece>, source: &str, program: &Program<'_>) -
             starts.push(start);
         }
         after_signature = matches!(statement, Statement::FunctionDeclaration(function) if function.body.is_none());
-    }
+    });
     if starts.is_empty() {
         return pieces;
     }
     let mut spaced = Vec::with_capacity(pieces.len() + starts.len() * 2);
-    for piece in pieces {
+    pieces.into_iter().for_each(|piece| {
         let Piece::Source(mut from, end) = piece else {
             spaced.push(piece);
-            continue;
+            return;
         };
         let inside: Vec<u32> = starts
             .iter()
@@ -311,7 +301,7 @@ fn off_the_line_start(pieces: Vec<Piece>, source: &str, program: &Program<'_>) -
             from = start;
         }
         spaced.push(Piece::Source(from, end));
-    }
+    });
     spaced
 }
 
@@ -324,17 +314,13 @@ fn spaced_blocks(text: &str) -> String {
     // No string, template or regular expression in it: each brace is code.
     if !text.contains(['\'', '"', '`', '/']) {
         let mut spaced = String::with_capacity(text.len() + 4);
-        let mut units = text.chars().peekable();
-        while let Some(unit) = units.next() {
+        let nexts = text.chars().skip(1).map(Some).chain([None]);
+        text.chars().zip(nexts).for_each(|(unit, next)| {
             spaced.push(unit);
-            if unit == '{'
-                && units
-                    .peek()
-                    .is_some_and(|next| !next.is_whitespace() && *next != '}')
-            {
+            if unit == '{' && next.is_some_and(|next| !next.is_whitespace() && next != '}') {
                 spaced.push(' ');
             }
-        }
+        });
         return spaced;
     }
     let units: Vec<char> = text.chars().collect();
@@ -349,14 +335,15 @@ fn spaced_blocks(text: &str) -> String {
     // Copies a string, template text or regular expression as it is, from
     // `at` (its opening character) through its closing one.
     let quoted = |at: &mut usize, spaced: &mut String, close: char| {
+        // The code generator closes what it opens.
         let mut class = false;
         spaced.push(units[*at]);
         *at += 1;
-        while *at < units.len() {
+        loop {
             let unit = units[*at];
             spaced.push(unit);
             *at += 1;
-            if unit == '\\' && *at < units.len() {
+            if unit == '\\' {
                 spaced.push(units[*at]);
                 *at += 1;
             } else if close == '/' && unit == '[' {
@@ -371,11 +358,11 @@ fn spaced_blocks(text: &str) -> String {
     // Template text from `at` (just past its backtick or `}`) to its end or
     // its next `${`, whose brace is pushed.
     let template = |at: &mut usize, spaced: &mut String, braces: &mut Vec<bool>| {
-        while *at < units.len() {
+        loop {
             let unit = units[*at];
             spaced.push(unit);
             *at += 1;
-            if unit == '\\' && *at < units.len() {
+            if unit == '\\' {
                 spaced.push(units[*at]);
                 *at += 1;
             } else if unit == '`' {
@@ -388,9 +375,11 @@ fn spaced_blocks(text: &str) -> String {
             }
         }
     };
-    while at < units.len() {
-        let unit = units[at];
-        let is_word = unit.is_alphanumeric() || unit == '_' || unit == '$';
+    loop {
+        let Some(&unit) = units.get(at) else {
+            return spaced;
+        };
+        let is_word = word_unit(unit);
         // A regular expression may follow these words, not a division.
         let after_keyword = unit == '/'
             && matches!(
@@ -432,7 +421,7 @@ fn spaced_blocks(text: &str) -> String {
             }) || after_keyword =>
             {
                 quoted(&mut at, &mut spaced, '/');
-                while at < units.len() && units[at].is_alphabetic() {
+                while units.get(at).is_some_and(|unit| unit.is_alphabetic()) {
                     spaced.push(units[at]);
                     at += 1;
                 }
@@ -467,10 +456,7 @@ fn spaced_blocks(text: &str) -> String {
             _ => {}
         }
         if is_word {
-            let joined = at > 0
-                && (units[at - 1].is_alphanumeric()
-                    || units[at - 1] == '_'
-                    || units[at - 1] == '$');
+            let joined = at > 0 && word_unit(units[at - 1]);
             if !joined {
                 word.clear();
             }
@@ -482,22 +468,21 @@ fn spaced_blocks(text: &str) -> String {
         spaced.push(unit);
         at += 1;
     }
-    spaced
 }
 
 /// Adjacent pieces of one kind as one, but Supercov's statements, which
 /// each keep their own start.
 fn merge(pieces: Vec<Piece>) -> Vec<Piece> {
     let mut merged: Vec<Piece> = Vec::with_capacity(pieces.len());
-    for piece in pieces {
-        match (merged.last_mut(), piece) {
+    pieces
+        .into_iter()
+        .for_each(|piece| match (merged.last_mut(), piece) {
             (Some(Piece::Source(_, end)), Piece::Source(start, next_end)) if *end == start => {
                 *end = next_end
             }
             (Some(Piece::Inserted(text)), Piece::Inserted(next)) => text.push_str(&next),
             (_, piece) => merged.push(piece),
-        }
-    }
+        });
     merged
 }
 
@@ -629,7 +614,7 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
     // around it has no mapping, so a position there reads as the author's
     // text before it.
     let mut last: Option<(u32, u32)> = None;
-    for (index, piece) in pieces.iter().enumerate() {
+    pieces.iter().enumerate().for_each(|(index, piece)| {
         match piece {
             Piece::Inserted(text) => {
                 let units: Vec<char> = text.chars().collect();
@@ -664,8 +649,8 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                     })
                     .map(&mut position);
                 let mut previous_word = false;
-                for (at, unit) in units.iter().enumerate() {
-                    let word = unit.is_alphanumeric() || *unit == '_' || *unit == '$';
+                units.iter().enumerate().for_each(|(at, unit)| {
+                    let word = word_unit(*unit);
                     let begins =
                         at == statements || at > 0 && matches!(units[at - 1], ';' | '{' | '}');
                     if at >= statements && at < tail && begins && !unit.is_whitespace() {
@@ -688,20 +673,15 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                         }
                     }
                     previous_word = word;
-                    if *unit == '\n' {
-                        line += 1;
-                        column = 0;
-                    } else {
-                        column += unit.len_utf16() as u32;
-                    }
-                }
+                    advance(*unit, &mut line, &mut column);
+                });
             }
             Piece::Statement(text) => {
                 let mut previous_word = false;
                 let count = text.chars().count();
                 let leading = text.chars().take_while(|unit| *unit == ' ').count();
-                for (at, unit) in text.chars().enumerate() {
-                    let word = unit.is_alphanumeric() || unit == '_' || unit == '$';
+                text.chars().enumerate().for_each(|(at, unit)| {
+                    let word = word_unit(unit);
                     if at + 1 == count {
                         if let Some((source_line, source_column)) = last {
                             tokens.push(oxc_sourcemap::Token::new(
@@ -715,19 +695,14 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                         } else {
                             tokens.push(oxc_sourcemap::Token::new(line, column, 0, 0, None, None));
                         }
-                    } else if at == leading && !after_no_expression(unit) {
+                    } else if at == leading {
                         open_statement(&mut tokens, line, column, last);
-                    } else if at == leading || at > leading && (!word || !previous_word) {
+                    } else if at > leading && (!word || !previous_word) {
                         tokens.push(supercovs_token(line, column, unit, last));
                     }
                     previous_word = word;
-                    if unit == '\n' {
-                        line += 1;
-                        column = 0;
-                    } else {
-                        column += unit.len_utf16() as u32;
-                    }
-                }
+                    advance(unit, &mut line, &mut column);
+                });
             }
             Piece::Source(start, end) => {
                 let text = &source[*start as usize..*end as usize];
@@ -735,8 +710,8 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                 // The author's text runs on in the copy as in the source: its
                 // place there moves with its place here.
                 let (mut source_line, mut source_column) = position(*start);
-                for unit in text.chars() {
-                    let word = unit.is_alphanumeric() || unit == '_' || unit == '$';
+                text.chars().for_each(|unit| {
+                    let word = word_unit(unit);
                     // A line break has no mapping: without Supercov, a tool
                     // that maps the file through its own map (Vite's) finds
                     // none there either, and reads a range that ends at the
@@ -761,19 +736,12 @@ pub(crate) fn identity_map(source: &str, pieces: &[Piece], file: &str) -> oxc_so
                         ));
                     }
                     previous_word = word;
-                    if unit == '\n' {
-                        line += 1;
-                        column = 0;
-                        source_line += 1;
-                        source_column = 0;
-                    } else {
-                        column += unit.len_utf16() as u32;
-                        source_column += unit.len_utf16() as u32;
-                    }
-                }
+                    advance(unit, &mut line, &mut column);
+                    advance(unit, &mut source_line, &mut source_column);
+                });
             }
         }
-    }
+    });
     oxc_sourcemap::SourceMap::new(
         None,
         Vec::<Arc<str>>::new(),
@@ -815,6 +783,21 @@ fn after_no_expression(unit: char) -> bool {
         unit,
         ' ' | ';' | ',' | ')' | ']' | '}' | '=' | '.' | '*' | '%' | '^' | '>'
     )
+}
+
+/// A character of a name or a number.
+fn word_unit(unit: char) -> bool {
+    unit.is_alphanumeric() || unit == '_' || unit == '$'
+}
+
+/// The line and column past `unit`.
+fn advance(unit: char, line: &mut u32, column: &mut u32) {
+    if unit == '\n' {
+        *line += 1;
+        *column = 0;
+    } else {
+        *column += unit.len_utf16() as u32;
+    }
 }
 
 /// An unmapped token where a statement of Supercov's begins, after a mapped
@@ -974,6 +957,7 @@ mod tests {
             ("a=`${{b:1}}`", "a=`${{ b:1}}`"),
             ("s='{x}';t=\"{y}\";{z()}", "s='{x}';t=\"{y}\";{ z()}"),
             (r"s='\'{';{z()}", r"s='\'{';{ z()}"),
+            ("s='x';{}{ a()}{\nb()}{c}", "s='x';{}{ a()}{\nb()}{ c}"),
         ] {
             assert_eq!(spaced_blocks(text), spaced, "{text}");
         }

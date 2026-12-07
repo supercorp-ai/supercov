@@ -2013,23 +2013,17 @@ impl<'a> Switches<'_, 'a> {
     }
 
     /// Records a statement switch around the author's statements from
-    /// `start` to `end`, or at `end` where there are none.
+    /// `start` to `end`.
     fn record_statements(
         &self,
         edits: &std::cell::RefCell<crate::js_edits::Edits>,
         switch: &Statement<'a>,
-        bounds: Option<(u32, u32)>,
-        at: u32,
+        (start, end): (u32, u32),
     ) {
         let (open, close) = split(&crate::js_copy::print_any_statement(switch));
         let mut edits = edits.borrow_mut();
-        match bounds {
-            Some((start, end)) => {
-                edits.open_statement(start, end, &open);
-                edits.close_statement(end, start, &close);
-            }
-            None => edits.statement(at, format!("{open}{close}")),
-        }
+        edits.open_statement(start, end, &open);
+        edits.close_statement(end, start, &close);
     }
 
     fn place_expression(&self, expression: &mut Expression<'a>, mutants: &[usize]) {
@@ -2180,12 +2174,7 @@ impl<'a> Switches<'_, 'a> {
             self.clone_branches(&branches),
             self.placeholder_statements(),
         ));
-        self.record_statements(
-            &self.edits,
-            &printed,
-            Some((span.start, span.end)),
-            span.end,
-        );
+        self.record_statements(&self.edits, &printed, (span.start, span.end));
         let original = statement.take_in(self.ast.allocator);
         *statement = wrapped(self.switch_if(span, branches, self.ast.vec1(original)));
     }
@@ -2209,12 +2198,7 @@ impl<'a> Switches<'_, 'a> {
             self.clone_branches(&branches),
             self.placeholder_statements(),
         );
-        self.record_statements(
-            &self.bodies,
-            &printed,
-            statements_bounds(&body.statements),
-            body.span.end - 1,
-        );
+        self.record_statements(&self.bodies, &printed, statements_bounds(&body.statements));
         let original = body.statements.take_in(self.ast.allocator);
         body.statements = self.ast.vec1(self.switch_if(body.span, branches, original));
     }
@@ -2232,23 +2216,18 @@ impl<'a> Switches<'_, 'a> {
             self.clone_branches(&branches),
             self.placeholder_statements(),
         );
-        self.record_statements(
-            &self.bodies,
-            &printed,
-            statements_bounds(&case.consequent),
-            case.span.end,
-        );
+        self.record_statements(&self.bodies, &printed, statements_bounds(&case.consequent));
         let original = case.consequent.take_in(self.ast.allocator);
         case.consequent = self.ast.vec1(self.switch_if(case.span, branches, original));
     }
 }
 
-/// Where the first of `statements` starts and the last ends.
-fn statements_bounds(statements: &[Statement<'_>]) -> Option<(u32, u32)> {
-    Some((
-        statements.first()?.span().start,
-        statements.last()?.span().end,
-    ))
+/// Where the first of `statements` starts and the last ends: a body or case
+/// is mutated only when it holds some.
+fn statements_bounds(statements: &[Statement<'_>]) -> (u32, u32) {
+    let first = statements.first().expect("a mutated body holds statements");
+    let last = statements.last().expect("a mutated body holds statements");
+    (first.span().start, last.span().end)
 }
 
 impl<'a> VisitMut<'a> for Switches<'_, 'a> {
