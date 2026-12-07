@@ -535,12 +535,12 @@ fn node_options(preload: &Path) -> String {
 }
 
 /// Supercov's part of `NODE_OPTIONS`, without the shell's. Beside the
-/// preload, what reads V8's coverage files through the copies is required:
-/// Node's test runner loads no `--import` preload in its own process, which
-/// reads its test files' coverage.
+/// preload, the hook that has V8's coverage files read through the copies is
+/// required: Node's test runner loads no `--import` preload in its own
+/// process, which reads its test files' coverage.
 fn own_node_options(preload: &Path) -> String {
     let coverage = preload
-        .with_file_name("v8Coverage.cjs")
+        .with_file_name("v8CoverageHook.cjs")
         .display()
         .to_string();
     // Node splits NODE_OPTIONS at spaces, except inside double quotes.

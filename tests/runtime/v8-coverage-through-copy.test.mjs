@@ -6,12 +6,14 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { rewriteV8Coverage } from "../../runtime/javascript/v8Coverage.cjs";
+import "../../runtime/javascript/v8CoverageHook.cjs";
 
 // A copy as Supercov writes one, from its pieces in order: the author's text
 // (`["a", text]`, taken from the source in order), Supercov's (`["s",
 // text]`), Supercov's in place of the author's (`["r", text, replaced]`).
 // `continued` pairs a wrapped loop's end with where V8's range after it ends,
-// each named by the author's text that ends there.
+// each named by the author's text that ends there. The layout is kept apart
+// from the copy's map, as the frontend keeps it.
 function copyOf(pieces, continued = []) {
   let source = "";
   let code = "";
@@ -29,12 +31,14 @@ function copyOf(pieces, continued = []) {
     sourcesContent: [source],
     names: [],
     mappings: "",
+  };
+  const layout = {
     x_supercovAuthored: authored,
     x_supercovReplaced: replaced,
     // Each place named by the author's text that ends there.
     x_supercovContinued: continued.flat().map((text) => source.indexOf(text) + text.length),
   };
-  return { source, code: `${code}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(map)).toString("base64")}\n` };
+  return { source, layout, code: `${code}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(map)).toString("base64")}\n` };
 }
 
 // A map's mappings as, for each line, its segments' column, source line and
@@ -65,13 +69,16 @@ function decoded(mappings) {
 }
 
 // The copy and the author's file beside it, as the map says, in a directory
-// of their own with an empty `coverage/` for V8's files.
+// of their own with the copy's layout where the frontend keeps it and an
+// empty `coverage/` for V8's files.
 async function withCopy(copy, run) {
   const root = mkdtempSync(join(tmpdir(), "supercov-v8-copy-"));
   try {
     writeFileSync(join(root, "f.js"), copy.source);
     const script = join(root, "copy.js");
     writeFileSync(script, copy.code);
+    mkdirSync(join(root, ".supercov/node_modules/.layout"), { recursive: true });
+    writeFileSync(join(root, ".supercov/node_modules/.layout/copy.js.json"), JSON.stringify(copy.layout));
     mkdirSync(join(root, "coverage"));
     return await run(root, script);
   } finally {
@@ -238,6 +245,17 @@ test("Node's own coverage keeps the copy, with a map that places each position a
 test("a copy changed after Supercov wrote it is left as V8 gave it", async () => {
   const changed = { ...early, code: early.code.replace("return 1;", "return 3;") };
   await withCopy(changed, (root, script) => {
+    const coverage = join(root, "coverage");
+    const report = JSON.stringify({ result: [{ scriptId: "1", url: pathToFileURL(script).href, functions: [{ functionName: "", ranges: [{ startOffset: 0, endOffset: 4, count: 1 }], isBlockCoverage: true }] }] });
+    writeFileSync(join(coverage, "coverage-1.json"), report);
+    rewriteV8Coverage(coverage);
+    assert.equal(readFileSync(join(coverage, "coverage-1.json"), "utf8"), report);
+  });
+});
+
+test("a copy with no layout kept for it is left as V8 gave it", async () => {
+  await withCopy(early, (root, script) => {
+    rmSync(join(root, ".supercov"), { recursive: true });
     const coverage = join(root, "coverage");
     const report = JSON.stringify({ result: [{ scriptId: "1", url: pathToFileURL(script).href, functions: [{ functionName: "", ranges: [{ startOffset: 0, endOffset: 4, count: 1 }], isBlockCoverage: true }] }] });
     writeFileSync(join(coverage, "coverage-1.json"), report);

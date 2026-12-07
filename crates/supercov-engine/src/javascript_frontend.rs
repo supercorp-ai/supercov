@@ -36,6 +36,10 @@ const FRONTEND_CACHE_DIRECTORY: &str = ".supercov/frontend-cache-artifacts";
 const AUTHORED_DIRECTORY: &str = ".supercov/node_modules/.authored";
 const AUTHORED_LIST: &str = ".supercov/node_modules/authored-sources.json";
 const CHANGED_DIRECTORY: &str = ".supercov/node_modules/.changed";
+/// Where each copy's layout is kept (`inline_instrumentation_map`), apart
+/// from the copy: the copy's own map is read by every tool that loads it, the
+/// layout only by what reads V8's coverage of it (v8Coverage.cjs).
+const LAYOUT_DIRECTORY: &str = ".supercov/node_modules/.layout";
 /// Every runtime file the frontend writes, embedded by its name.
 macro_rules! runtime_files {
     ($($name:literal),* $(,)?) => {
@@ -80,6 +84,7 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "tap.mjs",
     "transport.mjs",
     "v8Coverage.cjs",
+    "v8CoverageHook.cjs",
     "vitest.mjs",
     "vitestBrowser.mjs",
     "vitestReporter.mjs",
@@ -423,6 +428,12 @@ fn frontend_artifact_paths(
     // capability imports), so they are cached like instrumented sources. Both populations feed
     // the cache key through the source digest -- nothing cached here escapes the fingerprint.
     artifacts.extend(project.source_files.iter().cloned());
+    artifacts.extend(
+        project
+            .source_files
+            .iter()
+            .map(|file| format!("{LAYOUT_DIRECTORY}/{file}.json")),
+    );
     artifacts.extend(
         project
             .source_scope
@@ -842,12 +853,16 @@ fn isolate_runtime(source: &str, collector_id: &str) -> Option<String> {
 /// prefixing one semicolon per banner line rather than re-encoding tokens. A
 /// shebang keeps the first line and maps to itself, so the banner below it
 /// shifts everything after by the same amount.
+///
+/// The map's own fields of Supercov's (the copy's layout) are given back
+/// beside the code, not inlined: every tool that loads the copy parses its
+/// map.
 fn inline_instrumentation_map(
     code: &str,
     map: Option<&serde_json::Value>,
     original_path: &Path,
     original_source: &str,
-) -> Option<String> {
+) -> Option<(String, serde_json::Map<String, serde_json::Value>)> {
     let map = map?.clone();
     let mut map = map;
     let object = map.as_object_mut()?;
@@ -907,11 +922,20 @@ fn inline_instrumentation_map(
         "sourcesContent".into(),
         serde_json::json!([original_source]),
     );
+    let layout = object
+        .keys()
+        .filter(|field| field.starts_with("x_supercov"))
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|field| object.remove_entry(&field))
+        .collect();
     let payload = serde_json::to_string(&map).expect("a JSON value serializes");
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
-    Some(format!(
-        "{code}\n//# sourceMappingURL=data:application/json;base64,{encoded}\n"
+    Some((
+        format!("{code}\n//# sourceMappingURL=data:application/json;base64,{encoded}\n"),
+        layout,
     ))
 }
 
@@ -2220,7 +2244,7 @@ fn instrument_source(
     // stack traces show the user's real path and line numbers instead
     // of instrumented workspace positions -- Supercov stays invisible
     // in errors. Without this the map was generated and then dropped.
-    let code = inline_instrumentation_map(
+    let (code, layout) = inline_instrumentation_map(
         &output.code,
         output.map.as_ref(),
         &project.root.join(file),
@@ -2228,6 +2252,12 @@ fn instrument_source(
     )
     .expect("the instrumenter gives every file a whole source map");
     write_authored(workspace, file, &source)?;
+    atomic_write(
+        &workspace
+            .join(LAYOUT_DIRECTORY)
+            .join(format!("{}.json", relative.display())),
+        serde_json::Value::Object(layout).to_string().as_bytes(),
+    )?;
     atomic_write(&path, code.as_bytes())?;
     Ok(InstrumentedSource::Measured(Box::new(output)))
 }
@@ -2687,8 +2717,18 @@ mod tests {
         let path = workspace.join("src/example.mjs");
         let original = fs::read(&path).unwrap();
         // Package and types, two Playwright adapters, two configurations,
-        // and the authored copy precede the source's own atomic publication.
-        let fault = format!("fs.rename@{}", RUNTIME_FILES.len() + 8);
+        // the authored copy and the copy's layout precede the source's own
+        // atomic publication. The layout not written stops it too.
+        let layout = format!("fs.rename@{}", RUNTIME_FILES.len() + 8);
+        let prepared = crate::fault::during(&layout, || {
+            prepare_javascript_frontend(&workspace, &project, "collector", "cache")
+        });
+        assert!(
+            matches!(&prepared, Err(JavascriptFrontendError::Io { path: failed, .. })
+                if failed.ends_with(".supercov/node_modules/.layout/src/example.mjs.json")),
+            "{prepared:?}"
+        );
+        let fault = format!("fs.rename@{}", RUNTIME_FILES.len() + 9);
         let prepared = crate::fault::during(&fault, || {
             prepare_javascript_frontend(&workspace, &project, "collector", "cache")
         });
@@ -2854,11 +2894,22 @@ mod tests {
         assert_eq!(fs::read(workspace.join("src/new.js")).unwrap(), b"again");
     }
 
-    /// The map of a copy the frontend wrote, checked against the copy: each
-    /// of the author's runs is the source's text, each text in place of the
-    /// author's lies in the copy and the source, each in order.
-    fn checked_layout(code: &str) -> serde_json::Value {
+    /// The layout of a copy the frontend wrote, kept apart from its map and
+    /// checked against the copy: each of the author's runs is the source's
+    /// text, each text in place of the author's lies in the copy and the
+    /// source, each in order.
+    fn checked_layout(workspace: &Path, file: &str) -> serde_json::Value {
         use base64::Engine as _;
+        let code = fs::read_to_string(workspace.join(file)).unwrap();
+        let layout: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(
+                workspace
+                    .join(LAYOUT_DIRECTORY)
+                    .join(format!("{file}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         let encoded = code.rsplit("base64,").next().unwrap().trim_end();
         let map: serde_json::Value = serde_json::from_slice(
             &base64::engine::general_purpose::STANDARD
@@ -2869,15 +2920,22 @@ mod tests {
         let copy: Vec<u16> = code[..code.rfind("\n//# sourceMappingURL").unwrap()]
             .encode_utf16()
             .collect();
+        assert!(
+            map.as_object()
+                .unwrap()
+                .keys()
+                .all(|field| !field.starts_with("x_supercov")),
+            "{map}"
+        );
         let source: Vec<u16> = map["sourcesContent"][0]
             .as_str()
             .unwrap()
             .encode_utf16()
             .collect();
         let numbers = |field: &str| -> Vec<usize> {
-            map[field]
+            layout[field]
                 .as_array()
-                .unwrap_or_else(|| panic!("{field} in {map}"))
+                .unwrap_or_else(|| panic!("{field} in {layout}"))
                 .iter()
                 .map(|value| value.as_u64().unwrap() as usize)
                 .collect()
@@ -2898,7 +2956,7 @@ mod tests {
             covered += replaced;
         }
         assert!(covered <= source.len());
-        map
+        layout
     }
 
     /// Each copy's map says where the author's text runs in it, where its
@@ -2933,7 +2991,7 @@ for (const x of [1]) { break; }\n";
         let ends_after = |source: &str, text: &str, nth: usize| {
             source.match_indices(text).nth(nth).unwrap().0 + text.len()
         };
-        let map = checked_layout(&fs::read_to_string(workspace.join("src/loops.mjs")).unwrap());
+        let map = checked_layout(&workspace, "src/loops.mjs");
         let replaced = map["x_supercovReplaced"].as_array().unwrap();
         let places = replaced
             .chunks(4)
@@ -2973,7 +3031,7 @@ for (const x of [1]) { break; }\n";
             typed_code.starts_with(GENERATED_SOURCE_BANNER),
             "{typed_code}"
         );
-        let map = checked_layout(&typed_code);
+        let map = checked_layout(&workspace, "src/typed.ts");
         assert_eq!(
             map["x_supercovContinued"],
             serde_json::json!([
@@ -3925,7 +3983,8 @@ for (const x of [1]) { break; }\n";
                 Path::new("/p/a.js"),
                 "a();\nb();\n",
             )
-            .unwrap();
+            .unwrap()
+            .0;
             let encoded = inlined.rsplit("base64,").next().unwrap().trim_end();
             use base64::Engine as _;
             let map: serde_json::Value = serde_json::from_slice(
@@ -4106,7 +4165,8 @@ for (const x of [1]) { break; }\n";
                 Path::new("src/a.js"),
                 "original\n",
             )
-            .unwrap();
+            .unwrap()
+            .0;
             let encoded = inlined.rsplit_once("base64,").unwrap().1.trim_end();
             let map: serde_json::Value = serde_json::from_slice(
                 &base64::engine::general_purpose::STANDARD

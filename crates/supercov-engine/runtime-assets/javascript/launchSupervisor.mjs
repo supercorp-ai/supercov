@@ -5,7 +5,9 @@ import Module, { syncBuiltinESMExports } from "node:module";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { types } from "node:util";
-import { rewriteV8Coverage } from "./v8Coverage.cjs";
+// A child re-injected with the preload alone has its children's V8 coverage
+// read through the copies too: the hook patches once a process.
+import "./v8CoverageHook.cjs";
 
 // In a container Supercov's `docker` launcher mounts the run's directory
 // into, its user (root) owns what it creates there; a directory made with
@@ -826,8 +828,9 @@ function watchChild(method, args, run) {
         if (method === "spawnSync")
             noteExit(launched?.signal, launched?.status, launched?.pid, args, started);
         const coverage = childCoverageDirectory(method, args);
+        // The reader loads only where a child wrote V8's coverage.
         if (coverage)
-            rewriteV8Coverage(coverage);
+            Module.createRequire(import.meta.url)("./v8Coverage.cjs").rewriteV8Coverage(coverage);
     }
     else if (typeof launched?.once === "function")
         launched.once("exit", (code, signal) => noteExit(signal, code, launched.pid, args, started));

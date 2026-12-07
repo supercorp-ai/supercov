@@ -1,13 +1,10 @@
 "use strict";
-// V8's coverage files read through the instrumented copies they cover. A
-// preload of its own (`--require`): Node's test runner loads no `--import`
-// preload in its own process, which reads its test files' coverage, and the
-// files have to be read through the copies before it does.
-const childProcess = require("node:child_process");
+// V8's coverage files read through the instrumented copies they cover,
+// loaded only where a process wrote some (v8CoverageHook.cjs,
+// launchSupervisor.mjs, and the run once its command is done).
 const { readdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
-const { dirname, resolve } = require("node:path");
+const { dirname, join, relative, resolve } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
-const PATCHED = Symbol.for("supercov.v8CoverageSpawn");
 // V8's coverage of an instrumented copy, as V8 would have given it of the
 // author's file. Coverage tools that read V8's own ranges (c8, Node's test
 // coverage, a command that keeps NODE_V8_COVERAGE's files) found Supercov's
@@ -20,7 +17,9 @@ const PATCHED = Symbol.for("supercov.v8CoverageSpawn");
 // length, the source's offset and length), so each range is placed in the
 // author's text exactly: from the author's first character in it to after
 // the last, where a text in place of the author's counts as all of what it
-// replaced. A range with none of the author's text is left out, and so is a
+// replaced. The layout is kept beside the workspace's runtime
+// (`.supercov/node_modules/.layout/<file>.json`), not in the copy's map,
+// which every tool that loads the copy parses. A range with none of the author's text is left out, and so is a
 // function that is all Supercov's, but for what runs after a loop Supercov
 // wrapped in a `try`: V8 ends it at the `try`'s block, where without Supercov
 // it runs on to the end of the author's body around the loop
@@ -38,6 +37,19 @@ const COPY_MAP = "\n//# sourceMappingURL=data:application/json;base64,";
 // starts in the source and where one ending at it ends, or -1 where it is
 // Supercov's.
 const layoutCache = new Map();
+// The layout the frontend kept for the copy at `path`, under the nearest
+// directory above it whose runtime has one for it: the workspace's, where a
+// package of the project has a runtime of its own too.
+function keptLayout(path) {
+    for (let directory = dirname(path);; directory = dirname(directory)) {
+        try {
+            return JSON.parse(readFileSync(join(directory, ".supercov/node_modules/.layout", `${relative(directory, path)}.json`), "utf8"));
+        }
+        catch { }
+        if (dirname(directory) === directory)
+            return undefined;
+    }
+}
 function layoutOf(path) {
     if (layoutCache.has(path))
         return layoutCache.get(path);
@@ -49,8 +61,9 @@ function layoutOf(path) {
             const encoded = /^[A-Za-z0-9+/=]*/.exec(code.slice(at + COPY_MAP.length))[0];
             const map = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
             const source = map?.sourcesContent?.[0];
-            const runs = map?.x_supercovAuthored;
-            const replaced = map?.x_supercovReplaced ?? [];
+            const layout = keptLayout(path);
+            const runs = layout?.x_supercovAuthored;
+            const replaced = layout?.x_supercovReplaced ?? [];
             if (typeof source === "string" && Array.isArray(runs) && Array.isArray(replaced) && typeof map.sources?.[0] === "string") {
                 const startOf = new Int32Array(code.length).fill(-1);
                 const endOf = new Int32Array(code.length).fill(-1);
@@ -73,7 +86,7 @@ function layoutOf(path) {
                         endOf[copy + unit] = from + replacedLength;
                     }
                 }
-                const pairs = Array.isArray(map.x_supercovContinued) ? map.x_supercovContinued : [];
+                const pairs = Array.isArray(layout.x_supercovContinued) ? layout.x_supercovContinued : [];
                 const continued = new Map();
                 for (let index = 0; index + 1 < pairs.length; index += 2)
                     continued.set(pairs[index], pairs[index + 1]);
@@ -323,35 +336,4 @@ function rewriteV8Coverage(directory, forNode = false) {
         catch { }
     }
 }
-// Whether this process runs Node's own test coverage, which sets
-// NODE_V8_COVERAGE to a directory of its own and reads it itself.
-const NODE_TEST_COVERAGE = [...process.execArgv, ...(process.env.NODE_OPTIONS ?? "").split(/\s+/)]
-    .includes("--experimental-test-coverage");
-// Every child starts through `ChildProcess.prototype.spawn`, Node's test
-// runner's too, whose `spawn` was taken before `child_process` was patched
-// here. A child that writes V8's coverage has its files read through the
-// copies when it exits, before its parent reads them (c8 when its child
-// exits, Node's test runner after its last test): this listener is the first.
-function patchChildSpawn() {
-    // Loaded twice in a process (a preload and launchSupervisor.mjs), it
-    // patches once.
-    if (globalThis[PATCHED])
-        return;
-    globalThis[PATCHED] = true;
-    const prototype = childProcess.ChildProcess.prototype;
-    const original = prototype.spawn;
-    prototype.spawn = function supercovSpawn(options) {
-        const launched = Reflect.apply(original, this, arguments);
-        const pair = Array.isArray(options?.envPairs)
-            ? options.envPairs.findLast((entry) => typeof entry === "string" && entry.startsWith("NODE_V8_COVERAGE="))?.slice("NODE_V8_COVERAGE=".length)
-            : process.env.NODE_V8_COVERAGE;
-        if (pair) {
-            const directory = resolve(typeof options?.cwd === "string" ? options.cwd : process.cwd(), pair);
-            const forNode = NODE_TEST_COVERAGE && directory === resolve(process.env.NODE_V8_COVERAGE ?? "");
-            this.once("exit", () => rewriteV8Coverage(directory, forNode));
-        }
-        return launched;
-    };
-}
-patchChildSpawn();
 module.exports = { rewriteV8Coverage };
