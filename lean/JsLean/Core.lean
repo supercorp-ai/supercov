@@ -132,10 +132,42 @@ structure Obj where
   hidden : Array (Key × Slot) := #[]
   /-- Private fields and methods, by the class constructor that declares the name and its name. -/
   privs : Array (Ref × Key × Val) := #[]
-  /-- Some accessor in `hidden` is enumerable (an object literal's `get`/`set`): enumerating own
-  keys is then outside the model, since `props` and `hidden` do not keep one insertion order. -/
+  /-- Some accessor in `hidden` is enumerable (an object literal's `get`/`set`). -/
   enumAccessors : Bool := false
+  /-- The enumerable accessors, each with its place among the own enumerable keys: the number of
+  `props` entries before it. With `props` this gives the one insertion order of own keys. -/
+  enumAt : Array (Key × Nat) := #[]
+  /-- Own data properties that are not writable (`Object.defineProperty` with `writable: false`):
+  assigning to one, own or inherited, is a TypeError. -/
+  readOnly : Array Key := #[]
+  /-- Own properties that are not configurable: deleting one is a TypeError. -/
+  fixed : Array Key := #[]
   deriving Inhabited, Repr
+
+/-- Remove the data property `k`, keeping the enumerable accessors' places. -/
+def Obj.dropProp (o : Obj) (k : Key) : Obj :=
+  match o.props.findIdx? (·.1 == k) with
+  | none => o
+  | some i =>
+    { o with props := o.props.eraseIdxIfInBounds i,
+             enumAt := o.enumAt.map fun (k', p) => (k', if p > i then p - 1 else p) }
+
+/-- A canonical array index key (`"0"`, `"17"`): such keys enumerate before the others. -/
+def isIndexKey (k : Key) : Bool :=
+  !k.isEmpty && k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) && (k.size == 1 || k[0]!.toNat != 48)
+
+/-- Own enumerable keys in insertion order: each data property's value (`some`), or an
+enumerable accessor (`none`, read through its getter). -/
+def Obj.enumKeys (o : Obj) : Array (Key × Option Val) := Id.run do
+  if o.enumAt.isEmpty then return o.props.map fun (k, v) => (k, some v)
+  let mut out := #[]
+  for h : i in [0:o.props.size + 1] do
+    for (k, p) in o.enumAt do
+      if p == i then out := out.push (k, none)
+    if h' : i < o.props.size then
+      let (k, v) := o.props[i]
+      out := out.push (k, some v)
+  return out
 
 inductive Abrupt where
   | throw (v : Val)
@@ -156,6 +188,8 @@ structure Timer where
   /-- `setInterval`'s period. -/
   every : Option Nat := none
   refd : Bool := true
+  /-- The program instance that scheduled it (`Heap.inst`). -/
+  inst : Nat := 0
   deriving Inhabited, Repr
 
 /-- The heap's objects by reference: a Braun tree (index 0 at the root, odd `i` in the left
@@ -229,6 +263,29 @@ structure Heap where
   uncaught : Array Val := #[]
   /-- The program-wide id of the translated function running (diagnostics). -/
   running : Nat := 0
+  /-- The program instance running: 0 the program itself, `i > 0` a fresh instance of it that a
+  spawned child process runs (its modules at virtual index `i * moduleCount + k`, its functions at
+  `i * progSize + g`). Shared modules (the platform) keep the caller's. -/
+  inst : Nat := 0
+  /-- Translated calls in progress (`withCallDepth`). -/
+  depth : Nat := 0
+  /-- Spawned program instances a live handle keeps running (one entry per listening server):
+  their unreferenced timers still fire, as a child process's do while its server listens. -/
+  held : Array Nat := #[]
+  /-- Program instances with a suspended `await` (one entry per parked continuation): a spawned
+  program waiting on a promise is not idle. -/
+  waiting : Array Nat := #[]
+  /-- Spawned program instances that exit once idle, with the function that exits each. -/
+  exiters : Array (Nat × Val) := #[]
+  /-- Spawned program instances that die of an exception their macrotask threw (a Node process
+  exits on an uncaught exception), with the function that ends each. -/
+  crashers : Array (Nat × Val) := #[]
+  /-- Spawned program instances that have exited: what their code still schedules never runs (a
+  process that exited runs nothing more). -/
+  ended : Array Nat := #[]
+  /-- Spawned program instances that called `process.exit`: none of their code runs again, not
+  even the rest of the turn that called it (Node stops the process at once). -/
+  halted : Array Nat := #[]
   deriving Inhabited
 
 /-- Calls into untranslated code: name, `this`, arguments ↦ result. Supplied by the caller. -/
@@ -293,6 +350,33 @@ def Coro.resume : Coro → Except Val Val → JS Unit | .mk _ k => k
 
 def unsup {α} (why : String) : JS α := throw (.unsup why)
 
+/-- What unwinds a spawned instance that called `process.exit`: not a JavaScript throw, so its
+`catch` clauses pass it (its `finally` blocks still run: a gap), up to the step of the event loop
+that ran it, which ends there (`haltable`). -/
+def haltMark : String := "process.exit: the program stops here"
+
+/-- Whether `e` is the unwinding of `process.exit`. -/
+def isHalt : Abrupt → Bool
+  | .unsup why => why == haltMark
+  | _ => false
+
+/-- Unwind if instance `i` has halted (code of it about to run again). -/
+def checkHalted (i : Nat) : JS Unit := do
+  if i > 0 && (← get).halted.contains i then throw (.unsup haltMark)
+
+/-- Run a step of the event loop (a macrotask, a job, a spawned program's start). If it is
+unwound by `process.exit` (`haltMark`), it ends there: `otherwise` of the instance that halted,
+run in the instance the step started in. -/
+def haltable {α} (m : JS α) (otherwise : Nat → JS α) : JS α := do
+  let inst := (← get).inst
+  try m catch
+    | .unsup why =>
+      if why != haltMark then throw (.unsup why)
+      let halted := (← get).inst
+      modify fun h => { h with inst }
+      otherwise halted
+    | other => throw other
+
 def alloc (o : Obj) : JS Ref := do
   let h ← get
   set { h with tree := h.tree.push o }
@@ -313,6 +397,12 @@ def load (a : Ref) : JS Obj := do
 def store (a : Ref) (o : Obj) : JS Unit :=
   modify fun h => cond (Nat.blt a treeBase) { h with objs := h.objs.set! a o }
     { h with tree := ⟨h.tree.size, h.tree.tree.modify (a - treeBase) fun _ => o⟩ }
+
+/-- Update object `a` in place (`Array.modify` takes it out of the heap first, so a property
+array the update grows is not copied). -/
+def modifyObj (a : Ref) (f : Obj → Obj) : JS Unit :=
+  modify fun h => cond (Nat.blt a treeBase) { h with objs := h.objs.modify a f }
+    { h with tree := ⟨h.tree.size, h.tree.tree.modify (a - treeBase) f⟩ }
 
 /-! ## Cells: variables captured by closures -/
 
@@ -379,7 +469,47 @@ def toStr : Val → JS Str
   | .bool b => return Str.ofString (if b then "true" else "false")
   | .num f => match numToStr f with | .ok s => pure s | .error e => throw e
   | .str s => return s
-  | .ref _ => unsup "ToString of an object"
+  | .ref a => do
+    -- A regular expression reads as its literal (`/src/flags`).
+    let o ← load a
+    match o.kind with
+    | .regex src fl => return Str.ofString s!"/{src}/{fl}"
+    | .native "host:BigInt" #[.str d] => return d
+    -- An error: `Error.prototype.toString` over its own `name` and `message`.
+    | .error n =>
+      let own (k : String) : Option Val := (o.props.find? (·.1 == Str.ofString k)).map (·.2)
+      let name ← match own "name" with
+        | none => pure n
+        | some (.str s) => pure s
+        | some _ => unsup "ToString of an error with a name that is not a string"
+      let msg ← match own "message" with
+        | none => pure #[]
+        | some (.str s) => pure s
+        | some _ => unsup "ToString of an error with a message that is not a string"
+      if name.size == 0 then return msg
+      if msg.size == 0 then return name
+      return name ++ Str.ofString ": " ++ msg
+    -- An array of primitives: `Array.prototype.toString`, its elements joined with `,`
+    -- (`undefined` and `null` as empty), unless the array has its own `toString` or `join`.
+    | .array =>
+      if o.hidden.any (·.1 == Str.ofString "length") then unsup "ToString of an array with holes"
+      let mut out : Str := #[]
+      let mut first := true
+      for (k, v) in o.props do
+        if !k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then
+          if k == Str.ofString "toString" || k == Str.ofString "join" then
+            unsup "ToString of an array with its own toString or join"
+          continue
+        let s ← match v with
+          | .undef | .null => pure #[]
+          | .bool b => pure (Str.ofString (if b then "true" else "false"))
+          | .num f => match numToStr f with | .ok s => pure s | .error e => throw e
+          | .str s => pure s
+          | _ => unsup "ToString of an array of objects"
+        out := (if first then out else out ++ Str.ofString ",") ++ s
+        first := false
+      return out
+    | _ => unsup "ToString of an object"
   | .ext _ => unsup "ToString of an import"
 
 def isWs (u : UInt16) : Bool :=
@@ -392,7 +522,93 @@ def Str.trim (s : Str) : Str :=
   let l := s.toList.dropWhile isWs
   (l.reverse.dropWhile isWs).reverse.toArray
 
-/-- StringToNumber for decimal integers, `Infinity`, empty; other forms are outside the model. -/
+/-! ## StringToNumber (decimal, `0x`/`0o`/`0b`, `Infinity`; correctly rounded) -/
+
+def isDecDigit (c : Nat) : Bool := 48 ≤ c && c ≤ 57
+
+/-- Digit value in radix 36, or none. -/
+def digitVal (c : Nat) : Option Nat :=
+  if 48 ≤ c && c ≤ 57 then some (c - 48)
+  else if 97 ≤ c && c ≤ 122 then some (c - 87)
+  else if 65 ≤ c && c ≤ 90 then some (c - 55)
+  else none
+
+/-- StrWhiteSpaceChar: WhiteSpace and LineTerminator. -/
+def isStrWs (c : Nat) : Bool := isWs c.toUInt16
+
+/-- The longest `StrUnsignedDecimalLiteral` prefix of `cs` from `i`: `(value, end)`, or none. -/
+def decimalPrefix (cs : Array Nat) (i : Nat) : Option (Float × Nat) := Id.run do
+  let inf := "Infinity".toList.map (·.toNat)
+  if (cs.extract i (i + 8)).toList == inf then return some (1.0 / 0.0, i + 8)
+  let mut j := i
+  let mut s := 0
+  let mut nd := 0
+  let mut exp : Int := 0
+  for _ in [0:cs.size + 1] do
+    if h : j < cs.size then
+      if isDecDigit cs[j] then s := s * 10 + (cs[j] - 48); nd := nd + 1; j := j + 1 else break
+    else break
+  let mut nf := 0
+  if cs[j]? == some 46 then
+    let mut k := j + 1
+    for _ in [0:cs.size + 1] do
+      if h : k < cs.size then
+        if isDecDigit cs[k] then s := s * 10 + (cs[k] - 48); nf := nf + 1; k := k + 1 else break
+      else break
+    if nd + nf > 0 then j := k; exp := -(nf : Int)
+  if nd + nf == 0 then return none
+  if cs[j]? == some 101 || cs[j]? == some 69 then
+    let mut k := j + 1
+    let mut neg := false
+    if cs[k]? == some 43 then k := k + 1
+    else if cs[k]? == some 45 then neg := true; k := k + 1
+    let st := k
+    let mut ev := 0
+    for _ in [0:cs.size + 1] do
+      if h : k < cs.size then
+        if isDecDigit cs[k] then ev := min (ev * 10 + (cs[k] - 48)) 100000000; k := k + 1 else break
+      else break
+    if k > st then
+      j := k
+      exp := exp + (if neg then -(ev : Int) else ev)
+  return some (Node.decToFloat s exp, j)
+
+def strCodes (s : Str) : Array Nat := s.map (·.toNat)
+
+/-- Integer digits in a power-of-two or decimal radix, exactly rounded. -/
+def exactInt (ds : Array Nat) (radix : Nat) : Float :=
+  let v := ds.foldl (fun a d => a * radix + d) 0
+  Node.ratToFloat v 1
+
+/-- StringToNumber (ECMA-262 7.1.4.1.1): decimal, `0x`/`0o`/`0b`, `Infinity`, empty. -/
+def stringToNumber (s : Str) : Float := Id.run do
+  let cs := strCodes s
+  let mut a := 0
+  let mut b := cs.size
+  for _ in [0:cs.size + 1] do
+    if !(a < b && isStrWs cs[a]!) then break
+    a := a + 1
+  for _ in [0:cs.size + 1] do
+    if !(b > a && isStrWs cs[b - 1]!) then break
+    b := b - 1
+  let t := cs.extract a b
+  if t.isEmpty then return 0
+  if t.size > 2 && t[0]! == 48 then
+    let rdx := match t[1]! with | 120 | 88 => 16 | 111 | 79 => 8 | 98 | 66 => 2 | _ => 0
+    if rdx != 0 then
+      let ds := (t.extract 2 t.size).filterMap fun c => (digitVal c).filter (· < rdx)
+      if ds.size != t.size - 2 then return 0.0 / 0.0
+      return exactInt ds rdx
+  let mut i := 0
+  let mut neg := false
+  if t[0]! == 43 then i := 1
+  else if t[0]! == 45 then neg := true; i := 1
+  match decimalPrefix t i with
+  | some (v, e) => if e == t.size then return (if neg then -v else v) else return 0.0 / 0.0
+  | none => return 0.0 / 0.0
+
+/-- StringToNumber. Decimal integers of up to 15 digits take a structural path (theorems over
+translated code reduce it in the kernel); the rest are parsed by `stringToNumber`. -/
 def strToNum (s : Str) : Except Abrupt Float :=
   let t := (Str.trim s).toList.map (·.toNat)
   if t.isEmpty then .ok 0 else
@@ -401,9 +617,7 @@ def strToNum (s : Str) : Except Abrupt Float :=
   if !body.isEmpty && body.all (fun c => 48 ≤ c && c ≤ 57) && body.length ≤ 15 then
     let v := (body.foldl (fun a c => a * 10 + (c - 48)) 0).toFloat
     .ok (if neg then -v else v)
-  else if body.all (fun c => (48 ≤ c && c ≤ 57) || c == 46 || c == 101 || c == 69 || c == 120 || c == 88 || c == 111 || c == 98) && !body.isEmpty then
-    .error (.unsup "StringToNumber of a non-integer literal")
-  else .ok (0.0 / 0.0)
+  else .ok (stringToNumber s)
 
 def toNum : Val → JS Float
   | .undef => return 0.0 / 0.0
@@ -473,9 +687,36 @@ def looseEq (a b : Val) : JS Bool :=
 
 def isPrimStr : Val → Bool | .str _ => true | _ => false
 
+/-! ### BigInt: exact integers, held as their decimal digits -/
+
+/-- A bigint's value; `none` for anything else. -/
+def bigOf? (v : Val) : JS (Option Int) := do
+  match v with
+  | .ref a =>
+    match (← load a).kind with
+    | .native "host:BigInt" #[.str d] => return d.toString.toInt?
+    | _ => return none
+  | _ => return none
+
+def newBig (i : Int) : JS Val :=
+  return .ref (← alloc { kind := .native "host:BigInt" #[.str (Str.ofString (toString i))], props := #[] })
+
+/-- A binary operator on two bigints (`some`); `none` when neither operand is a bigint. A
+bigint with another type (a TypeError in JavaScript) is outside the model. -/
+def bigOp (op : Int → Int → JS Int) (a b : Val) : JS (Option Val) := do
+  match a, b with
+  | .ref _, _ | _, .ref _ =>
+    match ← bigOf? a, ← bigOf? b with
+    | some x, some y => return some (← newBig (← op x y))
+    | some _, none | none, some _ => unsup "BigInt mixed with another type"
+    | none, none => return none
+  | _, _ => return none
+
 def add (a b : Val) : JS Val := do
   match a, b with
-  | .ref _, _ | _, .ref _ => unsup "+ on an object"
+  | .ref _, _ | _, .ref _ =>
+    if let some r ← bigOp (fun x y => pure (x + y)) a b then return r
+    unsup "+ on an object"
   | _, _ =>
   if isPrimStr a || isPrimStr b then return .str ((← toStr a) ++ (← toStr b))
   else return .num ((← toNum a) + (← toNum b))
@@ -499,6 +740,10 @@ def lexLt (a b : Str) : Bool := Id.run do
 def lessThan (a b : Val) : JS (Option Bool) := do
   match a, b with
   | .str x, .str y => return some (lexLt x y)
+  | .ref _, .ref _ =>
+    match ← bigOf? a, ← bigOf? b with
+    | some x, some y => return some (x < y)
+    | _, _ => unsup "comparison of objects"
   | _, _ =>
     let x ← toNum a; let y ← toNum b
     if x.isNaN || y.isNaN then return none else return some (x < y)
@@ -536,6 +781,35 @@ def arrayElems (o : Obj) : Array Val := o.props.filterMap fun (k, v) =>
 
 def strLen (s : Str) : Val := .num s.size.toFloat
 
+/-- Members of `String.prototype` (read as values they are outside the model). -/
+def stringProtoNames : List String :=
+  ["length", "at", "charAt", "charCodeAt", "codePointAt", "concat", "endsWith", "includes", "indexOf",
+   "lastIndexOf", "localeCompare", "match", "matchAll", "normalize", "padEnd", "padStart", "repeat",
+   "replace", "replaceAll", "search", "slice", "split", "startsWith", "substring", "substr",
+   "toLocaleLowerCase", "toLocaleUpperCase", "toLowerCase", "toUpperCase", "toWellFormed",
+   "isWellFormed", "trim", "trimStart", "trimEnd", "trimLeft", "trimRight", "anchor", "big", "blink",
+   "bold", "fixed", "fontcolor", "fontsize", "italics", "link", "small", "strike", "sub", "sup"]
+
+/-- Members of `Number.prototype` and `Boolean.prototype`. -/
+def numberProtoNames : List String :=
+  ["toExponential", "toFixed", "toPrecision"]
+
+/-- `Array.prototype` methods that may be read off an array as values (`[].slice.call(x)`). -/
+def arrayMethodNames : List String :=
+  ["slice", "map", "filter", "forEach", "join", "indexOf", "includes", "concat", "some", "every",
+   "reduce", "find", "findIndex", "push", "pop", "shift", "unshift", "splice", "reverse", "sort"]
+
+/-- Methods of `Set.prototype` and `Map.prototype` (`size` is an accessor, read elsewhere). -/
+def setMapMethodNames : List String :=
+  ["has", "get", "set", "add", "delete", "clear", "forEach", "keys", "values", "entries"]
+
+/-- Every member of `Array.prototype` (those not in `arrayMethodNames` are outside the model as values). -/
+def arrayProtoNames : List String :=
+  ["at", "concat", "copyWithin", "entries", "every", "fill", "filter", "find", "findIndex", "findLast",
+   "findLastIndex", "flat", "flatMap", "forEach", "includes", "indexOf", "join", "keys", "lastIndexOf",
+   "map", "pop", "push", "reduce", "reduceRight", "reverse", "shift", "slice", "some", "sort", "splice",
+   "toReversed", "toSorted", "toSpliced", "unshift", "values", "with"]
+
 /-- Members of `Function.prototype`, which the library does not implement. -/
 def fnProtoNames : List String := ["call", "apply", "bind", "name", "length", "toString", "caller", "arguments"]
 
@@ -557,14 +831,42 @@ def lookupSlot (a : Ref) (k : Key) : JS (Option Slot) := do
     | none => return none
   return none
 
+/-- Throw a `TypeError` with this message (as `typeError`, which comes later). -/
+def throwTypeError {α} (msg : String) : JS α := do
+  let o : Obj := { kind := .error (Str.ofString "TypeError"),
+                   props := #[(Str.ofString "message", .str (Str.ofString msg))] }
+  throw (.throw (.ref (← alloc o)))
+
+/-- Whether the object along the chain from `p` that owns `k` holds it read-only. -/
+def inheritedReadOnly (p : Option Ref) (k : Key) : JS Bool := do
+  let mut cur := p
+  for _ in [0:(← get).count + 1] do
+    match cur with
+    | none => return false
+    | some a =>
+      let o ← load a
+      if (ownSlot o k).isSome then return o.readOnly.contains k
+      cur := o.proto
+  return false
+
+/-- The name of an error's opaque `stack` value (`.ext`, then the error's reference): equal to
+itself, a string to `typeof`, anything else outside. -/
+def opaqueStackPrefix : String := "opaque:stack#"
+
 /-- `[[Get]]` with the getter call supplied (`getProp` has none; `getPropD` calls it). -/
 def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS Val := do
   match v with
   | .str s =>
     if k == Str.ofString "length" then return strLen s
-    match strToNum k with
-    | .ok f => if f.floorK == f && f ≥ 0 && f < s.size.toFloat then return .str #[s[f.toUInt64.toNat]!] else unsup "string property"
-    | .error _ => unsup s!"string property {k.toString}"
+    if let .ok f := strToNum k then
+      if f.floorK == f && f ≥ 0 && f < s.size.toFloat && numToStrS f == k then return .str #[s[f.toUInt64.toNat]!]
+    -- `String.prototype`'s members as values are not modelled; any other name is absent.
+    if stringProtoNames.contains k.toString || protoNames.contains k.toString then unsup s!"string property {k.toString}"
+    if k == Str.ofString "@@Symbol.iterator" then unsup "a string's [Symbol.iterator]"
+    return .undef
+  | .num _ | .bool _ =>
+    if numberProtoNames.contains k.toString || protoNames.contains k.toString then unsup s!"property {k.toString} of a primitive"
+    return .undef
   | .ref a =>
     match ← lookupSlot a k with
     | some (.data x) => return x
@@ -576,18 +878,36 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
         | .array => return .num (arrayElems o).size.toFloat
         | _ => pure ()
       if protoNames.contains k.toString then unsup s!"prototype property {k.toString}"
+      -- A built-in iterable's `[Symbol.iterator]` method is not modelled as a value.
+      if k == Str.ofString "@@Symbol.iterator" then
+        match o.kind with
+        | .array | .set _ | .map _ | .native .. => unsup "a built-in [Symbol.iterator]"
+        | _ => pure ()
       match o.kind with
       | .plain => return .undef
-      | .array => if k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then return .undef else unsup s!"array property {k.toString}"
+      | .array =>
+        if k.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then return .undef
+        -- `[].slice` read as a value: the prototype method, called later with its own `this`.
+        else if arrayMethodNames.contains k.toString then return .ext ("global:Array.prototype." ++ k.toString)
+        -- A canonical numeric key that is not an index (`xs[-1]`, `xs[1.5]`): no such property.
+        else if (match strToNum k with | .ok f => numToStrS f == k | .error _ => false) then return .undef
+        else if arrayProtoNames.contains k.toString then unsup s!"array property {k.toString}"
+        -- Not a member of `Array.prototype` (`xs.then`): absent.
+        else return .undef
       | .error n =>
         if k == Str.ofString "message" then return .str #[]
         else if k == Str.ofString "name" then return .str n
-        -- `stack` and `Error.prototype`'s methods are not modelled; any other missing
-        -- property (`code`, `cause`) is absent.
-        else if ["stack", "toString", "constructor"].contains k.toString then unsup s!"error property {k.toString}"
+        -- V8's `stack`: a string whose text is not modelled, so an opaque value equal to this
+        -- error's stack only (`opaqueStackPrefix`); its text read any way is outside the model.
+        else if k == Str.ofString "stack" then return .ext s!"{opaqueStackPrefix}{a}"
+        -- `Error.prototype`'s methods are not modelled; any other missing property (`code`,
+        -- `cause`) is absent.
+        else if ["toString", "constructor"].contains k.toString then unsup s!"error property {k.toString}"
         else return .undef
       | .native n _ =>
         if n.startsWith "host:" then unsup s!"property {k.toString} of a platform object"
+        -- An iterator is not a function: it has no `length` or `name`.
+        else if n == "iter" || n == "iterResult" || n == "iterDone" || n == "forAwaitSync" then return .undef
         else if fnProtoNames.contains k.toString || k == Str.ofString "prototype" then unsup s!"function property {k.toString}"
         else return .undef
       | .closure .. =>
@@ -598,10 +918,24 @@ def getPropWith (callGetter : Val → Val → JS Val) (v : Val) (k : Key) : JS V
         match parent with
         | .ext n => return .ext (n ++ "." ++ k.toString)
         | _ => return .undef
+      | .promise .. =>
+        if ["then", "catch", "finally"].contains k.toString then return .ext ("global:Promise.prototype." ++ k.toString)
+        else if protoNames.contains k.toString then unsup s!"property {k.toString} of a promise"
+        else return .undef
+      -- A method read as a value (`typeof set.has`): the prototype's function.
+      | .set .. =>
+        if setMapMethodNames.contains k.toString then return .ext ("global:Set.prototype." ++ k.toString)
+        else if protoNames.contains k.toString then unsup s!"property {k.toString} of a set"
+        else return .undef
+      | .map .. =>
+        if setMapMethodNames.contains k.toString then return .ext ("global:Map.prototype." ++ k.toString)
+        else if protoNames.contains k.toString then unsup s!"property {k.toString} of a map"
+        else return .undef
       | _ => unsup s!"property {k.toString} of a built-in object"
   | .undef | .null => throw (.throw (.str (Str.ofString "TypeError")))
-  | .ext n => return .ext (n ++ "." ++ k.toString)
-  | _ => unsup s!"property {k.toString} of a primitive"
+  | .ext n =>
+    if n.startsWith opaqueStackPrefix then unsup s!"property {k.toString} of an error's stack"
+    return .ext (n ++ "." ++ k.toString)
 
 def getProp (v : Val) (k : Key) : JS Val := getPropWith (fun _ _ => unsup "a getter called without dispatch") v k
 
@@ -615,8 +949,9 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
     let o ← load a
     if o.kind.isHost then unsup s!"writing {k.toString} of a platform object"
     if hasHoles o then unsup "writing into an array with holes"
+    if o.readOnly.contains k then throwTypeError s!"Cannot assign to read only property '{k.toString}' of object"
     match o.props.findIdx? (·.1 == k) with
-    | some i => store a { o with props := o.props.set! i (k, x) }
+    | some i => modifyObj a fun o => { o with props := o.props.set! i (k, x) }
     | none =>
     match o.hidden.findIdx? (·.1 == k) with
     | some i =>
@@ -629,15 +964,56 @@ def putPropWith (callSetter : Val → Val → Val → JS Unit) (v : Val) (k : Ke
         | none => pure none
       match inherited with
       | some (.accessor _ s) => if s matches .undef then throw (.throw (.str (Str.ofString "TypeError"))) else callSetter s v x
+      | some (.data _) =>
+        if ← inheritedReadOnly o.proto k then
+          throwTypeError s!"Cannot assign to read only property '{k.toString}' of object"
+        if k.toString == "__proto__" then unsup "setting __proto__"
+        modifyObj a fun o => { o with props := o.props.push (k, x) }
       | _ =>
-        if protoNames.contains k.toString then unsup "setting a prototype name"
-        store a { o with props := o.props.push (k, x) }
+        if k.toString == "__proto__" then unsup "setting __proto__"
+        modifyObj a fun o => { o with props := o.props.push (k, x) }
   | .undef | .null => throw (.throw (.str (Str.ofString "TypeError")))
+  -- `Set.prototype.add = f` (a test's mock): calls of `set.add` call `f` until the built-in is
+  -- put back.
+  | .ext n =>
+    if (n == "global:Set.prototype" || n == "global:Map.prototype") && setMapMethodNames.contains k.toString then
+      let name := (n.drop 7).toString ++ "." ++ k.toString
+      modify fun h =>
+        let gs := h.globals.filter (·.1 != name)
+        { h with globals := if (match x with | .ext e => e == "global:" ++ name | _ => false) then gs else gs.push (name, x) }
+    -- `globalThis.fetch = f` (a test's mock): the global `fetch` is `f` from now on; `undefined`
+    -- removes the definition (the platform's own global, if any, is read again)
+    else if n == "global:globalThis" || n == "global:global" then
+      let name := k.toString
+      modify fun h =>
+        let gs := h.globals.filter (·.1 != name)
+        { h with globals := if x matches .undef then gs else gs.push (name, x) }
+    else unsup "setting a property of a primitive"
   | _ => unsup "setting a property of a primitive"
 
 def putProp (v : Val) (k : Key) (x : Val) : JS Unit := putPropWith (fun _ _ _ => unsup "a setter called without dispatch") v k x
 
-def putV (v k x : Val) : JS Unit := do putProp v (← toKey k) x
+/-- `k: x` in an object literal (CreateDataProperty): over an own accessor of the same name (an
+earlier `get k()`), a data property in its place. -/
+def putV (v k x : Val) : JS Unit := do
+  let key ← toKey k
+  if let .ref a := v then
+    let o ← load a
+    if let some i := o.hidden.findIdx? (·.1 == key) then
+      -- in the accessor's place: after the accessors before it at the same position
+      let p := match o.enumAt.findIdx? (·.1 == key) with
+        | some j => some (j, o.enumAt[j]!.2)
+        | none => none
+      let hidden := o.hidden.eraseIdxIfInBounds i
+      match p with
+      | some (j, pos) =>
+        let enumAt := (o.enumAt.mapIdx fun j' (k', q) =>
+          (k', if q > pos || (q == pos && j' > j) then q + 1 else q)).eraseIdxIfInBounds j
+        store a { o with hidden, enumAt, enumAccessors := !enumAt.isEmpty,
+                         props := o.props.insertIdxIfInBounds pos (key, x) }
+      | none => store a { o with hidden, props := o.props.push (key, x) }
+      return
+  putProp v key x
 
 /-! ## Errors and throw -/
 
@@ -646,6 +1022,25 @@ def newError (name : String) (msg : Val) : JS Val := do
   return .ref (← alloc { kind := .error (Str.ofString name), props := #[(Str.ofString "message", .str m)] })
 
 def throwVal {α} (v : Val) : JS α := throw (.throw v)
+
+/-- Nested calls the model runs before Node's stack overflow. Node's limit depends on its frames'
+sizes: at its default stack it overflows after about 6,000 to 10,350 nested calls, so beyond
+10,400 every program has overflowed it, and the model throws the same `RangeError` there. A
+program that overflows Node's stack at a smaller depth is not modelled. -/
+def maxCallDepth : Nat := 10400
+
+/-- A translated call, one level deeper. -/
+def withCallDepth (m : JS Val) : JS Val := do
+  let d := (← get).depth
+  if d ≥ maxCallDepth then
+    throwVal (← newError "RangeError" (.str (Str.ofString "Maximum call stack size exceeded")))
+  modify fun h => { h with depth := d + 1 }
+  tryCatch (do
+    let r ← m
+    modify fun h => { h with depth := d }
+    pure r) fun e => do
+    modify fun h => { h with depth := d }
+    throw e
 
 /-! ## Promises: state, reactions, the job queue (ECMA-262 §27.2) -/
 

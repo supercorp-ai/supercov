@@ -1,4 +1,4 @@
-import JsLean.Core
+import JsLean.AsyncGen
 /-!
 # Built-in methods and calls
 
@@ -106,12 +106,46 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
     match a0 with
     | .ref a => do
       let o ← load a
-      if o.enumAccessors then unsup s!"{name} of an object with an accessor"
+      if o.enumAccessors then
+        if name != "Object.keys" then unsup s!"{name} of an object with an accessor"
+        if o.props.any (isIndexKey ·.1) || o.enumAt.any (isIndexKey ·.1) then
+          unsup "Object.keys of an object with an accessor and index keys"
+        return ← newArray (o.enumKeys.map (.str ·.1))
       match name with
       | "Object.keys" => newArray (o.props.map (.str ·.1))
       | "Object.values" => newArray (o.props.map (·.2))
       | _ => do newArray (← o.props.mapM fun (k, v) => newArray #[.str k, v])
+    | .undef | .null => typeError "Cannot convert undefined or null to object"
+    -- A string's own enumerable keys are its indices; a number's or boolean's are none.
+    | .str s =>
+      let ks := (List.range s.size).toArray.map fun i => Str.ofString (toString i)
+      match name with
+      | "Object.keys" => newArray (ks.map .str)
+      | "Object.values" => newArray (s.map fun u => .str #[u])
+      | _ => do newArray (← (ks.zip s).mapM fun (k, u) => newArray #[.str k, .str #[u]])
+    | .num _ | .bool _ => newArray #[]
     | _ => unsup s!"{name} of a primitive"
+  -- Own string keys, enumerable or not. Exact where their one order is known: only enumerable
+  -- ones (accessors in their places), only non-enumerable ones, or an array's indices.
+  | "Object.getOwnPropertyNames" => some do
+    match a0 with
+    | .ref a => do
+      let o ← load a
+      let names (ks : Array Key) : JS Val := newArray ((ks.filter (!·.toString.startsWith "@@")).map .str)
+      match o.kind with
+      | .plain =>
+        let nonEnum := o.hidden.filter fun (k, _) => !o.enumAt.any (·.1 == k)
+        if o.props.any (isIndexKey ·.1) || o.enumAt.any (isIndexKey ·.1) then
+          unsup "Object.getOwnPropertyNames of an object with index keys"
+        if nonEnum.isEmpty then names (o.enumKeys.map (·.1))
+        else if o.props.isEmpty && o.enumAt.isEmpty then names (o.hidden.map (·.1))
+        else unsup "Object.getOwnPropertyNames of an object with enumerable and non-enumerable properties"
+      | .array =>
+        if hasHoles o || !o.hidden.isEmpty || o.props.any (!isIndexKey ·.1) then unsup "Object.getOwnPropertyNames of an array with holes or extra properties"
+        names (o.props.map (·.1) |>.push (Str.ofString "length"))
+      | _ => unsup "Object.getOwnPropertyNames of a built-in object"
+    | .undef | .null => typeError "Cannot convert undefined or null to object"
+    | _ => unsup "Object.getOwnPropertyNames of a primitive"
   | "Array.isArray" => some do
     match a0 with
     | .ref a => return .bool ((← load a).kind matches .array)
@@ -149,6 +183,12 @@ def pureGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
   | "Number.isInteger" => some do match a0 with | .num f => return .bool (!f.isInf && !f.isNaN && f.floorK == f) | _ => return .bool false
   | "Number.isFinite" => some do match a0 with | .num f => return .bool (!f.isInf && !f.isNaN) | _ => return .bool false
   | "Number.isNaN" => some do match a0 with | .num f => return .bool f.isNaN | _ => return .bool false
+  | "isNaN" => some do return .bool (← toNum a0).isNaN
+  | "isFinite" => some do let f ← toNum a0; return .bool (!f.isNaN && !f.isInf)
+  | "Number.isSafeInteger" => some do
+    match a0 with
+    | .num f => return .bool (!f.isInf && !f.isNaN && f.floor == f && f.abs ≤ 9007199254740991.0)
+    | _ => return .bool false
   | _ => none
 
 /-! ## Calling -/
@@ -248,7 +288,13 @@ def callNative (name : String) (data args : Array Val) : JS Val := do
   | "nsGet", #[cell] => cellGet cell
   | "valueThunk", #[v] => return v
   | "iterResult", _ => newObject #[(Str.ofString "value", x), (Str.ofString "done", .bool false)]
+  | "iterDone", _ => newObject #[(Str.ofString "value", .undef), (Str.ofString "done", .bool true)]
   | "thrower", #[v] => throwVal v
+  | "agenNext", #[s] => agenRequest s 0 x
+  | "agenThrow", #[s] => agenRequest s 1 x
+  | "agenReturn", #[s] => agenRequest s 2 x
+  | "agenReturned", #[s] => do agenComplete s (.ok x); return .undef
+  | "agenReturnRejected", #[s] => do agenComplete s (.error x); return .undef
   | _, _ => unsup s!"built-in function {name}"
 
 /-- `Object.fromEntries(iterable)`: each entry's `[0]` (as a key) and `[1]`, in order; a repeated
@@ -365,11 +411,34 @@ def promiseGlobal? (name : String) (args : Array Val) : Option (JS Val) :=
   | "Promise.race" => some (combinator none)
   | _ => none
 
+/-- An exception nothing caught, thrown by a task of program instance `i`: the instance's crash,
+if it has one (a spawned child dies of it), else the program's `uncaughtException`. -/
+def routeUncaught (d : Dispatch) (i : Nat) (e : Val) : JS Unit := do
+  let hp : Heap ← get
+  match (if i == 0 then none else hp.crashers.find? (·.1 == i)) with
+  | some (_, fn) =>
+    try discard (callVal0 d fn .undef #[e]) catch
+      | .throw e2 => modify fun (h : Heap) => { h with uncaught := h.uncaught.push e2 }
+      | other => throw other
+  | none => modify fun (h : Heap) => { h with uncaught := h.uncaught.push e }
+where discard {β} (m : JS β) : JS Unit := do let _ ← m
+
 /-- Call any callable value. -/
 def callVal (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
   match f with
   | .ref a =>
     match (← load a).kind with
+    -- A `queueMicrotask` callback, run in the instance that queued it: what it throws is
+    -- uncaught there.
+    | .native "instTask" #[fn, .num i] =>
+      let i := i.toUInt64.toNat
+      let outer := (← get).inst
+      modify fun h => { h with inst := i }
+      try discard (callVal0 d fn .undef #[]) catch
+        | .throw e => modify (fun h => { h with inst := outer }) *> routeUncaught d i e
+        | other => throw other
+      modify fun h => { h with inst := outer }
+      return .undef
     | .native "thenFinally" #[onFinally] => finallyStep d onFinally (arg args 0) false
     | .native "catchFinally" #[onFinally] => finallyStep d onFinally (arg args 0) true
     -- `Function.prototype.bind`'s result: target, `this`, bound arguments.
@@ -384,6 +453,15 @@ def callVal (d : Dispatch) (f this : Val) (args : Array Val) : JS Val := do
 def newClosure (fid : Nat) (captured : Array Val) : JS Val :=
   return .ref (← alloc { kind := .closure fid captured, props := #[] })
 
+/-- An ordinary `function` (not arrow, method, async or generator): a closure with its own
+non-enumerable `prototype`, a fresh object whose non-enumerable `constructor` is the function.
+`new` constructs only a closure that has one. -/
+def newFunction (fid : Nat) (captured : Array Val) : JS Val := do
+  let f ← alloc { kind := .closure fid captured, props := #[] }
+  let p ← alloc { kind := .plain, props := #[], hidden := #[(Str.ofString "constructor", .data (.ref f))] }
+  store f { (← load f) with hidden := #[(Str.ofString "prototype", .data (.ref p))] }
+  return .ref f
+
 /-- `new Promise(executor)`. -/
 def newPromiseWith (d : Dispatch) (executor : Val) : JS Val := do
   if !(← isCallable executor) then typeError "Promise resolver is not a function"
@@ -396,7 +474,30 @@ def newPromiseWith (d : Dispatch) (executor : Val) : JS Val := do
 
 /-! ## Properties through getters and setters -/
 
-def getPropD (d : Dispatch) (v : Val) (k : Key) : JS Val :=
+/-- The reserved id a linked program's dispatch answers with a function's `length` (the
+function's id is the first argument). -/
+def arityFid : Nat := 1152921504606846977
+
+/-- The reserved id a linked program's dispatch answers with a function's `name`. -/
+def nameFid : Nat := 1152921504606846978
+
+def fidArg (args : Array Val) : Nat :=
+  match args[0]? with
+  | some (Val.num f) => f.toUInt64.toNat
+  | _ => 0
+
+def getPropD (d : Dispatch) (v : Val) (k : Key) : JS Val := do
+  if k == Str.ofString "length" then
+    if let .ref a := v then
+      if let .closure fid _ := (← load a).kind then
+        return ← d arityFid .undef #[] #[.num (Float.ofNat fid)]
+  if k == Str.ofString "name" then
+    if let .ref a := v then
+      let o ← load a
+      if let .closure fid _ := o.kind then
+        -- An own `name` (set by `Object.defineProperty`) first.
+        if o.props.all (·.1 != k) && o.hidden.all (·.1 != k) then
+          return ← d nameFid .undef #[] #[.num (Float.ofNat fid)]
   getPropWith (fun g recv => callVal d g recv #[]) v k
 
 def getVD (d : Dispatch) (v k : Val) : JS Val := do getPropD d v (← toKey k)
@@ -443,6 +544,14 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
     let st := clampIdx (← if a0 matches .undef then pure 0 else toNum a0) s.size
     let en ← if a1 matches .undef then pure (s.size) else do pure (clampIdx (← toNum a1) s.size)
     return .str (s.extract st en)
+  -- Annex B `substr(start, length)`: a negative start counts from the end.
+  | "substr" =>
+    let st := clampIdx (← if a0 matches .undef then pure 0 else toNum a0) s.size
+    let room := s.size - st
+    let len ← if a1 matches .undef then pure room else do
+      let l ← toNum a1
+      pure (if l.isNaN || l ≤ 0 then 0 else if l ≥ room.toFloat then room else l.floorK.toUInt64.toNat)
+    return .str (s.extract st (st + len))
   | "substring" =>
     let f := fun (v : Val) => do let x ← toNum v; return (if x.isNaN || x < 0 then 0 else (min x s.size.toFloat).floorK.toUInt64.toNat)
     let st ← f a0
@@ -473,8 +582,8 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
     let e ← if a1 matches .undef then pure (s.size) else do pure (clampIdx (← toNum a1) s.size)
     return .bool (t.size ≤ e && s.extract (e - t.size) e == t)
   | "trim" => return .str s.trim
-  | "trimStart" => return .str (s.toList.dropWhile isWs).toArray
-  | "trimEnd" => return .str ((s.toList.reverse.dropWhile isWs).reverse).toArray
+  | "trimStart" | "trimLeft" => return .str (s.toList.dropWhile isWs).toArray
+  | "trimEnd" | "trimRight" => return .str ((s.toList.reverse.dropWhile isWs).reverse).toArray
   | "toLowerCase" => return .str (← asciiMap s fun n => if 65 ≤ n && n ≤ 90 then n + 32 else n)
   | "toUpperCase" => return .str (← asciiMap s fun n => if 97 ≤ n && n ≤ 122 then n - 32 else n)
   | "split" =>
@@ -491,6 +600,18 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
     let i ← toNum a0
     let i := if i.isNaN then 0 else i.floorK
     return .num (if 0 ≤ i && i < s.size.toFloat then s[i.toUInt64.toNat]!.toNat.toFloat else 0.0 / 0.0)
+  -- The code point at a UTF-16 index: a surrogate pair read as one; `undefined` out of range.
+  | "codePointAt" =>
+    let x ← toNum a0
+    let i := if x.isNaN then 0 else if x < 0 then -((-x).floorK) else x.floorK
+    if i < 0 || i ≥ s.size.toFloat then return .undef
+    let k := i.toUInt64.toNat
+    let hi := s[k]!.toNat
+    if 0xD800 ≤ hi && hi ≤ 0xDBFF && k + 1 < s.size then
+      let lo := s[k + 1]!.toNat
+      if 0xDC00 ≤ lo && lo ≤ 0xDFFF then
+        return .num ((hi - 0xD800) * 0x400 + (lo - 0xDC00) + 0x10000).toFloat
+    return .num hi.toFloat
   | "repeat" =>
     let n ← toNum a0
     if n < 0 || n.isInf then typeError "RangeError" else
@@ -529,6 +650,17 @@ def strMethod (s : Str) (m : String) (args : Array Val) : JS Val := do
 
 def setElems (a : Ref) (o : Obj) (xs : Array Val) : JS Unit :=
   store a { o with props := xs.mapIdx fun i v => (keyOfNat i, v) }
+
+/-- `push` onto an array holding only its elements (its last key is its last index): appended in
+place, without rebuilding the element list. `none`: not such an array. The object is loaded
+here, not passed in, so no caller keeps it shared while it grows. -/
+def arrayPush? (a : Ref) (args : Array Val) : JS (Option Val) := do
+  let o ← load a
+  let n := o.props.size
+  let ok := o.kind matches .array && (n == 0 || o.props[n - 1]!.1 == keyOfNat (n - 1))
+  if !ok then return none
+  modifyObj a fun o => { o with props := args.foldl (fun ps v => ps.push (keyOfNat ps.size, v)) o.props }
+  return some (.num (n + args.size).toFloat)
 
 def arrMethod (d : Dispatch) (a : Ref) (o : Obj) (m : String) (args : Array Val) : JS Val := do
   let xs := arrayElems o
@@ -725,6 +857,55 @@ def setMethod (a : Ref) (o : Obj) (es : Array Val) (m : String) (args : Array Va
   | "entries" => do newIter (← es.mapM fun k => newArray #[k, k])
   | _ => unsup s!"Set.prototype.{m}"
 
+/-- `map.forEach(f, thisArg)` and `set.forEach(f, thisArg)`: `f(value, key, collection)` for each
+entry, the live entries in insertion order, as the spec's walk over a list with holes: an entry
+deleted before its turn is skipped, one added by `f` is visited, a key deleted and added again
+is a new entry at the end. The walk's place is the keys visited so far: the next entry is the
+first one not visited, where a visited key found after a later-visited one was added again. -/
+def mapSetForEach (d : Dispatch) (a : Ref) (args : Array Val) : JS Val := do
+  let f := arg args 0
+  unless ← isCallable f do unsup "Map/Set forEach of a value that is not a function"
+  let entries : JS (Array (Val × Val)) := do
+    match (← load a).kind with
+    | .map es => return es
+    | .set es => return es.map fun k => (k, k)
+    | _ => return #[]
+  let mut seen : Array Val := #[]
+  -- (A walk is bounded: each step visits one entry, and entries are added only by `f`.)
+  for _ in [0:1000000] do
+    let es ← entries
+    let mut next : Option (Val × Val) := none
+    let mut last : Nat := 0
+    for (k, v) in es do
+      let mut at_ : Option Nat := none
+      -- its latest visit
+      for j in [0:seen.size] do
+        if ← strictEq k seen[j]! then at_ := some j
+      match at_ with
+      | some j =>
+        if j + 1 ≥ last then last := j + 1
+        else
+          next := some (k, v)
+          break
+      | none =>
+        next := some (k, v)
+        break
+    match next with
+    | some (k, v) =>
+      seen := seen.push k
+      discard (callVal d f (arg args 1) #[v, k, .ref a])
+    | none => return .undef
+  unsup "Map/Set forEach past the loop bound"
+
+/-- The built-in `Set.prototype` / `Map.prototype` method `m` on the collection at `a`. -/
+def setMapBuiltin (d : Dispatch) (a : Ref) (m : String) (args : Array Val) : JS Val := do
+  let o ← load a
+  if m == "forEach" && !isWeak o then return ← mapSetForEach d a args
+  match o.kind with
+  | .map es => mapMethod a o es m args
+  | .set es => setMethod a o es m args
+  | _ => unsup s!"{m} of a value that is not a Map or Set"
+
 /-- `recv.m(...args)` for everything except regular expressions (see `JsLean.Methods`). -/
 def callMethodBase (d : Dispatch) (recv : Val) (m : String) (args : Array Val) : JS Val := do
   match recv with
@@ -739,8 +920,13 @@ def callMethodBase (d : Dispatch) (recv : Val) (m : String) (args : Array Val) :
       let o ← load a
       match o.kind with
       | .array => arrMethod d a o m args
-      | .map es => mapMethod a o es m args
-      | .set es => setMethod a o es m args
+      | .map _ | .set _ =>
+        -- A method the program replaced on `Set.prototype` / `Map.prototype` (a test's mock).
+        let proto := if o.kind matches .set _ then "Set.prototype." else "Map.prototype."
+        let gs := (← get).globals
+        match (if isWeak o then none else gs.find? (·.1 == proto ++ m)) with
+        | some (_, f) => callVal d f recv args
+        | none => setMapBuiltin d a m args
       | .promise .. =>
         match m with
         | "then" => promiseThen a (arg args 0) (arg args 1)
@@ -767,7 +953,9 @@ def callMethodBase (d : Dispatch) (recv : Val) (m : String) (args : Array Val) :
           return .ref (← alloc { kind := .native "bound" (#[recv, arg args 0] ++ args.extract 1 args.size), props := #[] })
         | _ => unsup s!"Function.prototype.{m}"
       | _ => if protoNames.contains m then unsup s!"Object.prototype.{m}" else typeError s!"{m} is not a function"
-  | .ext n => callVal d (.ext (n ++ "." ++ m)) recv args
+  | .ext n =>
+    if n.startsWith opaqueStackPrefix then unsup s!"method {m} of an error's stack"
+    callVal d (.ext (n ++ "." ++ m)) recv args
   | .undef | .null => typeError s!"cannot read {m}"
   | _ => unsup s!"method {m} of a primitive"
 
@@ -868,7 +1056,14 @@ def jsonStringifyWith (d : Dispatch) (args : Array Val) : JS Val := do
 
 /-- A global function call: the library's, or the caller's (`Ext`). -/
 def globalCall (d : Dispatch) (name : String) (args : Array Val) : JS Val :=
-  if name == "JSON.stringify" && args.size > 1 then jsonStringifyWith d args else
+  if name == "JSON.stringify" then
+    if args.size > 1 then jsonStringifyWith d args
+    -- A `toJSON` method (a `Date`) needs calling: the serializer with the dispatch.
+    else tryCatch (match pureGlobal? name args with | some run => run | none => jsonStringifyWith d args)
+      fun e => match e with
+        | .unsup "JSON.stringify calling toJSON" => jsonStringifyWith d args
+        | e => throw e
+  else
   match pureGlobal? name args with
   | some run => run
   | none => callVal d (.ext ("global:" ++ name)) .undef args
@@ -921,7 +1116,21 @@ def construct (d : Dispatch) (c : Val) (args : Array Val) : JS Val := do
   | .ref a =>
     match (← load a).kind with
     | .classCtor fid cap _ _ => d fid c cap args
-    | .closure .. => unsup "new on a function that is not a class"
+    | .closure .. =>
+      -- [[Construct]] of an ordinary function (OrdinaryCreateFromConstructor): `this` is an
+      -- object inheriting from its `prototype` (an object, else Object.prototype); an object the
+      -- call returns replaces it. Arrows, methods, async functions and generators have no
+      -- `prototype` and are not constructors.
+      match ownSlot (← load a) (Str.ofString "prototype") with
+      | none => typeError "not a constructor"
+      | some (.accessor ..) => unsup "new on a function whose prototype is an accessor"
+      | some (.data pv) =>
+        if pv matches .ext _ then unsup "new on a function whose prototype is an import"
+        let proto := match pv with | .ref p => some p | _ => none
+        let obj ← alloc { kind := .plain, props := #[], proto }
+        match ← callVal d c (.ref obj) args with
+        | .ref r => return .ref r
+        | _ => return .ref obj
     | _ => typeError "not a constructor"
   | _ => typeError "not a constructor"
 
@@ -954,13 +1163,29 @@ def standaloneCells (tdz : Array Bool) (imports : Array String) (canon : Array S
     cells := cells.push (← extCell value? n (canon[i]?.getD n))
   return own ++ cells
 
-/-- A module namespace object: each export a getter reading the exporter's cell (live). -/
+/-- Code-unit order of keys (a module namespace lists its exports so). -/
+def keyLt (a b : Key) : Bool := Id.run do
+  for i in [0:min a.size b.size] do
+    if a[i]! != b[i]! then return a[i]!.toNat < b[i]!.toNat
+  return a.size < b.size
+
+/-- Insert into a list sorted by `keyLt`, after equal keys. Structural, so the kernel evaluates it
+(a theorem's run builds namespaces; `Array.qsort` is well-founded recursion it cannot unfold). -/
+def insertByKey (e : Key × Val) : List (Key × Val) → List (Key × Val)
+  | [] => [e]
+  | x :: xs => if keyLt e.1 x.1 then e :: x :: xs else x :: insertByKey e xs
+
+/-- A module namespace object: each export an enumerable getter reading the exporter's cell
+(live), the exports in code-unit order of their names. -/
 def newNamespace (entries : Array (String × Val)) : JS Val := do
+  let entries := (entries.toList.foldl (fun acc (k, c) => insertByKey (Str.ofString k, c) acc) []).toArray
   let mut hidden := #[]
   for (k, cell) in entries do
     let g ← alloc { kind := .native "nsGet" #[cell], props := #[] }
-    hidden := hidden.push (Str.ofString k, Slot.accessor (.ref g) .undef)
-  return .ref (← alloc { kind := .plain, props := #[], hidden })
+    hidden := hidden.push (k, Slot.accessor (.ref g) .undef)
+  let o : Obj := { kind := .plain, props := #[], hidden, enumAt := hidden.map (·.1, 0),
+                   enumAccessors := !hidden.isEmpty }
+  return .ref (← alloc o)
 
 /-- What a module's import slot is bound to in a linked program: module `k`'s slot `s` (its own
 cell, or with `s` past its own cells, its namespace cell), or an untranslated value. -/
@@ -971,59 +1196,74 @@ inductive Bound where
 /-- Create the environments of module `mi` and the modules it requests, transitively, that do
 not have one yet: own cells, namespace objects, import slots bound to the exporters' cells
 (`Heap.modules`, one entry per module, empty until linked), untranslated imports as `extCell` makes them.
-Returns the modules linked now. -/
+Returns the modules linked now.
+
+Modules are named by virtual index: `vmap k` is the index of module `k` in the instance being
+linked (`id` for the program itself), and virtual index `v` is a copy of module `v % n`. -/
 def linkModules (tdzs : Array (Array Bool)) (imports : Array (Array Bound))
     (namespaces : Array (Array (String × Bound))) (requests : Array (Array Nat)) (mi : Nat)
-    (value? : String → Option Val := fun _ => none) : JS (Array Nat) := do
+    (value? : String → Option Val := fun _ => none) (vmap : Nat → Nat := id) : JS (Array Nat) := do
   let n := tdzs.size
   let h ← get
-  let mods := if h.modules.size == n then h.modules else Array.replicate n #[]
+  let mods := if h.modules.size ≥ n then h.modules else Array.replicate n #[]
   -- The modules to link: the request closure of `mi`, minus those linked before.
-  let mut seen : Array Bool := Array.replicate n false
+  let mut seen : Array Nat := #[]
   let mut todo := #[mi]
   let mut fresh : Array Nat := #[]
   -- Each module is pushed once per request of it: the walk ends within edges + 1 steps.
   for _ in [0:requests.foldl (fun t r => t + r.size) (n + 1)] do
     match todo.back? with
     | none => break
-    | some k =>
+    | some v =>
       todo := todo.pop
-      if seen[k]?.getD true then continue
-      seen := seen.set! k true
-      if (mods[k]?.getD #[]).isEmpty then fresh := fresh.push k
-      todo := todo ++ (requests[k]?.getD #[])
+      if seen.contains v then continue
+      seen := seen.push v
+      if (mods[v]?.getD #[]).isEmpty then fresh := fresh.push v
+      todo := todo ++ (requests[v % n]?.getD #[]).map vmap
   if fresh.isEmpty then return #[]
-  let mut owns : Array (Array Val) := Array.replicate n #[]
-  let mut nss : Array Val := Array.replicate n .undef
-  for k in fresh do
+  let size := fresh.foldl (fun m v => max m (v + 1)) mods.size
+  let mods := mods ++ Array.replicate (size - mods.size) #[]
+  let mut owns : Array (Array Val) := Array.replicate size #[]
+  let mut nss : Array Val := Array.replicate size .undef
+  for v in fresh do
     tick
-    owns := owns.set! k (← ownCells (tdzs[k]?.getD #[]))
-    nss := nss.set! k (← cellNew .undef)
-  let isFresh (k : Nat) : Bool := fresh.contains k
+    owns := owns.set! v (← ownCells (tdzs[v % n]?.getD #[]))
+    nss := nss.set! v (← cellNew .undef)
+  let isFresh (v : Nat) : Bool := fresh.contains v
   let bound (b : Bound) : JS Val := match b with
     | .cell k s => do
-      if isFresh k then
-        let own := owns[k]?.getD #[]
-        if h : s < own.size then return own[s] else return nss[k]?.getD .undef
+      let v := vmap k
+      if isFresh v then
+        let own := owns[v]?.getD #[]
+        if h : s < own.size then return own[s] else return nss[v]?.getD .undef
       else
-        let m := mods[k]?.getD #[]
+        let m := mods[v]?.getD #[]
         let own := tdzs[k]?.getD #[]
         if s < own.size then return m[s]?.getD .undef else return m.back?.getD .undef
     | .ext name canon => extCell value? name canon
-  for k in fresh do
-    let es ← ((namespaces[k]?).getD #[]).mapM fun (nm, b) => do return (nm, ← bound b)
-    cellSet (nss[k]?.getD .undef) (← newNamespace es)
+  for v in fresh do
+    let es ← ((namespaces[v % n]?).getD #[]).mapM fun (nm, b) => do return (nm, ← bound b)
+    cellSet (nss[v]?.getD .undef) (← newNamespace es)
   let mut mods := mods
-  for k in fresh do
-    mods := mods.set! k ((owns[k]?.getD #[]) ++ (← ((imports[k]?).getD #[]).mapM bound) ++ #[nss[k]?.getD .undef])
+  for v in fresh do
+    mods := mods.set! v ((owns[v]?.getD #[]) ++ (← ((imports[v % n]?).getD #[]).mapM bound) ++ #[nss[v]?.getD .undef])
   modify fun h =>
-    let st := if h.modState.size == n then h.modState else Array.replicate n 0
+    let st := if h.modState.size ≥ size then h.modState else h.modState ++ Array.replicate (size - h.modState.size) 0
     { h with modules := mods, modState := st }
   return fresh
 
+/-- The function id a linked program's dispatch answers by starting a fresh instance of the
+program (`Program.spawnD`: arguments the module path and the instance's `process`). -/
+def spawnFid : Nat := 1152921504606846976
+
+/-- `Heap.running` while module `m`'s top-level code runs: this plus `m`. -/
+def moduleBodyRunning : Nat := 1000000000
+
 /-- Evaluate module `mi` after the modules it requests, depth first in request order, each once;
 a module already being evaluated (a cycle) is skipped, as in ECMA-262 InnerModuleEvaluation. -/
-def evaluateModules (requests : Array (Array Nat)) (run : Nat → JS Unit) (mi : Nat) : JS Unit := do
+def evaluateModules (requests : Array (Array Nat)) (run : Nat → JS Unit) (mi : Nat)
+    (vmap : Nat → Nat := id) : JS Unit := do
+  let n := requests.size
   let state (m : Nat) : JS Nat := do return ((← get).modState[m]?).getD 0
   let setState (m s : Nat) : JS Unit := modify fun h =>
     let st := if h.modState.size ≤ m then h.modState ++ Array.replicate (m + 1 - h.modState.size) 0 else h.modState
@@ -1036,7 +1276,7 @@ def evaluateModules (requests : Array (Array Nat)) (run : Nat → JS Unit) (mi :
     match stack.back? with
     | none => break
     | some (m, i) =>
-      let reqs := requests[m]?.getD #[]
+      let reqs := (requests[m % n]?.getD #[]).map vmap
       if h : i < reqs.size then
         stack := stack.set! (stack.size - 1) (m, i + 1)
         let c := reqs[i]
@@ -1046,7 +1286,10 @@ def evaluateModules (requests : Array (Array Nat)) (run : Nat → JS Unit) (mi :
       else
         stack := stack.pop
         tick
+        -- While a module's top-level code runs, `running` names the module (diagnostics).
+        modify fun h => { h with running := moduleBodyRunning + m }
         run m
+        modify fun h => { h with running := 0 }
         setState m 2
 
 end JsLean

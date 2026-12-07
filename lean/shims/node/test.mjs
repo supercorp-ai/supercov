@@ -20,6 +20,18 @@ class MockFunctionContext {
   constructor(impl) {
     this.calls = []
     this.impl = impl
+    this.original = impl
+    // implementations for the next calls only, by call number
+    this.once = new Map()
+    // a method mock's: puts the original method back
+    this.restoreMethod = undefined
+  }
+  mockImplementationOnce(impl, onCall) {
+    this.once.set(onCall === undefined ? this.calls.length : onCall, impl)
+  }
+  restore() {
+    if (this.restoreMethod !== undefined) this.restoreMethod()
+    else this.impl = this.original
   }
   callCount() {
     return this.calls.length
@@ -82,8 +94,10 @@ class MockTimers {
     }
     for (const api of apis) {
       if (api === 'Date') {
-        this.saved.push(['Date.now', getGlobal('Date.now')])
-        defineGlobal('Date.now', () => self.now)
+        // `Date.now` is a property of the `Date` global (a test may mock it the same way).
+        const original = Date.now
+        this.saved.push([() => (Date.now = original)])
+        Date.now = () => self.now
         continue
       }
       this.saved.push([api, getGlobal(api)])
@@ -139,7 +153,10 @@ class MockTimers {
   }
   reset() {
     if (!this.enabled) return
-    for (const [name, value] of this.saved.reverse()) defineGlobal(name, value)
+    for (const [name, value] of this.saved.reverse()) {
+      if (typeof name === 'function') name()
+      else defineGlobal(name, value)
+    }
     this.saved = []
     this.queue = []
     this.enabled = false
@@ -153,10 +170,14 @@ class MockTracker {
   }
   fn(original, implementation) {
     const ctx = new MockFunctionContext(implementation === undefined ? original : implementation)
+    ctx.original = original
     const f = function (...args) {
       let result
+      const n = ctx.calls.length
+      const impl = ctx.once.has(n) ? ctx.once.get(n) : ctx.impl
+      ctx.once.delete(n)
       try {
-        result = ctx.impl === undefined ? undefined : ctx.impl.apply(this, args)
+        result = impl === undefined ? undefined : impl.apply(this, args)
       } catch (error) {
         ctx.calls.push({ arguments: args, error, result: undefined, this: this })
         throw error
@@ -171,9 +192,11 @@ class MockTracker {
     const original = object[name]
     const mocked = this.fn(original, implementation)
     object[name] = mocked
-    this.restores.push(() => {
+    const restore = () => {
       object[name] = original
-    })
+    }
+    mocked.mock.restoreMethod = restore
+    this.restores.push(restore)
     return mocked
   }
   // Untranslated imports of `specifier` read these exports from now on (see `mockedExt?`).
@@ -370,6 +393,17 @@ export function describe(name, options, fn) {
 }
 export const suite = describe
 
+// node:test's `test` carries the module's other exports as properties (`test.before(…)`).
+test.test = test
+test.it = test
+test.describe = describe
+test.suite = describe
+test.before = before
+test.after = after
+test.beforeEach = beforeEach
+test.afterEach = afterEach
+test.mock = mock
+
 // A scope's items in order, including those registered while it runs. `fileDone`: the top
 // scope of a file that awaits at its top level, whose later tests run once its code finished.
 async function runScope(s, depth, outerHooks, fileDone) {
@@ -406,6 +440,13 @@ export async function __runTests() {
 export async function __runTestsAfter(fileDone) {
   await runScope(top, 0, { beforeEach: [], afterEach: [] }, fileDone)
   return results
+}
+
+// The test running now, by its name and its parents' (`a > b`), or `undefined`.
+export function __current() {
+  const names = []
+  for (let c = current; c !== null && c !== undefined; c = c.parent) names.unshift(c.name)
+  return names.length === 0 ? undefined : names.join(' > ')
 }
 
 export function __results() {

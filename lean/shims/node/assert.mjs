@@ -1,4 +1,5 @@
 // node:assert/strict for programs run in Lean.
+import { isClass } from 'lean:prim'
 export class AssertionError extends Error {
   constructor(options) {
     super(options.message)
@@ -70,8 +71,9 @@ function ok(value, message) {
 function errorMatches(error, expected) {
   if (expected === undefined) return true
   if (typeof expected === 'function') {
-    if (expected.prototype !== undefined && error instanceof expected) return true
-    if (expected === Error || expected === TypeError || expected === RangeError) return error instanceof expected
+    // A class: the error is an instance of it (else Node calls it as a validator only if it is
+    // not an Error subclass, which these are).
+    if (isClass(expected)) return error instanceof expected
     return expected(error) === true
   }
   if (expected instanceof RegExp) return expected.test(String(error instanceof Error ? error.message : error)) || expected.test(String(error))
@@ -170,6 +172,15 @@ export const strictEqual = assert.equal
 export const deepStrictEqual = assert.deepEqual
 export const match = assert.match
 export const throws = assert.throws
+export const notStrictEqual = assert.notStrictEqual
+export const notDeepEqual = assert.notDeepEqual
+export const notDeepStrictEqual = assert.notDeepStrictEqual
+export const doesNotMatch = assert.doesNotMatch
+export const doesNotThrow = assert.doesNotThrow
+export const doesNotReject = assert.doesNotReject
+const assertFail = assert.fail
+export { assertFail as fail }
+export const ifError = assert.ifError
 export const rejects = assert.rejects
 export { ok }
 export default assert

@@ -41,24 +41,51 @@ def main : IO Unit := do
       match ← moduleAwaited with
       | some p => Program.callExport fuel "TESTSHIM" "__runTestsAfter" .undef #[p]
       | none => Program.callExport fuel "TESTSHIM" "__runTests" .undef #[]
-    let _ := r
     let results ← Program.callExport fuel "TESTSHIM" "__results" .undef #[]
     let n ← toNum (← getProp results (Str.ofString "length"))
     let mut lines := #[]
     for i in [0:n.toUInt64.toNat] do
       lines := lines.push (← resultLine (← getProp results (keyOfNat i)))
+    -- The loop emptied with the tests still running: nothing left that could settle what the
+    -- running test awaits (in Node, something outside the model would have).
+    if let .ref a := r then
+      if (← load a).kind matches .promise .pending _ then
+        let cur ← Program.callExport fuel "TESTSHIM" "__current" .undef #[]
+        let name := match cur with | .str s => s.toString | _ => "(between tests)"
+        lines := lines.push s!"STALLED {name}: the event loop emptied while it awaited"
     return "\n".intercalate lines.toList
+  -- The test process's own kept output (console.log and the like): what a run that stopped
+  -- early printed on the way, for lean.err.
+  let kept : JS (Array String) := tryCatch (do
+      -- the test process's own, whichever instance ran last
+      modify fun h => { h with inst := 0 }
+      let mut out := #[]
+      if let some (pv, _) ← definedGlobal? "process" then
+        let o ← getProp pv (Str.ofString "output")
+        for k in ["stdout", "stderr"] do
+          let a ← getProp o (Str.ofString k)
+          if let .ref _ := a then
+            let m ← toNum (← getProp a (Str.ofString "length"))
+            for i in [0:m.toUInt64.toNat] do
+              if let .str t ← getProp a (keyOfNat i) then out := out.push (k ++ ": " ++ t.toString)
+      return out) fun _ => pure #[]
   -- Where the run left the model: the innermost translated function running then.
-  let run : JS String := tryCatch body fun e => do
+  let main1 : JS String := tryCatch body fun e => do
     let at_ := (← get).running
     match e with
     | .unsup w => return s!"OUTSIDE {w} AT {at_}"
     | .fuel => return s!"FUEL AT {at_}"
     | .throw v =>
-      let m ← tryCatch (do toStr (← getProp v (Str.ofString "message"))) fun _ => pure (Str.ofString "?")
+      let m ← tryCatch (do toStr (← getProp v (Str.ofString "message"))) fun _ =>
+        tryCatch (do pure (Str.ofString (← toJson 8 v).compress)) fun _ => pure (Str.ofString "?")
       return s!"LEAN THREW {m.toString} AT {at_}"
+  let run : JS (String × Array String) := do
+    let r ← main1
+    return (r, ← kept)
   match runJS ext run with
-  | .ok (out, _) => IO.println out
+  | .ok ((out, printed), _) =>
+    IO.println out
+    for l in printed do IO.eprint s!"kept {l}"
   | .error (.unsup w) => IO.println s!"OUTSIDE {w}"
   | .error .fuel => IO.println "FUEL"
   | .error (.throw e) => IO.println s!"LEAN THREW {repr e}"

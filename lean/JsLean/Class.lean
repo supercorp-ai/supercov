@@ -43,7 +43,10 @@ def setHidden (target : Val) (k : Key) (s : Slot) : JS Unit := do
   match target with
   | .ref a =>
     let o ← load a
-    let o := { o with props := o.props.filter (·.1 != k) }
+    -- a non-enumerable member: no longer an own enumerable key
+    let o := o.dropProp k
+    let enumAt := o.enumAt.filter (·.1 != k)
+    let o := { o with enumAt, enumAccessors := !enumAt.isEmpty }
     match o.hidden.findIdx? (·.1 == k) with
     | some i => store a { o with hidden := o.hidden.set! i (k, s) }
     | none => store a { o with hidden := o.hidden.push (k, s) }
@@ -109,8 +112,11 @@ def superCall (d : Dispatch) (home nt cur : Val) (args : Array Val) : JS Val := 
     | .ext name =>
       match name with
       | "global:Error" | "global:TypeError" | "global:RangeError" | "global:SyntaxError" | "global:ReferenceError" => do
-        if args.size > 1 && !(arg args 1 matches .undef) then unsup "Error options"
         let e ← newError (name.drop 7).toString (arg args 0)
+        -- InstallErrorCause: an options object with an own `cause`
+        if let .ref o := arg args 1 then
+          if (← load o).props.any (·.1 == Str.ofString "cause") then
+            putProp e (Str.ofString "cause") (← getProp (.ref o) (Str.ofString "cause"))
         match e, ← getProp nt (Str.ofString "prototype") with
         | .ref ea, .ref p => do let o ← load ea; store ea { o with proto := some p }
         | _, _ => pure ()

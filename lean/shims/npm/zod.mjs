@@ -173,6 +173,9 @@ export class ZodString extends ZodType {
   uuid() {
     return this._addCheck((v) => (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(v) ? undefined : { origin: 'string', code: 'invalid_format', format: 'uuid', message: 'Invalid UUID' }))
   }
+  base64() {
+    return this._addCheck((v) => (/^$|^(?:[0-9a-zA-Z+/]{4})*(?:(?:[0-9a-zA-Z+/]{2}==)|(?:[0-9a-zA-Z+/]{3}=))?$/.test(v) ? undefined : { code: 'invalid_format', format: 'base64', message: 'Invalid base64-encoded string' }))
+  }
   datetime() {
     return this._addCheck((v) => (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/.test(v) ? undefined : { origin: 'string', code: 'invalid_format', format: 'datetime', message: 'Invalid ISO datetime' }))
   }

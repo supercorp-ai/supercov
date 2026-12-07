@@ -47,9 +47,18 @@ def liftJS (m : JS α) : AJS α := monadLift m
 /-- `await v`. -/
 def awaitV (v : Val) : AJS Val := fun k ek => do
   let p ← promiseResolve v
-  let id ← park fun r => match r with
+  -- The function resumes in the program instance it was running in (a spawned child's code
+  -- after an `await` still sees its own `process`), whoever runs the reaction job.
+  let inst := (← get).inst
+  modify fun h => { h with waiting := h.waiting.push inst }
+  let id ← park fun r => do
+    let outer := (← get).inst
+    modify fun h => { h with inst := inst, waiting := h.waiting.erase inst }
+    checkHalted inst
+    match r with
     | .ok x => k x
     | .error x => ek (.throw x)
+    modify fun h => { h with inst := outer }
   performThen p (.coro id) (.coro id) none
 
 /-- A `for await` step over a value of a sync iterable (CreateAsyncFromSyncIterator's `next`):
@@ -138,7 +147,7 @@ def runJobs (d : Dispatch) (maxJobs : Nat) (m : JS α) : JS α := do
       if budget == 0 then throw .fuel
       budget := budget - 1
       tick
-      pool ← runJob d pool j
+      pool ← haltable (runJob d pool j) fun _ => pure pool
   match r with
   | .ok a => return a
   | .error e => throw e

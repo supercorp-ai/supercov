@@ -6,6 +6,8 @@
 //! only maps syntax to library calls, deterministically, in one pass. A construct it does not map
 //! refuses the function it is in (with the reason), never the whole module.
 
+pub mod deep_ir;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
@@ -262,7 +264,11 @@ impl<'a> Visit<'a> for Collector {
         }
         self.nested(it.span.start, |c| {
             c.declared.insert(THIS.into());
-            if let Some(id) = &it.id {
+            // A function expression's name is its own; a declaration's (its recursive calls)
+            // is the enclosing scope's binding, captured.
+            if let Some(id) = &it.id
+                && !it.is_declaration()
+            {
                 c.declared.insert(id.name.to_string());
             }
             c.visit_formal_parameters(&it.params);
@@ -274,7 +280,14 @@ impl<'a> Visit<'a> for Collector {
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
         self.nested(it.span.start, |c| {
             c.visit_formal_parameters(&it.params);
-            c.visit_function_body(&it.body);
+            // `(x) => (y = f(x), y)`: the body is an expression (the translator emits it as one),
+            // not the statement oxc wraps it in.
+            match (it.expression, it.body.statements.first()) {
+                (true, Some(Statement::ExpressionStatement(e))) => {
+                    c.visit_expression(&e.expression)
+                }
+                _ => c.visit_function_body(&it.body),
+            }
         });
     }
     fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
@@ -383,6 +396,12 @@ impl<'a> Visit<'a> for Collector {
                                 c.visit_expression(v);
                             }
                         }
+                        // `static { … }`: its statements run in the static initialiser.
+                        ClassElement::StaticBlock(b) if is_static => {
+                            for st in &b.body {
+                                c.visit_statement(st);
+                            }
+                        }
                         ClassElement::MethodDefinition(m)
                             if !is_static && is_instance_private_method(m) =>
                         {
@@ -422,6 +441,21 @@ const THIS: &str = "%this";
 /// The name of the variable holding the class whose members are being defined: the start of a
 /// `super` lookup and the identity of its private names.
 const HOME: &str = "%home";
+
+/// What a class's field initialiser runs, in source order.
+enum StaticItem<'b, 'a> {
+    Field(&'b PropertyDefinition<'a>),
+    Block(&'b StaticBlock<'a>),
+}
+
+impl StaticItem<'_, '_> {
+    fn span(&self) -> Span {
+        match self {
+            StaticItem::Field(p) => p.span,
+            StaticItem::Block(b) => b.span,
+        }
+    }
+}
 
 fn is_instance_private_method(m: &MethodDefinition) -> bool {
     !m.r#static
@@ -466,6 +500,10 @@ struct Frame {
     scope: Vec<BTreeMap<String, Binding>>,
     is_arrow: bool,
     is_async: bool,
+    /// An async generator body (`yield` suspends it; its state is the local `agS`).
+    agen: bool,
+    /// A sync generator body (`yield` parks it for its `for … of`; its state is `sgS`).
+    sgen: bool,
     /// A class constructor: whether derived, its new.target variable, and the TypeScript
     /// parameter properties it assigns after `super(...)` (derived) or the parameters (base).
     ctor: Option<CtorFrame>,
@@ -486,6 +524,10 @@ struct FnOpts {
     /// 0: function, 1: arrow with a block body, 2: arrow with an expression body.
     arrow: u8,
     is_async: bool,
+    /// An `async function*`: `is_async` too.
+    agen: bool,
+    /// A `function*`: its body is emitted as an async body (`is_async` too), run by `sgenRun`.
+    sgen: bool,
     ctor: Option<bool>,
     home: Option<bool>,
     /// Whether it is a function of the source (a synthetic default constructor is not).
@@ -501,12 +543,26 @@ struct Ctx<'s> {
     module_vars: BTreeMap<String, usize>,
     /// Emitted function definitions by id; `None` when refused.
     defs: Vec<Option<String>>,
+    /// Each function's `length`: its parameters before the first default or rest.
+    arities: BTreeMap<usize, usize>,
+    /// Each function's `name` where the source decides it (declarations, named expressions,
+    /// the binding or key an anonymous one is defined at, call arguments). Others are unknown.
+    js_names: BTreeMap<usize, String>,
+    /// The name the anonymous function or class about to be translated takes (NamedEvaluation).
+    name_hint: Option<String>,
+    /// The `name` of the class expression being translated (declarations use their binding).
+    class_name: Option<String>,
+    /// The start of a function expression that is an object literal's method or accessor (not
+    /// a constructor: no `prototype`).
+    method_value: Option<u32>,
     reports: Vec<FunctionReport>,
     pending: Vec<usize>,
     frames: Vec<Frame>,
     tmp: usize,
     loop_flags: Vec<String>,
-    in_switch: usize,
+    /// The switches being emitted inside the innermost loop, innermost last: each one's flag
+    /// for a `continue` of that loop from inside it (a switch is a one-pass loop).
+    switch_conts: Vec<String>,
     /// Private names of the classes being emitted, innermost last.
     class_privs: Vec<BTreeSet<String>>,
     /// Inside an `async` body, emitting an await-free expression as one `JS` action.
@@ -563,18 +619,20 @@ fn dynamic_import_local(spec: &str) -> String {
     format!("%dyn:{spec}")
 }
 
-fn leaves_loop(body: &Statement) -> bool {
-    #[derive(Default)]
+/// Whether a loop body leaves the function or an outer statement: a `return` (not in a nested
+/// function), a labelled `break`, or with `breaks` an unlabelled `break` of the loop itself.
+fn leaves(body: &Statement, breaks: bool) -> bool {
     struct Finder {
         found: bool,
         depth: usize,
+        breaks: bool,
     }
     impl<'a> Visit<'a> for Finder {
         fn visit_return_statement(&mut self, _it: &ReturnStatement<'a>) {
             self.found = true;
         }
         fn visit_break_statement(&mut self, it: &BreakStatement<'a>) {
-            if self.depth == 0 || it.label.is_some() {
+            if (self.breaks && self.depth == 0) || it.label.is_some() {
                 self.found = true;
             }
         }
@@ -611,17 +669,25 @@ fn leaves_loop(body: &Statement) -> bool {
             self.depth -= 1;
         }
     }
-    let mut f = Finder::default();
+    let mut f = Finder {
+        found: false,
+        depth: 0,
+        breaks,
+    };
     f.visit_statement(body);
     f.found
 }
 
 /// Whether an expression awaits (not counting functions inside it).
+/// Whether an expression suspends its function: an `await`, or a `yield` (async generators).
 fn contains_await(e: &Expression) -> bool {
     #[derive(Default)]
     struct Finder(bool);
     impl<'a> Visit<'a> for Finder {
         fn visit_await_expression(&mut self, _it: &AwaitExpression<'a>) {
+            self.0 = true;
+        }
+        fn visit_yield_expression(&mut self, _it: &YieldExpression<'a>) {
             self.0 = true;
         }
         fn visit_function(&mut self, _it: &Function<'a>, _f: oxc_syntax::scope::ScopeFlags) {}
@@ -755,6 +821,14 @@ impl<'s> Ctx<'s> {
                 "undefined" => "(pure Val.undef)".into(),
                 "NaN" => "(pure (Val.num (0.0/0.0)))".into(),
                 "Infinity" => "(pure (Val.num (1.0/0.0)))".into(),
+                // A function's `arguments`: a fresh array of the arguments it was called with
+                // (writes to it do not reach the parameters, as in strict mode).
+                "arguments" => {
+                    if self.frames.last().is_none_or(|f| f.is_arrow) {
+                        return refuse("arguments outside a non-arrow function");
+                    }
+                    "(newArray args)".into()
+                }
                 // Resolved on read: a global the platform shims define (`process`), else an
                 // untranslated value.
                 _ => format!(
@@ -778,6 +852,23 @@ impl<'s> Ctx<'s> {
         })
     }
 
+    /// `e` as the value a binding or key named `name` is given: an anonymous function defined
+    /// right there takes that name (the spec's NamedEvaluation); anything else is `expr`.
+    fn named_expr(&mut self, e: &Expression, name: &str) -> R<String> {
+        let anonymous = match e.without_parentheses() {
+            Expression::ArrowFunctionExpression(_) => true,
+            Expression::FunctionExpression(f) => f.id.is_none(),
+            Expression::ClassExpression(c) => c.id.is_none(),
+            _ => false,
+        };
+        if anonymous {
+            self.name_hint = Some(name.to_string());
+        }
+        let r = self.expr(e);
+        self.name_hint = None;
+        r
+    }
+
     fn args(&mut self, args: &[Argument]) -> R<String> {
         let mut parts = Vec::new();
         let mut spread = false;
@@ -785,11 +876,15 @@ impl<'s> Ctx<'s> {
             match a {
                 Argument::SpreadElement(s) => {
                     spread = true;
-                    parts.push(format!("(← iterate (← {}))", self.expr(&s.argument)?));
+                    parts.push(format!(
+                        "(← iterate (← iterableOf d (← {})))",
+                        self.expr(&s.argument)?
+                    ));
                 }
                 _ => {
                     let e = a.as_expression().ok_or("argument")?;
-                    parts.push(format!("#[← {}]", self.expr(e)?));
+                    // An anonymous function passed as an argument has the empty name.
+                    parts.push(format!("#[← {}]", self.named_expr(e, "")?));
                 }
             }
         }
@@ -803,7 +898,10 @@ impl<'s> Ctx<'s> {
     /// `a.b.c` as a dotted global name, when it is one (`Object.keys`, `console.log`).
     fn dotted_global(&self, e: &Expression) -> Option<String> {
         match e {
-            Expression::Identifier(id) if self.lookup(&id.name).is_none() => {
+            // `arguments` is the function's own, not a global.
+            Expression::Identifier(id)
+                if self.lookup(&id.name).is_none() && id.name != "arguments" =>
+            {
                 Some(id.name.to_string())
             }
             Expression::StaticMemberExpression(m) if !m.optional => Some(format!(
@@ -846,11 +944,11 @@ impl<'s> Ctx<'s> {
                         parts.push(format!("(Str.ofString {})", lean_str(cooked)));
                     }
                     if let Some(x) = t.expressions.get(i) {
-                        parts.push(format!("(← toStr (← {}))", self.expr(x)?));
+                        parts.push(format!("(← toStrP (← {}))", self.expr(x)?));
                     }
                 }
                 if parts.is_empty() {
-                    "(pure (Val.str #[]))".into()
+                    "(pure (Val.str (Str.ofString \"\")))".into()
                 } else {
                     format!("(do pure (Val.str ({})))", parts.join(" ++ "))
                 }
@@ -867,9 +965,10 @@ impl<'s> Ctx<'s> {
                 let mut parts = Vec::new();
                 for el in &a.elements {
                     match el {
-                        ArrayExpressionElement::SpreadElement(s) => {
-                            parts.push(format!("(← iterate (← {}))", self.expr(&s.argument)?))
-                        }
+                        ArrayExpressionElement::SpreadElement(s) => parts.push(format!(
+                            "(← iterate (← iterableOf d (← {})))",
+                            self.expr(&s.argument)?
+                        )),
                         ArrayExpressionElement::Elision(_) => return refuse("array hole"),
                         _ => {
                             let x = el.as_expression().ok_or("array element")?;
@@ -900,7 +999,31 @@ impl<'s> Ctx<'s> {
                                     _ => return refuse("object key"),
                                 }
                             };
-                            let v = self.expr(&p.value)?;
+                            // A static key names an anonymous function defined as its value
+                            // (`get k` / `set k` for accessors); a computed one is unknown here.
+                            let key_name = match (&p.key, p.computed) {
+                                (PropertyKey::StaticIdentifier(id), false) => {
+                                    Some(id.name.to_string())
+                                }
+                                (PropertyKey::StringLiteral(s), false) => Some(s.value.to_string()),
+                                _ => None,
+                            };
+                            if p.method || p.kind != PropertyKind::Init {
+                                if let Expression::FunctionExpression(f) = &p.value {
+                                    self.method_value = Some(f.span.start);
+                                }
+                            }
+                            let v = match key_name {
+                                Some(k) => {
+                                    let n = match p.kind {
+                                        PropertyKind::Init => k,
+                                        PropertyKind::Get => format!("get {k}"),
+                                        PropertyKind::Set => format!("set {k}"),
+                                    };
+                                    self.named_expr(&p.value, &n)?
+                                }
+                                None => self.expr(&p.value)?,
+                            };
                             match p.kind {
                                 PropertyKind::Init => {
                                     let _ = write!(s, "; putV {t} {key} (← {v})");
@@ -921,7 +1044,7 @@ impl<'s> Ctx<'s> {
                         }
                         ObjectPropertyKind::SpreadProperty(sp) => {
                             let v = self.expr(&sp.argument)?;
-                            let _ = write!(s, "; spreadInto {t} (← {v})");
+                            let _ = write!(s, "; spreadIntoP d {t} (← {v})");
                         }
                     }
                 }
@@ -933,7 +1056,7 @@ impl<'s> Ctx<'s> {
                 match u.operator {
                     UnaryOperator::LogicalNot => format!("(do pure (Val.bool !(truthy (← {a}))))"),
                     UnaryOperator::UnaryNegation => {
-                        format!("(do pure (Val.num (-(← toNum (← {a})))))")
+                        format!("(do negate (← {a}))")
                     }
                     UnaryOperator::UnaryPlus => format!("(do pure (Val.num (← toNum (← {a}))))"),
                     UnaryOperator::Typeof => match &u.argument {
@@ -962,7 +1085,7 @@ impl<'s> Ctx<'s> {
                 let l = self.expr(&b.left)?;
                 let r = self.expr(&b.right)?;
                 let f = match b.operator {
-                    BinaryOperator::Addition => "add",
+                    BinaryOperator::Addition => "addP",
                     BinaryOperator::Subtraction => "sub",
                     BinaryOperator::Multiplication => "mul",
                     BinaryOperator::Division => "div",
@@ -976,7 +1099,7 @@ impl<'s> Ctx<'s> {
                     BinaryOperator::Equality => "leqP",
                     BinaryOperator::Inequality => "lneP",
                     BinaryOperator::In => "hasIn",
-                    BinaryOperator::Instanceof => "instanceOf",
+                    BinaryOperator::Instanceof => "instanceOfP d",
                     BinaryOperator::Exponential => "expo",
                     BinaryOperator::ShiftLeft => "shl",
                     BinaryOperator::ShiftRight => "sar",
@@ -1102,6 +1225,7 @@ impl<'s> Ctx<'s> {
                 format!("(do constructP d (← {callee}) {args})")
             }
             Expression::ArrowFunctionExpression(a) => {
+                let js_name = self.name_hint.take();
                 let name = self.fresh("arrow");
                 let fid = self.function(
                     &name,
@@ -1112,29 +1236,36 @@ impl<'s> Ctx<'s> {
                     a.span.end,
                     a.r#async,
                 )?;
+                if let Some(n) = js_name {
+                    self.js_names.insert(fid, n);
+                }
                 self.closure(fid, a.span.start)?
             }
             Expression::FunctionExpression(f) => {
+                let js_name = match &f.id {
+                    Some(id) => {
+                        self.name_hint = None;
+                        Some(id.name.to_string())
+                    }
+                    None => self.name_hint.take(),
+                };
                 let name =
                     f.id.as_ref()
                         .map(|i| i.name.to_string())
                         .unwrap_or_else(|| self.fresh("fn"));
-                if f.generator {
-                    let fid =
-                        self.refused_fn(&name, f.span.start, f.span.end, "generator function");
+                let fid = self.function_of(&name, f)?;
+                if f.generator && !f.r#async {
                     return self.closure(fid, f.span.start);
                 }
-                let body = f.body.as_ref().ok_or("function without a body")?;
-                let fid = self.function(
-                    &name,
-                    f.span.start,
-                    &f.params,
-                    body,
-                    0,
-                    f.span.end,
-                    f.r#async,
-                )?;
-                self.closure(fid, f.span.start)?
+                if let Some(n) = js_name {
+                    self.js_names.insert(fid, n);
+                }
+                if self.method_value == Some(f.span.start) {
+                    self.method_value = None;
+                    self.closure(fid, f.span.start)?
+                } else {
+                    self.function_closure(fid, f)?
+                }
             }
             Expression::AssignmentExpression(a) => {
                 let (lines, v) = self.assignment(a, true)?;
@@ -1169,12 +1300,43 @@ impl<'s> Ctx<'s> {
                     c.id.as_ref()
                         .map(|i| i.name.to_string())
                         .unwrap_or_else(|| "(anonymous class)".into());
+                // The constructor's `name`: its own, the binding's (NamedEvaluation), or "".
+                let hint = self.name_hint.take();
+                self.class_name = Some(match &c.id {
+                    Some(id) => id.name.to_string(),
+                    None => hint.unwrap_or_default(),
+                });
                 self.frame().scope.push(BTreeMap::new());
                 let r = self.class_expr(c, &name);
                 self.frame().scope.pop();
                 r?
             }
-            Expression::TaggedTemplateExpression(_) => return refuse("tagged template"),
+            // `String.raw` (the global's) only: the raw strings with the substitutions between,
+            // each as `String(x)`. Other tags need template objects (frozen, one per site).
+            Expression::TaggedTemplateExpression(t) => {
+                let is_raw = matches!(&t.tag, Expression::StaticMemberExpression(m)
+                    if m.property.name == "raw"
+                        && matches!(&m.object, Expression::Identifier(o) if o.name == "String")
+                        && self.lookup("String").is_none());
+                if !is_raw || t.type_arguments.is_some() {
+                    return refuse("tagged template");
+                }
+                let mut parts = Vec::new();
+                for (i, q) in t.quasi.quasis.iter().enumerate() {
+                    let raw = q.value.raw.as_str();
+                    if !raw.is_empty() {
+                        parts.push(format!("(Str.ofString {})", lean_str(raw)));
+                    }
+                    if let Some(x) = t.quasi.expressions.get(i) {
+                        parts.push(format!("(← toStrP (← {}))", self.expr(x)?));
+                    }
+                }
+                if parts.is_empty() {
+                    "(pure (Val.str (Str.ofString \"\")))".into()
+                } else {
+                    format!("(do pure (Val.str ({})))", parts.join(" ++ "))
+                }
+            }
             // An opaque value (`bigintLit`): only arithmetic on it leaves the model, so a
             // module-level constant or a branch that never runs (`win32` only) costs nothing.
             Expression::BigIntLiteral(b) => format!(
@@ -1190,12 +1352,38 @@ impl<'s> Ctx<'s> {
                 }
                 _ => return refuse("dynamic import of a computed specifier"),
             },
-            Expression::YieldExpression(_) => return refuse("yield"),
+            Expression::YieldExpression(y) => {
+                let sgen = self.frames.last().is_some_and(|f| f.sgen);
+                if !self.frames.last().is_some_and(|f| f.agen || f.sgen) {
+                    return refuse("yield");
+                }
+                if y.delegate {
+                    return refuse("yield*");
+                }
+                let v = match &y.argument {
+                    Some(a) => self.expr(a)?,
+                    None => "(pure Val.undef)".into(),
+                };
+                if sgen {
+                    format!("(sgenYield sgS (← {v}))")
+                } else {
+                    format!("(agenYield agS (← {v}))")
+                }
+            }
             Expression::MetaProperty(m) if m.meta.name == "import" => format!(
                 "(pure (Val.ext {}))",
                 lean_str(&format!("{}#import.meta", self.path))
             ),
-            Expression::MetaProperty(_) => return refuse("new.target"),
+            // `new.target` in a class constructor's own body: the constructor `new` was applied to.
+            Expression::MetaProperty(_) => {
+                let f = self.frames.last().ok_or("frame")?;
+                match (&f.ctor, f.is_arrow) {
+                    (Some(c), false) if !c.new_target.is_empty() => {
+                        format!("(pure {})", c.new_target)
+                    }
+                    _ => return refuse("new.target outside a class constructor's own body"),
+                }
+            }
             other => {
                 return refuse(format!(
                     "expression at {}",
@@ -1304,10 +1492,16 @@ impl<'s> Ctx<'s> {
         let callee = c.callee.without_parentheses();
         // Globals the library implements, or any other global (`console.log`) as an import.
         if let Some(g) = self.dotted_global(callee) {
-            // `g?.()` on a global: whether it exists is the caller's (`Ext`) to answer, as for a
-            // plain call.
+            // `g?.()` on a global: called unless it resolves to undefined or null (an untranslated
+            // global resolves to itself, and the caller's `Ext` answers the call).
             return Ok(if LIBRARY_GLOBALS.contains(&g.as_str()) {
-                format!("(do globalCall d {} {args})", lean_str(&g))
+                format!("(do globalCallP d {} {args})", lean_str(&g))
+            } else if c.optional {
+                // `process.stderr.hasColors?.()`: a global the shims define may be absent.
+                let ext = lean_str(&format!("global:{g}"));
+                format!(
+                    "(do if isNullish (← resolveExt (Val.ext {ext})) then pure Val.undef else callValP d (Val.ext {ext}) Val.undef {args})"
+                )
             } else {
                 format!(
                     "(do callValP d (Val.ext {}) Val.undef {args})",
@@ -1512,12 +1706,22 @@ impl<'s> Ctx<'s> {
         let mut pre = Vec::new();
         let place = match a.left.as_simple_assignment_target() {
             Some(t) => self.place_simple(t, &mut pre)?,
-            None => return refuse("destructuring assignment"),
+            None => {
+                // `[a, b] = xs`, `({ k: this.x } = o)`: the right side once, then each target in
+                // order; the expression's value is the right side.
+                if a.operator != AssignmentOperator::Assign {
+                    return refuse("compound destructuring assignment");
+                }
+                let v = self.fresh("av");
+                pre.push(format!("let {v} ← {}", self.expr(&a.right)?));
+                self.assign_target(&a.left, &v, &mut pre, in_expr)?;
+                return Ok((pre, v));
+            }
         };
         let v = self.fresh("av");
         let op = match a.operator {
             AssignmentOperator::Assign => None,
-            AssignmentOperator::Addition => Some("add"),
+            AssignmentOperator::Addition => Some("addP"),
             AssignmentOperator::Subtraction => Some("sub"),
             AssignmentOperator::Multiplication => Some("mul"),
             AssignmentOperator::Division => Some("div"),
@@ -1541,7 +1745,13 @@ impl<'s> Ctx<'s> {
                     AssignmentOperator::LogicalAnd => format!("truthy {o}"),
                     _ => format!("isNullish {o}"),
                 };
-                let rhs = self.expr(&a.right)?;
+                let rhs = match &place {
+                    Place::Name(n) => {
+                        let n = n.clone();
+                        self.named_expr(&a.right, &n)?
+                    }
+                    _ => self.expr(&a.right)?,
+                };
                 let n = self.fresh("an");
                 let w = self.place_write(&place, &n, true);
                 match w {
@@ -1560,7 +1770,17 @@ impl<'s> Ctx<'s> {
             }
         };
         match op {
-            None => pre.push(format!("let {v} ← {}", self.expr(&a.right)?)),
+            None => {
+                // `x = () => …` names the function `x` (not `o.x = …`).
+                let rhs = match &place {
+                    Place::Name(n) => {
+                        let n = n.clone();
+                        self.named_expr(&a.right, &n)?
+                    }
+                    _ => self.expr(&a.right)?,
+                };
+                pre.push(format!("let {v} ← {rhs}"))
+            }
             Some(f) => {
                 let old = self.place_read(&place)?;
                 let o = self.fresh("ao");
@@ -1571,6 +1791,112 @@ impl<'s> Ctx<'s> {
         }
         pre.push(self.place_write(&place, &v, in_expr)?);
         Ok((pre, v))
+    }
+
+    /// Destructuring assignment of the value `v` (a pure Lean term or `(← …)`) to a target.
+    fn assign_target(
+        &mut self,
+        t: &AssignmentTarget,
+        v: &str,
+        pre: &mut Vec<String>,
+        in_expr: bool,
+    ) -> R<()> {
+        if let Some(st) = t.as_simple_assignment_target() {
+            let place = self.place_simple(st, pre)?;
+            let x = self.fresh("dv");
+            pre.push(format!("let {x} := {v}"));
+            pre.push(self.place_write(&place, &x, in_expr)?);
+            return Ok(());
+        }
+        match t {
+            AssignmentTarget::ArrayAssignmentTarget(a) => {
+                let it = self.fresh("d");
+                pre.push(format!("let {it} ← iterate (← iterableOf d {v})"));
+                for (i, el) in a.elements.iter().enumerate() {
+                    if let Some(el) = el {
+                        let x = format!("(({it}[{i}]?).getD Val.undef)");
+                        self.assign_maybe_default(el, &x, pre, in_expr)?;
+                    }
+                }
+                if let Some(rest) = &a.rest {
+                    let n = a.elements.len();
+                    let r = format!("(← newArray ({it}.extract {n} {it}.size))");
+                    self.assign_target(&rest.target, &r, pre, in_expr)?;
+                }
+            }
+            AssignmentTarget::ObjectAssignmentTarget(o) => {
+                let src = self.fresh("d");
+                pre.push(format!("let {src} := {v}"));
+                // Destructuring null or undefined throws, even with no properties.
+                pre.push(format!(
+                    "(if {src} matches .undef | .null then (typeError \"Cannot destructure undefined or null\" : JS Unit) else pure ())"
+                ));
+                let mut keys = Vec::new();
+                for prop in &o.properties {
+                    match prop {
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                            let name = p.binding.name.to_string();
+                            keys.push(format!("(Str.ofString {})", lean_str(&name)));
+                            let get = format!("(← builtinGetP d {src} {})", lean_str(&name));
+                            let x = self.fresh("dv");
+                            pre.push(format!("let {x} := {get}"));
+                            let val = match &p.init {
+                                Some(init) => {
+                                    let dflt = self.named_expr(init, &name)?;
+                                    format!("(← if {x} matches .undef then {dflt} else pure {x})")
+                                }
+                                None => x,
+                            };
+                            let y = self.fresh("dv");
+                            pre.push(format!("let {y} := {val}"));
+                            pre.push(self.place_write(&Place::Name(name), &y, in_expr)?);
+                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                            let get = if p.computed {
+                                let ke = p.name.as_expression().ok_or("computed key")?;
+                                let k = self.fresh("dk");
+                                pre.push(format!("let {k} ← toKey (← {})", self.expr(ke)?));
+                                keys.push(k.clone());
+                                format!("(← getPropP d {src} {k})")
+                            } else {
+                                let key = p.name.static_name().ok_or("pattern key")?.to_string();
+                                keys.push(format!("(Str.ofString {})", lean_str(&key)));
+                                format!("(← builtinGetP d {src} {})", lean_str(&key))
+                            };
+                            self.assign_maybe_default(&p.binding, &get, pre, in_expr)?;
+                        }
+                    }
+                }
+                if let Some(rest) = &o.rest {
+                    let r = format!("(← objectRestP d {src} #[{}])", keys.join(", "));
+                    self.assign_target(&rest.target, &r, pre, in_expr)?;
+                }
+            }
+            _ => return refuse("assignment target"),
+        }
+        Ok(())
+    }
+
+    fn assign_maybe_default(
+        &mut self,
+        t: &AssignmentTargetMaybeDefault,
+        v: &str,
+        pre: &mut Vec<String>,
+        in_expr: bool,
+    ) -> R<()> {
+        match t {
+            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                let x = self.fresh("dv");
+                pre.push(format!("let {x} := {v}"));
+                let dflt = self.expr(&d.init)?;
+                let w = format!("(← if {x} matches .undef then {dflt} else pure {x})");
+                self.assign_target(&d.binding, &w, pre, in_expr)
+            }
+            other => {
+                let t = other.as_assignment_target().ok_or("assignment target")?;
+                self.assign_target(t, v, pre, in_expr)
+            }
+        }
     }
 
     /// `++x` / `x--`: ToNumeric of the old value, the new value written; the expression's value
@@ -1602,6 +1928,18 @@ impl<'s> Ctx<'s> {
         Ok(format!(
             "(newClosure (lk.base + {fid}) {})",
             self.captures(start)?
+        ))
+    }
+
+    /// A `function` declaration's or expression's closure: an ordinary function (neither async
+    /// nor a generator) has its own `prototype` and is a constructor (`newFunction`).
+    fn function_closure(&mut self, fid: usize, f: &Function) -> R<String> {
+        if f.r#async || f.generator {
+            return self.closure(fid, f.span.start);
+        }
+        Ok(format!(
+            "(newFunction (lk.base + {fid}) {})",
+            self.captures(f.span.start)?
         ))
     }
 
@@ -1694,6 +2032,11 @@ impl<'s> Ctx<'s> {
     /// ClassDefinitionEvaluation as `do` lines: returns the lines, the variable holding the
     /// class, and the lines running its static field initialisers.
     fn class_def(&mut self, c: &Class, cname: &str) -> R<(Vec<String>, String, Vec<String>)> {
+        // A declaration is named by its binding (`export default class {}`: "default").
+        let js_name = self.class_name.take().unwrap_or_else(|| match cname {
+            "%default" => "default".into(),
+            n => n.into(),
+        });
         if !c.decorators.is_empty() {
             return refuse("decorator");
         }
@@ -1709,12 +2052,17 @@ impl<'s> Ctx<'s> {
             }
         }
         self.class_privs.push(privs);
-        let r = self.class_def_inner(c, cname);
+        let r = self.class_def_inner(c, cname, &js_name);
         self.class_privs.pop();
         r
     }
 
-    fn class_def_inner(&mut self, c: &Class, cname: &str) -> R<(Vec<String>, String, Vec<String>)> {
+    fn class_def_inner(
+        &mut self,
+        c: &Class,
+        cname: &str,
+        js_name: &str,
+    ) -> R<(Vec<String>, String, Vec<String>)> {
         // Only the declaration itself, not classes inside it, is reachable from a module slot.
         let module_class = self.module_class.take();
         let mut lines = Vec::new();
@@ -1800,6 +2148,12 @@ impl<'s> Ctx<'s> {
         lines.push(format!(
             "let {f} ← classDefine (lk.base + {ctor_fid}) {caps} {derived} {par} {fields}"
         ));
+        // `name`, an own non-enumerable data property; a static `name` member replaces it.
+        lines.push(format!(
+            "defineMethod {f} {} {}",
+            js_str("name"),
+            js_str(js_name)
+        ));
         lines.push(format!("cellSet {home} {f}"));
         let proto = self.fresh("proto");
         lines.push(format!("let {proto} ← classProto {f}"));
@@ -1820,6 +2174,14 @@ impl<'s> Ctx<'s> {
                     let target = if m.r#static { &f } else { &proto };
                     let (key, kname) = self.member_key(&m.key, m.computed)?;
                     let fid = self.method_fn(m, &format!("{cname}.{kname}"))?;
+                    if !m.computed && !matches!(m.key, PropertyKey::NumericLiteral(_)) {
+                        let n = match m.kind {
+                            MethodDefinitionKind::Get => format!("get {kname}"),
+                            MethodDefinitionKind::Set => format!("set {kname}"),
+                            _ => kname.clone(),
+                        };
+                        self.js_names.insert(fid, n);
+                    }
                     if let Some((slot, n)) = &module_class
                         && !m.computed
                         && !matches!(m.key, PropertyKey::PrivateIdentifier(_))
@@ -1872,7 +2234,8 @@ impl<'s> Ctx<'s> {
                         return refuse("computed field name");
                     }
                 }
-                ClassElement::StaticBlock(_) => return refuse("static block"),
+                // run, with the static fields, by the static initialiser (`fields_fn`)
+                ClassElement::StaticBlock(_) => {}
                 ClassElement::AccessorProperty(_) => return refuse("accessor field"),
                 ClassElement::TSIndexSignature(_) => {}
             }
@@ -1904,20 +2267,21 @@ impl<'s> Ctx<'s> {
 
     fn method_fn(&mut self, m: &MethodDefinition, name: &str) -> R<usize> {
         let f = &m.value;
-        if f.generator {
-            return Ok(self.refused_fn(name, f.span.start, f.span.end, "generator method"));
-        }
         let body = f.body.as_ref().ok_or("method without a body")?;
         let opts = FnOpts {
-            is_async: f.r#async,
+            is_async: f.r#async || f.generator,
+            agen: f.generator && f.r#async,
+            sgen: f.generator && !f.r#async,
             home: Some(m.r#static),
             ..FnOpts::default()
         };
-        self.emit_fn(name, f.span.start, f.span.end, opts, |cx| {
+        let fid = self.emit_fn(name, f.span.start, f.span.end, opts, |cx| {
             let mut out = cx.prologue()?;
             out.push_str(&cx.function_body(&f.params, body, false)?);
             Ok(out)
-        })
+        })?;
+        self.arities.insert(fid, arity(&f.params));
+        Ok(fid)
     }
 
     /// The function that initialises a new instance's fields (`this` = the instance), or the
@@ -1943,7 +2307,8 @@ impl<'s> Ctx<'s> {
                 }
             }
         }
-        let fields: Vec<&PropertyDefinition> = c
+        // Fields and (static) `static { … }` blocks, in source order.
+        let fields: Vec<StaticItem> = c
             .body
             .body
             .iter()
@@ -1953,8 +2318,9 @@ impl<'s> Ctx<'s> {
                         && !p.declare
                         && p.r#type == PropertyDefinitionType::PropertyDefinition =>
                 {
-                    Some(&**p)
+                    Some(StaticItem::Field(p))
                 }
+                ClassElement::StaticBlock(b) if is_static => Some(StaticItem::Block(b)),
                 _ => None,
             })
             .collect();
@@ -1978,7 +2344,7 @@ impl<'s> Ctx<'s> {
         let key = fields_key(c, is_static);
         let label = if is_static { "<static>" } else { "<fields>" };
         let (start, end) = match (fields.first(), fields.last()) {
-            (Some(a), Some(b)) => (a.span.start, b.span.end),
+            (Some(a), Some(b)) => (a.span().start, b.span().end),
             _ => (c.span.start, c.span.start),
         };
         let opts = FnOpts {
@@ -1995,6 +2361,7 @@ impl<'s> Ctx<'s> {
                     continue;
                 };
                 let fid = cx.method_fn(m, &format!("{cname}.#{}", id.name))?;
+                cx.js_names.insert(fid, format!("#{}", id.name));
                 let clo = cx.closure(fid, m.value.span.start)?;
                 let _ = writeln!(
                     out,
@@ -2005,10 +2372,31 @@ impl<'s> Ctx<'s> {
             for n in &param_props {
                 let _ = writeln!(out, "{ind}defineField this {} Val.undef", js_str(n));
             }
-            for p in &fields {
-                let v = match &p.value {
-                    Some(e) => format!("(← {})", cx.expr(e)?),
-                    None => "Val.undef".into(),
+            for item in &fields {
+                let p = match item {
+                    StaticItem::Field(p) => p,
+                    StaticItem::Block(b) => {
+                        let _ = writeln!(out, "{ind}do");
+                        let mut inner = String::new();
+                        cx.block(&b.body, &mut inner, &format!("{ind}  "))?;
+                        if inner.is_empty() {
+                            let _ = writeln!(inner, "{ind}  pure ()");
+                        }
+                        out.push_str(&inner);
+                        continue;
+                    }
+                };
+                // A field's key names an anonymous function defined as its value.
+                let field_name = match (&p.key, p.computed) {
+                    (PropertyKey::StaticIdentifier(id), false) => Some(id.name.to_string()),
+                    (PropertyKey::StringLiteral(s), false) => Some(s.value.to_string()),
+                    (PropertyKey::PrivateIdentifier(id), _) => Some(format!("#{}", id.name)),
+                    _ => None,
+                };
+                let v = match (&p.value, field_name) {
+                    (Some(e), Some(n)) => format!("(← {})", cx.named_expr(e, &n)?),
+                    (Some(e), None) => format!("(← {})", cx.expr(e)?),
+                    (None, _) => "Val.undef".into(),
                 };
                 match &p.key {
                     PropertyKey::PrivateIdentifier(id) => {
@@ -2159,29 +2547,6 @@ impl<'s> Ctx<'s> {
         refuse("super outside a class member")
     }
 
-    /// A function outside the translated subset: an id whose calls are `unsup`, and its report.
-    fn refused_fn(&mut self, name: &str, start: u32, end: u32, why: &str) -> usize {
-        let fid = self.defs.len();
-        self.defs.push(None);
-        let line = self.line_of(start);
-        let lines = (self.line_of(end) + 1).saturating_sub(line).max(1);
-        let hash = fingerprint(&format!("refused: {why}"));
-        if self.fid_hash.len() <= fid {
-            self.fid_hash.resize(fid + 1, String::new());
-        }
-        self.fid_hash[fid] = hash.clone();
-        self.reports.push(FunctionReport {
-            name: name.into(),
-            line,
-            lines,
-            translated: false,
-            reason: Some(why.into()),
-            hash,
-            calls: vec![],
-        });
-        fid
-    }
-
     /// A function expression, declaration, arrow or method.
     #[allow(clippy::too_many_arguments)]
     fn function(
@@ -2200,11 +2565,42 @@ impl<'s> Ctx<'s> {
             is_async,
             ..FnOpts::default()
         };
-        self.emit_fn(name, start, end, opts, |cx| {
+        let fid = self.emit_fn(name, start, end, opts, |cx| {
             let mut out = cx.prologue()?;
             out.push_str(&cx.function_body(params, body, arrow == 2)?);
             Ok(out)
-        })
+        })?;
+        self.arities.insert(fid, arity(params));
+        Ok(fid)
+    }
+
+    /// A function declaration or expression: a sync generator is refused.
+    fn function_of(&mut self, name: &str, f: &Function) -> R<usize> {
+        let body = f.body.as_ref().ok_or("function without a body")?;
+        if !f.generator {
+            return self.function(
+                name,
+                f.span.start,
+                &f.params,
+                body,
+                0,
+                f.span.end,
+                f.r#async,
+            );
+        }
+        let opts = FnOpts {
+            is_async: true,
+            agen: f.r#async,
+            sgen: !f.r#async,
+            ..FnOpts::default()
+        };
+        let fid = self.emit_fn(name, f.span.start, f.span.end, opts, |cx| {
+            let mut out = cx.prologue()?;
+            out.push_str(&cx.function_body(&f.params, body, false)?);
+            Ok(out)
+        })?;
+        self.arities.insert(fid, arity(&f.params));
+        Ok(fid)
     }
 
     /// Emit a function definition whose body `body` produces, in a new frame keyed by `start`
@@ -2255,6 +2651,8 @@ impl<'s> Ctx<'s> {
             scope: vec![BTreeMap::new()],
             is_arrow: opts.arrow > 0,
             is_async: opts.is_async,
+            agen: opts.agen,
+            sgen: opts.sgen,
             ctor: opts.ctor.map(|derived| CtorFrame {
                 derived,
                 new_target: String::new(),
@@ -2263,11 +2661,11 @@ impl<'s> Ctx<'s> {
             home: opts.home,
         });
         let saved_flags = std::mem::take(&mut self.loop_flags);
-        let saved_switch = std::mem::replace(&mut self.in_switch, 0);
+        let saved_switch = std::mem::take(&mut self.switch_conts);
         let saved_js = std::mem::replace(&mut self.in_js, false);
         let result = body(self);
         self.loop_flags = saved_flags;
-        self.in_switch = saved_switch;
+        self.switch_conts = saved_switch;
         self.in_js = saved_js;
         let frame = self.frames.pop().expect("frame");
         let calls = self.calls.pop().unwrap_or_default();
@@ -2284,7 +2682,50 @@ impl<'s> Ctx<'s> {
             None => "Val.undef",
         };
         let _ = derived;
-        let run = if opts.is_async { "asyncRun do" } else { "do" };
+        let run = if opts.is_async && !opts.agen && !opts.sgen {
+            "asyncRun do"
+        } else {
+            "do"
+        };
+        let tail = if opts.agen {
+            "(← agenObject agS)"
+        } else {
+            tail
+        };
+        // An async generator: its state, then its body run to its start (the first request).
+        // A sync generator: called by the program, its generator object (the body not started);
+        // called with its state as one more argument (by the `for … of` running it), its body.
+        let result = result.map(|text| {
+            if opts.sgen {
+                let mut out = format!(
+                    "    let sgS ← sgenBodyState args\n    if isNullish sgS then return (← sgenNew (lk.base + {fid}) cap this args)\n    let args := sgenArgs args\n    let _ := args\n    sgenRun sgS do\n"
+                );
+                for line in text.lines() {
+                    if !line.is_empty() {
+                        out.push_str("  ");
+                    }
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                out.push_str("      return Val.undef\n");
+                return out;
+            }
+            if !opts.agen {
+                return text;
+            }
+            let mut out = String::from(
+                "    let agS ← agenNew\n    agenRun agS do\n      discard (← agenStart agS)\n",
+            );
+            for line in text.lines() {
+                if !line.is_empty() {
+                    out.push_str("  ");
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("      return Val.undef\n");
+            out
+        });
         if self.fid_hash.len() <= fid {
             self.fid_hash.resize(fid + 1, String::new());
         }
@@ -2444,21 +2885,9 @@ impl<'s> Ctx<'s> {
             }
         }
         for (f, name, b) in fns {
-            let fid = if f.generator {
-                self.refused_fn(&name, f.span.start, f.span.end, "generator function")
-            } else {
-                let body = f.body.as_ref().ok_or("function body")?;
-                self.function(
-                    &name,
-                    f.span.start,
-                    &f.params,
-                    body,
-                    0,
-                    f.span.end,
-                    f.r#async,
-                )?
-            };
-            let clo = self.closure(fid, f.span.start)?;
+            let fid = self.function_of(&name, f)?;
+            self.js_names.insert(fid, name.clone());
+            let clo = self.function_closure(fid, f)?;
             match b {
                 Binding::Cell => {
                     let _ = writeln!(out, "{ind}cellSet {} (← {clo})", self.lname(&name));
@@ -2518,13 +2947,13 @@ impl<'s> Ctx<'s> {
                     self.bind_pattern(&prop.value, &get, out, ind, mutable)?;
                 }
                 if let Some(rest) = &o.rest {
-                    let r = format!("(← objectRest {t} #[{}])", keys.join(", "));
+                    let r = format!("(← objectRestP d {t} #[{}])", keys.join(", "));
                     self.bind_pattern(&rest.argument, &r, out, ind, mutable)?;
                 }
             }
             BindingPattern::ArrayPattern(a) => {
                 let t = self.fresh("d");
-                let _ = writeln!(out, "{ind}let {t} ← iterate {v}");
+                let _ = writeln!(out, "{ind}let {t} ← iterate (← iterableOf d {v})");
                 for (i, el) in a.elements.iter().enumerate() {
                     if let Some(el) = el {
                         self.bind_pattern(
@@ -2543,7 +2972,12 @@ impl<'s> Ctx<'s> {
                 }
             }
             BindingPattern::AssignmentPattern(ap) => {
-                let d = self.expr(&ap.right)?;
+                let d = match &ap.left {
+                    BindingPattern::BindingIdentifier(id) => {
+                        self.named_expr(&ap.right, &id.name)?
+                    }
+                    _ => self.expr(&ap.right)?,
+                };
                 let t = self.fresh("dv");
                 let _ = writeln!(out, "{ind}let {t} := {v}");
                 let w = format!("(← if {t} matches .undef then {d} else pure {t})");
@@ -2631,9 +3065,12 @@ impl<'s> Ctx<'s> {
                             self.precreated.insert((depth, scope_depth, n));
                         }
                     }
-                    let val = match &d.init {
-                        Some(e) => format!("(← {})", self.expr(e)?),
-                        None => "Val.undef".into(),
+                    let val = match (&d.init, &d.id) {
+                        (Some(e), BindingPattern::BindingIdentifier(id)) => {
+                            format!("(← {})", self.named_expr(e, &id.name)?)
+                        }
+                        (Some(e), _) => format!("(← {})", self.expr(e)?),
+                        (None, _) => "Val.undef".into(),
                     };
                     self.bind_pattern(&d.id, &val, out, ind, mutable)?;
                 }
@@ -2644,7 +3081,12 @@ impl<'s> Ctx<'s> {
                     .frames
                     .last()
                     .and_then(|f| f.ctor.as_ref().map(|c| c.derived));
+                let agen = self.frames.last().is_some_and(|f| f.agen);
                 match (&r.argument, ctor) {
+                    // An async generator's `return x` awaits `x`.
+                    (Some(e), None) if agen => {
+                        let _ = writeln!(out, "{ind}return (← awaitV (← {}))", self.expr(e)?);
+                    }
                     (Some(e), None) => {
                         let _ = writeln!(out, "{ind}return (← {})", self.expr(e)?);
                     }
@@ -2680,33 +3122,95 @@ impl<'s> Ctx<'s> {
                 let _ = writeln!(out, "{ind}throwVal (← {})", self.expr(&t.argument)?);
             }
             Statement::WhileStatement(w) => {
-                self.looped(None, Some(&w.test), None, &w.body, out, ind, false)?
+                self.looped(&[], Some(&w.test), None, &w.body, out, ind, false)?
             }
             Statement::DoWhileStatement(w) => {
-                self.looped(None, Some(&w.test), None, &w.body, out, ind, true)?
+                self.looped(&[], Some(&w.test), None, &w.body, out, ind, true)?
             }
             Statement::ForStatement(f) => {
                 self.frame().scope.push(BTreeMap::new());
+                // `let` variables a closure captures: one cell per iteration, copied forward
+                // before the update (CreatePerIterationEnvironment).
+                let mut per_iter: Vec<String> = Vec::new();
                 let r: R<()> = (|| {
                     if let Some(init) = &f.init {
                         match init {
                             ForStatementInit::VariableDeclaration(v) => {
-                                if v.kind != VariableDeclarationKind::Let
-                                    && v.kind != VariableDeclarationKind::Var
+                                // A `const` is a `let` the loop never assigns.
+                                let lexical = v.kind != VariableDeclarationKind::Var;
+                                if lexical
+                                    && v.kind != VariableDeclarationKind::Let
+                                    && v.kind != VariableDeclarationKind::Const
                                 {
-                                    return refuse("const in a for loop head");
+                                    return refuse("using declaration in a for loop head");
                                 }
                                 for d in &v.declarations {
-                                    if self.frames.last().unwrap().info.captured.iter().any(|c| {
-                                        matches!(&d.id, BindingPattern::BindingIdentifier(id) if id.name == c.as_str())
-                                    }) {
-                                        return refuse("for-loop variable captured by a closure (per-iteration binding)");
-                                    }
-                                    let val = match &d.init {
-                                        Some(e) => format!("(← {})", self.expr(e)?),
-                                        None => "Val.undef".into(),
+                                    let captured = match &d.id {
+                                        BindingPattern::BindingIdentifier(id) => self
+                                            .frames
+                                            .last()
+                                            .unwrap()
+                                            .info
+                                            .captured
+                                            .iter()
+                                            .any(|c| id.name == c.as_str())
+                                            .then(|| id.name.to_string()),
+                                        _ => None,
                                     };
-                                    self.bind_pattern(&d.id, &val, out, ind, true)?;
+                                    let val = match (&d.init, &d.id) {
+                                        (Some(e), BindingPattern::BindingIdentifier(id)) => {
+                                            format!("(← {})", self.named_expr(e, &id.name)?)
+                                        }
+                                        (Some(e), _) => format!("(← {})", self.expr(e)?),
+                                        (None, _) => "Val.undef".into(),
+                                    };
+                                    match captured {
+                                        Some(name) if lexical => {
+                                            if !matches!(self.declare(&name), Binding::Cell) {
+                                                return refuse(
+                                                    "for-loop variable captured by a closure (per-iteration binding)",
+                                                );
+                                            }
+                                            // Its own Lean name: the loop rebinds it, and a
+                                            // sibling loop's variable of the same name is another.
+                                            self.tmp += 1;
+                                            let l = format!("{}_s{}", ident(&name), self.tmp);
+                                            let depth = self.frames.len();
+                                            let at = self.frame().scope.len() - 1;
+                                            self.shadow_names
+                                                .insert((depth, at, name.clone()), l.clone());
+                                            let _ =
+                                                writeln!(out, "{ind}let mut {l} ← cellNew {val}");
+                                            per_iter.push(l);
+                                        }
+                                        Some(_) => {
+                                            return refuse("for-loop var captured by a closure");
+                                        }
+                                        None => match &d.id {
+                                            // Its own Lean name: a sibling loop's variable of the
+                                            // same name is another `let mut`.
+                                            BindingPattern::BindingIdentifier(id) if lexical => {
+                                                let name = id.name.to_string();
+                                                let b = self.declare(&name);
+                                                self.tmp += 1;
+                                                let l = format!("{}_s{}", ident(&name), self.tmp);
+                                                let depth = self.frames.len();
+                                                let at = self.frame().scope.len() - 1;
+                                                self.shadow_names
+                                                    .insert((depth, at, name.clone()), l.clone());
+                                                if matches!(b, Binding::Cell) {
+                                                    let _ = writeln!(
+                                                        out,
+                                                        "{ind}let {l} ← cellNew {val}"
+                                                    );
+                                                } else {
+                                                    let _ =
+                                                        writeln!(out, "{ind}let mut {l} := {val}");
+                                                }
+                                            }
+                                            _ => self.bind_pattern(&d.id, &val, out, ind, true)?,
+                                        },
+                                    }
                                 }
                             }
                             other => {
@@ -2716,7 +3220,7 @@ impl<'s> Ctx<'s> {
                         }
                     }
                     self.looped(
-                        None,
+                        &per_iter,
                         f.test.as_ref(),
                         f.update.as_ref(),
                         &f.body,
@@ -2732,10 +3236,11 @@ impl<'s> Ctx<'s> {
             Statement::ForOfStatement(f) => {
                 let it = self.expr(&f.right)?;
                 let x = self.fresh("it");
-                let _ = writeln!(out, "{ind}for {x} in (← iterate (← {it})) do");
+                let _ = writeln!(out, "{ind}for {x} in (← forOfIter d (← {it})) do");
                 let _ = writeln!(out, "{ind}  tick");
                 self.frame().scope.push(BTreeMap::new());
                 self.loop_flags.push(String::new());
+                let saved_switch = std::mem::take(&mut self.switch_conts);
                 let r: R<()> = (|| {
                     let inner = format!("{ind}  ");
                     match &f.left {
@@ -2759,6 +3264,7 @@ impl<'s> Ctx<'s> {
                     out.push_str(&body);
                     Ok(())
                 })();
+                self.switch_conts = saved_switch;
                 self.loop_flags.pop();
                 self.frame().scope.pop();
                 r?
@@ -2770,6 +3276,7 @@ impl<'s> Ctx<'s> {
                 let _ = writeln!(out, "{ind}  tick");
                 self.frame().scope.push(BTreeMap::new());
                 self.loop_flags.push(String::new());
+                let saved_switch = std::mem::take(&mut self.switch_conts);
                 let r: R<()> = (|| {
                     let inner = format!("{ind}  ");
                     match &f.left {
@@ -2783,6 +3290,7 @@ impl<'s> Ctx<'s> {
                     out.push_str(&body);
                     Ok(())
                 })();
+                self.switch_conts = saved_switch;
                 self.loop_flags.pop();
                 self.frame().scope.pop();
                 r?
@@ -2806,10 +3314,16 @@ impl<'s> Ctx<'s> {
                 if c.label.is_some() {
                     return refuse("labelled continue");
                 }
-                if self.in_switch > 0 {
-                    return refuse("continue inside switch");
+                match self.switch_conts.last() {
+                    // out of the switch's one-pass loop, then on with the enclosing loop
+                    Some(cont) => {
+                        let _ = writeln!(out, "{ind}{cont} := true");
+                        let _ = writeln!(out, "{ind}break");
+                    }
+                    None => {
+                        let _ = writeln!(out, "{ind}continue");
+                    }
                 }
-                let _ = writeln!(out, "{ind}continue");
             }
             Statement::TryStatement(t) => {
                 let _ = writeln!(out, "{ind}try");
@@ -2825,6 +3339,13 @@ impl<'s> Ctx<'s> {
                     let _ = writeln!(out, "{ind}  match {e} with");
                     let _ = writeln!(out, "{ind}  | .throw {e}v => do");
                     let inner = format!("{ind}      ");
+                    // A generator's `return()` passes its `catch` clauses (to its `finally`s).
+                    if self.frames.last().is_some_and(|f| f.agen || f.sgen) {
+                        let _ = writeln!(
+                            out,
+                            "{inner}if (← agenIsReturn {e}v) then throw (.throw {e}v)"
+                        );
+                    }
                     self.frame().scope.push(BTreeMap::new());
                     let r: R<()> = (|| {
                         let mut hb = String::new();
@@ -2865,8 +3386,12 @@ impl<'s> Ctx<'s> {
                 {
                     return refuse("default case not last");
                 }
+                let cont = self.fresh("cont");
+                let cont_decl = format!("{ind}let mut {cont} := false\n");
+                let cont_at = out.len();
+                out.push_str(&cont_decl);
                 let _ = writeln!(out, "{ind}for _ in [0:1] do");
-                self.in_switch += 1;
+                self.switch_conts.push(cont.clone());
                 self.loop_flags.push(String::new());
                 let r: R<()> = (|| {
                     let inner = format!("{ind}  ");
@@ -2897,8 +3422,23 @@ impl<'s> Ctx<'s> {
                     Ok(())
                 })();
                 self.loop_flags.pop();
-                self.in_switch -= 1;
-                r?
+                self.switch_conts.pop();
+                r?;
+                if !out[cont_at + cont_decl.len()..].contains(&format!("{cont} := true")) {
+                    out.replace_range(cont_at..cont_at + cont_decl.len(), "");
+                    return Ok(());
+                }
+                // a `continue` inside it: of the enclosing loop (through an enclosing switch)
+                let _ = writeln!(out, "{ind}if {cont} then");
+                match self.switch_conts.last() {
+                    Some(outer) => {
+                        let _ = writeln!(out, "{ind}  {outer} := true");
+                        let _ = writeln!(out, "{ind}  break");
+                    }
+                    None => {
+                        let _ = writeln!(out, "{ind}  continue");
+                    }
+                }
             }
             Statement::LabeledStatement(_) => return refuse("label"),
             Statement::ClassDeclaration(c) => self.class_decl(c, out, ind)?,
@@ -2913,27 +3453,36 @@ impl<'s> Ctx<'s> {
         Ok(())
     }
 
-    /// `for await (x of xs)` over a sync iterable (CreateAsyncFromSyncIterator): each step
-    /// awaits the iterator result, which settles after the value's own promise; a throw from the
-    /// body closes the iterator, which awaits once more. Leaving the loop with `break` or
-    /// `return` (another close) is not modelled.
+    /// `for await (x of xs)`: `xs[Symbol.asyncIterator]()` stepped lazily, each `next()` result
+    /// awaited, or a sync iterable's values (CreateAsyncFromSyncIterator: each step settles after
+    /// the value's own promise). A throw from the body or a `break` closes the iterator (its
+    /// `return()` awaited). Leaving the loop with `return` (another close) is not modelled.
     fn for_await(&mut self, f: &ForOfStatement, out: &mut String, ind: &str) -> R<()> {
         if !self.frames.last().is_some_and(|f| f.is_async) {
             return refuse("for await outside an async function");
         }
-        if leaves_loop(&f.body) {
-            return refuse("break or return inside for await");
+        if leaves(&f.body, false) {
+            return refuse("return or a labelled break inside for await");
         }
         let it = self.expr(&f.right)?;
-        let x = self.fresh("it");
+        let iter = self.fresh("iter");
+        let flag = self.fresh("done");
+        let brk = self.fresh("broke");
         let r = self.fresh("ir");
-        let _ = writeln!(out, "{ind}for {x} in (← forAwaitItems (← {it})) do");
+        let _ = writeln!(out, "{ind}let {iter} ← forAwaitOpen d (← {it})");
+        let _ = writeln!(out, "{ind}let mut {flag} := false");
+        let _ = writeln!(out, "{ind}let mut {brk} := false");
+        let _ = writeln!(out, "{ind}for _ in [0:loopBound] do");
         let inner = format!("{ind}  ");
         let _ = writeln!(out, "{inner}tick");
-        let _ = writeln!(out, "{inner}let {r} ← awaitV (← forAwaitNext {x})");
+        let _ = writeln!(out, "{inner}let {r} ← awaitV (← forAwaitStep d {iter})");
+        let _ = writeln!(out, "{inner}if truthy (← builtinGetP d {r} \"done\") then");
+        let _ = writeln!(out, "{inner}  {flag} := true");
+        let _ = writeln!(out, "{inner}  break");
         let xv = format!("(← builtinGetP d {r} \"value\")");
         self.frame().scope.push(BTreeMap::new());
-        self.loop_flags.push(String::new());
+        // a `break` in the body leaves through `brk`: the iterator is closed after the loop
+        self.loop_flags.push(brk.clone());
         let res: R<()> = (|| {
             match &f.left {
                 ForStatementLeft::VariableDeclaration(v) => {
@@ -2950,13 +3499,15 @@ impl<'s> Ctx<'s> {
             }
             let e = self.fresh("fe");
             let _ = writeln!(out, "{inner}try");
-            let body = self.sub(&f.body, &inner)?;
-            out.push_str(&body);
+            let saved = std::mem::take(&mut self.switch_conts);
+            let body = self.sub(&f.body, &inner);
+            self.switch_conts = saved;
+            out.push_str(&body?);
             let _ = writeln!(out, "{inner}catch {e} =>");
             let _ = writeln!(out, "{inner}  match {e} with");
             let _ = writeln!(
                 out,
-                "{inner}  | .throw {e}v => do discard (awaitV Val.undef); throw (.throw {e}v)"
+                "{inner}  | .throw {e}v => do discard (awaitV (← forAwaitClose d {iter})); throw (.throw {e}v)"
             );
             let _ = writeln!(out, "{inner}  | other => throw other");
             Ok(())
@@ -2964,7 +3515,9 @@ impl<'s> Ctx<'s> {
         self.loop_flags.pop();
         self.frame().scope.pop();
         res?;
-        let _ = writeln!(out, "{ind}discard (awaitV (← forAwaitNext Val.undef))");
+        let _ = writeln!(out, "{ind}if !{flag} && !{brk} then throw .fuel");
+        let _ = writeln!(out, "{ind}if {brk} then");
+        let _ = writeln!(out, "{ind}  discard (awaitV (← forAwaitClose d {iter}))");
         Ok(())
     }
 
@@ -3006,7 +3559,7 @@ impl<'s> Ctx<'s> {
     #[allow(clippy::too_many_arguments)]
     fn looped(
         &mut self,
-        _init: Option<()>,
+        per_iter: &[String],
         test: Option<&Expression>,
         update: Option<&Expression>,
         body: &Statement,
@@ -3021,11 +3574,17 @@ impl<'s> Ctx<'s> {
         let _ = writeln!(out, "{ind}let mut {first} := true");
         let _ = writeln!(out, "{ind}for _ in [0:loopBound] do");
         let _ = writeln!(out, "{inner}tick");
-        if let Some(u) = update {
+        if update.is_some() || !per_iter.is_empty() {
             let mut us = String::new();
-            self.expr_stmt(u, &mut us, &format!("{inner}  "))?;
-            let _ = writeln!(out, "{inner}if !{first} then");
-            out.push_str(&us);
+            for l in per_iter {
+                let _ = writeln!(out, "{inner}if !{first} then");
+                let _ = writeln!(out, "{inner}  {l} ← cellNew (← cellGet {l})");
+            }
+            if let Some(u) = update {
+                self.expr_stmt(u, &mut us, &format!("{inner}  "))?;
+                let _ = writeln!(out, "{inner}if !{first} then");
+                out.push_str(&us);
+            }
         }
         if let Some(t) = test {
             let tv = self.expr(t)?;
@@ -3039,9 +3598,9 @@ impl<'s> Ctx<'s> {
         }
         let _ = writeln!(out, "{inner}{first} := false");
         self.loop_flags.push(flag.clone());
-        let saved = std::mem::replace(&mut self.in_switch, 0);
+        let saved = std::mem::take(&mut self.switch_conts);
         let b = self.sub(body, ind);
-        self.in_switch = saved;
+        self.switch_conts = saved;
         self.loop_flags.pop();
         out.push_str(&b?);
         let _ = writeln!(out, "{ind}if !{flag} then throw .fuel");
@@ -3083,12 +3642,17 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         infos,
         module_vars: BTreeMap::new(),
         defs: vec![],
+        arities: BTreeMap::new(),
+        js_names: BTreeMap::new(),
+        name_hint: None,
+        class_name: None,
+        method_value: None,
         reports: vec![],
         pending: vec![],
         frames: vec![],
         tmp: 0,
         loop_flags: vec![],
-        in_switch: 0,
+        switch_conts: vec![],
         class_privs: vec![],
         in_js: false,
         shadow_names: BTreeMap::new(),
@@ -3356,37 +3920,53 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         let slot = cx.module_vars[&name];
         let _ = writeln!(
             instantiate,
-            "    cellSet (mod[{slot}]!) (← newClosure (lk.base + {fid}) #[])"
+            "    cellSet (mod[{slot}]!) (← {} (lk.base + {fid}) #[])",
+            if f.r#async || f.generator {
+                "newClosure"
+            } else {
+                "newFunction"
+            }
         );
         let start = f.span.start;
         let line = cx.line_of(start);
-        let lines = cx.line_of(f.span.end) - line + 1;
         cx.callable
             .push((name.clone(), line, fid, format!("cellGet (mod[{slot}]!)")));
-        if f.generator {
-            cx.reports.push(FunctionReport {
-                name,
-                line,
-                lines,
-                translated: false,
-                reason: Some("generator function".into()),
-                hash: fingerprint("refused: generator function"),
-                calls: vec![],
-            });
+        if f.body.is_none() {
             continue;
         }
-        let Some(body) = &f.body else { continue };
         // Translate into a fresh slot, then move it to the reserved id.
-        let tmp_fid = match cx.function(&name, start, &f.params, body, 0, f.span.end, f.r#async) {
+        let tmp_fid = match cx.function_of(&name, f) {
             Ok(i) => i,
             Err(_) => continue,
         };
         let def = cx.defs[tmp_fid].take();
         if let Some(text) = def {
-            cx.defs[fid] =
-                Some(text.replacen(&format!("def f{tmp_fid} "), &format!("def f{fid} "), 1));
+            // (a generator function names itself: its generator object runs it)
+            cx.defs[fid] = Some(
+                text.replacen(&format!("def f{tmp_fid} "), &format!("def f{fid} "), 1)
+                    .replacen(
+                        &format!("sgenNew (lk.base + {tmp_fid}) "),
+                        &format!("sgenNew (lk.base + {fid}) "),
+                        1,
+                    ),
+            );
         }
+        // A declaration's name; `export default function () {}` is named `default`.
+        cx.js_names.insert(
+            fid,
+            if name == "%default" {
+                "default".into()
+            } else {
+                name.clone()
+            },
+        );
         cx.fid_hash[fid] = cx.fid_hash[tmp_fid].clone();
+        if let Some(n) = cx.arities.get(&tmp_fid).copied() {
+            cx.arities.insert(fid, n);
+        }
+        if let Some(n) = cx.js_names.get(&tmp_fid).cloned() {
+            cx.js_names.insert(fid, n);
+        }
     }
     // The module's own calls are those of its top-level code (functions were reported).
     cx.calls = vec![BTreeSet::new()];
@@ -3402,6 +3982,8 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         // Module code has no `this` of its own (ESM: undefined).
         is_arrow: true,
         is_async: tla,
+        agen: false,
+        sgen: false,
         ctor: None,
         home: None,
     });
@@ -3441,7 +4023,7 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
                     if let ExportDefaultDeclarationKind::ClassDeclaration(c) = &e.declaration {
                         cx.class_decl(c, &mut init_body, "    ")?;
                     } else if let Some(x) = e.declaration.as_expression() {
-                        let v = cx.expr(x)?;
+                        let v = cx.named_expr(x, "default")?;
                         let slot = cx.module_vars["%default"];
                         let _ = writeln!(init_body, "    cellSet (mod[{slot}]!) (← {v})");
                     } else if !matches!(
@@ -3496,9 +4078,29 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
         }
     }
     let _ = writeln!(lean, "  | _ => unsup \"untranslated function\"\n");
+    let arities: Vec<String> = (0..cx.defs.len())
+        .map(|i| cx.arities.get(&i).copied().unwrap_or(0).to_string())
+        .collect();
     let _ = writeln!(
         lean,
-        "/-- The module run on its own: its functions call each other with one unit of fuel per call. -/\ndef localDispatch : Nat → Array Val → Dispatch\n  | 0, _ => fun _ _ _ _ => throw .fuel\n  | fuel + 1, mod => fun fid this cap args => do\n    tick\n    dispatchL ⟨localDispatch fuel mod, mod, 0⟩ fid this cap args\n\ndef dispatch (fuel : Nat) (mod : Array Val) : Dispatch := localDispatch fuel mod\n"
+        "/-- Each function's `length` by id. -/\ndef arities : Array Nat := #[{}]\n",
+        arities.join(", ")
+    );
+    // `?` marks a name the source does not decide (a real `?` name is recorded as unknown too).
+    let names: Vec<String> = (0..cx.defs.len())
+        .map(|i| match cx.js_names.get(&i) {
+            Some(n) if n != "?" => lean_str(n),
+            _ => "\"?\"".to_string(),
+        })
+        .collect();
+    let _ = writeln!(
+        lean,
+        "/-- Each function's `name` by id (`?`: not decided by the source). -/\ndef names : Array String := #[{}]\n",
+        names.join(", ")
+    );
+    let _ = writeln!(
+        lean,
+        "/-- The module run on its own: its functions call each other with one unit of fuel per call. -/\ndef localDispatch : Nat → Array Val → Dispatch\n  | 0, _ => fun _ _ _ _ => throw .fuel\n  | fuel + 1, mod => fun fid this cap args => do\n    tick\n    if fid == arityFid then return .num (Float.ofNat ((arities[fidArg args]?).getD 0))\n    if fid == nameFid then\n      let n := (names[fidArg args]?).getD \"?\"\n      if n == \"?\" then unsup \"the name of a function the source does not name statically\"\n      return .str (Str.ofString n)\n    withCallDepth (dispatchL ⟨localDispatch fuel mod, mod, 0⟩ fid this cap args)\n\ndef dispatch (fuel : Nat) (mod : Array Val) : Dispatch := localDispatch fuel mod\n"
     );
     let tdz: Vec<&str> = own
         .iter()
@@ -3618,6 +4220,18 @@ pub fn translate(path: &str, source: &str, module_name: &str) -> ModuleReport {
 }
 
 /// FNV-1a, 64 bits, as 16 hex digits: a stable fingerprint (not a security hash).
+/// A function's `length`: its parameters before the first one with a default (a rest
+/// parameter is not counted).
+fn arity(params: &FormalParameters) -> usize {
+    params
+        .items
+        .iter()
+        .take_while(|p| {
+            p.initializer.is_none() && !matches!(p.pattern, BindingPattern::AssignmentPattern(_))
+        })
+        .count()
+}
+
 fn fingerprint(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
@@ -3712,9 +4326,12 @@ impl Ctx<'_> {
                 ) => Some((id.name.to_string(), e.span().start, self.defs.len())),
                 _ => None,
             };
-            let val = match &d.init {
-                Some(e) => format!("(← {})", self.expr(e)?),
-                None => "Val.undef".into(),
+            let val = match (&d.init, &d.id) {
+                (Some(e), BindingPattern::BindingIdentifier(id)) => {
+                    format!("(← {})", self.named_expr(e, &id.name)?)
+                }
+                (Some(e), _) => format!("(← {})", self.expr(e)?),
+                (None, _) => "Val.undef".into(),
             };
             self.bind_module(&d.id, &val, out)?;
             if let Some((name, start, fid)) = fn_init {
@@ -3764,14 +4381,14 @@ impl Ctx<'_> {
                     self.bind_module(&prop.value, &get, out)?;
                 }
                 if let Some(rest) = &o.rest {
-                    let r = format!("(← objectRest {t} #[{}])", keys.join(", "));
+                    let r = format!("(← objectRestP d {t} #[{}])", keys.join(", "));
                     self.bind_module(&rest.argument, &r, out)?;
                 }
                 Ok(())
             }
             BindingPattern::ArrayPattern(a) => {
                 let t = self.fresh("d");
-                let _ = writeln!(out, "    let {t} ← iterate {v}");
+                let _ = writeln!(out, "    let {t} ← iterate (← iterableOf d {v})");
                 for (i, el) in a.elements.iter().enumerate() {
                     if let Some(el) = el {
                         self.bind_module(el, &format!("(({t}[{i}]?).getD Val.undef)"), out)?;
@@ -3785,7 +4402,12 @@ impl Ctx<'_> {
                 Ok(())
             }
             BindingPattern::AssignmentPattern(ap) => {
-                let d = self.expr(&ap.right)?;
+                let d = match &ap.left {
+                    BindingPattern::BindingIdentifier(id) => {
+                        self.named_expr(&ap.right, &id.name)?
+                    }
+                    _ => self.expr(&ap.right)?,
+                };
                 let t = self.fresh("dv");
                 let _ = writeln!(out, "    let {t} := {v}");
                 let w = format!("(← if {t} matches .undef then {d} else pure {t})");
@@ -4074,6 +4696,8 @@ pub fn link_program_aliased(
         "open JsLean\n\nset_option maxRecDepth 8192\n\nnamespace {ns}\n"
     );
     // The dispatch over all modules, by program-wide function id.
+    // A module every instance shares: the platform shims (the OS and runtime of each process).
+    let shared = |m: &LinkInput| m.path.starts_with("__shims/");
     fn tree(out: &mut String, mods: &[LinkInput], bases: &[usize], ids: &[usize], ind: &str) {
         match ids {
             [] => {
@@ -4081,15 +4705,23 @@ pub fn link_program_aliased(
             }
             [k] => {
                 let b = bases[*k];
-                let _ = writeln!(
-                    out,
-                    "{ind}{}.dispatchL ⟨progDispatch fuel, mods[{k}]!, {b}⟩ (gfid - {b}) this cap args",
-                    mods[*k].module
-                );
+                if mods[*k].path.starts_with("__shims/") {
+                    let _ = writeln!(
+                        out,
+                        "{ind}{}.dispatchL ⟨progDispatch fuel, mods[{k}]!, {b}⟩ (g - {b}) this cap args",
+                        mods[*k].module
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{ind}do\n{ind}  modify fun h => {{ h with inst := inst }}\n{ind}  {}.dispatchL ⟨progDispatch fuel, mods[inst * moduleCount + {k}]!, inst * progSize + {b}⟩ (g - {b}) this cap args",
+                        mods[*k].module
+                    );
+                }
             }
             _ => {
                 let mid = ids.len() / 2;
-                let _ = writeln!(out, "{ind}if gfid < {} then", bases[ids[mid]]);
+                let _ = writeln!(out, "{ind}if g < {} then", bases[ids[mid]]);
                 tree(out, mods, bases, &ids[..mid], &format!("{ind}  "));
                 let _ = writeln!(out, "{ind}else");
                 tree(out, mods, bases, &ids[mid..], &format!("{ind}  "));
@@ -4101,12 +4733,49 @@ pub fn link_program_aliased(
         .collect();
     let _ = writeln!(
         out,
-        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes). -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    traceCall gfid\n    let mods := (← get).modules\n    let outer := (← get).running\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (do"
+        "/-- The program's function count: instance `i`'s functions have ids `i * progSize + g`. -/\ndef progSize : Nat := {}\n\n/-- The program's module count: instance `i`'s copy of module `k` is `i * moduleCount + k`. -/\ndef moduleCount : Nat := {}\n\n/-- Per module: whether every instance shares it (the platform shims). -/\ndef shared : Array Bool := #[{}]\n",
+        next,
+        mods.len(),
+        mods.iter()
+            .map(|m| if shared(m) { "true" } else { "false" })
+            .collect::<Vec<_>>()
+            .join(", ")
     );
-    tree(&mut out, mods, &bases, &with_fns, "      ");
+    // Function lengths (`f.length`), found by the same search over module bases.
+    fn arity_tree(out: &mut String, mods: &[LinkInput], bases: &[usize], ids: &[usize], ind: &str) {
+        match ids {
+            [] => {
+                let _ = writeln!(out, "{ind}0");
+            }
+            [k] => {
+                let b = bases[*k];
+                let _ = writeln!(out, "{ind}{}.arities[g - {b}]!", mods[*k].module);
+            }
+            _ => {
+                let mid = ids.len() / 2;
+                let _ = writeln!(out, "{ind}if g < {} then", bases[ids[mid]]);
+                arity_tree(out, mods, bases, &ids[..mid], &format!("{ind}  "));
+                let _ = writeln!(out, "{ind}else");
+                arity_tree(out, mods, bases, &ids[mid..], &format!("{ind}  "));
+            }
+        }
+    }
     let _ = writeln!(
         out,
-        "      ) fun e => do\n        -- A JavaScript throw may be caught outside: the caller runs again.\n        if e matches .throw _ then modify fun h => {{ h with running := outer }}\n        throw e\n    modify fun h => {{ h with running := outer }}\n    return r"
+        "/-- A function's `length` by program-wide id (any instance). -/\ndef arityOf (gfid : Nat) : Nat :=\n  let g := gfid % progSize"
+    );
+    arity_tree(&mut out, mods, &bases, &with_fns, "  ");
+    let _ = writeln!(out);
+    // The dispatch is emitted after the definitions it uses (instantiation, for `spawn`).
+    let mut pd = String::new();
+    let _ = writeln!(
+        pd,
+        "/-- Every module's functions by program-wide id; one unit of fuel per call. The running\nfunction is kept in `Heap.running` (left at the innermost one when an error escapes), and its\ninstance in `Heap.inst` (a shared module's function keeps the caller's). `spawnFid` starts a\nfresh instance (`spawnD`); `arityFid` answers a function's `length`. -/\ndef progDispatch : Nat → Dispatch\n  | 0 => fun _ _ _ _ => throw .fuel\n  | fuel + 1 => fun gfid this cap args => do\n    tick\n    traceCall gfid\n    if gfid == spawnFid then return ← spawnD (progDispatch fuel) args\n    if gfid == arityFid then return .num (Float.ofNat (arityOf (fidArg args)))\n    if gfid == nameFid then unsup \"a function's name in the compiled program\"\n    let mods := (← get).modules\n    let outer := (← get).running\n    let outerInst := (← get).inst\n    let inst := gfid / progSize\n    let g := gfid % progSize\n    -- an instance that exited runs nothing more: its own code stops, and a call into it from\n    -- elsewhere does nothing\n    checkHalted outerInst\n    if inst > 0 && (← get).halted.contains inst then return .undef\n    modify fun h => {{ h with running := gfid }}\n    let r ← tryCatch (withCallDepth do"
+    );
+    tree(&mut pd, mods, &bases, &with_fns, "      ");
+    let _ = writeln!(
+        pd,
+        "      ) fun e => do\n        -- A JavaScript throw may be caught outside: the caller runs again.\n        if e matches .throw _ then modify fun h => {{ h with running := outer, inst := outerInst }}\n        -- `process.exit` in an instance this call entered from another: the caller goes on\n        if inst > 0 && inst != outerInst && isHalt e then\n          modify fun h => {{ h with running := outer, inst := outerInst }}\n          return .undef\n        throw e\n    modify fun h => {{ h with running := outer, inst := outerInst }}\n    return r"
     );
     // Instantiation, as data for `linkModules`: own cells, namespaces, bound imports.
     let mut linked = 0;
@@ -4167,12 +4836,12 @@ pub fn link_program_aliased(
     );
     let _ = writeln!(
         out,
-        "def instantiateOne (fuel : Nat) (mi : Nat) : JS Unit := do\n  let mods := (← get).modules\n  match mi with"
+        "/-- Instantiate module copy `v` (module `v % moduleCount` of instance `v / moduleCount`). -/\ndef instantiateOneD (pd : Dispatch) (v : Nat) : JS Unit := do\n  let mods := (← get).modules\n  let inst := v / moduleCount\n  let _ := inst\n  match v % moduleCount with"
     );
     for (k, m) in mods.iter().enumerate() {
         let _ = writeln!(
             out,
-            "  | {k} => {}.instantiate ⟨progDispatch fuel, mods[{k}]!, {}⟩",
+            "  | {k} => {}.instantiate ⟨pd, mods[v]!, inst * progSize + {}⟩",
             m.module, bases[k]
         );
     }
@@ -4196,18 +4865,48 @@ pub fn link_program_aliased(
     );
     let _ = writeln!(
         out,
-        "def runBody (fuel : Nat) (mi : Nat) : JS Unit := do\n  let mods := (← get).modules\n  match mi with"
+        "def runBodyD (pd : Dispatch) (v : Nat) : JS Unit := do\n  let mods := (← get).modules\n  let inst := v / moduleCount\n  let _ := inst\n  match v % moduleCount with"
     );
     for (k, m) in mods.iter().enumerate() {
         let _ = writeln!(
             out,
-            "  | {k} => {}.body ⟨progDispatch fuel, mods[{k}]!, {}⟩",
+            "  | {k} => {}.body ⟨pd, mods[v]!, inst * progSize + {}⟩",
             m.module, bases[k]
         );
     }
+    let paths: Vec<String> = mods.iter().map(|m| lean_str(&m.path)).collect();
     let _ = writeln!(
         out,
-        "  | _ => unsup \"no such module\"\n\n/-- Link module `mi` and what it imports (those not linked yet: environments, then function\ndeclarations). -/\ndef link (fuel : Nat) (mi : Nat) : JS Unit := do\n  for k in ← linkModules tdzs bindings namespaces requests mi Node.platformValue? do instantiateOne fuel k\n\n/-- Link and evaluate module `mi` with what it imports. -/\ndef evaluate (fuel : Nat) (mi : Nat) : JS Unit := do\n  link fuel mi\n  evaluateModules requests (runBody fuel) mi\n"
+        "  | _ => unsup \"no such module\"\n\ndef paths : Array String := #[{}]\n\ndef moduleIndex (path : String) : Option Nat := paths.findIdx? (· == path)\n",
+        paths.join(", ")
+    );
+    let _ = writeln!(
+        out,
+        r#"/-- Start a fresh instance of the program at the module `args[0]` names (what a spawned child
+process runs): its own copy of every module but the shared platform, `args[1]` as its `process`.
+Returns the instance number. -/
+def spawnD (pd : Dispatch) (args : Array Val) : JS Val := do
+  let path := (← toStr (arg args 0)).toString
+  -- With no `process`: whether the module is in the program.
+  if args.size < 2 then return .bool (moduleIndex path).isSome
+  let some mi := moduleIndex path | unsup s!"spawn of a module not in the program: {{path}}"
+  let n := moduleCount
+  let inst := max 1 (((← get).modules.size + n - 1) / n)
+  let vmap := fun k => if shared[k]?.getD true then k else inst * n + k
+  modify fun h => {{ h with globals := h.globals.push (s!"process@{{inst}}", arg args 1) }}
+  let outer := (← get).inst
+  modify fun h => {{ h with inst := inst }}
+  for v in ← linkModules tdzs bindings namespaces requests (vmap mi) Node.platformValue? vmap do
+    instantiateOneD pd v
+  evaluateModules requests (runBodyD pd) (vmap mi) vmap
+  modify fun h => {{ h with inst := outer }}
+  return .num inst.toFloat
+"#
+    );
+    out.push_str(&pd);
+    let _ = writeln!(
+        out,
+        "\ndef instantiateOne (fuel : Nat) (v : Nat) : JS Unit := instantiateOneD (progDispatch fuel) v\n\ndef runBody (fuel : Nat) (v : Nat) : JS Unit := runBodyD (progDispatch fuel) v\n\n/-- Link module `mi` and what it imports (those not linked yet: environments, then function\ndeclarations). -/\ndef link (fuel : Nat) (mi : Nat) : JS Unit := do\n  for k in ← linkModules tdzs bindings namespaces requests mi Node.platformValue? do instantiateOne fuel k\n\n/-- Link and evaluate module `mi` with what it imports. -/\ndef evaluate (fuel : Nat) (mi : Nat) : JS Unit := do\n  link fuel mi\n  evaluateModules requests (runBody fuel) mi\n"
     );
     let _ = writeln!(
         out,
@@ -4217,8 +4916,6 @@ pub fn link_program_aliased(
         let _ = writeln!(out, "  | {k} => {}.functionValue mod fid", m.module);
     }
     let _ = writeln!(out, "  | _ => unsup \"no such module\"\n");
-    let paths: Vec<String> = mods.iter().map(|m| lean_str(&m.path)).collect();
-    let _ = writeln!(out, "def paths : Array String := #[{}]\n", paths.join(", "));
     let mut tables = vec![];
     for k in 0..mods.len() {
         let t: Vec<String> = lk
@@ -4235,9 +4932,7 @@ pub fn link_program_aliased(
     );
     let _ = writeln!(
         out,
-        r#"def moduleIndex (path : String) : Option Nat := paths.findIdx? (· == path)
-
-/-- The cells of module `mi`'s exports, in `exportTable` order, after evaluating it. -/
+        r#"/-- The cells of module `mi`'s exports, in `exportTable` order, after evaluating it. -/
 def exportCells (fuel : Nat) (mi : Nat) : JS (Array Val) := do
   evaluate fuel mi
   let mods := (← get).modules

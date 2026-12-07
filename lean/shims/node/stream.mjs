@@ -2,6 +2,7 @@
 // Node's event order (data, end, finish, close) on the event loop. Object mode is not modelled.
 import { EventEmitter } from './events.mjs'
 import { queueMicrotask as tickLater } from 'lean:prim'
+import { StringDecoder } from './string_decoder.mjs'
 
 function decode(chunk, encoding) {
   if (encoding === null || typeof chunk === 'string') return chunk
@@ -29,6 +30,29 @@ export class Readable extends EventEmitter {
     this._destroyImpl = options !== undefined && options.destroy !== undefined ? options.destroy : undefined
     this._objectMode = options !== undefined && (options.objectMode === true || options.readableObjectMode === true)
   }
+  // Readable.from: an iterable's values as chunks, in object mode (a string or bytes is one
+  // chunk). Values are pushed as the iterable gives them, not on demand.
+  static from(iterable, options) {
+    const r = new Readable({ objectMode: true, ...options })
+    if (typeof iterable === 'string' || iterable instanceof Uint8Array) {
+      r.push(iterable)
+      r.push(null)
+    } else if (iterable['@@Symbol.asyncIterator'] !== undefined) {
+      const pump = async () => {
+        try {
+          for await (const x of iterable) r.push(x)
+          r.push(null)
+        } catch (e) {
+          r.destroy(e)
+        }
+      }
+      pump()
+    } else {
+      for (const x of iterable) r.push(x)
+      r.push(null)
+    }
+    return r
+  }
   push(chunk, encoding) {
     if (chunk === null) {
       this._rended = true
@@ -53,9 +77,20 @@ export class Readable extends EventEmitter {
     if (this.destroyed) return
     while (this.readableFlowing === true && this._rbuf.length > 0) {
       const chunk = this._rbuf.shift()
-      this.emit('data', this._objectMode ? chunk : decode(chunk, this._rencoding))
+      if (this._objectMode) {
+        this.emit('data', chunk)
+        continue
+      }
+      // (a character split across chunks waits for its last byte, as Node's decoder holds it)
+      const text = this._decode(chunk)
+      if (typeof text !== 'string' || text.length > 0) this.emit('data', text)
     }
     if (this._rbuf.length === 0 && this._rended && !this._endEmitted && this.readableFlowing === true) {
+      if (this._decoder !== undefined) {
+        const rest = this._decoder.end()
+        this._decoder = undefined
+        if (rest.length > 0) this.emit('data', rest)
+      }
       this._endEmitted = true
       this.readableEnded = true
       this.readable = false
@@ -99,6 +134,14 @@ export class Readable extends EventEmitter {
     this._rencoding = encoding === undefined ? 'utf8' : encoding
     return this
   }
+  _decode(chunk) {
+    const e = this._rencoding
+    if (typeof chunk !== 'string' && (e === 'utf8' || e === 'utf-8')) {
+      if (this._decoder === undefined) this._decoder = new StringDecoder('utf8')
+      return this._decoder.write(chunk)
+    }
+    return decode(chunk, e)
+  }
   read() {
     if (this._rbuf.length === 0) {
       if (this._rended && !this._endEmitted) {
@@ -110,8 +153,56 @@ export class Readable extends EventEmitter {
     const chunks = this._rbuf
     this._rbuf = []
     if (this._objectMode) return chunks[0]
-    if (this._rencoding !== null) return chunks.map((c) => decode(c, this._rencoding)).join('')
+    if (this._rencoding !== null) return chunks.map((c) => this._decode(c)).join('')
     return Buffer.concat(chunks)
+  }
+  // `for await (const chunk of stream)`: the chunks as they flow, done at 'end'; an 'error'
+  // rejects the pending step; leaving early destroys the stream (Node's `return()`). The key is
+  // what `Symbol.asyncIterator` stands for: globals.mjs defines it after this module ran.
+  ['@@Symbol.asyncIterator']() {
+    const chunks = []
+    let ended = this._endEmitted
+    let failed = null
+    let waiting = null
+    const settle = () => {
+      if (waiting === null) return
+      const w = waiting
+      if (chunks.length > 0) w.resolve({ value: chunks.shift(), done: false })
+      else if (failed !== null) w.reject(failed.error)
+      else if (ended) w.resolve({ value: undefined, done: true })
+      else return
+      waiting = null
+    }
+    if (!ended) {
+      this.on('data', (chunk) => {
+        chunks.push(chunk)
+        settle()
+      })
+      this.on('end', () => {
+        ended = true
+        settle()
+      })
+      this.on('error', (error) => {
+        failed = { error }
+        settle()
+      })
+    }
+    const stream = this
+    return {
+      next() {
+        return new Promise((resolve, reject) => {
+          waiting = { resolve, reject }
+          settle()
+        })
+      },
+      return() {
+        stream.destroy()
+        return Promise.resolve({ value: undefined, done: true })
+      },
+      ['@@Symbol.asyncIterator']() {
+        return this
+      },
+    }
   }
   pipe(dest) {
     this.on('data', (chunk) => dest.write(chunk))

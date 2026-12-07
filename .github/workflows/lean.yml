@@ -62,6 +62,11 @@ jobs:
       - name: Async and classes against Node
         working-directory: lean
         run: Tests/run.sh
+      - name: The same through the deep embedding (IR evaluator), and a theorem over it
+        working-directory: lean
+        run: |
+          Tests/deep.sh
+          lake env lean Tests/DeepWsProof.lean
       - name: Regular expressions against Node
         working-directory: lean/RegexTests
         run: lake build && node run.mjs --fuzz 3000

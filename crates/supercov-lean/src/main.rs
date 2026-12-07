@@ -1,5 +1,10 @@
 //! `supercov-lean translate --out <dir> --root <dir> <files…>`: translate JS/TS files into Lean
 //! modules under `<dir>/Generated/`, and print one JSON line per function with the outcome.
+//! With `--ir`, each module's deep IR is written beside it as `<dir>/ir/<module>.ir`.
+//!
+//! `supercov-lean ir <out dir> <file.lean>…`: the deep IR of generated modules, as
+//! `<out dir>/<stem>.ir`; `supercov-lean ir --lean <def name> <file.lean>` prints one module's IR
+//! as a Lean definition.
 
 mod check;
 
@@ -86,6 +91,9 @@ fn main() {
         }
         return;
     }
+    if args.get(1).map(String::as_str) == Some("ir") {
+        std::process::exit(ir_command(&args[2..]));
+    }
     if args.get(1).map(String::as_str) != Some("translate") {
         eprintln!("usage: supercov-lean translate --out <dir> --root <dir> <files…>");
         std::process::exit(2);
@@ -95,6 +103,8 @@ fn main() {
     let mut files = vec![];
     // Link the modules into one program (imports bound across them) as Generated/Program.lean.
     let mut link = false;
+    // Write each module's deep IR to <out>/ir/.
+    let mut ir = false;
     // `--alias <specifier>=<path>`: bind a bare specifier to an input module (a platform shim).
     let mut aliases: Vec<(String, String)> = vec![];
     let mut i = 2;
@@ -110,6 +120,10 @@ fn main() {
             }
             "--link" => {
                 link = true;
+                i += 1;
+            }
+            "--ir" => {
+                ir = true;
                 i += 1;
             }
             "--alias" => {
@@ -128,6 +142,10 @@ fn main() {
     let root = root.unwrap_or_else(|| ".".into());
     let gen_dir = Path::new(&out).join("Generated");
     std::fs::create_dir_all(&gen_dir).expect("create output dir");
+    let ir_dir = Path::new(&out).join("ir");
+    if ir {
+        std::fs::create_dir_all(&ir_dir).expect("create ir dir");
+    }
     let started = Instant::now();
     let mut modules = vec![];
     let mut inputs = vec![];
@@ -155,6 +173,9 @@ fn main() {
                 report.fid_hashes.clone(),
             ));
         }
+        // The module's deep IR (part of what translating it costs).
+        let ir_bytes = (ir && report.parse_error.is_none())
+            .then(|| supercov_lean::deep_ir::module_ir(&name, &report.lean));
         let micros = t.elapsed().as_micros();
         if let Some(e) = &report.parse_error {
             println!(
@@ -165,6 +186,13 @@ fn main() {
             continue;
         }
         std::fs::write(gen_dir.join(format!("{name}.lean")), &report.lean).expect("write lean");
+        match ir_bytes {
+            Some(Ok(bytes)) => {
+                std::fs::write(ir_dir.join(format!("{name}.ir")), bytes).expect("write ir")
+            }
+            Some(Err(e)) => eprintln!("{rel}: no IR: {e}"),
+            None => {}
+        }
         modules.push(name.clone());
         for fr in &report.functions {
             println!(
@@ -181,8 +209,9 @@ fn main() {
             );
         }
         println!(
-            "{{\"file\":{},\"init\":{},\"reason\":{},\"micros\":{}}}",
+            "{{\"file\":{},\"module\":{},\"init\":{},\"reason\":{},\"micros\":{}}}",
             json_str(&rel),
+            json_str(&name),
             report.init_translated,
             report
                 .init_reason
@@ -229,4 +258,55 @@ fn main() {
         files.len(),
         started.elapsed().as_millis()
     );
+}
+
+/// `ir <out dir> <file.lean>…` or `ir --lean <def name> <file.lean>`.
+fn ir_command(args: &[String]) -> i32 {
+    let stem = |f: &str| {
+        Path::new(f)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
+    if args.first().map(String::as_str) == Some("--lean") {
+        let [_, def_name, f] = args else {
+            eprintln!("usage: supercov-lean ir --lean <def name> <file.lean>");
+            return 2;
+        };
+        let text = std::fs::read_to_string(f).expect("read lean");
+        return match supercov_lean::deep_ir::module_lean(def_name, &stem(f), &text) {
+            Ok(t) => {
+                println!("{t}");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+    }
+    let Some((out, files)) = args.split_first() else {
+        eprintln!("usage: supercov-lean ir <out dir> <file.lean>…");
+        return 2;
+    };
+    std::fs::create_dir_all(out).expect("create out dir");
+    let started = Instant::now();
+    let mut failed = 0;
+    for f in files {
+        let text = std::fs::read_to_string(f).expect("read lean");
+        match supercov_lean::deep_ir::module_ir(&stem(f), &text) {
+            Ok(bytes) => std::fs::write(Path::new(out).join(format!("{}.ir", stem(f))), bytes)
+                .expect("write ir"),
+            Err(e) => {
+                eprintln!("{f}: {e}");
+                failed += 1;
+            }
+        }
+    }
+    eprintln!(
+        "deep IR: {} files, {failed} failed, {} ms",
+        files.len(),
+        started.elapsed().as_millis()
+    );
+    if failed == 0 { 0 } else { 1 }
 }

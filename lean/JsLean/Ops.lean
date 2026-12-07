@@ -2,8 +2,12 @@ import JsLean.Methods
 /-! # The operator and helper names the translator emits -/
 namespace JsLean
 
-def sub (a b : Val) : JS Val := arith (· - ·) a b
-def mul (a b : Val) : JS Val := arith (· * ·) a b
+def sub (a b : Val) : JS Val := do
+  if let some r ← bigOp (fun x y => pure (x - y)) a b then return r
+  arith (· - ·) a b
+def mul (a b : Val) : JS Val := do
+  if let some r ← bigOp (fun x y => pure (x * y)) a b then return r
+  arith (· * ·) a b
 def div (a b : Val) : JS Val := arith (· / ·) a b
 def rem (a b : Val) : JS Val := arith jsMod a b
 def seq (a b : Val) : JS Val := return .bool (← strictEq a b)
@@ -15,7 +19,30 @@ def isNullish : Val → Bool
   | .undef | .null => true
   | _ => false
 
-/-- `k in o` for own properties of plain objects and arrays. -/
+/-- Global names Node defines. -/
+def nodeGlobalNames : List String :=
+  ["globalThis", "global", "process", "JSON", "Math", "Reflect", "Intl", "Atomics", "console",
+   "Object", "Function", "Array", "String", "Number", "Boolean", "Symbol", "BigInt", "Date",
+   "RegExp", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError",
+   "URIError", "AggregateError", "Promise", "Map", "Set", "WeakMap", "WeakSet", "WeakRef",
+   "Proxy", "ArrayBuffer", "SharedArrayBuffer", "DataView", "Uint8Array", "Int8Array",
+   "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array",
+   "BigInt64Array", "BigUint64Array", "Uint8ClampedArray", "Buffer", "URL", "URLSearchParams",
+   "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Headers", "Request",
+   "Response", "fetch", "FormData", "Blob", "File", "WebSocket", "setTimeout",
+   "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate",
+   "queueMicrotask", "structuredClone", "parseInt", "parseFloat", "isNaN", "isFinite",
+   "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI", "EventTarget", "Event",
+   "CustomEvent", "DOMException", "crypto", "performance", "navigator", "atob", "btoa",
+   "MessageChannel", "MessagePort", "BroadcastChannel", "ReadableStream", "WritableStream",
+   "TransformStream", "CompressionStream", "DecompressionStream"]
+
+/-- Global names of browsers and other runtimes, which Node does not define. -/
+def absentGlobalNames : List String :=
+  ["window", "document", "self", "location", "Deno", "Bun", "importScripts",
+   "WorkerGlobalScope", "XMLHttpRequest", "localStorage", "sessionStorage"]
+
+/-- `k in o` for own properties of plain objects, arrays and functions. -/
 def hasIn (k o : Val) : JS Val := do
   match o with
   | .ref a =>
@@ -25,7 +52,31 @@ def hasIn (k o : Val) : JS Val := do
     if protoNames.contains key.toString then unsup "`in` on a prototype name"
     match ob.kind with
     | .plain | .array => return .bool false
+    -- A function's own `name` and `length`, and Function.prototype's methods; a class's own
+    -- `prototype` (a function's depends on how it was written).
+    | .closure .. | .classCtor .. =>
+      let k := key.toString
+      if k == "name" || k == "length" || k == "call" || k == "apply" || k == "bind" then
+        return .bool true
+      if k == "prototype" then
+        match ob.kind with
+        | .classCtor .. => return .bool true
+        | _ => unsup "`prototype` in a function"
+      return .bool false
+    -- An error: past its own properties and its classes' members, `name` and `message` of
+    -- Error.prototype and V8's own `stack`.
+    | .error _ =>
+      let k := key.toString
+      return .bool (k == "name" || k == "message" || k == "stack")
     | _ => unsup "`in` on a built-in object"
+  -- `name in globalThis`: Node's globals and those the shims define are there; a browser's or
+  -- another runtime's (`document`, `Deno`) are not. Others are outside the model.
+  | .ext "global:globalThis" => do
+    let key := (← toKey k).toString
+    if (← get).globals.any (·.1 == key) || nodeGlobalNames.contains key then return .bool true
+    if absentGlobalNames.contains key then return .bool false
+    unsup s!"`{key}` in globalThis"
+  | .ext _ => unsup "`in` on an import"
   | _ => typeError "`in` on a primitive"
 
 /-- Whether `proto` is on the prototype chain of `x` (OrdinaryHasInstance after the
@@ -66,6 +117,8 @@ def instanceOf (x c : Val) : JS Val := do
       | "global:RegExp", k => return .bool (k matches .regex ..)
       | "global:Promise", k => return .bool (k matches .promise ..)
       | "global:Object", _ => return .bool true
+      -- No object is a primitive wrapper: `new String(…)` and `extends String` are refused.
+      | "global:String", _ | "global:Number", _ | "global:Boolean", _ => return .bool false
       | "global:Function", k => return .bool (k matches .closure .. | .classCtor .. | .native ..)
       -- A platform object (`host:Buffer`) is an instance of its class (`global:Buffer`).
       | n, .native h _ =>
@@ -91,15 +144,29 @@ is outside the model; holding it (a module-level constant) is not. -/
 def bigintLit (digits : String) : JS Val :=
   return .ref (← alloc { kind := .native "host:BigInt" #[.str (Str.ofString digits)], props := #[] })
 
-/-- `{ ...v }` into `o`: own enumerable properties, in order. -/
-def spreadInto (o v : Val) : JS Unit := do
+/-- Own enumerable properties of `src` (at `v`) with their values, in insertion order
+(CopyDataProperties): an enumerable accessor's getter is called, in its place. -/
+def ownEnumValues (get : Val → Key → JS Val) (v : Val) (src : Obj) (what : String) :
+    JS (Array (Key × Val)) := do
+  if !src.enumAccessors then return src.props
+  -- Index keys go first in the key order; with accessors among them that order is not kept.
+  if src.enumAt.any (isIndexKey ·.1) || src.props.any (isIndexKey ·.1) then
+    unsup s!"{what} of an object with an accessor and index keys"
+  let mut out := #[]
+  for (k, x) in src.enumKeys do
+    match x with
+    | some x => out := out.push (k, x)
+    | none => out := out.push (k, ← get v k)
+  return out
+
+/-- `{ ...v }` into `o`: own enumerable properties, in order; `get` reads an accessor. -/
+def spreadInto (get : Val → Key → JS Val) (o v : Val) : JS Unit := do
   match v with
   | .undef | .null => pure ()
   | .ref a =>
     let src ← load a
-    if src.enumAccessors then unsup "spread of an object with an accessor"
     match src.kind with
-    | .plain | .array => for (k, x) in src.props do putProp o k x
+    | .plain | .array => for (k, x) in ← ownEnumValues get v src "spread" do putProp o k x
     | _ => unsup "spread of a built-in object"
   -- a string's code units, under their indices
   | .str s => for h : i in [0:s.size] do putProp o (keyOfNat i) (.str #[s[i]])
@@ -151,6 +218,11 @@ def bitOr (a b : Val) : JS Val := do
   return ofInt32 (signed32 ((← toUint32Of a).toUInt32 ||| (← toUint32Of b).toUInt32))
 def bitXor (a b : Val) : JS Val := do
   return ofInt32 (signed32 ((← toUint32Of a).toUInt32 ^^^ (← toUint32Of b).toUInt32))
+/-- Unary `-`: a bigint's negation, else the number's. -/
+def negate (a : Val) : JS Val := do
+  if let some i ← bigOf? a then return ← newBig (-i)
+  return .num (-(← toNum a))
+
 def bitNot (a : Val) : JS Val := do
   return ofInt32 (signed32 (~~~ (← toUint32Of a).toUInt32))
 /-- `<<`: the count is taken modulo 32. -/
@@ -185,28 +257,38 @@ def deleteProp (o k : Val) : JS Val := do
     let ob ← load a
     if ob.kind matches .array then
       if key.all (fun u => 48 ≤ u.toNat && u.toNat ≤ 57) then unsup "delete of an array element"
-    if ob.hidden.any (·.1 == key) then unsup "delete of a non-enumerable property"
-    store a { ob with props := ob.props.filter (·.1 != key) }
+      if key == Str.ofString "length" then throwTypeError "Cannot delete property 'length' of [object Array]"
+    if ob.fixed.contains key then throwTypeError s!"Cannot delete property '{key.toString}' of object"
+    if ob.hidden.any (·.1 == key) then
+      -- non-configurable: a class's `prototype`
+      if ob.kind matches .classCtor .. && key == Str.ofString "prototype" then
+        throwTypeError s!"Cannot delete property '{key.toString}' of object"
+      -- an async generator's methods (in Node on its prototype) and internal markers
+      if ob.hidden.any (·.1 == Str.ofString "@@Symbol.asyncIterator") || key == weakKey then
+        unsup "delete of a built-in hidden property"
+      store a { ob with hidden := ob.hidden.filter (·.1 != key) }
+      return .bool true
+    store a (ob.dropProp key)
     return .bool true
   | .undef | .null => typeError "Cannot convert undefined or null to object"
   | _ => return .bool true
 
 /-- `{ a, ...rest } = v`: rest gets the own enumerable properties not named before
 (CopyDataProperties). -/
-def objectRest (v : Val) (excluded : Array Key) : JS Val := do
+def objectRest (get : Val → Key → JS Val) (v : Val) (excluded : Array Key) : JS Val := do
   match v with
   | .undef | .null => typeError "Cannot destructure undefined or null"
   | .ref a =>
     let o ← load a
-    if o.enumAccessors then unsup "object rest of an object with an accessor"
     match o.kind with
-    | .plain | .array => newObject (o.props.filter fun (k, _) => !excluded.contains k)
+    | .plain | .array => newObject ((← ownEnumValues get v o "object rest").filter fun (k, _) => !excluded.contains k)
     | _ => unsup "object rest of a built-in object"
   | .str _ => unsup "object rest of a string"
   | _ => newObject #[]
 
-/-- `get k() {}` / `set k(v) {}` in an object literal: an enumerable accessor. -/
-def defineLiteralAccessor (obj key g s : Val) : JS Unit := do
+/-- `get k() {}` / `set k(v) {}` in an object literal: an enumerable accessor (in the place of a
+data property it replaces, else last). -/
+def defineLiteralAccessor (obj key g s : Val) (enumerable : Bool := true) : JS Unit := do
   let k ← toKey key
   match obj with
   | .ref a =>
@@ -216,11 +298,20 @@ def defineLiteralAccessor (obj key g s : Val) : JS Unit := do
       | some (_, .accessor g0 s0) => (g0, s0)
       | _ => (Val.undef, Val.undef)
     let slot := Slot.accessor (if g matches .undef then g0 else g) (if s matches .undef then s0 else s)
-    let props := o.props.filter (·.1 != k)
+    -- Its place: kept if it is already an enumerable accessor, else that of the data property it
+    -- replaces, else after every own key so far.
+    let place := if !enumerable then none else match o.enumAt.find? (·.1 == k) with
+      | some (_, p) => some p
+      | none => some ((o.props.findIdx? (·.1 == k)).getD o.props.size)
+    let o := o.dropProp k
+    let enumAt := o.enumAt.filter (·.1 != k)
+    let enumAt := match place with
+      | some p => enumAt.push (k, p)
+      | none => enumAt
     let hidden := match o.hidden.findIdx? (·.1 == k) with
       | some i => o.hidden.set! i (k, slot)
       | none => o.hidden.push (k, slot)
-    store a { o with props, hidden, enumAccessors := true }
+    store a { o with hidden, enumAt, enumAccessors := !enumAt.isEmpty }
   | _ => unsup "accessor on a primitive"
 
 end JsLean

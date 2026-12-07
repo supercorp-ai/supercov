@@ -1,4 +1,10 @@
 // node:events for programs run in Lean: EventEmitter with Node's listener semantics, `once`.
+import { outside } from 'lean:prim'
+
+// Errors an `'error'` event with no listener threw (what a process that dies of one prints says
+// so).
+export const unhandledErrors = new WeakSet()
+
 export class EventEmitter {
   constructor() {
     this._events = new Map()
@@ -63,7 +69,10 @@ export class EventEmitter {
     if (list === undefined || list.length === 0) {
       if (name === 'error') {
         const error = args[0]
-        if (error instanceof Error) throw error
+        if (error instanceof Error) {
+          unhandledErrors.add(error)
+          throw error
+        }
         const wrapped = new Error('Unhandled error. (' + String(error) + ')')
         wrapped.code = 'ERR_UNHANDLED_ERROR'
         wrapped.context = error
@@ -123,6 +132,18 @@ export function once(emitter, name, options) {
 }
 
 export function setMaxListeners() {}
+
+// `getEventListeners(emitter or EventTarget, name)`: a copy of its listeners. An EventTarget's
+// `on<name>` handler is one more listener in Node, which the shim keeps apart: outside.
+export function getEventListeners(target, name) {
+  if (target instanceof EventEmitter) return target.listeners(name)
+  if (target !== null && typeof target === 'object' && target._listeners !== undefined) {
+    if (typeof target['on' + name] === 'function') outside(`getEventListeners with an on${name} handler`)
+    const list = target._listeners[name]
+    return list === undefined ? [] : list.map((l) => l.listener)
+  }
+  outside('getEventListeners of this kind of object')
+}
 
 EventEmitter.EventEmitter = EventEmitter
 EventEmitter.once = once

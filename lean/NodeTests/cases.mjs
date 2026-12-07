@@ -311,6 +311,19 @@ function* utils(r, n) {
     yield { g: 'util', steps: [['call', 'node:util#inspect', [xs]], ['call', 'node:util#inspect', [{ $o: { list: xs, more: { $o: { nested: xs.slice(0, 8) } } } }]],
       ['call', 'node:util#format', ['%o|%O|%s|%d|%i|%f', xs, xs, xs, xs.slice(0, 1), xs, xs]]] }
   }
+  // platform objects with their own inspection: URL, URLSearchParams, Buffer, at random depths
+  const urlsIn = ['http://u:p@example.com:8080/a/b?x=1&y=2#h', 'https://example.org/', 'file:///tmp/a%20b.txt', 'http://h/?q=' + 'v'.repeat(70) + '&k=%F0%9F%98%80',
+    'mailto:someone@example.com', 'http://[::1]:3000/p?a=1&a=2&b=it%27s', 'ws://localhost/socket?token=' + 'x'.repeat(40)]
+  for (let i = 0; i < n / 2; i++) {
+    const steps = [['call', 'new:global:URL', [pick(urlsIn)]], ['get', 0, 'searchParams'],
+      ['call', 'global:Buffer.from', [S(pick(['', 'hi', 'é😀', 'x'.repeat(Math.floor(r() * 80))]))]],
+      ['call', 'new:global:URLSearchParams', [S(pick(['', 'a=1', 'a=1&b=2&b=3', "k=it's&e=%E2%82%AC", 'long=' + 'z'.repeat(Math.floor(r() * 100))]))]]]
+    const leaf = () => ({ $slot: Math.floor(r() * 4) })
+    let v = leaf()
+    for (let d = Math.floor(r() * 4); d > 0; d--) v = r() < 0.7 ? { $o: { [pick(['a', 'url', 'key with space'])]: v, n: 1 } } : [v, leaf()]
+    steps.push(['call', 'node:util#inspect', [v]], ['call', 'node:util#format', [S(pick(['%s', '%s|%s', '%O', 'msg:', '%s %j']))], leaf(), v])
+    yield { g: 'util', steps }
+  }
   for (const a of [['%d', '0x10'], ['%i', '12.9px'], ['%f', '1e3x'], ['%d', ''], ['%i', true], ['%d', null], ['%s', F(-0)], ['%d', F(-0)], ['%s'], ['%s', 'a', 'b', 1], ['%d', [5]], ['%d', [[7]]], ['%i', [1, 2]], ['%f', { $o: {} }], ['%d', { $o: { valueOf: 1 } }], ['%s', { $o: { toString: 'x' } }]])
     yield { g: 'util', steps: [['call', 'node:util#format', a]] }
 }

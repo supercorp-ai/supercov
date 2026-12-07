@@ -2,6 +2,9 @@
 // the log as JSON with how `main` ended appended last. The Lean side does the same with
 // `callExportDrained`.
 import { pathToFileURL } from 'node:url'
+import fs from 'node:fs'
+// Errors have no stack frames in the model; a case that prints errors asks Node for none too.
+if (fs.readFileSync(process.argv[2], 'utf8').includes('// node: Error.stackTraceLimit = 0')) Error.stackTraceLimit = 0
 const m = await import(pathToFileURL(process.argv[2]).href)
 const log = []
 let end
