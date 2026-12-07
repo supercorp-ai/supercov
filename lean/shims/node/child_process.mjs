@@ -12,6 +12,7 @@ import {
   queueMicrotask as tickLater,
   outside,
   spawn as spawnProgram,
+  env as hostEnv,
   hold,
   release,
   exitWhenIdle,
@@ -19,6 +20,8 @@ import {
   onCrash,
 } from 'lean:prim'
 import { Process } from './globals.mjs'
+import { files, modes, dirs, removed } from './_fs_state.mjs'
+import { existsSync } from './fs.mjs'
 
 let nextPid = 40000
 
@@ -154,8 +157,11 @@ function nodeScript(file, args, cwd) {
   }
   if (i >= args.length) return undefined
   const script = args[i]
-  const root = process.cwd()
-  const abs = script.startsWith('/') ? script : (cwd === undefined ? root : cwd) + '/' + script
+  // the project's programs are named from its root (the test process's directory); a relative
+  // script is the child's working directory's
+  const root = hostEnv('cwd()')
+  const base = cwd === undefined || cwd === null ? process.cwd() : String(cwd).startsWith('/') ? String(cwd) : process.cwd() + '/' + cwd
+  const abs = script.startsWith('/') ? script : base + '/' + script
   if (!abs.startsWith(root + '/')) return undefined
   const rel = abs.slice(root.length + 1).replace(/\/\.\//g, '/')
   const candidates = [rel]
@@ -179,10 +185,11 @@ function evalScript(code, args) {
   return spawnProgram(path) ? { path, argv: ['node', ...args] } : undefined
 }
 
-// A shell line's words: blanks split them, single and double quotes group them. `undefined` for
-// anything else a shell would interpret (`$`, backquotes, backslashes, pipes, redirections,
-// globs, unbalanced quotes).
-function shellWords(line) {
+// A shell line's words: blanks split them, single and double quotes group them; with the
+// command's environment `env`, `$NAME` / `${NAME}` inside double quotes expand. `undefined` for
+// anything else a shell would interpret (other `$`, backquotes, backslashes, pipes,
+// redirections, globs, unbalanced quotes).
+function shellWords(line, env) {
   const words = []
   let word = null
   let i = 0
@@ -195,8 +202,17 @@ function shellWords(line) {
     } else if (c === "'" || c === '"') {
       const end = line.indexOf(c, i + 1)
       if (end === -1) return undefined
-      const quoted = line.slice(i + 1, end)
-      if (c === '"' && /[$`\\]/.test(quoted)) return undefined
+      let quoted = line.slice(i + 1, end)
+      if (c === '"') {
+        // a parameter expansion `$NAME` / `${NAME}` (from the command's environment, unset is
+        // empty); any other `$`, a backquote or a backslash is not modelled
+        if (env === undefined && /[$`\\]/.test(quoted)) return undefined
+        if (/`|\\/.test(quoted)) return undefined
+        const expansion = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g
+        if (quoted.replace(expansion, '').includes('$')) return undefined
+        const value = (name) => (env !== null && typeof env === 'object' && typeof env[name] === 'string' ? env[name] : '')
+        quoted = quoted.replace(expansion, (_, a, b) => value(a ?? b))
+      }
       word = (word === null ? '' : word) + quoted
       i = end + 1
     } else if (/[|&;<>()$`\\*?{}~]/.test(c)) {
@@ -213,13 +229,35 @@ function shellWords(line) {
 // `sh -c '[exec] node <script> [args]'` (a `shell: true` spawn of a node command): the script's
 // instance, as `nodeScript`. A line with anything else a shell would interpret is not such a
 // command.
-function shellScript(file, args, cwd) {
+function shellScript(file, args, cwd, env) {
   if (!/(^|\/)(ba|z|da)?sh$/.test(file) || args.length !== 2 || args[0] !== '-c') return undefined
-  let words = shellWords(args[1])
+  let words = shellWords(args[1], env)
   if (words === undefined || words.length === 0) return undefined
   if (words[0] === 'exec') words = words.slice(1)
   if (words.length === 0) return undefined
   return nodeScript(words[0], words.slice(1), cwd)
+}
+
+// A command named without a slash, found on the child's PATH as a launcher script the run wrote
+// (`#!/bin/sh` then `exec "<node>" "<script>" "$@"`, created executable, as npx is a script):
+// the script's instance with the launcher's arguments, as `nodeScript`. The lookup stops at a
+// directory the run did not make (what it holds is unknown); any other text is not modelled.
+function launcherScript(file, args, env, cwd) {
+  if (file.includes('/')) return undefined
+  const path = env !== null && typeof env === 'object' ? env.PATH : undefined
+  if (typeof path !== 'string') return undefined
+  for (const dir of path.split(':')) {
+    if (dir === '' || dirs[dir] !== true) return undefined
+    const p = dir + '/' + file
+    if (!(p in files) || p in removed) continue
+    if ((modes[p] & 0o111) === 0) return undefined
+    const m = /^#!\/bin\/sh\nexec ((?:"[^"$`\\]*" )+)"\$@"\n$/.exec(files[p])
+    if (m === null) return undefined
+    const words = shellWords(m[1])
+    if (words === undefined || words.length === 0) return undefined
+    return nodeScript(words[0], [...words.slice(1), ...args], cwd)
+  }
+  return undefined
 }
 
 function programInstance(script) {
@@ -287,6 +325,7 @@ export const programs = [[(line) => MCP_PEER.test(line), mcpStandIn]]
 class ChildSide {
   constructor(parent) {
     this.parent = parent
+    this.cwd = parent._cwd
     this.stdin = new ChildStdin()
     this.stdout = new Writable({
       write: (chunk, _encoding, callback) => {
@@ -336,8 +375,13 @@ export class ChildProcess extends EventEmitter {
     this.spawnargs = [file, ...args]
     // no env option: the child inherits a copy of the parent's environment, as Node's spawn does
     this._env = options.env === undefined ? { ...process.env } : options.env
+    // the child's working directory: the cwd option (relative to the parent's), else the parent's
+    const cwd = options.cwd === undefined || options.cwd === null ? undefined : String(options.cwd)
+    this._cwd = cwd === undefined ? process.cwd() : cwd.startsWith('/') ? cwd : process.cwd() + '/' + cwd
+    if (cwd !== undefined && !existsSync(this._cwd)) outside(`spawn with a cwd that does not exist: ${cwd}`)
     const line = this.spawnargs.join(' ')
-    const script = nodeScript(file, args, options.cwd) ?? shellScript(file, args, options.cwd)
+    const script =
+      nodeScript(file, args, options.cwd) ?? shellScript(file, args, options.cwd, this._env) ?? launcherScript(file, args, this._env, options.cwd)
     const entry = script !== undefined ? [null, programInstance(script)] : programs.find(([test]) => test(line))
     if (entry === undefined) outside(`spawn of a command no stand-in models: ${line}`)
     this.pid = nextPid++

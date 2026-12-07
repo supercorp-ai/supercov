@@ -4,6 +4,7 @@
 // layer is shared by every instance of the program, as the disk is. Any other call is outside
 // the model.
 import { readFile as snapshot, outside } from 'lean:prim'
+import { files, modes, dirs, removed } from './_fs_state.mjs'
 
 function absolute(path) {
   const p = typeof path === 'string' ? path : path instanceof URL ? path.pathname : String(path)
@@ -22,10 +23,6 @@ function normal(a) {
   return '/' + out.join('/')
 }
 
-// Written files (path → text), made directories, and removed paths (which hide snapshots).
-const files = {}
-const dirs = {}
-const removed = {}
 
 function parent(p) {
   const i = p.lastIndexOf('/')
@@ -106,6 +103,8 @@ export function writeFileSync(path, data, options) {
     throw fsError('ENOENT', 'open', String(path), 'no such file or directory')
   }
   if (isDir(p)) throw fsError('EISDIR', 'open', String(path), 'illegal operation on a directory')
+  // a file keeps the mode it was created with (`{ mode: 0o755 }`; the umask is not modelled)
+  if (!(p in files)) modes[p] = options !== null && typeof options === 'object' && typeof options.mode === 'number' ? options.mode : 0o666
   files[p] = textOf(data, options)
   delete removed[p]
 }

@@ -55,6 +55,7 @@ export class Process extends EventEmitter {
       this.argv = child.argv
       this.execPath = child.argv[0]
       this.env = child.env
+      this._cwd = child.cwd
       this.pid = child.pid
       this.ppid = 4242
       for (const name of ['stdout', 'stderr']) {
@@ -73,7 +74,7 @@ export class Process extends EventEmitter {
     this.stderr.write(`(node:${this.pid}) ${type === undefined ? 'Warning' : type}: ${text}\n`)
   }
   cwd() {
-    return env('cwd()')
+    return this._cwd === undefined ? env('cwd()') : this._cwd
   }
   nextTick(fn, ...args) {
     primQueueMicrotask(() => fn(...args))
