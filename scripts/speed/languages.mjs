@@ -79,9 +79,12 @@ const projects = {
 const name = process.env.SPEED_PROJECT;
 const project = projects[name];
 assert.ok(project, `SPEED_PROJECT names no project: ${name}`);
+// SPEED_ARGS gives a variant flags of its own, by label (`{"lines":
+// "--metric lines"}`): one binary measured two ways is two variants.
+const variantArgs = JSON.parse(process.env.SPEED_ARGS || '{}');
 const binaries = (process.env.SUPERCOV_BINARIES ?? '').split(',').filter(Boolean).map((entry) => {
   const [label, path] = entry.split('=');
-  return { label, path: resolve(path) };
+  return { label, path: resolve(path), args: variantArgs[label] ?? '' };
 });
 const rounds = projects[process.env.SPEED_PROJECT]?.rounds ?? Number(process.env.SPEED_ROUNDS ?? 2);
 const output = resolve(process.env.SPEED_OUTPUT ?? 'speed-languages');
@@ -157,7 +160,7 @@ function measure(variant, round, kind) {
   }
   const binary = binaries.find(({ label }) => label === variant);
   const dir = dirs[variant];
-  const { seconds, status } = shell(dir, `${binary.path} -- ${project.test}`, `${kind}-${round}-${variant}`, true);
+  const { seconds, status } = shell(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`, true);
   const run = newestRun(dir);
   const timings = run ? runTimings(dir, run) : undefined;
   record({ project: name, variant, round, kind, seconds, status, run, timings });

@@ -355,6 +355,10 @@ fn run_direct_rust_timed(
         );
         if mutants {
             build_cache_key.push_str("-mutants");
+        } else if !crate::metric_selection::selected().branches {
+            // A run that leaves branches out places none of their probes: a
+            // build of its own.
+            build_cache_key.push_str("-lines");
         }
 
         let workspace_started = Instant::now();

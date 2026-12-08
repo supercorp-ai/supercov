@@ -35036,3 +35036,306 @@ test("more", () => {
         refused.stderr()
     );
 }
+
+/// A run of `command` with every kind, one with `--metric lines` and one with
+/// `--metric branches`: each test reaches the same lines, statements and
+/// functions in all three, the branches run counts the branches the full run
+/// does, and the lines run, which places no branch probe, records less.
+fn narrowed_runs_answer_as_a_full_run(project: &Project, command: &[&str]) {
+    let run = |metric: &[&str]| {
+        let arguments = [metric, &["--"], command].concat();
+        project.supercov(&arguments).succeeds();
+        project.latest()
+    };
+    let full = run(&[]);
+    let lines = run(&["--metric", "lines"]);
+    let branches = run(&["--metric", "branches"]);
+    let reached = |run: &str| {
+        let listed = project
+            .supercov(&["runs", run, "test", "", "--json"])
+            .json();
+        listed["data"]["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|listed| {
+                let (id, name) = (
+                    listed["id"].as_str().unwrap(),
+                    listed["name"].as_str().unwrap(),
+                );
+                let answer = project
+                    .supercov(&["runs", run, "test", name, "--json", "--limit", "100000"])
+                    .json();
+                let test = answer["data"]["tests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|test| test["id"] == id)
+                    .unwrap_or_else(|| panic!("{name} in {answer}"))
+                    .clone();
+                let mut hits = test["hitDetails"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|hit| {
+                        matches!(hit["obligation"].as_str(), Some("statement" | "function"))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                hits.sort_by_key(|hit| hit["id"].as_str().unwrap().to_owned());
+                (id.to_owned(), (test["lines"].clone(), hits))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let every = reached(&full);
+    assert!(
+        every.values().any(|(_, hits)| !hits.is_empty()),
+        "the tests reach code: {every:?}"
+    );
+    assert_eq!(every, reached(&lines), "lines run");
+    assert_eq!(every, reached(&branches), "branches run");
+    let coverage = |run: &str, kind: &str| {
+        project
+            .supercov(&["runs", run])
+            .succeeds()
+            .lines()
+            .find(|line| line.trim_start().starts_with(kind))
+            .unwrap_or_else(|| panic!("{kind} in {run}"))
+            .to_owned()
+    };
+    assert_eq!(coverage(&full, "Lines "), coverage(&lines, "Lines "));
+    assert!(
+        coverage(&lines, "Branches ").contains("not measured in this run"),
+        "{}",
+        coverage(&lines, "Branches ")
+    );
+    assert!(!coverage(&full, "Branches ").contains("(0/0)"));
+    assert_eq!(
+        coverage(&full, "Branches "),
+        coverage(&branches, "Branches ")
+    );
+    let recorded = |run: &str| {
+        use std::io::Read as _;
+        let compressed = std::fs::read(
+            project
+                .root
+                .join(".supercov/runs")
+                .join(run)
+                .join("evidence.raw.gz"),
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(compressed.as_slice())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes.len()
+    };
+    assert!(
+        recorded(&lines) < recorded(&full),
+        "a lines run records no branch outcome: {} against {}",
+        recorded(&lines),
+        recorded(&full)
+    );
+    // A run that lists its mutants judges them by every probe, whatever it
+    // measures.
+    let arguments = [&["--metric", "lines", "--"][..], command].concat();
+    project
+        .supercov_with(&arguments, &[("SUPERCOV_MUTANTS", "1")])
+        .succeeds();
+    let listing = project.latest();
+    assert!(
+        recorded(&listing) > recorded(&lines),
+        "a lines run that lists mutants records every probe: {} against {}",
+        recorded(&listing),
+        recorded(&lines)
+    );
+    // Its tests are read as any lines run's: the decisions its probes
+    // recorded are no kind it measured.
+    assert_eq!(every, reached(&listing), "lines run listing mutants");
+}
+
+/// Python: a run that leaves branches out probes no decision, short-circuit,
+/// loop, `try` or `match` outcome, and answers for lines as a full run.
+#[test]
+fn a_python_lines_run_answers_as_a_full_run() {
+    let project = Project::empty("metric-python");
+    project.write("pkg/__init__.py", "");
+    project.write(
+        "pkg/kinds.py",
+        "def price(cost, kind=None, extras=(), discount=0):\n    total = cost - discount if cost > 10 and discount else cost\n    for extra in extras:\n        total += extra\n    while total > 1000 and not kind:\n        total -= 1000\n    try:\n        if total < 0:\n            raise ValueError(\"negative\")\n    except ValueError:\n        total = 0\n    label = kind or \"item\"\n    return total, label\n\n\ndef unused(flag):\n    return 1 if flag else 2\n",
+    );
+    project.write(
+        "test_kinds.py",
+        "import unittest\nfrom pkg.kinds import price\n\n\nclass Kinds(unittest.TestCase):\n    def test_cheap(self):\n        self.assertEqual(price(1)[0], 1)\n\n    def test_book(self):\n        self.assertEqual(price(20, \"book\", [5], 2)[0], 23)\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("python");
+    narrowed_runs_answer_as_a_full_run(
+        &project,
+        &["python3", "-m", "unittest", "-q", "test_kinds"],
+    );
+
+    // A project whose tests measure no source of their own has nothing to
+    // leave out: its lines run passes and reports no branch.
+    let bare = Project::empty("metric-python-bare");
+    bare.write(
+        "test_bare.py",
+        "import unittest\n\n\nclass Bare(unittest.TestCase):\n    def test_sum(self):\n        self.assertEqual(sum([1, 2]), 3)\n",
+    );
+    bare.git(&["init", "-q"]);
+    bare.commit("python");
+    bare.supercov(&[
+        "--metric",
+        "lines",
+        "--",
+        "python3",
+        "-m",
+        "unittest",
+        "-q",
+        "test_bare",
+    ])
+    .succeeds();
+    let summary = bare.supercov(&["runs", "latest"]).stdout();
+    assert!(
+        summary.contains("Lines      nothing to measure (0/0)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Branches   not measured in this run"),
+        "{summary}"
+    );
+}
+
+/// Go: a run that leaves branches out wraps no condition, loop or switch,
+/// and answers for lines as a full run.
+#[test]
+fn a_go_lines_run_answers_as_a_full_run() {
+    let Some(go) = go() else {
+        eprintln!("skipping: no Go toolchain found");
+        return;
+    };
+    let project = Project::empty("metric-go");
+    project.write("go.mod", "module example.com/kinds\n\ngo 1.21\n");
+    project.write(
+        "kinds.go",
+        "package kinds\n\nfunc Price(cost int, kind string, extras []int, discount int) (int, string) {\n\ttotal := cost\n\tif cost > 10 && discount > 0 {\n\t\ttotal = cost - discount\n\t}\n\tfor _, extra := range extras {\n\t\ttotal += extra\n\t}\n\tfor total > 1000 && kind == \"\" {\n\t\ttotal -= 1000\n\t}\n\tswitch kind {\n\tcase \"book\":\n\t\ttotal = total * 9 / 10\n\t}\n\tok := total > 0 || kind != \"\"\n\tlabel := \"item\"\n\tif ok {\n\t\tlabel = kind\n\t}\n\treturn total, label\n}\n\nfunc Spin() int {\n\tn := 0\n\tfor {\n\t\tn++\n\t\tbreak\n\t}\n\treturn n\n}\n",
+    );
+    // Older than generics: `||` as a value is a limitation, measured or not.
+    project.write(
+        "old.go",
+        "//go:build go1.16\n\npackage kinds\n\nfunc Either(a, b bool) bool {\n\treturn a || b\n}\n",
+    );
+    project.write(
+        "kinds_test.go",
+        "package kinds\n\nimport \"testing\"\n\nfunc TestCheap(t *testing.T) {\n\tif got, _ := Price(1, \"\", nil, 0); got != 1 {\n\t\tt.Fatal(got)\n\t}\n}\n\nfunc TestBook(t *testing.T) {\n\tif got, _ := Price(20, \"book\", []int{5}, 2); got != 20 {\n\t\tt.Fatal(got)\n\t}\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("go");
+    narrowed_runs_answer_as_a_full_run(&project, &[go, "test", "./..."]);
+    // The copy a lines run tests wraps no condition.
+    project
+        .supercov(&["--metric", "lines", "--", go, "test", "./..."])
+        .succeeds();
+    let copy = walkdir(&project.root.join(".supercov/workspaces"))
+        .into_iter()
+        .find(|path| path.ends_with("kinds.go"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .expect("the run's copy");
+    assert!(copy.contains("__supercovHits["), "{copy}");
+    assert!(!copy.contains("__supercov.B"), "{copy}");
+}
+
+/// Ruby: a run that leaves branches out places no decision, short-circuit,
+/// loop or `&.` probe, but keeps the one a modifier statement is proven by
+/// (`x if a && b`, `x while c`), and answers for lines as a full run.
+#[cfg(unix)]
+#[test]
+fn a_ruby_lines_run_answers_as_a_full_run() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("metric-ruby");
+    project.write(
+        "lib/kinds.rb",
+        "module Kinds\n  def self.price(cost, kind = nil, extras = [], discount = 0)\n    total = cost > 10 && discount > 0 ? cost - discount : cost\n    extras.each { |extra| total += extra }\n    total -= 1000 while total > 1000 && kind.nil?\n    case kind\n    when \"book\" then total = total * 9 / 10\n    end\n    total = 0 if total < 0 && kind\n    label = kind || \"item\"\n    label ||= \"x\"\n    len = kind&.length\n    seen = {}\n    seen[:n] ||= total\n    for extra in extras\n      total += 0\n    end\n    shape = case [total, kind]\n            in [Integer, String] then :named\n            in [Integer, nil] then :plain\n            end\n    [total, label, len, shape]\n  end\n\n  def self.unused(flag)\n    flag ? 1 : 2\n  end\nend\n",
+    );
+    project.write(
+        "test/kinds_test.rb",
+        "require \"minitest/autorun\"\nrequire_relative \"../lib/kinds\"\n\nclass KindsTest < Minitest::Test\n  def test_cheap\n    assert_equal 1, Kinds.price(1)[0]\n  end\n\n  def test_book\n    assert_equal 20, Kinds.price(20, \"book\", [5], 2)[0]\n  end\n\n  def test_far\n    assert_equal 0, Kinds.price(2500)[0] - 500\n  end\nend\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("ruby");
+    narrowed_runs_answer_as_a_full_run(&project, &[ruby.as_str(), "-Ilib", "test/kinds_test.rb"]);
+}
+
+/// Java: a run that leaves branches out wraps no condition and records no
+/// loop entry, braces an unbraced arm all the same, and answers for lines as
+/// a full run.
+#[test]
+fn a_java_lines_run_answers_as_a_full_run() {
+    if !std::process::Command::new("mvn")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let project = Project::empty("metric-java");
+    small_maven_project(&project);
+    project.write(
+        "src/main/java/w/W.java",
+        "package w;\n\npublic class W {\n    public static int price(int cost, String kind, int[] extras, int discount) {\n        int total = cost > 10 && discount > 0 ? cost - discount : cost;\n        for (int extra : extras) total += extra;\n        while (total > 1000 && kind == null) {\n            total -= 1000;\n        }\n        switch (kind == null ? \"\" : kind) {\n            case \"book\":\n                total = total * 9 / 10;\n                break;\n            default:\n                break;\n        }\n        Object named = kind;\n        if (named instanceof String text && text.isEmpty()) total += 1;\n        boolean ok = total > 0 || kind != null;\n        if (ok) return total;\n        else return 0;\n    }\n}\n",
+    );
+    project.write(
+        "src/test/java/w/WTest.java",
+        "package w;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass WTest {\n    @Test\n    void cheap() {\n        assertEquals(1, W.price(1, null, new int[0], 0));\n    }\n\n    @Test\n    void book() {\n        assertEquals(20, W.price(20, \"book\", new int[] {5}, 2));\n    }\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("java");
+    narrowed_runs_answer_as_a_full_run(&project, &["mvn", "-q", "test"]);
+}
+
+/// Rust: a run that leaves branches out places no match-arm, short-circuit,
+/// loop, `?` or decision probe, builds apart from a full run's build, and
+/// answers for lines as a full run.
+#[test]
+fn a_rust_lines_run_answers_as_a_full_run() {
+    let project = Project::empty("metric-rust");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"kinds\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "pub fn price(cost: i64, kind: Option<&str>, extras: &[i64], discount: i64) -> (i64, String) {\n    let mut total = if cost > 10 && discount > 0 { cost - discount } else { cost };\n    for extra in extras {\n        total += extra;\n    }\n    while total > 1000 && kind.is_none() {\n        total -= 1000;\n    }\n    match kind {\n        Some(\"book\") => total = total * 9 / 10,\n        _ => {}\n    }\n    let label = kind.unwrap_or(\"item\").to_string();\n    let ok = total > 0 || label.is_empty();\n    assert!(ok || total == 0);\n    (total, label)\n}\n\npub fn parse(text: &str) -> Result<i64, std::num::ParseIntError> {\n    let n = text.parse::<i64>()?;\n    Ok(n)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn cheap() {\n        assert_eq!(price(1, None, &[], 0).0, 1);\n    }\n    #[test]\n    fn book() {\n        assert_eq!(price(20, Some(\"book\"), &[5], 2).0, 20);\n        assert_eq!(parse(\"3\"), Ok(3));\n    }\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("rust");
+    narrowed_runs_answer_as_a_full_run(&project, &["cargo", "test"]);
+    // The full run's build is still its own.
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(summary.contains("MC/DC      "), "{summary}");
+    assert!(!summary.contains("not measured"), "{summary}");
+}
+
+/// Every file under `root`.
+fn walkdir(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}

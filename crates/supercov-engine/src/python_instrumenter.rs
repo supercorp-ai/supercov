@@ -273,6 +273,26 @@ pub struct PythonProbePlan {
     pub assertion_sites: BTreeMap<String, Vec<usize>>,
 }
 
+impl PythonProbePlan {
+    /// The plan of a run that left branches out (`--metric lines`): no
+    /// decision, condition, short-circuit, loop, `try` or `match` outcome is
+    /// probed, only statements and functions. A run that lists its mutants
+    /// judges them by those probes, so it keeps them whatever it measures.
+    pub fn for_measured_kinds(mut self, listing_mutants: bool) -> Self {
+        if crate::metric_selection::selected().branches || listing_mutants {
+            return self;
+        }
+        for file in self.files.values_mut() {
+            file.decisions.clear();
+            file.loops.clear();
+            file.logical.clear();
+            file.matches.clear();
+            file.tries.clear();
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PythonFileObligations {
     pub manifest: CoverageManifest,

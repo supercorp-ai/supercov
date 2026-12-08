@@ -451,6 +451,7 @@ fn run_direct_python_in(
             .get("SUPERCOV_MUTANTS")
             .is_some_and(|value| matches!(value.trim(), "1" | "true"))
             .then(|| list_probed_mutants(&root, &mut plan));
+        let plan = plan.for_measured_kinds(mutants.is_some());
         // fault-site: python-run.run-direct-python-in.write
         fs::write(
             &plan_path,
@@ -726,7 +727,8 @@ impl PythonServer {
         let plan = crate::python_instrumenter::PythonProbePlan {
             root: workspace.display().to_string(),
             ..project.plan.clone()
-        };
+        }
+        .for_measured_kinds(false);
         let plan_path = directory.join("plan.json");
         // fault-site: python-run.prepare.write-file
         fs::write(

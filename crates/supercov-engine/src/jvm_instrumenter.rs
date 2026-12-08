@@ -148,6 +148,12 @@ struct Collector<'a> {
     /// that meant "the first decision in this file" would land on every other
     /// file's first decision too.
     decision_base: u32,
+    /// Whether branches are measured: unless the run left them out
+    /// (`--metric lines`), when no branch or loop outcome and no decision's
+    /// conditions are probed. The limitations a run of every kind declares
+    /// are declared all the same, so both runs' statements and completeness
+    /// read alike. A run that lists its mutants places every probe.
+    branches_measured: bool,
 }
 
 impl Collector<'_> {
@@ -661,6 +667,8 @@ pub fn build_jvm_obligations(
         limitations: Vec::new(),
         widths: Vec::new(),
         point_spans: Vec::new(),
+        branches_measured: crate::metric_selection::selected().branches
+            || std::env::var("SUPERCOV_MUTANTS").is_ok_and(|value| value == "1"),
     };
     walk(&mut collector, tree.root_node());
     *next_decision += collector.widths.len() as u32;
@@ -717,7 +725,7 @@ fn walk(collector: &mut Collector, node: Node) {
                     "column": collector.position(node).1,
                     "reason": "the compiler reads an operand of this value to narrow a type in the operands after it, so observing them would stop the code compiling; it carries no condition vectors",
                 }));
-            } else {
+            } else if collector.branches_measured {
                 let probes = collector.add_branch(node, "value", &["true", "false"]);
                 // `&&` or `||` has two operands, each a condition at least.
                 let index = collector
@@ -788,7 +796,7 @@ fn walk(collector: &mut Collector, node: Node) {
                             "column": column,
                             "reason": "the compiler reads this loop condition to narrow a type in the body below it, so observing its operands would stop the code compiling; the loop carries no branch obligation and its body is measured by its statements",
                         }));
-                    } else {
+                    } else if collector.branches_measured {
                         let probes = collector.add_branch(node, "loop", &["true", "false"]);
                         match collector.add_decision(inner, "loop") {
                             Some(index) => wrap_decision(collector, inner, &probes, index),
@@ -854,7 +862,12 @@ fn walk(collector: &mut Collector, node: Node) {
 fn if_node(collector: &mut Collector, node: Node) -> Option<()> {
     let language = collector.language;
     let condition = condition_of(node, language);
-    let probes = collector.add_branch(node, "if", &["true", "false"]);
+    let measured = collector.branches_measured;
+    let probes = if measured {
+        collector.add_branch(node, "if", &["true", "false"])
+    } else {
+        Vec::new()
+    };
     // An arm written without braces has nowhere to record itself.
     let (consequence, alternative) = arms(node, language);
     // An `if` has its consequence at least.
@@ -867,7 +880,9 @@ fn if_node(collector: &mut Collector, node: Node) -> Option<()> {
         // recorded from inside the arms instead. Which way it went
         // is still measured; only the vectors are lost, because
         // those need the operands wrapped.
-        collector.record_arms(node, language, &probes);
+        if measured {
+            collector.record_arms(node, language, &probes);
+        }
         let limitation = collector.limitation_id(node, "condition-narrows-a-type");
         collector.limitations.push(serde_json::json!({
                 "id": limitation,
@@ -878,7 +893,7 @@ fn if_node(collector: &mut Collector, node: Node) -> Option<()> {
                 "column": collector.position(node).1,
                 "reason": "the compiler reads this condition to narrow a type in the branch below it, so observing its operands would stop the code compiling; the branch is recorded from its arms and carries no condition vectors",
             }));
-    } else {
+    } else if measured {
         match collector.add_decision(condition, "if") {
             Some(index) => wrap_decision(collector, condition, &probes, index),
             None => wrap_condition(collector, condition, &probes),
@@ -1084,6 +1099,9 @@ fn record_loop_ran(collector: &mut Collector, node: Node, language: JvmLanguage)
             None => return false,
         }
     };
+    if !collector.branches_measured {
+        return true;
+    }
     let probes = collector.add_branch_named(
         node,
         "for",
