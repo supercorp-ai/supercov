@@ -539,20 +539,30 @@ fn node_options(preload: &Path) -> String {
 /// required: Node's test runner loads no `--import` preload in its own
 /// process, which reads its test files' coverage.
 fn own_node_options(preload: &Path) -> String {
-    let coverage = preload
-        .with_file_name("v8CoverageHook.cjs")
-        .display()
-        .to_string();
-    // Node splits NODE_OPTIONS at spaces, except inside double quotes.
-    let coverage = if coverage.contains(' ') {
-        format!("\"{coverage}\"")
-    } else {
-        coverage
-    };
+    let coverage = node_option_value(
+        &preload
+            .with_file_name("v8CoverageHook.cjs")
+            .display()
+            .to_string(),
+    );
     format!(
         "--enable-source-maps --import={} --require={coverage}",
         crate::workspace::file_url(preload)
     )
+}
+
+/// `value` as one `NODE_OPTIONS` value. Node splits `NODE_OPTIONS` at spaces
+/// except inside double quotes, and inside them a backslash escapes the
+/// character after it: a quoted `C:\Users\a b\hook.cjs` reached Node as
+/// `C:Usersa bhook.cjs`, and every Node process of a Windows project whose
+/// path had a space died at startup. Quoted only where it has a space, as
+/// outside quotes a backslash is itself.
+pub(crate) fn node_option_value(value: &str) -> String {
+    if value.contains(' ') {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        value.to_owned()
+    }
 }
 
 /// Fingerprint the current JavaScript project using the same discovery and
@@ -2460,6 +2470,51 @@ mod environment_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// A `NODE_OPTIONS` value reaches Node as it was: quoted where it has a
+    /// space, with what Node reads as escapes inside quotes escaped.
+    #[test]
+    fn a_node_options_value_reaches_node_whole() {
+        // Node's own reading of one quoted value: `"` toggles quoting and,
+        // inside quotes, `\` takes the next character as it is.
+        fn as_node_reads(options: &str) -> String {
+            let (mut read, mut quoted, mut chars) = (String::new(), false, options.chars());
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' if quoted => read.extend(chars.next()),
+                    '"' => quoted = !quoted,
+                    _ => read.push(c),
+                }
+            }
+            read
+        }
+        for value in [
+            r"C:\Users\runner admin\AppData\Local\Temp\a b\.supercov\node_modules\v8CoverageHook.cjs",
+            "/tmp/a b/.supercov/node_modules/v8CoverageHook.cjs",
+            r#"/tmp/a "b"/hook.cjs"#,
+        ] {
+            let option = node_option_value(value);
+            assert!(option.starts_with('"') && option.ends_with('"'), "{option}");
+            assert_eq!(as_node_reads(&option), value);
+        }
+        // Without a space nothing is quoted, and a backslash outside quotes is
+        // Node's as it is.
+        let plain = r"C:\Users\runner\hook.cjs";
+        assert_eq!(node_option_value(plain), plain);
+        // The hook's path, joined by this platform's separator, reaches Node
+        // whole.
+        let preload = Path::new("/a b/.supercov/node_modules/register.mjs");
+        let options = own_node_options(preload);
+        let (_, require) = options.split_once(" --require=").unwrap();
+        assert_eq!(
+            as_node_reads(require),
+            preload
+                .with_file_name("v8CoverageHook.cjs")
+                .display()
+                .to_string()
+        );
+    }
+
     /// The hint for a build the command does not run makes the folders the
     /// checkout has first, and reads back as the shell would take it.
     #[test]
