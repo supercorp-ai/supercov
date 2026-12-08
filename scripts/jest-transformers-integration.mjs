@@ -145,16 +145,17 @@ test('packages', () => { expect(twice(half(4))).toBe(4); });
 // What Jest's coverage still reports differently under Supercov, per setup:
 // counts added to plain's (total, covered). Each is a known gap, pinned so a
 // change shows either way; a fix removes its line.
-//   - An `if` without `else` loses its empty "else" location: istanbul's
-//     remap drops a location it cannot map, and only a file with a source map
-//     is remapped (plain projects here have none, the copy has one).
+//   - An `if` without `else` loses its empty "else" location where Jest
+//     instruments a transformer's output itself (one with no
+//     `canInstrument`): istanbul's remap drops a location it cannot map, and
+//     only a file with a source map is remapped (plain projects here have
+//     none, the copy has one). babel-jest instruments the author's file too
+//     and reads as plain.
 //   - @swc/jest's own map has no positions where nodes end; through the
 //     copy's it reads one line and one statement fewer.
 const differences = {
-  babel: { branches: [-1, -1] },
   swc: { lines: [-1, 0], statements: [-1, 0] },
   custom: { branches: [-1, -1] },
-  ignore: { branches: [-1, -1] },
 };
 
 // Plain's coverage with a setup's known differences applied, as totals and
