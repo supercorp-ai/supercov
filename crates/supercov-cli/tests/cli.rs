@@ -35146,6 +35146,36 @@ fn a_python_lines_run_answers_as_a_full_run() {
         &project,
         &["python3", "-m", "unittest", "-q", "test_kinds"],
     );
+
+    // A project whose tests measure no source of their own has nothing to
+    // leave out: its lines run passes and reports no branch.
+    let bare = Project::empty("metric-python-bare");
+    bare.write(
+        "test_bare.py",
+        "import unittest\n\n\nclass Bare(unittest.TestCase):\n    def test_sum(self):\n        self.assertEqual(sum([1, 2]), 3)\n",
+    );
+    bare.git(&["init", "-q"]);
+    bare.commit("python");
+    bare.supercov(&[
+        "--metric",
+        "lines",
+        "--",
+        "python3",
+        "-m",
+        "unittest",
+        "-q",
+        "test_bare",
+    ])
+    .succeeds();
+    let summary = bare.supercov(&["runs", "latest"]).stdout();
+    assert!(
+        summary.contains("Lines      nothing to measure (0/0)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Branches   not measured in this run"),
+        "{summary}"
+    );
 }
 
 /// Go: a run that leaves branches out wraps no condition, loop or switch,
