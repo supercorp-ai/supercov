@@ -256,6 +256,38 @@ function createTransformer(config) {
     // other's output Jest instruments and reads through the map it returned,
     // composed with the copy's, or, with none, at the code's own positions.
     const handIn = (source) => (transformer.canInstrument && withLineEnds(source)) || source;
+    // A transformer that instruments the copy is handed the author's file
+    // too, and its coverage table goes in the copy's code
+    // (istanbulAsAuthor); only where Jest collects coverage.
+    const layoutFor = (source, path, options) => {
+        if (!options?.instrument || !transformer.canInstrument)
+            return undefined;
+        try {
+            return require("./v8Coverage.cjs").layoutOfCode(path, source);
+        } catch {
+            return undefined;
+        }
+    };
+    const asAuthor = (result, own, layout, source) => {
+        const code = typeof result === "string" ? result : result?.code;
+        const authorCode = typeof own === "string" ? own : own?.code;
+        const rewritten = typeof code === "string" && typeof authorCode === "string"
+            ? require("./v8Coverage.cjs").istanbulAsAuthor(code, authorCode, layout, source)
+            : undefined;
+        if (rewritten === undefined)
+            return result;
+        return typeof result === "string" ? rewritten : { ...result, code: rewritten };
+    };
+    const processed = (source, path, options) => {
+        const result = transformer.process(handIn(source), path, handOver(options));
+        const layout = layoutFor(source, path, options);
+        return layout ? asAuthor(result, transformer.process(layout.source, path, handOver(options)), layout, source) : result;
+    };
+    const processedAsync = async (source, path, options) => {
+        const result = await transformer.processAsync(handIn(source), path, handOver(options));
+        const layout = layoutFor(source, path, options);
+        return layout ? asAuthor(result, await transformer.processAsync(layout.source, path, handOver(options)), layout, source) : result;
+    };
     const handBack = (result, source) => {
         const copyMap = copyMapOf(source);
         const through = throughCopy(result, copyMap, source);
@@ -273,10 +305,8 @@ function createTransformer(config) {
             ((source, path, options) => `supercov-copy-map:${transformer.getCacheKey(source, path, handOver(options))}`),
         getCacheKeyAsync: transformer.getCacheKeyAsync &&
             (async (source, path, options) => `supercov-copy-map:${await transformer.getCacheKeyAsync(source, path, handOver(options))}`),
-        process: transformer.process &&
-            ((source, path, options) => handBack(transformer.process(handIn(source), path, handOver(options)), source)),
-        processAsync: transformer.processAsync &&
-            (async (source, path, options) => handBack(await transformer.processAsync(handIn(source), path, handOver(options)), source)),
+        process: transformer.process && ((source, path, options) => handBack(processed(source, path, options), source)),
+        processAsync: transformer.processAsync && (async (source, path, options) => handBack(await processedAsync(source, path, options), source)),
     };
     for (const name of Object.keys(transformer_))
         if (transformer_[name] === undefined)
