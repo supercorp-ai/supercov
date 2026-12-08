@@ -2,6 +2,8 @@
 
 **Coverage, security and code quality for coding agents**
 
+**Free and open source (MIT). Coverage needs no account and no key.** Install it with `npx supercov`, `cargo install supercov`, `uvx --from supercov-cli supercov` or `gem install supercov`. Only the optional code-quality score uses a paid [TypeSafe AI](https://typesafe.ai) key.
+
 **Supercov tells your coding agent what to fix and what to test.** It scores your code quality and flags security risks with [Jev](https://typesafe.ai), runs the test command you already use, and turns uncovered paths into small, actionable queries. Your agent picks a target, writes a focused test or a focused refactor, proves what improved, and keeps going.
 
 Paste this to your coding agent to start:
