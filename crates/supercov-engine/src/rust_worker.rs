@@ -822,13 +822,10 @@ fn write_hook(directory: &Path) -> Result<PathBuf, String> {
 
 /// `NODE_OPTIONS` that load `hook` after what `inherited` already asks.
 fn hooked_node_options(inherited: Option<&str>, hook: &Path) -> String {
-    let hook = hook.display().to_string();
-    // Node splits NODE_OPTIONS at spaces, except inside double quotes.
-    let require = if hook.contains(' ') {
-        format!("--require=\"{hook}\"")
-    } else {
-        format!("--require={hook}")
-    };
+    let require = format!(
+        "--require={}",
+        crate::javascript_run::node_option_value(&hook.display().to_string())
+    );
     inherited
         .filter(|options| !options.trim().is_empty())
         .map_or_else(|| require.clone(), |options| format!("{options} {require}"))
@@ -2913,6 +2910,11 @@ mod tests {
         assert_eq!(
             hooked_node_options(Some("--inspect"), Path::new("/my dir/hook.cjs")),
             "--inspect --require=\"/my dir/hook.cjs\""
+        );
+        // A Windows path keeps its separators inside the quotes.
+        assert_eq!(
+            hooked_node_options(None, Path::new(r"C:\my dir\hook.cjs")),
+            r#"--require="C:\\my dir\\hook.cjs""#
         );
         assert!(write_hook(&directory.join("missing")).is_err());
         fs::remove_dir_all(directory).unwrap();
