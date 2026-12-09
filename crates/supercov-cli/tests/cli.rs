@@ -3040,6 +3040,65 @@ fn a_no_run_build_supercov_cannot_reuse_is_refused() {
     assert!(!project.root.join(".supercov/runs").exists());
 }
 
+/// A `--no-run` build that cannot finish says why and exits 1, writing no
+/// run: a command or selection the run would refuse, a build that fails, a
+/// note it cannot write, a build cache it cannot save.
+#[test]
+fn a_no_run_build_that_fails_says_so() {
+    let project = Project::empty("no-run-fails");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"fails\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "#[cfg(feature = \"extra\")]\nmod gated;\n\npub fn double(x: u32) -> u32 {\n    x * 2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn doubles() {\n        assert_eq!(super::double(2), 4);\n    }\n}\n",
+    );
+    project.write("src/gated.rs", "pub fn gated() -> u32 {\n    2\n}\n");
+    project.git(&["init", "-q"]);
+    for (args, fault, message) in [
+        (
+            vec!["--", "cargo", "bench", "--no-run"],
+            "",
+            "requires `cargo test` or `cargo nextest run`",
+        ),
+        (
+            vec!["--", "cargo", "test", "--doc", "--lib", "--no-run"],
+            "",
+            "--doc cannot be combined with another explicit target selection",
+        ),
+        // The note on the file the build did not compile.
+        (
+            vec!["--", "cargo", "test", "--no-run"],
+            "diagnostics@2",
+            "test fault at diagnostics",
+        ),
+        (
+            vec!["--", "cargo", "test", "--no-run"],
+            "fs.create_dir_all#rust-build-cache.write",
+            "rust-build-cache.write",
+        ),
+    ] {
+        let refused = project.supercov_with(&args, &[("SUPERCOV_TEST_FAULT", fault)]);
+        assert_eq!(refused.code(), 1, "{args:?} {fault}: {}", refused.stderr());
+        assert!(
+            refused.stderr().contains(message),
+            "{args:?} {fault}: {}",
+            refused.stderr()
+        );
+    }
+    // A build that fails is the build's error.
+    project.write("src/lib.rs", "pub fn broken() -> u32 {\n    \"no\"\n}\n");
+    let failed = project.supercov(&["--", "cargo", "test", "--no-run"]);
+    assert_eq!(failed.code(), 1, "{}", failed.stderr());
+    assert!(
+        failed.stderr().contains("mismatched types"),
+        "{}",
+        failed.stderr()
+    );
+    assert!(!project.root.join(".supercov/runs").exists());
+}
+
 #[test]
 fn a_closure_in_a_static_is_measured_and_a_const_block_is_declined_in_a_counted_file() {
     let project = Project::empty("const-contexts");
