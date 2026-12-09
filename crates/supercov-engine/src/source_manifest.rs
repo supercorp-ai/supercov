@@ -185,6 +185,11 @@ pub struct Execution {
     /// exercised comes back as "this test is unaffected".
     #[serde(default = "exact_by_default")]
     pub attribution: String,
+    /// How long the test ran under measurement, in milliseconds: every
+    /// attempt of every record of it, summed. What a CI splitter balances
+    /// parts by. None where its runner said no time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// Every execution recorded before attribution was a question was an exact
@@ -648,8 +653,12 @@ pub fn executions(
             skipped: true,
             files: BTreeMap::new(),
             attribution: crate::coverage_report::ATTRIBUTION_EXACT.to_owned(),
+            duration_ms: None,
         });
         record.passed |= test.outcome == "passed";
+        if let Some(ms) = test.duration_ms {
+            record.duration_ms = Some(record.duration_ms.unwrap_or(0) + ms);
+        }
         record.skipped &= test.outcome == "skipped";
         // One name can be recorded more than once -- retries, a test declared
         // in two files -- and a single incomplete appearance is enough to make

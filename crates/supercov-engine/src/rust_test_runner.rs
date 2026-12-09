@@ -200,6 +200,9 @@ struct ProcessTask {
 struct ProcessOutcome {
     task: ProcessTask,
     output: Output,
+    /// How long the test's process ran, launch to exit: what a CI splitter
+    /// balances parts by.
+    duration_ms: u64,
 }
 
 /// A line of a test process's standard output shown while it runs without
@@ -2542,6 +2545,7 @@ pub fn run_prepared_rust_tests(
                             crate::child_signal_guard::output(command)
                         }
                     };
+                    let started = Instant::now();
                     let result = run(launcher
                         .command(&task.artifact.executable, Some(&task.directory))
                         // No --nocapture unless asked: libtest's in-memory capture is what
@@ -2582,6 +2586,7 @@ pub fn run_prepared_rust_tests(
                             directory: task.directory.clone(),
                         },
                         output,
+                        duration_ms: started.elapsed().as_millis() as u64,
                     })
                     .map_err(|error| error.to_string());
                     outcomes
@@ -2710,6 +2715,7 @@ pub fn run_prepared_rust_tests(
         let worker_id = format!("artifact-{artifact_index:04}");
         let attempt_id = format!("{run_id}:{artifact_index:04}:{test_index:08}");
         let output = outcome.output;
+        let duration_ms = outcome.duration_ms;
         let exit = output.status.code().unwrap_or(1);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let skipped = libtest_skipped(exit, &stdout);
@@ -2718,7 +2724,7 @@ pub fn run_prepared_rust_tests(
         }
         let evidence = snapshot(&project.manifest, &project.probes, &directory, &attempt_id)?;
         results.push(RawTestResult {
-            duration_ms: None,
+            duration_ms: Some(duration_ms),
             span: None,
             test_id: Some(test_id.clone()),
             scope: Some(ExecutionScope {

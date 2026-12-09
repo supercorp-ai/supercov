@@ -40,7 +40,10 @@ assert.deepEqual(manifest.files, [
   "docs/verification.md",
   "docs/performance.md",
   "docs/workspace-isolation.md",
-  "README.md"
+  "README.md",
+  // What changed in each release, for whoever pins a version: the notes on
+  // GitHub are not where an installed package is read.
+  "CHANGELOG.md"
 ]);
 assert.equal(
   manifest.dependencies,

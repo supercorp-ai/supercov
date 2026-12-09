@@ -750,6 +750,18 @@ fn judged_against_latest(
             }));
             superseded.insert(index, reached);
         }
+        // Files outside the build that differ, and nothing else: a list
+        // each CI job downloaded into its checkout, which a test may read
+        // and so cannot be passed over, and which kept out of the checkout
+        // no run records.
+        if !judgment.outdated.is_empty() && judgment.outside.len() == judgment.outdated.len() {
+            return Err(format!(
+                "Cannot merge run {} with run {}: files outside the build differ between runs: {}; keep them out of the checkout (e.g. $RUNNER_TEMP), or pass --allow-changed if no test reads them.",
+                input.id,
+                inputs[latest].id,
+                listed(&judgment.outdated),
+            ));
+        }
         if !judgment.outdated.is_empty() {
             return Err(format!(
                 "Cannot merge run {} with run {}: {}. {}",
@@ -2737,7 +2749,7 @@ mod tests {
                     grown_from_a_recorded_file(root);
                     fs::remove_file(root.join("test/data.json")).unwrap();
                 }),
-                "Cannot merge run run-a with run run-b: test/data.json is gone. Measure it again, or pass --allow-changed if the change alters nothing its tests ran.".into(),
+                "Cannot merge run run-a with run run-b: files outside the build differ between runs: test/data.json is gone; keep them out of the checkout (e.g. $RUNNER_TEMP), or pass --allow-changed if no test reads them.".into(),
             ),
             (
                 "grown, the earlier run without a record of its files",
