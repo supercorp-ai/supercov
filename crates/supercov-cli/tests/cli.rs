@@ -2805,8 +2805,8 @@ fn rust_parts_that_differ_only_outside_the_build_are_told_so() {
     std::fs::remove_file(project.root.join("parts/2.txt")).unwrap();
     let first = part("tests::adds");
     let second = part("tests::adds_zero");
-    let merged = project.supercov(&["merge", &first, &second]).succeeds();
-    assert!(merged.contains("merging 2 runs"), "{merged}");
+    let merged = project.supercov(&["merge", &first, &second]).exits(0);
+    assert!(merged.contains("[supercov] merged run "), "{merged}");
 }
 
 #[test]
