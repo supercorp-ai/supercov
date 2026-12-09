@@ -135,10 +135,14 @@ export function inCopy(file) {
     }
     return undefined;
 }
+// The checkout's roots as URLs: a resolved module's URL is compared as it
+// is, and only one in the checkout is made a path.
+const checkoutURLs = checkoutRoots.map((root) => pathToFileURL(root).href.replace(/\/?$/, "/"));
 function intoCopy(resolved) {
-    if (!checkoutRoots.length || !resolved?.url?.startsWith("file:"))
+    const url = resolved?.url;
+    if (typeof url !== "string" || !checkoutURLs.some((root) => url.startsWith(root)))
         return resolved;
-    const copied = inCopy(fileURLToPath(resolved.url));
+    const copied = inCopy(fileURLToPath(url));
     return copied ? { ...resolved, url: pathToFileURL(copied).href } : resolved;
 }
 export function initialize(data) {
