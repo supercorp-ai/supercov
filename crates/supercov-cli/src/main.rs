@@ -2742,7 +2742,32 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
         let result = supercov_engine::rust_run::run_direct_rust(&request, &mut diagnostics);
         finish_trash_sweep(&root);
         return match result {
-            Ok(result) => {
+            Ok(supercov_engine::rust_run::RustRunOutcome::Prepared(prepared)) => {
+                let carry = prepared
+                    .carry
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !prepared.reused {
+                    eprintln!(
+                        "[supercov] built the instrumented Rust tests ({} artifact(s)) and ran none: no run was recorded",
+                        prepared.artifacts
+                    );
+                }
+                eprintln!(
+                    "[supercov] a run elsewhere reuses this build, skipping the copy and the build, with {carry} carried to the same path in its checkout: same source, Cargo.lock and configuration, the same command without `--no-run` up to its `--`, the same rustc, cargo, Supercov, OS, `--metric` and SUPERCOV_MUTANTS"
+                );
+                eprintln!(
+                    "[supercov] keep file times and modes in transit, e.g. `tar -cf supercov-rust-build.tar {carry}`"
+                );
+                eprintln!(
+                    "[supercov] timings: workspace {:.0} ms, build {:.0} ms",
+                    prepared.workspace_preparation_ms, prepared.build_ms
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(supercov_engine::rust_run::RustRunOutcome::Run(result)) => {
                 published(&result.run_directory);
                 eprintln!(
                     "[supercov] Rust coverage: {} test(s) across {} artifact(s)",

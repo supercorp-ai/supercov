@@ -2858,6 +2858,188 @@ fn a_match_arm_no_build_compiled_does_not_stop_the_next_run() {
     assert_eq!(gaps(), first);
 }
 
+/// The modification times of every file under `directory`, by path.
+fn file_times(
+    directory: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, std::time::SystemTime> {
+    let mut times = std::collections::BTreeMap::new();
+    let mut pending = vec![directory.to_owned()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else {
+                times.insert(entry.path(), metadata.modified().unwrap());
+            }
+        }
+    }
+    times
+}
+
+/// `--no-run` builds the instrumented copy once and records no run; a run
+/// of the same command in a fresh checkout that carries the copy and the
+/// target reuses the build -- Cargo writes nothing -- and answers as a run
+/// that built for itself. What follows `--` is outside the build.
+#[test]
+fn a_no_run_build_is_reused_by_the_runs_after_it_and_answers_alike() {
+    let write = |project: &Project| {
+        project.write(
+            "Cargo.toml",
+            "[package]\nname = \"ahead\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n",
+        );
+        project.write(
+            "src/lib.rs",
+            "/// ```\n/// assert_eq!(ahead::kind(1), \"one\");\n/// ```\npub fn kind(n: u32) -> &'static str {\n    match n {\n        #[cfg(feature = \"extra\")]\n        0 => \"extra\",\n        1 => \"one\",\n        _ => \"other\",\n    }\n}\n\npub fn wide(a: bool, b: bool) -> bool {\n    a && b\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() {\n        assert_eq!(super::kind(1), \"one\");\n    }\n\n    #[test]\n    fn other() {\n        assert_eq!(super::kind(7), \"other\");\n    }\n}\n",
+        );
+        project.write(
+            "tests/wide.rs",
+            "#[test]\nfn both() {\n    assert!(ahead::wide(true, true));\n}\n",
+        );
+        project.write(".gitignore", ".supercov\n");
+    };
+    let ahead = Project::empty("no-run-ahead");
+    write(&ahead);
+    ahead.git(&["init", "-q"]);
+    let built = ahead.supercov(&["--", "cargo", "test", "--no-run"]);
+    built.succeeds();
+    contains_all(
+        &built.stderr(),
+        &[
+            "built the instrumented Rust tests (2 artifact(s)) and ran none: no run was recorded",
+            "with .supercov/workspaces .supercov/cache/rust-target carried to the same path",
+        ],
+    );
+    assert!(!ahead.root.join(".supercov/runs").exists());
+    // Asked again, the build is there.
+    let again = ahead.supercov(&["--", "cargo", "test", "--no-run"]);
+    again.succeeds();
+    assert!(
+        again.stderr().contains("already there: nothing to build"),
+        "{}",
+        again.stderr()
+    );
+
+    // A fresh checkout: every file but what Supercov keeps is written anew.
+    for entry in std::fs::read_dir(&ahead.root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap() != ".supercov" {
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+    write(&ahead);
+    ahead.git(&["init", "-q"]);
+    let target = ahead.root.join(".supercov/cache/rust-target");
+    let before = file_times(&target.join("debug/deps"));
+    let command = ["--", "cargo", "test", "--", "o"];
+    let part = ahead.supercov(&command);
+    part.succeeds();
+    assert!(
+        part.stderr()
+            .contains("reusing authenticated instrumented workspace"),
+        "{}",
+        part.stderr()
+    );
+    let after = file_times(&target.join("debug/deps"));
+    assert_eq!(
+        after
+            .into_iter()
+            .filter(|entry| before.get(&entry.0) != Some(&entry.1))
+            .collect::<Vec<_>>(),
+        [],
+        "the build was reused as it was"
+    );
+
+    let fresh = Project::empty("no-run-fresh");
+    write(&fresh);
+    fresh.git(&["init", "-q"]);
+    let built = fresh.supercov(&command);
+    built.succeeds();
+    assert!(
+        built
+            .stderr()
+            .contains("instrumenting isolated Cargo workspace"),
+        "{}",
+        built.stderr()
+    );
+    let answers = |project: &Project| {
+        let name = project
+            .root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let run = project.latest();
+        [
+            vec!["runs", "latest", "--json"],
+            vec!["runs", "latest", "files", "--json", "--limit", "0"],
+            vec!["runs", "latest", "file", "src/lib.rs", "--json"],
+            vec!["runs", "latest", "decision", "src/lib.rs:15", "--json"],
+            vec!["runs", "latest", "test", "one", "--json"],
+            vec!["runs", "latest", "test", "both", "--json"],
+            vec!["runs", "latest", "scope", "--json"],
+        ]
+        .iter()
+        .map(|query| {
+            let mut answer = project.supercov(query).json();
+            for key in ["run", "runId", "startedAt", "generatedAt", "durationMs"] {
+                if let Some(data) = answer["data"].as_object_mut() {
+                    data.remove(key);
+                }
+            }
+            answer
+                .to_string()
+                .replace(&project.root.to_string_lossy().into_owned(), "ROOT")
+                .replace(&name, "NAME")
+                .replace(&run, "RUN")
+        })
+        .collect::<Vec<_>>()
+    };
+    let (reused, built) = (answers(&ahead), answers(&fresh));
+    for (reused, built) in reused.iter().zip(&built) {
+        assert_eq!(reused, built);
+    }
+}
+
+/// What `--no-run` cannot build ahead is refused, and nothing is recorded.
+#[test]
+fn a_no_run_build_supercov_cannot_reuse_is_refused() {
+    let project = Project::empty("no-run-refused");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"refused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "pub fn double(x: u32) -> u32 {\n    x * 2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn doubles() {\n        assert_eq!(super::double(2), 4);\n    }\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    for (args, message) in [
+        (
+            vec!["--", "cargo", "nextest", "run", "--no-run"],
+            "cargo nextest builds for itself in each run",
+        ),
+        (
+            vec!["--", "cargo", "test", "--doc", "--no-run"],
+            "rustdoc builds each doctest when it runs",
+        ),
+    ] {
+        let refused = project.supercov(&args);
+        assert_eq!(refused.code(), 1, "{args:?}");
+        assert!(
+            refused.stderr().contains(message),
+            "{args:?}: {}",
+            refused.stderr()
+        );
+    }
+    assert!(!project.root.join(".supercov/runs").exists());
+}
+
 #[test]
 fn a_closure_in_a_static_is_measured_and_a_const_block_is_declined_in_a_counted_file() {
     let project = Project::empty("const-contexts");
@@ -3408,10 +3590,6 @@ fn cargo_flags_the_build_owns_are_left_to_it_and_runs_with_no_test_are_refused()
     }
     for (args, message) in [
         (
-            vec!["--", "cargo", "test", "--no-run"],
-            "`--no-run` builds the tests without running any",
-        ),
-        (
             vec!["--", "cargo", "test", "--", "--list"],
             "libtest --list does not execute a test suite",
         ),
@@ -3444,7 +3622,7 @@ fn a_rust_command_supercov_cannot_select_tests_from_is_refused_with_why() {
     );
     project.write(
         "package.json",
-        "{\"scripts\":{\"test\":\"cargo test 'unclosed\",\"chained\":\"cargo test && echo done\"}}\n",
+        "{\"scripts\":{\"test\":\"cargo test 'unclosed\",\"chained\":\"cargo test && echo done\",\"build\":\"cargo test --no-run\"}}\n",
     );
     project.git(&["init", "-q"]);
     // A package script is expanded and split the way a shell would.
@@ -3456,6 +3634,11 @@ fn a_rust_command_supercov_cannot_select_tests_from_is_refused_with_why() {
         (
             vec!["--", "npm", "run", "chained"],
             "the Cargo test command contains an unsupported shell boundary",
+        ),
+        // `--no-run` builds ahead only on Supercov's own command line.
+        (
+            vec!["--", "npm", "run", "build"],
+            "give it to Supercov's own command, `supercov -- cargo test … --no-run`",
         ),
     ] {
         // Cargo quotes a refused argument in color when CI asks for it.
