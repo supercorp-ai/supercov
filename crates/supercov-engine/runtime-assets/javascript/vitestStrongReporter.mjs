@@ -765,7 +765,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
         if (!found)
             return { error: "the copy lists no such mutant: the source changed since the run" };
         if (found.entry.unplaceable)
-            return { error: `no switch could be placed (${found.entry.unplaceable})` };
+            return { error: `no switch could be placed (${found.entry.unplaceable})`, status: "unplaceable" };
         return { index: found.index };
     };
 
@@ -777,7 +777,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             continue;
         const switchOf = placed(mutant);
         if (switchOf.error) {
-            write({ id: mutant.id, status: "error", reason: switchOf.error, tests: 0, durationMs: 0 });
+            write({ id: mutant.id, status: switchOf.status ?? "error", reason: switchOf.error, tests: 0, durationMs: 0 });
             continue;
         }
         mutant = { ...mutant, index: switchOf.index };

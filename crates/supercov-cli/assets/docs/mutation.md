@@ -61,6 +61,7 @@ switched on and records what the established tools record:
 | `no-coverage` | No test ran the mutated code |
 | `equivalent` | No test can tell it from the original, proven before running it; left out of the score |
 | `unviable` | The mutant does not compile (Rust and Go); counted apart and left out of the score |
+| `unplaceable` | No switch could be placed for it in the pass's build (JavaScript), so it was not run; counted apart and left out of the score |
 | `error` | The pass could not give it a verdict, with the reason; left out of the score |
 
 The mutation score is `(killed + timeout) / (killed + timeout + survived +
@@ -418,8 +419,13 @@ Some mutants no test can tell apart from the original. Accept them in
 
 An accepted mutant still runs, is shown as accepted, and never fails the
 command. An entry whose mutant is killed or no longer exists is listed as
-stale. A mutant with no verdict in this pass, such as one in another job's
-share, is not judged.
+stale; one that names no mutant of the run at all, such as an id written
+against other source, is also in `gate.goneAccepted`. A mutant with no
+verdict in this pass, such as one in another job's share, is not judged.
+`runs <run-id> mutants` reads the file too, on a merged run as on any other:
+its `--json` gives each accepted verdict its reason (`strong.accepted`), and
+its `--format markdown` folds the accepted survivors apart from what the
+tests leave alive.
 
 A mutant's id is its file, its span, its mutator and what it becomes, so
 lines added above its function change it. Give an entry the mutant's
