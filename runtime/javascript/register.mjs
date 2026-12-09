@@ -1267,13 +1267,17 @@ if (missingFile) {
         }
     }
     const roots = checkoutRoots.map((root) => root.replace(/[\\/]$/, "") + sep);
+    // Every dependency's real path is in the checkout too: told apart by
+    // its first few characters, before anything else is done with it.
+    const NESTED = `${sep}node_modules${sep}`;
     const inCopy = (file) => {
         const root = roots.find((root) => file.startsWith(root));
-        if (!root)
+        if (!root ||
+            file.startsWith("node_modules", root.length) ||
+            file.startsWith(`.supercov${sep}`, root.length) ||
+            file.includes(NESTED, root.length))
             return file;
         const relative = file.slice(root.length);
-        if (/^\.supercov(?:[\\/]|$)/.test(relative) || /(?:^|[\\/])node_modules[\\/]/.test(relative))
-            return file;
         const copied = resolve(copyRoot, relative);
         if (fs.existsSync(copied))
             return copied;

@@ -140,7 +140,15 @@ export function inCopy(file) {
 const checkoutURLs = checkoutRoots.map((root) => pathToFileURL(root).href.replace(/\/?$/, "/"));
 function intoCopy(resolved) {
     const url = resolved?.url;
-    if (typeof url !== "string" || !checkoutURLs.some((root) => url.startsWith(root)))
+    if (typeof url !== "string")
+        return resolved;
+    const root = checkoutURLs.find((root) => url.startsWith(root));
+    // Every dependency's real path is in the checkout too: told apart by its
+    // first few characters, before the URL is made a path.
+    if (!root ||
+        url.startsWith("node_modules/", root.length) ||
+        url.startsWith(".supercov/", root.length) ||
+        url.includes("/node_modules/", root.length))
         return resolved;
     const copied = inCopy(fileURLToPath(url));
     return copied ? { ...resolved, url: pathToFileURL(copied).href } : resolved;
