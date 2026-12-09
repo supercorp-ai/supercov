@@ -1,0 +1,129 @@
+name: Rust build once (measurement)
+
+# Temporary: measures `supercov -- cargo test --no-run` handed to parts
+# against parts that build for themselves, on ripgrep. Removed before merge.
+
+on:
+  push:
+    branches: [feat/rust-build-once]
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  RIPGREP_REF: "14.1.1"
+
+jobs:
+  supercov:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-once
+      - run: cargo build --release -p supercov
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supercov-binary
+          path: target/release/supercov
+          retention-days: 3
+
+  prepare:
+    needs: supercov
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: git clone -q --depth 1 --branch "$RIPGREP_REF" https://github.com/BurntSushi/ripgrep "$RUNNER_TEMP/project"
+      - uses: actions/download-artifact@v4
+        with: { name: supercov-binary, path: bin }
+      - name: Build once
+        working-directory: ${{ runner.temp }}/project
+        run: |
+          chmod +x "$GITHUB_WORKSPACE/bin/supercov"
+          start=$(date +%s%N)
+          SUPERCOV_PHASE_TIMING=1 "$GITHUB_WORKSPACE/bin/supercov" -- cargo test --workspace --no-run
+          echo "prepare wall ms: $(( ($(date +%s%N) - start) / 1000000 ))"
+          du -sh .supercov/workspaces .supercov/cache/rust-target .supercov/cache/rust-target/debug/incremental || true
+      - name: Pack
+        working-directory: ${{ runner.temp }}/project
+        run: |
+          start=$(date +%s%N)
+          tar -cf "$GITHUB_WORKSPACE/supercov-rust-build.tar" --exclude=.supercov/cache/rust-target/debug/incremental .supercov/workspaces .supercov/cache/rust-target
+          echo "tar ms: $(( ($(date +%s%N) - start) / 1000000 ))"
+          ls -l "$GITHUB_WORKSPACE/supercov-rust-build.tar"
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: supercov-rust-build
+          path: supercov-rust-build.tar
+          retention-days: 3
+
+  part:
+    needs: [supercov, prepare]
+    name: Part ${{ matrix.part }} (${{ matrix.arm }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [reuse, self]
+        part: [regression, feature, misc, multiline]
+    steps:
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: git clone -q --depth 1 --branch "$RIPGREP_REF" https://github.com/BurntSushi/ripgrep "$RUNNER_TEMP/project"
+      - uses: actions/download-artifact@v4
+        with: { name: supercov-binary, path: bin }
+      - name: Download build
+        if: matrix.arm == 'reuse'
+        uses: actions/download-artifact@v4
+        with: { name: supercov-rust-build }
+      - name: Unpack
+        if: matrix.arm == 'reuse'
+        run: |
+          start=$(date +%s%N)
+          tar -xf supercov-rust-build.tar -C "$RUNNER_TEMP/project"
+          echo "untar ms: $(( ($(date +%s%N) - start) / 1000000 ))"
+          rm supercov-rust-build.tar
+          touch "$RUNNER_TEMP/unpacked"
+      - name: Run the part
+        working-directory: ${{ runner.temp }}/project
+        run: |
+          chmod +x "$GITHUB_WORKSPACE/bin/supercov"
+          start=$(date +%s%N)
+          SUPERCOV_PHASE_TIMING=1 "$GITHUB_WORKSPACE/bin/supercov" -- cargo test --workspace -- ${{ matrix.part }} 2>&1 | grep -E '^\[supercov\]|^test result' || true
+          echo "part wall ms: $(( ($(date +%s%N) - start) / 1000000 ))"
+          if [ -f "$RUNNER_TEMP/unpacked" ]; then
+            echo "target files written after unpack: $(find .supercov/cache/rust-target -type f -newer "$RUNNER_TEMP/unpacked" -path '*/deps/*' | wc -l)"
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/answers"
+          for q in "" files scope kinds; do
+            "$GITHUB_WORKSPACE/bin/supercov" runs latest $q --json --limit 0 \
+              | sed -E 's/run_[0-9a-f]{16}/RUN/g' \
+              | jq -S 'del(.data.durationMs, .data.startedAt, .data.generatedAt)' > "$GITHUB_WORKSPACE/answers/${q:-summary}.json"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: answers-${{ matrix.arm }}-${{ matrix.part }}
+          path: answers
+          retention-days: 3
+
+  compare:
+    needs: part
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: answers-*, path: answers }
+      - run: |
+          status=0
+          for part in regression feature misc multiline; do
+            if diff -r "answers/answers-reuse-$part" "answers/answers-self-$part" > /dev/null; then
+              echo "$part: answers identical"
+            else
+              echo "$part: answers DIFFER"; diff -r "answers/answers-reuse-$part" "answers/answers-self-$part" | head -40; status=1
+            fi
+          done
+          exit $status
