@@ -2588,7 +2588,9 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                 let carry = prepared
                     .carry
                     .iter()
-                    .map(|path| path.display().to_string())
+                    // Relative paths a CI step names, read the same on every
+                    // platform: `tar` and Windows both take `/`.
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
                     .collect::<Vec<_>>()
                     .join(" ");
                 if !prepared.reused {
