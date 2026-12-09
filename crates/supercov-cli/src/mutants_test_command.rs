@@ -2463,6 +2463,25 @@ fn score(verdicts: &std::collections::BTreeMap<String, Verdict>) -> Option<f64> 
     (total > 0).then(|| detected as f64 / total as f64)
 }
 
+/// The time `--budget` gives the command: when it ends, and how long it is.
+#[derive(Debug, Clone, Copy)]
+struct Budget {
+    at: std::time::Instant,
+    of: std::time::Duration,
+}
+
+impl Budget {
+    /// How much of it is spent at `now`, and all of it: what the progress
+    /// line says, so a share that stalls is told from one that is slow.
+    fn used(self, now: std::time::Instant) -> (std::time::Duration, std::time::Duration) {
+        (
+            self.of
+                .saturating_sub(self.at.saturating_duration_since(now)),
+            self.of,
+        )
+    }
+}
+
 /// How often a running pass says how far it got.
 const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -2531,8 +2550,9 @@ impl Progress {
         results: PathBuf,
         costs: std::collections::BTreeMap<String, u64>,
         saving: Saving,
-        budget_at: Option<std::time::Instant>,
+        budget: Option<Budget>,
     ) -> Self {
+        let budget_at = budget.map(|budget| budget.at);
         let interval = std::env::var("SUPERCOV_PROGRESS_INTERVAL_MS")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -2614,7 +2634,8 @@ impl Progress {
                             started.elapsed(),
                             estimate,
                             left,
-                            phase.as_deref().map(str::trim)
+                            phase.as_deref().map(str::trim),
+                            budget.map(|budget| budget.used(tick)),
                         )
                     );
                     let last = results
@@ -2841,6 +2862,7 @@ fn progress_line(
     estimate: Option<std::time::Duration>,
     round_left: Option<u64>,
     phase: Option<&str>,
+    budget: Option<(std::time::Duration, std::time::Duration)>,
 ) -> String {
     // The pass's own mutants: a verdict of another (one the plan decided,
     // found not to compile) is not one of the "of".
@@ -2864,8 +2886,15 @@ fn progress_line(
     } else {
         String::new()
     };
+    let budget = budget.map_or(String::new(), |(used, of)| {
+        format!(
+            "; {} of the {} budget used",
+            supercov_engine::process_supervision::format_duration(used.as_millis()),
+            supercov_engine::process_supervision::format_duration(of.as_millis())
+        )
+    });
     format!(
-        "[supercov] strong pass: {} of {} mutants ({} killed, {} timed out, {} survived, {} didn't compile, {} errors), {}{doing}{left}",
+        "[supercov] strong pass: {} of {} mutants ({} killed, {} timed out, {} survived, {} didn't compile, {} errors), {}{doing}{left}{budget}",
         decided.len(),
         costs.len(),
         count("killed"),
@@ -3138,13 +3167,15 @@ fn execute(
         // The budget counts from the command's start: what measuring and
         // planning spent of it is not the pass's. One already spent runs
         // nothing.
-        let budget_at = options.budget.map(|budget| {
-            options
+        let budget = options.budget.map(|of| Budget {
+            at: options
                 .before
                 .started
                 .unwrap_or_else(std::time::Instant::now)
-                + budget
+                + of,
+            of,
         });
+        let budget_at = budget.map(|budget| budget.at);
         if budget_at.is_some_and(|at| std::time::Instant::now() >= at) {
             BUDGET_SPENT.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -3238,7 +3269,7 @@ fn execute(
                         &work,
                         saved,
                         progress,
-                        budget_at,
+                        budget,
                         factor,
                         round_tiers,
                     );
@@ -3348,7 +3379,7 @@ fn run_language(
     work: &Path,
     saved: &std::collections::BTreeMap<String, Verdict>,
     progress: &Passed,
-    budget_at: Option<std::time::Instant>,
+    budget: Option<Budget>,
     factor: f64,
     tiers: &Tiers,
 ) -> Result<i32, String> {
@@ -3416,7 +3447,7 @@ fn run_language(
             progress: progress.clone(),
             tiers: tiers.clone(),
         },
-        budget_at,
+        budget,
     );
     let exit = supercov_engine::strong_driver::run_strong_pass(language, &pass, &mut diagnostics);
     // A pass that does not end once told to stop (a test makes one): the
@@ -5674,7 +5705,7 @@ mod tests {
             .into_iter()
             .collect::<std::collections::BTreeMap<_, _>>();
         let elapsed = std::time::Duration::from_secs(20);
-        let none = progress_line(&Default::default(), &costs, elapsed, None, None, None);
+        let none = progress_line(&Default::default(), &costs, elapsed, None, None, None, None);
         assert_eq!(
             none,
             "[supercov] strong pass: 0 of 3 mutants (0 killed, 0 timed out, 0 survived, 0 didn't compile, 0 errors), 20s"
@@ -5686,6 +5717,7 @@ mod tests {
             None,
             None,
             Some("building 3 switched mutant(s) (build 1)"),
+            None,
         );
         assert!(
             building.ends_with("0 errors), 20s; building 3 switched mutant(s) (build 1)"),
@@ -5716,7 +5748,7 @@ mod tests {
         );
         let left = estimate.left(&decided, &costs, elapsed, at);
         assert_eq!(left, Some(std::time::Duration::from_secs(980)));
-        let line = progress_line(&decided, &costs, elapsed, left, None, None);
+        let line = progress_line(&decided, &costs, elapsed, left, None, None, None);
         assert_eq!(
             line,
             "[supercov] strong pass: 2 of 3 mutants (1 killed, 0 timed out, 0 survived, 1 didn't compile, 0 errors), 20s; about 16m20s left"
@@ -5744,10 +5776,30 @@ mod tests {
             None,
             Some(95_000),
             None,
+            None,
         );
         assert!(
             counted.ends_with("0 errors), 20s; about 1m35s left in this round"),
             "{counted}"
+        );
+        // Under `--budget`, how much of it is spent.
+        let at = std::time::Instant::now();
+        let budget = Budget {
+            at: at + std::time::Duration::from_secs(90),
+            of: std::time::Duration::from_secs(600),
+        };
+        let budgeted = progress_line(
+            &Default::default(),
+            &costs,
+            elapsed,
+            None,
+            None,
+            None,
+            Some(budget.used(at)),
+        );
+        assert!(
+            budgeted.ends_with("0 errors), 20s; 8m30s of the 10m00s budget used"),
+            "{budgeted}"
         );
     }
 

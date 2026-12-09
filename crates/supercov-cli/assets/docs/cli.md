@@ -899,6 +899,17 @@ and writes only its job summary. `merge` takes `working-directory`, `base`,
 `title`, `comment`, `annotate` and the `min-*` floors, and sets the same
 outputs as the coverage step.
 
+Each part's run keeps `test-executions.json` beside its evidence, which lists
+every test with `durationMs`: how long it ran under measurement, its retries
+summed, where its runner says (Rust's `cargo test` and nextest, node:test, Vitest, Jest,
+Mocha, Playwright). A splitter can deal tests into parts by it, so the parts take about the
+same time.
+
+Keep what a job downloads (a part's test list, an artifact) out of the
+checkout, under `$RUNNER_TEMP` say: a file in the checkout is one a test may
+read, so one that differs between parts keeps their runs from merging, and
+`merge` says which (`files outside the build differ between runs`).
+
 ### Only the binary
 
 `supercorp-ai/supercov/setup@v4` puts `supercov` on the `PATH`, for steps that

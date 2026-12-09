@@ -124,6 +124,11 @@ pub struct Judgment {
     /// Whether one of those is one no option accepts: a file of its own
     /// tests, or one it measured.
     pub settled: bool,
+    /// Those of `outdated` that are outside the build: files no run compiles
+    /// or configures with (a list a CI job downloaded into the checkout).
+    /// A test may still read one, so they are not let through; they are
+    /// named apart, since keeping them out of the checkout settles them.
+    pub outside: Vec<String>,
     /// Files that differ and do not reach the run, with why; and those the
     /// user accepted.
     pub across: Vec<String>,
@@ -483,11 +488,15 @@ pub fn judge(
                 .push(format!("{file} (`{label}` does not load it)"));
             continue;
         }
+        let before = recorded.get(&file).and_then(|was| was.code.as_ref());
+        // No declarations read from it: no source of the run's language.
+        if before.is_none() && !allow_changed {
+            judgment.outside.push(file.clone());
+        }
         let Some(is) = now.get(&file) else {
             refuse(&mut judgment, &file, format!("{file} is gone"));
             continue;
         };
-        let before = recorded.get(&file).and_then(|was| was.code.as_ref());
         let after = is.code.as_ref();
         // Read as the checkout holds it, where that is what `now` recorded.
         let source = text(&file).filter(|source| FileFingerprint::of(source).sha256 == is.sha256);

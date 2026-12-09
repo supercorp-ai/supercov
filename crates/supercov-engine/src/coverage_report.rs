@@ -1024,6 +1024,12 @@ pub struct TestCoverageResult {
     pub hits: Vec<Id>,
     pub decisions: Vec<TestDecisionResult>,
     pub lines: Vec<SourceLine>,
+    /// How long the test ran under measurement, in milliseconds: each
+    /// attempt's measured time, summed over its retries. None where the
+    /// runner said no time. Published in `test-executions.json`, not in the
+    /// report.
+    #[serde(skip)]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1603,6 +1609,9 @@ struct MutableTest {
     title: Option<String>,
     retries: BTreeSet<usize>,
     attempts: BTreeMap<usize, TestAttempt>,
+    /// Each attempt's measured time, by retry: the longest of its records',
+    /// since Playwright gives one attempt two records.
+    durations: BTreeMap<usize, u64>,
     unstarted: bool,
     runner_reported_flaky: bool,
     provenance: TestProvenance,
@@ -2532,6 +2541,7 @@ fn create_coverage_view_with_model(
                     title: raw.title.clone(),
                     retries: raw.retry.into_iter().collect(),
                     attempts: BTreeMap::new(),
+                    durations: BTreeMap::new(),
                     unstarted: raw.status.as_deref() == Some("unstarted"),
                     runner_reported_flaky: raw.flaky,
                     provenance: raw.provenance.clone(),
@@ -2554,6 +2564,15 @@ fn create_coverage_view_with_model(
         }
         test.runner_reported_flaky |= raw.flaky;
         record_attempt(test, raw);
+        // A runner that says no duration (Playwright) gives the attempt's
+        // first and last moment.
+        if let Some(ms) = raw.duration_ms.or_else(|| {
+            raw.span
+                .and_then(|[start, end]| u64::try_from(end.saturating_sub(start)).ok())
+        }) {
+            let longest = test.durations.entry(raw.retry.unwrap_or(0)).or_default();
+            *longest = (*longest).max(ms);
+        }
 
         let mut ordered_phases = raw.phases.clone();
         ordered_phases.sort_by_key(|phase| phase.started_at_ms);
@@ -3270,6 +3289,8 @@ fn create_coverage_view_with_model(
                     hits: hit_ids.names_of(&hits),
                     decisions: decisions_in_id_order(test.decisions, &slot_ids),
                     lines,
+                    duration_ms: (!test.durations.is_empty())
+                        .then(|| test.durations.values().sum()),
                 }
             })
             .collect::<Vec<_>>();
@@ -7601,6 +7622,7 @@ mod tests {
             title: None,
             retries: BTreeSet::new(),
             attempts: BTreeMap::new(),
+            durations: BTreeMap::new(),
             unstarted: false,
             runner_reported_flaky: false,
             provenance: TestProvenance::default(),
@@ -7646,6 +7668,7 @@ mod tests {
             hits: vec![],
             decisions: vec![],
             lines: vec![],
+            duration_ms: None,
         };
         let mut run_wide = exact("parallel", "unit");
         run_wide.attribution = ATTRIBUTION_RUN_WIDE.into();

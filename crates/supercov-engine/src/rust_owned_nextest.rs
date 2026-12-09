@@ -71,6 +71,8 @@ struct AttemptRecord {
     runner_attempt_id: String,
     exit_code: i32,
     evidence: PathBuf,
+    /// How long the attempt's process ran, launch to exit.
+    duration_ms: u64,
 }
 
 /// A test binary nextest listed, joined to the Cargo target it was built from.
@@ -307,7 +309,7 @@ pub(crate) fn run_nextest(
             &attempt_id,
         )?;
         results.push(RawTestResult {
-            duration_ms: None,
+            duration_ms: Some(record.duration_ms),
             span: None,
             test_id: Some(test_id.clone()),
             scope: Some(ExecutionScope {
@@ -600,6 +602,7 @@ fn nextest_runner_inner(arguments: Vec<OsString>) -> Result<i32, RustTestRunnerE
     let sequence = claim_sequence(&attempts)?;
     let evidence = attempts.join(format!("{sequence:08}"));
     fs::create_dir_all(&evidence).map_err(io_error)?;
+    let started = std::time::Instant::now();
     let status = command
         .envs(instrumented_stack_environment())
         .envs(crate::rust_runtime::evidence_environment(
@@ -618,6 +621,7 @@ fn nextest_runner_inner(arguments: Vec<OsString>) -> Result<i32, RustTestRunnerE
         runner_attempt_id: attempt.runner_attempt_id,
         exit_code: code,
         evidence,
+        duration_ms: started.elapsed().as_millis() as u64,
     };
     fs::write(
         attempts.join(format!("{sequence:08}.json")),
@@ -978,6 +982,7 @@ mod tests {
             runner_attempt_id: "run:fixture::suite$passes_on_retry".into(),
             exit_code: 0,
             evidence: "/r/attempts/00000003".into(),
+            duration_ms: 7,
         };
         let decoded: AttemptRecord =
             serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
@@ -1208,6 +1213,7 @@ exit "$(cat "$fake/$step.status" 2>/dev/null || echo 0)"
                     runner_attempt_id: format!("fixture${test}"),
                     exit_code: *code,
                     evidence: self.evidence.join(format!("attempts/{index:08}")),
+                    duration_ms: 1,
                 };
                 script.push_str(&format!(
                     "printf '%s' '{}' > '{}'\n",
