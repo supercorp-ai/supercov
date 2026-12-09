@@ -1132,7 +1132,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
             continue;
         }
         if (found.entry.unplaceable) {
-            write({ id: planned.id, status: "error", reason: `no switch could be placed (${found.entry.unplaceable})`, tests: 0, durationMs: 0 });
+            write({ id: planned.id, status: "unplaceable", reason: `no switch could be placed (${found.entry.unplaceable})`, tests: 0, durationMs: 0 });
             continue;
         }
         const mutant = { ...planned, index: found.index };

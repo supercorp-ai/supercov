@@ -31602,6 +31602,75 @@ fn a_switched_build_after_a_brace_less_body_runs_with_no_mutant_on() {
     }
 }
 
+/// A body that declares a function of its own (a `stop` beside the work,
+/// as a server's start function has) gets its switch ahead of its
+/// statements, and its tests kill the emptied body; before, it had no
+/// switch and was an error the gate failed on. What truly has no switch (a
+/// `with` statement's) is `unplaceable`: counted apart, out of the score,
+/// and no error for `--fail-on error`.
+#[cfg(unix)]
+#[test]
+fn a_body_declaring_a_function_is_switched_and_what_cannot_be_is_unplaceable() {
+    let project = Project::empty("strong-body-declares");
+    project.write(
+        "package.json",
+        r#"{ "name": "body-declares", "type": "commonjs", "scripts": { "test": "node --test" } }"#,
+    );
+    project.write(".gitignore", ".supercov\n");
+    project.write(
+        "src/start.js",
+        "async function start(port) {\n  const state = { port, open: true };\n  async function stop() {\n    state.open = false;\n  }\n  return { state, stop };\n}\nfunction area(shape) {\n  with (shape) {\n    return width * height;\n  }\n}\nmodule.exports = { start, area };\n",
+    );
+    project.write(
+        "test/start.test.js",
+        "const { test } = require(\"node:test\");\nconst assert = require(\"node:assert/strict\");\nconst { start, area } = require(\"../src/start.js\");\ntest(\"starts and stops\", async () => {\n  const server = await start(3);\n  assert.equal(server.state.port, 3);\n  assert.equal(server.state.open, true);\n  await server.stop();\n  assert.equal(server.state.open, false);\n});\ntest(\"area\", () => assert.equal(area({ width: 2, height: 3 }), 6));\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("body-declares");
+    let reply = project
+        .supercov(&[
+            "mutants",
+            "--fail-on",
+            "error,survived",
+            "--json",
+            "--",
+            "node",
+            "--test",
+        ])
+        .json();
+    assert_eq!(reply["gate"]["failed"], false, "{reply}");
+    assert_eq!(reply["summary"]["error"], 0, "{reply}");
+    assert_eq!(reply["summary"]["unplaceable"], 2, "{reply}");
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let statuses = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mutant| {
+            (
+                mutant["id"].as_str().unwrap(),
+                mutant["strong"]["status"].as_str().unwrap_or(""),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for (id, expected) in [
+        ("src/start.js:1:28-7:2:BlockStatement:{}", "killed"),
+        ("src/start.js:3:25-5:4:BlockStatement:{}", "killed"),
+        ("src/start.js:9:16-11:4:BlockStatement:{}", "unplaceable"),
+    ] {
+        assert_eq!(statuses.get(id).copied(), Some(expected), "{id}: {listed}");
+    }
+    let text = project
+        .supercov(&["runs", "latest", "mutants", "test"])
+        .succeeds();
+    assert!(
+        text.contains("  unplaceable   2: no switch could be placed, so not run\n"),
+        "{text}"
+    );
+}
+
 /// A mutant that leaves work re-arming itself after the tests (a ticker that
 /// should stop after three ticks and never does): no single evaluation runs
 /// away, but the mutant keeps running after the tests ended, as a run
@@ -32336,6 +32405,19 @@ fn mutants_test_narrows_shares_and_gates_what_it_asks_about() {
         found["gate"]["staleAccepted"],
         serde_json::json!([survivor])
     );
+    assert_eq!(found["gate"]["goneAccepted"], serde_json::json!([survivor]));
+    // The run's listings find it by its anchor too.
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let marked = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|mutant| mutant["strong"]["accepted"].is_string())
+        .map(|mutant| mutant["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(marked, [survivor], "{listed}");
 
     // Accepted: the survivor passes; an accepted mutant since killed is
     // named for removal.
@@ -32351,10 +32433,11 @@ fn mutants_test_narrows_shares_and_gates_what_it_asks_about() {
     let accepted = gated(&["--fail-on", "survived"]).succeeds();
     assert!(
         accepted.contains(
-            "  1 accepted mutant(s) in supercov.accepted.json are killed or gone: remove them"
+            "  1 accepted mutant(s) in supercov.accepted.json are killed now: remove them\n"
         ),
         "{accepted}"
     );
+    assert!(!accepted.contains("name no mutant"), "{accepted}");
     let accepted = gated(&["--fail-on", "survived", "--json"]).json();
     assert_eq!(accepted["gate"]["failed"], false, "{accepted}");
     assert_eq!(
@@ -32364,6 +32447,43 @@ fn mutants_test_narrows_shares_and_gates_what_it_asks_about() {
     assert_eq!(
         accepted["gate"]["staleAccepted"],
         serde_json::json!([killed])
+    );
+    assert_eq!(accepted["gate"]["goneAccepted"], serde_json::json!([]));
+    // The run's listings show the acceptance: the survivor's verdict carries
+    // the reason, not the killed mutant's; a pull request's comment folds it
+    // apart from what the tests leave alive; the text names it.
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let marked = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|mutant| mutant["strong"]["accepted"].is_string())
+        .map(|mutant| (mutant["id"].clone(), mutant["strong"]["accepted"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        marked,
+        [(survivor.into(), "no order costs exactly 50".into())],
+        "{listed}"
+    );
+    let comment = project
+        .supercov(&["runs", "latest", "mutants", "--format", "markdown"])
+        .succeeds();
+    let (alive, folded) = comment
+        .split_once("<details><summary>1 survivor accepted in supercov.accepted.json")
+        .unwrap_or_else(|| panic!("{comment}"));
+    assert!(!alive.contains("`src/cart.js:2:7`"), "{comment}");
+    assert!(
+        folded.contains("accepted in supercov.accepted.json: no order costs exactly 50 |"),
+        "{comment}"
+    );
+    let text = project
+        .supercov(&["runs", "latest", "mutants", "src/cart.js:2"])
+        .succeeds();
+    assert!(
+        text.contains("  accepted in supercov.accepted.json: no order costs exactly 50\n"),
+        "{text}"
     );
     for (contents, said) in [
         ("[{\"reason\": \"why\"}]", "an entry has no id"),
@@ -32376,6 +32496,9 @@ fn mutants_test_narrows_shares_and_gates_what_it_asks_about() {
         project.write("supercov.accepted.json", contents);
         let refused = gated(&[]).exits(1);
         assert!(refused.contains(said), "{contents}: {refused}");
+        // The listings say so and mark nothing.
+        let listed = project.supercov(&["runs", "latest", "mutants"]);
+        assert!(listed.stderr().contains(said), "{contents}");
         let refused = gated(&["--json"]);
         assert_eq!(refused.code(), 2, "{contents}");
         assert!(

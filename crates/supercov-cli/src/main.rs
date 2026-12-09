@@ -3421,7 +3421,9 @@ fn execute_coverage_query(
     // The strong verdicts a pass saved: the mutants listing shows each, and
     // the summary their score.
     if matches!(request.command.as_str(), "mutants" | "summary") {
-        let shown = mutants_test_command::read_shown(run);
+        let mut shown = mutants_test_command::read_shown(run);
+        // What the project's accepted file accepts, where it can be read.
+        warnings.extend(mutants_test_command::mark_accepted(root, run, &mut shown));
         if !shown.is_empty() {
             request.mutants.strong = Some(shown);
         }

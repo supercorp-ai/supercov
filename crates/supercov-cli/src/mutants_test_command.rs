@@ -1788,6 +1788,11 @@ fn plan_text(data: &Value) -> String {
             Some(unviable) if unviable > 0 => format!("  unviable      {unviable}\n"),
             _ => String::new(),
         };
+        if let Some(unplaceable) = summary["unplaceable"].as_u64().filter(|count| *count > 0) {
+            extra.push_str(&format!(
+                "  unplaceable   {unplaceable}: no switch could be placed, so not run\n"
+            ));
+        }
         for (runner, count) in summary["notRun"].as_object().into_iter().flatten() {
             extra.push_str(&format!(
                 "  {count} mutant(s) not run: no strong driver for {runner}{}\n",
@@ -2079,6 +2084,8 @@ fn gate(
     let mut accepted = std::collections::BTreeMap::new();
     let mut moved = Vec::new();
     let mut stale = Vec::new();
+    // Of those, the ones naming no mutant of the run at all.
+    let mut gone = Vec::new();
     for entry in &entries {
         let now = match &entry.anchor {
             Some(anchor) => by_anchor.get(anchor).cloned(),
@@ -2092,6 +2099,9 @@ fn gate(
                 .is_some_and(|verdict| !UNDETECTED.contains(&verdict.status.as_str()))
         });
         let Some(now) = now.filter(|_| !killed) else {
+            if !killed {
+                gone.push(entry.id.clone());
+            }
             stale.push(entry.id.clone());
             continue;
         };
@@ -2129,6 +2139,7 @@ fn gate(
         "failing": failing,
         "accepted": accepted_shown,
         "staleAccepted": stale,
+        "goneAccepted": gone,
         "movedAccepted": moved,
     }))
 }
@@ -2148,9 +2159,16 @@ fn gate_text(gate: &Value) -> String {
         ));
     }
     let stale = gate["staleAccepted"].as_array().map_or(0, Vec::len);
-    if stale > 0 {
+    let gone = gate["goneAccepted"].as_array().map_or(0, Vec::len);
+    if gone > 0 {
         text.push_str(&format!(
-            "  {stale} accepted mutant(s) in supercov.accepted.json are killed or gone: remove them\n"
+            "  {gone} accepted mutant(s) in supercov.accepted.json name no mutant of this run: written against other source, or their id was changed; remove or correct them\n"
+        ));
+    }
+    if stale > gone {
+        text.push_str(&format!(
+            "  {} accepted mutant(s) in supercov.accepted.json are killed now: remove them\n",
+            stale - gone
         ));
     }
     let moved = gate["movedAccepted"].as_array().map_or(0, Vec::len);
@@ -2160,6 +2178,48 @@ fn gate_text(gate: &Value) -> String {
         ));
     }
     text
+}
+
+/// Marks each verdict `supercov.accepted.json` accepts with its reason, as
+/// the gate matches the entries: by its anchor where an entry has one, else
+/// by its id, and only a mutant the tests leave undetected. A file that
+/// cannot be read is said, and nothing marked.
+pub(crate) fn mark_accepted(
+    root: &Path,
+    run: &StoredRun,
+    shown: &mut std::collections::BTreeMap<String, Value>,
+) -> Option<String> {
+    let entries = match read_accepted(root) {
+        Ok(entries) => entries,
+        Err(error) => return Some(format!("[supercov] {error}")),
+    };
+    let by_anchor = if entries.iter().any(|entry| entry.anchor.is_some()) {
+        saved_document(run)
+            .map(|document| {
+                document
+                    .anchors
+                    .into_iter()
+                    .map(|(id, anchor)| (anchor, id))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    for entry in entries {
+        let id = match &entry.anchor {
+            Some(anchor) => by_anchor.get(anchor),
+            None => Some(&entry.id),
+        };
+        if let Some(verdict) = id.and_then(|id| shown.get_mut(id))
+            && verdict["status"]
+                .as_str()
+                .is_some_and(|status| UNDETECTED.contains(&status))
+        {
+            verdict["accepted"] = json!(entry.reason);
+        }
+    }
+    None
 }
 
 /// Where a run's strong verdicts are saved.
@@ -3495,6 +3555,9 @@ fn summary(
             // A mutant that does not compile (cargo-mutants' `unviable`):
             // counted apart, and left out of the score.
             "unviable": count("unviable"),
+            // One no switch could be placed for: not run, counted apart,
+            // and left out of the score.
+            "unplaceable": count("unplaceable"),
             "mutationScore": score(&asked_verdicts),
             // Errors because no driver runs their tests, by runner.
             "notRun": not_run(plan, &asked_verdicts),

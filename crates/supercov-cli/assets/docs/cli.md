@@ -512,7 +512,7 @@ one line, then up to 25 not-infected and not-reached mutants (or those
 their status and why, and the command that lists the rest. Once `mutants test`
 gave verdicts, a second line has the mutation score, with how many mutants it
 is over (or, with none, why there is no score), and every verdict counted
-(killed, timed out, survived, no coverage, unviable, error, not run for want
+(killed, timed out, survived, no coverage, unviable, unplaceable, error, not run for want
 of a driver, survived so far, and those with none yet), and the table lists
 the survivors: the mutants that survived or that no test covers, then those
 weak mutation shows no test can kill, each with its weak status, its strong
@@ -547,6 +547,7 @@ gave one:
 | `survived` | `Survived` | `SURVIVED` |
 | `no-coverage` | `NoCoverage` | `NO_COVERAGE` |
 | `unviable` | `CompileError` | `NON_VIABLE` |
+| `unplaceable` | `Ignored` | `NOT_STARTED` |
 | `error` | `RuntimeError` | `NOT_STARTED` |
 | not run: no driver for its language | `Pending` | `NOT_STARTED` |
 | `equivalent` | `Ignored` | left out |
@@ -596,7 +597,7 @@ could not be switched on. The pass's summary ends with the mutants the tests
 let survive (`file:line`, the mutator and the change, the first ten and how
 many more). `mutants` then shows each mutant's verdict beside its weak status,
 and the mutation score with the verdicts' counts; `mutants --status survived`
-(or `killed`, `timeout`, `no-coverage`, `error`, `unviable`) lists the mutants
+(or `killed`, `timeout`, `no-coverage`, `error`, `unviable`, `unplaceable`) lists the mutants
 with that verdict, and `--format markdown` lists the survivors under the
 mutation score. A Playwright mutant with many candidates that lived through
 its first tier, with the rest of its candidates not run yet, is
@@ -655,7 +656,11 @@ phpunit`). See `docs/design/strong-mutation.md`,
   With its `anchor` (in `--json`'s `gate.failing`), an entry finds its mutant
   after lines above its function move its id. An accepted mutant still runs,
   shows as accepted, and never fails the command; an entry whose mutant is
-  killed or gone is listed as stale.
+  killed or gone is listed as stale (`gate.staleAccepted`), and one that names
+  no mutant of the run in `gate.goneAccepted` too. `runs <run-id> mutants`
+  shows the acceptance too, merged runs included: `--json` gives an accepted
+  verdict its reason (`strong.accepted`), and `--format markdown` folds the
+  accepted survivors apart from those the tests leave alive.
 - A second `mutants test` over the same run runs only what has no verdict yet.
   The pass saves each verdict as it comes: one that stops early (a test worker
   that never ended, Ctrl-C, a killed job) keeps what it decided, and the next

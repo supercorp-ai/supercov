@@ -30,6 +30,9 @@ pub enum Outcome {
     Equivalent,
     /// The mutant does not compile.
     Unviable,
+    /// No switch could be placed for it in a strong pass's build: not run,
+    /// and not in the score.
+    Unplaceable,
     /// The pass could not give it a verdict.
     Error,
     /// No driver runs its language's tests yet.
@@ -51,6 +54,7 @@ impl Outcome {
             Self::NoCoverage => "no-coverage",
             Self::Equivalent => "equivalent",
             Self::Unviable => "unviable",
+            Self::Unplaceable => "unplaceable",
             Self::Error => "error",
             Self::NotRun => "not-run",
             Self::SurvivedSoFar => crate::strong_tiers::SURVIVED_SO_FAR,
@@ -85,17 +89,27 @@ pub fn outcome(entry: &MutantEntry) -> Outcome {
         "no-coverage" => Outcome::NoCoverage,
         "equivalent" => Outcome::Equivalent,
         "unviable" => Outcome::Unviable,
+        "unplaceable" => Outcome::Unplaceable,
         crate::strong_tiers::SURVIVED_SO_FAR => Outcome::SurvivedSoFar,
         _ if undriven(&verdict).is_some() => Outcome::NotRun,
         _ => Outcome::Error,
     }
 }
 
-/// A mutant the tests leave alive: one a strong pass saw survive or no test
+/// Where the project's `supercov.accepted.json` accepts the mutant's
+/// survival (`mutants test`'s gate): the reason it gives.
+pub fn accepted(entry: &MutantEntry) -> Option<&str> {
+    entry.strong.as_ref()?.get("accepted")?.as_str()
+}
+
+/// A mutant the tests leave alive, and not accepted: one a strong pass saw survive or no test
 /// reach, or, with no strong verdict, one weak mutation already shows no
 /// test can kill (not infected or not reached), as the pass itself decides
 /// such mutants without running them.
 pub fn alive(entry: &MutantEntry) -> bool {
+    if accepted(entry).is_some() {
+        return false;
+    }
     match outcome(entry) {
         Outcome::Survived | Outcome::NoCoverage => true,
         Outcome::Pending => matches!(
@@ -141,6 +155,9 @@ pub fn compiled_reason(entry: &MutantEntry) -> Option<String> {
 /// strong pass gave any of the run's mutants a verdict: a mutant without
 /// one is then one the pass left out.
 pub fn why(entry: &MutantEntry, strong_ran: bool) -> String {
+    if let Some(reason) = accepted(entry) {
+        return format!("accepted in supercov.accepted.json: {reason}");
+    }
     let saved = verdict(entry);
     let given = saved
         .as_ref()
@@ -172,6 +189,9 @@ pub fn why(entry: &MutantEntry, strong_ran: bool) -> String {
         Outcome::NoCoverage => given.unwrap_or_else(|| "no test reaches it".into()),
         Outcome::Equivalent => given.unwrap_or_else(|| entry.weak.reason.clone()),
         Outcome::Unviable => given.unwrap_or_else(|| "the mutant does not compile".into()),
+        Outcome::Unplaceable => {
+            given.unwrap_or_else(|| "no switch could be placed for it, so it was not run".into())
+        }
         Outcome::Error => given.unwrap_or_else(|| "the pass could not give it a verdict".into()),
         Outcome::NotRun => format!(
             "not run: no driver for {} yet",
@@ -205,6 +225,7 @@ pub struct StrongCounts {
     pub no_coverage: usize,
     pub equivalent: usize,
     pub unviable: usize,
+    pub unplaceable: usize,
     pub error: usize,
     pub not_run: usize,
     pub survived_so_far: usize,
@@ -220,6 +241,7 @@ impl StrongCounts {
             Outcome::NoCoverage => &mut self.no_coverage,
             Outcome::Equivalent => &mut self.equivalent,
             Outcome::Unviable => &mut self.unviable,
+            Outcome::Unplaceable => &mut self.unplaceable,
             Outcome::Error => &mut self.error,
             Outcome::NotRun => &mut self.not_run,
             Outcome::SurvivedSoFar => &mut self.survived_so_far,
@@ -235,6 +257,7 @@ impl StrongCounts {
             + self.no_coverage
             + self.equivalent
             + self.unviable
+            + self.unplaceable
             + self.error
             + self.not_run
     }
@@ -428,6 +451,7 @@ fn stryker_status(entry: &MutantEntry) -> &'static str {
         Outcome::Equivalent => "Ignored",
         Outcome::Unviable => "CompileError",
         Outcome::Error => "RuntimeError",
+        Outcome::Unplaceable => "Ignored",
         Outcome::NotRun | Outcome::SurvivedSoFar => "Pending",
         Outcome::Pending => match entry.status {
             MutantStatus::NotReached => "NoCoverage",
@@ -526,7 +550,7 @@ fn pit_status(entry: &MutantEntry) -> Option<(&'static str, bool)> {
         Outcome::Unviable => ("NON_VIABLE", false),
         // A pass that gave no verdict did not run the mutant to its end:
         // PIT's RUN_ERROR would count it detected.
-        Outcome::Error | Outcome::NotRun => ("NOT_STARTED", false),
+        Outcome::Error | Outcome::NotRun | Outcome::Unplaceable => ("NOT_STARTED", false),
         // Some of its candidates ran with it, not all.
         Outcome::SurvivedSoFar => ("STARTED", false),
         Outcome::Equivalent => return None,
@@ -811,6 +835,7 @@ mod tests {
             Outcome::NoCoverage,
             Outcome::Equivalent,
             Outcome::Unviable,
+            Outcome::Unplaceable,
             Outcome::Error,
             Outcome::NotRun,
             Outcome::SurvivedSoFar,
@@ -819,7 +844,7 @@ mod tests {
         .map(Outcome::name);
         assert_eq!(
             names.join(","),
-            "killed,timeout,survived,no-coverage,equivalent,unviable,error,not-run,survived-so-far,pending"
+            "killed,timeout,survived,no-coverage,equivalent,unviable,unplaceable,error,not-run,survived-so-far,pending"
         );
     }
 

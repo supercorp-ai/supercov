@@ -222,6 +222,10 @@ fn mutation_card(section: &Section) -> String {
                 (strong.no_coverage, "no coverage".into()),
                 (strong.equivalent, "equivalent".into()),
                 (strong.unviable, "unviable: does not compile".into()),
+                (
+                    strong.unplaceable,
+                    "unplaceable: no switch could be placed, not run".into(),
+                ),
                 (strong.error, "error: no verdict".into()),
                 (strong.not_run, format!("not run: no driver for {undriven}")),
                 (
@@ -400,7 +404,7 @@ const mutation = data.mutants;
 // one before; null where the file has none.
 const mutantTally = (path) => mutation && mutation.files[path] || null;
 const mutantScore = (tally) => !tally ? null : mutation.strong && tally.mutationScore !== null ? tally.mutationScore : tally.weakScore;
-const outcomeNames = {killed:'killed', timeout:'timed out', survived:'survived', 'no-coverage':'no coverage', equivalent:'equivalent', unviable:'unviable', error:'error', 'not-run':'not run', pending:'no strong verdict'};
+const outcomeNames = {killed:'killed', timeout:'timed out', survived:'survived', 'no-coverage':'no coverage', equivalent:'equivalent', unviable:'unviable', unplaceable:'unplaceable', error:'error', 'not-run':'not run', pending:'no strong verdict'};
 let sort = { key: 'file', dir: 1 };
 
 function rows() {

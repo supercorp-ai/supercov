@@ -98,7 +98,7 @@ by how many no test reaches; with a file, its mutants by line; with
 file:line, that line's mutants and why.
 
 Options:
-  --status <s1,s2>          only mutants with these statuses: not-reached, not-infected, infected, unknown, equivalent, or strong verdicts: survived, killed, timeout, no-coverage, error, unviable
+  --status <s1,s2>          only mutants with these statuses: not-reached, not-infected, infected, unknown, equivalent, or strong verdicts: survived, killed, timeout, no-coverage, error, unviable, unplaceable
   --mutator <name>          only this mutator's mutants, by its tool's name (EqualityOperator, ConditionalExpression, ...)
   --stryker <report|dir>... join StrykerJS's results by mutant id: mutation.json reports, and directories
                             of them (every .json file inside, recursively); a file to query goes before it
@@ -519,6 +519,7 @@ fn parse_options(
                                     | "no-coverage"
                                     | "error"
                                     | "unviable"
+                                    | "unplaceable"
                             );
                             // A strong verdict, which `mutants test` saved into the run.
                             if strong && flag == "--status" {
@@ -536,7 +537,7 @@ fn parse_options(
                                     )
                                 } else {
                                     format!(
-                                        "{flag} {name} is not a status; use not-reached, not-infected, infected, unknown or equivalent, or a strong verdict: killed, survived, survived-so-far, timeout, no-coverage, error or unviable"
+                                        "{flag} {name} is not a status; use not-reached, not-infected, infected, unknown or equivalent, or a strong verdict: killed, survived, survived-so-far, timeout, no-coverage, error, unviable or unplaceable"
                                     )
                                 };
                                 return Err(PublicQueryError::invalid(

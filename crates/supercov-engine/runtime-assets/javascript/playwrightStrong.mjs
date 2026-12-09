@@ -722,7 +722,7 @@ function buildPass(pass, root, config) {
             if (!found || found.entry.unplaceable) {
                 immediate.push({
                     id: mutant.id,
-                    status: "error",
+                    status: found ? "unplaceable" : "error",
                     reason: found ? `no switch could be placed (${found.entry.unplaceable})` : "the copy lists no such mutant: the source changed since the run",
                     tests: 0,
                     durationMs: 0,

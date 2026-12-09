@@ -61,6 +61,7 @@ switched on and records what the established tools record:
 | `no-coverage` | No test ran the mutated code |
 | `equivalent` | No test can tell it from the original, proven before running it; left out of the score |
 | `unviable` | The mutant does not compile (Rust and Go); counted apart and left out of the score |
+| `unplaceable` | No switch could be placed for it in the pass's build (JavaScript), so it was not run; counted apart and left out of the score |
 | `error` | The pass could not give it a verdict, with the reason; left out of the score |
 
 The mutation score is `(killed + timeout) / (killed + timeout + survived +

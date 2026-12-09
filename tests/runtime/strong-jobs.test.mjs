@@ -110,7 +110,7 @@ test("each mutant runs against its candidates, file by file, and the first failu
         d: "error",
         whole: "killed",
         "second-file": "killed",
-        unplaceable: "error",
+        unplaceable: "unplaceable",
         elsewhere: "error",
         "partly-elsewhere": "error",
         nothing: "survived",

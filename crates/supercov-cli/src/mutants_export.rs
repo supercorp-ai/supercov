@@ -264,6 +264,7 @@ pub(crate) fn markdown(
             (tally.strong.no_coverage, "no coverage"),
             (tally.strong.equivalent, "equivalent"),
             (tally.strong.unviable, "unviable"),
+            (tally.strong.unplaceable, "unplaceable"),
             (tally.strong.error, "error"),
             (tally.strong.not_run, "not run (no driver)"),
             (tally.strong.survived_so_far, "survived so far"),
@@ -445,6 +446,22 @@ pub(crate) fn markdown(
                 if logged.len() == 1 { "changes" } else { "change" },
             ),
             &logged,
+        ));
+    }
+    // Those the project accepts, apart and folded: triaged already.
+    let accepted = data
+        .mutants
+        .iter()
+        .filter(|mutant| report::accepted(mutant).is_some())
+        .collect::<Vec<_>>();
+    if !accepted.is_empty() && asked_verdicts.is_empty() && !asked_statuses {
+        text.push_str(&folded(
+            format!(
+                "{} accepted in supercov.accepted.json: each with the reason no test can tell {} from the original; not counted as left alive",
+                plural(accepted.len(), "survivor"),
+                if accepted.len() == 1 { "it" } else { "them" },
+            ),
+            &accepted,
         ));
     }
     // Those proven equivalent, apart and folded: nothing to triage.
