@@ -257,6 +257,7 @@ pub fn write_rust_build_cache(
     };
     let mut bytes = serde_json::to_vec_pretty(&metadata).expect("plain data serializes");
     bytes.push(b'\n');
+    // fault-site: rust-build-cache.write
     atomic_write(project_root, &workspace.join(CACHE_FILE), &bytes)
         .map_err(|error| error.to_string())?;
     Ok(metadata)

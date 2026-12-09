@@ -46,6 +46,48 @@ pub struct DirectRustRunResult {
     pub metadata: RunMetadata,
 }
 
+/// What `supercov -- cargo test … --no-run` did: built the instrumented
+/// copy, or found it built, and recorded no run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedRustBuild {
+    /// The project's copies and its target directory, relative to the
+    /// project: what a run elsewhere needs, at the same path, to reuse the
+    /// build.
+    pub carry: Vec<PathBuf>,
+    /// The build was there already: nothing was built.
+    pub reused: bool,
+    pub artifacts: usize,
+    pub workspace_preparation_ms: f64,
+    pub build_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RustRunOutcome {
+    Run(Box<DirectRustRunResult>),
+    Prepared(PreparedRustBuild),
+}
+
+/// The command a run gives, when `command` is that command with `--no-run`
+/// among Cargo's arguments: what follows `--` is libtest's and stays.
+fn without_no_run(command: &[String]) -> Option<Vec<String>> {
+    let libtest = command
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(command.len());
+    let (cargo, rest) = command.split_at(libtest);
+    if !cargo.iter().any(|argument| argument == "--no-run") {
+        return None;
+    }
+    Some(
+        cargo
+            .iter()
+            .filter(|argument| *argument != "--no-run")
+            .chain(rest)
+            .cloned()
+            .collect(),
+    )
+}
+
 fn elapsed_ms(started: Instant) -> f64 {
     (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
 }
@@ -256,7 +298,7 @@ pub fn current_rust_integrity(
 pub fn run_direct_rust(
     request: &DirectRustRunRequest,
     diagnostics: &mut dyn Write,
-) -> Result<DirectRustRunResult, String> {
+) -> Result<RustRunOutcome, String> {
     run_direct_rust_timed(
         request,
         diagnostics,
@@ -270,7 +312,7 @@ fn run_direct_rust_timed(
     request: &DirectRustRunRequest,
     diagnostics: &mut dyn Write,
     phase_timing: bool,
-) -> Result<DirectRustRunResult, String> {
+) -> Result<RustRunOutcome, String> {
     if request.command.is_empty() {
         return Err("test command must not be empty".into());
     }
@@ -293,6 +335,15 @@ fn run_direct_rust_timed(
         .map_err(|error| format!("{}: {error}", request.root.display()))?;
     let mut lock = ProjectLock::acquire(&root, &request.run_id, &request.started_at)
         .map_err(|error| error.to_string())?;
+    // `--no-run` builds what a run of the same command without it builds,
+    // under the same key, and runs nothing.
+    let build_only = without_no_run(&request.command);
+    let request = &DirectRustRunRequest {
+        command: build_only
+            .clone()
+            .unwrap_or_else(|| request.command.clone()),
+        ..request.clone()
+    };
     let initialization_ms = elapsed_ms(initialization_started);
     let result = (|| {
         let recovered_runs = recover_abandoned_runs(&root, &request.started_at)
@@ -432,6 +483,52 @@ fn run_direct_rust_timed(
                 preparation.instrument_ms,
                 preparation.runtime_ms,
             );
+        }
+
+        if build_only.is_some() {
+            let (artifacts, build_ms) = if reused_build {
+                let _ = writeln!(
+                    diagnostics,
+                    "[supercov] the instrumented build is already there: nothing to build"
+                );
+                (0, 0.0)
+            } else {
+                let built = crate::rust_test_runner::build_prepared_rust_tests(
+                    &project,
+                    command,
+                    diagnostics,
+                )
+                .map_err(|error| error.to_string())?;
+                write_rust_build_cache(
+                    &root,
+                    &workspace,
+                    &build_cache_key,
+                    &request.started_at,
+                    &project.source_files,
+                    &built.manifest,
+                    &project.probes,
+                    &built.artifact_files,
+                )?;
+                (built.artifact_files.len(), built.build_ms)
+            };
+            let carry = [
+                crate::workspace::workspace_container(&root),
+                project.target_directory.clone(),
+            ]
+            .into_iter()
+            .map(|path| {
+                path.strip_prefix(&root)
+                    .expect("Supercov keeps its copies and target under the project")
+                    .to_owned()
+            })
+            .collect();
+            return Ok(RustRunOutcome::Prepared(PreparedRustBuild {
+                carry,
+                reused: reused_build,
+                artifacts,
+                workspace_preparation_ms,
+                build_ms: (build_ms * 10.0).round() / 10.0,
+            }));
         }
 
         let nextest = request
@@ -609,7 +706,7 @@ fn run_direct_rust_timed(
         let run_directory =
             publish_run(&root, &metadata, &archive_path).map_err(|error| error.to_string())?;
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
-        Ok(DirectRustRunResult {
+        Ok(RustRunOutcome::Run(Box::new(DirectRustRunResult {
             run_id: request.run_id.clone(),
             run_directory,
             exit_code: run.exit_code,
@@ -624,7 +721,7 @@ fn run_direct_rust_timed(
             artifacts: run.artifacts,
             recovered_runs,
             metadata,
-        })
+        })))
     })();
     if result.is_err() {
         let _ =

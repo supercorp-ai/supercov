@@ -1467,6 +1467,66 @@ own:
 - run: npx supercov merge
 ```
 
+### Build a Rust suite once for every part
+
+Each part of a Rust suite copies the project, instruments it and builds it,
+though every part builds the same code: parts differ only in the libtest
+filters after `--`. Build once, in a job of its own, with `--no-run` added to
+the command the parts run:
+
+```sh supercov-example
+npx supercov -- cargo test --workspace --no-run
+```
+
+It builds the instrumented tests, records no run, and prints the two
+directories a part needs: `.supercov/workspaces` (the instrumented copy) and
+`.supercov/cache/rust-target` (its build). A part that finds them, at the same
+path in its checkout, prints `reusing authenticated instrumented workspace`
+and goes straight to its tests; Cargo compiles nothing. It reuses them only
+for the same source, `Cargo.lock` and configuration, the same command up to
+its `--` (without `--no-run`), the same rustc and cargo, the same Supercov,
+OS, `--metric` and `SUPERCOV_MUTANTS`. Every test binary is checked against
+the sha256 the build recorded, and so are the instrumented sources: anything
+else, and the part copies and builds for itself, answering as it always
+does. A part that reuses the build answers exactly as one that built.
+
+Carry the directories in a pax tar file: Cargo compares file times to the
+nanosecond, and other tar formats round them to the second, so Cargo reruns
+build scripts and relinks what depends on them; `actions/upload-artifact`
+alone drops file modes, so the test binaries would not run. GitHub Actions
+checks every job out at the same path:
+
+```yaml
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npx supercov -- cargo test --workspace --no-run
+      - run: tar --format=pax -cf supercov-rust-build.tar .supercov/workspaces .supercov/cache/rust-target
+      - uses: actions/upload-artifact@v4
+        with: { name: supercov-rust-build, path: supercov-rust-build.tar }
+  part:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: { part: [1, 2, 3, 4] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: supercov-rust-build }
+      - run: tar -xf supercov-rust-build.tar && rm supercov-rust-build.tar
+      - run: npx supercov -- cargo test --workspace -- <the tests of part ${{ matrix.part }}>
+      - uses: actions/upload-artifact@v4
+        with: { name: "supercov-${{ matrix.part }}", path: .supercov/runs, include-hidden-files: true }
+```
+
+Merge the parts' runs as above. `cargo nextest run` builds for itself in each
+part, and `--no-run` refuses it; so does `cargo test --doc --no-run`, since
+rustdoc builds each doctest when it runs. Doctests a part runs are built in
+that part. Go and JVM suites keep no instrumented build between runs: each
+part instruments and compiles its own copy.
+
 Every machine must install the same dependencies. With a lockfile committed,
 install it as it is in each job (`npm ci`, `pnpm install --frozen-lockfile`,
 `yarn install --immutable`, `bun install --frozen-lockfile`). A repository

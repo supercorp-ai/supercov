@@ -913,7 +913,7 @@ fn build_owned_arguments(arguments: Vec<String>) -> Result<Vec<String>, RustTest
         match name {
             "--no-run" => {
                 return Err(RustTestRunnerError::UnsupportedCommand(
-                    "`--no-run` builds the tests without running any, so there is nothing to measure; run the command without it".into(),
+                    "`--no-run` builds the tests without running any, so there is nothing to measure; give it to Supercov's own command, `supercov -- cargo test … --no-run`, to build once for runs that reuse the build".into(),
                 ));
             }
             "--message-format" | "--target-dir" => {
@@ -2338,6 +2338,53 @@ fn report_unmeasured_workers(unmeasured: &[(String, String)], diagnostics: &mut 
         unmeasured.len(),
         first_files(unmeasured.iter().map(|(file, _)| file.as_str())),
     );
+}
+
+/// What `supercov -- cargo test … --no-run` leaves for the runs after it:
+/// the instrumented test binaries, built as a run builds them, and the
+/// manifest of what that build compiled.
+#[derive(Debug)]
+pub struct BuiltRustTests {
+    pub manifest: CoverageManifest,
+    pub artifact_files: Vec<PathBuf>,
+    pub build_ms: f64,
+}
+
+/// Builds `command`'s libtest binaries as `run_prepared_rust_tests` does and
+/// runs none of them. The manifest is the run's before any test reported:
+/// the sources this build did not compile taken out, every `cfg` gate still
+/// open, as a run that reuses the build finds it before its own tests settle
+/// them. `command` is the one a run gives, without `--no-run`.
+pub fn build_prepared_rust_tests(
+    project: &PreparedRustProject,
+    command: &[String],
+    diagnostics: &mut dyn Write,
+) -> Result<BuiltRustTests, RustTestRunnerError> {
+    let invocation = cargo_invocation(&project.workspace_root, command)?;
+    if invocation.kind == RustCargoCommandKind::NextestRun {
+        return Err(RustTestRunnerError::UnsupportedCommand(
+            "`--no-run` builds ahead for `cargo test`; cargo nextest builds for itself in each run"
+                .into(),
+        ));
+    }
+    if !rust_cargo_execution_selection(&invocation)?.run_libtests {
+        return Err(RustTestRunnerError::UnsupportedCommand(
+            "`--no-run` with `--doc` builds nothing ahead: rustdoc builds each doctest when it runs"
+                .into(),
+        ));
+    }
+    let build_started = Instant::now();
+    let artifacts = build_test_artifacts(project, &invocation)?;
+    let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
+    let project = without_uncompiled_sources(project, diagnostics)?;
+    Ok(BuiltRustTests {
+        manifest: project.manifest,
+        artifact_files: artifacts
+            .into_iter()
+            .map(|artifact| artifact.executable)
+            .collect(),
+        build_ms,
+    })
 }
 
 /// `rust_workers`: the stand-in for `wrangler` the test processes find
