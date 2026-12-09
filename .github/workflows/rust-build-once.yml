@@ -70,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [reuse, self]
+        arm: [reuse, self, self2]
         part: [regression, feature, misc, multiline]
     steps:
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -89,6 +89,12 @@ jobs:
           echo "untar ms: $(( ($(date +%s%N) - start) / 1000000 ))"
           rm supercov-rust-build.tar
           touch "$RUNNER_TEMP/unpacked"
+      - name: Fetch the registry
+        working-directory: ${{ runner.temp }}/project
+        run: |
+          start=$(date +%s%N)
+          cargo fetch --locked -q
+          echo "fetch ms: $(( ($(date +%s%N) - start) / 1000000 ))"
       - name: Run the part
         working-directory: ${{ runner.temp }}/project
         run: |
@@ -97,7 +103,8 @@ jobs:
           SUPERCOV_PHASE_TIMING=1 "$GITHUB_WORKSPACE/bin/supercov" -- cargo test --workspace -- ${{ matrix.part }} 2>&1 | grep -E '^\[supercov\]|^test result' || true
           echo "part wall ms: $(( ($(date +%s%N) - start) / 1000000 ))"
           if [ -f "$RUNNER_TEMP/unpacked" ]; then
-            echo "target files written after unpack: $(find .supercov/cache/rust-target -type f -newer "$RUNNER_TEMP/unpacked" -path '*/deps/*' | wc -l)"
+            echo "target files written after unpack:"
+            find .supercov/cache/rust-target -type f -newer "$RUNNER_TEMP/unpacked" -not -path '*/incremental/*' | head -40
           fi
           mkdir -p "$GITHUB_WORKSPACE/answers"
           for q in "" files scope kinds; do
@@ -120,6 +127,8 @@ jobs:
       - run: |
           status=0
           for part in regression feature misc multiline; do
+            echo "-- self vs self2 (noise):"
+            diff -r "answers/answers-self-$part" "answers/answers-self2-$part" || true
             if diff -r "answers/answers-reuse-$part" "answers/answers-self-$part" > /dev/null; then
               echo "$part: answers identical"
             else
