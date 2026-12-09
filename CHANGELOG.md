@@ -1,5 +1,25 @@
 # Changelog
 
+## 5.0.1
+
+**Changed**
+
+- A strong pass whose node:test jobs cannot be narrowed to one test file (a
+  command that is not `node [options] --test [files]`, or a `sh -c` script
+  with `$`, `&&`, `|`, `;` or a redirection) says so once, naming the
+  command, instead of quietly running the whole suite in every job.
+
+**Fixed**
+
+- A strong mutation pass of JavaScript or TypeScript no longer breaks its
+  switched build after a statement that ends with a one-statement body and no
+  `;` (`} else line(x)`, `if (fresh) return value`, a loop's or a label's):
+  the next statement's expression switch opened with `(` and called what the
+  body ended with, so the test files that loaded it failed with no mutant on
+  and every mutant they covered was an error. The statement is now closed
+  first. A test file that does not finish without a mutant also no longer
+  decides a mutant while another of its test files may kill it.
+
 ## 5.0.0
 
 **Breaking**
