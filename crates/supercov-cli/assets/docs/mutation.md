@@ -377,7 +377,7 @@ permissions:
 steps:
   - uses: actions/checkout@v6
   - run: npm ci
-  - uses: supercorp-ai/supercov/mutants@v4
+  - uses: supercorp-ai/supercov/mutants@v5
     with:
       command: npm test
       fail-on: survived

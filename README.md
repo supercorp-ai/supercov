@@ -23,7 +23,7 @@ In Claude Code, Codex and Gemini CLI you can also [install it as a plugin](#give
 **On pull requests:** one GitHub Actions step runs your tests and comments with each changed line a test still needs, and what it needs: a line no test ran, a branch never taken, a condition that never decided. No account or token. [More](#comment-on-pull-requests).
 
 ```yaml
-- uses: supercorp-ai/supercov@v4
+- uses: supercorp-ai/supercov@v5
 ```
 
 Supported by [Supercorp](https://supercorp.ai).
@@ -397,7 +397,7 @@ permissions:
 steps:
   - uses: actions/checkout@v6
   - run: npm ci
-  - uses: supercorp-ai/supercov@v4
+  - uses: supercorp-ai/supercov@v5
 ```
 
 Without `command` it measures what `supercov test` finds: the `package.json`
@@ -410,11 +410,11 @@ See [Comment on a pull request](docs/cli.md#comment-on-a-pull-request).
 
 Three more steps share its inputs:
 
-- `supercorp-ai/supercov/mutants@v4` tests the mutants on the changed lines and
+- `supercorp-ai/supercov/mutants@v5` tests the mutants on the changed lines and
   comments with the ones no test caught ([more](docs/cli.md#mutants-on-a-pull-request)).
-- `supercorp-ai/supercov/merge@v4` reports a suite split across jobs (shards, a
+- `supercorp-ai/supercov/merge@v5` reports a suite split across jobs (shards, a
   matrix) as one run, in one comment ([more](docs/cli.md#a-suite-split-across-jobs)).
-- `supercorp-ai/supercov/setup@v4` only puts `supercov` on the `PATH`.
+- `supercorp-ai/supercov/setup@v5` only puts `supercov` on the `PATH`.
 
 ## Local, private, and zero-edit
 

@@ -1,5 +1,67 @@
 # Changelog
 
+## 5.0.0
+
+**Breaking**
+
+- `runs patch` is removed: `runs check --diff <base>` replaces it and judges
+  every metric's floor on the changed lines, not lines alone
+  (`check --diff origin/main --min-lines 100 --min-branches 100 --min-mcdc 100`).
+  `check --diff --annotate github` marks the changed lines no test covered,
+  and `runs gaps --diff <base>` lists what each one needs.
+- The GitHub Actions move to `@v5` (`supercorp-ai/supercov@v5`, and
+  `/mutants`, `/merge`, `/setup`); `@v4` stays on 4.x.
+
+**Added**
+
+- `runs check`, `runs gaps` and `runs file` take `--diff <base>`: only the
+  lines changed since the merge base with `<base>`, with exact counts of every
+  kind. An obligation on a changed line the run left unmeasured fails with
+  exit `2`, and changed source the run never measured is named.
+- `runs check` says when the run measured only some of the project's tests
+  (its command names test files the project's own command does not), so its
+  floors apply to what those tests cover; `--json` gives it as `partial`.
+- Rust: `supercov -- cargo test … --no-run` builds the instrumented tests once
+  and records no run. Each part of a suite split across jobs that unpacks
+  `.supercov/workspaces` and `.supercov/cache/rust-target` reuses that build
+  and answers exactly as a part that built. On ripgrep a part's build went
+  from 19–28 s to under 0.1 s; `docs/cli.md` has the GitHub Actions jobs.
+- Each test in `test-executions.json` carries `durationMs`, its time under
+  measurement, so a CI job can deal tests into parts of even length.
+- A strong pass's progress line says how much of `--budget` is spent.
+- The npm package ships `CHANGELOG.md`.
+
+**Changed**
+
+- `--metric lines` makes Python, Ruby, Go, Java, Kotlin and Rust runs faster:
+  no branch or condition probes, and each test reaches the same lines as in a
+  run of every kind. Measured on GitHub Actions, × plain: pallets/jinja
+  2.99x → 1.95x, pallets/click 2.72x → 1.93x, rack/rack 2.30x → 1.91x,
+  dtolnay/semver 5.57x → 3.86x, serde-rs/json 2.50x → 2.19x, spf13/cobra
+  2.27x → 2.00x, gin-gonic/gin 1.83x → 1.68x, google/gson 2.56x → 2.38x.
+- `merge` refusing runs whose only differences are files outside the build
+  says so, and how to keep them out of the checkout (`$RUNNER_TEMP`).
+- The README and package descriptions say up front that Supercov is free and
+  open source, and that coverage needs no account or key.
+
+**Fixed**
+
+- Jest's and Vitest's own coverage reports (babel-jest, Vitest's istanbul and
+  v8 providers) and V8's coverage files (c8, Node's
+  `--experimental-test-coverage`) no longer count Supercov's probes: they
+  report every parity shape as they do without Supercov.
+- A package whose tests load it by name through a link in `node_modules`
+  (`npm link`, a workspace) ran the checkout's own `dist/` and its source read
+  as never run. It now loads the copy's build; where the copy has none, the
+  run and every query of those sources say the file was loaded from `dist/`
+  outside the measured copy, and how to build in the measured command.
+- A gated mutation pass whose budget ran out before it began exits `2` and
+  says the gate went unjudged, instead of failing on old verdicts.
+- `runs <id> test` no longer fails on a run that left MC/DC out while a probe
+  recorded a decision.
+- A Rust Worker run on Windows whose project path has a space finds its Node
+  hook.
+
 ## 4.36.0
 
 **Added**

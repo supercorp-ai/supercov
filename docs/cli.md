@@ -824,7 +824,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: npm ci
-      - uses: supercorp-ai/supercov@v4
+      - uses: supercorp-ai/supercov@v5
 ```
 
 `command` is the test command in any supported language: `pytest`,
@@ -870,13 +870,13 @@ same run:
 
 ### Mutants on a pull request
 
-`supercorp-ai/supercov/mutants@v4` tests the mutants on the lines the pull
+`supercorp-ai/supercov/mutants@v5` tests the mutants on the lines the pull
 request changed, as [`supercov mutants --diff`](#strong-mutation-run-the-tests-against-the-mutants)
 does, and comments with the score and each mutant no test caught. The diff
 marks each survivor's line, "Mutant survived" with the change no test noticed:
 
 ```yaml
-      - uses: supercorp-ai/supercov/mutants@v4
+      - uses: supercorp-ai/supercov/mutants@v5
         with:
           command: npm test
 ```
@@ -905,7 +905,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: npm ci
-      - uses: supercorp-ai/supercov@v4
+      - uses: supercorp-ai/supercov@v5
         with:
           command: npx vitest run --shard=${{ matrix.shard }}/3
           part: shard-${{ matrix.shard }}
@@ -914,7 +914,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: supercorp-ai/supercov/merge@v4
+      - uses: supercorp-ai/supercov/merge@v5
 ```
 
 A part uploads its run as the workflow run's artifact `supercov-part-<name>`
@@ -935,11 +935,11 @@ read, so one that differs between parts keeps their runs from merging, and
 
 ### Only the binary
 
-`supercorp-ai/supercov/setup@v4` puts `supercov` on the `PATH`, for steps that
+`supercorp-ai/supercov/setup@v5` puts `supercov` on the `PATH`, for steps that
 run it themselves; its outputs are `path` and `version`:
 
 ```yaml
-      - uses: supercorp-ai/supercov/setup@v4
+      - uses: supercorp-ai/supercov/setup@v5
       - run: supercov quality patch
 ```
 
