@@ -268,6 +268,11 @@ mutants the tests let survive.
   of the 450 s budget, which leaves the pass 140 s`). A measurement is never
   cut short, since one stopped halfway records nothing: one that outlasts the
   budget leaves the pass nothing, and the pass runs nothing.
+- **Progress.** Every 15 s a running pass says on stderr how far it got
+  (`[supercov] strong pass: 41 of 120 mutants (30 killed, 1 timed out, 9
+  survived, 1 didn't compile, 0 errors), 12m04s; about 23m10s left; 19m30s of
+  the 330m00s budget used`): counts that stop moving while the time goes on
+  are a pass that is stuck, not slow. Standard output is unchanged.
 - **Partial progress.** A mutant a pass left open keeps the candidate tests
   that already passed with it, saved with the run's verdicts, and the next
   pass runs it only against the rest (`37 mutant(s) resume where earlier

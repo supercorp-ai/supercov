@@ -2736,6 +2736,79 @@ fn a_per_file_floor_names_where_a_file_falls_short() {
     assert!(!failed.contains("src/cart.js: lines"), "{failed}");
 }
 
+/// Each test's measured time is kept in the run's per-test record, so a CI
+/// job that deals tests into parts can balance them by it.
+#[test]
+fn each_test_s_measured_time_is_kept_for_a_splitter() {
+    let project = Project::cart("measured-durations");
+    let run = project.measure(&[]);
+    let executions = serde_json::from_str::<serde_json::Value>(
+        &project.read(&format!(".supercov/runs/{run}/test-executions.json")),
+    )
+    .unwrap();
+    let tests = executions["tests"].as_array().unwrap();
+    assert!(!tests.is_empty(), "{executions}");
+    assert!(
+        tests.iter().all(|test| test["durationMs"].is_u64()),
+        "{executions}"
+    );
+}
+
+/// A Rust suite measured in parts, each with a file a CI job downloaded into
+/// the checkout (its list of tests): the file is no source, but a test may
+/// read it, so the parts do not merge, and `merge` says the files are outside
+/// the build and how to keep them out. Kept out, the parts merge. Each part
+/// records how long each of its tests ran.
+#[test]
+fn rust_parts_that_differ_only_outside_the_build_are_told_so() {
+    let project = Project::empty("rust-parts-outside");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"parts\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "pub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        assert_eq!(super::add(2, 3), 5);\n    }\n\n    #[test]\n    fn adds_zero() {\n        assert_eq!(super::add(2, 0), 2);\n    }\n}\n",
+    );
+    project.write(".gitignore", "target\n.supercov\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let part = |name: &str| {
+        project
+            .supercov(&["--", "cargo", "test", "--", "--exact", name])
+            .succeeds();
+        project.latest()
+    };
+    project.write("parts/1.txt", "tests::adds\n");
+    let first = part("tests::adds");
+    std::fs::remove_file(project.root.join("parts/1.txt")).unwrap();
+    project.write("parts/2.txt", "tests::adds_zero\n");
+    let second = part("tests::adds_zero");
+    let executions = serde_json::from_str::<serde_json::Value>(
+        &project.read(&format!(".supercov/runs/{first}/test-executions.json")),
+    )
+    .unwrap();
+    assert!(
+        executions["tests"][0]["durationMs"].is_u64(),
+        "{executions}"
+    );
+    let refused = project.supercov(&["merge", &first, &second]);
+    assert_eq!(refused.code(), 2, "{}", refused.stdout());
+    contains_all(
+        &refused.stderr(),
+        &[
+            "files outside the build differ between runs: parts/1.txt is gone",
+            "keep them out of the checkout (e.g. $RUNNER_TEMP)",
+        ],
+    );
+
+    std::fs::remove_file(project.root.join("parts/2.txt")).unwrap();
+    let first = part("tests::adds");
+    let second = part("tests::adds_zero");
+    let merged = project.supercov(&["merge", &first, &second]).exits(0);
+    assert!(merged.contains("[supercov] merged run "), "{merged}");
+}
+
 #[test]
 fn a_platform_gated_item_counts_only_where_it_compiles() {
     let project = Project::empty("cfg");
@@ -5637,6 +5710,157 @@ fn tests_that_load_build_output_the_copy_left_out_are_told_why() {
         "{stderr}"
     );
     assert!(!stderr.contains("late.js"), "{stderr}");
+}
+
+/// A package whose tests load it by its own name, through a link in
+/// node_modules to the package itself (`npm link`, a workspace), reach the
+/// checkout's own path and its `dist/`, outside the copy. Built in the
+/// measured command, the copy has that build, made from the instrumented
+/// source: the load is the copy's, by `import` and by `require`, and the
+/// source is credited. Built only in the checkout, the tests pass on a build
+/// the run never measured: the run, and each query of its source, says so,
+/// rather than show the source as a plain gap.
+#[cfg(unix)]
+#[test]
+fn a_package_loaded_by_its_own_name_from_the_checkout_is_credited_or_named() {
+    let project = Project::empty("linked-self");
+    project.write(
+        "package.json",
+        r#"{ "name": "linked", "private": true, "main": "dist/index.js", "scripts": { "build": "node build.mjs" } }"#,
+    );
+    project.write(
+        "src/index.js",
+        "exports.classify = (value) => {\n  if (value > 10) {\n    return \"big\";\n  }\n  return \"small\";\n};\n",
+    );
+    project.write("src/extra.js", "exports.extra = () => 1;\n");
+    project.write("src/unused.js", "exports.unused = () => 1;\n");
+    // A source-mapped build, as tsc writes one: a map beside the file, or
+    // inline (here naming two sources); and a file with no map.
+    project.write(
+        "build.mjs",
+        "import { mkdirSync, readFileSync, writeFileSync } from \"node:fs\";\nmkdirSync(\"dist\", { recursive: true });\nconst map = (sources) => JSON.stringify({ version: 3, sources, names: [], mappings: \"\" });\nwriteFileSync(\"dist/index.js\", `${readFileSync(\"src/index.js\", \"utf8\")}//# sourceMappingURL=index.js.map\\n`);\nwriteFileSync(\"dist/index.js.map\", map([\"../src/index.js\"]));\nwriteFileSync(\"dist/extra.js\", `${readFileSync(\"src/extra.js\", \"utf8\")}//# sourceMappingURL=data:application/json;base64,${Buffer.from(map([\"../src/extra.js\", \"../src/index.js\"])).toString(\"base64\")}\\n`);\nwriteFileSync(\"dist/plain.js\", \"exports.plain = 1;\\n\");\n",
+    );
+    project.write(
+        "test/big.test.mjs",
+        "import test from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport linked from \"linked\";\nimport extra from \"linked/dist/extra.js\";\ntest(\"big\", () => assert.equal(linked.classify(20) + extra.extra(), \"big1\"));\n",
+    );
+    project.write(
+        "test/small.test.cjs",
+        "const test = require(\"node:test\");\nconst assert = require(\"node:assert/strict\");\nconst { classify } = require(\"linked\");\nconst { plain } = require(\"linked/dist/plain.js\");\ntest(\"small\", () => assert.equal(classify(plain), \"small\"));\n",
+    );
+    project.write(".gitignore", "dist/\nnode_modules/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    std::fs::create_dir_all(project.root.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink("..", project.root.join("node_modules/linked")).unwrap();
+    let built = std::process::Command::new("node")
+        .arg("build.mjs")
+        .current_dir(&project.root)
+        .status()
+        .unwrap();
+    assert!(built.success());
+
+    let measured = project.supercov(&["--", "sh", "-c", "node build.mjs && node --test"]);
+    assert_eq!(measured.code(), 0, "{}", measured.stderr());
+    assert!(
+        !measured.stderr().contains("outside the measured copy"),
+        "{}",
+        measured.stderr()
+    );
+    let file = project
+        .supercov(&["runs", "latest", "file", "src/index.js"])
+        .succeeds();
+    assert!(file.contains("No gap lines"), "{file}");
+
+    let unbuilt = project.supercov(&["--", "node", "--test"]);
+    let stderr = unbuilt.stderr();
+    assert_eq!(unbuilt.code(), 0, "{stderr}");
+    assert!(
+        stderr.contains("[supercov] warning: the tests loaded dist/index.js from the project, outside the measured copy, which has no such file: src/index.js is not credited for it. Build in the measured command, so the tests load the copy's build: `supercov -- sh -c \"mkdir -p dist && npm run build && node --test\"`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("loaded dist/extra.js from the project, outside the measured copy, which has no such file: src/extra.js, src/index.js are not credited for it."),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("loaded dist/plain.js from the project, outside the measured copy, which has no such file: no source of the run is credited for it."),
+        "{stderr}"
+    );
+    let gaps = project.supercov(&["runs", "latest", "gaps"]);
+    assert!(
+        gaps.stderr().contains("the source it was built from loaded from dist/ outside the measured copy: the tests ran dist/plain.js"),
+        "{}",
+        gaps.stderr()
+    );
+    let queried = project.supercov(&["runs", "latest", "file", "src/index.js"]);
+    assert!(
+        queried.stdout().contains("Tests touching this file: 0"),
+        "{}",
+        queried.stdout()
+    );
+    assert!(
+        queried.stderr().contains("src/index.js loaded from dist/ outside the measured copy: the tests ran dist/index.js from the project"),
+        "{}",
+        queried.stderr()
+    );
+    let line = project.supercov(&["runs", "latest", "line", "src/index.js:2"]);
+    assert!(
+        line.stderr().contains("outside the measured copy"),
+        "{}",
+        line.stderr()
+    );
+    // A query of another file says nothing of it.
+    let other = project.supercov(&["runs", "latest", "file", "src/unused.js"]);
+    assert!(
+        !other.stderr().contains("outside the measured copy"),
+        "{}",
+        other.stderr()
+    );
+
+    // Changed since it was built, the build is said to be older too.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options()
+        .write(true)
+        .open(project.root.join("src/index.js"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let stale = project.supercov(&["--", "node", "--test"]);
+    assert!(
+        stale.stderr().contains("src/index.js is not credited for it, and it is older than src/index.js, so the tests ran code from before its last change"),
+        "{}",
+        stale.stderr()
+    );
+}
+
+/// A package that imports itself by its own name has its `exports` lead
+/// into its `dist/`: in a copy that has none, the file the export names is
+/// the one the run says the copy lacks.
+#[cfg(unix)]
+#[test]
+fn a_self_import_into_a_build_the_copy_lacks_names_the_file() {
+    let project = Project::empty("self-import");
+    project.write(
+        "package.json",
+        r#"{ "name": "selfish", "private": true, "type": "module", "exports": { ".": "./dist/index.js" } }"#,
+    );
+    project.write("src/index.js", "export const one = () => 1;\n");
+    project.write(
+        "test/self.test.js",
+        "import test from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { one } from \"selfish\";\ntest(\"one\", () => assert.equal(one(), 1));\n",
+    );
+    project.write(".gitignore", "dist/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project.write("dist/index.js", "export const one = () => 1;\n");
+    let ran = project.supercov(&["--", "node", "--test"]);
+    let stderr = ran.stderr();
+    assert_ne!(ran.code(), 0, "{stderr}");
+    assert!(
+        stderr.contains("warning: the tests could not load dist/index.js, which the project has and its isolated copy does not"),
+        "{stderr}"
+    );
 }
 
 /// Supercov's resolve hook is off while a `require` resolves and back

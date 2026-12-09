@@ -1271,6 +1271,21 @@ fn stale_run_warning(run: &str, reasons: &[String], changed: &[String]) -> Strin
     format!("[supercov] stale run {run}: {}{named}", reasons.join(", "))
 }
 
+/// The warning for a file the run's tests loaded from the checkout,
+/// outside the copy it measured: the sources it was built from read as gaps.
+fn outside_load_warning(run: &str, load: &supercov_engine::run_store::OutsideLoad) -> String {
+    let folder = load.built.split('/').next().unwrap_or_default();
+    let sources = if load.sources.is_empty() {
+        "the source it was built from".to_owned()
+    } else {
+        load.sources.join(", ")
+    };
+    format!(
+        "[supercov] run {run}: {sources} loaded from {folder}/ outside the measured copy: the tests ran {} from the project, which the copy did not have, so none of it is credited and its gaps there are not the tests'. Build in the measured command to measure it",
+        load.built
+    )
+}
+
 fn public_run_id(value: &str) -> bool {
     value.len() == 20
         && value.starts_with("run_")
@@ -3629,6 +3644,16 @@ fn execute_coverage_query(
         } else if comparison.stale {
             warnings.push(stale_run_warning(&run.id, &comparison.reasons, &changed));
         }
+        // A source the tests ran through built output the copy did not
+        // have, loaded from the checkout: its gaps are no gaps of the tests.
+        warnings.extend(
+            supercov_engine::run_store::read_outside_loads(run)
+                .iter()
+                .filter(|load| {
+                    queried.is_empty() || load.sources.iter().any(|file| queried.contains(file))
+                })
+                .map(|load| outside_load_warning(&run.id, load)),
+        );
     }
     let result = (|| -> Result<IndexedQueryOutput, agent_json::AgentError> {
         // One line past the end of the file is no line: reading it as

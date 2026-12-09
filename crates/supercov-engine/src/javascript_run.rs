@@ -1347,6 +1347,7 @@ fn run_javascript(
     }
     // What the command created or changed in the copy, synced back or not.
     let written_by_command;
+    let outside;
     // Leave the real working tree as the command alone would have: updated
     // snapshots, generated fixtures, and reports belong in the repository,
     // not in the cache. Deletions and instrumented-source rewrites are
@@ -1426,6 +1427,48 @@ fn run_javascript(
         // A test that failed on a file the project has and the copy does
         // not: the copy leaves out build output, and when nothing built it
         // there the failures read as broken tests. Said, with why.
+        // The build to name, where the command runs none: the project's own,
+        // ahead of the command as given.
+        let build_hint = || {
+            if project.unrun_build.is_empty() {
+                "supercov -- sh -c \"npm run build && npm test\"".to_owned()
+            } else {
+                build_first(
+                    &missing_build_output(&root, &workspace),
+                    &project.unrun_build,
+                    &request.command,
+                )
+            }
+        };
+        // Files of the checkout the tests loaded by its own path, which the
+        // copy did not have: they ran unmeasured, and their sources read as
+        // not run. Said here and kept with the run for its queries.
+        outside = loaded_outside(&root, &missing_loads, &project.source_files);
+        for load in &outside {
+            let credited = if load.sources.is_empty() {
+                "no source of the run is credited for it".to_owned()
+            } else {
+                format!(
+                    "{} {} not credited for it",
+                    load.sources.join(", "),
+                    if load.sources.len() == 1 { "is" } else { "are" }
+                )
+            };
+            let stale = if load.older_than.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", and it is older than {}, so the tests ran code from before its last change",
+                    load.older_than.join(", ")
+                )
+            };
+            let _ = writeln!(
+                diagnostics,
+                "[supercov] warning: the tests loaded {} from the project, outside the measured copy, which has no such file: {credited}{stale}. Build in the measured command, so the tests load the copy's build: `{}`",
+                load.built,
+                build_hint()
+            );
+        }
         let left_out = left_out_loads(&root, &workspace, &missing_loads);
         if execution.exit_code != 0 && !left_out.is_empty() {
             const NAMED: usize = 4;
@@ -1449,7 +1492,8 @@ fn run_javascript(
             } else {
                 writeln!(
                     diagnostics,
-                    "[supercov] warning: the tests could not load {named}, which the project has and its isolated copy does not. The copy leaves out build output (dist/, build/ and the like), and nothing built it there: build in the measured command, as `supercov -- sh -c \"npm run build && npm test\"`"
+                    "[supercov] warning: the tests could not load {named}, which the project has and its isolated copy does not. The copy leaves out build output (dist/, build/ and the like), and nothing built it there: build in the measured command, as `{}`",
+                    build_hint()
                 )
             };
         }
@@ -1864,6 +1908,7 @@ fn run_javascript(
         },
     )
     .map_err(|error| error.to_string())?;
+    crate::run_store::write_outside_loads(&run_directory, &outside);
     let terminal_status = if execution.exit_code == 0 {
         RunStateStatus::Complete
     } else {
@@ -2003,6 +2048,111 @@ fn left_out_loads(root: &Path, workspace: &Path, notes: &Path) -> Vec<PathBuf> {
         .filter(|relative| root.join(relative).is_file() && !workspace.join(relative).exists())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
+        .collect()
+}
+
+/// The files of the checkout at `root` the tests' processes noted in `notes`
+/// as loaded by the checkout's own path, outside the copy, which had no such
+/// file: each with the sources of the run its source map names, and those of
+/// them changed since it was built.
+fn loaded_outside(
+    root: &Path,
+    notes: &Path,
+    sources: &[String],
+) -> Vec<crate::run_store::OutsideLoad> {
+    let Ok(text) = std::fs::read_to_string(notes) else {
+        return Vec::new();
+    };
+    let roots = [
+        root.to_owned(),
+        crate::workspace::canonicalize_simplified(root).unwrap_or_default(),
+    ];
+    let measured = sources
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|note| note["outside"].as_str().map(PathBuf::from))
+        .filter_map(|file| {
+            roots
+                .iter()
+                .find_map(|root| file.strip_prefix(root).ok().map(Path::to_owned))
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|relative| {
+            let built = root.join(&relative);
+            let mapped = mapped_sources(&built, &roots)
+                .into_iter()
+                .filter(|source| measured.contains(source.as_str()))
+                .collect::<Vec<_>>();
+            let modified = |path: &Path| {
+                std::fs::metadata(path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+            };
+            let built_at = modified(&built);
+            // Changed a second or more after the build: files copied or
+            // checked out together differ by less.
+            let older_than = mapped
+                .iter()
+                .filter(|source| {
+                    built_at.is_some_and(|built_at| {
+                        modified(&root.join(source.as_str())).is_some_and(|at| {
+                            at.duration_since(built_at)
+                                .is_ok_and(|later| later >= std::time::Duration::from_secs(1))
+                        })
+                    })
+                })
+                .cloned()
+                .collect();
+            crate::run_store::OutsideLoad {
+                built: relative.to_string_lossy().replace('\\', "/"),
+                sources: mapped,
+                older_than,
+            }
+        })
+        .collect()
+}
+
+/// The sources the source map of the built file at `built` names, as paths
+/// in the checkout whose spellings are `roots`: the map its last line names,
+/// a file beside it as tsc writes one, or inline.
+fn mapped_sources(built: &Path, roots: &[PathBuf]) -> Vec<String> {
+    use base64::Engine as _;
+    const DIRECTIVE: &str = "//# sourceMappingURL=";
+    const INLINE: &str = "data:application/json;base64,";
+    let directory = built.parent().unwrap_or(built);
+    let map = std::fs::read_to_string(built)
+        .ok()
+        .and_then(|code| {
+            let named = code[code.rfind(DIRECTIVE)? + DIRECTIVE.len()..].trim();
+            match named.strip_prefix(INLINE) {
+                Some(inline) => base64::engine::general_purpose::STANDARD
+                    .decode(inline)
+                    .ok(),
+                None => std::fs::read(directory.join(named)).ok(),
+            }
+        })
+        .and_then(|map| serde_json::from_slice::<serde_json::Value>(&map).ok())
+        .unwrap_or_default();
+    let source_root = map["sourceRoot"].as_str().unwrap_or_default();
+    map["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter_map(|source| {
+            crate::workspace::lexical_normalize(&directory.join(source_root).join(source))
+        })
+        .filter_map(|path| {
+            roots.iter().find_map(|root| {
+                path.strip_prefix(root)
+                    .ok()
+                    .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            })
+        })
         .collect()
 }
 

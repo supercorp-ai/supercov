@@ -58,7 +58,8 @@
     "docs/verification.md",
     "docs/performance.md",
     "docs/workspace-isolation.md",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=22"

@@ -157,7 +157,9 @@ fn a_rust_run_lists_cargo_mutants_mutants_and_runs_them_from_one_build() {
     // Two tests at a time, as `SUPERCOV_STRONG_JOBS` asks, with no limit on
     // a mutant's evaluations.
     let ran = project.supercov_with(
-        &["runs", "latest", "mutants", "test", "--json"],
+        &[
+            "runs", "latest", "mutants", "test", "--json", "--budget", "3600",
+        ],
         &[
             ("SUPERCOV_STRONG_JOBS", "2"),
             ("SUPERCOV_MUTANT_HIT_LIMIT", "0"),
@@ -177,6 +179,14 @@ fn a_rust_run_lists_cargo_mutants_mutants_and_runs_them_from_one_build() {
         .collect::<Vec<_>>();
     assert!(
         progress.iter().any(|line| line.contains("; building ")),
+        "{said}"
+    );
+    // Each says how much of `--budget` is spent: a share that stalls reads
+    // apart from a slow one in a CI log.
+    assert!(
+        progress
+            .iter()
+            .all(|line| line.contains(" of the 60m00s budget used")),
         "{said}"
     );
     assert!(
