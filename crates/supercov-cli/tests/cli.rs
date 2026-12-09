@@ -31525,6 +31525,83 @@ fn mutants_only_an_unfinished_test_file_covers_are_errors() {
     assert_eq!(reply["summary"]["killed"], 0, "{reply}");
 }
 
+/// A statement that ends with a body of one statement and no `;` (`} else
+/// line(...)`, `if (fresh) return ...`) before a statement whose mutants
+/// are switched in an expression: the switched build closes it, so it runs
+/// with no mutant on and its tests kill what they catch. Without the `;`,
+/// the switch's `(` called what the body ended with, and every mutant the
+/// file's tests covered was an error. A test file that does not finish in
+/// the strong pass leaves the mutants it covers to the other files, which
+/// kill them; and a mutant only a test failing without it reaches is an
+/// error, not a survivor.
+#[cfg(unix)]
+#[test]
+fn a_switched_build_after_a_brace_less_body_runs_with_no_mutant_on() {
+    let project = Project::empty("strong-brace-less-body");
+    project.write(
+        "package.json",
+        r#"{ "name": "brace-less", "type": "module", "scripts": { "test": "node --test" } }"#,
+    );
+    project.write(".gitignore", ".supercov\n");
+    project.write(
+        "src/describe.js",
+        "export function describe(verbose, command, source, line) {\n  if (verbose) {\n    line('all')\n  } else line(`stdio: ${command}`)\n  source.toolNames?.describe().forEach(line)\n}\nexport function health(fresh, last, probe) {\n  if (fresh) return Promise.resolve(last.health)\n  last.probing ??= probe()\n  return last.probing\n}\nexport function spare(n) {\n  return n > 1 ? n * 2 : n\n}\n",
+    );
+    project.write(
+        "test/describe.test.js",
+        "import { test } from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { describe, health } from \"../src/describe.js\";\ntest(\"describes\", async () => {\n  await new Promise((resolve) => setTimeout(resolve, 400));\n  const lines = [];\n  describe(false, \"node\", { toolNames: { describe: () => [\"a\", \"b\"] } }, (l) => lines.push(l));\n  assert.deepEqual(lines, [\"stdio: node\", \"a\", \"b\"]);\n});\ntest(\"answers from a fresh health\", async () => {\n  assert.equal(await health(true, { health: 1 }, () => 2), 1);\n  assert.equal(await health(false, {}, () => 2), 2);\n});\n",
+    );
+    project.write(
+        "test/unfinished.test.js",
+        "import { test } from \"node:test\";\nimport { describe } from \"../src/describe.js\";\nif (process.env.SUPERCOV_STRONG) throw new Error(\"not in a strong pass\");\ntest(\"reaches describe\", () => describe(true, \"x\", {}, () => {}));\n",
+    );
+    project.write(
+        "test/spare.test.js",
+        "import { test } from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { spare } from \"../src/describe.js\";\ntest(\"doubles\", () => {\n  spare(3);\n  if (process.env.SUPERCOV_STRONG) assert.fail(\"fails without a mutant in a strong pass\");\n});\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("brace-less");
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert!(
+        reply["summary"]["killed"].as_u64().unwrap_or(0) > 0,
+        "{reply}"
+    );
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let statuses = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mutant| {
+            (
+                mutant["id"].as_str().unwrap(),
+                mutant["strong"]["status"].as_str().unwrap_or(""),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for (id, expected) in [
+        // After the brace-less `else`: the passing file kills it, though the
+        // file that does not finish, its cheaper file, runs first.
+        ("src/describe.js:4:15-4:34:StringLiteral:empty", "killed"),
+        // After `if (fresh) return ...`.
+        ("src/describe.js:9:3-9:27:AssignmentOperator:&&=", "killed"),
+        ("src/describe.js:1:58-6:2:BlockStatement:{}", "killed"),
+        // Only the file that does not finish could kill it.
+        (
+            "src/describe.js:5:3-5:29:OptionalChaining:.describe",
+            "error",
+        ),
+        // Only a test that fails without a mutant reaches it.
+        ("src/describe.js:12:26-14:2:BlockStatement:{}", "error"),
+    ] {
+        assert_eq!(statuses.get(id).copied(), Some(expected), "{id}: {listed}");
+    }
+}
+
 /// A mutant that leaves work re-arming itself after the tests (a ticker that
 /// should stop after three ticks and never does): no single evaluation runs
 /// away, but the mutant keeps running after the tests ended, as a run

@@ -603,6 +603,11 @@ export async function drive({ command, build, plan, resultsPath, root = process.
             testsOf.set(test.file, []);
         testsOf.get(test.file).push(test);
     }
+    // A node:test job runs only its file where the command can be told so;
+    // where it cannot, every job runs the whole suite, and the pass says why.
+    const nodeTestFile = [...runnerOf].find(([, runner]) => runner === "node:test")?.[0];
+    if (nodeTestFile !== undefined && !nodeTestFor(command, nodeTestFile, root))
+        console.error(`[supercov] each node:test job runs the whole command, \`${command.join(" ")}\`: only \`node [options] --test [files, directories or globs]\`, itself or as the one command of \`sh -c\` with no \`$\`, \`&&\`, \`|\`, \`;\` or redirection, can be narrowed to one test file. Name the test files in the command (\`node --test test/\`), or build before it in a step of its own`);
 
     // The copy's own list: the mutant at each index must be the run's, and
     // one the instrumenter could not place has no switch to turn on.
@@ -1055,6 +1060,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     async function runMutant(mutant, groups, elsewhere) {
         const begun = Date.now();
         let ran = 0;
+        let unjudged;
         const left = [...groups];
         // Its first file alone, as most killed mutants die in it; then the
         // rest in batches of 4, 16, ... side by side, the likeliest first: a
@@ -1077,15 +1083,21 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                 return verdict;
             }));
             ran += verdicts.reduce((sum, verdict) => sum + verdict.tests, 0);
-            // A kill decides it, then a timeout, then a file that does not
-            // finish without it.
-            const verdict = ["killed", "timeout", "error"]
+            // A kill decides it, then a timeout. A file that could not test
+            // it decides nothing while another may kill it: it is an error
+            // only once every file has run and none did.
+            const verdict = ["killed", "timeout"]
                 .map((status) => verdicts.find((one) => one.status === status))
                 .find(Boolean);
             if (verdict) {
                 write({ id: mutant.id, status: verdict.status, ...(verdict.killedBy ? { killedBy: verdict.killedBy } : {}), tests: ran, durationMs: Date.now() - begun, ...(verdict.reason ? { reason: verdict.reason } : {}) });
                 return;
             }
+            unjudged ??= verdicts.find((one) => one.status === "error");
+        }
+        if (unjudged) {
+            write({ id: mutant.id, status: "error", tests: ran, durationMs: Date.now() - begun, reason: unjudged.reason });
+            return;
         }
         // A mutant that candidates under another runner may still kill is
         // not a survivor this pass can tell.

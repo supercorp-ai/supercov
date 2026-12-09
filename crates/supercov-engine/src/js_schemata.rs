@@ -2430,6 +2430,35 @@ mod tests {
         );
     }
 
+    /// An expression switch opens with `(`: after a statement that ends
+    /// with a body of one statement and no `;` (`} else f(x)`, `if (c)
+    /// return x`, a loop's, a label's), the `(` would call what the body
+    /// ends with, in the switched build with no mutant on as well. The
+    /// statement before is closed first.
+    #[test]
+    fn an_expression_switch_after_a_bodied_statement_with_no_semicolon_stands_alone() {
+        for source in [
+            "export function f(verbose, command, names, line) {\n  if (verbose) {\n    line('all')\n  } else line(`stdio: ${command}`)\n  names?.describe().forEach(line)\n}\n",
+            "export function f(fresh, last, probe) {\n  if (fresh) return Promise.resolve(last.health)\n  this.probing ??= probe()\n}\n",
+            "export function f(c, g) {\n  while (c()) g()\n  g?.(c)\n}\n",
+            "export function f(a, b, g, x) {\n  if (a) if (b) g(x)\n  g?.(x)\n}\n",
+            "export function f(xs, g) {\n  for (const x of xs) g(x)\n  g?.(xs)\n}\n",
+            "export function f(xs, g) {\n  outer: for (let i = 0; i < xs; i++) g(i)\n  g?.(xs)\n}\n",
+        ] {
+            let edited = edited_is_the_generators(source, "src/asi.js");
+            let mut opened = 0;
+            for (at, _) in edited.match_indices("\n  (") {
+                opened += 1;
+                let before = edited[..at].trim_end().chars().last();
+                assert!(
+                    matches!(before, Some(';' | '{' | '}')),
+                    "the statement before a switch is closed:\n{edited}"
+                );
+            }
+            assert!(opened > 0, "an expression switch opens a line:\n{edited}");
+        }
+    }
+
     /// Every mutant of every parity fixture gets the replacement code
     /// StrykerJS prints for it, byte for byte.
     #[test]
