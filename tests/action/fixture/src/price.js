@@ -8,5 +8,5 @@ export function discounted(price, code) {
   if (code === 'half') {
     return price / 2;
   }
-  return price;
+  return price + 0;
 }
