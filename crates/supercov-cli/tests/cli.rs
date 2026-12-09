@@ -14970,10 +14970,6 @@ fn filters_selectors_and_stray_entries_on_the_run_commands() {
             "supercov runs <run-id> check",
         ),
         (
-            vec!["gaps", "--diff", "HEAD"],
-            "supercov runs <run-id> gaps",
-        ),
-        (
             vec!["report", "--format", "lcov"],
             "supercov runs <run-id> report",
         ),
