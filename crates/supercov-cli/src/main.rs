@@ -2759,7 +2759,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                     "[supercov] a run elsewhere reuses this build, skipping the copy and the build, with {carry} carried to the same path in its checkout: same source, Cargo.lock and configuration, the same command without `--no-run` up to its `--`, the same rustc, cargo, Supercov, OS, `--metric` and SUPERCOV_MUTANTS"
                 );
                 eprintln!(
-                    "[supercov] keep file times and modes in transit, e.g. `tar -cf supercov-rust-build.tar {carry}`"
+                    "[supercov] keep exact file times and modes in transit, e.g. `tar --format=pax -cf supercov-rust-build.tar {carry}` (other tar formats round times to the second, and Cargo then reruns build scripts)"
                 );
                 eprintln!(
                     "[supercov] timings: workspace {:.0} ms, build {:.0} ms",

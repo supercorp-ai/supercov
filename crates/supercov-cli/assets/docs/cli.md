@@ -1479,9 +1479,11 @@ the sha256 the build recorded, and so are the instrumented sources: anything
 else, and the part copies and builds for itself, answering as it always
 does. A part that reuses the build answers exactly as one that built.
 
-Carry the directories in a tar file: Cargo compares file times, and
-`actions/upload-artifact` alone drops file modes, so the test binaries would
-not run. GitHub Actions checks every job out at the same path:
+Carry the directories in a pax tar file: Cargo compares file times to the
+nanosecond, and other tar formats round them to the second, so Cargo reruns
+build scripts and relinks what depends on them; `actions/upload-artifact`
+alone drops file modes, so the test binaries would not run. GitHub Actions
+checks every job out at the same path:
 
 ```yaml
 jobs:
@@ -1490,7 +1492,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: npx supercov -- cargo test --workspace --no-run
-      - run: tar -cf supercov-rust-build.tar .supercov/workspaces .supercov/cache/rust-target
+      - run: tar --format=pax -cf supercov-rust-build.tar .supercov/workspaces .supercov/cache/rust-target
       - uses: actions/upload-artifact@v4
         with: { name: supercov-rust-build, path: supercov-rust-build.tar }
   part:

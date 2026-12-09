@@ -52,7 +52,7 @@ jobs:
         working-directory: ${{ runner.temp }}/project
         run: |
           start=$(date +%s%N)
-          tar -cf "$GITHUB_WORKSPACE/supercov-rust-build.tar" --exclude=.supercov/cache/rust-target/debug/incremental .supercov/workspaces .supercov/cache/rust-target
+          tar --format=pax -cf "$GITHUB_WORKSPACE/supercov-rust-build.tar" --exclude=.supercov/cache/rust-target/debug/incremental .supercov/workspaces .supercov/cache/rust-target
           echo "tar ms: $(( ($(date +%s%N) - start) / 1000000 ))"
           ls -l "$GITHUB_WORKSPACE/supercov-rust-build.tar"
       - name: Upload
