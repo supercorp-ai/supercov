@@ -528,6 +528,22 @@ test("a node:test job starts node with its own file in place of the command's pa
     }
 });
 
+test("a pass whose node:test jobs cannot be narrowed to their file says so, once", async () => {
+    const said = [];
+    const error = console.error;
+    console.error = (line) => said.push(String(line));
+    try {
+        const mutants = [mutant("kill-a", ["a2"]), mutant("c", ["c1"])];
+        await pass({ tests, mutants, listed: mutants.map(({ id }) => ({ id })), rules: {}, files });
+    }
+    finally {
+        console.error = error;
+    }
+    const whole = said.filter((line) => line.includes("each node:test job runs the whole command"));
+    assert.equal(whole.length, 1, said.join("\n"));
+    assert.match(whole[0], /no `\$`, `&&`/);
+});
+
 test("a shell script's words are read only where it is one simple command, and quoted back", () => {
     assert.deepEqual(shellWords("node --test 'a b' \"c d\" e\\ f"), ["node", "--test", "a b", "c d", "e f"]);
     assert.deepEqual(shellWords("a \"x\\\"y\\$z\\q\" '' \"\""), ["a", "x\"y$z\\q", "", ""]);
