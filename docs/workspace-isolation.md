@@ -84,7 +84,14 @@ A `pretest` script, or a Playwright `webServer` that builds, does the same.
 When this checkout holds build output the copy starts without, and the command
 does not run the `build` script, Supercov says so before the suite runs, so a
 long suite can be stopped and started again with the build in its command.
-When a run fails, it names the tests that failed. When none did and the
+A test that reaches the project by its own path rather than the copy's, as a
+package does when its tests load it by name through a link in `node_modules`
+(`npm link`, a workspace), loads the copy's file, where the run measures it.
+When the copy has no such file because nothing built it there, the tests run
+the checkout's build, which was never instrumented: the run says which file
+they loaded from outside the copy and the sources its source map names, and
+each query of those sources says they were loaded from `dist/` outside the
+measured copy. When a run fails, it names the tests that failed. When none did and the
 project has a `build` script the command does not reach, it says the build
 output may be what is missing. `SUPERCOV_KEEP_WORKSPACE=1` leaves the instrumented copy
 in `.supercov/workspaces/` after a run, to inspect.
