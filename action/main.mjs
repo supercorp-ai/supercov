@@ -18,7 +18,7 @@ run(async () => {
       const directory = runDirectory(cwd, workspace, recorded);
       if (!directory) throw new Error(`the run ${recorded} was not found under ${cwd}`);
       await uploadRun(`supercov-part-${part}`, directory);
-      notice(`Uploaded as the part ${part}: supercorp-ai/supercov/merge@v4 in a later job reports the parts together.`);
+      notice(`Uploaded as the part ${part}: supercorp-ai/supercov/merge@v5 in a later job reports the parts together.`);
     }
     // A part's own report goes to the job summary only, and a part is checked against no floor: it
     // holds some of the suite.

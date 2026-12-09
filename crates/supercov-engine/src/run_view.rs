@@ -341,12 +341,6 @@ impl RunView {
         self.files.iter().find(|file| file.file == path)
     }
 
-    /// Whether the adapter treated this line as executable at all.
-    pub fn measured_line(&self, path: &str, line: usize) -> bool {
-        self.file(path)
-            .is_some_and(|file| file.measured_lines.binary_search(&line).is_ok())
-    }
-
     /// Whether this path looks like product source for this project: a file
     /// sitting where the run found measured source, with an extension it
     /// measured there. True for a file added beside existing source, false for

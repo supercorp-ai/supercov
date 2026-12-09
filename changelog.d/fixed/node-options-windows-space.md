@@ -1,1 +1,0 @@
-- A Rust Worker run on Windows whose project path has a space finds its Node hook: the quoted path in `NODE_OPTIONS` kept its backslashes, which Node reads as escapes inside quotes.
