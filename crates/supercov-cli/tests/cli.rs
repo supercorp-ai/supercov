@@ -27636,11 +27636,12 @@ fn mutants_test_runs_playwright_mutants_per_request_and_per_server_start() {
         assert_eq!(found.len(), 1, "{file}:{line} {ending}\n{context}");
         found[0]["strong"].clone()
     };
-    // The one error: the segment config's value stays a literal Next.js
-    // can read, and its mutant has no switch.
-    assert_eq!(reply["summary"]["error"], 1, "{context}");
+    // No error: the segment config's value stays a literal Next.js can
+    // read, and its mutant, with no switch, is unplaceable.
+    assert_eq!(reply["summary"]["error"], 0, "{context}");
+    assert_eq!(reply["summary"]["unplaceable"], 1, "{context}");
     let segment = strong("server/app.js", 12, ":StringLiteral:empty");
-    assert_eq!(segment["status"], "error", "{context}");
+    assert_eq!(segment["status"], "unplaceable", "{context}");
     assert!(
         segment["reason"]
             .as_str()
