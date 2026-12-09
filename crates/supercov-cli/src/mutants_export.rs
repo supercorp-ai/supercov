@@ -454,7 +454,7 @@ pub(crate) fn markdown(
         .iter()
         .filter(|mutant| report::accepted(mutant).is_some())
         .collect::<Vec<_>>();
-    if !accepted.is_empty() && asked_verdicts.is_empty() && !asked_statuses {
+    if !accepted.is_empty() && !asked_statuses {
         text.push_str(&folded(
             format!(
                 "{} accepted in supercov.accepted.json: each with the reason no test can tell {} from the original; not counted as left alive",
@@ -767,6 +767,44 @@ mod tests {
             &data(vec![mutant(1, Infected, Some(json!({"status": "error"})))]),
         );
         assert!(text.contains("No mutation score: no mutant was killed, timed out, survived or left uncovered · 1 error\n"), "{text}");
+    }
+
+    /// Survivors `supercov.accepted.json` accepts are folded apart from what
+    /// the tests leave alive, with the reason; a comment asked for a status
+    /// lists what it asked for and folds nothing apart.
+    #[test]
+    fn a_comment_folds_accepted_survivors_apart() {
+        use serde_json::json;
+        use supercov_engine::coverage_index::MutantStatus::*;
+        let accepted = |line| {
+            mutant(
+                line,
+                Infected,
+                Some(json!({"status": "survived", "tests": 1, "accepted": "no order is 0"})),
+            )
+        };
+        let mutants = vec![
+            accepted(1),
+            accepted(2),
+            mutant(3, Infected, Some(json!({"status": "survived", "tests": 1}))),
+        ];
+        let text = markdown(&request(), &data(mutants.clone()));
+        let (alive, folded) = text
+            .split_once("\n<details><summary>2 survivors accepted in supercov.accepted.json: each with the reason no test can tell them from the original; not counted as left alive</summary>\n")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            alive.contains("`src/a.py:3:3`") && !alive.contains("`src/a.py:1:3`"),
+            "{text}"
+        );
+        assert!(
+            folded.contains("| accepted in supercov.accepted.json: no order is 0 |"),
+            "{text}"
+        );
+        let mut asked = request();
+        asked.mutants.strong_statuses = vec!["survived".into()];
+        let text = markdown(&asked, &data(mutants));
+        assert!(!text.contains("<details>"), "{text}");
+        assert!(text.contains("`src/a.py:1:3`"), "{text}");
     }
 
     /// Mutants proven equivalent are counted, and folded apart from the

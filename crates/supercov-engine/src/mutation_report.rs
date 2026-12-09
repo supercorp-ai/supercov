@@ -775,6 +775,16 @@ mod tests {
                 "the mutant does not compile",
             ),
             (
+                json!({"status": "unplaceable"}),
+                Outcome::Unplaceable,
+                "no switch could be placed for it, so it was not run",
+            ),
+            (
+                json!({"status": "unplaceable", "reason": "no switch could be placed (with-statement)"}),
+                Outcome::Unplaceable,
+                "no switch could be placed (with-statement)",
+            ),
+            (
                 json!({"status": "error"}),
                 Outcome::Error,
                 "the pass could not give it a verdict",
@@ -894,6 +904,38 @@ mod tests {
             ["javascript", "python"]
         );
         assert_eq!(by_language["javascript"].mutation_score, Some(0.6667));
+    }
+
+    /// A mutant no switch could be placed for is counted apart, out of the
+    /// score and of what the tests leave alive, and StrykerJS's report
+    /// ignores it; an accepted survivor is not left alive, and says why.
+    #[test]
+    fn an_unplaceable_mutant_is_counted_apart_and_an_accepted_one_is_not_alive() {
+        use MutantStatus::Infected;
+        let unplaceable = entry(
+            "src/a.js",
+            1,
+            Infected,
+            Some(json!({"status": "unplaceable"})),
+        );
+        let tally = Tally::of([&unplaceable]);
+        assert_eq!(tally.strong.unplaceable, 1);
+        assert_eq!(tally.strong.verdicts(), 1);
+        assert_eq!((tally.survivors, tally.mutation_score), (0, None));
+        assert_eq!(stryker_status(&unplaceable), "Ignored");
+        let accepted = entry(
+            "src/a.js",
+            2,
+            Infected,
+            Some(json!({"status": "survived", "accepted": "n is never 0"})),
+        );
+        assert_eq!(super::accepted(&accepted), Some("n is never 0"));
+        assert!(!alive(&accepted));
+        assert_eq!(
+            why(&accepted, true),
+            "accepted in supercov.accepted.json: n is never 0"
+        );
+        assert_eq!(super::accepted(&unplaceable), None);
     }
 
     #[test]
