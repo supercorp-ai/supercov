@@ -77,6 +77,14 @@ pub struct IndexedQueryRequest {
     /// `mutants`: `--status`, `--mutator` and `--stryker`.
     #[serde(default)]
     pub mutants: crate::mutants_query::MutantsOptions,
+    /// `--diff <base>` (`gaps`, `file`, `mutants`): the ref the caller reads
+    /// the change against.
+    #[serde(default)]
+    pub diff_base: Option<String>,
+    /// `--diff`: only what is on lines a change added or modified, worked
+    /// out by the caller from git.
+    #[serde(skip)]
+    pub diff: Option<crate::change_diff::ChangeDiff>,
 }
 
 fn default_limit() -> usize {
@@ -509,6 +517,7 @@ pub enum IndexedQueryData {
     Files(Box<CoverageFilesData>),
     Areas(Box<crate::coverage_query::CoverageAreasData>),
     Gaps(Box<CoverageGapsData>),
+    ChangedGaps(Box<crate::coverage_query::CoverageChangedGapsData>),
     Minimize(Box<CoverageMinimizeData>),
     Diff(Box<CoverageDiffData>),
     TestsWithoutEvidence(Box<crate::coverage_query::TestsWithoutEvidenceData>),
@@ -651,6 +660,7 @@ pub fn query_indexed(
                 file: request.file.as_deref(),
                 line: request.line,
                 options: &request.mutants,
+                diff: request.diff.as_ref(),
                 offset: request.offset,
                 limit: request.limit,
             },
@@ -890,6 +900,7 @@ pub fn query_indexed(
                 runner: request.runner.as_deref(),
                 selector,
                 metric: request.metric,
+                diff: request.diff.as_ref(),
                 offset: request.offset,
                 limit: request.limit,
             },
@@ -1004,6 +1015,27 @@ pub fn query_indexed(
         return Ok(IndexedQueryOutput {
             command: "coverage.files",
             data: IndexedQueryData::Areas(Box::new(data)),
+            pagination: Some(page),
+        });
+    }
+
+    if let (Some(true), Some(diff)) = (gaps_only, request.diff.as_ref()) {
+        let (data, page) = crate::coverage_query::coverage_changed_gaps_query(
+            index,
+            crate::coverage_query::CoverageChangedGapsOptions {
+                run: &request.run_id,
+                view,
+                kind: request.kind.as_deref(),
+                runner: request.runner.as_deref(),
+                metric: request.metric,
+                diff,
+                offset: request.offset,
+                limit: request.limit,
+            },
+        )?;
+        return Ok(IndexedQueryOutput {
+            command: "coverage.gaps",
+            data: IndexedQueryData::ChangedGaps(Box::new(data)),
             pagination: Some(page),
         });
     }

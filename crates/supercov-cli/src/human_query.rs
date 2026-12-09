@@ -236,6 +236,15 @@ fn coverage_command(run: &str, request: &IndexedQueryRequest, child: &str) -> St
     if let Some(name) = metric_name(request.metric) {
         values.push(format!("--metric {name}"));
     }
+    // A change's gaps lead to its lines in a file, and its mutants' pages
+    // stay on it.
+    if let Some(base) = request
+        .diff_base
+        .as_ref()
+        .filter(|_| matches!(child, "gaps" | "file" | "mutants"))
+    {
+        values.push(format!("--diff {}", shell_quote(base)));
+    }
     values.join(" ")
 }
 
@@ -1157,9 +1166,6 @@ pub(crate) fn mutants_command(
     if let Some(mutator) = &options.mutator {
         command.push_str(&format!(" --mutator {}", shell_quote(mutator)));
     }
-    if let Some(base) = &options.diff_base {
-        command.push_str(&format!(" --diff {}", shell_quote(base)));
-    }
     if let Some(stryker) = &options.stryker {
         command.push_str(&format!(" --stryker {}", stryker_given(stryker)));
         if let Some(root) = &stryker.root {
@@ -1733,6 +1739,53 @@ fn mutants_text(
     lines.join("\n")
 }
 
+/// What a change was read against, as a heading says it: `since origin/main
+/// (abc123 against the merge base def456)`.
+fn since(diff: &supercov_engine::change_diff::DiffRead) -> String {
+    let short = |commit: &str| commit.get(..12).unwrap_or(commit).to_owned();
+    format!(
+        "since {} ({} against the merge base {})",
+        diff.base,
+        diff.commit
+            .as_deref()
+            .map_or_else(|| "the working tree".to_owned(), short),
+        short(&diff.merge_base)
+    )
+}
+
+/// A file's gap lines as `file` lists them: each line's state and source,
+/// then what no test did there.
+fn gap_line_rows(
+    request: &IndexedQueryRequest,
+    data: &supercov_engine::coverage_query::CoverageFileDetailData,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for gap in &data.gap_lines {
+        lines.push(format!(
+            "{:>5}  {:<12}  {}",
+            gap.line,
+            state_label(&gap.state),
+            gap.source.as_deref().unwrap_or("(source unavailable)")
+        ));
+        let needs = file_gap_needs(&gap.state, &gap.obligations);
+        for need in needs {
+            lines.push(format!("       Unobserved: {need}"));
+        }
+        for limitation in &gap.limitations {
+            lines.push(format!("       Cannot measure: {}", limitation.reason));
+        }
+        if gap.state == "part" {
+            let selector = format!("{}:{}", data.file, gap.line);
+            lines.push(format!(
+                "       Inspect: {} {}",
+                coverage_command(&data.run, request, "line"),
+                shell_quote(&selector)
+            ));
+        }
+    }
+    lines
+}
+
 fn render_coverage(request: &IndexedQueryRequest, output: &IndexedQueryOutput) -> String {
     let page = output.pagination.as_ref();
     match &output.data {
@@ -2237,6 +2290,73 @@ fn render_coverage(request: &IndexedQueryRequest, output: &IndexedQueryOutput) -
             }
             lines.join("\n")
         }
+        IndexedQueryData::ChangedGaps(data) => {
+            let page = page.expect("gaps are paginated");
+            let mut lines = vec![format!("Gaps on the lines changed {}", since(&data.diff))];
+            if page.total == 0 {
+                lines.push(String::new());
+                lines.push(format!(
+                    "None: every changed line {} measured is covered, every branch and condition on it included. `{} runs {} check --diff {}` names changed files it never measured.",
+                    if data.filters.kind.is_some() || data.filters.runner.is_some() {
+                        "these tests"
+                    } else {
+                        "this run"
+                    },
+                    crate::launcher_command(),
+                    data.run,
+                    shell_quote(&data.diff.base),
+                ));
+                return lines.join("\n");
+            }
+            for file in &data.gaps {
+                let counts = &file.counts;
+                let named = [
+                    (
+                        counts.uncovered_lines,
+                        "line not executed",
+                        "lines not executed",
+                    ),
+                    (
+                        counts.uncovered_statements,
+                        "statement not executed",
+                        "statements not executed",
+                    ),
+                    (
+                        counts.uncovered_functions,
+                        "function not called",
+                        "functions not called",
+                    ),
+                    (
+                        counts.missing_branches,
+                        "branch outcome not taken",
+                        "branch outcomes not taken",
+                    ),
+                    (
+                        counts.missing_mcdc_conditions,
+                        "MC/DC condition not shown",
+                        "MC/DC conditions not shown",
+                    ),
+                    (
+                        counts.measurement_limitations,
+                        "measurement limitation",
+                        "measurement limitations",
+                    ),
+                ]
+                .into_iter()
+                .filter(|(n, _, _)| *n > 0)
+                .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+                .collect::<Vec<_>>();
+                lines.push(String::new());
+                lines.push(format!("{}  {}", file.file, named.join(", ")));
+                lines.push(" LINE  STATUS        SOURCE".into());
+                lines.extend(gap_line_rows(request, file));
+            }
+            lines.push(format!("{} changed files with gaps", page_label(page)));
+            if let Some(next) = next_page(&coverage_command(&data.run, request, "gaps"), page) {
+                lines.push(format!("next page: {next}"));
+            }
+            lines.join("\n")
+        }
         IndexedQueryData::FileDetail(data) => {
             let page = page.expect("file detail is paginated");
             // Left out of the run: none of it is a gap, so say why instead.
@@ -2251,7 +2371,10 @@ fn render_coverage(request: &IndexedQueryRequest, output: &IndexedQueryOutput) -
                 .join("\n");
             }
             let mut lines = vec![
-                data.file.clone(),
+                match &data.diff {
+                    Some(diff) => format!("{}, on the lines changed {}", data.file, since(diff)),
+                    None => data.file.clone(),
+                },
                 String::new(),
                 "Uncovered".into(),
                 format!(
@@ -2304,6 +2427,12 @@ fn render_coverage(request: &IndexedQueryRequest, output: &IndexedQueryOutput) -
                     crate::launcher_command(),
                     data.run
                 ));
+            } else if page.total == 0 && data.diff.is_some() {
+                lines.truncate(lines.len() - 1);
+                lines.push(
+                    "  No gap lines on the change: every changed line is covered and measured."
+                        .into(),
+                );
             } else if page.total == 0 {
                 lines.truncate(lines.len() - 1);
                 lines.push("  No gap lines: every line is covered and measured.".into());
@@ -2314,29 +2443,7 @@ fn render_coverage(request: &IndexedQueryRequest, output: &IndexedQueryOutput) -
                 assertions_at..assertions_at,
                 file_assertion_lines(data.assertions.as_ref()),
             );
-            for gap in &data.gap_lines {
-                lines.push(format!(
-                    "{:>5}  {:<12}  {}",
-                    gap.line,
-                    state_label(&gap.state),
-                    gap.source.as_deref().unwrap_or("(source unavailable)")
-                ));
-                let needs = file_gap_needs(&gap.state, &gap.obligations);
-                for need in needs {
-                    lines.push(format!("       Unobserved: {need}"));
-                }
-                for limitation in &gap.limitations {
-                    lines.push(format!("       Cannot measure: {}", limitation.reason));
-                }
-                if gap.state == "part" {
-                    let selector = format!("{}:{}", data.file, gap.line);
-                    lines.push(format!(
-                        "       Inspect: {} {}",
-                        coverage_command(&data.run, request, "line"),
-                        shell_quote(&selector)
-                    ));
-                }
-            }
+            lines.extend(gap_line_rows(request, data));
             lines.push(format!("{} gap lines", page_label(page)));
             let base = format!(
                 "{} {}",
@@ -3372,7 +3479,7 @@ mod tests {
         };
         let mut asked = request();
         asked.command = "coverage.mutants".into();
-        asked.mutants.diff_base = Some("origin/main".into());
+        asked.diff_base = Some("origin/main".into());
         let text = crate::mutants_export::markdown(&asked, &data);
         assert!(text.starts_with("### Mutants on this change\n\n**31 mutants** on 31 of 40 changed lines since `origin/main` (from `0123456789ab`): weak score **3.2%** · 30 not infected · 1 infected\n"), "{text}");
         assert_eq!(text.matches("| `src/a.ts:").count(), 25, "{text}");
@@ -3382,7 +3489,7 @@ mod tests {
         );
         assert!(!text.contains("src/a.ts:40:"), "{text}");
         assert!(
-            text.contains("_…and 5 more: `supercov runs 'run_1' mutants --status not-infected,not-reached --diff 'origin/main'`_"),
+            text.contains("_…and 5 more: `supercov runs 'run_1' mutants --diff 'origin/main' --status not-infected,not-reached`_"),
             "{text}"
         );
     }
@@ -3415,6 +3522,8 @@ mod tests {
             titles: Vec::new(),
             test_files: Vec::new(),
             mutants: Default::default(),
+            diff_base: None,
+            diff: None,
         }
     }
 

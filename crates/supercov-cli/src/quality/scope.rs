@@ -1,7 +1,7 @@
 //! Which files an assessment is about.
 //!
 //! This mirrors the coverage side's source scope rather than inventing a second
-//! answer, because a reviewer reading `runs patch` and `quality patch` together
+//! answer, because a reviewer reading `runs check --diff` and `quality patch` together
 //! should be looking at the same set of files. The engine's own
 //! `discover_source_scope` answers for JavaScript and TypeScript only, and a
 //! quality assessment covers every language the CLI can read, so the rules

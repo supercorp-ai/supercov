@@ -580,6 +580,8 @@ mod tests {
             titles: Vec::new(),
             test_files: Vec::new(),
             mutants: Default::default(),
+            diff_base: None,
+            diff: None,
         }
     }
 

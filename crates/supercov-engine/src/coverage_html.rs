@@ -660,6 +660,7 @@ mod tests {
     fn view() -> RunView {
         RunView {
             not_measured: Vec::new(),
+            unmeasured: 0,
             schema_version: RUN_VIEW_SCHEMA_VERSION,
             run: "run_1".into(),
             generated_at: "now".into(),

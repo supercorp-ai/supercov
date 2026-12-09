@@ -1197,6 +1197,98 @@ pub struct CoverageView {
     pub test_files: Vec<TestFileResult>,
     pub phases: Vec<PhaseResult>,
     pub lines: Vec<LineResult>,
+    /// Where each obligation the frontend declined to measure is: its file,
+    /// the line it starts on and, for a decision, its condition, which can
+    /// span lines. Declined obligations leave the results above, so this is
+    /// what keeps a view of some lines (`on_lines`) exact about them.
+    #[serde(skip)]
+    pub unmeasured_sites: Vec<UnmeasuredSite>,
+}
+
+/// A declined obligation's place: see `CoverageView::unmeasured_sites`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmeasuredSite {
+    pub file: String,
+    pub line: usize,
+    /// A decision's condition; `None` for any other obligation.
+    pub decision: Option<String>,
+}
+
+impl CoverageView {
+    /// This view kept to the obligations `holds` says are on some lines --
+    /// given each one's file, the line it starts on and, for a decision, its
+    /// condition -- and summarised again from what is kept: every kind
+    /// counted exactly as the whole view counts it, the declined ones among
+    /// them unmeasured. Tests, phases and the kind and runner rows are left
+    /// out: nothing reads them from a view of some lines.
+    pub fn on_lines(&self, holds: impl Fn(&str, usize, Option<&str>) -> bool) -> CoverageView {
+        let decisions = self
+            .decisions
+            .iter()
+            .filter(|decision| {
+                holds(
+                    &decision.meta.file,
+                    decision.meta.line,
+                    Some(&decision.meta.source),
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let points = self
+            .points
+            .iter()
+            .filter(|point| holds(&point.meta.file, point.meta.line, None))
+            .cloned()
+            .collect::<Vec<_>>();
+        let branches = self
+            .branches
+            .iter()
+            .filter(|branch| holds(&branch.meta.file, branch.meta.line, None))
+            .cloned()
+            .collect::<Vec<_>>();
+        let lines = self
+            .lines
+            .iter()
+            .filter(|line| holds(&line.file, line.line, None))
+            .cloned()
+            .collect::<Vec<_>>();
+        let unmeasured_sites = self
+            .unmeasured_sites
+            .iter()
+            .filter(|site| holds(&site.file, site.line, site.decision.as_deref()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut summary = summary_for_results(&decisions, &points, &branches, &lines, None)
+            .expect("results the whole view summarised summarise in part");
+        let measured = decisions.len() + points.len() + branches.len();
+        if !unmeasured_sites.is_empty() {
+            summary.unmeasured_obligations = Some(unmeasured_sites.len());
+            summary.exact_fraction_pct =
+                Some(measured as f64 * 100.0 / (measured + unmeasured_sites.len()) as f64);
+        }
+        summary.coverage_complete = self.summary.coverage_complete;
+        summary.completeness_blocked = self.summary.completeness_blocked;
+        CoverageView {
+            generated_at: self.generated_at.clone(),
+            variant: self.variant.clone(),
+            scope: self.scope.clone(),
+            model: self.model.clone(),
+            integrity: self.integrity.clone(),
+            limitations: self.limitations.clone(),
+            transport: None,
+            summary,
+            coverage_by_kind: Vec::new(),
+            coverage_by_runner: Vec::new(),
+            decisions,
+            points,
+            branches,
+            tests: Vec::new(),
+            test_files: Vec::new(),
+            phases: Vec::new(),
+            lines,
+            unmeasured_sites,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -3402,6 +3494,32 @@ fn create_coverage_view_with_model(
         branches.clear();
     }
     let total_obligations = decisions.len() + points.len() + branches.len();
+    let unmeasured_sites = decisions
+        .iter()
+        .filter(|result| declined.contains(&result.meta.id))
+        .map(|result| UnmeasuredSite {
+            file: result.meta.file.clone(),
+            line: result.meta.line,
+            decision: Some(result.meta.source.clone()),
+        })
+        .chain(
+            points
+                .iter()
+                .filter(|result| declined.contains(&result.meta.id))
+                .map(|result| (&result.meta.file, result.meta.line))
+                .chain(
+                    branches
+                        .iter()
+                        .filter(|result| declined.contains(&result.meta.id))
+                        .map(|result| (&result.meta.file, result.meta.line)),
+                )
+                .map(|(file, line)| UnmeasuredSite {
+                    file: file.clone(),
+                    line,
+                    decision: None,
+                }),
+        )
+        .collect::<Vec<_>>();
     let (decisions, points, branches) = if declined.is_empty() {
         (decisions, points, branches)
     } else {
@@ -3467,6 +3585,7 @@ fn create_coverage_view_with_model(
         test_files,
         phases,
         lines,
+        unmeasured_sites,
     })
 }
 
@@ -3849,6 +3968,7 @@ fn view_without(view: &CoverageView, left_out: &BTreeSet<&str>) -> CoverageView 
         test_files,
         phases,
         lines,
+        unmeasured_sites: view.unmeasured_sites.clone(),
     }
 }
 

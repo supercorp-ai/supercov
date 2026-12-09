@@ -97,7 +97,7 @@ left behind.
 With no range it reviews uncommitted work when the tree is dirty and everything
 since this branch left its default branch when it is clean. `--unstaged`,
 `--staged` and `--base <ref>` say so explicitly; `--base` uses the merge base,
-like `runs patch`, so commits other people landed after you branched are not
+like `runs check --diff`, so commits other people landed after you branched are not
 your change.
 
 `--annotate github` prints workflow annotations on stdout, needing no token and
@@ -732,56 +732,79 @@ rather than a pass or a failure:
 ## Check the lines a change touches
 
 ```sh supercov-example
-npx supercov runs patch --base origin/main --min-lines 100
-npx supercov runs patch --base origin/main --annotate github
+npx supercov runs check --diff origin/main --min-lines 100 --min-branches 100
+npx supercov runs check --diff origin/main --min-lines 100 --annotate github
+npx supercov runs gaps --diff origin/main
+npx supercov runs file --diff origin/main src/cart.js
 ```
 
-`patch` answers whether the lines this change added or modified are tested. It
-compares against the **merge base** with `--base`, not that branch's tip, so
-commits other people landed after you branched are not counted as your
-obligation. A shallow checkout has no merge base; fetch with full history
-(`actions/checkout` takes `fetch-depth: 0`).
+`--diff <base>` holds `check`, `gaps` and `file` to the lines this change
+added or modified. It compares against the **merge base** with `<base>`, not
+that branch's tip, so commits other people landed after you branched are not
+counted as your obligation. A run of a clean commit is compared at that commit;
+a run of a working tree with uncommitted edits, at the working tree, where
+untracked new source counts as entirely added. A shallow checkout has no merge
+base; fetch with full history (`actions/checkout` takes `fetch-depth: 0`).
+Deleted lines are excluded: there is nothing left to cover.
 
-The denominator is the changed lines the run measured. Comments, blank lines and
-declarations fall out because the language adapter already decided they are not
-executable, not because `patch` guesses at syntax. Deleted lines are excluded:
-there is nothing left to cover. Untracked new source counts as entirely added.
+`check --diff` counts every kind exactly as `check` does, from the same run,
+restricted to what lies on a changed line:
 
-A change with nothing executable in it reports **No executable changes** and
-passes, rather than claiming 100% for a patch that changed only comments. A
-changed file that looks like product source but is absent from the run is named
-separately, because treating it as zero uncovered lines would report success for
-code nothing ran.
-
-A run whose suite failed still shows the change's coverage, but `patch` exits 2
-and `--json` gives `result: "error"` with the reasons: a gate over a failed
-suite cannot pass. A run whose source has changed since is refused, because
-its lines no longer map onto the checkout.
-
-Then it says what a test still needs on each changed line, as `file` says it:
-a line no test ran, and a line a test ran without all of it, with the branch
-outcomes, conditions and functions no test reached there:
+- a line, statement, function or branch outcome is on the change when the line
+  it starts on is changed;
+- a decision, and each of its MC/DC conditions, is on the change when any line
+  of its condition is: a changed `|| sum < 40` on the second line of a
+  two-line `if` puts the whole decision on the change.
 
 ```
-What a test still needs on the changed lines:
-  src/cart.js:13  partly run   if (express || sum < 40) {
-      decision never true
-  src/cart.js:14  not run      return express ? 16 : 5;
+Coverage check for run_871176d342b5d5fb, on the lines changed since origin/main (503624d6c81f against the merge base eac64f6d274d)
+  lines          0.00%  0/2  (floor 100%)
+  branches       0.00%  0/2  (floor 100%)
+
+FAIL: 2 floor(s) not met.
+  (changed lines): lines 0.00%  0/2 below 100%
+  (changed lines): branches 0.00%  0/2 below 100%
+What each changed line needs: supercov runs run_871176d342b5d5fb gaps --diff origin/main
 ```
 
-A line no test ran is listed alone: what is inside it follows from running it.
-Each shows the changed line as the checkout has it. `--json` gives the same as
-`needs`: each with `file`, `line`, `state` (`missing` or `part`), `source` and
-the `needs` sentences. A line whose only
-gap is one Supercov cannot measure needs no test, so is not listed.
+Comments, blank lines and declarations fall out because the language adapter
+already decided they are not executable, not because `--diff` guesses at
+syntax. A change with nothing a floor measures in it passes and says so, rather
+than claiming 100% for a change of comments. A metric the change has nothing of
+passes too, said beside it. A floor still fails with exit `2` where the run
+left an obligation on a changed line unmeasured: no exact answer exists there.
+So does a floor over a metric the whole run never records. A changed file that
+looks like product source but is absent from the run is named separately,
+because treating it as zero uncovered lines would report success for code
+nothing ran. `--json` gives the counts as `view`, and `diff` with `base`,
+`mergeBase`, `commit` (absent for a working tree) and `unmeasuredFiles`.
+
+A run whose suite failed still shows the change's coverage, but `check --diff`
+exits 2, as `check` does: a gate over a failed suite cannot pass. A run whose
+source has changed since is refused, because its lines no longer map onto the
+checkout.
+
+`gaps --diff` and `file --diff` list what a test still needs on each changed
+line, as `file` says it: a line no test ran, and a line a test ran without all
+of it, with the branch outcomes, conditions and functions no test reached
+there. `gaps --diff` pages over the changed files with a gap; `--json` gives
+each as `file` gives one, under `gaps`, with the same `diff`. `supercov runs
+gaps --format jsonl --diff <base>` writes the same, one line per gap. `file --group
+decision` lists a file's decisions whole, so it takes no `--diff`.
 
 `--kind`, `--runner`, `--tag`, `--title` and `--test-file` ask whether some of
-the tests reach the change: the E2E tests, or the tests of one file. The needs
-are read under the same filter.
+the tests reach the change: the E2E tests, or the tests of one file.
 
-`--annotate github` prints workflow-command annotations on stdout, combining
-adjacent misses into one range and capping the total (`--max-annotations`). It
-needs no token and posts no comment.
+`check --diff --annotate github` prints workflow-command annotations on
+stdout, after the answer, combining adjacent uncovered lines into one range and
+capping the total (`--max-annotations`). It needs no token and posts no comment.
+
+A run that measured only some of the project's tests (a command naming test
+files or a directory, such as `node --test test/cart.test.js` where the
+project's own command is `npm test`) is said under the answer of every
+`check`: the floors apply to what those tests cover, not to the whole suite.
+`--json` gives it as `partial`, with the run's command, the project's and the
+paths the run named.
 
 ## Comment on a pull request
 
@@ -816,7 +839,7 @@ and everything else stays on the runner.
 The comment says how many changed lines need a test, then lists each as a
 checklist item linked to the line at the commit: a line no test ran, or a line
 a test ran without all of it, with what is left there in the words of
-[`patch`](#check-the-lines-a-change-touches) (a branch never taken, a
+[`gaps --diff`](#check-the-lines-a-change-touches) (a branch never taken, a
 condition that never decided). Under them is the run's line, branch and MC/DC
 coverage. The diff marks the same lines: "Not covered" for lines no test ran,
 "Partly tested" with what is left. A later push rewrites the same comment. The job summary holds the same
@@ -955,7 +978,7 @@ These formats carry coverage only: none has a place for a mutant, so a run's
 mutants are in `mutants --format stryker` and `--format pit` instead, and in
 the `html` page.
 
-All are written from the same view `check` and `patch` read, so a viewer,
+All are written from the same view `check` reads, so a viewer,
 hosted service or CI integration sees the totals Supercov enforced. `--kind`,
 `--runner`, `--tag`, `--title` and `--test-file` write the coverage of only
 those tests, from the same run:

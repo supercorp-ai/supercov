@@ -21,6 +21,7 @@ macro_rules! eprintln {
 pub mod agent_json;
 pub mod ant_build;
 pub mod assertion_coverage;
+pub mod change_diff;
 pub mod child_signal_guard;
 pub mod contained;
 pub mod coverage_analysis;
@@ -78,7 +79,6 @@ pub mod orchestration;
 pub mod outside_evidence;
 pub mod owned_evidence;
 pub mod owned_server;
-pub mod patch_view;
 pub mod probe_v2;
 pub mod process_supervision;
 pub mod progress;

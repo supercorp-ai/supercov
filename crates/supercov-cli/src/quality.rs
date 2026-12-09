@@ -3384,7 +3384,7 @@ fn run_patch(
             skipped.push(json!({ "path": change.path, "reason": "not a source file" }));
             continue;
         }
-        // The same scope as an assessment, so a reviewer reading `runs patch`
+        // The same scope as an assessment, so a reviewer reading `runs check --diff`
         // and `quality patch` together sees one set of files. A change outside
         // it is reported rather than dropped. The scope was decided for
         // these very paths, so each has an entry.

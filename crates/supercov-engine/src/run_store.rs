@@ -1511,6 +1511,31 @@ pub fn run_view_from_report(run: &StoredRun, report: &CoverageReport) -> crate::
     )
 }
 
+/// The run's view as `run_view_from_report` builds it, kept to the
+/// obligations `holds` says are on some lines (`CoverageView::on_lines`):
+/// what `check --diff` judges. Never kept beside the run: it is of one
+/// change.
+pub fn run_view_on_lines(
+    run: &StoredRun,
+    report: &CoverageReport,
+    holds: impl Fn(&str, usize, Option<&str>) -> bool,
+) -> crate::run_view::RunView {
+    let passed = run.metadata.test_exit_code == Some(0);
+    let view = if passed {
+        &report.view
+    } else {
+        &report.filters.passed
+    };
+    crate::run_view::build(
+        &run.id,
+        &run.metadata.started_at,
+        &view.on_lines(holds),
+        passed,
+        false,
+        Vec::new(),
+    )
+}
+
 /// Keep `view`, of the run's evidence with this digest and length, beside the
 /// run. Disposable, like its index: a view that cannot be written is built
 /// from the evidence when it is read.

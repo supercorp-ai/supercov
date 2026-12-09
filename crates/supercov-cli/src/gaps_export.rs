@@ -2,13 +2,16 @@
 //! left uncovered, one JSON object per line, file by file. `gaps` and `file`
 //! answer a page at a time, which suits a reader and not a tool that wants
 //! them all: one user paged through a 64 KB reply limit for forty minutes to
-//! collect the uncovered MC/DC conditions of one run.
+//! collect the uncovered MC/DC conditions of one run. With `--diff <base>`,
+//! only those on the lines a change added or modified.
 
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 use serde::Serialize;
-use serde_json::Value;
-use supercov_engine::coverage_query::{CoverageFileDetailData, CoverageFileObligation};
+use supercov_engine::{
+    coverage_query::{CoverageFileDetailData, CoverageFileObligation},
+    indexed_query::IndexedQueryData,
+};
 
 /// Options of `gaps` that `file` shares, passed on to each file.
 const SHARED: &[&str] = &[
@@ -71,15 +74,13 @@ pub fn command(arguments: &[String]) -> ExitCode {
     // The query's data itself, not its reply: a reply stops at 64 KB, and the
     // export exists for the runs whose gaps do not fit in one. Read through
     // the reply, it refused exactly those.
-    let query = |arguments: Vec<String>| -> Result<Value, String> {
+    let query = |arguments: Vec<String>| {
         let (request, _) =
             super::public_query::coverage_request(run.clone(), "gaps", &arguments, true)
                 .map_err(|error| error.error.message.clone())?;
-        let (output, _) = super::execute_coverage_query(&root, &request, None)
-            .map_err(|failure| failure.error.message.clone())?;
-        Ok(serde_json::json!({
-            "data": serde_json::to_value(&output.data).expect("plain data serializes")
-        }))
+        super::execute_coverage_query(&root, &request, None)
+            .map(|(output, _)| output.data)
+            .map_err(|failure| failure.error.message.clone())
     };
     // Past `<run> gaps`, as dispatch sends them.
     let mut gaps_arguments = passed[2..].to_vec();
@@ -91,20 +92,32 @@ pub fn command(arguments: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let files = gaps["data"]["gaps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|gap| gap["file"].as_str().map(str::to_owned))
-        .collect::<Vec<_>>();
-    // Every file from one reading of the run. A query per file checked the
-    // checkout and opened the index again each time: 129 s for 17,000 rows
-    // of a 1,100-test run.
-    let details = match file_details(&root, &run, &files, &shared) {
-        Ok(details) => details,
-        Err(error) => {
-            eprintln!("[supercov] {error}");
-            return ExitCode::from(2);
+    let (files, details) = match gaps {
+        // A change's gaps hold each file's detail on its changed lines.
+        IndexedQueryData::ChangedGaps(data) => (
+            data.gaps
+                .iter()
+                .map(|gap| gap.file.clone())
+                .collect::<Vec<_>>(),
+            data.gaps,
+        ),
+        other => {
+            let files = serde_json::to_value(&other).expect("plain data serializes")["gaps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|gap| gap["file"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            // Every file from one reading of the run. A query per file
+            // checked the checkout and opened the index again each time:
+            // 129 s for 17,000 rows of a 1,100-test run.
+            match file_details(&root, &run, &files, &shared) {
+                Ok(details) => (files, details),
+                Err(error) => {
+                    eprintln!("[supercov] {error}");
+                    return ExitCode::from(2);
+                }
+            }
         }
     };
     let mut lines = String::new();
@@ -159,7 +172,7 @@ fn printed(out: &mut dyn Write, lines: &str) -> ExitCode {
 
 /// Each file's detail as `runs <id> file <path> --json` gives its data, for
 /// every file, from the run read once.
-pub(crate) fn file_details(
+fn file_details(
     root: &std::path::Path,
     run: &str,
     files: &[String],
@@ -199,6 +212,7 @@ pub(crate) fn file_details(
                     runner: request.runner.as_deref(),
                     selector: file,
                     metric: request.metric,
+                    diff: None,
                     offset: 0,
                     limit: usize::MAX,
                 },

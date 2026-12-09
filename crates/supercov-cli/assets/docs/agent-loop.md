@@ -44,6 +44,10 @@ npx supercov -- npm test
 npx supercov diff <previous-run-id> latest
 ```
 
+On a branch, `gaps --diff origin/main` and `file --diff origin/main <path>`
+list only what is left on the lines the branch changed, and
+`check --diff origin/main --min-lines 100` says whether every one is covered.
+
 Everything after `--` is your project's test command. Use your actual command
 and file paths in place of the examples. For example,
 Rust projects can use `cargo test`, Python projects `pytest`, and Ruby projects

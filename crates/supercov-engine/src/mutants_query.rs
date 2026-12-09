@@ -38,13 +38,6 @@ pub struct MutantsOptions {
     /// `--stryker`: StrykerJS's results to join, read by the caller.
     #[serde(skip)]
     pub stryker: Option<StrykerReports>,
-    /// `--diff <base>`: the ref the caller reads the change against.
-    #[serde(default)]
-    pub diff_base: Option<String>,
-    /// `--diff`: only the mutants on lines a change added or modified,
-    /// worked out by the caller from git.
-    #[serde(skip)]
-    pub diff: Option<MutantDiff>,
     /// `--fail-on`: the statuses no mutant asked about may have, for a gate.
     #[serde(default)]
     pub fail_on: Vec<MutantStatus>,
@@ -61,35 +54,6 @@ pub struct MutantsOptions {
 pub struct FailOn {
     pub statuses: Vec<MutantStatus>,
     pub mutants: usize,
-}
-
-/// The lines a change added or modified, by file, as `--diff <base>` reads
-/// them from git, and what they were read against.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MutantDiff {
-    /// The ref asked for (`origin/main`).
-    pub base: String,
-    /// Where the change left it.
-    pub merge_base: String,
-    /// The commit the run measured, compared with the merge base; `None`
-    /// where the working tree was, as for a run with uncommitted changes.
-    pub commit: Option<String>,
-    /// Added and modified lines, 1-based, by file as the run names it.
-    pub changed: BTreeMap<String, std::collections::BTreeSet<u32>>,
-    /// Files the change added whole that git does not track yet: every line.
-    pub untracked: std::collections::BTreeSet<String>,
-}
-
-impl MutantDiff {
-    /// Whether a mutant spanning lines `start..=end` of `file` is on a line
-    /// the change added or modified.
-    pub fn touches(&self, file: &str, start: u32, end: u32) -> bool {
-        self.untracked.contains(file)
-            || self
-                .changed
-                .get(file)
-                .is_some_and(|lines| lines.range(start..=end).next().is_some())
-    }
 }
 
 /// What `--diff` read, in the reply.
@@ -724,6 +688,8 @@ pub struct CoverageMutantsQueryOptions<'a> {
     pub file: Option<&'a str>,
     pub line: Option<usize>,
     pub options: &'a MutantsOptions,
+    /// `--diff`: only the mutants on lines a change added or modified.
+    pub diff: Option<&'a crate::change_diff::ChangeDiff>,
     pub offset: usize,
     pub limit: usize,
 }
@@ -800,7 +766,7 @@ pub fn coverage_mutants_query(
             asked.push(mutant);
         }
     }
-    let diff = options.options.diff.as_ref();
+    let diff = options.diff;
     let mut diff_summary = None;
     if let Some(diff) = diff {
         asked.retain(|mutant| diff.touches(&mutant.file, mutant.start.0, mutant.end.0));
@@ -1262,13 +1228,13 @@ mod tests {
     /// all added.
     #[test]
     fn a_mutant_is_on_a_change_where_its_span_meets_a_changed_line() {
-        let diff = MutantDiff {
+        let diff = crate::change_diff::ChangeDiff {
             changed: BTreeMap::from([(
                 "src/a.ts".to_owned(),
                 std::collections::BTreeSet::from([5, 9]),
             )]),
             untracked: std::collections::BTreeSet::from(["src/new.ts".to_owned()]),
-            ..MutantDiff::default()
+            ..crate::change_diff::ChangeDiff::default()
         };
         for (start, end, touches) in [
             (5, 5, true),
@@ -1761,6 +1727,15 @@ mod tests {
         file: Option<&str>,
         options: &MutantsOptions,
     ) -> Result<(CoverageMutantsData, AgentPagination), QueryError> {
+        query_on(index, file, options, None)
+    }
+
+    fn query_on(
+        index: &CoverageIndex<'_>,
+        file: Option<&str>,
+        options: &MutantsOptions,
+        diff: Option<&crate::change_diff::ChangeDiff>,
+    ) -> Result<(CoverageMutantsData, AgentPagination), QueryError> {
         coverage_mutants_query(
             index,
             CoverageMutantsQueryOptions {
@@ -1768,6 +1743,7 @@ mod tests {
                 file,
                 line: None,
                 options,
+                diff,
                 offset: 0,
                 limit: 50,
             },
@@ -1784,6 +1760,7 @@ mod tests {
                     file: None,
                     line: None,
                     options: &MutantsOptions::default(),
+                    diff: None,
                     offset: 0,
                     limit: 0,
                 },
@@ -1925,20 +1902,20 @@ mod tests {
     #[test]
     fn a_change_s_mutants_are_counted_by_the_lines_they_are_on() {
         with_index(Some(listed()), |index| {
+            let diff = crate::change_diff::ChangeDiff {
+                base: "origin/main".into(),
+                merge_base: "abc".into(),
+                commit: None,
+                changed: BTreeMap::from([(
+                    "app/route.ts".to_owned(),
+                    std::collections::BTreeSet::from([1, 2, 3, 10]),
+                )]),
+                untracked: std::collections::BTreeSet::from([
+                    "app/router.ts".to_owned(),
+                    "app/new.ts".to_owned(),
+                ]),
+            };
             let options = MutantsOptions {
-                diff: Some(MutantDiff {
-                    base: "origin/main".into(),
-                    merge_base: "abc".into(),
-                    commit: None,
-                    changed: BTreeMap::from([(
-                        "app/route.ts".to_owned(),
-                        std::collections::BTreeSet::from([1, 2, 3, 10]),
-                    )]),
-                    untracked: std::collections::BTreeSet::from([
-                        "app/router.ts".to_owned(),
-                        "app/new.ts".to_owned(),
-                    ]),
-                }),
                 // StrykerJS's mutant on line 20 is off the change.
                 stryker: Some(StrykerReports {
                     mutants: vec![
@@ -1949,7 +1926,7 @@ mod tests {
                 }),
                 ..MutantsOptions::default()
             };
-            let (data, pagination) = query(index, None, &options).unwrap();
+            let (data, pagination) = query_on(index, None, &options, Some(&diff)).unwrap();
             assert_eq!(
                 data.mutants
                     .iter()
@@ -1998,11 +1975,11 @@ mod tests {
     fn a_change_no_mutant_is_on_lists_none() {
         with_index(Some(listed()), |index| {
             let options = MutantsOptions {
-                diff: Some(MutantDiff::default()),
                 strong: Some(BTreeMap::new()),
                 ..MutantsOptions::default()
             };
-            let (data, _) = query(index, None, &options).unwrap();
+            let diff = crate::change_diff::ChangeDiff::default();
+            let (data, _) = query_on(index, None, &options, Some(&diff)).unwrap();
             assert!(data.mutants.is_empty());
             assert!(data.files.is_empty());
             assert_eq!(data.summary.mutation_score, None);

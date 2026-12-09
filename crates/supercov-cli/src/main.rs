@@ -91,6 +91,10 @@ Inspect a run with small, paginated answers:
   supercov runs latest gaps            files with unresolved obligations
   supercov runs latest gaps --kind e2e E2E gaps by origin
   supercov runs latest file <path>     gap lines in one file
+  supercov runs latest gaps --diff main
+                                       only gaps on lines changed since main
+  supercov runs latest check --diff main --min-lines 100
+                                       gate a pull request's changed lines
   supercov runs <id> --help            every run query
   supercov runs <run-id> [resource]    query one immutable run
 
@@ -1279,7 +1283,19 @@ fn public_run_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-const CHECK_USAGE: &str = "supercov runs <run-id> check [--min-lines <pct>] [--min-statements <pct>]\n                           [--min-functions <pct>] [--min-branches <pct>] [--min-mcdc <pct>]\n                           [--per-file] [--json]\n                           [--kind <kind>] [--runner <runner>] [--tag <tag>] [--title <text>] [--test-file <path>]\n";
+const CHECK_USAGE: &str = "supercov runs <run-id> check [--min-lines <pct>] [--min-statements <pct>]
+                           [--min-functions <pct>] [--min-branches <pct>] [--min-mcdc <pct>]
+                           [--per-file] [--json]
+                           [--diff <base> [--annotate github] [--max-annotations <n>]]
+                           [--kind <kind>] [--runner <runner>] [--tag <tag>] [--title <text>] [--test-file <path>]
+
+  --diff <base>         judge only what is on the lines the change added or modified since it
+                        left <base> (a git ref, such as origin/main): the run's commit against
+                        the merge base, or the working tree where the run had uncommitted
+                        changes. A kind with nothing on those lines has no floor to meet there.
+  --annotate github     with --diff, a workflow annotation for each range of changed lines no
+                        test ran (at most --max-annotations, 50 by default)
+";
 
 /// Gate a recorded run against percentage floors, without running tests again.
 ///
@@ -1291,6 +1307,9 @@ fn coverage_check_command(arguments: &[String]) -> ExitCode {
     let mut floors: Vec<supercov_engine::run_view::Floor> = Vec::new();
     let mut per_file = false;
     let mut json = false;
+    let mut diff_base: Option<String> = None;
+    let mut annotate = false;
+    let mut max_annotations = 50_usize;
     let mut filter = supercov_engine::coverage_report::TestFilter::default();
     let mut selector: Option<&str> = None;
     let mut index = 0;
@@ -1312,6 +1331,28 @@ fn coverage_check_command(arguments: &[String]) -> ExitCode {
             "--help" | "-h" => {
                 print!("{CHECK_USAGE}");
                 return ExitCode::SUCCESS;
+            }
+            "--diff" | "--annotate" | "--max-annotations" => {
+                let Some(value) = rest.get(index).filter(|value| !value.is_empty()) else {
+                    eprintln!("[supercov] {argument} needs a value\n{CHECK_USAGE}");
+                    return ExitCode::from(2);
+                };
+                index += 1;
+                match argument {
+                    "--diff" => diff_base = Some(value.clone()),
+                    "--annotate" if value != "github" => {
+                        eprintln!("[supercov] --annotate only supports github");
+                        return ExitCode::from(2);
+                    }
+                    "--annotate" => annotate = true,
+                    _ => match value.parse::<usize>() {
+                        Ok(parsed) => max_annotations = parsed,
+                        Err(_) => {
+                            eprintln!("[supercov] --max-annotations needs a whole number");
+                            return ExitCode::from(2);
+                        }
+                    },
+                }
             }
             flag if flag.starts_with("--min-") => {
                 let Some(metric) = supercov_engine::run_view::Metric::parse(&flag[6..]) else {
@@ -1344,11 +1385,25 @@ fn coverage_check_command(arguments: &[String]) -> ExitCode {
             }
         }
     }
+    if annotate && diff_base.is_none() {
+        eprintln!(
+            "[supercov] --annotate github marks changed lines: give --diff <base>\n{CHECK_USAGE}"
+        );
+        return ExitCode::from(2);
+    }
 
     let result = (|| -> Result<supercov_engine::run_view::Outcome, String> {
         let root = std::env::current_dir().map_err(|error| error.to_string())?;
-        let (run, view) =
-            load_run_and_view(&root, selector, (!filter.is_empty()).then_some(&filter))?;
+        let filter = (!filter.is_empty()).then_some(&filter);
+        let (run, whole) = load_run_and_view(&root, selector, filter)?;
+        let diff = diff_base
+            .as_deref()
+            .map(|base| change_diff(&root, base, &run))
+            .transpose()?;
+        let view = match &diff {
+            Some(diff) => run_view_of(&root, &run, filter, Some(diff))?,
+            None => whole.clone(),
+        };
         // A floor on a kind the run left out (`--metric`) has nothing to judge:
         // it is not met and not missed, and the gate says so.
         let set =
@@ -1375,23 +1430,47 @@ fn coverage_check_command(arguments: &[String]) -> ExitCode {
                 })
             })
             .collect::<Vec<_>>();
-        let outcome = if left_out.is_empty() {
-            supercov_engine::run_view::check(&view, &floors, per_file)
-        } else {
+        let outcome = if !left_out.is_empty() {
             supercov_engine::run_view::Outcome::Error { reasons: left_out }
+        } else if diff.is_some() {
+            supercov_engine::run_view::check_changed(&view, &whole, &floors, per_file)
+        } else {
+            supercov_engine::run_view::check(&view, &floors, per_file)
         };
+        let changed = diff.as_ref().map(|diff| ChangedScope {
+            read: diff.read(),
+            unmeasured_files: supercov_engine::change_diff::unmeasured_files(&whole, diff),
+        });
+        let partial = partial_run(&root, &run);
         if json {
             print!(
                 "{}",
                 agent_json::success(
                     "coverage.check",
-                    &serde_json::json!({"view": view, "outcome": outcome}),
+                    &serde_json::json!({
+                        "view": view,
+                        "outcome": outcome,
+                        "diff": changed,
+                        "partial": partial,
+                    }),
                     None,
                 )
                 .map_err(|error| format!("response exceeds {} bytes", error.max_bytes))?
             );
         } else {
-            print!("{}", render_check(&view, &floors, &outcome));
+            print!(
+                "{}",
+                render_check(&view, &floors, &outcome, changed.as_ref(), partial.as_ref())
+            );
+        }
+        if annotate {
+            // A workflow reads a file's name from the top of the repository.
+            let prefix = repository_prefix(&root)?.unwrap_or_default();
+            for annotation in
+                supercov_engine::change_diff::annotations(&view, max_annotations, &prefix)
+            {
+                println!("{annotation}");
+            }
         }
         Ok(outcome)
     })();
@@ -1402,6 +1481,105 @@ fn coverage_check_command(arguments: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// What `check --diff` judged: the change, and the files it touched that
+/// look like this project's source and that the run never measured.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangedScope {
+    #[serde(flatten)]
+    read: supercov_engine::change_diff::DiffRead,
+    unmeasured_files: Vec<String>,
+}
+
+/// A run whose command named some of the project's files or directories:
+/// a run of those tests (`npx vitest run src/a.test.ts`), which a gate on
+/// it judges alone. What the run records and what is in the checkout, never
+/// a guess at what another command would run: a command naming no path, or
+/// only those the project's own test command (`supercov test`'s) names, is
+/// taken as the whole suite.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialRun {
+    command: Vec<String>,
+    /// `supercov test`'s command, where the project's files name one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_command: Option<Vec<String>>,
+    /// The paths in the checkout the run's command names.
+    named_paths: Vec<String>,
+    /// The test files the run measured tests in.
+    test_files: usize,
+}
+
+/// The paths the run's command names beyond the project's test command's;
+/// `None` where it names none. A merged run, of several commands, is not
+/// read.
+fn partial_run(root: &Path, run: &StoredRun) -> Option<PartialRun> {
+    if run.metadata.merged == Some(true) {
+        return None;
+    }
+    let command = &run.metadata.command;
+    let project = supercov_engine::test_command_discovery::discover(root)
+        .ok()
+        .map(|found| found.command);
+    let named_paths = command
+        .iter()
+        .skip(1)
+        .filter(|word| {
+            !word.starts_with('-')
+                && !project
+                    .as_ref()
+                    .is_some_and(|project| project.contains(word))
+                && root.join(word).exists()
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if named_paths.is_empty() {
+        return None;
+    }
+    let test_files = open_query_index_for(run, None)
+        .ok()
+        .and_then(|container| {
+            let index = CoverageIndex::new(&container).ok()?;
+            index
+                .test_summaries(supercov_engine::coverage_index::CoverageViewId::All)
+                .ok()
+        })
+        .map_or(0, |tests| {
+            tests
+                .into_iter()
+                .filter_map(|test| test.file)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        });
+    Some(PartialRun {
+        command: command.clone(),
+        project_command: project,
+        named_paths,
+        test_files,
+    })
+}
+
+/// What `partial_run` found, as a reader is told it.
+fn render_partial(partial: &PartialRun) -> String {
+    let project = partial
+        .project_command
+        .as_ref()
+        .map_or_else(String::new, |project| {
+            format!(" The project's test command is `{}`.", project.join(" "))
+        });
+    format!(
+        "\nNote: this run measured {} test {} with `{}`, which names {}. The floors apply to what those tests cover, not to the project's whole suite.{project}\n",
+        partial.test_files,
+        if partial.test_files == 1 {
+            "file"
+        } else {
+            "files"
+        },
+        partial.command.join(" "),
+        partial.named_paths.join(", "),
+    )
 }
 
 fn render_percentage(covered: usize, eligible: usize) -> String {
@@ -1421,27 +1599,66 @@ fn render_check(
     view: &supercov_engine::run_view::RunView,
     floors: &[supercov_engine::run_view::Floor],
     outcome: &supercov_engine::run_view::Outcome,
+    changed: Option<&ChangedScope>,
+    partial: Option<&PartialRun>,
 ) -> String {
     use supercov_engine::run_view::Outcome;
-    let mut out = format!("Coverage check for {}\n", view.run);
+    let mut out = match changed {
+        Some(changed) => format!(
+            "Coverage check for {}, on the lines changed since {} ({})\n",
+            view.run,
+            changed.read.base,
+            match &changed.read.commit {
+                Some(commit) => format!(
+                    "{} against the merge base {}",
+                    short_commit(commit),
+                    short_commit(&changed.read.merge_base)
+                ),
+                None => format!(
+                    "the working tree against the merge base {}",
+                    short_commit(&changed.read.merge_base)
+                ),
+            }
+        ),
+        None => format!("Coverage check for {}\n", view.run),
+    };
     for floor in floors {
         let metric = view.metric(floor.metric);
         out.push_str(&format!(
-            "  {:<11} {:>8}  {}/{}  (floor {})\n",
+            "  {:<11} {:>8}  {}/{}  (floor {}){}\n",
             metric.metric.name(),
             render_percentage(metric.covered, metric.eligible),
             metric.covered,
             metric.eligible,
             render_floor(floor.ppm),
+            if changed.is_some() && metric.eligible == 0 {
+                "  nothing of this kind changed"
+            } else {
+                ""
+            },
         ));
     }
+    let nothing_changed = changed.is_some()
+        && floors
+            .iter()
+            .all(|floor| view.metric(floor.metric).eligible == 0);
     match outcome {
+        Outcome::Pass if nothing_changed => {
+            out.push_str("\nPASS: nothing these floors measure changed, so none of them applies.\n")
+        }
+        Outcome::Pass if changed.is_some() => {
+            out.push_str("\nPASS: every floor is met on the changed lines.\n")
+        }
         Outcome::Pass => out.push_str("\nPASS: every floor is met.\n"),
         Outcome::Fail { violations } => {
             out.push_str(&format!("\nFAIL: {} floor(s) not met.\n", violations.len()));
             // A failed check has a floor it did not meet.
             violations.iter().for_each(|violation| {
-                let scope = violation.file.as_deref().unwrap_or("(whole run)");
+                let scope = violation.file.as_deref().unwrap_or(if changed.is_some() {
+                    "(changed lines)"
+                } else {
+                    "(whole run)"
+                });
                 out.push_str(&format!(
                     "  {scope}: {} {}  {}/{} below {}\n",
                     violation.metric.name(),
@@ -1469,6 +1686,14 @@ fn render_check(
                     ));
                 }
             });
+            if let Some(changed) = changed {
+                out.push_str(&format!(
+                    "What each changed line needs: {} runs {} gaps --diff {}\n",
+                    launcher_command(),
+                    view.run,
+                    changed.read.base
+                ));
+            }
         }
         Outcome::Error { reasons } => {
             out.push_str("\nERROR: this run cannot answer the question asked.\n");
@@ -1478,14 +1703,27 @@ fn render_check(
                 .for_each(|reason| out.push_str(&format!("  {reason}\n")));
         }
     }
+    if let Some(changed) = changed.filter(|changed| !changed.unmeasured_files.is_empty()) {
+        out.push_str("Changed, and not measured by this run:\n");
+        changed
+            .unmeasured_files
+            .iter()
+            .for_each(|file| out.push_str(&format!("  {file}\n")));
+    }
+    if let Some(partial) = partial {
+        out.push_str(&render_partial(partial));
+    }
     out.push_str(&uncounted_note(view));
     out
 }
 
-const PATCH_USAGE: &str = "supercov runs <run-id> patch --base <ref> [--min-lines <pct>]\n                           [--annotate github] [--max-annotations <n>] [--json]\n                           [--kind <kind>] [--runner <runner>] [--tag <tag>] [--title <text>] [--test-file <path>]\n";
+/// A commit as a reader is shown it: its first twelve characters.
+fn short_commit(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
+}
 
-/// The options that pick some of a run's tests, as `check`, `patch` and
-/// `report` read them. `Some` when `argument` is one of them: whether its
+/// The options that pick some of a run's tests, as `check` and `report`
+/// read them. `Some` when `argument` is one of them: whether its
 /// value was there, after taking it.
 pub(crate) fn test_filter_option(
     argument: &str,
@@ -1572,87 +1810,16 @@ fn repository_prefix(root: &Path) -> Result<Option<String>, String> {
         .map(|rest| format!("{rest}/")))
 }
 
-/// Changed lines between the merge base with `base` and the working tree.
-///
-/// The merge base is the point the branch diverged, not the previous commit.
-/// Comparing against the tip of a target branch that has moved on would report
-/// other people's lines as this change's obligation.
-fn changed_lines_against(
-    root: &Path,
-    base: &str,
-    measured: &supercov_engine::run_view::RunView,
-) -> Result<supercov_engine::patch_view::ChangedLines, String> {
-    let merge_base = git_output(root, &["merge-base", base, "HEAD"])
-        .map_err(|error| format!(
-            "{error}\nCould not find where this branch left {base}. A shallow checkout has no merge base: fetch with enough history (actions/checkout uses fetch-depth: 0), and make sure {base} exists locally."
-        ))?
-        .trim()
-        .to_owned();
-    // Names as they are: git quotes one that is not ASCII, and the quoted
-    // name matched no file the run measured.
-    let diff = git_output(
-        root,
-        &[
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--unified=0",
-            "--no-color",
-            "--find-renames",
-            &merge_base,
-            "--",
-        ],
-    )?;
-    let prefix = repository_prefix(root)?;
-    let relocate = |path: String| -> Option<String> {
-        match prefix.as_ref() {
-            Some(prefix) => path.strip_prefix(prefix).map(str::to_owned),
-            None => Some(path),
-        }
-    };
-    let mut changed = supercov_engine::patch_view::changed_lines(&diff)
-        .into_iter()
-        .filter_map(|(path, lines)| relocate(path).map(|path| (path, lines)))
-        .collect::<supercov_engine::patch_view::ChangedLines>();
-    // An untracked file is entirely new, so every line the adapter measured in
-    // it is a changed line. Reading the adapter's own set keeps this consistent
-    // with the rest of the denominator.
-    // `--full-name`: from a directory below the top, git lists these from where
-    // it stands, and the diff above from the top.
-    for path in git_output(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--others",
-            "--exclude-standard",
-            "--full-name",
-        ],
-    )?
-    .split('\0')
-    {
-        let Some(path) = relocate(path.to_owned()) else {
-            continue;
-        };
-        if let Some(file) = measured.file(&path) {
-            changed
-                .entry(path)
-                .or_default()
-                .extend(file.measured_lines.iter().copied());
-        }
-    }
-    Ok(changed)
-}
-
-/// `mutants --diff <base>`: the lines the change the run measured added or
-/// modified since it left `base`. The run's recorded commit is compared
-/// with the merge base where the run was measured on a clean checkout;
-/// otherwise the working tree is, with untracked files as added whole.
-pub(crate) fn mutant_diff(
+/// `--diff <base>`, for every query that takes it: the lines the change the
+/// run measured added or modified since it left `base`. The run's recorded
+/// commit is compared with the merge base where the run was measured on a
+/// clean checkout; otherwise the working tree is, with untracked files as
+/// added whole.
+pub(crate) fn change_diff(
     root: &Path,
     base: &str,
     run: &StoredRun,
-) -> Result<supercov_engine::mutants_query::MutantDiff, String> {
+) -> Result<supercov_engine::change_diff::ChangeDiff, String> {
     git_output(root, &["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")])
         .map_err(|error| {
             if error.starts_with("could not run git") {
@@ -1702,7 +1869,7 @@ pub(crate) fn mutant_diff(
             None => Some(path),
         }
     };
-    let changed = supercov_engine::patch_view::changed_lines(&diff)
+    let changed = supercov_engine::change_diff::changed_lines(&diff)
         .into_iter()
         .filter_map(|(path, lines)| {
             let lines = lines
@@ -1730,193 +1897,13 @@ pub(crate) fn mutant_diff(
             untracked.extend(relocate(path.to_owned()));
         }
     }
-    Ok(supercov_engine::mutants_query::MutantDiff {
+    Ok(supercov_engine::change_diff::ChangeDiff {
         base: base.to_owned(),
         merge_base,
         commit,
         changed,
         untracked,
     })
-}
-
-/// Report coverage of the lines a change touches.
-fn coverage_patch_command(arguments: &[String]) -> ExitCode {
-    let mut base: Option<String> = None;
-    let mut floor: Option<u64> = None;
-    let mut annotate = false;
-    let mut max_annotations = 50_usize;
-    let mut json = false;
-    let mut filter = supercov_engine::coverage_report::TestFilter::default();
-    // The filter as given, for the files' detail to read under it too.
-    let mut filter_arguments = Vec::new();
-    let mut selector: Option<&str> = None;
-    // Dispatch put the word first or second, so there is a first argument.
-    if arguments[0] != "patch" {
-        selector = Some(arguments[0].as_str());
-    }
-    let rest = &arguments[1..];
-    let mut index = 0;
-    while index < rest.len() {
-        let argument = rest[index].as_str();
-        index += 1;
-        match argument {
-            "patch" => continue,
-            "--json" => json = true,
-            "--help" | "-h" => {
-                print!("{PATCH_USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            "--base" | "--min-lines" | "--annotate" | "--max-annotations" => {
-                let Some(value) = rest.get(index) else {
-                    eprintln!("[supercov] {argument} needs a value\n{PATCH_USAGE}");
-                    return ExitCode::from(2);
-                };
-                index += 1;
-                match argument {
-                    "--base" => base = Some(value.clone()),
-                    "--min-lines" => match supercov_engine::run_view::parse_percentage(value) {
-                        Ok(ppm) => floor = Some(ppm),
-                        Err(error) => {
-                            eprintln!("[supercov] --min-lines: {error}");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    "--annotate" => {
-                        if value != "github" {
-                            eprintln!("[supercov] --annotate only supports github");
-                            return ExitCode::from(2);
-                        }
-                        annotate = true;
-                    }
-                    _ => match value.parse::<usize>() {
-                        Ok(parsed) => max_annotations = parsed,
-                        Err(_) => {
-                            eprintln!("[supercov] --max-annotations needs a whole number");
-                            return ExitCode::from(2);
-                        }
-                    },
-                }
-            }
-            other => {
-                let at = index - 1;
-                if let Some(taken) = test_filter_option(other, rest, &mut index, &mut filter) {
-                    if let Err(error) = taken {
-                        eprintln!("[supercov] {error}\n{PATCH_USAGE}");
-                        return ExitCode::from(2);
-                    }
-                    filter_arguments.extend_from_slice(&rest[at..index]);
-                    continue;
-                }
-                eprintln!("[supercov] unknown option {other}\n{PATCH_USAGE}");
-                return ExitCode::from(2);
-            }
-        }
-    }
-    let Some(base) = base else {
-        eprintln!("[supercov] patch needs --base <ref>\n{PATCH_USAGE}");
-        return ExitCode::from(2);
-    };
-
-    let result = (|| -> Result<u8, String> {
-        let root = std::env::current_dir().map_err(|error| error.to_string())?;
-        let view =
-            load_run_view_filtered(&root, selector, (!filter.is_empty()).then_some(&filter))?;
-        // Mapping a patch onto coverage recorded from different source would
-        // annotate the wrong lines, which is worse than refusing. A failed
-        // suite is different: its evidence still matches the source, so the
-        // change's coverage is reported -- as an error, never a pass.
-        let blockers = view.blockers();
-        if !blockers.is_empty() && !view.stale {
-            let reasons = blockers
-                .into_iter()
-                .map(|blocker| blocker.reason)
-                .collect::<Vec<_>>();
-            let changed = changed_lines_against(&root, &base, &view)?;
-            let patch = supercov_engine::patch_view::build(&view, &changed);
-            if json {
-                print!(
-                    "{}",
-                    agent_json::success(
-                        "coverage.patch",
-                        &serde_json::json!({
-                            "result": "error",
-                            "reasons": reasons,
-                            "base": base,
-                            "patch": patch,
-                        }),
-                        None,
-                    )
-                    .map_err(|error| format!("response exceeds {} bytes", error.max_bytes))?
-                );
-            } else {
-                eprintln!("[supercov] this run cannot pass a patch gate:");
-                // Each blocker is a reason.
-                reasons.iter().for_each(|reason| eprintln!("  {reason}"));
-                print!("{}", render_patch(&patch, &[], &base, None, false));
-            }
-            return Ok(2);
-        }
-        if !blockers.is_empty() {
-            let reasons = blockers
-                .into_iter()
-                .map(|blocker| blocker.reason)
-                .collect::<Vec<_>>();
-            if json {
-                print!(
-                    "{}",
-                    agent_json::success(
-                        "coverage.patch",
-                        &serde_json::json!({"result": "error", "reasons": reasons}),
-                        None,
-                    )
-                    .map_err(|error| format!("response exceeds {} bytes", error.max_bytes))?
-                );
-            } else {
-                eprintln!("[supercov] this run cannot map a patch:");
-                reasons.iter().for_each(|reason| eprintln!("  {reason}"));
-            }
-            return Ok(2);
-        }
-        let changed = changed_lines_against(&root, &base, &view)?;
-        let patch = supercov_engine::patch_view::build(&view, &changed);
-        let passed = floor.is_none_or(|ppm| patch.is_empty() || patch.meets(ppm));
-        let needs = changed_line_needs(&root, &view, &changed, &filter_arguments)?;
-        if json {
-            print!(
-                "{}",
-                agent_json::success(
-                    "coverage.patch",
-                    &serde_json::json!({
-                        "result": if passed { "pass" } else { "fail" },
-                        "base": base,
-                        "patch": patch,
-                        "needs": needs,
-                    }),
-                    None,
-                )
-                .map_err(|error| format!("response exceeds {} bytes", error.max_bytes))?
-            );
-        } else {
-            print!("{}", render_patch(&patch, &needs, &base, floor, passed));
-        }
-        if annotate {
-            // A workflow reads a file's name from the top of the repository.
-            let prefix = repository_prefix(&root)?.unwrap_or_default();
-            for annotation in
-                supercov_engine::patch_view::annotations(&patch, max_annotations, &prefix)
-            {
-                println!("{annotation}");
-            }
-        }
-        Ok(u8::from(!passed))
-    })();
-    match result {
-        Ok(code) => ExitCode::from(code),
-        Err(error) => {
-            eprintln!("[supercov] {error}");
-            ExitCode::from(2)
-        }
-    }
 }
 
 /// The files no floor covered because discovery could not tell whether they
@@ -1960,178 +1947,6 @@ fn uncounted_note(view: &supercov_engine::run_view::RunView) -> String {
         launcher_command(),
         view.run
     )
-}
-
-/// A changed line a test has yet to run, or run all of: what `runs <id>
-/// file` says of it, for a reader (an agent, a pull request's comment) to
-/// write the test from.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ChangedLineNeed {
-    file: String,
-    line: usize,
-    /// `missing`: no test ran it; `part`: a test ran it, not all of it.
-    state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source: Option<String>,
-    /// On a line a test ran: what no test did there, a branch never taken,
-    /// a condition that never decided. A line no test ran needs only that.
-    needs: Vec<String>,
-}
-
-/// Each changed line with something left for a test, read from the files'
-/// detail as `runs <id> file` reads it, under the same test filter. A line
-/// whose only gap is outside measurement needs no test, so is left out. The
-/// source is the changed line as the checkout has it: what a gap quotes is
-/// the expression it sits on.
-fn changed_line_needs(
-    root: &Path,
-    view: &supercov_engine::run_view::RunView,
-    changed: &supercov_engine::patch_view::ChangedLines,
-    filter_arguments: &[String],
-) -> Result<Vec<ChangedLineNeed>, String> {
-    // Every changed line of a measured file, not only those the run counts
-    // as lines: a JVM run counts statements, so a changed `if` is no line of
-    // its own, yet a branch or condition on it can still need a test.
-    let files = changed
-        .iter()
-        .filter(|(file, _)| view.file(file).is_some())
-        .collect::<Vec<_>>();
-    let names = files
-        .iter()
-        .map(|(file, _)| (*file).clone())
-        .collect::<Vec<_>>();
-    let details = gaps_export::file_details(root, &view.run, &names, filter_arguments)?;
-    Ok(files
-        .into_iter()
-        .zip(details)
-        .flat_map(|((file, lines_changed), detail)| {
-            let text = fs::read_to_string(root.join(file)).unwrap_or_default();
-            let lines = text.lines().collect::<Vec<_>>();
-            detail
-                .gap_lines
-                .into_iter()
-                .filter(|gap| lines_changed.contains(&gap.line))
-                .map(|gap| ChangedLineNeed {
-                    file: file.clone(),
-                    line: gap.line,
-                    needs: if gap.state == "missing" {
-                        Vec::new()
-                    } else {
-                        merged_needs(human_query::file_gap_needs(&gap.state, &gap.obligations))
-                    },
-                    source: lines
-                        .get(gap.line - 1)
-                        .map(|line| line.trim().to_owned())
-                        .filter(|line| !line.is_empty())
-                        .or(gap.source),
-                    state: gap.state,
-                })
-                // A line that ran, and whose only gap is outside measurement,
-                // leaves nothing for a test to do.
-                .filter(|need| need.state == "missing" || !need.needs.is_empty())
-                .collect::<Vec<_>>()
-        })
-        .collect())
-}
-
-/// A line's needs once each: what was not seen, then the tests that would
-/// show it. Two conditions of one decision usually need the same test, and
-/// a decision split in two outcomes says it was never true twice.
-fn merged_needs(needs: Vec<String>) -> Vec<String> {
-    let mut seen = Vec::new();
-    let mut tests = Vec::new();
-    for need in needs {
-        let (fact, test) = need
-            .split_once("; needs ")
-            .map_or((need.as_str(), None), |(fact, test)| (fact, Some(test)));
-        if !seen.iter().any(|each: &String| each == fact) {
-            seen.push(fact.to_owned());
-        }
-        if let Some(test) = test.map(|test| format!("needs {test}"))
-            && !tests.contains(&test)
-        {
-            tests.push(test);
-        }
-    }
-    seen.extend(tests);
-    seen
-}
-
-fn render_needs(needs: &[ChangedLineNeed]) -> String {
-    let listed = needs
-        .iter()
-        .map(|need| {
-            let state = if need.state == "missing" {
-                "not run    "
-            } else {
-                "partly run "
-            };
-            let source = need.source.as_deref().unwrap_or("(source unavailable)");
-            let below = need
-                .needs
-                .iter()
-                .map(|each| format!("      {each}\n"))
-                .collect::<String>();
-            format!("  {}:{}  {state}  {source}\n{below}", need.file, need.line)
-        })
-        .collect::<String>();
-    if listed.is_empty() {
-        return listed;
-    }
-    format!("\nWhat a test still needs on the changed lines:\n{listed}")
-}
-
-fn render_patch(
-    patch: &supercov_engine::patch_view::PatchView,
-    needs: &[ChangedLineNeed],
-    base: &str,
-    floor: Option<u64>,
-    passed: bool,
-) -> String {
-    let mut out = format!("Changed-line coverage against {base}\n");
-    if patch.is_empty() {
-        out.push_str("  No executable changes.\n");
-    } else {
-        out.push_str(&format!(
-            "  {} of {} changed executable line(s) covered ({})\n",
-            patch.covered,
-            patch.eligible,
-            render_percentage(patch.covered, patch.eligible),
-        ));
-        for file in patch.files.iter().filter(|f| !f.uncovered.is_empty()) {
-            let ranges = supercov_engine::patch_view::ranges(&file.uncovered)
-                .into_iter()
-                .map(|(start, end)| {
-                    if start == end {
-                        start.to_string()
-                    } else {
-                        format!("{start}-{end}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!("  {}: {ranges}\n", file.file));
-        }
-    }
-    if !patch.missing_from_run.is_empty() {
-        out.push_str("  Changed but not measured by this run:\n");
-        patch
-            .missing_from_run
-            .iter()
-            .for_each(|file| out.push_str(&format!("    {file}\n")));
-    }
-    out.push_str(&render_needs(needs));
-    match (floor, passed) {
-        (Some(ppm), false) => out.push_str(&format!("\nFAIL: below {}\n", render_floor(ppm))),
-        (Some(ppm), true) if patch.is_empty() => out.push_str(&format!(
-            "\nPASS: nothing executable changed, so {} does not apply.\n",
-            render_floor(ppm)
-        )),
-        (Some(ppm), true) => out.push_str(&format!("\nPASS: at or above {}\n", render_floor(ppm))),
-        (None, _) => {}
-    }
-    out
 }
 
 /// The files that differ from what a stale run measured, tests and source:
@@ -2209,16 +2024,6 @@ pub(crate) fn open_query_index_for(
     }
 }
 
-/// Resolve a run of the project at `root` and build the shared view every
-/// workflow command reads, for only the tests `filter` picks.
-pub(crate) fn load_run_view_filtered(
-    root: &Path,
-    selector: Option<&str>,
-    filter: Option<&supercov_engine::coverage_report::TestFilter>,
-) -> Result<supercov_engine::run_view::RunView, String> {
-    load_run_and_view(root, selector, filter).map(|(_, view)| view)
-}
-
 /// The run `selector` picks, and its view for only the tests `filter` picks.
 fn load_run_and_view(
     root: &Path,
@@ -2233,17 +2038,31 @@ fn load_run_and_view(
     }
     let inventory = public_run_inventory(root).map_err(|error| error.to_string())?;
     let run = select_run(&inventory, selector).map_err(|error| error.to_string())?;
-    run_view_of(root, run, filter).map(|view| (run.clone(), view))
+    run_view_of(root, run, filter, None).map(|view| (run.clone(), view))
 }
 
 /// The view of `run` in the checkout at `root`, for only the tests `filter`
 /// picks.
+///
+/// With `diff`, the view of only what is on the lines the change added or
+/// modified (`CoverageView::on_lines`), built from the evidence each time.
 fn run_view_of(
     root: &Path,
     run: &StoredRun,
     filter: Option<&supercov_engine::coverage_report::TestFilter>,
+    diff: Option<&supercov_engine::change_diff::ChangeDiff>,
 ) -> Result<supercov_engine::run_view::RunView, String> {
     let comparison = checkout_comparison(root, run);
+    if let Some(diff) = diff {
+        let report = analyze_stored_run_filtered(run, filter)?;
+        let mut view =
+            supercov_engine::run_store::run_view_on_lines(run, &report, |file, line, decision| {
+                diff.holds(file, line, decision)
+            });
+        view.stale = comparison.stale;
+        view.stale_reasons = comparison.reasons;
+        return Ok(with_metrics_left_out(run, view));
+    }
     // A passing run is read whole, as its summary reads it: what passing
     // tests ran alone leaves out what ran outside any test -- a module's top
     // level as it was imported, and all of a run no runner attributes -- so
@@ -2258,8 +2077,15 @@ fn run_view_of(
     )?;
     view.stale = comparison.stale;
     view.stale_reasons = comparison.reasons;
-    // The kinds the run left out (`--metric`): nothing to read there, and
-    // named, for a gate to refuse and an export to leave out.
+    Ok(with_metrics_left_out(run, view))
+}
+
+/// `view` with the kinds the run left out (`--metric`) cleared and named:
+/// nothing to read there, for a gate to refuse and an export to leave out.
+fn with_metrics_left_out(
+    run: &StoredRun,
+    mut view: supercov_engine::run_view::RunView,
+) -> supercov_engine::run_view::RunView {
     let set =
         supercov_engine::metric_selection::MetricSet::recorded(run.metadata.metrics.as_deref());
     if !set.is_all() {
@@ -2270,7 +2096,7 @@ fn run_view_of(
             .map(|metric| metric.name().to_owned())
             .collect();
     }
-    Ok(view)
+    view
 }
 
 /// The view of the run `selector` picks in the project at `root` and, for a
@@ -2294,7 +2120,7 @@ pub(crate) fn load_run_coverage(
 > {
     let inventory = public_run_inventory(root).map_err(|error| error.to_string())?;
     let run = select_run(&inventory, selector).map_err(|error| error.to_string())?;
-    let view = run_view_of(root, run, None)?;
+    let view = run_view_of(root, run, None, None)?;
     if !security {
         return Ok((view, None, Vec::new()));
     }
@@ -2481,7 +2307,7 @@ fn coverage_report_command(arguments: &[String]) -> ExitCode {
             // The run's mutants, of a change alone with `--diff`.
             let diff = diff_base
                 .as_deref()
-                .map(|base| mutant_diff(&root, base, &run))
+                .map(|base| change_diff(&root, base, &run))
                 .transpose()?;
             let mutants =
                 html_report::run_mutants(&run, (!filter.is_empty()).then_some(&filter), diff)?;
@@ -3516,16 +3342,14 @@ fn execute_coverage_query(
         .get_or_insert(run.metadata.test_exit_code == Some(0));
     request.test_exit_code = run.metadata.test_exit_code;
     let mut warnings = Vec::new();
-    if request.command == "mutants"
-        && let Some(base) = request.mutants.diff_base.clone()
-    {
-        let diff = mutant_diff(root, &base, run).map_err(|message| agent_json::AgentError {
+    if let Some(base) = request.diff_base.clone() {
+        let diff = change_diff(root, &base, run).map_err(|message| agent_json::AgentError {
             code: agent_json::ErrorCode::InvalidArgument,
             message,
             retryable: false,
             details: Some(serde_json::json!({ "diff": base })),
         })?;
-        request.mutants.diff = Some(diff);
+        request.diff = Some(diff);
     }
     if request.command == "mutants" {
         // A plain run lists its mutants the first time they are asked for.
@@ -3923,12 +3747,6 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
             || arguments.get(1).is_some_and(|a| a == "check"))
     {
         return coverage_check_command(&arguments);
-    }
-    if command == "runs"
-        && (arguments.first().is_some_and(|a| a == "patch")
-            || arguments.get(1).is_some_and(|a| a == "patch"))
-    {
-        return coverage_patch_command(&arguments);
     }
     if command == "runs"
         && (arguments.first().is_some_and(|a| a == "report")
