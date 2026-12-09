@@ -62,6 +62,30 @@ jobs:
           path: supercov-rust-build.tar
           retention-days: 3
 
+  diagnose:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: git clone -q --depth 1 --branch "$RIPGREP_REF" https://github.com/BurntSushi/ripgrep "$RUNNER_TEMP/project"
+      - uses: actions/download-artifact@v4
+        with: { name: supercov-rust-build }
+      - name: Why Cargo reruns
+        working-directory: ${{ runner.temp }}/project
+        run: |
+          tar -xf "$GITHUB_WORKSPACE/supercov-rust-build.tar"
+          copy=.supercov/workspaces/workspace/project
+          target="$PWD/.supercov/cache/rust-target"
+          stamp=$(ls -d "$target"/debug/build/ripgrep-*/invoked.timestamp | head -1)
+          echo "stamp: $stamp $(stat -c %y "$stamp")"
+          echo "copy files newer than the build script's run:"
+          find "$copy" -newer "$stamp" | head -40
+          ls -la --time-style=full-iso "$copy" | head -40
+          cd "$copy"
+          CARGO_TARGET_DIR="$target" RUSTFLAGS=--cap-lints=allow CARGO_LOG=cargo::core::compiler::fingerprint=info \
+            cargo test --workspace --no-run 2>&1 | grep -aiE "stale|dirty|changed|newer|Compiling|Fresh ripgrep" | head -60
+
   part:
     needs: [supercov, prepare]
     name: Part ${{ matrix.part }} (${{ matrix.arm }})
@@ -70,7 +94,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [reuse, self, self2]
+        arm: [reuse, self]
         part: [regression, feature, misc, multiline]
     steps:
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -127,8 +151,6 @@ jobs:
       - run: |
           status=0
           for part in regression feature misc multiline; do
-            echo "-- self vs self2 (noise):"
-            diff -r "answers/answers-self-$part" "answers/answers-self2-$part" || true
             if diff -r "answers/answers-reuse-$part" "answers/answers-self-$part" > /dev/null; then
               echo "$part: answers identical"
             else
