@@ -1248,10 +1248,48 @@ if (supportDirectory) {
 const missingFile = process.env.SUPERCOV_MISSING_LOADS;
 if (missingFile) {
     const copyRoot = process.env.SUPERCOV_PROJECT_ROOT;
+    // A file of the checkout the copy was made from, reached by the
+    // checkout's own path (a link in node_modules to the package, a path the
+    // environment names), is loaded from the copy, where the run measures
+    // it; one the copy lacks is noted. `resolve-loader.mjs` says why, and
+    // does the same for `import`.
+    const checkout = process.env.SUPERCOV_SOURCE_PROJECT_ROOT;
+    const checkoutRoots = [];
+    if (checkout && copyRoot && checkout !== copyRoot) {
+        checkoutRoots.push(checkout);
+        try {
+            const real = realpathSync(checkout);
+            if (real !== checkout)
+                checkoutRoots.push(real);
+        }
+        catch {
+            // As named.
+        }
+    }
+    const roots = checkoutRoots.map((root) => root.replace(/[\\/]$/, "") + sep);
+    const inCopy = (file) => {
+        const root = roots.find((root) => file.startsWith(root));
+        if (!root)
+            return file;
+        const relative = file.slice(root.length);
+        if (/^\.supercov(?:[\\/]|$)/.test(relative) || /(?:^|[\\/])node_modules[\\/]/.test(relative))
+            return file;
+        const copied = resolve(copyRoot, relative);
+        if (fs.existsSync(copied))
+            return copied;
+        try {
+            fs.appendFileSync(missingFile, `${JSON.stringify({ outside: file })}\n`);
+        }
+        catch {
+            // Not noted: the run says nothing of it, as before.
+        }
+        return file;
+    };
     const resolveFilename = Module._resolveFilename;
     Module._resolveFilename = function supercovNotedResolve(request, parent, ...rest) {
         try {
-            return resolveFilename.call(this, request, parent, ...rest);
+            const resolved = resolveFilename.call(this, request, parent, ...rest);
+            return roots.length && typeof resolved === "string" ? inCopy(resolved) : resolved;
         }
         catch (error) {
             if (error?.code === "MODULE_NOT_FOUND" && copyRoot && /^(?:\.{1,2}[\\/]|[\\/])/.test(request)) {

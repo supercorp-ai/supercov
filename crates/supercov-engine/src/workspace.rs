@@ -523,7 +523,7 @@ fn ensure_container(root: &Path) -> Result<PathBuf, WorkspaceError> {
     result
 }
 
-fn lexical_normalize(path: &Path) -> Option<PathBuf> {
+pub(crate) fn lexical_normalize(path: &Path) -> Option<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {

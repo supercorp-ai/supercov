@@ -1,5 +1,5 @@
-import { appendFileSync, readFileSync } from "node:fs";
-import { dirname, resolve as resolvePath } from "node:path";
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { writePlaywrightCacheWhole } from "./atomic.mjs";
 // This thread is where Playwright compiles ES modules and writes them into
@@ -67,17 +67,79 @@ function noteLoaded(url) {
 // fails a test as a missing module, and Supercov can say why (`register.mjs`
 // names it, and does the same for `require`).
 let missingFile;
-function noteMissing(specifier, parentURL) {
-    if (!missingFile || !/^(?:\.{1,2}\/|\/|file:)/.test(specifier))
+function noteMissing(specifier, parentURL, error) {
+    if (!missingFile)
         return;
     try {
-        const file = fileURLToPath(new URL(specifier, parentURL ?? pathToFileURL(`${process.cwd()}/`)));
+        // A package imported by its own name (`import "pkg"` in pkg) whose
+        // `exports` lead to a file the copy left out: the specifier names no
+        // path, the error names the file.
+        const url = /^(?:\.{1,2}\/|\/|file:)/.test(specifier)
+            ? new URL(specifier, parentURL ?? pathToFileURL(`${process.cwd()}/`))
+            : typeof error?.url === "string" && error.url.startsWith("file:")
+                ? new URL(error.url)
+                : undefined;
+        if (!url)
+            return;
+        const file = fileURLToPath(url);
         if (projectFile(file))
             appendFileSync(missingFile, `${JSON.stringify({ missing: file })}\n`);
     }
     catch {
         // Not noted: the run says nothing of it, as before.
     }
+}
+// The checkout the copy was made from. A test can reach it by its own path
+// rather than the copy's: through a link in node_modules to the package
+// (`npm link`, a workspace), or a path the environment names. What it then
+// loads is the project's own build, made from source that was never
+// instrumented: it ran, and no source of the run was credited. The same
+// file in the copy is the one the run measures, so the load is the copy's;
+// a file the copy does not have (its build was not made there) is noted, so
+// the run can say what ran outside it.
+const CHECKOUT = process.env.SUPERCOV_SOURCE_PROJECT_ROOT;
+const checkoutRoots = (() => {
+    if (!CHECKOUT || !PROJECT_ROOT || CHECKOUT === PROJECT_ROOT)
+        return [];
+    const roots = [CHECKOUT];
+    try {
+        const real = realpathSync(CHECKOUT);
+        if (real !== CHECKOUT)
+            roots.push(real);
+    }
+    catch {
+        // As named.
+    }
+    return roots.map((root) => root.replace(/[\\/]$/, "") + sep);
+})();
+// The file in the copy for a file of the checkout outside it, or undefined
+// for any other file. Dependencies and Supercov's own directory (the copy
+// lies in it) are never the copy's.
+export function inCopy(file) {
+    const root = checkoutRoots.find((root) => file.startsWith(root));
+    if (!root)
+        return undefined;
+    const relative = file.slice(root.length);
+    if (/^\.supercov(?:[\\/]|$)/.test(relative) || /(?:^|[\\/])node_modules[\\/]/.test(relative))
+        return undefined;
+    const copied = resolvePath(PROJECT_ROOT, relative);
+    if (existsSync(copied))
+        return copied;
+    if (missingFile) {
+        try {
+            appendFileSync(missingFile, `${JSON.stringify({ outside: file })}\n`);
+        }
+        catch {
+            // Not noted: the run says nothing of it, as before.
+        }
+    }
+    return undefined;
+}
+function intoCopy(resolved) {
+    if (!checkoutRoots.length || !resolved?.url?.startsWith("file:"))
+        return resolved;
+    const copied = inCopy(fileURLToPath(resolved.url));
+    return copied ? { ...resolved, url: pathToFileURL(copied).href } : resolved;
 }
 export function initialize(data) {
     typescriptRequireHook = data?.typescriptRequireHook === true;
@@ -190,11 +252,11 @@ export async function resolve(specifier, context, nextResolve) {
     if (redirect?.next)
         return nextResolve(redirect.next, context);
     try {
-        return throughRequireHook(await nextResolve(specifier, context));
+        return intoCopy(throughRequireHook(await nextResolve(specifier, context)));
     }
     catch (error) {
         if (error?.code === "ERR_MODULE_NOT_FOUND")
-            noteMissing(specifier, context.parentURL);
+            noteMissing(specifier, context.parentURL, error);
         throw error;
     }
 }
@@ -212,11 +274,11 @@ export function resolveSync(specifier, context, nextResolve) {
     if (redirect?.next)
         return nextResolve(redirect.next, context);
     try {
-        return throughRequireHook(nextResolve(specifier, context));
+        return intoCopy(throughRequireHook(nextResolve(specifier, context)));
     }
     catch (error) {
         if (error?.code === "ERR_MODULE_NOT_FOUND")
-            noteMissing(specifier, context.parentURL);
+            noteMissing(specifier, context.parentURL, error);
         throw error;
     }
 }

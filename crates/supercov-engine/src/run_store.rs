@@ -1397,6 +1397,44 @@ pub struct StatementSpan {
     pub covered: bool,
 }
 
+/// Where a run keeps the files its tests loaded from the checkout, outside
+/// the copy it measured.
+pub const OUTSIDE_LOADS_FILE: &str = "outside-loads.json";
+
+/// A file of the checkout the tests loaded by the checkout's own path, which
+/// the copy the run measured did not have: built output above all, made from
+/// source that was never instrumented. What it ran is credited to nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OutsideLoad {
+    /// The file, as a path in the checkout: `dist/index.js`.
+    pub built: String,
+    /// The run's sources its source map names.
+    pub sources: Vec<String>,
+    /// Of those, the ones changed since it was built.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub older_than: Vec<String>,
+}
+
+/// Kept with the run for its queries, where there are any. Best effort: the
+/// run said them as it ended.
+pub fn write_outside_loads(directory: &Path, loads: &[OutsideLoad]) {
+    if loads.is_empty() {
+        return;
+    }
+    let bytes = serde_json::to_vec(loads).expect("plain data serializes");
+    // fault-site: run-store.write-outside-loads
+    let _ = fs::write(directory.join(OUTSIDE_LOADS_FILE), bytes);
+}
+
+/// What the run's tests loaded from outside its copy, or nothing.
+pub fn read_outside_loads(run: &StoredRun) -> Vec<OutsideLoad> {
+    fs::read(run.directory.join(OUTSIDE_LOADS_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 /// The spans publication wrote, when it did.
 pub fn read_statement_spans(run: &StoredRun) -> Option<Vec<serde_json::Value>> {
     // fault-site: run-store.read-statement-spans
