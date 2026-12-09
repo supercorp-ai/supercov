@@ -2296,12 +2296,7 @@ fn render_coverage(request: &IndexedQueryRequest, output: &IndexedQueryOutput) -
             if page.total == 0 {
                 lines.push(String::new());
                 lines.push(format!(
-                    "None: every changed line {} measured is covered, every branch and condition on it included. `{} runs {} check --diff {}` names changed files it never measured.",
-                    if data.filters.kind.is_some() || data.filters.runner.is_some() {
-                        "these tests"
-                    } else {
-                        "this run"
-                    },
+                    "None: the selected tests cover every changed line the run measured, every branch and condition on it included. `{} runs {} check --diff {}` names changed files it never measured.",
                     crate::launcher_command(),
                     data.run,
                     shell_quote(&data.diff.base),

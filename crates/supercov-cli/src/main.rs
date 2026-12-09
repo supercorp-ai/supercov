@@ -1441,7 +1441,7 @@ fn coverage_check_command(arguments: &[String]) -> ExitCode {
             read: diff.read(),
             unmeasured_files: supercov_engine::change_diff::unmeasured_files(&whole, diff),
         });
-        let partial = partial_run(&root, &run);
+        let partial = partial_run(&root, &run)?;
         if json {
             print!(
                 "{}",
@@ -1515,9 +1515,9 @@ struct PartialRun {
 /// The paths the run's command names beyond the project's test command's;
 /// `None` where it names none. A merged run, of several commands, is not
 /// read.
-fn partial_run(root: &Path, run: &StoredRun) -> Option<PartialRun> {
+fn partial_run(root: &Path, run: &StoredRun) -> Result<Option<PartialRun>, String> {
     if run.metadata.merged == Some(true) {
-        return None;
+        return Ok(None);
     }
     let command = &run.metadata.command;
     let project = supercov_engine::test_command_discovery::discover(root)
@@ -1536,29 +1536,30 @@ fn partial_run(root: &Path, run: &StoredRun) -> Option<PartialRun> {
         .cloned()
         .collect::<Vec<_>>();
     if named_paths.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let test_files = open_query_index_for(run, None)
-        .ok()
+    // The count is the run's own: an index that cannot be read refuses the
+    // check rather than saying a number nothing read.
+    let tests = open_query_index_for(run, None)
         .and_then(|container| {
-            let index = CoverageIndex::new(&container).ok()?;
-            index
-                .test_summaries(supercov_engine::coverage_index::CoverageViewId::All)
-                .ok()
+            CoverageIndex::new(&container)
+                .and_then(|index| {
+                    index.test_summaries(supercov_engine::coverage_index::CoverageViewId::All)
+                })
+                .map_err(supercov_engine::run_store::RunIndexError::from)
         })
-        .map_or(0, |tests| {
-            tests
-                .into_iter()
-                .filter_map(|test| test.file)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-        });
-    Some(PartialRun {
+        .map_err(|error| error.to_string())?;
+    let test_files = tests
+        .into_iter()
+        .filter_map(|test| test.file)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    Ok(Some(PartialRun {
         command: command.clone(),
         project_command: project,
         named_paths,
         test_files,
-    })
+    }))
 }
 
 /// What `partial_run` found, as a reader is told it.

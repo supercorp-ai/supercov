@@ -515,14 +515,14 @@ fn changed_lines_say_what_a_test_still_needs_on_each() {
         .supercov(&["runs", "latest", "gaps", "--diff", "HEAD"])
         .succeeds();
     assert!(
-        none.contains("None: every changed line this run measured is covered"),
+        none.contains("None: the selected tests cover every changed line the run measured"),
         "{none}"
     );
     let none = project
         .supercov(&["runs", "latest", "gaps", "--diff", "HEAD", "--kind", "unit"])
         .succeeds();
     assert!(
-        none.contains("every changed line these tests measured"),
+        none.contains("None: the selected tests cover every changed line the run measured"),
         "{none}"
     );
     let file = project
@@ -603,7 +603,8 @@ fn a_decision_is_on_a_change_by_any_line_of_its_condition() {
 
 /// Gaps on a change are read from the run's index as every other answer is:
 /// an index that cannot be read, or a filter no test of the run matches,
-/// refuses the answer rather than listing nothing.
+/// refuses the answer rather than listing nothing; a check of the change
+/// whose evidence cannot be read is refused too.
 #[test]
 fn gaps_on_a_change_that_cannot_be_read_are_refused() {
     let project = Project::cart("diff-gaps-refused");
@@ -627,6 +628,26 @@ fn gaps_on_a_change_that_cannot_be_read_are_refused() {
         .supercov(&["runs", "latest", "gaps", "--diff", "HEAD", "--kind", "e2e"])
         .exits(2);
     assert!(unmatched.contains("e2e"), "{unmatched}");
+    // The whole run's view is kept; the change's is built from the evidence,
+    // which cannot be read.
+    let unread = project.supercov_with(
+        &[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "1",
+        ],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "fs.read_from#evidence-archive.read.read-from",
+        )],
+    );
+    let said = unread.stderr();
+    assert_eq!(unread.code(), 2, "{said}");
+    assert!(fired_at(&said, "evidence-archive.read.read-from"), "{said}");
 }
 
 #[test]
@@ -992,6 +1013,18 @@ fn check_says_when_the_run_measured_named_tests_only() {
         "{json}"
     );
     assert_eq!(json["data"]["partial"]["testFiles"], 1, "{json}");
+    // The count is read from the run's index: one that cannot be read
+    // refuses the check rather than counting nothing.
+    let unread = project
+        .supercov_with(
+            &["runs", "latest", "check", "--min-lines", "10"],
+            &[("SUPERCOV_TEST_FAULT", "coverage-index@2")],
+        )
+        .exits(2);
+    assert!(
+        unread.contains("invalid coverage index") && !unread.contains("Note:"),
+        "{unread}"
+    );
     let named = project.latest();
 
     // Where the project's files name no command, the note says only what
@@ -12473,6 +12506,19 @@ fn check_diff_counts_changed_and_untracked_lines_against_its_base() {
         .supercov(&["runs", "latest", "gaps", "--diff", "HEAD"])
         .succeeds();
     contains_all(&gaps, &["src/cart.js  ", "src/new.js  "]);
+    // A page of the changed files names the next, and a page past the last
+    // lists none of them.
+    let first = project
+        .supercov(&["runs", "latest", "gaps", "--diff", "HEAD", "--limit", "1"])
+        .succeeds();
+    assert!(
+        first.contains("gaps --diff 'HEAD' --offset 1 --limit 1"),
+        "{first}"
+    );
+    let past = project
+        .supercov(&["runs", "latest", "gaps", "--diff", "HEAD", "--offset", "5"])
+        .succeeds();
+    assert!(!past.contains(".js  "), "{past}");
     let annotated = check(&[
         "--min-lines",
         "0",
