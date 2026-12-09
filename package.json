@@ -1,6 +1,6 @@
 {
   "name": "supercov",
-  "version": "5.0.1",
+  "version": "5.0.2",
   "description": "Free, open-source (MIT) code and test coverage for coding agents: line, branch and MC/DC per test, plus optional security and code quality",
   "keywords": [
     "coverage",
@@ -139,14 +139,14 @@
     "test:windows-tls": "node scripts/windows-tls-test.mjs"
   },
   "optionalDependencies": {
-    "@supercov/cli-darwin-arm64": "5.0.1",
-    "@supercov/cli-darwin-x64": "5.0.1",
-    "@supercov/cli-linux-arm64-gnu": "5.0.1",
-    "@supercov/cli-linux-arm64-musl": "5.0.1",
-    "@supercov/cli-linux-x64-gnu": "5.0.1",
-    "@supercov/cli-linux-x64-musl": "5.0.1",
-    "@supercov/cli-win32-arm64": "5.0.1",
-    "@supercov/cli-win32-x64": "5.0.1"
+    "@supercov/cli-darwin-arm64": "5.0.2",
+    "@supercov/cli-darwin-x64": "5.0.2",
+    "@supercov/cli-linux-arm64-gnu": "5.0.2",
+    "@supercov/cli-linux-arm64-musl": "5.0.2",
+    "@supercov/cli-linux-x64-gnu": "5.0.2",
+    "@supercov/cli-linux-x64-musl": "5.0.2",
+    "@supercov/cli-win32-arm64": "5.0.2",
+    "@supercov/cli-win32-x64": "5.0.2"
   },
   "peerDependencies": {
     "@playwright/test": ">=1.55.0",
