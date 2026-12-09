@@ -320,6 +320,12 @@ pub struct RunView {
     /// the run's record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_measured: Vec<String>,
+    /// Obligations the frontend declined to measure, of every kind: each
+    /// metric with any eligible reads `Incomplete` with them. A view of a
+    /// change's lines can hold declined obligations and nothing eligible,
+    /// which its gate must not pass (`check_changed`). Never stored.
+    #[serde(skip)]
+    pub unmeasured: usize,
 }
 
 impl RunView {
@@ -450,7 +456,8 @@ pub fn build(
     }
     for point in &view.points {
         // A view folds every point, declined ones too, into its lines, so
-        // the point's file is already here.
+        // the point's file is already here; a view of some lines keeps a
+        // point with the line it is on.
         let file = files
             .get_mut(&point.meta.file)
             .expect("a view's lines hold every point's file");
@@ -533,6 +540,7 @@ pub fn build(
         .collect::<BTreeSet<_>>();
     RunView {
         not_measured: Vec::new(),
+        unmeasured: view.summary.unmeasured_obligations.unwrap_or(0),
         schema_version: RUN_VIEW_SCHEMA_VERSION,
         run: run.to_owned(),
         generated_at: generated_at.to_owned(),
@@ -646,6 +654,28 @@ impl Outcome {
 /// the question unanswered, and answering it anyway is how a gate goes green
 /// over a suite that never ran.
 pub fn check(view: &RunView, floors: &[Floor], per_file: bool) -> Outcome {
+    judge(view, view, floors, per_file)
+}
+
+/// Judge the lines a change touched against percentage floors: `changed` is
+/// the run's view kept to them, `whole` the run's.
+///
+/// A kind with nothing on the changed lines has no obligation there, so its
+/// floor is not applied, as a file with nothing eligible is not judged
+/// `--per-file`: a change to comments passes. A kind with nothing in the
+/// whole run is still an error, as `check` says it is: the floor names
+/// something this run cannot measure, whatever changed. Declined obligations
+/// on the changed lines leave the floor unjudged, as they do a run's.
+pub fn check_changed(
+    changed: &RunView,
+    whole: &RunView,
+    floors: &[Floor],
+    per_file: bool,
+) -> Outcome {
+    judge(changed, whole, floors, per_file)
+}
+
+fn judge(view: &RunView, whole: &RunView, floors: &[Floor], per_file: bool) -> Outcome {
     let mut reasons = view
         .blockers()
         .into_iter()
@@ -655,18 +685,26 @@ pub fn check(view: &RunView, floors: &[Floor], per_file: bool) -> Outcome {
         reasons.push("no floor requested; give at least one --min-<metric>".into());
     }
     for floor in floors {
-        match &view.metric(floor.metric).applicability {
-            Applicability::NotApplicable => reasons.push(format!(
+        if whole.metric(floor.metric).applicability == Applicability::NotApplicable {
+            reasons.push(format!(
                 "{} has nothing eligible in this run, which is not the same as complete; remove {} or widen the scope",
                 floor.metric.name(),
                 floor.metric.flag()
-            )),
-            Applicability::Incomplete { unmeasured } => reasons.push(format!(
+            ));
+            continue;
+        }
+        // Declined obligations with nothing eligible beside them happen only
+        // on a change's lines: the whole run has them among what it counts.
+        let unmeasured = match view.metric(floor.metric).applicability {
+            Applicability::Incomplete { unmeasured } => unmeasured,
+            _ => view.unmeasured,
+        };
+        if unmeasured > 0 {
+            reasons.push(format!(
                 "{} left {unmeasured} obligation(s) unmeasured, so {} cannot be judged exactly",
                 floor.metric.name(),
                 floor.metric.flag()
-            )),
-            Applicability::Measured => {}
+            ));
         }
     }
     if !reasons.is_empty() {
@@ -755,6 +793,7 @@ mod tests {
         }
         RunView {
             not_measured: Vec::new(),
+            unmeasured: 0,
             schema_version: RUN_VIEW_SCHEMA_VERSION,
             run: "run_1".into(),
             generated_at: "now".into(),
@@ -1068,6 +1107,141 @@ mod tests {
             server: Vec::new(),
         };
         create_coverage_view(&manifest, &[raw], "now").unwrap()
+    }
+
+    /// A view of a change's lines counts what starts on them, a decision by
+    /// any line of its condition, declined obligations among them as
+    /// unmeasured; its gate judges a kind only where the change has some,
+    /// and never one the whole run has none of.
+    #[test]
+    fn a_view_of_a_change_counts_and_judges_only_what_is_on_it() {
+        use crate::coverage_analysis::PointKind;
+        use crate::coverage_report::{
+            BranchAlternativeMeta, BranchMeta, CoverageManifest, DecisionMeta, PointMeta,
+            create_coverage_view,
+        };
+        let mut whole = small_coverage(Vec::new());
+        // A run of these, every one declined: a statement, a decision whose
+        // condition is on lines 4 and 5, and a branch.
+        let declined = create_coverage_view(
+            &CoverageManifest {
+                metrics: None,
+                unmeasured: vec!["s".into(), "d".into(), "b:a".into()],
+                decisions: vec![DecisionMeta {
+                    id: "d".into(),
+                    file: "src/a.js".into(),
+                    line: 4,
+                    column: 1,
+                    source: "a &&\n b".into(),
+                    conditions: vec!["a".into(), "b".into()],
+                    kind: "if".into(),
+                }],
+                points: vec![PointMeta {
+                    id: "s".into(),
+                    kind: PointKind::Statement,
+                    file: "src/a.js".into(),
+                    line: 6,
+                    column: 1,
+                    source: "x".into(),
+                    label: None,
+                }],
+                branches: vec![BranchMeta {
+                    id: "b".into(),
+                    kind: "if".into(),
+                    file: "src/a.js".into(),
+                    line: 7,
+                    column: 1,
+                    source: "y".into(),
+                    alternatives: vec![BranchAlternativeMeta {
+                        id: "b:a".into(),
+                        label: "then".into(),
+                    }],
+                }],
+                limitations: Vec::new(),
+                scope: None,
+                assertion_sites: Vec::new(),
+                probe_tables: Default::default(),
+            },
+            &[],
+            "now",
+        )
+        .unwrap();
+        whole.unmeasured_sites.extend(declined.unmeasured_sites);
+        assert_eq!(
+            whole.unmeasured_sites.len(),
+            4,
+            "{:?}",
+            whole.unmeasured_sites
+        );
+        let full = build("run", "now", &whole, true, false, Vec::new());
+        let on = |lines: &[usize]| {
+            let diff = crate::change_diff::ChangeDiff {
+                changed: BTreeMap::from([(
+                    "src/a.js".to_owned(),
+                    lines.iter().map(|line| *line as u32).collect(),
+                )]),
+                ..crate::change_diff::ChangeDiff::default()
+            };
+            build(
+                "run",
+                "now",
+                &whole.on_lines(|file, line, decision| diff.holds(file, line, decision)),
+                true,
+                false,
+                Vec::new(),
+            )
+        };
+        let floor = |metric| Floor {
+            metric,
+            ppm: 1_000_000,
+        };
+
+        // Line 2: a statement no test ran, and nothing else.
+        let two = on(&[2]);
+        assert_eq!(two.metric(Metric::Statements).counts(), (0, 1));
+        assert_eq!(two.metric(Metric::Functions).counts(), (0, 0));
+        assert_eq!(two.unmeasured, 0);
+        let Outcome::Fail { violations } = check_changed(
+            &two,
+            &full,
+            &[floor(Metric::Statements), floor(Metric::Functions)],
+            true,
+        ) else {
+            panic!("a statement no test ran fails its floor");
+        };
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(violations.iter().all(|v| v.metric == Metric::Statements));
+
+        // Line 5 holds part of the declined decision's condition, and line
+        // 3 a declined statement: nothing eligible, and the floor unjudged.
+        for lines in [&[5][..], &[3], &[6], &[7]] {
+            let declined = on(lines);
+            assert_eq!(declined.unmeasured, 1, "{lines:?}");
+            let Outcome::Error { reasons } =
+                check_changed(&declined, &full, &[floor(Metric::Lines)], false)
+            else {
+                panic!("{lines:?}: a declined obligation on a change passed");
+            };
+            assert!(
+                reasons[0].contains("left 1 obligation(s) unmeasured"),
+                "{reasons:?}"
+            );
+        }
+        // Line 9 has nothing: no floor applies there, but one on a kind the
+        // whole run has none of is still refused.
+        assert_eq!(
+            check_changed(&on(&[9]), &full, &[floor(Metric::Lines)], false),
+            Outcome::Pass
+        );
+        let Outcome::Error { reasons } =
+            check_changed(&on(&[9]), &full, &[floor(Metric::Mcdc)], false)
+        else {
+            panic!("a floor on a kind the run has none of was judged");
+        };
+        assert!(
+            reasons[0].contains("nothing eligible in this run"),
+            "{reasons:?}"
+        );
     }
 
     #[test]

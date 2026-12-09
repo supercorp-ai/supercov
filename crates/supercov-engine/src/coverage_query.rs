@@ -832,6 +832,7 @@ impl CoversCache {
                 runner: options.runner,
                 selector: options.file,
                 metric: MinimizeMetric::All,
+                diff: None,
                 offset: 0,
                 limit: usize::MAX,
             },
@@ -1965,6 +1966,10 @@ pub struct CoverageFileDetailData {
     pub total_gap_lines: usize,
     pub gap_lines: Vec<CoverageFileGapLine>,
     pub total_limitations: usize,
+    /// `--diff`: what the change was read against. Every count and gap line
+    /// above is then of the lines it added or modified alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<crate::change_diff::DiffRead>,
     /// Why nothing in the file was measured, when the run's scope left it
     /// out: none of its lines is then a gap the tests missed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1996,6 +2001,8 @@ pub struct CoverageFileDetailOptions<'a> {
     pub runner: Option<&'a str>,
     pub selector: &'a str,
     pub metric: MinimizeMetric,
+    /// `--diff`: only what is on the lines a change added or modified.
+    pub diff: Option<&'a crate::change_diff::ChangeDiff>,
     pub offset: usize,
     pub limit: usize,
 }
@@ -2455,12 +2462,20 @@ pub fn coverage_file_detail_from(
         }
         matches[0].to_owned()
     };
+    // With `--diff`, what is on the change: each obligation where it starts,
+    // a decision by any line of its condition (`ChangeDiff::holds`).
+    let on_change = |line: usize, decision: Option<&str>| {
+        options
+            .diff
+            .is_none_or(|diff| diff.holds(&file, line, decision))
+    };
     let lines = read
         .lines_by_file
         .get(&file)
         .into_iter()
         .flatten()
         .map(|at| &read.lines[*at])
+        .filter(|line| on_change(line.line, None))
         .collect::<Vec<_>>();
     let metadata = read
         .points_by_file
@@ -2468,6 +2483,7 @@ pub fn coverage_file_detail_from(
         .into_iter()
         .flatten()
         .map(|at| &read.points[*at])
+        .filter(|point| on_change(point.line, None))
         .collect::<Vec<_>>();
     let selected_includes = |tests: &[String]| {
         selected.as_ref().map_or(!tests.is_empty(), |selected| {
@@ -2545,6 +2561,7 @@ pub fn coverage_file_detail_from(
         .into_iter()
         .flatten()
         .map(|at| &read.decisions[*at])
+        .filter(|decision| on_change(decision.meta.line, Some(&decision.meta.source)))
     {
         let filtered = selected_decision(original.clone(), selected.as_ref());
         for condition in filtered
@@ -2617,6 +2634,7 @@ pub fn coverage_file_detail_from(
         .get(&file)
         .into_iter()
         .flatten()
+        .filter(|limitation| on_change(limitation.line, None))
         .cloned()
         .map(|limitation| CoverageFileLimitation {
             id: limitation.id,
@@ -2734,10 +2752,97 @@ pub fn coverage_file_detail_from(
             not_measured,
             gap_lines: selected_gap_lines,
             total_limitations,
+            diff: options.diff.map(crate::change_diff::ChangeDiff::read),
             assertions: None,
             page_cut: None,
         },
         pagination(options.offset, options.limit, returned, total_gap_lines),
+    ))
+}
+
+/// `gaps --diff`: each changed file the run measured with a gap on the lines
+/// the change added or modified, as `file --diff` reads it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageChangedGapsData {
+    pub run: String,
+    pub filters: CoverageQueryFilters,
+    pub metric: MinimizeMetric,
+    pub diff: crate::change_diff::DiffRead,
+    /// Each file's counts and gap lines, on its changed lines alone, in file
+    /// order.
+    pub gaps: Vec<CoverageFileDetailData>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CoverageChangedGapsOptions<'a> {
+    pub run: &'a str,
+    pub view: CoverageViewId,
+    pub kind: Option<&'a str>,
+    pub runner: Option<&'a str>,
+    pub metric: MinimizeMetric,
+    pub diff: &'a crate::change_diff::ChangeDiff,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+/// The gaps on a change's lines, file by file: the run read once, and each
+/// changed file it measured read as `file --diff` reads it. A file with no
+/// gap there is left out, as `gaps` leaves out a file with none.
+pub fn coverage_changed_gaps_query(
+    index: &CoverageIndex<'_>,
+    options: CoverageChangedGapsOptions<'_>,
+) -> Result<(CoverageChangedGapsData, AgentPagination), QueryError> {
+    let read = FileDetailSource::read(index, options.view)?;
+    let changed = read
+        .lines_by_file
+        .keys()
+        .chain(read.limitations.keys())
+        .filter(|file| options.diff.changes(file))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    // A kind or runner no test has is refused, as `gaps` refuses it, whether
+    // or not the change touched a file.
+    selected_test_ids(&read.test_summaries, options.kind, options.runner)?;
+    let mut gaps = Vec::new();
+    for file in &changed {
+        let (mut detail, _) = coverage_file_detail_from(
+            &read,
+            CoverageFileDetailOptions {
+                run: options.run,
+                view: options.view,
+                kind: options.kind,
+                runner: options.runner,
+                selector: file,
+                metric: options.metric,
+                diff: Some(options.diff),
+                offset: 0,
+                limit: usize::MAX,
+            },
+        )
+        .expect("a file of the run, under tests already picked, has its detail");
+        if detail.total_gap_lines > 0 {
+            // The reply says once what the change was read against.
+            detail.diff = None;
+            gaps.push(detail);
+        }
+    }
+    let total = gaps.len();
+    let gaps = gaps
+        .into_iter()
+        .skip(options.offset)
+        .take(options.limit)
+        .collect::<Vec<_>>();
+    let returned = gaps.len();
+    Ok((
+        CoverageChangedGapsData {
+            run: options.run.into(),
+            filters: query_filters(read.view, options.kind, options.runner),
+            metric: options.metric,
+            diff: options.diff.read(),
+            gaps,
+        },
+        pagination(options.offset, options.limit, returned, total),
     ))
 }
 
@@ -5484,6 +5589,7 @@ mod tests {
                     runner: None,
                     selector: "src/a.js",
                     metric: MinimizeMetric::All,
+                    diff: None,
                     offset: 0,
                     limit: 0,
                 },
@@ -5995,6 +6101,7 @@ mod tests {
                 runner: None,
                 selector,
                 metric: MinimizeMetric::All,
+                diff: None,
                 offset: 0,
                 limit,
             };
@@ -6029,6 +6136,7 @@ mod tests {
                 runner: Some("node:test"),
                 selector: "two.js",
                 metric: MinimizeMetric::All,
+                diff: None,
                 offset: 0,
                 limit: 10,
             },
@@ -6856,6 +6964,7 @@ mod tests {
                     runner: None,
                     selector: "src/a.js",
                     metric: MinimizeMetric::All,
+                    diff: None,
                     offset: 0,
                     limit: 10,
                 },

@@ -180,7 +180,7 @@ pub fn head(root: &Path) -> Option<String> {
 
 /// Where the branch left the named ref.
 ///
-/// `runs patch` resolves a base the same way and for the same reason. The error
+/// `runs check --diff` resolves a base the same way and for the same reason. The error
 /// names the usual cause, because a shallow CI checkout has no merge base at
 /// all and the git message alone does not say so.
 fn merge_base(root: &Path, reference: &str) -> Result<String, String> {

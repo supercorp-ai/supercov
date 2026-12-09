@@ -251,14 +251,13 @@ struct ReportRun {
 pub(crate) fn build_mutants(
     index: &CoverageIndex<'_>,
     run: &StoredRun,
-    diff: Option<supercov_engine::mutants_query::MutantDiff>,
+    diff: Option<supercov_engine::change_diff::ChangeDiff>,
 ) -> Result<Option<supercov_engine::mutation_report::Section>, String> {
     use supercov_engine::mutants_query::{
         CoverageMutantsQueryOptions, MutantsOptions, coverage_mutants_query,
     };
     let saved = crate::mutants_test_command::read_saved(run);
     let options = MutantsOptions {
-        diff,
         strong: (!saved.is_empty()).then(|| {
             saved
                 .into_iter()
@@ -274,6 +273,7 @@ pub(crate) fn build_mutants(
             file: None,
             line: None,
             options: &options,
+            diff: diff.as_ref(),
             offset: 0,
             limit: usize::MAX,
         },
@@ -287,7 +287,7 @@ pub(crate) fn build_mutants(
 pub(crate) fn run_mutants(
     run: &StoredRun,
     filter: Option<&supercov_engine::coverage_report::TestFilter>,
-    diff: Option<supercov_engine::mutants_query::MutantDiff>,
+    diff: Option<supercov_engine::change_diff::ChangeDiff>,
 ) -> Result<Option<supercov_engine::mutation_report::Section>, String> {
     let container = crate::open_query_index_for(run, filter)
         .map_err(|error| format!("could not open run {}: {error}", run.id))?;
@@ -459,7 +459,7 @@ fn build_run(
     root: &Path,
     run: &StoredRun,
     filter: Option<&supercov_engine::coverage_report::TestFilter>,
-    diff: Option<supercov_engine::mutants_query::MutantDiff>,
+    diff: Option<supercov_engine::change_diff::ChangeDiff>,
 ) -> Result<Option<ReportRun>, String> {
     let current_integrity = current_integrity_for_run(root, run);
     let source_exact = current_integrity.as_ref().is_some_and(|current| {
@@ -524,6 +524,7 @@ fn build_run(
                 runner: None,
                 selector: &file.file,
                 metric: supercov_engine::coverage_query::MinimizeMetric::All,
+                diff: None,
                 offset: 0,
                 limit: usize::MAX,
             },
@@ -1102,7 +1103,7 @@ pub fn report_command(arguments: Vec<String>) -> ExitCode {
             let diff = options
                 .diff
                 .as_deref()
-                .map(|base| crate::mutant_diff(&root, base, run))
+                .map(|base| crate::change_diff(&root, base, run))
                 .transpose()?;
             match build_run(&root, run, filter, diff)? {
                 Some(built) => runs.push(built),

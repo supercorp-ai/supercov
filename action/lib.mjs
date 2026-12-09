@@ -80,11 +80,41 @@ export const HOME = 'https://supercov.com/docs/github-action';
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-/// What a test still needs on each changed line: what `supercov runs <id> patch --json` says as
-/// `needs`, or, from a Supercov that says only which changed lines ran, each one no test ran.
-export function changedNeeds(patch, needs) {
-  if (needs) return needs;
-  return (patch?.files ?? []).flatMap((file) => file.uncovered.map((line) => ({ file: file.file, line, state: 'missing', needs: [] })));
+/// What a test still needs on each changed line, from the files `supercov runs <id> gaps --diff
+/// <base> --json` lists: each line no test ran, and each line a test ran part of with what it
+/// lacks. `read` gives a file's text, for the line itself; the run's own word on it otherwise.
+export function changedNeeds(gaps, read = () => undefined) {
+  return (gaps ?? []).flatMap((detail) => {
+    const text = read(detail.file)?.split('\n');
+    return detail.gapLines
+      .map((gap) => ({
+        file: detail.file,
+        line: gap.line,
+        state: gap.state,
+        source: text?.[gap.line - 1]?.trim() || gap.source,
+        needs: gap.state === 'missing' ? [] : [...new Set(gap.obligations.map(obligationNeed))],
+      }))
+      // A line that ran, and whose only gap is outside measurement, leaves nothing for a test to do.
+      .filter((need) => need.state === 'missing' || need.needs.length > 0);
+  });
+}
+
+/// What no test did for one obligation, as `supercov runs <id> file` says it in short.
+function obligationNeed(obligation) {
+  switch (obligation.kind) {
+    case 'line':
+      return 'line not executed';
+    case 'statement':
+      return 'statement not executed';
+    case 'function':
+      return 'function not called';
+    case 'branch':
+      return obligation.missing === 'true' || obligation.missing === 'false'
+        ? `decision never ${obligation.missing}`
+        : `branch outcome not observed: ${obligation.missing}`;
+    default:
+      return `needs ${obligation.needs}`;
+  }
 }
 
 /// One item of the checklist: where, what is left there, and the line itself.
@@ -101,18 +131,18 @@ function needItem(need, links) {
 ///
 /// `links` turns a file and a range into an address, or is absent where there is no commit to
 /// point at. `base` is the commit the change is measured from, for the command that lists the rest.
-export function comment({ title, command, origin, version, failed, summary, patch, needs, patchError, servers = [], floors = [], links, base, limit = 20 }) {
+export function comment({ title, command, origin, version, failed, summary, changed, changedError, servers = [], floors = [], links, base, limit = 20 }) {
   const lines = [marker(title), `### ${title}`, ''];
   if (failed !== undefined) {
     lines.push(`The test command ${inline(command)} failed (exit ${failed}), so there is no coverage to report for this commit.`);
   } else {
-    measured(lines, { summary, patch, needs, patchError, links, base, limit });
+    measured(lines, { summary, changed, changedError, links, base, limit });
     // A file is not run at all only where no run measured it: the browser
     // run does not measure the server its tests drove, which has a run of
     // its own.
-    const missing = [patch, ...servers.map((server) => server.patch)]
+    const missing = [changed, ...servers.map((server) => server.changed)]
       .filter(Boolean)
-      .map((each) => new Set(each.missingFromRun ?? []))
+      .map((each) => new Set(each.unmeasuredFiles))
       .reduce((all, each) => (all ? new Set([...all].filter((file) => each.has(file))) : each), undefined);
     if (missing?.size) {
       lines.push('', `Changed, and not run by the test command at all: ${[...missing].map(inline).join(', ')}`);
@@ -132,28 +162,28 @@ export const footer = (version, what) =>
   `<sub>Measured by <a href="${HOME}">Supercov</a> ${version} ${what} · <a href="${HOME}">Add it to your repository</a></sub>`;
 
 /// One run's changed lines: how many need a test and the checklist of them, then the run's totals.
-function measured(lines, { summary, patch, needs, patchError, links, base, limit }) {
+function measured(lines, { summary, changed, changedError, links, base, limit }) {
   const coverage = summary.coverage;
-  if (patch) {
-    const left = changedNeeds(patch, needs);
-    if (patch.eligible === 0) {
+  if (changed) {
+    const left = changed.needs;
+    if (changed.eligible === 0) {
       lines.push('**Changed lines:** nothing executable changed.');
     } else if (left.length === 0) {
-      lines.push(`**Every changed line is tested:** all ${plural(patch.eligible, 'changed line', 'changed lines')} ran in a test, every branch and condition on them included.`);
+      lines.push(`**Every changed line is tested:** all ${plural(changed.eligible, 'changed line', 'changed lines')} ran in a test, every branch and condition on them included.`);
     } else {
       lines.push(
-        `**${plural(left.length, 'changed line needs a test', 'changed lines need a test')}.** ${patch.covered} of ${patch.eligible} changed lines ran in a test (${percentage(patch.covered, patch.eligible)}).`,
+        `**${plural(left.length, 'changed line needs a test', 'changed lines need a test')}.** ${changed.covered} of ${changed.eligible} changed lines ran in a test (${percentage(changed.covered, changed.eligible)}).`,
         '',
       );
       for (const need of left.slice(0, limit)) lines.push(needItem(need, links));
       if (left.length > limit) {
-        const rest = `npx supercov runs latest patch --base ${base ? base.slice(0, 12) : '<base>'}`;
+        const rest = `npx supercov runs latest gaps --diff ${base ? base.slice(0, 12) : '<base>'}`;
         lines.push('', `${plural(left.length - limit, 'more line', 'more lines')}: ${inline(rest)} lists every one.`);
       }
     }
     lines.push('');
-  } else if (patchError) {
-    lines.push(`Changed lines could not be read: ${patchError}`, '');
+  } else if (changedError) {
+    lines.push(`Changed lines could not be read: ${changedError}`, '');
   }
   lines.push('| Lines | Branches | MC/DC | Tests |', '| --- | --- | --- | --- |');
   lines.push(

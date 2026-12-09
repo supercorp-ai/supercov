@@ -1394,7 +1394,7 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
         options,
     )?;
     data["survivors"] = survivors(run, &asked, &verdicts);
-    // What keeps this pass from gating, as `runs patch` says of a failed
+    // What keeps this pass from gating, as `runs check --diff` says of a failed
     // suite: the answer stands, and the command exits 2.
     let mut reasons = Vec::new();
     if let Some(failed) = failed_command(&run.id, run.metadata.test_exit_code, &narrowed) {
@@ -1663,7 +1663,7 @@ fn narrow(
         plan.mutants.retain(|mutant| files.contains(&mutant.file));
     }
     if let Some(base) = &options.diff {
-        let diff = crate::mutant_diff(root, base, run)?;
+        let diff = crate::change_diff(root, base, run)?;
         plan.mutants.retain(|mutant| {
             if diff.untracked.contains(&mutant.file) {
                 return true;
@@ -2352,6 +2352,7 @@ fn survivors(
                             file: None,
                             line: None,
                             options: &options,
+                            diff: None,
                             offset: 0,
                             limit: usize::MAX,
                         },

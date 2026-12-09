@@ -1,11 +1,11 @@
-//! Changed-line coverage: are the lines this change touches tested?
+//! The lines a change added or modified, as `--diff <base>` reads them, and
+//! which of a run's obligations sit on them.
 //!
-//! The denominator is the part that has to be right. It is the intersection of
-//! two facts already established elsewhere: the lines a patch added or
-//! modified, and the lines the run's language adapter decided were executable.
-//! Taking the intersection means comments, blank lines and declarations are
-//! excluded because the adapter already excluded them, not because this module
-//! guessed at syntax it does not parse.
+//! One reader for every query that takes `--diff`: `check`, `gaps`, `file`,
+//! `mutants` and `report`. The obligations counted are the run's own, kept
+//! to the changed lines (`CoverageView::on_lines`), so comments, blank lines
+//! and declarations are left out because the language adapter left them
+//! out, not because this module guessed at syntax it does not parse.
 //!
 //! Git invocation lives at the edge, in the CLI. Everything here is a pure
 //! function of a diff and a run view, so the cases that matter -- renames,
@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::run_view::{Metric, RunView};
+use crate::run_view::RunView;
 
 /// Added and modified lines per file, as a unified diff describes them.
 pub type ChangedLines = BTreeMap<String, BTreeSet<usize>>;
@@ -112,118 +112,89 @@ pub fn changed_lines(diff: &str) -> ChangedLines {
     changed
 }
 
+/// The lines a change added or modified, by file, as `--diff <base>` reads
+/// them from git, and what they were read against.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangeDiff {
+    /// The ref asked for (`origin/main`).
+    pub base: String,
+    /// Where the change left it.
+    pub merge_base: String,
+    /// The commit the run measured, compared with the merge base; `None`
+    /// where the working tree was, as for a run with uncommitted changes.
+    pub commit: Option<String>,
+    /// Added and modified lines, 1-based, by file as the run names it.
+    pub changed: BTreeMap<String, BTreeSet<u32>>,
+    /// Files the change added whole that git does not track yet: every line.
+    pub untracked: BTreeSet<String>,
+}
+
+/// What `--diff` was read against, in a reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PatchFile {
-    pub file: String,
-    /// Changed lines the run measured, in source order.
-    pub executable: Vec<usize>,
-    pub uncovered: Vec<usize>,
-    /// The file changed but the run never measured it. That is not the same as
-    /// a file with no executable change, and calling it zero uncovered lines
-    /// would report success for code nothing ran.
-    pub missing_from_run: bool,
+pub struct DiffRead {
+    pub base: String,
+    pub merge_base: String,
+    /// The commit compared with the merge base, or null for the working
+    /// tree.
+    pub commit: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PatchView {
-    pub schema_version: u32,
-    pub run: String,
-    pub covered: usize,
-    pub eligible: usize,
-    pub files: Vec<PatchFile>,
-    /// Files that changed and are absent from the run, named so the reader can
-    /// tell an untested change from an unmeasured one.
-    pub missing_from_run: Vec<String>,
-}
-
-impl PatchView {
-    /// No executable line changed. Honest absence, not a perfect score: a
-    /// comment-only patch should say so rather than claim full coverage.
-    pub fn is_empty(&self) -> bool {
-        self.eligible == 0
+impl ChangeDiff {
+    /// Whether any of lines `start..=end` of `file` is one the change added
+    /// or modified.
+    pub fn touches(&self, file: &str, start: u32, end: u32) -> bool {
+        self.untracked.contains(file)
+            || self
+                .changed
+                .get(file)
+                .is_some_and(|lines| lines.range(start..=end).next().is_some())
     }
 
-    pub fn meets(&self, floor_ppm: u64) -> bool {
-        u128::from(self.covered as u64) * 1_000_000
-            >= u128::from(floor_ppm) * u128::from(self.eligible as u64)
+    /// Whether an obligation of `file` that starts on `line`, and whose
+    /// source is `source`, is on the change.
+    ///
+    /// An obligation counts where `file` and `gaps` list it: on the line it
+    /// starts on. A decision is the exception, since each of its conditions
+    /// can sit on a line of its own: it counts when any line of its condition
+    /// changed. A function or a loop whose body changed is not on the change
+    /// by its body alone -- the changed lines in the body are, each on its
+    /// own -- or a loop never skipped would make every edit inside it a gap
+    /// of its author's.
+    pub fn holds(&self, file: &str, line: usize, decision_source: Option<&str>) -> bool {
+        let start = u32::try_from(line).unwrap_or(u32::MAX);
+        let spans = decision_source.map_or(0, |source| source.matches('\n').count());
+        let end = start.saturating_add(u32::try_from(spans).unwrap_or(u32::MAX));
+        self.touches(file, start, end)
     }
 
-    pub fn percentage(&self) -> Option<f64> {
-        (self.eligible > 0).then(|| self.covered as f64 * 100.0 / self.eligible as f64)
+    /// Whether `file` changed at all.
+    pub fn changes(&self, file: &str) -> bool {
+        self.untracked.contains(file) || self.changed.contains_key(file)
     }
-}
 
-/// Intersect a patch with what the run measured.
-pub fn build(view: &RunView, changed: &ChangedLines) -> PatchView {
-    let measured = view
-        .files
-        .iter()
-        .map(|file| {
-            let uncovered = file
-                .uncovered_lines
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>();
-            let eligible = file.metric(Metric::Lines).eligible;
-            (file.file.as_str(), (uncovered, eligible))
-        })
-        .collect::<BTreeMap<_, _>>();
-
-    let mut files = Vec::new();
-    let mut missing = Vec::new();
-    let (mut covered, mut eligible) = (0_usize, 0_usize);
-    for (path, lines) in changed {
-        let Some((uncovered_lines, _)) = measured.get(path.as_str()) else {
-            // Only product source is worth reporting as unmeasured. A changed
-            // README, lockfile or test is not a coverage gap, and a list that
-            // is mostly those stops being read -- which costs more than the
-            // occasional new file it would have caught.
-            if view.looks_like_source(path) {
-                missing.push(path.clone());
-                files.push(PatchFile {
-                    file: path.clone(),
-                    executable: Vec::new(),
-                    uncovered: Vec::new(),
-                    missing_from_run: true,
-                });
-            }
-            continue;
-        };
-        // A changed line is executable exactly when the run measured it. The
-        // run view lists a file's uncovered measured lines; every other
-        // measured line in it was covered, so membership of the file plus the
-        // adapter's own line set is what decides this.
-        let executable = lines
-            .iter()
-            .copied()
-            .filter(|line| view.measured_line(path, *line))
-            .collect::<Vec<_>>();
-        let uncovered = executable
-            .iter()
-            .copied()
-            .filter(|line| uncovered_lines.contains(line))
-            .collect::<Vec<_>>();
-        covered += executable.len() - uncovered.len();
-        eligible += executable.len();
-        if !executable.is_empty() {
-            files.push(PatchFile {
-                file: path.clone(),
-                executable,
-                uncovered,
-                missing_from_run: false,
-            });
+    pub fn read(&self) -> DiffRead {
+        DiffRead {
+            base: self.base.clone(),
+            merge_base: self.merge_base.clone(),
+            commit: self.commit.clone(),
         }
     }
-    PatchView {
-        schema_version: crate::run_view::RUN_VIEW_SCHEMA_VERSION,
-        run: view.run.clone(),
-        covered,
-        eligible,
-        files,
-        missing_from_run: missing,
-    }
+}
+
+/// The files the change touched that look like this project's source and
+/// that the run never measured: an untested change, not one with nothing to
+/// test. A changed README, lockfile or test is no coverage gap, and a list
+/// that is mostly those stops being read.
+pub fn unmeasured_files(view: &RunView, diff: &ChangeDiff) -> Vec<String> {
+    diff.changed
+        .keys()
+        .chain(&diff.untracked)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|path| view.file(path).is_none() && view.looks_like_source(path))
+        .cloned()
+        .collect()
 }
 
 /// Collapse consecutive uncovered lines into inclusive ranges, so a block of
@@ -260,14 +231,15 @@ pub fn escape_message(value: &str) -> String {
         .replace('\n', "%0A")
 }
 
-/// Render GitHub Actions annotations for the uncovered ranges, capped.
+/// Render GitHub Actions annotations for a changed-lines view's lines no
+/// test ran, capped.
 ///
 /// `prefix` is where the run stood below the top of the repository (`web/`, or
 /// nothing): a workflow finds a file by its name from the top.
-pub fn annotations(view: &PatchView, cap: usize, prefix: &str) -> Vec<String> {
+pub fn annotations(view: &RunView, cap: usize, prefix: &str) -> Vec<String> {
     let mut out = Vec::new();
     for file in &view.files {
-        for (start, end) in ranges(&file.uncovered) {
+        for (start, end) in ranges(&file.uncovered_lines) {
             if out.len() == cap {
                 return out;
             }
@@ -293,7 +265,7 @@ pub fn annotations(view: &PatchView, cap: usize, prefix: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run_view::{Applicability, FileView, MetricView, RUN_VIEW_SCHEMA_VERSION};
+    use crate::run_view::{Applicability, FileView, Metric, MetricView, RUN_VIEW_SCHEMA_VERSION};
 
     fn file(name: &str, eligible: usize, measured: &[usize], uncovered: &[usize]) -> FileView {
         FileView {
@@ -327,6 +299,7 @@ mod tests {
             .collect();
         RunView {
             not_measured: Vec::new(),
+            unmeasured: 0,
             source_neighbourhoods,
             schema_version: RUN_VIEW_SCHEMA_VERSION,
             run: "run_1".into(),
@@ -473,59 +446,46 @@ diff --git a/src/b.ts b/src/b.ts
     }
 
     #[test]
-    fn the_denominator_is_the_adapter_s_executable_lines_not_every_changed_line() {
-        // Lines 1 and 5 are comments as far as the adapter is concerned: it
-        // never measured them, so they are not obligations this patch failed.
-        let run = view(vec![file("src/a.ts", 3, &[2, 3, 4], &[3])]);
-        let changed = ChangedLines::from([("src/a.ts".into(), BTreeSet::from([1, 2, 3, 5]))]);
-        let patch = build(&run, &changed);
-        assert_eq!(patch.files[0].executable, [2, 3]);
-        assert_eq!(patch.files[0].uncovered, [3]);
-        assert_eq!((patch.covered, patch.eligible), (1, 2));
-        assert!(!patch.meets(1_000_000));
-        assert!(patch.meets(500_000));
-    }
-
-    #[test]
-    fn a_comment_only_change_is_empty_rather_than_perfect() {
-        // Reporting 100% here would claim a patch was tested when nothing
-        // testable changed. The distinction is the point.
-        let run = view(vec![file("src/a.ts", 2, &[2, 3], &[])]);
-        let changed = ChangedLines::from([("src/a.ts".into(), BTreeSet::from([1, 9]))]);
-        let patch = build(&run, &changed);
-        assert!(patch.is_empty());
-        assert_eq!(patch.percentage(), None);
-        assert!(patch.files.is_empty());
-    }
-
-    #[test]
-    fn changed_source_the_run_never_measured_is_named_not_counted_as_covered() {
+    fn changed_source_the_run_never_measured_is_named() {
         // Silently treating it as zero uncovered lines would report success
-        // for code that nothing ran.
+        // for code that nothing ran. A document, a lockfile and a test in a
+        // directory nothing is measured in are no coverage gaps: announcing
+        // them would bury the one file that is.
         let run = view(vec![file("src/a.ts", 1, &[2], &[])]);
-        let changed = ChangedLines::from([("src/new.ts".into(), BTreeSet::from([1, 2]))]);
-        let patch = build(&run, &changed);
-        assert_eq!(patch.missing_from_run, ["src/new.ts"]);
-        assert!(patch.files[0].missing_from_run);
-        assert_eq!((patch.covered, patch.eligible), (0, 0));
-
-        // A document, a lockfile and a test in a directory nothing is measured
-        // in are not coverage gaps. Announcing them would bury the one file
-        // that is, which is how a useful list becomes an ignored one.
-        let quiet = build(
-            &run,
-            &ChangedLines::from([
+        let diff = ChangeDiff {
+            changed: BTreeMap::from([
+                ("src/a.ts".into(), BTreeSet::from([2])),
                 ("README.md".into(), BTreeSet::from([1])),
                 ("package-lock.json".into(), BTreeSet::from([2])),
                 ("tests/a.test.ts".into(), BTreeSet::from([3])),
             ]),
-        );
-        assert!(
-            quiet.missing_from_run.is_empty(),
-            "{:?}",
-            quiet.missing_from_run
-        );
-        assert!(quiet.files.is_empty());
+            untracked: BTreeSet::from(["src/new.ts".into()]),
+            ..ChangeDiff::default()
+        };
+        assert_eq!(unmeasured_files(&run, &diff), ["src/new.ts"]);
+        assert!(diff.changes("src/new.ts") && diff.changes("README.md"));
+        assert!(!diff.changes("src/b.ts"));
+    }
+
+    #[test]
+    fn an_obligation_is_on_the_change_by_its_first_line_and_a_decision_by_any() {
+        let diff = ChangeDiff {
+            changed: BTreeMap::from([("src/a.ts".into(), BTreeSet::from([5]))]),
+            ..ChangeDiff::default()
+        };
+        assert!(diff.holds("src/a.ts", 5, None));
+        // A loop that starts on line 4 is not the change's for its body.
+        assert!(!diff.holds("src/a.ts", 4, None));
+        // A condition split over lines 4 and 5 is.
+        assert!(diff.holds("src/a.ts", 4, Some("a &&\n b")));
+        assert!(!diff.holds("src/a.ts", 3, Some("a &&\n b")));
+        assert!(!diff.holds("src/b.ts", 5, None));
+        // A file git does not track yet is new, every line of it.
+        let untracked = ChangeDiff {
+            untracked: BTreeSet::from(["src/n.ts".into()]),
+            ..ChangeDiff::default()
+        };
+        assert!(untracked.holds("src/n.ts", 40, None));
     }
 
     #[test]
@@ -533,15 +493,13 @@ diff --git a/src/b.ts b/src/b.ts
         // A file name carrying a comma, colon or newline would otherwise end
         // the workflow command early and let the rest be read as a new one.
         let run = view(vec![file("a,b:c.ts", 5, &[1, 2, 3, 4, 9], &[2, 3, 4, 9])]);
-        let changed = ChangedLines::from([("a,b:c.ts".into(), BTreeSet::from([1, 2, 3, 4, 9]))]);
-        let patch = build(&run, &changed);
-        assert_eq!(ranges(&patch.files[0].uncovered), [(2, 4), (9, 9)]);
-        let rendered = annotations(&patch, 10, "");
+        assert_eq!(ranges(&run.files[0].uncovered_lines), [(2, 4), (9, 9)]);
+        let rendered = annotations(&run, 10, "");
         assert_eq!(rendered.len(), 2);
         assert!(rendered[0].contains("file=a%2Cb%3Ac.ts"), "{}", rendered[0]);
         assert!(rendered[0].contains("line=2,endLine=4"), "{}", rendered[0]);
         assert!(!rendered[0].contains("\n"));
-        assert_eq!(annotations(&patch, 1, "").len(), 1, "the cap is honoured");
+        assert_eq!(annotations(&run, 1, "").len(), 1, "the cap is honoured");
         assert_eq!(escape_message("a\nb%c"), "a%0Ab%25c");
     }
 }

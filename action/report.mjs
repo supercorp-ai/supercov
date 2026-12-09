@@ -1,6 +1,7 @@
 // The coverage report of one recorded run: the comment, the annotations, the outputs and the floors.
 // The coverage action reports the run it measured; the merge action, the run it merged.
-import { relative } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { changedNeeds, comment, input, needAnnotations, percentage } from './lib.mjs';
 import { environment, error, publish, query, reachBase } from './runner.mjs';
 
@@ -32,28 +33,19 @@ export async function report({ binary, version, cwd, workspace, pull, base, reco
       }
     }
 
-    let patch;
-    let needs;
-    let patchError;
+    let changed;
+    let changedError;
     if (base) {
       if (reachBase(cwd, base)) {
         const floor = input(environment, 'min-changed-lines');
-        let result = {};
-        try {
-          result = query(binary, cwd, ['runs', recorded, 'patch', '--base', base, ...(floor ? ['--min-lines', floor] : [])]);
-        } catch (thrown) {
-          result = { data: { reasons: [thrown.message.split('\n')[0]] } };
-        }
-        if (result.data?.patch) {
-          patch = result.data.patch;
-          needs = result.data.needs;
-          if (patch.eligible > 0) outputs['changed-lines'] = percentage(patch.covered, patch.eligible).replace('%', '');
-          if (result.data.result === 'fail') floors.push(`changed lines ${percentage(patch.covered, patch.eligible)}, below ${floor}%`);
-        } else {
-          patchError = (result.data?.reasons ?? [result.reply?.error?.message ?? 'the run could not be mapped onto the change']).join('; ');
+        ({ changed, changedError } = changedLines(binary, cwd, recorded, base, floor));
+        if (changed) {
+          if (changed.eligible > 0) outputs['changed-lines'] = percentage(changed.covered, changed.eligible).replace('%', '');
+          if (floor && changed.outcome.result === 'fail') floors.push(`changed lines ${percentage(changed.covered, changed.eligible)}, below ${floor}%`);
+          else if (floor && changed.outcome.result !== 'pass') floors.push(`changed lines: ${changed.outcome.reasons.join('; ')}`);
         }
       } else {
-        patchError = `the history between this commit and ${base.slice(0, 12)} could not be fetched.`;
+        changedError = `the history between this commit and ${base.slice(0, 12)} could not be fetched.`;
       }
     }
 
@@ -62,26 +54,13 @@ export async function report({ binary, version, cwd, workspace, pull, base, reco
     const servers = [];
     for (const companion of (summary.companions ?? []).filter((each) => each.role === 'server')) {
       const server = { language: companion.language, summary: query(binary, cwd, ['runs', companion.id]).data };
-      if (base && patch) {
-        try {
-          const result = query(binary, cwd, ['runs', companion.id, 'patch', '--base', base]);
-          if (result.data?.patch) {
-            server.patch = result.data.patch;
-            server.needs = result.data.needs;
-          } else server.patchError = (result.data?.reasons ?? ['the run could not be mapped onto the change']).join('; ');
-        } catch (thrown) {
-          server.patchError = thrown.message.split('\n')[0];
-        }
-      }
+      if (base && changed) Object.assign(server, changedLines(binary, cwd, companion.id, base));
       servers.push(server);
     }
-    body = comment({ title, command, origin, version, summary, patch, needs, patchError, servers, floors, links, base });
+    body = comment({ title, command, origin, version, summary, changed, changedError, servers, floors, links, base });
 
-    if (patch && input(environment, 'annotate', 'true') === 'true') {
-      const left = [
-        ...changedNeeds(patch, needs),
-        ...servers.filter((server) => server.patch).flatMap((server) => changedNeeds(server.patch, server.needs)),
-      ];
+    if (changed && input(environment, 'annotate', 'true') === 'true') {
+      const left = [changed, ...servers.map((server) => server.changed)].filter(Boolean).flatMap((each) => each.needs);
       for (const line of needAnnotations(left, inRepository)) console.log(line);
     }
   }
@@ -92,6 +71,37 @@ export async function report({ binary, version, cwd, workspace, pull, base, reco
   if (floors.length > 0) {
     for (const floor of floors) error('Coverage below the floor', floor);
     process.exit(1);
+  }
+}
+
+/// One run on the lines changed since `base`: what `check --diff` counts and judges against the
+/// changed-lines floor, and what `gaps --diff` says each changed line still needs. A run that
+/// cannot be read against the change gives the reason instead.
+export function changedLines(binary, cwd, run, base, floor = '') {
+  try {
+    const check = query(binary, cwd, ['runs', run, 'check', '--diff', base, ...(floor ? ['--min-lines', floor] : [])]);
+    const lines = check.data?.view?.totals?.find((total) => total.metric === 'lines');
+    if (!lines) return { changedError: check.reply?.error?.message ?? 'the run could not be mapped onto the change' };
+    // `--limit 0` lists every changed file with a gap, on one page.
+    const gaps = query(binary, cwd, ['runs', run, 'gaps', '--diff', base, '--limit', '0']).data.gaps;
+    const read = (file) => {
+      try {
+        return readFileSync(join(cwd, file), 'utf8');
+      } catch {
+        return undefined;
+      }
+    };
+    return {
+      changed: {
+        covered: lines.covered,
+        eligible: lines.eligible,
+        outcome: check.data.outcome,
+        unmeasuredFiles: check.data.diff.unmeasuredFiles,
+        needs: changedNeeds(gaps, read),
+      },
+    };
+  } catch (thrown) {
+    return { changedError: thrown.message.split('\n')[0] };
   }
 }
 

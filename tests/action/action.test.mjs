@@ -108,16 +108,15 @@ test('a server the tests drove has its own section, and a file it measured is no
     command: 'npx playwright test',
     version: '4.9.0',
     summary: { coverage: coverage(7, 7), tests: 5 },
-    patch: { eligible: 2, covered: 2, files: [{ file: 'src/front.js', uncovered: [] }], missingFromRun: ['app/views.py', 'docs/notes.py'] },
+    changed: { eligible: 2, covered: 2, needs: [], unmeasuredFiles: ['app/views.py', 'docs/notes.py'] },
     servers: [
       {
         language: 'Python',
         summary: { coverage: coverage(28, 30), tests: 5 },
-        patch: { eligible: 4, covered: 3, files: [{ file: 'app/views.py', uncovered: [12] }], missingFromRun: ['src/front.js', 'docs/notes.py'] },
+        changed: { eligible: 4, covered: 3, needs: [{ file: 'app/views.py', line: 12, state: 'missing', needs: [] }], unmeasuredFiles: ['src/front.js', 'docs/notes.py'] },
       },
     ],
   });
-  // A Supercov that says only which changed lines ran: each one no test ran is an item.
   assert.match(body, /#### Python server\n\n\*\*1 changed line needs a test\.\*\* 3 of 4 changed lines ran in a test \(75\.00%\)\.\n\n- \[ \] `app\/views\.py:12` not run by any test\n/);
   assert.match(body, /\*\*Every changed line is tested:\*\* all 2 changed lines ran in a test/);
   // Missing only where no run measured it.
@@ -137,8 +136,7 @@ test('what a test still needs is a checklist, cut at the limit with the command 
     command: 'npm test',
     version: '4.34.0',
     summary: { coverage, tests: 1 },
-    patch: { eligible: 4, covered: 2, files: [] },
-    needs,
+    changed: { eligible: 4, covered: 2, needs, unmeasuredFiles: [] },
     base: '0123456789abcdef',
     links: (file, start) => `https://example.com/${file}#L${start}`,
     limit: 2,
@@ -146,15 +144,30 @@ test('what a test still needs is a checklist, cut at the limit with the command 
   assert.match(body, /\*\*3 changed lines need a test\.\*\* 2 of 4 changed lines ran in a test \(50\.00%\)\./);
   assert.ok(body.includes('- [ ] [`src/a.js:3`](https://example.com/src/a.js#L3) partly run; decision never true: `if (a) {`\n'), body);
   assert.ok(body.includes('- [ ] [`src/a.js:4`](https://example.com/src/a.js#L4) not run by any test: `return 1;`\n'), body);
-  assert.ok(body.includes('1 more line: `npx supercov runs latest patch --base 0123456789ab` lists every one.'), body);
+  assert.ok(body.includes('1 more line: `npx supercov runs latest gaps --diff 0123456789ab` lists every one.'), body);
   assert.doesNotMatch(body, /src\/b\.js/);
-  const none = comment({ title: 'Coverage', command: 'npm test', version: '4.34.0', summary: { coverage, tests: 1 }, patch: { eligible: 0, covered: 0, files: [] }, needs: [] });
+  const none = comment({ title: 'Coverage', command: 'npm test', version: '4.34.0', summary: { coverage, tests: 1 }, changed: { eligible: 0, covered: 0, needs: [], unmeasuredFiles: [] } });
   assert.match(none, /\*\*Changed lines:\*\* nothing executable changed\./);
-  const many = comment({ title: 'Coverage', command: 'npm test', version: '4.34.0', summary: { coverage, tests: 1 }, patch: { eligible: 30, covered: 0, files: [] }, needs: Array.from({ length: 23 }, (_, line) => ({ file: 'a.js', line, state: 'missing', needs: [] })), limit: 20 });
-  assert.ok(many.includes('3 more lines: `npx supercov runs latest patch --base <base>` lists every one.'), many);
+  const many = comment({ title: 'Coverage', command: 'npm test', version: '4.34.0', summary: { coverage, tests: 1 }, changed: { eligible: 30, covered: 0, needs: Array.from({ length: 23 }, (_, line) => ({ file: 'a.js', line, state: 'missing', needs: [] })), unmeasuredFiles: [] }, limit: 20 });
+  assert.ok(many.includes('3 more lines: `npx supercov runs latest gaps --diff <base>` lists every one.'), many);
   assert.match(none, /<a href="https:\/\/supercov\.com\/docs\/github-action">Add it to your repository<\/a><\/sub>\n$/);
-  assert.deepEqual(changedNeeds({ files: [{ file: 'x.js', uncovered: [2] }] }, undefined), [{ file: 'x.js', line: 2, state: 'missing', needs: [] }]);
-  assert.deepEqual(changedNeeds(undefined, undefined), []);
+  // What `gaps --diff --json` lists, as items: the line itself where the file can be read, and
+  // a line whose only gap is outside measurement is no item.
+  const gaps = [
+    {
+      file: 'x.js',
+      gapLines: [
+        { line: 2, state: 'missing', source: 'rate', obligations: [{ kind: 'function' }, { kind: 'line' }] },
+        { line: 3, state: 'part', source: 'c ? 1 : 0', obligations: [{ kind: 'branch', missing: 'true' }, { kind: 'branch', missing: 'true' }, { kind: 'branch', missing: 'catch entered' }, { kind: 'mcdc', needs: '`c` true' }, { kind: 'statement' }, { kind: 'line' }] },
+        { line: 4, state: 'limited', obligations: [] },
+      ],
+    },
+  ];
+  assert.deepEqual(changedNeeds(gaps, () => 'one\n  function rate() {\n'), [
+    { file: 'x.js', line: 2, state: 'missing', source: 'function rate() {', needs: [] },
+    { file: 'x.js', line: 3, state: 'part', source: 'c ? 1 : 0', needs: ['decision never true', 'branch outcome not observed: catch entered', 'needs `c` true', 'statement not executed', 'line not executed'] },
+  ]);
+  assert.deepEqual(changedNeeds(undefined), []);
 });
 
 test('lines no test ran are marked as ranges, and a line run in part with what it lacks', () => {

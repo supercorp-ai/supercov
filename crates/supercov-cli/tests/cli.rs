@@ -371,13 +371,13 @@ fn a_failing_suite_keeps_its_exit_status_and_cannot_pass_a_gate() {
     assert_eq!(failed["ok"], true, "{failed}");
 }
 
-/// A patch says what a test still needs on each changed line, as `file`
-/// says it: a line no test ran, and a line a test ran without taking its
-/// other way, with the outcomes and conditions never seen. `--json` gives
-/// them as `needs`, under the same test filter as the rest.
+/// `gaps --diff` and `file --diff` list only the gaps on the lines a change
+/// added or modified, with what a test still needs on each: a line no test
+/// ran, and a line a test ran without taking its other way. `check --diff`
+/// counts the same lines, every kind, exactly.
 #[test]
-fn patch_says_what_a_test_still_needs_on_each_changed_line() {
-    let project = Project::cart("patch-needs");
+fn changed_lines_say_what_a_test_still_needs_on_each() {
+    let project = Project::cart("diff-needs");
     project.edit(
         "src/cart.js",
         "  if (express || sum < 50) {\n    return express ? 15 : 5;",
@@ -385,205 +385,274 @@ fn patch_says_what_a_test_still_needs_on_each_changed_line() {
     );
     project.measure(&[]);
     let text = project
-        .supercov(&["runs", "patch", "--base", "HEAD"])
+        .supercov(&["runs", "latest", "gaps", "--diff", "HEAD"])
         .succeeds();
     contains_all(
         &text,
         &[
-            "What a test still needs on the changed lines:",
-            "  src/cart.js:13  partly run   if (express || sum < 40) {\n      decision never true\n",
-            "  src/cart.js:14  not run      return express ? 16 : 5;\n",
+            "Gaps on the lines changed since HEAD (the working tree against the merge base ",
+            "src/cart.js  1 line not executed, 1 statement not executed, 3 branch outcomes not taken, 3 MC/DC conditions not shown",
+            "   13  PARTIAL       express || sum < 40\n       Unobserved: decision never true\n",
+            "   14  NOT COVERED   express\n",
+            "showing 1-1 of 1 changed files with gaps",
         ],
     );
+    // Lines the change did not touch are not its gaps.
+    assert!(!text.contains("   20  "), "{text}");
     let json = project
         .supercov(&[
             "runs",
-            "patch",
-            "--base",
+            "latest",
+            "gaps",
+            "--diff",
             "HEAD",
             "--json",
             "--test-file",
             "test/cart.test.js",
         ])
         .json();
-    let needs = json["data"]["needs"].as_array().unwrap();
-    assert_eq!(needs.len(), 2, "{json}");
-    assert_eq!(needs[0]["file"], "src/cart.js");
-    assert_eq!(needs[0]["line"], 13);
-    assert_eq!(needs[0]["state"], "part");
-    assert!(
-        needs[0]["needs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|need| need == "decision never true"),
-        "{json}"
-    );
-    assert_eq!(needs[1]["line"], 14);
-    assert_eq!(needs[1]["state"], "missing");
-    assert_eq!(needs[0]["source"], "if (express || sum < 40) {");
-    assert_eq!(needs[1]["source"], "return express ? 16 : 5;");
-    // A line no test ran needs only that: what is inside it follows.
-    assert_eq!(needs[1]["needs"], serde_json::json!([]), "{json}");
-
-    // Two conditions of one decision that one test would show are named
-    // once, each fact before the test that would show it.
-    project.git(&["checkout", "--", "src/cart.js"]);
-    project.edit(
-        "src/cart.js",
-        "  return Math.round(sum * 100) / 100;",
-        "  if (coupon && coupon.percent > 100) {\n    sum = 0;\n  }\n  return Math.round(sum * 100) / 100;",
-    );
-    project.measure(&[]);
-    let json = project
-        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
-        .json();
-    assert_eq!(json["data"]["needs"][0]["line"], 9, "{json}");
-    let needs = json["data"]["needs"][0]["needs"].as_array().unwrap();
-    let words = needs
+    assert_eq!(json["data"]["diff"]["base"], "HEAD", "{json}");
+    assert_eq!(json["data"]["diff"]["commit"], serde_json::Value::Null);
+    let gaps = json["data"]["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1, "{json}");
+    assert_eq!(gaps[0]["file"], "src/cart.js");
+    let lines = gaps[0]["gapLines"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|need| need.as_str().unwrap())
+        .map(|gap| {
+            (
+                gap["line"].as_u64().unwrap(),
+                gap["state"].as_str().unwrap(),
+            )
+        })
         .collect::<Vec<_>>();
-    let once = words.iter().collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(once.len(), words.len(), "{json}");
-    let tests = words
-        .iter()
-        .position(|need| need.starts_with("needs "))
-        .unwrap();
-    assert!(
-        words[..tests].iter().all(|need| !need.contains("needs ")),
-        "{json}"
+    assert_eq!(lines, [(13, "part"), (14, "missing")], "{json}");
+    assert_eq!(gaps[0]["counts"]["uncoveredLines"], 1, "{json}");
+    assert_eq!(gaps[0]["counts"]["missingMcdcConditions"], 3, "{json}");
+
+    // One file's detail says the same of its changed lines.
+    let file = project
+        .supercov(&["runs", "latest", "file", "src/cart.js", "--diff", "HEAD"])
+        .succeeds();
+    contains_all(
+        &file,
+        &[
+            "src/cart.js, on the lines changed since HEAD (the working tree against the merge base ",
+            "  Lines not executed              1\n",
+            "  Branch outcomes not taken       3\n",
+            "showing 1-2 of 2 gap lines",
+        ],
     );
-    assert_eq!(
-        words[tests..],
-        ["needs `coupon` true, `coupon.percent > 100` true, decision true"],
-        "{json}"
+    let file = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "file",
+            "src/cart.js",
+            "--diff",
+            "HEAD",
+            "--json",
+            "--limit",
+            "1",
+        ])
+        .json();
+    assert_eq!(file["data"]["diff"]["base"], "HEAD", "{file}");
+    assert_eq!(file["data"]["totalGapLines"], 2, "{file}");
+    // The next page stays on the change.
+    let paged = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "file",
+            "src/cart.js",
+            "--diff",
+            "HEAD",
+            "--limit",
+            "1",
+        ])
+        .succeeds();
+    assert!(
+        paged.contains("file --diff 'HEAD' 'src/cart.js' --offset 1 --limit 1"),
+        "{paged}"
     );
 
-    // A change every test runs all of leaves nothing to say.
+    // Every kind of the changed lines, counted exactly.
+    let check = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "100",
+            "--min-branches",
+            "100",
+            "--min-mcdc",
+            "100",
+        ])
+        .exits(1);
+    contains_all(
+        &check,
+        &[
+            "on the lines changed since HEAD (the working tree against the merge base ",
+            "  lines         50.00%  1/2  (floor 100%)\n",
+            "  branches      25.00%  1/4  (floor 100%)\n",
+            "  mcdc           0.00%  0/3  (floor 100%)\n",
+            "  (changed lines): lines 50.00%  1/2 below 100%\n",
+            "What each changed line needs: supercov runs ",
+        ],
+    );
+    assert!(!check.contains("Note:"), "the whole suite ran: {check}");
+
+    // A change every test runs all of leaves nothing to say, and a floor
+    // on a kind it has none of does not apply.
     project.git(&["checkout", "--", "src/cart.js"]);
     project.edit("src/cart.js", "  let sum = 0;", "  let sum = 0 * 1;");
     project.measure(&[]);
-    let covered = project
-        .supercov(&["runs", "patch", "--base", "HEAD"])
+    let none = project
+        .supercov(&["runs", "latest", "gaps", "--diff", "HEAD"])
         .succeeds();
-    assert!(!covered.contains("What a test still needs"), "{covered}");
-    let covered = project
-        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
-        .json();
-    assert_eq!(covered["data"]["needs"], serde_json::json!([]), "{covered}");
-}
-
-/// A JVM run counts statements as its lines, so a changed `if` is no line
-/// of its own; a patch still lists what a test needs on it.
-#[test]
-fn a_patch_lists_what_a_changed_jvm_decision_needs() {
-    let maven = std::process::Command::new("mvn")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success());
-    if !maven {
-        return;
-    }
-    let project = Project::empty("patch-needs-jvm");
-    project.write("pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>example</groupId>\n  <artifactId>shipping</artifactId>\n  <version>1.0</version>\n  <properties>\n    <maven.compiler.source>17</maven.compiler.source>\n    <maven.compiler.target>17</maven.compiler.target>\n    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>\n  </properties>\n  <dependencies>\n    <dependency>\n      <groupId>org.junit.jupiter</groupId>\n      <artifactId>junit-jupiter</artifactId>\n      <version>5.10.2</version>\n      <scope>test</scope>\n    </dependency>\n  </dependencies>\n  <build>\n    <plugins>\n      <plugin>\n        <groupId>org.apache.maven.plugins</groupId>\n        <artifactId>maven-surefire-plugin</artifactId>\n        <version>3.2.5</version>\n      </plugin>\n    </plugins>\n  </build>\n</project>\n");
-    project.write(
-        "src/main/java/shop/Shipping.java",
-        "package shop;\n\npublic final class Shipping {\n    public static int cost(int weight, boolean express, boolean member) {\n        int cost = 5 + weight * 2;\n        if (express) {\n            cost *= 2;\n        }\n        return cost;\n    }\n}\n",
-    );
-    project.write("src/test/java/shop/ShippingTest.java", "package shop;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass ShippingTest {\n    @Test\n    void standard() {\n        assertEquals(9, Shipping.cost(2, false, false));\n    }\n\n    @Test\n    void members() {\n        assertEquals(9, Shipping.cost(2, false, true));\n    }\n}\n");
-    project.git(&["init", "-q"]);
-    project.commit("shipping");
-    project.edit(
-        "src/main/java/shop/Shipping.java",
-        "        return cost;",
-        "        if (member && express) {\n            cost -= 3;\n        }\n        return cost;",
-    );
-    project.supercov(&["test"]).succeeds();
-    let json = project
-        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
-        .json();
-    let needs = json["data"]["needs"].as_array().unwrap();
-    let decision = needs
-        .iter()
-        .find(|need| need["source"] == "if (member && express) {")
-        .unwrap_or_else(|| panic!("{json}"));
-    assert_eq!(decision["line"], 9, "{json}");
-    assert_eq!(decision["state"], "part", "{json}");
-    // The JVM reports the decision never true once per condition: said once.
-    assert_eq!(
-        decision["needs"],
-        serde_json::json!([
-            "decision never true",
-            "`member` was seen both ways but never deciding the result alone",
-            "`express` was never true",
-            "needs `member` true, `express` true, decision true"
-        ]),
-        "{json}"
-    );
     assert!(
-        needs
-            .iter()
-            .any(|need| need["source"] == "cost -= 3;" && need["state"] == "missing"),
-        "{json}"
+        none.contains("None: the selected tests cover every changed line the run measured"),
+        "{none}"
+    );
+    let none = project
+        .supercov(&["runs", "latest", "gaps", "--diff", "HEAD", "--kind", "unit"])
+        .succeeds();
+    assert!(
+        none.contains("None: the selected tests cover every changed line the run measured"),
+        "{none}"
+    );
+    let file = project
+        .supercov(&["runs", "latest", "file", "src/cart.js", "--diff", "HEAD"])
+        .succeeds();
+    assert!(file.contains("No gap lines on the change"), "{file}");
+    let passed = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "100",
+            "--min-branches",
+            "100",
+        ])
+        .succeeds();
+    contains_all(
+        &passed,
+        &[
+            "  lines        100.00%  1/1  (floor 100%)\n",
+            "  branches         n/a  0/0  (floor 100%)  nothing of this kind changed\n",
+            "PASS: every floor is met on the changed lines.",
+        ],
     );
 }
 
-/// A line whose only gap is code outside measurement needs no test, so a
-/// patch through it lists nothing; and where the run cannot be read again
-/// for the files' detail, the patch is refused, saying so.
+/// A decision split over lines is on the change when any line of its
+/// condition changed; the outcomes of the `if`, listed where it starts, and
+/// the loop around a changed line are not.
 #[test]
-fn a_patch_leaves_out_what_cannot_be_measured_and_refuses_unread_detail() {
-    let project = Project::empty("patch-limited");
-    project.write("package.json", r#"{ "name": "limited" }"#);
-    project.write(
-        "src/scoped.js",
-        "const scope = { value: 7 };\nfunction sloppy() {\n  with (scope) {\n    return value;\n  }\n}\nfunction sum(a, b) {\n  return a + b;\n}\nmodule.exports = { sloppy, sum };\n",
-    );
-    project.write(
-        "test/scoped.test.js",
-        "const test = require(\"node:test\");\nconst assert = require(\"node:assert/strict\");\nconst { sloppy, sum } = require(\"../src/scoped.js\");\ntest(\"sloppy reads the scope\", () => assert.equal(sloppy(), 7));\ntest(\"sum adds\", () => assert.equal(sum(1, 2), 3));\n",
-    );
-    project.git(&["init", "-q"]);
-    project.commit("scoped");
-    project.edit("src/scoped.js", "  return a + b;", "  return b + a;");
-    // The line whose body is outside measurement changes too.
+fn a_decision_is_on_a_change_by_any_line_of_its_condition() {
+    let project = Project::cart("diff-decision");
     project.edit(
-        "src/scoped.js",
-        "  with (scope) {",
-        "  with (scope) { // the scope",
+        "src/cart.js",
+        "  if (coupon && coupon.percent > 0) {",
+        "  if (coupon &&\n    coupon.percent > 0) {",
+    );
+    project.commit("split");
+    project.edit(
+        "src/cart.js",
+        "    coupon.percent > 0) {",
+        "    coupon.percent > 1) {",
+    );
+    project.edit(
+        "src/cart.js",
+        "    sum += item.price * item.quantity;",
+        "    sum += item.quantity * item.price;",
     );
     project.measure(&[]);
-    let patch = project
-        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
+    let json = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-mcdc",
+            "0",
+            "--json",
+        ])
         .json();
-    // Both changed lines ran; the one whose body is outside measurement
-    // leaves nothing for a test.
-    assert_eq!(patch["data"]["patch"]["covered"], 2, "{patch}");
-    assert_eq!(
-        patch["data"]["patch"]["files"][0]["executable"],
-        serde_json::json!([3, 8]),
-        "{patch}"
-    );
-    assert_eq!(patch["data"]["needs"], serde_json::json!([]), "{patch}");
+    let total = |metric: &str| {
+        json["data"]["view"]["totals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|total| total["metric"] == metric)
+            .map(|total| total["eligible"].as_u64().unwrap())
+            .unwrap()
+    };
+    assert_eq!(total("mcdc"), 2, "{json}");
+    assert_eq!(total("branches"), 0, "{json}");
+    assert_eq!(total("lines"), 1, "{json}");
+}
 
-    // The runs are listed once for the patch and again for the detail.
-    let refused = project
+/// Gaps on a change are read from the run's index as every other answer is:
+/// an index that cannot be read, or a filter no test of the run matches,
+/// refuses the answer rather than listing nothing; a check of the change
+/// whose evidence cannot be read is refused too.
+#[test]
+fn gaps_on_a_change_that_cannot_be_read_are_refused() {
+    let project = Project::cart("diff-gaps-refused");
+    project.edit(
+        "src/cart.js",
+        "  return items.map((item) => item.name).join(\", \");",
+        "  const names = items.map((item) => item.name);\n  return names.join(\", \");",
+    );
+    project.measure(&[]);
+    let unread = project
         .supercov_with(
-            &["runs", "patch", "--base", "HEAD"],
+            &["runs", "latest", "gaps", "--diff", "HEAD"],
             &[(
                 "SUPERCOV_TEST_FAULT",
-                "fs.read_dir#run-store.discover-runs@2",
+                "coverage-index-read#coverage-query.read",
             )],
         )
         .exits(2);
-    assert!(refused.contains("[supercov]"), "{refused}");
-    assert!(!refused.contains("What a test still needs"), "{refused}");
+    assert!(unread.contains("coverage-query.read"), "{unread}");
+    let unmatched = project
+        .supercov(&["runs", "latest", "gaps", "--diff", "HEAD", "--kind", "e2e"])
+        .exits(2);
+    assert!(unmatched.contains("e2e"), "{unmatched}");
+    // The whole run's view is kept; the change's is built from the evidence,
+    // which cannot be read.
+    let unread = project.supercov_with(
+        &[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "1",
+        ],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "fs.read_from#evidence-archive.read.read-from",
+        )],
+    );
+    let said = unread.stderr();
+    assert_eq!(unread.code(), 2, "{said}");
+    assert!(fired_at(&said, "evidence-archive.read.read-from"), "{said}");
 }
 
 #[test]
-fn patch_judges_only_the_lines_a_change_touches() {
-    let project = Project::cart("patch");
+fn check_diff_judges_only_the_lines_a_change_touches() {
+    let project = Project::cart("diff-check");
     // An untested change: describe() gains a line no test runs.
     project.edit(
         "src/cart.js",
@@ -592,29 +661,53 @@ fn patch_judges_only_the_lines_a_change_touches() {
     );
     project.measure(&[]);
     let uncovered = project
-        .supercov(&["runs", "patch", "--base", "HEAD", "--min-lines", "100"])
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "100",
+        ])
         .exits(1);
-    contains_all(
-        &uncovered,
-        &["0 of 2 changed executable line(s) covered", "src/cart.js"],
+    assert!(
+        uncovered.contains("  lines          0.00%  0/2  (floor 100%)"),
+        "{uncovered}"
     );
     let annotated = project
-        .supercov(&["runs", "patch", "--base", "HEAD", "--annotate", "github"])
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "0",
+            "--annotate",
+            "github",
+        ])
         .succeeds();
     assert!(
-        annotated.contains("::warning file=src/cart.js,line=20"),
+        annotated.contains("::warning file=src/cart.js,line=20,endLine=21::Changed lines 20 to 21"),
         "{annotated}"
     );
-    // Annotations name files from the top of the repository: git asked
-    // where that is, after the four asks of the patch itself, and failing.
-    let unplaced = project
-        .supercov_with(
-            &["runs", "patch", "--base", "HEAD", "--annotate", "github"],
-            &[("SUPERCOV_TEST_FAULT", "git@5")],
-        )
-        .exits(2);
-    assert!(unplaced.contains("could not run git"), "{unplaced}");
-    assert!(!unplaced.contains("::warning"), "{unplaced}");
+    let capped = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "0",
+            "--annotate",
+            "github",
+            "--max-annotations",
+            "0",
+        ])
+        .succeeds();
+    assert!(!capped.contains("::warning"), "{capped}");
 
     // Tested now: the same change passes.
     project.edit(
@@ -626,17 +719,26 @@ fn patch_judges_only_the_lines_a_change_touches() {
     let covered = project
         .supercov(&[
             "runs",
-            "patch",
-            "--base",
+            "latest",
+            "check",
+            "--diff",
             "HEAD",
             "--min-lines",
             "100",
             "--json",
         ])
         .json();
-    assert_eq!(covered["ok"], true, "{covered}");
-    let text = covered.to_string();
-    assert!(text.contains("\"pass\""), "{text}");
+    assert_eq!(covered["data"]["outcome"]["result"], "pass", "{covered}");
+    assert_eq!(covered["data"]["diff"]["base"], "HEAD", "{covered}");
+    assert_eq!(
+        covered["data"]["diff"]["unmeasuredFiles"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        covered["data"]["partial"],
+        serde_json::Value::Null,
+        "{covered}"
+    );
 
     // Only a comment changed.
     project.commit("describe");
@@ -647,10 +749,20 @@ fn patch_judges_only_the_lines_a_change_touches() {
     );
     project.measure(&[]);
     let comment = project
-        .supercov(&["runs", "patch", "--base", "HEAD"])
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "100",
+        ])
         .succeeds();
-    assert!(comment.contains("No executable changes"), "{comment}");
-
+    assert!(
+        comment.contains("PASS: nothing these floors measure changed, so none of them applies."),
+        "{comment}"
+    );
     // Untracked new source counts as entirely added.
     project.write(
         "src/tax.js",
@@ -658,48 +770,282 @@ fn patch_judges_only_the_lines_a_change_touches() {
     );
     project.measure(&[]);
     let added = project
-        .supercov(&["runs", "patch", "--base", "HEAD", "--min-lines", "100"])
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "100",
+        ])
         .exits(1);
-    contains_all(
-        &added,
-        &["0 of 2 changed executable line(s) covered", "src/tax.js"],
+    assert!(
+        added.contains("  lines          0.00%  0/2  (floor 100%)"),
+        "{added}"
+    );
+    let exported = project
+        .supercov(&[
+            "runs", "latest", "gaps", "--diff", "HEAD", "--format", "jsonl",
+        ])
+        .succeeds();
+    assert!(
+        exported.lines().count() > 0
+            && exported
+                .lines()
+                .all(|row| row.contains("\"file\":\"src/tax.js\"")),
+        "{exported}"
     );
 
-    // A source change the run has not seen cannot be mapped.
-    project.edit("src/tax.js", "0.21", "0.2");
+    // Source added since the run, beside source it measured, is named; the
+    // run no longer matches the checkout, so it cannot be gated.
+    project.write("src/fees.js", "export const fee = 1;\n");
     let stale = project
-        .supercov(&["runs", "patch", "--base", "HEAD"])
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "100",
+        ])
         .exits(2);
-    assert!(stale.contains("cannot map a patch"), "{stale}");
+    contains_all(
+        &stale,
+        &[
+            "no longer matches the current checkout",
+            "Changed, and not measured by this run:\n  src/fees.js\n",
+        ],
+    );
+    std::fs::remove_file(project.root.join("src/fees.js")).unwrap();
+    let unknown = project.supercov(&[
+        "runs",
+        "latest",
+        "check",
+        "--diff",
+        "nope",
+        "--min-lines",
+        "1",
+    ]);
+    assert_eq!(unknown.code(), 2, "{}", unknown.stderr());
+    assert!(
+        unknown
+            .stderr()
+            .contains("--diff nope: git knows no commit by that name"),
+        "{}",
+        unknown.stderr()
+    );
+
+    // Committed, the run's commit is compared with where it left its base.
+    project.git(&["add", "src/tax.js"]);
+    project.commit("tax");
+    project.measure(&[]);
+    let committed = project.supercov(&[
+        "runs",
+        "latest",
+        "check",
+        "--diff",
+        "HEAD~1",
+        "--min-lines",
+        "100",
+        "--json",
+    ]);
+    assert_eq!(committed.code(), 1, "{}", committed.stderr());
+    let committed = committed.json();
+    assert_eq!(
+        committed["data"]["diff"]["commit"].as_str().map(str::len),
+        Some(40),
+        "{committed}"
+    );
 }
 
-/// A patch is read from git: where the branch left its base, the
-/// repository's top, the changed lines, the files not yet tracked. Git that
-/// cannot run for any of them refuses the patch, saying so.
+/// `--diff` is read from git: where the change left its base, the changed
+/// lines, the files not yet tracked, the repository's top for an
+/// annotation. Git that cannot run for any of them refuses, saying so.
 #[test]
-fn a_patch_whose_git_cannot_run_is_refused() {
-    let project = Project::cart("patch-git");
+fn a_diff_whose_git_cannot_run_is_refused() {
+    let project = Project::cart("diff-git");
     project.edit(
         "src/cart.js",
         "  return items.map((item) => item.name).join(\", \");",
         "  const names = items.map((item) => item.name);\n  return names.join(\", \");",
     );
     project.measure(&[]);
-    for fault in ["git@2", "git@3", "git@4"] {
-        let refused = project
-            .supercov_with(
-                &["runs", "patch", "--base", "HEAD"],
-                &[("SUPERCOV_TEST_FAULT", fault)],
-            )
-            .exits(2);
-        assert!(
-            refused.contains("could not run git: injected fault at git"),
-            "{fault}: {refused}"
-        );
+    let asked = [
+        "runs",
+        "latest",
+        "check",
+        "--diff",
+        "HEAD",
+        "--min-lines",
+        "0",
+        "--annotate",
+        "github",
+    ];
+    let mut refused = 0;
+    for at in 1..=12 {
+        let fault = format!("git@{at}");
+        let ran = project.supercov_with(&asked, &[("SUPERCOV_TEST_FAULT", &fault)]);
+        if ran.code() == 2 {
+            assert!(
+                ran.stderr().contains("could not run git"),
+                "{fault}: {}",
+                ran.stderr()
+            );
+            assert!(!ran.stdout().contains("::warning"), "{fault}");
+            refused += 1;
+        }
     }
-    project
-        .supercov(&["runs", "patch", "--base", "HEAD"])
+    assert!(refused >= 5, "every git ask of --diff refuses: {refused}");
+    project.supercov(&asked).succeeds();
+}
+
+/// Git names a file from the top (`web/src/cart.js`), the run from where
+/// it stood (`src/cart.js`), and a workflow marks a line by the first.
+#[test]
+fn a_diff_reads_a_project_kept_below_the_top_of_its_repository() {
+    let (_repository, project) = Project::cart_below("diff-below", "web");
+    project.edit(
+        "src/cart.js",
+        "  return items.map((item) => item.name).join(\", \");",
+        "  const names = items.map((item) => item.name);\n  return names.join(\", \");",
+    );
+    project.write(
+        "src/tax.js",
+        "export function rate(country) {\n  return country === \"LT\" ? 0.21 : 0;\n}\n",
+    );
+    project.measure(&[]);
+    let check = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "100",
+            "--annotate",
+            "github",
+        ])
+        .exits(1);
+    contains_all(
+        &check,
+        &[
+            "  lines          0.00%  0/4  (floor 100%)",
+            "::warning file=web/src/cart.js,line=",
+            "::warning file=web/src/tax.js,line=",
+        ],
+    );
+    let gaps = project
+        .supercov(&["runs", "latest", "gaps", "--diff", "HEAD", "--json"])
+        .json();
+    assert_eq!(gaps["data"]["gaps"].as_array().unwrap().len(), 2, "{gaps}");
+}
+
+#[test]
+fn a_diff_check_on_a_failing_run_shows_its_coverage_and_still_cannot_pass() {
+    let project = Project::cart("diff-failing");
+    project.edit(
+        "src/cart.js",
+        "  return items.map((item) => item.name).join(\", \");",
+        "  const names = items.map((item) => item.name);\n  return names.join(\", \");",
+    );
+    project.edit(
+        "test/cart.test.js",
+        "shipping(60, false), 0",
+        "shipping(60, false), 1",
+    );
+    project.supercov(&["--", "node", "--test"]).exits(1);
+    let human = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "100",
+        ])
+        .exits(2);
+    contains_all(
+        &human,
+        &[
+            "  lines          0.00%  0/2  (floor 100%)",
+            "the wrapped test command did not pass",
+        ],
+    );
+    let ran = project.supercov(&[
+        "runs",
+        "latest",
+        "check",
+        "--diff",
+        "HEAD",
+        "--min-lines",
+        "100",
+        "--json",
+    ]);
+    ran.exits(2);
+    let json = ran.json();
+    assert_eq!(json["data"]["outcome"]["result"], "error", "{json}");
+}
+
+/// `check` says when the run's command named some of the project's files:
+/// the floors apply to what those tests cover. A command naming none, or a
+/// merge of runs, is taken as the whole suite.
+#[test]
+fn check_says_when_the_run_measured_named_tests_only() {
+    let project = Project::cart("partial");
+    project.measure(&["test/cart.test.js"]);
+    let check = project
+        .supercov(&["runs", "latest", "check", "--min-lines", "10"])
         .succeeds();
+    assert!(
+        check.contains("\nNote: this run measured 1 test file with `node --test test/cart.test.js`, which names test/cart.test.js. The floors apply to what those tests cover, not to the project's whole suite. The project's test command is `npm test`.\n"),
+        "{check}"
+    );
+    let json = project
+        .supercov(&["runs", "latest", "check", "--min-lines", "10", "--json"])
+        .json();
+    assert_eq!(
+        json["data"]["partial"]["namedPaths"],
+        serde_json::json!(["test/cart.test.js"]),
+        "{json}"
+    );
+    assert_eq!(json["data"]["partial"]["testFiles"], 1, "{json}");
+    // The count is read from the run's index: one that cannot be read
+    // refuses the check rather than counting nothing.
+    let unread = project
+        .supercov_with(
+            &["runs", "latest", "check", "--min-lines", "10"],
+            &[("SUPERCOV_TEST_FAULT", "coverage-index@2")],
+        )
+        .exits(2);
+    assert!(
+        unread.contains("invalid coverage index") && !unread.contains("Note:"),
+        "{unread}"
+    );
+    let named = project.latest();
+
+    // Where the project's files name no command, the note says only what
+    // the run's named.
+    project.write(
+        "package.json",
+        r#"{ "name": "cart", "private": true, "type": "module" }"#,
+    );
+    let check = project.supercov(&["runs", "latest", "check", "--min-lines", "10"]);
+    let text = check.stdout();
+    assert!(text.contains("which names test/cart.test.js. The floors apply to what those tests cover, not to the project's whole suite.\n"), "{text}");
+    project.git(&["checkout", "--", "package.json"]);
+
+    // A merged run is of several commands.
+    project.measure(&["--test-name-pattern=shipping"]);
+    let other = project.latest();
+    project.supercov(&["merge", &named, &other]).succeeds();
+    let merged = project
+        .supercov(&["runs", "latest", "check", "--min-lines", "10"])
+        .succeeds();
+    assert!(!merged.contains("Note:"), "{merged}");
 }
 
 /// After a run, nothing of the rest of the repository stays in the
@@ -753,36 +1099,6 @@ fn a_package_run_leaves_no_way_to_its_repositorys_other_packages() {
             ran.stderr()
         );
     }
-}
-
-#[test]
-fn patch_reads_a_project_kept_below_the_top_of_its_repository() {
-    // Git names a file from the top (`web/src/cart.js`), the run from where
-    // it stood (`src/cart.js`), and a workflow marks a line by the first.
-    let (_repository, project) = Project::cart_below("patch-below", "web");
-    project.edit(
-        "src/cart.js",
-        "  return items.map((item) => item.name).join(\", \");",
-        "  const names = items.map((item) => item.name);\n  return names.join(\", \");",
-    );
-    project.write(
-        "src/tax.js",
-        "export function rate(country) {\n  return country === \"LT\" ? 0.21 : 0;\n}\n",
-    );
-    project.measure(&[]);
-    let patch = project
-        .supercov(&["runs", "patch", "--base", "HEAD", "--annotate", "github"])
-        .succeeds();
-    contains_all(
-        &patch,
-        &[
-            "0 of 4 changed executable line(s) covered",
-            "  src/cart.js: ",
-            "  src/tax.js: ",
-            "::warning file=web/src/cart.js,line=",
-            "::warning file=web/src/tax.js,line=",
-        ],
-    );
 }
 
 /// A script that answers each line typed to it and ends on the second.
@@ -2603,7 +2919,7 @@ fn every_subcommand_explains_itself_and_names_a_mistake() {
     project.measure(&[]);
     for (args, help) in [
         (vec!["runs", "check", "--help"], "check [--min-lines <pct>]"),
-        (vec!["runs", "patch", "--help"], "patch --base <ref>"),
+        (vec!["runs", "check", "--help"], "--diff <base>"),
         (
             vec!["runs", "report", "--help"],
             "--format lcov|cobertura|istanbul|istanbul-summary|clover|jacoco|sonar|html",
@@ -2630,23 +2946,42 @@ fn every_subcommand_explains_itself_and_names_a_mistake() {
             "--min-lines needs a percentage",
         ),
         (vec!["runs", "check", "--bogus"], "unknown option --bogus"),
-        (vec!["runs", "patch"], "patch needs --base <ref>"),
-        (vec!["runs", "patch", "--base"], "--base needs a value"),
+        (vec!["runs", "check", "--diff"], "--diff needs a value"),
         (
-            vec!["runs", "patch", "--base", "HEAD", "--min-lines", "x"],
-            "is not a percentage",
-        ),
-        (
-            vec!["runs", "patch", "--base", "HEAD", "--annotate", "gitlab"],
+            vec!["runs", "check", "--diff", "HEAD", "--annotate", "gitlab"],
             "--annotate only supports github",
         ),
         (
-            vec!["runs", "patch", "--base", "HEAD", "--max-annotations", "x"],
+            vec!["runs", "check", "--diff", "HEAD", "--max-annotations", "x"],
             "--max-annotations needs a whole number",
         ),
         (
-            vec!["runs", "patch", "--base", "HEAD", "--bogus"],
-            "unknown option --bogus",
+            vec![
+                "runs",
+                "check",
+                "--min-lines",
+                "100",
+                "--annotate",
+                "github",
+            ],
+            "--annotate github marks changed lines: give --diff <base>",
+        ),
+        (
+            vec!["runs", "latest", "line", "src/cart.js:1", "--diff", "HEAD"],
+            "--diff is only supported by",
+        ),
+        (
+            vec![
+                "runs",
+                "latest",
+                "file",
+                "src/cart.js",
+                "--group",
+                "decision",
+                "--diff",
+                "HEAD",
+            ],
+            "--group decision lists a file's decisions whole",
         ),
         (vec!["runs", "report"], "report needs --format"),
         (vec!["runs", "report", "--format"], "--format needs a value"),
@@ -3203,6 +3538,47 @@ fn a_closure_in_a_static_is_measured_and_a_const_block_is_declined_in_a_counted_
         check.stderr()
     );
     assert!(!out.contains("outside the source roots"), "{out}");
+
+    // On a change, the declined block is judged only where it changed: a
+    // floor on the lines holding it is left unjudged, and one beside it is
+    // not.
+    project.write(".gitignore", "target\n.supercov\n");
+    project.commit("contexts");
+    project.edit("src/lib.rs", "{ 2 + 1 }", "{ 1 + 2 }");
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    let changed = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "100",
+        ])
+        .exits(2);
+    assert!(
+        changed.contains("lines left 1 obligation(s) unmeasured"),
+        "{changed}"
+    );
+    project.git(&["checkout", "--", "src/lib.rs"]);
+    project.edit(
+        "src/lib.rs",
+        "let word = \"hi\";",
+        "let word = \"h\".to_owned() + \"i\";",
+    );
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "100",
+        ])
+        .succeeds();
 }
 
 #[test]
@@ -4801,45 +5177,6 @@ fn a_line_query_answers_every_line_it_can_and_warns_only_about_files_that_change
         changed.stderr().contains("stale run") && changed.stderr().contains("src/cart.js"),
         "{}",
         changed.stderr()
-    );
-}
-
-#[test]
-fn a_patch_on_a_failing_run_shows_its_coverage_and_still_cannot_pass() {
-    let project = Project::cart("patch-failing");
-    project.edit(
-        "src/cart.js",
-        "  return items.map((item) => item.name).join(\", \");",
-        "  const names = items.map((item) => item.name);\n  return names.join(\", \");",
-    );
-    project.edit(
-        "test/cart.test.js",
-        "shipping(60, false), 0",
-        "shipping(60, false), 1",
-    );
-    project.supercov(&["--", "node", "--test"]).exits(1);
-    let human = project
-        .supercov(&["runs", "patch", "--base", "HEAD"])
-        .exits(2);
-    contains_all(
-        &human,
-        &[
-            "this run cannot pass a patch gate",
-            "0 of 2 changed executable line(s) covered",
-            "src/cart.js",
-        ],
-    );
-    let ran = project.supercov(&["runs", "patch", "--base", "HEAD", "--json"]);
-    ran.exits(2);
-    let json = ran.json();
-    assert_eq!(json["data"]["result"], "error", "{json}");
-    assert_eq!(json["data"]["patch"]["eligible"], 2, "{json}");
-    assert_eq!(json["data"]["patch"]["covered"], 0, "{json}");
-    assert!(
-        json["data"]["reasons"]
-            .as_array()
-            .is_some_and(|reasons| !reasons.is_empty()),
-        "{json}"
     );
 }
 
@@ -10751,8 +11088,8 @@ fn a_floor_on_what_a_run_has_none_of_cannot_pass() {
 }
 
 #[test]
-fn the_latest_run_answers_patch_and_report_without_its_id() {
-    let project = Project::empty("latest-patch");
+fn the_latest_run_answers_check_and_report_without_its_id() {
+    let project = Project::empty("latest-check");
     project.write(
         "package.json",
         r#"{ "name": "latest", "private": true, "type": "module" }"#,
@@ -10770,13 +11107,13 @@ fn the_latest_run_answers_patch_and_report_without_its_id() {
     project.write("src/sign.js", &format!("// Which side of zero.\n{sign}"));
     project.measure(&[]);
     let quiet = project
-        .supercov(&["runs", "patch", "--base", "HEAD", "--min-lines", "90"])
+        .supercov(&["runs", "check", "--diff", "HEAD", "--min-lines", "90"])
         .succeeds();
     contains_all(
         &quiet,
         &[
-            "No executable changes.",
-            "PASS: nothing executable changed, so 90% does not apply.",
+            "  lines            n/a  0/0  (floor 90%)  nothing of this kind changed",
+            "PASS: nothing these floors measure changed, so none of them applies.",
         ],
     );
 
@@ -10786,14 +11123,22 @@ fn the_latest_run_answers_patch_and_report_without_its_id() {
         "export function sign(n) {\n  if (n > 0) {\n    return 1;\n  }\n  if (n < -100) {\n    const big = n * 2;\n    return big;\n  }\n  return -1;\n}\n",
     );
     project.measure(&[]);
-    let patch = project
-        .supercov(&["runs", "patch", "--base", "HEAD"])
-        .succeeds();
+    let check = project
+        .supercov(&[
+            "runs",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "90",
+            "--per-file",
+        ])
+        .exits(1);
     contains_all(
-        &patch,
+        &check,
         &[
-            "1 of 3 changed executable line(s) covered (33.33%)",
-            "src/sign.js: 6-7\n",
+            "  lines         33.33%  1/3  (floor 90%)",
+            "  src/sign.js: lines 33.33%  1/3 below 90%\n    uncovered lines: 6, 7\n",
         ],
     );
 
@@ -12368,8 +12713,8 @@ fn every_view_names_its_filters_pages_and_notes() {
 }
 
 #[test]
-fn check_patch_and_affected_tests_answer_or_say_what_is_missing() {
-    let project = Project::cart("check-patch-affected");
+fn check_and_affected_tests_answer_or_say_what_is_missing() {
+    let project = Project::cart("check-affected");
     project.measure(&[]);
     contains_all(
         &project
@@ -12406,13 +12751,12 @@ fn check_patch_and_affected_tests_answer_or_say_what_is_missing() {
             &["runs", "run_0000000000000000"][..],
             "Coverage run not found: run_0000000000000000",
         ),
-        (&["runs", "latest", "patch"][..], "patch needs --base <ref>"),
         (
-            &["runs", "latest", "patch", "--json"][..],
-            "patch needs --base <ref>",
+            &["runs", "latest", "check", "--diff"][..],
+            "--diff needs a value",
         ),
         (
-            &["runs", "latest", "patch", "extra"][..],
+            &["runs", "latest", "check", "--diff", "HEAD", "extra"][..],
             "unknown option extra",
         ),
         (
@@ -12599,8 +12943,8 @@ fn tests_affected_reads_formatting_other_runners_and_dependencies_apart() {
 }
 
 #[test]
-fn a_patch_counts_changed_and_untracked_lines_against_its_base() {
-    let project = Project::cart("patch-lines");
+fn check_diff_counts_changed_and_untracked_lines_against_its_base() {
+    let project = Project::cart("diff-lines");
     project.write(
         "src/cart.js",
         &format!(
@@ -12610,62 +12954,66 @@ fn a_patch_counts_changed_and_untracked_lines_against_its_base() {
     );
     project.write("src/new.js", "export const fresh = 1;\n");
     project.measure(&[]);
-    let lines = [
-        "0 of 3 changed executable line(s) covered (0.00%)",
-        "src/cart.js: 23-24",
-        "src/new.js: 1",
-    ];
+    let check = |extra: &[&str]| {
+        let mut args = vec!["runs", "latest", "check", "--diff", "HEAD"];
+        args.extend_from_slice(extra);
+        project.supercov(&args)
+    };
     contains_all(
-        &project
-            .supercov(&["runs", "latest", "patch", "--base", "HEAD"])
-            .succeeds(),
-        &lines,
+        &check(&["--min-lines", "90"]).exits(1),
+        &[
+            "  lines          0.00%  0/3  (floor 90%)",
+            "FAIL: 1 floor(s) not met.",
+        ],
     );
-    let json = project
-        .supercov(&["runs", "latest", "patch", "--base", "HEAD", "--json"])
-        .json();
-    assert_eq!(json["data"]["patch"]["eligible"], 3, "{json}");
+    let json = check(&["--min-lines", "90", "--json"]).json();
+    assert_eq!(json["data"]["view"]["totals"][0]["eligible"], 3, "{json}");
+    let gaps = project
+        .supercov(&["runs", "latest", "gaps", "--diff", "HEAD"])
+        .succeeds();
+    contains_all(&gaps, &["src/cart.js  ", "src/new.js  "]);
+    // A page of the changed files names the next, and a page past the last
+    // lists none of them.
+    let first = project
+        .supercov(&["runs", "latest", "gaps", "--diff", "HEAD", "--limit", "1"])
+        .succeeds();
+    assert!(
+        first.contains("gaps --diff 'HEAD' --offset 1 --limit 1"),
+        "{first}"
+    );
+    let past = project
+        .supercov(&["runs", "latest", "gaps", "--diff", "HEAD", "--offset", "5"])
+        .succeeds();
+    assert!(!past.contains(".js  "), "{past}");
+    let annotated = check(&[
+        "--min-lines",
+        "0",
+        "--annotate",
+        "github",
+        "--max-annotations",
+        "1",
+    ])
+    .succeeds();
+    assert_eq!(annotated.matches("::warning").count(), 1, "{annotated}");
     contains_all(
         &project
             .supercov(&[
                 "runs",
                 "latest",
-                "patch",
-                "--base",
-                "HEAD",
+                "check",
+                "--diff",
+                "nope-ref",
                 "--min-lines",
-                "90",
+                "1",
             ])
-            .exits(1),
-        &["FAIL: below 90%"],
-    );
-    let annotated = project
-        .supercov(&[
-            "runs",
-            "latest",
-            "patch",
-            "--base",
-            "HEAD",
-            "--annotate",
-            "github",
-            "--max-annotations",
-            "1",
-        ])
-        .succeeds();
-    assert_eq!(annotated.matches("::warning").count(), 1, "{annotated}");
-    contains_all(
-        &project
-            .supercov(&["runs", "latest", "patch", "--base", "nope-ref"])
             .exits(2),
-        &["git merge-base nope-ref HEAD failed"],
+        &["--diff nope-ref: git knows no commit by that name"],
     );
-    // A run of another tree cannot map this one's patch.
+    // A run of another tree cannot map this one's change.
     project.write("src/cart.js", common::CART);
     contains_all(
-        &project
-            .supercov(&["runs", "latest", "patch", "--base", "HEAD"])
-            .exits(2),
-        &["the run no longer matches the current checkout"],
+        &check(&["--min-lines", "1"]).exits(2),
+        &["instrumented source changed"],
     );
 }
 
@@ -13991,21 +14339,21 @@ fn a_failed_projection_of_a_passing_run_reads_as_empty_and_names_what_it_leaves_
     );
 }
 
-/// `patch` counts the changed executable lines the run covered, fails a
-/// floor it misses, annotates up to the cap, passes an empty change, and
-/// names a base git cannot find; `check` passes and fails floors by count.
+/// `check --diff` counts the changed executable lines the run covered,
+/// fails a floor it misses, annotates up to the cap, passes an empty change,
+/// and names a base git cannot find; `check` passes and fails floors by count.
 #[test]
-fn patch_and_check_read_a_change_and_a_run_by_count() {
-    let unchanged = Project::cart("patch-empty");
+fn check_reads_a_change_and_a_run_by_count() {
+    let unchanged = Project::cart("diff-empty");
     unchanged.supercov(&["--", "node", "--test"]).succeeds();
     let empty = unchanged
-        .supercov(&["runs", "patch", "--base", "HEAD", "--min-lines", "50"])
+        .supercov(&["runs", "check", "--diff", "HEAD", "--min-lines", "50"])
         .succeeds();
     contains_all(
         &empty,
         &[
-            "No executable changes.",
-            "PASS: nothing executable changed, so 50% does not apply.",
+            "nothing of this kind changed",
+            "PASS: nothing these floors measure changed, so none of them applies.",
         ],
     );
     let below = unchanged
@@ -14024,30 +14372,28 @@ fn patch_and_check_read_a_change_and_a_run_by_count() {
         .json();
     assert_eq!(json["data"]["outcome"]["result"], "pass", "{json}");
 
-    let changed = Project::cart("patch-changed");
+    let changed = Project::cart("diff-changed");
     changed.write("src/extra.js", "export const extra = (x) => x ? 1 : 2;\n");
     changed.edit("src/cart.js", "let sum = 0;", "let sum = 0 + 0;");
     changed.supercov(&["--", "node", "--test"]).succeeds();
-    let patch = changed
-        .supercov(&["runs", "patch", "--base", "HEAD"])
-        .succeeds();
+    let failed = changed
+        .supercov(&["runs", "check", "--diff", "HEAD", "--min-lines", "90"])
+        .exits(1);
     contains_all(
-        &patch,
+        &failed,
         &[
-            "1 of 2 changed executable line(s) covered (50.00%)",
-            "src/extra.js: 1",
+            "  lines         50.00%  1/2  (floor 90%)",
+            "(changed lines): lines 50.00%  1/2 below 90%",
         ],
     );
-    let failed = changed
-        .supercov(&["runs", "patch", "--base", "HEAD", "--min-lines", "90"])
-        .exits(1);
-    assert!(failed.contains("FAIL: below 90%"), "{failed}");
     let annotated = changed
         .supercov(&[
             "runs",
-            "patch",
-            "--base",
+            "check",
+            "--diff",
             "HEAD",
+            "--min-lines",
+            "0",
             "--annotate",
             "github",
             "--max-annotations",
@@ -14059,20 +14405,28 @@ fn patch_and_check_read_a_change_and_a_run_by_count() {
         "{annotated}"
     );
     let json = changed
-        .supercov(&["runs", "patch", "--base", "HEAD", "--json"])
+        .supercov(&[
+            "runs",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "0",
+            "--json",
+        ])
         .json();
     assert_eq!(
         (
-            json["data"]["patch"]["covered"].as_u64(),
-            json["data"]["patch"]["eligible"].as_u64()
+            json["data"]["view"]["totals"][0]["covered"].as_u64(),
+            json["data"]["view"]["totals"][0]["eligible"].as_u64()
         ),
         (Some(1), Some(2))
     );
     let base = changed
-        .supercov(&["runs", "patch", "--base", "nope"])
+        .supercov(&["runs", "check", "--diff", "nope", "--min-lines", "1"])
         .exits(2);
     assert!(
-        base.contains("Could not find where this branch left nope"),
+        base.contains("--diff nope: git knows no commit by that name"),
         "{base}"
     );
 }
@@ -14349,30 +14703,36 @@ fn a_comparison_of_runs_that_measure_different_code_says_why_the_percentages_mov
 }
 
 #[test]
-fn a_patch_counts_new_files_and_reads_only_the_tests_a_filter_picks() {
-    let project = Project::cart("patch-filtered");
+fn a_change_counts_new_files_and_reads_only_the_tests_a_filter_picks() {
+    let project = Project::cart("diff-filtered");
     project.edit("src/cart.js", "let sum = 0;", "let sum = 0 + 0;");
     project.write("README.md", "# readme\n");
     project.write("src/fresh.js", "export const fresh = 1;\n");
     project.measure(&[]);
     // A file git does not track yet is part of the change; prose is not
     // executable and is no part of the count.
-    let patch = project
-        .supercov(&["runs", "latest", "patch", "--base", "HEAD"])
+    let check = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "50",
+        ])
         .succeeds();
-    contains_all(
-        &patch,
-        &[
-            "  1 of 2 changed executable line(s) covered (50.00%)",
-            "  src/fresh.js: 1",
-        ],
-    );
-    assert!(!patch.contains("README"), "{patch}");
+    contains_all(&check, &["  lines         50.00%  1/2  (floor 50%)"]);
+    let gaps = project
+        .supercov(&["runs", "latest", "gaps", "--diff", "HEAD"])
+        .succeeds();
+    contains_all(&gaps, &["src/fresh.js  1 line not executed"]);
+    assert!(!gaps.contains("README"), "{gaps}");
     let filtered = project.supercov(&[
         "runs",
         "latest",
-        "patch",
-        "--base",
+        "check",
+        "--diff",
         "HEAD",
         "--title",
         "coupon",
@@ -14381,7 +14741,7 @@ fn a_patch_counts_new_files_and_reads_only_the_tests_a_filter_picks() {
     ]);
     assert_eq!(filtered.code(), 1);
     assert!(
-        filtered.stdout().ends_with("FAIL: below 90%\n"),
+        filtered.stdout().contains("(changed lines): lines "),
         "{}",
         filtered.stdout()
     );
@@ -14394,9 +14754,11 @@ fn a_patch_counts_new_files_and_reads_only_the_tests_a_filter_picks() {
         .supercov(&[
             "runs",
             "latest",
-            "patch",
-            "--base",
+            "check",
+            "--diff",
             "HEAD",
+            "--min-lines",
+            "1",
             "--test-file",
             "test/none.js",
         ])
@@ -15120,10 +15482,6 @@ fn filters_selectors_and_stray_entries_on_the_run_commands() {
             "supercov runs <run-id> check",
         ),
         (
-            vec!["patch", "--base", "HEAD"],
-            "supercov runs <run-id> patch",
-        ),
-        (
             vec!["report", "--format", "lcov"],
             "supercov runs <run-id> report",
         ),
@@ -15178,22 +15536,31 @@ fn filters_selectors_and_stray_entries_on_the_run_commands() {
         &project.supercov(&["runs"]).succeeds(),
         &[&run, "showing 1-1 of 1"],
     );
-    // A stale run's patch, as JSON: an error with its reason, no pass.
+    // A stale run's check on a change, as JSON: an error with its reason, no pass.
     project.edit(
         "src/cart.js",
         "return express ? 15 : 5;",
         "return express ? 20 : 5;",
     );
-    let patch = project
-        .supercov(&["runs", "latest", "patch", "--base", "HEAD", "--json"])
+    let check = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "1",
+            "--json",
+        ])
         .json();
-    assert_eq!(patch["data"]["result"], "error", "{patch}");
+    assert_eq!(check["data"]["outcome"]["result"], "error", "{check}");
     assert!(
-        patch["data"]["reasons"][0]
+        check["data"]["outcome"]["reasons"][0]
             .as_str()
             .unwrap()
             .contains("instrumented source changed"),
-        "{patch}"
+        "{check}"
     );
 }
 
@@ -15308,12 +15675,26 @@ fn files_named_beyond_ascii_are_changes_like_any_other() {
     project.commit("hi");
     let run = project.measure(&[]);
     // git quotes such a name unless asked not to; quoted, it was no file the
-    // run measured, and the patch had no executable change.
+    // run measured, and the change had nothing executable in it.
     contains_all(
         &project
-            .supercov(&["runs", "latest", "patch", "--base", &base])
+            .supercov(&[
+                "runs",
+                "latest",
+                "check",
+                "--diff",
+                &base,
+                "--min-lines",
+                "1",
+            ])
             .succeeds(),
-        &["2 of 3 changed executable line(s) covered", "src/é.js: 3"],
+        &["  lines         66.67%  2/3  (floor 1%)"],
+    );
+    contains_all(
+        &project
+            .supercov(&["runs", "latest", "gaps", "--diff", &base])
+            .succeeds(),
+        &["src/é.js  1 line not executed", "    3  NOT COVERED"],
     );
     project.write("src/ü.js", "export const x = 1;\n");
     let files = project.supercov(&["runs", "latest", "files"]);
@@ -15327,33 +15708,34 @@ fn files_named_beyond_ascii_are_changes_like_any_other() {
 }
 
 #[test]
-fn a_patch_names_new_source_it_did_not_measure_and_not_new_tests() {
-    let project = Project::cart("patch-unmeasured");
+fn a_change_names_new_source_the_run_did_not_measure_and_not_new_tests() {
+    let project = Project::cart("diff-unmeasured");
     let base = project.git(&["rev-parse", "HEAD"]).trim().to_owned();
     project.edit("src/cart.js", "  let sum = 0;", "  let sum = 0 + 0;");
     project.write("src/cart.bench.js", "export const bench = 1;\n");
     project.write("src/helper.spec.js", "export const spec = 1;\n");
     project.commit("branch");
     project.measure(&[]);
-    let patch = project
+    let check = project
         .supercov(&[
             "runs",
             "latest",
-            "patch",
-            "--base",
+            "check",
+            "--diff",
             &base,
             "--min-lines",
             "50",
         ])
         .succeeds();
     contains_all(
-        &patch,
+        &check,
         &[
-            "Changed but not measured by this run:\n    src/cart.bench.js\n",
-            "PASS: at or above 50%",
+            "PASS: every floor is met on the changed lines.",
+            "Changed, and not measured by this run:",
+            "src/cart.bench.js",
         ],
     );
-    assert!(!patch.contains("helper.spec.js"), "{patch}");
+    assert!(!check.contains("helper.spec.js"), "{check}");
 }
 
 #[test]
@@ -22526,8 +22908,8 @@ fn a_command_started_in_a_removed_directory_says_so() {
         &["runs", "latest", "file", "src/cart.js"],
         &["runs", "latest", "source", "src/cart.js"],
         &["runs", "latest", "assertions"],
-        &["runs", "patch", "--base", "HEAD"],
-        &["runs", "patch", "--base", "HEAD", "--json"],
+        &["runs", "check", "--diff", "HEAD", "--min-lines", "1"],
+        &["runs", "gaps", "--diff", "HEAD", "--json"],
         &["runs", "check"],
         &["runs", "check", "--lines", "50"],
         &["runs", "clean"],
@@ -22594,7 +22976,7 @@ fn each_query_says_so_when_its_index_or_its_reply_fails() {
         &["runs", "latest", "scope", "--json"],
         &["runs", "latest", "summary", "--json"],
         &["runs", "--json"],
-        &["runs", "patch", "--json"],
+        &["runs", "latest", "gaps", "--diff", "HEAD", "--json"],
         &["runs", "check"],
         &["runs", "check", "--json"],
         &["runs", "check", "--lines", "100", "--json"],
@@ -22796,22 +23178,30 @@ fn import_with_no_arguments_names_what_it_needs() {
     assert!(ran.stderr().contains("import"), "{}", ran.stderr());
 }
 
-/// A patch asked of a run whose suite failed, of a run whose source has
+/// A check of a change asked of a run whose suite failed, of a run whose source has
 /// changed, and of a run with nothing to annotate: each says what it can,
 /// and an unknown base or a reply too large is named.
 #[test]
-fn a_patch_of_a_failed_or_stale_run_says_what_it_can() {
-    let project = Project::cart("patch-blocked");
+fn a_change_check_of_a_failed_or_stale_run_says_what_it_can() {
+    let project = Project::cart("diff-blocked");
     project.write(
         "test/fails.test.js",
         "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fails', () => assert.equal(1, 2));\n",
     );
     project.commit("a failing test");
     project.supercov(&["--", "node", "--test"]).exits(1);
-    let unknown = project.supercov(&["runs", "patch", "--base", "no-such-ref"]);
+    let unknown = project.supercov(&["runs", "check", "--diff", "no-such-ref", "--min-lines", "1"]);
     assert_ne!(unknown.code(), 0, "{}", unknown.stderr());
     let faulted = project.supercov_with(
-        &["runs", "patch", "--base", "HEAD", "--json"],
+        &[
+            "runs",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "1",
+            "--json",
+        ],
         &[("SUPERCOV_TEST_FAULT", "reply-too-large")],
     );
     assert!(
@@ -22822,7 +23212,15 @@ fn a_patch_of_a_failed_or_stale_run_says_what_it_can() {
     // Stale: the source changed since the run.
     project.write("src/cart.js", "export const total = () => 0;\n");
     let stale = project.supercov_with(
-        &["runs", "patch", "--base", "HEAD", "--json"],
+        &[
+            "runs",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "1",
+            "--json",
+        ],
         &[("SUPERCOV_TEST_FAULT", "reply-too-large")],
     );
     assert!(
@@ -22830,23 +23228,43 @@ fn a_patch_of_a_failed_or_stale_run_says_what_it_can() {
         "{}",
         stale.stderr()
     );
-    let human = project.supercov(&["runs", "patch", "--base", "HEAD"]);
+    let human = project.supercov(&["runs", "check", "--diff", "HEAD", "--min-lines", "1"]);
+    assert_eq!(human.code(), 2, "{}", human.stderr());
     assert!(
-        human.stderr().contains("this run cannot"),
+        human
+            .stdout()
+            .contains("ERROR: this run cannot answer the question asked."),
         "{}",
-        human.stderr()
+        human.stdout()
     );
     // Nothing changed against HEAD on a passing run: nothing to annotate.
-    let clean = Project::cart("patch-clean");
+    let clean = Project::cart("diff-clean");
     clean.measure(&[]);
-    let annotated = clean.supercov(&["runs", "patch", "--base", "HEAD", "--annotate", "github"]);
+    let annotated = clean.supercov(&[
+        "runs",
+        "check",
+        "--diff",
+        "HEAD",
+        "--min-lines",
+        "1",
+        "--annotate",
+        "github",
+    ]);
     assert!(
         !annotated.stdout().contains("::warning"),
         "{}",
         annotated.stdout()
     );
     let faulted = clean.supercov_with(
-        &["runs", "patch", "--base", "HEAD", "--json"],
+        &[
+            "runs",
+            "check",
+            "--diff",
+            "HEAD",
+            "--min-lines",
+            "1",
+            "--json",
+        ],
         &[("SUPERCOV_TEST_FAULT", "reply-too-large")],
     );
     assert!(
