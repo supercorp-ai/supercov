@@ -898,24 +898,21 @@ fn baseline_source<'a>(
             named_test_files(command, &every)
         })
     };
-    let continuing = continued.and_then(|source| {
-        let plan = plan_for_run(source.run, root).ok()?.plan?;
-        Some(
-            plan.tests
-                .into_iter()
-                .filter(|test| test.runnable)
-                .map(|test| test.id)
-                .collect::<BTreeSet<_>>(),
-        )
+    let continuing = continued.map(|source| {
+        runnable_baseline_tests(root, source.run)
+            .map(|test| test.id)
+            .collect::<BTreeSet<_>>()
     });
-    inventory.runs.iter().find_map(|run| {
+    let mut candidates = inventory
+        .runs
+        .iter()
+        .filter(|run| continued.is_none() || run.metadata.merged == Some(true));
+    candidates.find_map(|run| {
         let merged = run.metadata.merged == Some(true);
         // A run of this command itself is continued, or measured, as before.
         if (!merged && run.metadata.command == command)
             || continued.is_some_and(|source| {
-                !merged
-                    || run.metadata.measured_as.is_some()
-                    || continuing.is_none()
+                run.metadata.measured_as.is_some()
                     || run.metadata.integrity.fingerprint
                         != source.run.metadata.integrity.fingerprint
             })
@@ -924,12 +921,9 @@ fn baseline_source<'a>(
         }
         let files = run_test_files(inventory, run);
         let of_command = merged
-            && run.metadata.parents.as_ref().is_some_and(|parents| {
-                !parents.is_empty()
-                    && parents.iter().all(|id| {
-                        supercov_engine::run_store::merged_part(inventory, run, id)
-                            .is_some_and(|part| part.metadata.command == command)
-                    })
+            && run.metadata.parents.iter().flatten().all(|id| {
+                supercov_engine::run_store::merged_part(inventory, run, id)
+                    .is_some_and(|part| part.metadata.command == command)
             });
         let named = if of_command {
             files.clone()
@@ -946,11 +940,7 @@ fn baseline_source<'a>(
             return None;
         }
         if let Some(continuing) = &continuing {
-            let plan = plan_for_run(run, root).ok()?.plan?;
-            let merged_tests = plan
-                .tests
-                .into_iter()
-                .filter(|test| test.runnable)
+            let merged_tests = runnable_baseline_tests(root, run)
                 .filter(|test| test.file.as_ref().is_some_and(|file| named.contains(file)))
                 .map(|test| test.id)
                 .collect::<BTreeSet<_>>();
@@ -969,6 +959,19 @@ fn baseline_source<'a>(
             failed,
         })
     })
+}
+
+/// Candidate test identities, for comparing baselines with the same source.
+fn runnable_baseline_tests(
+    root: &Path,
+    run: &StoredRun,
+) -> impl Iterator<Item = supercov_engine::strong_plan::PlannedTest> {
+    plan_for_run(run, root)
+        .ok()
+        .and_then(|planned| planned.plan)
+        .into_iter()
+        .flat_map(|plan| plan.tests)
+        .filter(|test| test.runnable)
 }
 
 /// Why a shard measures where no run of this checkout can be continued.

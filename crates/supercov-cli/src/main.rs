@@ -3917,16 +3917,15 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
                 }
             }
             println!("{}", render_human(&output));
-            let violated = soundness_violated(&output);
-            if latest_summary && !violated {
-                let cli = launcher_command();
-                println!(
-                    "Mutation testing for changed lines: {cli} mutants --diff main (CI guide: {cli} docs ci-mutants)"
-                );
-            }
-            if violated {
+            if soundness_violated(&output) {
                 ExitCode::from(1)
             } else {
+                if latest_summary {
+                    let cli = launcher_command();
+                    println!(
+                        "Mutation testing for changed lines: {cli} mutants --diff main (CI guide: {cli} docs ci-mutants)"
+                    );
+                }
                 ExitCode::SUCCESS
             }
         }
