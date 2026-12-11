@@ -4,7 +4,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [independent, shared]
+        options: [independent, shared, warm]
         required: true
 permissions:
   contents: read
@@ -13,7 +13,7 @@ env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
 jobs:
   baseline:
-    if: inputs.mode == 'shared'
+    if: inputs.mode != 'independent'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -28,23 +28,37 @@ jobs:
             ~/.m2/repository
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: mutation-jvm-kotlinpoet-${{ hashFiles('benchmarks/mutation-jvm/**') }}
-          restore-keys: mutation-jvm-kotlinpoet-
+          key: kotlinpoet-1.14.2-gradle-mirror-v1
       - run: npm install --global supercov@5.0.3 && supercov --version
       - run: git clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet "$RUNNER_TEMP/kotlinpoet"
-      - name: Measure KotlinPoet
+      - name: Populate dependencies
+        if: inputs.mode == 'warm'
         run: |
           cd "$RUNNER_TEMP/kotlinpoet"
-          SUPERCOV_MUTANTS=1 supercov -- ./gradlew --no-daemon -q -x spotlessCheck -x apiCheck :kotlinpoet:test
+          ./gradlew --no-daemon -q --init-script "$GITHUB_WORKSPACE/benchmarks/mutation-jvm/mirror-init.gradle" -x spotlessCheck -x apiCheck :kotlinpoet:test
+      - uses: actions/cache/save@v4
+        if: inputs.mode == 'warm'
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: kotlinpoet-1.14.2-gradle-mirror-v1
+      - name: Measure KotlinPoet
+        if: inputs.mode == 'shared'
+        run: |
+          cd "$RUNNER_TEMP/kotlinpoet"
+          SUPERCOV_MUTANTS=1 supercov -- ./gradlew --no-daemon -q --init-script "$GITHUB_WORKSPACE/benchmarks/mutation-jvm/mirror-init.gradle" -x spotlessCheck -x apiCheck :kotlinpoet:test
           tar czf "$RUNNER_TEMP/baseline.tgz" .supercov/runs
       - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'shared'
         with:
           name: baseline
           path: ${{ runner.temp }}/baseline.tgz
           compression-level: 0
   shard:
     needs: baseline
-    if: "!cancelled() && (needs.baseline.result == 'success' || needs.baseline.result == 'skipped')"
+    if: "!cancelled() && inputs.mode != 'warm' && (needs.baseline.result == 'success' || needs.baseline.result == 'skipped')"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -63,8 +77,7 @@ jobs:
             ~/.m2/repository
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: mutation-jvm-kotlinpoet-${{ hashFiles('benchmarks/mutation-jvm/**') }}
-          restore-keys: mutation-jvm-kotlinpoet-
+          key: kotlinpoet-1.14.2-gradle-mirror-v1
       - run: npm install --global supercov@5.0.3 && supercov --version
       - run: git clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet "$RUNNER_TEMP/kotlinpoet"
       - if: inputs.mode == 'shared'
@@ -78,7 +91,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           cd "$RUNNER_TEMP/kotlinpoet"
-          cmd=(./gradlew --no-daemon -q -x spotlessCheck -x apiCheck :kotlinpoet:test)
+          cmd=(./gradlew --no-daemon -q --init-script "$GITHUB_WORKSPACE/benchmarks/mutation-jvm/mirror-init.gradle" -x spotlessCheck -x apiCheck :kotlinpoet:test)
           out="$RUNNER_TEMP/results"
           mkdir "$out"
           if [[ $MODE == independent ]]; then
