@@ -25702,6 +25702,49 @@ fn a_strong_pass_keeps_what_it_decides_and_says_what_cannot_gate() {
 
 #[cfg(unix)]
 #[test]
+fn packed_runs_answer_after_unpacking_without_the_original() {
+    let project = vitest_mutants_project("strong-packed-run");
+    project
+        .supercov_with(
+            &["--", "npx", "vitest", "run"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let run = project.latest();
+    let ask = || {
+        project
+            .supercov(&[
+                "runs",
+                &run,
+                "line",
+                "src/cart.js:2",
+                "--limit",
+                "0",
+                "--json",
+            ])
+            .json()
+    };
+    let original = ask();
+    let store = project.root.join(".supercov/runs").join(&run);
+    for mode in ["merge", "query"] {
+        let filename = format!("{mode}.tgz");
+        let args = ["runs", "pack", &run, "--for", mode, "--output", &filename];
+        project.supercov(&args).succeeds();
+        assert!(project.supercov(&args).exits(2).contains("already exists"));
+        let backup = project.root.join("unpacked-input");
+        std::fs::rename(&store, &backup).unwrap();
+        let file = std::fs::File::open(project.root.join(filename)).unwrap();
+        tar::Archive::new(flate2::read::GzDecoder::new(file))
+            .unpack(&project.root)
+            .unwrap();
+        assert_eq!(store.join("query-index.v1.bin").exists(), mode == "query");
+        assert_eq!(ask(), original);
+        std::fs::remove_dir_all(&backup).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn shared_plan_reports_only_the_shards_still_needed() {
     let project = vitest_mutants_project("strong-shared-plan");
     project

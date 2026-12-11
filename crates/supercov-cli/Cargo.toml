@@ -59,6 +59,8 @@ serde_json.workspace = true
 sha2.workspace = true
 supercov-contracts.workspace = true
 supercov-engine.workspace = true
+tar = "0.4"
+tempfile = "3"
 time.workspace = true
 
 # HTTPS for `supercov quality`, with the platform's own TLS where it has one.

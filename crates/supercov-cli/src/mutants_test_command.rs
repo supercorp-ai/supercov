@@ -1291,32 +1291,6 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
     let whole = plan.clone();
     narrow(&mut plan, &root, run, options)?;
     let narrowed = plan.clone();
-    // A shard's share is dealt from every mutant of the run, whatever has a
-    // verdict already: dealt from those left, as it was, a second shard run
-    // after the first against the same run took half of what the first left
-    // and left the rest without a verdict. Each mutant's share follows from
-    // its id alone, so jobs whose measurements differ deal alike.
-    let ownership = match (&options.shard_plan, options.plan_shards) {
-        (Some(path), _) => Some(shard_ownership::read(path, &narrowed, options.shard)?),
-        (_, Some(count)) => Some(shard_ownership::assign(
-            &narrowed,
-            count.get(),
-            options.cost_history.as_deref(),
-        )?),
-        _ => None,
-    };
-    let share = options.shard.map(|(k, n)| {
-        if let Some(owners) = &ownership {
-            return owners.members(k);
-        }
-        let mut dealt = narrowed.clone();
-        dealt.keep_share(k, n);
-        dealt
-            .mutants
-            .into_iter()
-            .map(|mutant| mutant.id)
-            .collect::<BTreeSet<_>>()
-    });
     let mut saved = read_saved(run);
     // The candidates each mutant with no verdict already passed with it, in
     // passes over this run.
@@ -1355,6 +1329,33 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
     // shard takes the same ones out.
     let same_code =
         supercov_engine::js_compiled_equivalence::decide_for_run(&mut plan, &root, run, &saved);
+    // A shard's share is dealt from every mutant of the run, whatever has a
+    // verdict already: dealt from those left, as it was, a second shard run
+    // after the first against the same run took half of what the first left
+    // and left the rest without a verdict. Each mutant's share follows from
+    // its id alone, so jobs whose measurements differ deal alike.
+    let ownership = match (&options.shard_plan, options.plan_shards) {
+        (Some(path), _) => Some(shard_ownership::read(path, &narrowed, options.shard)?),
+        (_, Some(count)) => Some(shard_ownership::assign(
+            &narrowed,
+            count.get(),
+            options.cost_history.as_deref(),
+            &same_code.duplicates,
+        )?),
+        _ => None,
+    };
+    let share = options.shard.map(|(k, n)| {
+        if let Some(owners) = &ownership {
+            return owners.members(k);
+        }
+        let mut dealt = narrowed.clone();
+        dealt.keep_share(k, n);
+        dealt
+            .mutants
+            .into_iter()
+            .map(|mutant| mutant.id)
+            .collect::<BTreeSet<_>>()
+    });
     let shared =
         supercov_engine::js_compiled_equivalence::shared_verdicts(&same_code.duplicates, &saved);
     saved.extend(shared);
@@ -1414,7 +1415,8 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
         planned["sameCode"] = same_code_json(&same_code);
         if let Some(owners) = ownership {
             if let Some(path) = &options.shard_plan {
-                planned["remainingShards"] = owners.remaining(&plan, run, path, options);
+                planned["remainingShards"] =
+                    owners.remaining(&plan, &same_code.duplicates, run, path, options);
             }
             planned["shardPlan"] = json!(owners);
         }

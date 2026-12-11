@@ -139,6 +139,11 @@ jobs:
           root=Path(sys.argv[1])
           for kind in ['mutants','verdicts','line']:
               docs=[json.loads(re.sub(r'run_[0-9a-f]{16}', 'RUN', f.read_text())) for f in sorted(root.glob('*-'+kind+'.json'))]
+              if kind=='line':
+                  for doc in docs:
+                      # The released npm launcher prefixes the suggested command with npx.
+                      a=doc['data']['assertions']
+                      a['assess']=a['assess'].removeprefix('npx ')
               assert len(docs)==6 and all(d==docs[0] for d in docs),kind
           PY
       - if: always()
@@ -146,3 +151,106 @@ jobs:
         with:
           name: standalone-merge
           path: ${{ runner.temp }}/measurements
+  pack:
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: planned-cli
+          path: ${{ runner.temp }}/cli
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48853087454
+          name: baseline
+          path: ${{ runner.temp }}
+      - run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/cli/supercov"
+          export PATH="$RUNNER_TEMP/cli:$PATH"
+          git clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet "$RUNNER_TEMP/kotlinpoet"
+          cd "$RUNNER_TEMP/kotlinpoet"
+          tar xzf "$RUNNER_TEMP/baseline.tgz"
+          line=(runs latest line kotlinpoet/src/main/java/com/squareup/kotlinpoet/LineWrapper.kt:66 --json --limit 0)
+          out="$RUNNER_TEMP/packing"
+          mkdir "$out"
+          supercov "${line[@]}" > "$out/original.json"
+          for mode in merge query; do
+            /usr/bin/time -f '%e %M' -o "$out/$mode-pack.time" supercov runs pack latest --for "$mode" --output "$RUNNER_TEMP/$mode.tgz"
+            stat -c '%s' "$RUNNER_TEMP/$mode.tgz" > "$out/$mode-bytes.txt"
+          done
+          mv .supercov "$RUNNER_TEMP/original-store"
+          for variant in merge-1 query-1 query-2 merge-2 merge-3 query-3; do
+            mode=${variant%-*}
+            /usr/bin/time -f '%e %M' -o "$out/$variant-restore.time" tar xzf "$RUNNER_TEMP/$mode.tgz"
+            /usr/bin/time -f '%e %M' -o "$out/$variant-query.time" supercov "${line[@]}" > "$out/$variant-line.json"
+            cmp "$out/original.json" "$out/$variant-line.json"
+            mv .supercov "$RUNNER_TEMP/$variant"
+          done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packing
+          path: ${{ runner.temp }}/packing
+  edit-loop:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [excalidraw, uuid]
+        scenario: [unchanged, test, source]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 29940d97ce5c0b1dbec16e7d51d20351c7bd8f0d
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: planned-cli
+          path: ${{ runner.temp }}/new
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48837363741
+          name: edit-query-cli
+          path: ${{ runner.temp }}/base
+      - if: matrix.project == 'excalidraw'
+        run: |
+          cd "$RUNNER_TEMP"
+          git clone -q https://github.com/excalidraw/excalidraw excalidraw
+          cd excalidraw
+          git checkout --detach 701b901a0f1ba3d0b390d9cdf63d112e25abac4b
+          npx -y yarn@1.22.22 install --frozen-lockfile --non-interactive
+      - if: matrix.project == 'uuid'
+        run: git clone -q --depth 1 --branch v1.6.0 https://github.com/google/uuid "$RUNNER_TEMP/uuid"
+      - env:
+          FIXTURE: ${{ matrix.project }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP"/{base,new}/supercov
+          root="$RUNNER_TEMP/$FIXTURE"
+          out="$RUNNER_TEMP/results"
+          order=(base-1 new-1 new-2 base-2)
+          for pass in "${order[@]}"; do
+            PATH="$RUNNER_TEMP/${pass%-*}:$PATH" python3 benchmarks/edit-loop/measure.py "$FIXTURE" "$SCENARIO" "$root" "$out/$pass"
+            du -sb "$root/.supercov/runs" > "$out/$pass/run-bytes.txt"
+            git -C "$root" restore .
+            mv "$root/.supercov" "$RUNNER_TEMP/store-$pass"
+          done
+          python3 - "$out" <<'PY'
+          import json,sys
+          from pathlib import Path
+          answers=[json.loads(p.read_bytes()) for p in Path(sys.argv[1]).glob('*/warm.json')]
+          assert len(answers)==4 and all(a==answers[0] for a in answers)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: loop-${{ matrix.project }}-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/results

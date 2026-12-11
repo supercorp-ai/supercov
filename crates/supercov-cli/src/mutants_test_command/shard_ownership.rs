@@ -17,6 +17,7 @@ pub(super) fn assign(
     plan: &StrongPlan,
     count: usize,
     history: Option<&Path>,
+    duplicates: &BTreeMap<String, String>,
 ) -> Result<Ownership, String> {
     let mut costs = plan.estimated_ms();
     if let Some(path) = history {
@@ -29,6 +30,7 @@ pub(super) fn assign(
     }
     // Longest first. Break equal loads by the number assigned, including
     // mutants decided with no test time, then by the stable shard number.
+    costs.retain(|id, _| !duplicates.contains_key(id));
     let mut costs = costs.into_iter().collect::<Vec<_>>();
     costs.sort_unstable_by(|(a, x), (b, y)| y.cmp(x).then(a.cmp(b)));
     let mut loads = (1..=count.min(costs.len()))
@@ -40,6 +42,9 @@ pub(super) fn assign(
             loads.pop().expect("one shard for every nonempty plan");
         owners.insert(id, shard);
         loads.push(Reverse((load + u128::from(cost), assigned + 1, shard)));
+    }
+    for (duplicate, representative) in duplicates {
+        owners.insert(duplicate.clone(), owners[representative]);
     }
     Ok(Ownership {
         count,
@@ -98,6 +103,7 @@ impl Ownership {
     pub(super) fn remaining(
         &self,
         plan: &StrongPlan,
+        duplicates: &BTreeMap<String, String>,
         run: &StoredRun,
         path: &Path,
         options: &Options,
@@ -105,6 +111,15 @@ impl Ownership {
         let mut groups = BTreeMap::<usize, Vec<&str>>::new();
         for m in &plan.mutants {
             groups.entry(self.owners[&m.id]).or_default().push(&m.id);
+        }
+        let pending: BTreeSet<_> = plan.mutants.iter().map(|m| m.id.as_str()).collect();
+        for (id, representative) in duplicates {
+            if pending.contains(representative.as_str()) {
+                groups
+                    .entry(self.owners[representative])
+                    .or_default()
+                    .push(id);
+            }
         }
         let rows = groups
             .into_iter()
@@ -125,6 +140,9 @@ impl Ownership {
                 }
                 if let Some(diff) = &options.diff {
                     command.extend(["--diff".into(), diff.clone()]);
+                }
+                if let Some(factor) = options.timeout_factor {
+                    command.extend(["--timeout-factor".into(), factor.to_string()]);
                 }
                 if let Some(args) = &options.command {
                     command.push("--".into());
