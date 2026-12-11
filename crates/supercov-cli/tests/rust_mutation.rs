@@ -375,7 +375,9 @@ fn an_interrupted_rust_pass_judges_nothing_it_cut_short_and_resumes() {
                 "#[test]\nfn b() {{\n",
                 "    std::thread::sleep(std::time::Duration::from_secs(2));\n",
                 "    if std::env::var_os(\"SUPERCOV_ACTIVE_MUTANT\").is_some() {{\n",
-                "        std::fs::write({started}, std::process::id().to_string()).unwrap();\n",
+                // Publish only a complete PID. An empty file is already visible during write.
+                "        std::fs::write({pending}, std::process::id().to_string()).unwrap();\n",
+                "        std::fs::rename({pending}, {started}).unwrap();\n",
                 "        let begun = std::time::Instant::now();\n",
                 "        while std::path::Path::new({hold}).exists() && begun.elapsed().as_secs() < 300 {{\n",
                 "            std::thread::sleep(std::time::Duration::from_millis(20));\n",
@@ -384,6 +386,7 @@ fn an_interrupted_rust_pass_judges_nothing_it_cut_short_and_resumes() {
                 "    assert!(!held::small(10));\n",
                 "}}\n",
             ),
+            pending = place("started.tmp"),
             started = place("started"),
             hold = place("hold"),
         ),

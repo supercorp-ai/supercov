@@ -147,26 +147,25 @@ jobs:
             diagnose: 1
             binaries: new=binaries/supercov-new/supercov
     # Rallly's tests reach Postgres and Mailpit where its .env.test says.
-    services:
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: rallly
-        ports:
-          - 5450:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 5
-      mailpit:
-        image: axllent/mailpit
-        ports:
-          - 1025:1025
-          - 8025:8025
     steps:
       - uses: actions/checkout@v6
+      # Service containers are pulled before steps can use a fallback registry.
+      - name: Start Rallly's database and mail server
+        if: matrix.app == 'rallly'
+        run: |
+          postgres=$(bash scripts/pull-ci-image.sh postgres:18-alpine)
+          mailpit=$(bash scripts/pull-ci-image.sh axllent/mailpit)
+          docker run -d --name postgres -p 5450:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=rallly "$postgres"
+          docker run -d --name mailpit -p 1025:1025 -p 8025:8025 "$mailpit"
+          for attempt in {1..30}; do
+            if docker exec postgres pg_isready -h 127.0.0.1 -U postgres && docker exec mailpit /mailpit readyz; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs postgres
+          docker logs mailpit
+          exit 1
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
