@@ -565,7 +565,9 @@ jobs:
             "https://github.com/JetBrains/kotlin/releases/download/v$version/kotlin-compiler-$version.zip" \
             "$RUNNER_TEMP/kotlin.zip" sha256 \
             || { echo "SUPERCOV_INFRA_FAILURE=the Kotlin compiler could not be fetched" >> "$GITHUB_ENV"; exit 1; }
-          unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP"
+          # Windows ARM runners may have the JDK without unzip.
+          (cd "$RUNNER_TEMP" && jar xf kotlin.zip)
+          chmod +x "$RUNNER_TEMP"/kotlinc/bin/*
           echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
       # The platform's own console runner, which one test drives directly to
       # prove the listener attributes through the platform rather than through
