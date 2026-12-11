@@ -4692,16 +4692,24 @@ fn archive_request_from<D>(
             .map_or(name, |(writer, _)| writer);
         writers.entry(writer).or_default().push(entry);
     }
-    let mut background = TolerantJsonLines::<ServerRecord> {
-        records: Vec::new(),
-        corrupt_records: 0,
-        corrupt_files: 0,
-    };
+    let mut background_corrupt_records = 0;
+    let mut background_corrupt_files = 0;
+    let mut background_server_records = 0;
     let mut processes = Vec::new();
     for files in writers.into_values() {
         let parsed = parse_server_json_lines::<ServerRecord>(files.into_iter());
-        background.corrupt_records += parsed.corrupt_records;
-        background.corrupt_files += parsed.corrupt_files;
+        background_corrupt_records += parsed.corrupt_records;
+        background_corrupt_files += parsed.corrupt_files;
+        // Transport counts records as received. Attribution can move a
+        // request to a test or coalesce two writers' hits when their clocks
+        // happen to agree. Neither changes how many records came back.
+        background_server_records += parsed
+            .records
+            .iter()
+            .filter(|record| {
+                !matches!(record.record_type.as_str(), SERVER_VALUES_RECORD | "served")
+            })
+            .count();
         processes.push(parsed.records);
     }
     // The run declares its background runner whenever a process wrote
@@ -4709,7 +4717,6 @@ fn archive_request_from<D>(
     // credited to a test or was only a note of what a server served.
     let had_background = !processes.is_empty();
     let background_records = credit_by_time(&mut raw_results, processes);
-    background.records.clone_from(&background_records);
     if had_background {
         raw_results.push(RawTestResult {
             duration_ms: None,
@@ -4735,7 +4742,7 @@ fn archive_request_from<D>(
             phases: vec![],
             runtime: vec![],
             browser: vec![],
-            server: background_records.clone(),
+            server: background_records,
         });
     }
     fold_server_values(&mut raw_results)?;
@@ -4760,11 +4767,11 @@ fn archive_request_from<D>(
         workspace_capabilities: count_event("workspace-capability"),
         guest_processes: count_event("guest-process"),
         scoped_server_records,
-        background_server_records: work(&background_records),
+        background_server_records,
         corrupt_records: scoped.corrupt_records
-            + background.corrupt_records
+            + background_corrupt_records
             + execution.corrupt_records,
-        corrupt_files: scoped.corrupt_files + background.corrupt_files + execution.corrupt_files,
+        corrupt_files: scoped.corrupt_files + background_corrupt_files + execution.corrupt_files,
     };
     let mut frontend = parse_entry::<FrontendRunDeclaration>(held("frontend.json"))?;
     let persisted = parse_entry::<PersistedCoverageModel>(held("coverage-model.json"))?;
@@ -7422,6 +7429,11 @@ mod tests {
             EvidenceArchiveEntry {
                 path: "server/background/process-5118-a1b2c3d4-0.jsonl".into(),
                 contents: concat!(
+                    // Two identical records travel separately. A values
+                    // marker and a note of a served request are no work.
+                    "{\"type\":\"values\"}\n",
+                    "{\"type\":\"served\",\"id\":\"attempt\",\"timestampMs\":1}\n",
+                    "{\"type\":\"hit\",\"id\":\"background-hit\"}\n",
                     "{\"type\":\"hit\",\"id\":\"background-hit\"}\n",
                     "{\"type\":\"decision\",\"meta\":{\"id\":\"torn\",\"file\":\"app/rou{\"type\":\"hit\",\"id\":\"other-clone\"}\n",
                     "{\"type\":\"hit\",\"id\":\"after-tear\"}\n",
@@ -7470,7 +7482,7 @@ mod tests {
         let transport = report.view.transport.expect("transport stats");
         assert_eq!(transport.corrupt_records, 3);
         assert_eq!(transport.corrupt_files, 3);
-        assert_eq!(transport.background_server_records, 2);
+        assert_eq!(transport.background_server_records, 3);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
