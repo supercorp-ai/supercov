@@ -29,7 +29,7 @@ jobs:
       - run: cargo build --locked --profile measure -p supercov
       - run: |
           export SUPERCOV_COMPAT_BINARY="$PWD/target/measure/supercov"
-          image=$(bash scripts/pull-ci-image.sh node:24-bookworm)
+          image=$(bash scripts/pull-ci-image.sh node:24-trixie)
           export SUPERCOV_COMPAT_IMAGE="$image"
           for fixture in javascript-node-test python-pytest; do
             scripts/compat-record.sh "$fixture" checkout
