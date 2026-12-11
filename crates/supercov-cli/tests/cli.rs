@@ -25787,6 +25787,7 @@ fn packed_runs_answer_after_unpacking_without_the_original() {
     );
     for args in [
         vec!["runs", "pack"],
+        vec!["runs", "pack", "latest"],
         vec!["runs", "pack", "latest", "--for", "merge"],
         vec!["runs", "pack", "latest", "--for", "other"],
         vec!["runs", "pack", "latest", "--for", "merge", "--for", "query"],
@@ -25842,6 +25843,29 @@ fn packed_runs_answer_after_unpacking_without_the_original() {
         assert!(reply.contains("fault"), "{reply}");
         assert!(!project.root.join("broken.tgz").exists());
     }
+    // A dangling destination link passes the existence check, but publishing
+    // must still refuse to replace it or create its missing target.
+    let taken = project.root.join("taken.tgz");
+    std::os::unix::fs::symlink("missing.tgz", &taken).unwrap();
+    assert!(
+        project
+            .supercov(&[
+                "runs",
+                "pack",
+                "latest",
+                "--for",
+                "query",
+                "--output",
+                "taken.tgz"
+            ])
+            .exits(2)
+            .contains("taken.tgz")
+    );
+    assert_eq!(
+        std::fs::read_link(taken).unwrap(),
+        std::path::Path::new("missing.tgz")
+    );
+    assert!(!project.root.join("missing.tgz").exists());
     let original = ask();
     let store = project.root.join(".supercov/runs").join(&run);
     let part = store.join("parts/run_abcd");
@@ -25937,6 +25961,7 @@ fn shared_plan_reports_only_the_shards_still_needed() {
         vec!["--cost-history", "unused"],
         vec!["--shard-plan"],
         vec!["--shard-plan", "shards.json"],
+        vec!["--shard-plan", "shards.json", "--plan"],
     ] {
         assert!(invalid(&args).contains("--"));
     }
@@ -25986,6 +26011,36 @@ fn shared_plan_reports_only_the_shards_still_needed() {
         .unwrap()["id"]
         .as_str()
         .unwrap();
+    project.write(
+        "empty.json",
+        &serde_json::json!({
+            "schemaVersion": 1, "run": run, "mutantSet": plan["mutantSet"], "mutants": {}
+        })
+        .to_string(),
+    );
+    let estimate = |base: &str| {
+        project
+            .supercov(&[
+                "runs",
+                &run,
+                "mutants",
+                "test",
+                "--plan",
+                "--json",
+                "--plan-shards",
+                "2",
+                "--cost-history",
+                "empty.json",
+                "--diff",
+                base,
+            ])
+            .json()
+    };
+    assert_eq!(estimate(base)["shardPlan"], plan["shardPlan"]);
+    assert_eq!(
+        estimate("HEAD")["shardPlan"]["owners"],
+        serde_json::json!({})
+    );
     let history = serde_json::json!({
         "schemaVersion": 1, "run": run, "mutantSet": plan["mutantSet"],
         "mutants": {
@@ -26077,6 +26132,27 @@ fn shared_plan_reports_only_the_shards_still_needed() {
     };
     let before = remaining();
     assert_eq!(before["remainingShards"].as_array().unwrap().len(), 2);
+    // A duplicate follows its representative only on the owning shard.
+    for (index, shard) in ["1/2", "2/2"].iter().enumerate() {
+        let single = project
+            .supercov(&[
+                "runs",
+                &run,
+                "mutants",
+                "test",
+                "--plan",
+                "--json",
+                "--shard-plan",
+                "shards.json",
+                "--shard",
+                shard,
+            ])
+            .json();
+        assert_eq!(
+            single["remainingShards"],
+            serde_json::json!([before["remainingShards"][index]])
+        );
+    }
     let finish = |row: &serde_json::Value| {
         let args = row["command"]
             .as_array()
