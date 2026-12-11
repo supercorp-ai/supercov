@@ -182,6 +182,20 @@ test("a job past its limit beside others runs again after a control before it is
     assert.ok(summary.controls >= 1, JSON.stringify(summary));
 });
 
+test("timed-out controls are retried and two timed-out copies switch to serial jobs", async () => {
+    const mutants = [mutant("survivor", ["a1"])];
+    const listed = [{ id: "survivor" }];
+    for (const workers of [1, 2]) {
+        const { verdicts, summary } = await pass({
+            tests, mutants, listed, workers, baselineGraceMs: 1_000,
+            rules: { "*": { a1: `hang-first-${workers}` } },
+            files: { "t/a.test.js": ["a1"] },
+        });
+        assert.equal(verdicts.survivor.status, "survived", JSON.stringify({ verdicts, summary }));
+        assert.deepEqual(summary.oneAtATime, workers === 2 ? ["t/a.test.js"] : []);
+    }
+});
+
 // The machine slows down once the baselines have run (other work on it):
 // every job then takes 2.5 s, past the limit their 1 ms baselines set. One
 // job at a time, so none waited on another: each runs again, its limit

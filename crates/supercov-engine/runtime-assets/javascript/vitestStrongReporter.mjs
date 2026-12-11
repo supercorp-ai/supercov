@@ -802,7 +802,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
         }
         const files = [...byFile.values()].sort((a, b) => a.cost - b.cost);
         if (!files.length) {
-            write({ id: mutant.id, status: "survived", reason: "no-runnable-candidate", tests: 0, durationMs: 0 });
+            write({ id: mutant.id, status: "error", reason: "none of the mutant's candidate files could be run by Vitest", tests: 0, durationMs: 0 });
             continue;
         }
         pending.push({ mutant, files, ran: 0, started: 0 });
@@ -1355,12 +1355,16 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
     // that fails without the mutant too (it runs again without it).
     const usable = ({ job, group, claim }, outcome) => {
         if (baselineFailed.has(`${group.file}#file`)) {
-            job.unrun = group.file;
+            job.unrun = unfinishedBaseline(group.file);
             return false;
         }
         const firstFailed = outcome.tests.find((test) => test.failed);
         if (claim.wholeFile !== group.whole || (claim.unknownBaseline && firstFailed && baselineFailed.has(firstFailed.test))) {
             job.waiting.push(group);
+            return false;
+        }
+        if (allCandidatesFailed(job, group, baselineOrder.get(group.file), (id) => baselineFailed.has(id))) {
+            job.unrun = candidateFailure(group.file);
             return false;
         }
         return true;
@@ -1523,6 +1527,13 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             return `its copy of ${file} ran none of the tests it was to run${said}`;
         return `its copy of ${file} ran ${expected.length - missing.length} of the ${expected.length} tests it was to run${said}`;
     }
+    function allCandidatesFailed(job, group, baselineTests, failed) {
+        const planned = job.files.find((candidate) => candidate.file === group.file).tests;
+        const candidates = planned.length ? planned : baselineTests ?? [];
+        return candidates.length > 0 && candidates.every(failed);
+    }
+    const candidateFailure = (file) => `every candidate in ${file} failed without a mutant, so it could not test this one`;
+    const unfinishedBaseline = (file) => `${file} does not finish without a mutant, so it could not test this one`;
     async function runContinuous() {
         // Each file's baselines: `union` (its mutants' candidates together)
         // and `whole`, as mutants need them.
@@ -1686,15 +1697,21 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             if (!idle(job))
                 return;
             job.chain = job.chain.filter((group) => {
-                if (!unusable(group))
-                    return true;
-                job.unrun = group.file;
-                return false;
+                if (unusable(group)) {
+                    job.unrun = unfinishedBaseline(group.file);
+                    return false;
+                }
+                const entry = baseOf(group.file)[shapeOf(group)];
+                if (entry.state === "known" && allCandidatesFailed(job, group, entry.order, (id) => entry.failed.has(id))) {
+                    job.unrun = candidateFailure(group.file);
+                    return false;
+                }
+                return true;
             });
             if (job.chain.length)
                 return;
             if (job.unrun)
-                finishC(job, { status: "error", reason: `${job.unrun} does not finish without a mutant, so it could not test this one` });
+                finishC(job, { status: "error", reason: job.unrun });
             else
                 finishC(job, { status: "survived" });
         };
@@ -1929,7 +1946,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             // The whole file does not finish without the mutant: it cannot
             // test it.
             if (whole && !result.done) {
-                job.unrun = group.file;
+                job.unrun = unfinishedBaseline(group.file);
                 return;
             }
             const alsoWithout = evidence.test ? result.failed.has(evidence.test)
@@ -2154,7 +2171,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
         // was to test cannot be called a survivor.
         for (const job of pending) {
             for (const group of job.waiting.filter((group) => baselineFailed.has(`${group.file}#file`)))
-                job.unrun = group.file;
+                job.unrun = unfinishedBaseline(group.file);
             job.waiting = job.waiting.filter((group) => !baselineFailed.has(`${group.file}#file`));
         }
         // A stage whose work would not keep every worker busy for twice its
@@ -2316,7 +2333,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
                 job.waiting = nextBatch(job);
             }
             else if (job.unrun)
-                finish(job, { status: "error", reason: `${job.unrun} does not finish without a mutant, so it could not test this one` });
+                finish(job, { status: "error", reason: job.unrun });
             else
                 finish(job, { status: "survived" });
         }

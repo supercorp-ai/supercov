@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { appendEvidenceRecord, atomicWriteFileSync } from "./atomic.mjs";
+import { appendEvidenceRecord, appendJsonLineSync, atomicWriteFileSync } from "./atomic.mjs";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
 import { serverEvidencePath } from "./transport.mjs";
 
@@ -25,6 +25,12 @@ function localFile(file) {
         return undefined;
     const absolute = file.startsWith("file:") ? fileURLToPath(file) : file;
     return relative(process.cwd(), absolute).split(sep).join("/");
+}
+// A node:test child owns one test file. Its lifetime includes loading and
+// the time after the last test while teardown or open handles keep it alive.
+export function writeNodeTestProcessTime(file, durationMs) {
+    const path = resolve(process.env.SUPERCOV_EVIDENCE_DIR, `node-test-process-${process.pid}-${processInstanceToken()}.jsonl`);
+    appendJsonLineSync(path, JSON.stringify({ file: localFile(file), durationMs: Math.ceil(durationMs) }));
 }
 export function runnerTestId(identity) {
     const parts = [

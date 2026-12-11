@@ -199,7 +199,9 @@ mutants the tests let survive.
   verdict a pass reached, whatever the two measurements recorded: a test
   whose path depends on the time, or that failed in one of them, moves no
   verdict.
-- **A baseline of the checkout.** Where no run of the command can be read or
+- **A baseline of the checkout.** A shard prefers a compatible merge that
+  covers more of the command's tests than a single part does. Where no run
+  of the command can be read or
   continued, a run of the checkout as it is that holds the tests the command
   runs is: a merge of a suite measured in parts on several machines (a
   weekly baseline restored into `.supercov/runs`), or a run of the whole
@@ -476,6 +478,9 @@ ended:
     key: mutants-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 ```
 
+Run `supercov docs ci-mutants` for a workflow that measures the suite once,
+uploads the baseline, and merges the shard artifacts.
+
 The cache key names the round, so each round saves its own; a round restores
 the latest one saved for its commit, or else the latest one saved.
 
@@ -691,6 +696,11 @@ no mutants shows none of this.
   own) is named in the progress lines, with what it costs (`"e2e/buy.spec.ts"
   has a serial describe, and 1 of the 6 invocations runs it: its 37 mutant(s)
   wait about 12m00s there, the others about 1m00s`).
+- For a switched workspace built by TypeScript 5.6 or newer, Supercov
+  invokes `tsc` with `--noCheck` so compiler inference across the mutation
+  switches cannot prevent emission. The measured command still checks
+  types as configured. An explicit `--noCheck` argument, including
+  `--noCheck false`, takes precedence.
 - **Jest and Mocha** run in resident runners, as StrykerJS's do; `node:test`,
   AVA, node-tap, `bun:test` and Vitest Browser Mode run one test file per
   start of the command, with the mutant on from its start.
@@ -700,14 +710,19 @@ no mutants shows none of this.
   server, with another mutant or none. Its first baseline runs as two copies
   at once, and where they end differently its jobs run one at a time, and
   the pass names it (`[supercov] tests/api.test.ts does not run beside a copy
-  of itself ...`). Giving such a test a free port makes it fast again. Two
+  of itself ...`). If both copies time out, the driver retries the baseline
+  alone. For node:test, the measured starting point includes the child
+  process's wall time through exit, including cleanup and open handles. Giving such a test a free port makes it fast again. Two
   copies without a mutant that share a server can both pass, as either
   server answers alike; such a file is not caught, and only its own free
   port makes its verdicts sound.
   A job past its limit runs again beside its tests without the mutant (a
   control), under the same load, its limit 3× the slower of the control and
   its baseline, and 10 s; the pass no longer waits for the machine to empty
-  first, which kept it half idle where some jobs take minutes.
+  first, which kept it half idle where some jobs take minutes. Set
+  `SUPERCOV_STRONG_BASELINE_GRACE_MS` (default 60000) and
+  `SUPERCOV_STRONG_GRACE_MS` (default 10000) to tune the job driver's two
+  grace periods in milliseconds.
 - Rust compiled to wasm and loaded by these tests is mutated too:
   the command builds the wasm with the mutants switched in, and each wasm
   instance, in Node or in a Playwright page, runs the test's mutant.

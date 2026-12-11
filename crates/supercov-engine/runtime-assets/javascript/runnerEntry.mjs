@@ -4,8 +4,10 @@
 // probe a test reaches is counted as background. Node runs this from
 // register.mjs before the CLI parses argv; Bun loads no Node preload, so its
 // adapter does instead.
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
+import { writeNodeTestProcessTime } from "./runnerEvidence.mjs";
 
 // A project's own coverage tool measures what runs, and under Supercov that is
 // the instrumented copy, whose probes are branches no test was written to
@@ -88,8 +90,36 @@ function useGeneratedVitestConfig(entrypoint) {
     }
 }
 
+// Type narrowing can depend on the exact shape of a condition or of an
+// assignment. Even a switch whose inactive arms are `never` can change
+// inferred types in other files. The measured build checks the project's
+// code. The switched build only needs to emit the program the tests run.
+function emitSwitchedTypeScript(entrypoint) {
+    if (process.env.SUPERCOV_STRONG !== "1" || !/(?:^|\/)_?tsc(?:\.[cm]?js)?$/.test(entrypoint))
+        return;
+    if (process.argv.slice(2).some((arg) => /^--nocheck(?:=|$)/i.test(arg)))
+        return;
+    let metadata;
+    try {
+        const compiler = realpathSync(entrypoint).replaceAll("\\", "/");
+        if (!/\/(?:bin\/tsc|lib\/_?tsc\.js)$/.test(compiler))
+            return;
+        metadata = JSON.parse(readFileSync(resolve(dirname(compiler), "..", "package.json"), "utf8"));
+    }
+    catch {
+        return;
+    }
+    if (metadata.name !== "typescript")
+        return;
+    const [major, minor] = String(metadata.version).split(".").map(Number);
+    // --noCheck became a public CLI option in 5.6.
+    if (major > 5 || (major === 5 && minor >= 6))
+        process.argv.push("--noCheck");
+}
+
 /** Adapt the runner whose entry point `entrypoint` is, if any. */
 export async function adaptRunnerEntry(entrypoint) {
+    emitSwitchedTypeScript(entrypoint);
     // A strong pass's job runs one test file: node:test and tap start a
     // process for each of the run's, and those of the others end here,
     // before they load anything.
@@ -102,6 +132,8 @@ export async function adaptRunnerEntry(entrypoint) {
     // own, passing or failing by what its top level asserts. What runs there
     // is that test's. A file that names node:test keeps its top level
     // counting for the run, as it always did.
+    if (process.env.NODE_TEST_CONTEXT === "child-v8" && process.env.SUPERCOV_EVIDENCE_DIR && !process.env.SUPERCOV_STRONG && entrypoint)
+        process.once("exit", () => writeNodeTestProcessTime(entrypoint, performance.now()));
     if (process.env.NODE_TEST_CONTEXT && process.env.SUPERCOV_EVIDENCE_DIR && entrypoint && !namesNodeTest(entrypoint))
         await recordNodeTestTopLevel(entrypoint);
     useGeneratedVitestConfig(entrypoint);
