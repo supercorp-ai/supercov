@@ -8019,6 +8019,59 @@ fn a_second_run_restores_the_browser_runtime_the_bundled_modules_import() {
     assert!(file.contains("Lines not executed              0"), "{file}");
 }
 
+/// A hit before an assertion belongs only to its test even if the clock
+/// gives it the exact timestamp of a later assertion. A hit inside the
+/// assertion still has its recorded phase.
+#[cfg(unix)]
+#[test]
+fn vitest_keeps_hits_before_an_assertion_out_of_its_phase() {
+    let project = linked_project(
+        "vitest-phase-clock",
+        &[
+            (
+                "package.json",
+                r#"{ "name": "phase-clock", "type": "module" }"#,
+            ),
+            (
+                "src/read.js",
+                "export function before() {\n  return 3;\n}\nexport function inside() {\n  return 4;\n}\n",
+            ),
+            (
+                "test/read.test.js",
+                r#"import { expect, it, vi } from "vitest";
+import { before, inside } from "../src/read.js";
+it("reads", () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(123456);
+  try {
+    const value = before();
+    expect(value).toBe(3);
+    expect(inside()).toBe(4);
+  } finally {
+    clock.mockRestore();
+  }
+});
+"#,
+            ),
+        ],
+    );
+    project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
+    let line = |place| {
+        project
+            .supercov(&["runs", "latest", "line", place, "--json"])
+            .json()
+    };
+    let before = line("src/read.js:2");
+    assert_eq!(before["data"]["totalTests"], 1, "{before}");
+    assert_eq!(before["data"]["totalPhases"], 0, "{before}");
+    let inside = line("src/read.js:5");
+    assert_eq!(inside["data"]["totalTests"], 1, "{inside}");
+    assert_eq!(inside["data"]["totalPhases"], 1, "{inside}");
+    assert_eq!(
+        inside["data"]["phases"][0]["source"], "test/read.test.js:8:5",
+        "{inside}"
+    );
+}
+
 /// Vitest reads `@vitest-environment` (and `@jest-environment`) anywhere in
 /// a test file; a rewritten file keeps each where the file had it, and each
 /// test runs where it asks to, the project's default a browser-like
