@@ -8,7 +8,22 @@ on:
 permissions:
   contents: read
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: edit-query-cli
+      - run: cargo build --profile measure -p supercov
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edit-query-cli
+          path: target/measure/supercov
   benchmark:
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 12
     strategy:
@@ -21,6 +36,11 @@ jobs:
         with:
           node-version: '24'
       - run: npm install --global pnpm@10.33.4 supercov@5.0.3
+      - uses: actions/download-artifact@v4
+        with:
+          name: edit-query-cli
+          path: ${{ runner.temp }}/cli
+      - run: chmod +x "$RUNNER_TEMP/cli/supercov"
       - name: Install public fixture
         run: |
           project="$RUNNER_TEMP/defu"
@@ -29,6 +49,8 @@ jobs:
           git checkout --detach 82632b66f5914e9946edce300e10633a3d5c0cb7
           pnpm install --frozen-lockfile
       - name: Measure edits and clean controls
+        env:
+          SUPERCOV_RUST_BINARY: ${{ runner.temp }}/cli/supercov
         run: python3 benchmarks/edit-query/measure.py "$RUNNER_TEMP/defu" "$RUNNER_TEMP/results" "${{ matrix.repeat }}"
       - uses: actions/upload-artifact@v4
         if: always()

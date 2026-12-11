@@ -88,6 +88,11 @@ for scenario in ["unchanged", "test", "source"]:
     assert any(t["name"] == "attributes the nested edit" for t in clean["tests"]) == (scenario == "test")
     if scenario == "source":
         assert "nestedKey" in clean["source"], clean
+        for label, answer in answers.items():
+            inherited = next(t for t in answer["tests"]
+                             if "should ignore inherited enumerable properties" in t["name"])
+            assert all(p["test"] != inherited["id"] for p in answer["phases"]), (label, answer)
+
     differences = {}
     for label in answers:
         different = [k for k in clean.keys() | answers[label].keys() if clean.get(k) != answers[label].get(k)]
