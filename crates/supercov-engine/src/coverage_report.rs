@@ -2902,7 +2902,7 @@ fn create_coverage_view_with_model(
             // phase there means no assertion was active, even if the next
             // one starts in this millisecond. Keep time correlation for
             // background requests that carried no test context.
-            let fallback = if raw.provenance.runner == "node:test" && record.request.is_none() {
+            let fallback = if raw.provenance.runner == "node:test" && record.scope.is_some() {
                 &[][..]
             } else {
                 ordered_phases.as_slice()
@@ -7622,10 +7622,8 @@ mod tests {
             })
         );
     }
-    /// A server record naming a phase its test does not have counts for no
-    /// phase, as one stamped before every phase does not.
     #[test]
-    fn only_a_background_request_needs_the_clock_in_node_test() {
+    fn scoped_node_probes_keep_their_phase_and_unscoped_server_work_uses_the_clock() {
         let request: CoverageReportRequest = serde_json::from_value(serde_json::json!({
             "runId": "run",
             "manifest": { "decisions": [], "points": [], "branches": [] },
@@ -7638,7 +7636,9 @@ mod tests {
                 }],
                 "browser": [],
                 "server": [
-                    { "type": "hit", "id": "before", "timestampMs": 5 },
+                    { "type": "hit", "id": "before", "timestampMs": 5,
+                      "scope": { "version": 1, "runId": "run", "workerId": "node:test-1",
+                                 "testId": "test", "testKey": "key", "retry": 0, "attemptId": "a" } },
                     { "type": "hit", "id": "inside", "timestampMs": 5, "phaseId": "p" },
                     { "type": "hit", "id": "request", "timestampMs": 5, "request": 1 }
                 ]
@@ -7654,6 +7654,8 @@ mod tests {
         assert_eq!(phase.server_events, 2);
     }
 
+    /// A server record naming a phase its test does not have counts for no
+    /// phase, as one stamped before every phase does not.
     #[test]
     fn a_server_record_of_no_phase_of_its_test_counts_for_none() {
         let request: CoverageReportRequest = serde_json::from_value(serde_json::json!({
