@@ -43,6 +43,10 @@ def measured(directory, command, name, line=33):
                         queryMs=(end-measured_at)*1000, totalMs=(end-start)*1000,
                         phasesMs={k: float(v) for k,v in phases}))
     (out / "timings.json").write_text(json.dumps(timings, indent=2))
+    if name.startswith("source-") and not name.endswith("-seed"):
+        archives = list((directory / ".supercov/runs" / answer["run"]).glob("evidence.raw.gz"))
+        if archives:
+            shutil.copyfile(archives[0], out / f"{name}.raw.gz")
     run_id = answer.pop("run")
     if "assess" in answer.get("assertions", {}):
         answer["assertions"]["assess"] = answer["assertions"]["assess"].replace(run_id, "<run>")
@@ -66,6 +70,8 @@ def edit(directory, scenario):
 
 for scenario in ["unchanged", "test", "source"]:
     variants = [("package", package), ("direct", direct), ("clean", package)]
+    if scenario == "source":
+        variants.append(("clean-repeat", package))
     if repeat % 2 == 0:
         variants.reverse()
     answers = {}
@@ -73,7 +79,7 @@ for scenario in ["unchanged", "test", "source"]:
         with tempfile.TemporaryDirectory() as temp:
             project = Path(temp) / "defu"
             shutil.copytree(root, project, symlinks=True)
-            if label != "clean":
+            if not label.startswith("clean"):
                 measured(project, command, f"{scenario}-{label}-seed")
             line = edit(project, scenario)
             answers[label] = measured(project, command, f"{scenario}-{label}", line)
@@ -82,7 +88,10 @@ for scenario in ["unchanged", "test", "source"]:
     assert any(t["name"] == "attributes the nested edit" for t in clean["tests"]) == (scenario == "test")
     if scenario == "source":
         assert "nestedKey" in clean["source"], clean
-    for label in ["direct", "package"]:
+    differences = {}
+    for label in answers:
         different = [k for k in clean.keys() | answers[label].keys() if clean.get(k) != answers[label].get(k)]
         if different:
-            raise ValueError(f"{scenario}-{label} differs from its clean control in {different}")
+            differences[label] = different
+    if differences:
+        raise ValueError(f"{scenario} differs from its clean control: {differences}")
