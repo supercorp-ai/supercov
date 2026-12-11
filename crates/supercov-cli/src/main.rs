@@ -126,6 +126,8 @@ Settings, in the environment of the measured command (supercov docs cli says wha
   SUPERCOV_MUTANTS=1                   list mutants as the run measures, with their probes
   SUPERCOV_STRONG_WORKERS=<n>          forks a Python strong pass runs at once
   SUPERCOV_STRONG_TIMEOUT_FACTOR=<x>   a Playwright mutant's limit: x times its baseline + 5 s
+  SUPERCOV_STRONG_BASELINE_GRACE_MS=<ms>    extra time for a JavaScript control
+  SUPERCOV_STRONG_GRACE_MS=<ms>             extra time for a JavaScript mutant job
 
 Guides:
   supercov docs                        list bundled guides
