@@ -1,8 +1,8 @@
 //! Package one complete stored run for transfer between jobs.
-use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use supercov_engine::fault_fs as fs;
 
 use flate2::{Compression, write::GzEncoder};
 use supercov_engine::run_store::{RUST_QUERY_INDEX_FILE, discover_runs, select_run};
@@ -47,25 +47,35 @@ fn pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (Some(mode), Some(output)) = (mode, output) else {
         return Err(USAGE.into());
     };
-    let root = std::env::current_dir()?;
-    let runs = discover_runs(&root)?;
+    let root = Path::new(".");
+    let runs = discover_runs(root)?;
     let run = select_run(&runs, Some(id))?;
     let destination = root.join(output);
     let parent = destination.parent().ok_or(USAGE)?.canonicalize()?;
-    if parent.starts_with(run.directory.canonicalize()?) {
+    // fault-site: run-pack.source
+    if parent.starts_with(fs::canonicalize(&run.directory)?) {
         return Err("choose an output outside the run being packed".into());
     }
+    // Avoid compressing a large run when the name is already taken.
+    // persist_noclobber also protects a concurrent writer.
     if destination.exists() {
         return Err(format!("{} already exists", destination.display()).into());
     }
-    let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
-    let encoder = GzEncoder::new(BufWriter::new(temp.as_file_mut()), Compression::fast());
-    let mut archive = tar::Builder::new(encoder);
     let prefix = Path::new(".supercov/runs").join(&run.id);
-    add_directory(&mut archive, &run.directory, &prefix, mode == "merge")?;
-    archive.into_inner()?.finish()?.flush()?;
-    temp.persist_noclobber(destination)?;
-    Ok(())
+    tempfile::NamedTempFile::new_in(&parent)
+        .and_then(|mut temp| {
+            let encoder = GzEncoder::new(BufWriter::new(temp.as_file_mut()), Compression::fast());
+            let mut archive = tar::Builder::new(encoder);
+            archive.follow_symlinks(false);
+            add_directory(&mut archive, &run.directory, &prefix, mode == "merge")
+                .and_then(|()| archive.into_inner())
+                .and_then(GzEncoder::finish)
+                .and_then(|mut writer| writer.flush())
+                .map(|()| temp)
+        })?
+        .persist_noclobber(&destination)
+        .map(|_| ())
+        .map_err(|error| format!("{}: {}", destination.display(), error.error).into())
 }
 
 fn add_directory<W: Write>(
@@ -74,24 +84,27 @@ fn add_directory<W: Write>(
     prefix: &Path,
     merge: bool,
 ) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let name = entry.file_name();
-        let path = prefix.join(&name);
-        if kind.is_dir() {
-            add_directory(archive, &entry.path(), &path, merge)?;
-        } else if kind.is_file() {
-            if merge && (name == RUST_QUERY_INDEX_FILE || name == "query-index.v1.bin.verified") {
-                continue;
+    // fault-site: run-pack.entries
+    fs::read_dir(directory).and_then(|mut entries| {
+        entries.try_for_each(|entry| {
+            let entry = entry?;
+            let name = entry.file_name();
+            let path = prefix.join(&name);
+            // fault-site: run-pack.kind
+            let kind = fs::file_type(&entry)?;
+            if kind.is_dir() {
+                return add_directory(archive, &entry.path(), &path, merge);
             }
-            archive.append_file(path, &mut File::open(entry.path())?)?;
-        } else {
-            return Err(io::Error::other(format!(
-                "unsupported run entry {}",
-                entry.path().display()
-            )));
-        }
-    }
-    Ok(())
+            if !kind.is_file() {
+                return Err(io::Error::other(format!(
+                    "unsupported run entry {}",
+                    entry.path().display()
+                )));
+            }
+            if merge && (name == RUST_QUERY_INDEX_FILE || name == "query-index.v1.bin.verified") {
+                return Ok(());
+            }
+            archive.append_path_with_name(entry.path(), path)
+        })
+    })
 }

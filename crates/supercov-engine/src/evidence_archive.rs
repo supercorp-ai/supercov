@@ -1901,6 +1901,20 @@ mod tests {
     }
 
     #[test]
+    fn large_writes_cross_multiple_compression_batches() {
+        let input = noise(257, 42);
+        let mut gzip = ParallelGzip::with_pieces(GZIP_HEADER.to_vec(), 16, 2);
+        gzip.write_all(&input[..32]).unwrap();
+        gzip.write_all(&input[32..]).unwrap();
+        let compressed = gzip.finish().unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(compressed.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, input);
+    }
+
+    #[test]
     fn a_parallel_gzip_is_one_member_any_gzip_reader_reads_whole() {
         // Pieces of varied bytes, a few more than a batch, and the small and
         // empty inputs at the edges.

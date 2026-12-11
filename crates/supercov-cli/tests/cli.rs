@@ -25753,8 +25753,62 @@ fn packed_runs_answer_after_unpacking_without_the_original() {
             .exits(2)
             .contains("outside")
     );
+    for (selector, output) in [
+        ("absent", "a.tgz"),
+        ("latest", "missing/a.tgz"),
+        ("latest", "/"),
+    ] {
+        project
+            .supercov(&[
+                "runs", "pack", selector, "--for", "merge", "--output", output,
+            ])
+            .exits(2);
+    }
+    for fault in [
+        "fs.read_dir#run-store.discover-runs",
+        "fs.canonicalize#run-pack.source",
+        "fs.read_dir entry#run-pack.entries",
+        "fs.file_type#run-pack.kind",
+    ] {
+        let reply = project
+            .supercov_with(
+                &[
+                    "runs",
+                    "pack",
+                    "latest",
+                    "--for",
+                    "merge",
+                    "--output",
+                    "broken.tgz",
+                ],
+                &[("SUPERCOV_TEST_FAULT", fault)],
+            )
+            .exits(2);
+        assert!(reply.contains("fault"), "{reply}");
+        assert!(!project.root.join("broken.tgz").exists());
+    }
     let original = ask();
     let store = project.root.join(".supercov/runs").join(&run);
+    let part = store.join("parts/run_abcd");
+    std::fs::create_dir_all(&part).unwrap();
+    let link = part.join("link");
+    std::os::unix::fs::symlink(&store, &link).unwrap();
+    assert!(
+        project
+            .supercov(&[
+                "runs",
+                "pack",
+                "latest",
+                "--for",
+                "merge",
+                "--output",
+                "broken.tgz"
+            ])
+            .exits(2)
+            .contains("unsupported run entry")
+    );
+    std::fs::remove_file(link).unwrap();
+    std::fs::write(part.join("evidence.raw.gz"), b"part data").unwrap();
     for mode in ["merge", "query"] {
         let filename = format!("{mode}.tgz");
         let args = ["runs", "pack", &run, "--for", mode, "--output", &filename];
@@ -25767,6 +25821,10 @@ fn packed_runs_answer_after_unpacking_without_the_original() {
             .unpack(&project.root)
             .unwrap();
         assert_eq!(store.join("query-index.v1.bin").exists(), mode == "query");
+        assert_eq!(
+            std::fs::read(part.join("evidence.raw.gz")).unwrap(),
+            b"part data"
+        );
         assert_eq!(ask(), original);
         std::fs::remove_dir_all(&backup).unwrap();
     }
@@ -25776,6 +25834,13 @@ fn packed_runs_answer_after_unpacking_without_the_original() {
 #[test]
 fn shared_plan_reports_only_the_shards_still_needed() {
     let project = vitest_mutants_project("strong-shared-plan");
+    let source = project.read("src/cart.js");
+    project.write("src/cart.js", "");
+    project.commit("empty cart");
+    let base = project.git(&["rev-parse", "HEAD"]);
+    let base = base.trim();
+    project.write("src/cart.js", &source);
+    project.commit("add cart");
     project
         .supercov_with(
             &["--", "npx", "vitest", "run"],
@@ -25890,6 +25955,57 @@ fn shared_plan_reports_only_the_shards_still_needed() {
         .json();
     assert_eq!(by_history["shardPlan"]["owners"][representative], 1);
     assert_eq!(by_history["mutants"], plan["mutants"]);
+    assert!(
+        invalid(&[
+            "--plan",
+            "--json",
+            "--plan-shards",
+            "2",
+            "--cost-history",
+            "missing.json"
+        ])
+        .contains("missing.json")
+    );
+    let scoped = project
+        .supercov(&[
+            "runs",
+            &run,
+            "mutants",
+            "test",
+            "--plan",
+            "--json",
+            "--shard-plan",
+            "shards.json",
+            "--file",
+            "src/cart.js",
+            "--diff",
+            base,
+            "--timeout-factor",
+            "2",
+            "--",
+            "npx",
+            "vitest",
+            "run",
+        ])
+        .json();
+    let args = scoped["remainingShards"][0]["command"].as_array().unwrap();
+    assert!(
+        args.ends_with(
+            &[
+                "--file",
+                "src/cart.js",
+                "--diff",
+                base,
+                "--timeout-factor",
+                "2",
+                "--",
+                "npx",
+                "vitest",
+                "run"
+            ]
+            .map(serde_json::Value::from)
+        )
+    );
     let remaining = || {
         project
             .supercov(&[
