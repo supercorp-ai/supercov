@@ -790,13 +790,13 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                         profile.stopped += 1;
                         stop(child);
                     };
-                    let timer = setTimeout(expire, handle?.limitMs ?? limitMs);
+                    let timer = setTimeout(expire, Math.min(2_147_483_647, handle?.limitMs ?? limitMs));
                     // A job started beside its control is given its limit
                     // once the control ends, or starts with it.
                     if (handle)
                         handle.setLimit = (ms) => {
                             clearTimeout(timer);
-                            timer = setTimeout(expire, Math.max(0, begun + ms - Date.now()));
+                            timer = setTimeout(expire, Math.min(2_147_483_647, Math.max(0, begun + ms - Date.now())));
                         };
                     const finish = (code, error) => {
                         clearTimeout(timer);
@@ -886,7 +886,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     const confirmations = new Map();
     const cost = (file, chosen) => (chosen ? [...chosen] : (testsOf.get(file) ?? []).map((test) => test.id))
         .reduce((sum, id) => sum + (byId.get(id)?.durationMs ?? 1_000), 0);
-    const baselineLimit = (file, chosen) => 3 * cost(file, chosen) + baselineGraceMs;
+    const baselineLimit = (file, chosen) => 3 * Math.max(cost(file, chosen), plan.fileWallMs?.[file] ?? 0) + baselineGraceMs;
     const passedAll = (result, chosen) => !result.timedOut && [...chosen].every((id) => result.statuses.get(id) === "passed");
     // A file's first baseline: two copies at once, where the pass runs jobs
     // side by side. Where the copies end alike, the file runs beside itself
@@ -897,15 +897,20 @@ export async function drive({ command, build, plan, resultsPath, root = process.
         && one.statuses.size === other.statuses.size
         && [...one.statuses].every(([id, status]) => other.statuses.get(id) === status);
     async function baselineJob(spec) {
-        if (workers < 2 || probed.has(spec.file) || oneAtATime.has(spec.file))
-            return job(spec);
+        if (workers < 2 || probed.has(spec.file) || oneAtATime.has(spec.file)) {
+            const result = await job(spec);
+            return result.timedOut && !result.resident ? job(spec) : result;
+        }
         probed.add(spec.file);
         const [one, other] = await Promise.all([job(spec), job(spec)]);
-        if (alike(one, other))
+        if (!one.timedOut && alike(one, other))
             return one;
         oneAtATime.set(spec.file, Promise.resolve());
         profile.oneAtATime.push(spec.file);
-        console.error(`[supercov] ${spec.file} does not run beside a copy of itself as it runs alone (a fixed port or path?): its jobs run one at a time`);
+        const reason = one.timedOut && other.timedOut
+            ? "timed out in both parallel baselines"
+            : "does not run beside a copy of itself as it runs alone (a fixed port or path?)";
+        console.error(`[supercov] ${spec.file} ${reason}: its jobs run one at a time`);
         return job(spec);
     }
     async function wholeBaseline(file) {
@@ -1217,5 +1222,18 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
     process.on("exit", stopStarted);
     const plan = JSON.parse(readFileSync(planPath, "utf8"));
-    process.exitCode = await drive({ command, build, plan, resultsPath });
+    const grace = (name, fallback) => {
+        const value = process.env[name];
+        if (value === undefined)
+            return fallback;
+        const ms = Number(value);
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(ms) || ms > 2_147_483_647)
+            throw new Error(`${name} must be a whole number of milliseconds from 0 to 2147483647`);
+        return ms;
+    };
+    process.exitCode = await drive({
+        command, build, plan, resultsPath,
+        baselineGraceMs: grace("SUPERCOV_STRONG_BASELINE_GRACE_MS", 60_000),
+        graceMs: grace("SUPERCOV_STRONG_GRACE_MS", 10_000),
+    });
 }

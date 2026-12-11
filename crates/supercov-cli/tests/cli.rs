@@ -8418,7 +8418,7 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
     let builds = project.root.join("builds.log");
     project.write(
         "package.json",
-        r#"{ "name": "tsc-build-strong", "scripts": { "build": "node count.js && tsc -p ." } }"#,
+        r#"{ "name": "tsc-build-strong", "exports": "./dist/names.js", "scripts": { "build": "node count.js && tsc -p ." } }"#,
     );
     let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules");
     std::os::unix::fs::symlink(
@@ -8437,11 +8437,11 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
     );
     project.write(
         "tsconfig.json",
-        r#"{ "compilerOptions": { "module": "commonjs", "target": "es2022", "outDir": "dist", "rootDir": "src", "strict": true, "types": ["node"] }, "include": ["src"] }"#,
+        r#"{ "compilerOptions": { "module": "commonjs", "target": "es2022", "outDir": "dist", "rootDir": "src", "strict": true, "sourceMap": true, "types": ["node"] }, "include": ["src"] }"#,
     );
     project.write(
         "src/names.ts",
-        "export const label = (name: string) => name.trim() || \"anonymous\";\n\nexport function fee(sum: number) {\n  if (sum > 100) {\n    return 0;\n  }\n  return 5;\n}\n\nexport function* steps(to: number) {\n  for (let at = 1; at <= to; at++) {\n    yield at;\n  }\n}\n",
+        "export const label = (name: string) => name.trim() || \"anonymous\";\n\nexport function fee(sum: number) {\n  if (sum > 100) {\n    return 0;\n  }\n  return 5;\n}\n\nexport function packageFee(sum: number) {\n  return sum * 2;\n}\n\nexport function* steps(to: number) {\n  for (let at = 1; at <= to; at++) {\n    yield at;\n  }\n}\n",
     );
     // `use.ts` has no mutant, so it is checked as written: the types it
     // reads from `names.ts` are what the switches leave them. (A file with a
@@ -8462,6 +8462,10 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
         "tests/built.test.js",
         "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { execFileSync } = require('node:child_process');\nconst run = (...args) => execFileSync(process.execPath, ['dist/main.js', ...args], { encoding: 'utf8' }).trim();\ntest('big orders ship free', () => equal(run(' ann ', '150'), 'ann 0 150'));\ntest('small orders pay, unnamed', () => equal(run('  ', '10'), 'anonymous 5 10'));\ntest('one step', () => equal(run('b', '1'), 'b 5 1'));\n",
     );
+    project.write(
+        "tests/package.test.js",
+        "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { packageFee } = require('tsc-build-strong');\ntest('package fee', () => equal(packageFee(3), 6));\n",
+    );
     // A test file no mutant has for a candidate: no job starts a process
     // for it, as a node:test job starts `node --test` with its own file
     // alone. `started.js`, which node:test loads in each file's process,
@@ -8479,19 +8483,42 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
     );
     project.git(&["init", "-q"]);
     project.commit("fixture");
-    let tested = project
-        .supercov(&[
-            "mutants",
-            "--json",
-            "--",
-            "sh",
-            "-c",
-            "npm run build && node --require ./started.js --test 'tests/*.test.js'",
-        ])
-        .json();
+    let tested = project.supercov(&[
+        "mutants",
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        "npm run build && node --require ./started.js --test 'tests/*.test.js'",
+    ]);
+    let said = tested.stderr();
+    let tested = tested.json();
     // Every mutant was tested, through the build: the tests read only
     // `dist/`.
-    assert_eq!(tested["summary"]["error"], 0, "{tested}");
+    assert_eq!(tested["summary"]["error"], 0, "{tested}\n{said}");
+    let listing = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let package_mutant = listing["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mutant| {
+            mutant["id"].as_str().is_some_and(|id| {
+                id.starts_with("src/names.ts:11:") && id.contains("ArithmeticOperator")
+            })
+        })
+        .unwrap_or_else(|| panic!("package-only mutant missing: {listing}"));
+    assert_eq!(
+        package_mutant["strong"]["status"], "killed",
+        "{package_mutant}"
+    );
+    assert!(
+        package_mutant["strong"]["killedBy"]
+            .as_str()
+            .is_some_and(|test| test.contains("package fee")),
+        "{package_mutant}"
+    );
     assert!(
         tested["summary"]["killed"].as_u64().unwrap_or(0) > 5,
         "{tested}"
@@ -8503,6 +8530,80 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
         "{said}"
     );
     assert!(!said.contains("other"), "{said}");
+}
+
+#[cfg(unix)]
+#[test]
+fn node_test_control_uses_measured_process_teardown() {
+    let project = Project::empty("node-teardown");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(".gitignore", ".supercov/\n");
+    project.write("src/fee.js", "export const fee = (n) => n * 2;\n");
+    project.write(
+        "test/fee.test.js",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { fee } from '../src/fee.js';\ntest('fee', () => { setTimeout(() => {}, 800); assert.equal(fee(3), 6); });\n",
+    );
+    let pass = project.supercov_with(
+        &[
+            "mutants",
+            "--file",
+            "src/fee.js",
+            "--json",
+            "--",
+            "node",
+            "--test",
+        ],
+        &[
+            ("SUPERCOV_STRONG_BASELINE_GRACE_MS", "300"),
+            ("SUPERCOV_STRONG_GRACE_MS", "300"),
+        ],
+    );
+    let said = pass.stderr();
+    let reply = pass.json();
+    assert_eq!(pass.code(), 0, "{reply}\n{said}");
+    assert_eq!(reply["summary"]["error"], 0, "{reply}\n{said}");
+    assert!(
+        reply["summary"]["killed"].as_u64() > Some(0),
+        "{reply}\n{said}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_mutation_gate_fails_on_an_error_before_the_budget_runs_out() {
+    let project = Project::empty("mutation-errors-and-budget");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(".gitignore", ".supercov/\n");
+    project.write("src/fast.js", "export const double = (n) => n * 2;\n");
+    project.write("src/slow.js", "export const triple = (n) => n * 3;\n");
+    project.write("test/fast.test.js",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { double } from '../src/fast.js';\ntest('fast', () => { const result = double(3); if (process.env.SUPERCOV_STRONG_JOB) throw new Error('in all controls'); assert.equal(result, 6); });\n");
+    project.write("test/slow.test.js",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { triple } from '../src/slow.js';\ntest('slow', async () => { if (process.env.SUPERCOV_ACTIVE_MUTANT?.includes('src/slow.js')) await new Promise((done) => setTimeout(done, 60_000)); assert.equal(triple(3), 9); });\n");
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    let pass = project.supercov(&[
+        "runs",
+        "latest",
+        "mutants",
+        "test",
+        "--budget",
+        "8",
+        "--fail-on",
+        "error",
+        "--json",
+    ]);
+    let said = pass.stderr();
+    let reply = pass.json();
+    assert_eq!(pass.code(), 1, "{reply}\n{said}");
+    assert!(
+        reply["budget"]["left"].as_u64() > Some(0),
+        "{reply}\n{said}"
+    );
+    assert_eq!(reply["gate"]["failed"], true, "{reply}\n{said}");
+    assert!(
+        said.contains("gate failed on mutation errors"),
+        "{reply}\n{said}"
+    );
 }
 
 /// A build that fails in the switched copy makes every mutant an error that
@@ -26652,6 +26753,93 @@ fn mutants_that_compile_to_the_same_code_are_decided_once_or_not_run() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn mutation_shards_prefer_a_complete_merge_and_bare_merge_combines_their_reports() {
+    let project = Project::empty("strong-merge-shards");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(".gitignore", ".supercov/\n");
+    project.write(
+        "src/fee.js",
+        "export const fee = (n) => n > 10 ? n * 2 : n - 1;\n",
+    );
+    project.write("test/fee.test.js",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { fee } from '../src/fee.js';\nif (process.env.PART !== 'large') test('small', () => assert.equal(fee(5), 4));\nif (process.env.PART !== 'small') test('large', () => assert.equal(fee(15), 30));\n");
+    let measure = |part| {
+        project
+            .supercov_with(
+                &["--", "node", "--test"],
+                &[("PART", part), ("SUPERCOV_MUTANTS", "1")],
+            )
+            .succeeds();
+        project.latest()
+    };
+    let small = measure("small");
+    let large = measure("large");
+    project.supercov(&["merge", &small, &large]).succeeds();
+    let baseline = project.latest();
+    let newest_partial = measure("small");
+    let plan = project
+        .supercov(&[
+            "runs", &baseline, "mutants", "test", "--plan", "--shard", "2/2", "--json",
+        ])
+        .json();
+    let elsewhere = plan["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mutant| !mutant["candidates"].as_array().unwrap().is_empty())
+        .unwrap_or_else(|| panic!("share needs a runnable mutant: {plan}"));
+    project.write(
+        "supercov.accepted.json",
+        &serde_json::json!([{"id": elsewhere["id"], "reason": "another shard owns this mutant"}])
+            .to_string(),
+    );
+    let shard = |share: &str| {
+        let mut args = vec!["mutants", "--shard", share, "--json"];
+        if share == "2/2" {
+            args.extend(["--", "node", "--test"]);
+        }
+        let pass = project.supercov(&args);
+        let said = pass.stderr();
+        let reply = pass.json();
+        assert_eq!(pass.code(), 0, "{reply}\n{said}");
+        assert_eq!(
+            reply["measurement"]["derivedFrom"], baseline,
+            "{reply}\n{said}"
+        );
+        reply
+    };
+    let first = shard("1/2");
+    assert_eq!(
+        first["gate"]["staleAccepted"],
+        serde_json::json!([]),
+        "{first}"
+    );
+    assert_eq!(
+        first["gate"]["goneAccepted"],
+        serde_json::json!([]),
+        "{first}"
+    );
+    let second = shard("2/2");
+    let runs = project.root.join(".supercov/runs");
+    let away = project.root.join(".supercov/baselines");
+    std::fs::create_dir(&away).unwrap();
+    for id in [small, large, baseline, newest_partial] {
+        std::fs::rename(runs.join(&id), away.join(&id)).unwrap();
+    }
+    let merged = project.supercov(&["merge"]).succeeds();
+    assert!(merged.contains(first["run"].as_str().unwrap()), "{merged}");
+    assert!(merged.contains(second["run"].as_str().unwrap()), "{merged}");
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json"])
+        .json();
+    assert!(
+        listed["data"]["summary"]["mutationScore"].is_number(),
+        "{listed}"
+    );
+}
+
 /// `mutants test` over a Vitest run: each mutant the tests infected runs
 /// against the tests that infected it, and the verdicts are StrykerJS's:
 /// killed where a test fails, survived where none can, no coverage where
@@ -26706,6 +26894,89 @@ fn mutants_test_kills_and_keeps_what_the_vitest_tests_can_and_cannot_tell() {
         .json();
     assert_eq!(again["summary"]["ran"], 0, "{again}");
     assert_eq!(again["summary"]["killed"], 8, "{again}");
+}
+
+/// A test that passes during measurement can still fail in both the
+/// switched build and its unmutated control. It cannot prove survival.
+#[cfg(unix)]
+#[test]
+fn vitest_does_not_count_candidates_that_fail_without_a_mutant_as_survival() {
+    let project = vitest_mutants_project("strong-vitest-control");
+    project.write(
+        "src/control.js",
+        "export const fee = (n) => n * 2;\nexport const discount = (n) => n - 2;\n",
+    );
+    project.write(
+        "test/control.test.js",
+        "import { expect, test } from 'vitest';\nimport { discount, fee } from '../src/control.js';\ntest('control', () => { const result = [fee(3), discount(3)]; expect(process.env.SUPERCOV_STRONG_RESULTS).toBeUndefined(); expect(result).toEqual([6, 1]); });\n",
+    );
+    project.write(
+        "test/discount.test.js",
+        "import { expect, test } from 'vitest';\nimport { discount } from '../src/control.js';\ntest('discount', () => expect(discount(3)).toBe(1));\n",
+    );
+    project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
+    let plan = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "mutants",
+            "test",
+            "--file",
+            "src/control.js",
+            "--plan",
+            "--json",
+        ])
+        .json();
+    let healthy = plan["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|test| test["file"] == "test/discount.test.js")
+        .and_then(|test| test["id"].as_str())
+        .unwrap_or_else(|| panic!("{plan}"));
+    let pass = project.supercov(&[
+        "runs",
+        "latest",
+        "mutants",
+        "test",
+        "--file",
+        "src/control.js",
+        "--json",
+    ]);
+    let said = pass.stderr();
+    let reply = pass.json();
+    assert!(
+        reply["summary"]["error"].as_u64() > Some(0),
+        "{reply}\n{said}"
+    );
+    assert_eq!(reply["summary"]["survived"], 0, "{reply}\n{said}");
+    let listing = project
+        .supercov(&["runs", "latest", "mutants", "src/control.js", "--json"])
+        .json();
+    let mutants = listing["data"]["mutants"].as_array().unwrap();
+    let arithmetic = |line: u64| {
+        mutants
+            .iter()
+            .find(|mutant| {
+                mutant["span"]["start"][0] == line && mutant["mutator"] == "ArithmeticOperator"
+            })
+            .unwrap_or_else(|| panic!("{listing}"))
+    };
+    let fee = arithmetic(1);
+    let discount = arithmetic(2);
+    assert_eq!(fee["strong"]["status"], "error", "{fee}");
+    assert!(
+        fee["strong"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("failed without a mutant")),
+        "{fee}"
+    );
+    assert_eq!(discount["strong"]["status"], "killed", "{discount}");
+    assert_eq!(
+        discount["strong"]["killedBy"],
+        healthy.trim_start_matches("test/discount.test.js::"),
+        "{discount}"
+    );
 }
 
 /// The cart of `mutants_project`, and a countdown whose `i--` made `i++`
@@ -32319,6 +32590,9 @@ fn mutants_test_narrows_shares_and_gates_what_it_asks_about() {
         "the command ended (exit 0) before this mutant's verdict"
     );
 
+    let plan = project
+        .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
+        .json();
     // cart.js's mutants, half first: the gate passes over those with no
     // verdict yet.
     let half = project
@@ -32377,6 +32651,13 @@ fn mutants_test_narrows_shares_and_gates_what_it_asks_about() {
         .as_str()
         .unwrap_or_else(|| panic!("{failing}"))
         .to_owned();
+    let planned = plan["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mutant| mutant["id"] == survivor)
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert_eq!(planned["anchor"], anchor, "{planned}");
     assert_eq!(failing["gate"]["failing"][0]["id"], survivor, "{failing}");
     // An entry whose id lines above it moved finds its mutant by its anchor;
     // one whose anchor names no mutant now is stale, whatever its id.

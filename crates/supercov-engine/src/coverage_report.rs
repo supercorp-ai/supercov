@@ -4366,11 +4366,31 @@ pub fn archive_request(
 pub(crate) fn archive_tests_and_mutants(
     request: &ArchiveReportRequest,
 ) -> Result<ArchiveTestsAndMutants, ReportError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProcessTime {
+        file: String,
+        duration_ms: u64,
+    }
+    let mut file_wall_ms = BTreeMap::<String, u64>::new();
     let (_, normalized, _, _, _, listed) = archive_request_from(request, None, true, |visit| {
         crate::evidence_archive::read_archive_each(
             Path::new(&request.archive_path),
             |_| true,
-            visit,
+            |entry| {
+                let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+                if name.starts_with("node-test-process-") && name.ends_with(".jsonl") {
+                    for line in entry.contents.split(|byte| *byte == b'\n') {
+                        if let Ok(timing) = serde_json::from_slice::<ProcessTime>(line) {
+                            let wall = file_wall_ms.entry(timing.file).or_default();
+                            *wall = (*wall).max(timing.duration_ms);
+                        }
+                    }
+                    Ok(())
+                } else {
+                    visit(entry)
+                }
+            },
         )
     })?;
     // Each measured file's point ids: what its sources must give again for
@@ -4403,7 +4423,7 @@ pub(crate) fn archive_tests_and_mutants(
             );
         }
     }
-    Ok((normalized.raw_results, listed, points))
+    Ok((normalized.raw_results, listed, points, file_wall_ms))
 }
 
 /// A run's tests, its mutants where it listed them, and each measured file's
@@ -4412,6 +4432,7 @@ pub(crate) type ArchiveTestsAndMutants = (
     Vec<RawTestResult>,
     Option<crate::js_mutant_links::MutantsFile>,
     BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, u64>,
 );
 
 /// The file beside a run's evidence archive that holds the mutants

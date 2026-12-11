@@ -51,6 +51,7 @@ Options:
   --json            the answer as JSON
   --format markdown the verdicts as a table for a pull request's comment,
                     in place of the summary
+  --all             include every row in the Markdown mutant tables
   --output <file>   write that table to a file
   -- <command>      run this command instead of the run's own
 
@@ -77,6 +78,7 @@ struct Options {
     carry: bool,
     /// `--format markdown`: the verdicts as a pull request's comment.
     markdown: bool,
+    all: bool,
     output: Option<PathBuf>,
     files: Vec<String>,
     diff: Option<String>,
@@ -156,6 +158,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         match args[index].as_str() {
             "--plan" => options.plan = true,
             "--json" => options.json = true,
+            "--all" => options.all = true,
             "--format" => {
                 index += 1;
                 match args.get(index).map(String::as_str) {
@@ -252,6 +255,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
         index += 1;
     }
+    if options.all && !options.markdown {
+        return Err("--all requires --format markdown".into());
+    }
     if options.output.is_some() && !options.markdown {
         return Err("--output writes the --format markdown table: give --format markdown".into());
     }
@@ -309,6 +315,7 @@ most:
   --fail-on <s,...> exit 1 when an asked mutant ends survived, timeout,
                     no-coverage or error
   --format markdown the verdicts as a table for a pull request's comment
+  --all             include every row in the Markdown mutant tables
   --output <file>   write that table to a file
   --plan            print what would run, and run nothing
   --json            the answer as JSON
@@ -353,6 +360,10 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
     let latest = inventory
         .as_ref()
         .and_then(|inventory| select_run(inventory, Some("latest")).ok().cloned());
+    let test_command = given
+        .clone()
+        .or_else(|| latest.as_ref().and_then(|run| test_command_of(run).ok()))
+        .filter(|command| !command.is_empty());
     // A run of this checkout that recorded its mutants' values plans as it
     // is; otherwise one is measured with them: its probes cost a few percent
     // of the run, and spare the strong pass a quarter of its tests where
@@ -374,7 +385,7 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
     let own_run = options.shard.is_some() && !options.plan;
     let continued = match (&latest, &inventory) {
         (Some(latest), Some(inventory)) if own_run && !stale => {
-            continued_run(&root, inventory, latest, given.as_deref())
+            continued_run(&root, inventory, latest, test_command.as_deref())
         }
         _ => Err(NO_RUN_TO_CONTINUE.to_owned()),
     };
@@ -382,13 +393,12 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
         started: Some(started),
         ..Before::default()
     };
-    // Where no run of this command can be continued, a run of this checkout
-    // that holds the tests the command runs is: a merge of the suite's
-    // parts, measured weekly, or a run of another command. The pass's run
-    // is made from it with those tests alone, as measuring them would make.
-    let baseline = match (&continued, &inventory, &given) {
-        (Err(_), Some(inventory), Some(given)) if own_run || stale || !valued => {
-            baseline_source(&root, inventory, given)
+    // A merge that covers a recorded part can supply the full baseline.
+    // Where there is no run of the command, a run that holds the tests it
+    // names can supply those tests alone.
+    let baseline = match (&inventory, test_command.as_deref()) {
+        (Some(inventory), Some(command)) if own_run || stale || !valued => {
+            baseline_source(&root, inventory, command, continued.as_ref().ok())
         }
         _ => None,
     };
@@ -445,15 +455,17 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
                 failed_while_measuring(failed)
             );
         }
+        if let Ok(Some(partial)) = crate::partial_run(&root, source) {
+            eprintln!(
+                "[supercov] shard baseline {} measured only {} test file(s); merge the suite's parts before sharding to use their full evidence",
+                source.id, partial.test_files,
+            );
+        }
         before.derived_from = Some(source.id.clone());
         before.failed_tests.clone_from(failed);
     } else if !valued || own_run {
         // With no command given or recorded, the one `supercov test` finds.
-        let command = match given
-            .clone()
-            .or_else(|| latest.as_ref().and_then(|run| test_command_of(run).ok()))
-            .filter(|command| !command.is_empty())
-        {
+        let command = match test_command.clone() {
             Some(command) => command,
             None => match crate::test_command::discovered(&root) {
                 Ok(found) => {
@@ -505,6 +517,10 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
     }
     let mut forwarded = vec!["latest".to_owned(), "mutants".to_owned(), "test".to_owned()];
     forwarded.extend(args);
+    if given.is_none() && baseline.is_some() {
+        forwarded.push("--".into());
+        forwarded.extend(test_command.into_iter().flatten());
+    }
     run_command(&forwarded, true, before)
 }
 
@@ -858,32 +874,67 @@ fn baseline_source<'a>(
     root: &Path,
     inventory: &'a supercov_engine::run_store::RunInventory,
     command: &[String],
+    continued: Option<&Continued<'_>>,
 ) -> Option<Baseline<'a>> {
+    if continued.is_some()
+        && !inventory
+            .runs
+            .iter()
+            .any(|run| run.metadata.merged == Some(true) && run.metadata.measured_as.is_none())
+    {
+        return None;
+    }
     let mut current = std::collections::BTreeMap::<String, bool>::new();
-    // The test files the command names, of those any run holds: a run
-    // that lacks one of them lacks tests the command runs.
-    let every = inventory
-        .runs
-        .iter()
-        .flat_map(|run| run_test_files(inventory, run))
-        .collect::<std::collections::BTreeSet<_>>();
-    let wanted = named_test_files(command, &every);
+    let wanted = std::cell::OnceCell::new();
+    // Read the file inventory only when the merge's commands do not already
+    // show that it holds the requested tests.
+    let wanted = || {
+        wanted.get_or_init(|| {
+            let every = inventory
+                .runs
+                .iter()
+                .flat_map(|run| run_test_files(inventory, run))
+                .collect::<BTreeSet<_>>();
+            named_test_files(command, &every)
+        })
+    };
+    let continuing = continued.and_then(|source| {
+        let plan = plan_for_run(source.run, root).ok()?.plan?;
+        Some(
+            plan.tests
+                .into_iter()
+                .filter(|test| test.runnable)
+                .map(|test| test.id)
+                .collect::<BTreeSet<_>>(),
+        )
+    });
     inventory.runs.iter().find_map(|run| {
         let merged = run.metadata.merged == Some(true);
         // A run of this command itself is continued, or measured, as before.
-        if !merged && run.metadata.command == command {
+        if (!merged && run.metadata.command == command)
+            || continued.is_some_and(|source| {
+                !merged
+                    || run.metadata.measured_as.is_some()
+                    || continuing.is_none()
+                    || run.metadata.integrity.fingerprint
+                        != source.run.metadata.integrity.fingerprint
+            })
+        {
             return None;
         }
         let files = run_test_files(inventory, run);
         let of_command = merged
-            && run.metadata.parents.iter().flatten().all(|id| {
-                supercov_engine::run_store::merged_part(inventory, run, id)
-                    .is_some_and(|part| part.metadata.command == command)
+            && run.metadata.parents.as_ref().is_some_and(|parents| {
+                !parents.is_empty()
+                    && parents.iter().all(|id| {
+                        supercov_engine::run_store::merged_part(inventory, run, id)
+                            .is_some_and(|part| part.metadata.command == command)
+                    })
             });
         let named = if of_command {
             files.clone()
         } else {
-            wanted.clone()
+            wanted().clone()
         };
         if named.is_empty() || !named.is_subset(&files) {
             return None;
@@ -893,6 +944,19 @@ fn baseline_source<'a>(
             .or_insert_with(|| !crate::checkout_comparison(root, run).stale);
         if !fresh {
             return None;
+        }
+        if let Some(continuing) = &continuing {
+            let plan = plan_for_run(run, root).ok()?.plan?;
+            let merged_tests = plan
+                .tests
+                .into_iter()
+                .filter(|test| test.runnable)
+                .filter(|test| test.file.as_ref().is_some_and(|file| named.contains(file)))
+                .map(|test| test.id)
+                .collect::<BTreeSet<_>>();
+            if !continuing.is_subset(&merged_tests) || continuing.len() == merged_tests.len() {
+                return None;
+            }
         }
         let failed = match run.metadata.test_exit_code {
             Some(0) => Vec::new(),
@@ -1144,7 +1208,7 @@ fn run_command(args: &[String], carry: bool, before: Before) -> ExitCode {
 
 /// The run's plan, as `mutants test` makes it.
 pub(crate) fn plan_of(root: &Path, run: &StoredRun) -> Result<StrongPlan, String> {
-    run_plan(root, run)
+    run_plan(root, run).map(|(plan, _)| plan)
 }
 
 /// The pass over run `selector`, or `--plan`'s answer.
@@ -1156,7 +1220,7 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
         options.timeout_factor,
         std::env::var(TIMEOUT_FACTOR_VARIABLE).ok().as_deref(),
     )?;
-    let mut plan = run_plan(&root, run)?;
+    let (mut plan, file_wall_ms) = run_plan(&root, run)?;
     // A run with no test has nothing to run a mutant against: said, not
     // reported as a score of nothing killed.
     if plan.tests.is_empty() {
@@ -1226,8 +1290,6 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
         saved.extend(kept.verdicts.clone());
     }
     origins.extend(carried.origins.clone());
-    kept_anchors.extend(anchors);
-    *KEPT.lock().expect("no thread panics holding it") = (kept_anchors, origins);
     // What compiles to the original is equivalent, not run; mutants that
     // compile to the same code as one another run once for all of them, and
     // one whose twin has a verdict takes it now. Before sharding, so every
@@ -1267,6 +1329,16 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
     plan.cheapest_first();
     if options.plan {
         let mut planned = plan_json(run, &plan);
+        if options.json {
+            for (record, mutant) in planned["mutants"]
+                .as_array_mut()
+                .expect("plan has a mutant array")
+                .iter_mut()
+                .zip(&plan.mutants)
+            {
+                record["anchor"] = json!(anchors.get(&mutant.id));
+            }
+        }
         // The duplicates are out of the plan's mutants, not out of the
         // mutants it is about: each counts where its twin runs.
         let planned_ids = plan
@@ -1283,6 +1355,8 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
         planned["sameCode"] = same_code_json(&same_code);
         return Ok(planned);
     }
+    kept_anchors.extend(anchors);
+    *KEPT.lock().expect("no thread panics holding it") = (kept_anchors, origins);
     let running = plan
         .mutants
         .iter()
@@ -1302,6 +1376,7 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
         first_tier,
         &killers,
         &same_code.duplicates,
+        &file_wall_ms,
     )?;
     let verdicts = read_saved(run);
     let mut data = summary(run, &narrowed, &asked, &verdicts, to_run, &executed);
@@ -1409,9 +1484,23 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
         .filter(|_| GATED.load(std::sync::atomic::Ordering::SeqCst))
         .unwrap_or(0);
     if unjudged > 0 {
-        reasons.push(format!(
-            "the budget was spent before the pass judged {unjudged} mutant(s), so its gate (--fail-on, --critical) went unjudged: the next pass runs them"
-        ));
+        let errors = data["gate"]["failing"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|failure| failure["status"] == "error")
+            .filter_map(|failure| failure["id"].as_str())
+            .collect::<BTreeSet<_>>();
+        let failed_on_error = running.iter().any(|id| errors.contains(id.as_str()));
+        if failed_on_error {
+            eprintln!(
+                "[supercov] the gate failed on mutation errors before the budget was spent; {unjudged} mutant(s) remain for the next pass"
+            );
+        } else {
+            reasons.push(format!(
+                "the budget was spent before the pass judged {unjudged} mutant(s), so its gate (--fail-on, --critical) went unjudged: the next pass runs them"
+            ));
+        }
     }
     // A pass that had mutants to run and ran none of them (where it had the
     // time to: a budget spent first leaves them for the next pass).
@@ -1421,8 +1510,18 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
             .is_some_and(|verdict| verdict.status != "error")
     });
     if to_run > 0 && !ran_any && executed.budget_left.is_none() {
+        let detail = running
+            .iter()
+            .filter_map(|id| verdicts.get(id).map(|verdict| (id, verdict)))
+            .find_map(|(id, verdict)| {
+                verdict
+                    .reason
+                    .as_ref()
+                    .map(|reason| format!("; {id}: {reason}"))
+            })
+            .unwrap_or_default();
         reasons.push(format!(
-            "no mutant of the {to_run} this pass had to run could be run: each is an error, said above"
+            "no mutant of the {to_run} this pass had to run could be run: each is an error{detail}"
         ));
     }
     if !reasons.is_empty() {
@@ -1543,6 +1642,9 @@ fn markdown(data: &Value, options: &Options) -> ExitCode {
         arguments.extend(["--diff".to_owned(), base.clone()]);
     }
     arguments.extend(["--format".to_owned(), "markdown".to_owned()]);
+    if options.all {
+        arguments.push("--all".to_owned());
+    }
     if let Some(output) = &options.output {
         arguments.extend(["--output".to_owned(), output.display().to_string()]);
     }
@@ -1633,7 +1735,10 @@ fn same_code_text(same: &Value) -> String {
         .collect()
 }
 
-fn run_plan(root: &Path, run: &StoredRun) -> Result<StrongPlan, String> {
+fn run_plan(
+    root: &Path,
+    run: &StoredRun,
+) -> Result<(StrongPlan, std::collections::BTreeMap<String, u64>), String> {
     let planned = plan_for_run(run, root).map_err(|error| format!("{error:?}"))?;
     if !planned.changed.is_empty() {
         eprintln!(
@@ -1643,12 +1748,15 @@ fn run_plan(root: &Path, run: &StoredRun) -> Result<StrongPlan, String> {
             planned.changed.join(", ")
         );
     }
-    planned.plan.ok_or_else(|| {
-        format!(
-            "run {} listed no mutants and measured no source to list them from",
-            run.id
-        )
-    })
+    planned
+        .plan
+        .map(|plan| (plan, planned.file_wall_ms))
+        .ok_or_else(|| {
+            format!(
+                "run {} listed no mutants and measured no source to list them from",
+                run.id
+            )
+        })
 }
 
 /// Keeps the mutants `--file` and `--diff` ask about.
@@ -3162,6 +3270,7 @@ fn execute(
     first_tier: supercov_engine::strong_tiers::Sizing,
     killers: &supercov_engine::strong_tiers::Killers,
     duplicates: &std::collections::BTreeMap<String, String>,
+    file_wall_ms: &std::collections::BTreeMap<String, u64>,
 ) -> Result<Executed, Stop> {
     // Decided without running.
     for mutant in &plan.mutants {
@@ -3333,6 +3442,7 @@ fn execute(
                         budget,
                         factor,
                         round_tiers,
+                        file_wall_ms,
                     );
                     let (mut verdicts, passes, mut passed) = read_results(&results);
                     supercov_engine::strong_tiers::lived_through(
@@ -3443,6 +3553,7 @@ fn run_language(
     budget: Option<Budget>,
     factor: f64,
     tiers: &Tiers,
+    file_wall_ms: &std::collections::BTreeMap<String, u64>,
 ) -> Result<i32, String> {
     let plan_path = work.join("plan.json");
     let results = work.join("results.jsonl");
@@ -3459,6 +3570,9 @@ fn run_language(
     // The driver's time limit for an attempt goes with the plan it runs.
     let mut written = serde_json::to_value(&pass_plan).expect("plain data serializes");
     written["timeoutFactor"] = json!(factor);
+    if !file_wall_ms.is_empty() {
+        written["fileWallMs"] = json!(file_wall_ms);
+    }
     // A Rust mutant the plan decided without running (no test reaches it,
     // or none infects it) may not compile, which cargo-mutants reports as
     // `unviable`: the driver switches it into its build too, to find out.
@@ -4744,6 +4858,7 @@ mod tests {
             Ok(ArchivePlan {
                 plan,
                 changed: Vec::new(),
+                file_wall_ms: Default::default(),
             })
         };
         let mut plan = plan_of(&[("a", false), ("b", true), ("c", false)], &[]);

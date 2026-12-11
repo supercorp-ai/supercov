@@ -141,6 +141,7 @@ const DOC_TOPICS: &[(&str, &str)] = &[
     ("agent-loop", include_str!("../assets/docs/agent-loop.md")),
     ("assertions", include_str!("../assets/docs/assertions.md")),
     ("mutation", include_str!("../assets/docs/mutation.md")),
+    ("ci-mutants", include_str!("../assets/docs/ci-mutants.md")),
     (
         "troubleshooting",
         include_str!("../assets/docs/troubleshooting.md"),
@@ -966,7 +967,9 @@ fn runs_on_this_source(root: &Path, allow_changed: bool) -> Result<Vec<Vec<Strin
     let mut current = inventory
         .runs
         .iter()
-        .filter(|run| run.metadata.merged != Some(true))
+        // A shard derived from a merged baseline still carries its parents.
+        // Its own strong verdicts have never been combined by a merge.
+        .filter(|run| run.metadata.merged != Some(true) || run.metadata.measured_as.is_some())
         .filter(|run| {
             // Said like any other run left out: a source that cannot be
             // fingerprinted now (its last measured file deleted) is still a
@@ -3754,6 +3757,7 @@ fn execute_coverage_query(
 }
 
 fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
+    let latest_summary = command == "runs" && arguments.as_slice() == ["latest"];
     // `tests without-evidence` reads the run's index like any other query;
     // `tests affected` compares the run with the working tree.
     if command == "runs"
@@ -3911,7 +3915,14 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
                 }
             }
             println!("{}", render_human(&output));
-            if soundness_violated(&output) {
+            let violated = soundness_violated(&output);
+            if latest_summary && !violated {
+                let cli = launcher_command();
+                println!(
+                    "Mutation testing for changed lines: {cli} mutants --diff main (CI guide: {cli} docs ci-mutants)"
+                );
+            }
+            if violated {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS

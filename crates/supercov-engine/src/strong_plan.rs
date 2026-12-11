@@ -286,6 +286,8 @@ pub struct ArchivePlan {
     /// Files changed since the run: their mutants are left out until the
     /// run is measured again.
     pub changed: Vec<String>,
+    /// Measured test-file process time, including teardown, where recorded.
+    pub file_wall_ms: BTreeMap<String, u64>,
 }
 
 /// The plan for a stored run's archive. A run measured without its mutants
@@ -295,11 +297,13 @@ pub fn plan_for_archive(
     request: &ArchiveReportRequest,
     root: &std::path::Path,
 ) -> Result<ArchivePlan, ReportError> {
-    let (raw_results, listed, points) = crate::coverage_report::archive_tests_and_mutants(request)?;
+    let (raw_results, listed, points, file_wall_ms) =
+        crate::coverage_report::archive_tests_and_mutants(request)?;
     let (listed, changed) = listed_or_list(request, root, listed, &points)?;
     Ok(ArchivePlan {
         plan: listed.and_then(|listed| plan(&raw_results, listed)),
         changed,
+        file_wall_ms,
     })
 }
 
@@ -333,7 +337,7 @@ pub fn list_run_mutants(
     if beside(request).exists() {
         return Ok(Vec::new());
     }
-    let (_, listed, points) = crate::coverage_report::archive_tests_and_mutants(request)?;
+    let (_, listed, points, _) = crate::coverage_report::archive_tests_and_mutants(request)?;
     Ok(listed_or_list(request, root, listed, &points)?.1)
 }
 

@@ -1703,6 +1703,8 @@ terminal or offline environment after the package has been downloaded.
 | `SUPERCOV_MUTANTS` | Set to `1` to measure a run with the probes that record the values its mutants' verdicts read, and list its mutants as it runs (see [Mutants](#mutants)); a plain run lists none and places no probe |
 | `SUPERCOV_STRONG_WORKERS` | How many test processes a JavaScript or Python strong pass runs at once (default: about one per CPU) |
 | `SUPERCOV_STRONG_TIMEOUT_FACTOR` | A Playwright strong pass's time limit for a test run with a mutant: this many times the test's baseline, + 5 s (default `1.5`; `--timeout-factor` overrides it) |
+| `SUPERCOV_STRONG_BASELINE_GRACE_MS` | JavaScript jobs driver's grace period for runs without a mutant, in milliseconds (default `60000`) |
+| `SUPERCOV_STRONG_GRACE_MS` | JavaScript jobs driver's grace period when judging mutant jobs, in milliseconds (default `10000`) |
 | `SUPERCOV_COMMAND_TIMEOUT_MS` | Stop the test command after this many milliseconds: what is still running is asked to stop, then made to five seconds later, what ran is recorded, and Supercov exits `124`. No deadline by default |
 
 Examples:
