@@ -1,0 +1,46 @@
+name: Record the 5.1.0 checkout
+on:
+  pull_request:
+    paths: ['.github/workflows/checkout-compat.yml']
+permissions:
+  contents: read
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 4cd5846385e94147e6a738e2dbc3f12dab13e374
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Confirm the exact tree of the release candidate
+        run: |
+          node scripts/changelog.mjs release 5.1.0
+          npm run release:bump 5.0.3 5.1.0
+          git add -u
+          tree=$(git write-tree)
+          echo "$tree"
+          test "$tree" = b3dbe6d3907689ea0cd885e3130612747dcfdda9
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: checkout-compat
+      - run: cargo build --locked --profile measure -p supercov
+      - run: |
+          export SUPERCOV_COMPAT_BINARY="$PWD/target/measure/supercov"
+          image=$(bash scripts/pull-ci-image.sh node:24-bookworm)
+          export SUPERCOV_COMPAT_IMAGE="$image"
+          for fixture in javascript-node-test python-pytest; do
+            scripts/compat-record.sh "$fixture" checkout
+            root="tests/compat/runs/$fixture/5.1.0"
+            test "$(ls "$root/runs" | wc -l)" -eq 3
+            cat "$root/answers/full/summary.txt"
+            cat "$root/answers/merge/summary.txt"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checkout-recordings
+          path: tests/compat/runs/*/5.1.0/
+          include-hidden-files: true
+          if-no-files-found: error
