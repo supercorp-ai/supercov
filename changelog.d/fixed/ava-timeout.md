@@ -1,0 +1,1 @@
+- When AVA ends a test file at its own inactivity limit, Supercov now checks it again with a control and reports a repeated timeout instead of counting the unfinished file as a kill.
