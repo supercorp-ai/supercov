@@ -1,0 +1,48 @@
+name: Large edit-to-query loop
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/large-edit-loop.yml'
+      - 'benchmarks/edit-loop/**'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [excalidraw, uuid]
+        scenario: [unchanged, test, source]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: edit-query-cli
+          run-id: 48837363741
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/cli
+      - run: chmod +x "$RUNNER_TEMP/cli/supercov" && echo "$RUNNER_TEMP/cli" >> "$GITHUB_PATH"
+      - if: matrix.project == 'excalidraw'
+        run: |
+          cd "$RUNNER_TEMP"
+          git clone -q https://github.com/excalidraw/excalidraw excalidraw
+          cd excalidraw
+          git checkout --detach 701b901a0f1ba3d0b390d9cdf63d112e25abac4b
+          npx -y yarn@1.22.22 install --frozen-lockfile --non-interactive
+      - if: matrix.project == 'uuid'
+        run: git clone -q --depth 1 --branch v1.6.0 https://github.com/google/uuid "$RUNNER_TEMP/uuid"
+      - env:
+          FIXTURE: ${{ matrix.project }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: python3 benchmarks/edit-loop/measure.py "$FIXTURE" "$SCENARIO" "$RUNNER_TEMP/$FIXTURE" "$RUNNER_TEMP/results"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.project }}-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/results
