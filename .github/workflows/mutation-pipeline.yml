@@ -1,0 +1,105 @@
+name: KotlinPoet mutation pipeline
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/mutation-pipeline.yml'
+      - 'benchmarks/mutation-jvm/pipeline/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  SUPERCOV_STRONG_JVMS: '4'
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: npm install --global supercov@5.0.3
+      - run: git clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet "$RUNNER_TEMP/kotlinpoet"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: kotlinpoet-pipeline-deps-v1
+      - name: Measure and package the baseline
+        run: |
+          cd "$RUNNER_TEMP/kotlinpoet"
+          SUPERCOV_MUTANTS=1 supercov -- ./gradlew --no-daemon -q --init-script "$GITHUB_WORKSPACE/benchmarks/mutation-jvm/mirror-init.gradle" -x spotlessCheck -x apiCheck :kotlinpoet:test
+          tar czf "$RUNNER_TEMP/full.tgz" .supercov/runs
+          tar czf "$RUNNER_TEMP/baseline.tgz" --exclude=query-index.v1.bin .supercov/runs
+          stat -c '%n %s' "$RUNNER_TEMP"/{baseline,full}.tgz >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baseline
+          path: ${{ runner.temp }}/baseline.tgz
+          compression-level: 0
+  shard:
+    needs: baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [size, native, history]
+        shard: [1,2,3,4,5,6,7,8,9,10,11,12]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: npm install --global supercov@5.0.3
+      - run: git clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet "$RUNNER_TEMP/kotlinpoet"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: kotlinpoet-pipeline-deps-v1
+      - uses: actions/download-artifact@v4
+        with:
+          name: baseline
+          path: ${{ runner.temp }}
+      - name: Run the shard
+        env:
+          MODE: ${{ matrix.mode }}
+          SHARD: ${{ matrix.shard }}
+        run: bash benchmarks/mutation-jvm/pipeline/shard.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.mode }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/results
+          compression-level: 1
+  merge:
+    needs: shard
+    if: "!cancelled()"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [size, native, history]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: npm install --global supercov@5.0.3
+      - run: git clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet "$RUNNER_TEMP/kotlinpoet"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ matrix.mode }}-*
+          path: ${{ runner.temp }}/shards
+      - run: bash benchmarks/mutation-jvm/pipeline/merge.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: merged-${{ matrix.mode }}
+          path: ${{ runner.temp }}/merged
