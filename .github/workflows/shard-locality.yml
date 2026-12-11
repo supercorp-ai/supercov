@@ -37,7 +37,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        layout: [native, local]
         shard: [1,2,3,4,5,6,7,8,9,10,11,12]
     steps:
       - uses: actions/checkout@v6
@@ -63,25 +62,39 @@ jobs:
           key: kotlinpoet-pipeline-deps-v1
       - env:
           SHARD: ${{ matrix.shard }}
-          LAYOUT: ${{ matrix.layout }}
         run: |
           chmod +x "$RUNNER_TEMP/cli/supercov"
           export PATH="$RUNNER_TEMP/cli:$PATH"
-          git clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet "$RUNNER_TEMP/kotlinpoet"
-          cd "$RUNNER_TEMP/kotlinpoet"
-          tar xzf "$RUNNER_TEMP/baseline.tgz"
-          base=(.supercov/runs/*)
-          files=()
-          while IFS= read -r -d '' f; do files+=(--file "$f"); done < <(find kotlinpoet/src/main -type f \( -name '*.kt' -o -name '*.java' \) -print0)
-          opts=(--shard "$SHARD/12" "${files[@]}" --json)
-          if [[ "$LAYOUT" == local ]]; then opts+=(--shard-plan "$RUNNER_TEMP/cli/local.json"); fi
-          mkdir "$RUNNER_TEMP/results"
-          supercov runs latest mutants test "${opts[@]}" --plan > "$RUNNER_TEMP/results/plan.json"
-          /usr/bin/time -v -o "$RUNNER_TEMP/results/pass.time" supercov mutants "${opts[@]}" -- ./gradlew --no-daemon -q --init-script "$GITHUB_WORKSPACE/benchmarks/mutation-jvm/mirror-init.gradle" -x spotlessCheck -x apiCheck :kotlinpoet:test > "$RUNNER_TEMP/results/result.json"
-          for run in .supercov/runs/*; do
-            if [[ "$run" != "${base[0]}" ]]; then cp "$run/strong-mutation.json" "$RUNNER_TEMP/results/verdicts.json"; fi
+          git clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet "$RUNNER_TEMP/fixture"
+          case $((SHARD % 3)) in
+            0) order=(native local balanced) ;;
+            1) order=(local balanced native) ;;
+            2) order=(balanced native local) ;;
+          esac
+          for layout in "${order[@]}"; do
+            git -C "$RUNNER_TEMP/fixture" worktree add --quiet --detach "$RUNNER_TEMP/$layout" HEAD
+            cd "$RUNNER_TEMP/$layout"
+            tar xzf "$RUNNER_TEMP/baseline.tgz"
+            base=(.supercov/runs/*)
+            files=()
+            while IFS= read -r -d '' f; do files+=(--file "$f"); done < <(find kotlinpoet/src/main -type f \( -name '*.kt' -o -name '*.java' \) -print0)
+            opts=(--shard "$SHARD/12" "${files[@]}" --json)
+            case "$layout" in
+              local) opts+=(--shard-plan "$RUNNER_TEMP/cli/local.json") ;;
+              balanced) opts+=(--shard-plan "$RUNNER_TEMP/cli/common.json") ;;
+            esac
+            out="$RUNNER_TEMP/results/$layout"
+            mkdir -p "$out"
+            supercov runs latest mutants test "${opts[@]}" --plan > "$out/plan.json"
+            /usr/bin/time -v -o "$out/pass.time" supercov mutants "${opts[@]}" -- ./gradlew --no-daemon -q --init-script "$GITHUB_WORKSPACE/benchmarks/mutation-jvm/mirror-init.gradle" -x spotlessCheck -x apiCheck :kotlinpoet:test > "$out/result.json" || {
+              find .supercov/strong -name 'build-*.log' -exec tail -80 {} \;
+              exit 1
+            }
+            for run in .supercov/runs/*; do
+              if [[ "$run" != "${base[0]}" ]]; then cp "$run/strong-mutation.json" "$out/verdicts.json"; fi
+            done
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.layout }}-${{ matrix.shard }}
+          name: compare-${{ matrix.shard }}
           path: ${{ runner.temp }}/results
