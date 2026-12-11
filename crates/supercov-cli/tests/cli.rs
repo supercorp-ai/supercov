@@ -21976,6 +21976,61 @@ fn a_standalone_doctest_another_s_name_holds_is_run_with_a_skip() {
     );
 }
 
+/// A loop allocating until the heap fills can hit either limit first.
+/// Simulate the heap failure without putting the test runner under pressure.
+#[test]
+fn java_mutants_that_exhaust_the_heap_hit_a_limit_instead_of_an_assertion() {
+    if !std::process::Command::new("mvn")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let project = Project::empty("jvm-mutant-heap");
+    small_maven_project(&project);
+    project.write(
+        "src/main/java/w/W.java",
+        "package w;\npublic class W { public static int twice(int n) { return n * 2; } }\n",
+    );
+    project.write(
+        "src/test/java/w/WTest.java",
+        r#"package w;
+import org.junit.jupiter.api.Test;
+class WTest {
+    @Test void check() {
+        int result = W.twice(2);
+        if (result == 1) throw new RuntimeException(new OutOfMemoryError("Java heap space: failed reallocation of scalar replaced objects"));
+        if (result != 4) throw new AssertionError("Java heap space");
+    }
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov(&["mutants", "--json", "--", "mvn", "-q", "test"]);
+    let verdicts = saved_strong_verdicts(&project)
+        .unwrap_or_else(|| panic!("{} {}", ran.stdout(), ran.stderr()));
+    let verdict = |suffix: &str| {
+        verdicts["mutants"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| id.ends_with(suffix))
+            .unwrap_or_else(|| panic!("{verdicts}"))
+            .1
+            .clone()
+    };
+    let heap = verdict(":Math:/");
+    assert_eq!(heap["status"], "timeout", "{verdicts}");
+    assert!(heap["reason"].as_str().unwrap().contains("heap"), "{heap}");
+    assert_eq!(
+        verdict(":PrimitiveReturns:0")["status"],
+        "killed",
+        "{verdicts}"
+    );
+}
+
 /// Java mutants through Maven, end to end: the run lists PIT's mutants
 /// and records their values, the strong pass runs each in the build's own
 /// test JVM against its candidates, a switch javac refuses is `unviable`
