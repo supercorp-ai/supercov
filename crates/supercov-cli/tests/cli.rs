@@ -8489,7 +8489,7 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
         "--",
         "sh",
         "-c",
-        "npm run build && node --require ./started.js --test 'tests/*.test.js'",
+        "npm run build -- --noCheck false && node --require ./started.js --test 'tests/*.test.js'",
     ]);
     let said = tested.stderr();
     let tested = tested.json();

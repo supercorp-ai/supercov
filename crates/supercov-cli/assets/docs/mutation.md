@@ -696,6 +696,11 @@ no mutants shows none of this.
   own) is named in the progress lines, with what it costs (`"e2e/buy.spec.ts"
   has a serial describe, and 1 of the 6 invocations runs it: its 37 mutant(s)
   wait about 12m00s there, the others about 1m00s`).
+- For a switched workspace built by TypeScript 5.6 or newer, Supercov
+  invokes `tsc` with `--noCheck` so compiler inference across the mutation
+  switches cannot prevent emission. The measured command still checks
+  types as configured. An explicit `--noCheck` argument, including
+  `--noCheck false`, takes precedence.
 - **Jest and Mocha** run in resident runners, as StrykerJS's do; `node:test`,
   AVA, node-tap, `bun:test` and Vitest Browser Mode run one test file per
   start of the command, with the mutant on from its start.

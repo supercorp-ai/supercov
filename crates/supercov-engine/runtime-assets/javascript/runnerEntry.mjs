@@ -4,8 +4,8 @@
 // probe a test reaches is counted as background. Node runs this from
 // register.mjs before the CLI parses argv; Bun loads no Node preload, so its
 // adapter does instead.
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { writeNodeTestProcessTime } from "./runnerEvidence.mjs";
 
@@ -90,8 +90,36 @@ function useGeneratedVitestConfig(entrypoint) {
     }
 }
 
+// Type narrowing can depend on the exact shape of a condition or of an
+// assignment. Even a switch whose inactive arms are `never` can change
+// inferred types in other files. The measured build checks the project's
+// code. The switched build only needs to emit the program the tests run.
+function emitSwitchedTypeScript(entrypoint) {
+    if (process.env.SUPERCOV_STRONG !== "1" || !/(?:^|\/)_?tsc(?:\.[cm]?js)?$/.test(entrypoint))
+        return;
+    if (process.argv.slice(2).some((arg) => /^--nocheck(?:=|$)/i.test(arg)))
+        return;
+    let metadata;
+    try {
+        const compiler = realpathSync(entrypoint).replaceAll("\\", "/");
+        if (!/\/(?:bin\/tsc|lib\/_?tsc\.js)$/.test(compiler))
+            return;
+        metadata = JSON.parse(readFileSync(resolve(dirname(compiler), "..", "package.json"), "utf8"));
+    }
+    catch {
+        return;
+    }
+    if (metadata.name !== "typescript")
+        return;
+    const [major, minor] = String(metadata.version).split(".").map(Number);
+    // --noCheck became a public CLI option in 5.6.
+    if (major > 5 || (major === 5 && minor >= 6))
+        process.argv.push("--noCheck");
+}
+
 /** Adapt the runner whose entry point `entrypoint` is, if any. */
 export async function adaptRunnerEntry(entrypoint) {
+    emitSwitchedTypeScript(entrypoint);
     // A strong pass's job runs one test file: node:test and tap start a
     // process for each of the run's, and those of the others end here,
     // before they load anything.
