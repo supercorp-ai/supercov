@@ -20,6 +20,8 @@ use supercov_engine::{
     },
 };
 
+mod shard_ownership;
+
 pub(crate) const HELP: &str = "\
 Usage: supercov runs <run-id> mutants test [options] [-- <command>]
 
@@ -32,9 +34,13 @@ Options:
   --plan            print what would run, and run nothing
   --file <path>     only this source file's mutants (repeatable)
   --diff <base>     only the mutants on lines the change since <base> touched
-  --shard <k>/<n>   only the k-th of n shares of the mutants to run, of about
-                    the same cost (for parallel jobs; decided mutants go to
-                    shard 1)
+  --shard <k>/<n>   run shard k of n (by mutant id unless given --shard-plan)
+  --plan-shards <n> include ownership for n balanced shards in --plan --json
+  --cost-history <path>
+                    use timings from a saved strong-mutation.json to plan shards
+  --shard-plan <path>
+                    use the shared plan's ownership for --shard, or show
+                    the remaining work for each shard with --plan --json
   --budget <s>      stop s seconds after the command started (with
                     supercov mutants, measuring included), the verdicts
                     reached saved; the next pass runs the rest (the
@@ -85,6 +91,9 @@ struct Options {
     fail_on: Vec<String>,
     critical: Vec<String>,
     shard: Option<(usize, usize)>,
+    plan_shards: Option<std::num::NonZeroUsize>,
+    cost_history: Option<PathBuf>,
+    shard_plan: Option<PathBuf>,
     /// `--budget <seconds>`: how long the command may run, measuring,
     /// planning and the pass, from `before.started`.
     budget: Option<std::time::Duration>,
@@ -208,6 +217,27 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     options.fail_on.push(status.to_owned());
                 }
             }
+            "--plan-shards" => {
+                index += 1;
+                options.plan_shards = Some(
+                    args.get(index)
+                        .and_then(|n| n.parse().ok())
+                        .ok_or("--plan-shards needs a positive shard count")?,
+                );
+            }
+            "--cost-history" | "--shard-plan" => {
+                let flag = &args[index];
+                index += 1;
+                let path = PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| format!("{flag} needs a path"))?,
+                );
+                if flag == "--shard-plan" {
+                    options.shard_plan = Some(path);
+                } else {
+                    options.cost_history = Some(path);
+                }
+            }
             "--shard" => {
                 index += 1;
                 let value = args.get(index).ok_or("--shard needs k/n")?;
@@ -271,6 +301,20 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if options.markdown && options.files.len() > 1 {
         return Err("--format markdown takes one --file at most".into());
+    }
+    if options.plan_shards.is_some()
+        && !(options.plan
+            && options.json
+            && options.shard.is_none()
+            && options.shard_plan.is_none())
+    {
+        return Err("--plan-shards requires an unsharded --plan --json".into());
+    }
+    if options.cost_history.is_some() && options.plan_shards.is_none() {
+        return Err("--cost-history requires --plan-shards".into());
+    }
+    if options.shard_plan.is_some() && !(options.shard.is_some() || options.plan && options.json) {
+        return Err("--shard-plan requires --shard or --plan --json".into());
     }
     Ok(options)
 }
@@ -1252,7 +1296,19 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
     // after the first against the same run took half of what the first left
     // and left the rest without a verdict. Each mutant's share follows from
     // its id alone, so jobs whose measurements differ deal alike.
+    let ownership = match (&options.shard_plan, options.plan_shards) {
+        (Some(path), _) => Some(shard_ownership::read(path, &narrowed, options.shard)?),
+        (_, Some(count)) => Some(shard_ownership::assign(
+            &narrowed,
+            count.get(),
+            options.cost_history.as_deref(),
+        )?),
+        _ => None,
+    };
     let share = options.shard.map(|(k, n)| {
+        if let Some(owners) = &ownership {
+            return owners.members(k);
+        }
         let mut dealt = narrowed.clone();
         dealt.keep_share(k, n);
         dealt
@@ -1356,6 +1412,12 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
             .count();
         planned["summary"]["mutants"] = json!(plan.mutants.len() + duplicates);
         planned["sameCode"] = same_code_json(&same_code);
+        if let Some(owners) = ownership {
+            if let Some(path) = &options.shard_plan {
+                planned["remainingShards"] = owners.remaining(&plan, run, path, options);
+            }
+            planned["shardPlan"] = json!(owners);
+        }
         return Ok(planned);
     }
     kept_anchors.extend(anchors);

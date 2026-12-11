@@ -1,11 +1,11 @@
 // Reports the parts of a suite as one: the runs the coverage action uploaded with `part` in this
 // workflow run's earlier jobs, merged, and said on the pull request as one run is.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { input } from './lib.mjs';
 import { report } from './report.mjs';
-import { context, downloadRuns, environment, query, run, supercov } from './runner.mjs';
+import { context, downloadRuns, environment, run, supercov } from './runner.mjs';
 
 run(async () => {
   const { workspace, cwd, pull, base } = context();
@@ -19,7 +19,10 @@ run(async () => {
   }
   const names = parts.map((part) => part.name.slice('supercov-part-'.length));
   console.log(`Merging ${parts.length} part(s): ${names.join(', ')}`);
-  const commands = [...new Set(parts.map((part) => [query(binary, cwd, ['runs', part.id]).data.command].flat().join(' ')).filter(Boolean))];
+  const commands = [...new Set(parts.map(({ id }) => {
+    const metadata = JSON.parse(readFileSync(join(runs, id, 'run.json'), 'utf8'));
+    return metadata.command.join(' ');
+  }).filter(Boolean))];
 
   let recorded = parts[0].id;
   if (parts.length > 1) {

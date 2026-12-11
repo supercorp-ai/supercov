@@ -25700,6 +25700,66 @@ fn a_strong_pass_keeps_what_it_decides_and_says_what_cannot_gate() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_plan_reports_only_the_shards_still_needed() {
+    let project = vitest_mutants_project("strong-shared-plan");
+    project
+        .supercov_with(
+            &["--", "npx", "vitest", "run"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let run = project.latest();
+    let plan = project
+        .supercov(&[
+            "runs",
+            &run,
+            "mutants",
+            "test",
+            "--plan",
+            "--plan-shards",
+            "2",
+            "--json",
+        ])
+        .json();
+    project.write("shards.json", &plan.to_string());
+    let remaining = || {
+        project
+            .supercov(&[
+                "runs",
+                &run,
+                "mutants",
+                "test",
+                "--plan",
+                "--shard-plan",
+                "shards.json",
+                "--json",
+            ])
+            .json()
+    };
+    let before = remaining();
+    assert_eq!(before["remainingShards"].as_array().unwrap().len(), 2);
+    let finish = |row: &serde_json::Value| {
+        let args = row["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .map(|a| a.as_str().unwrap())
+            .collect::<Vec<_>>();
+        project.supercov(&args).succeeds();
+    };
+    finish(&before["remainingShards"][0]);
+    let partial = remaining();
+    assert_eq!(
+        partial["remainingShards"],
+        serde_json::json!([before["remainingShards"][1]])
+    );
+    finish(&partial["remainingShards"][0]);
+    assert_eq!(remaining()["remainingShards"], serde_json::json!([]));
+}
+
 /// A strong pass split across machines: each shard's run holds its share of
 /// the verdicts, `merge` keeps them all in the merged run, so a pass over it
 /// runs nothing, and after an edit `supercov mutants` keeps each unchanged
