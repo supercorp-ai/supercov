@@ -200,27 +200,14 @@ mutants the tests let survive.
   whose path depends on the time, or that failed in one of them, moves no
   verdict.
 - **A baseline of the checkout.** A shard prefers a compatible merge that
-  covers more of the command's tests than a single part does. Where no run
-  of the command can be read or
-  continued, a run of the checkout as it is that holds the tests the command
-  runs is: a merge of a suite measured in parts on several machines (a
-  weekly baseline restored into `.supercov/runs`), or a run of the whole
-  suite. The pass's run is made from it with those tests' records alone, as
-  measuring them would record, and nothing is measured (`not measuring: run
-  r4 of this checkout holds the tests the command runs (18 test(s) in 6 of
-  its 61 test file(s)); this pass saves its verdicts into run r9, made from
-  it with those tests alone`). The command's tests are every test of a merge
-  whose runs were each measured with the command itself, and otherwise those
-  of the test files the command names, by path or by the end of one
-  (`tests/e2e/billing.spec.ts`, `billing.spec.ts`), anywhere in its words,
-  where the run holds every one of them that any run holds; a command that
-  names none is measured. The baseline must be of the checkout
-  as it is, by its fingerprint: on a pull request, whose checkout differs, the
-  command is measured, so narrow it to the specs `tests affected --files`
-  names; the change's own mutants are run only by tests that ran changed
-  code, which those are. A test that failed in the baseline is no candidate.
-  It needs a merged run made by this release, which keeps what its runs
-  answer with.
+  covers more of the command's tests than a single part does. Without a run
+  of the command, it can reuse an unchanged checkout's baseline, such as a
+  weekly merge restored into `.supercov/runs`. It keeps all tests from a
+  merge of the same command, or only the test files the command names (by
+  path or suffix) if the baseline holds them all. Failed tests are excluded
+  from its candidates. If no compatible baseline covers the command, Supercov
+  measures it. A changed checkout can use `tests affected --files` to choose
+  which specs to measure.
 - **After an edit.** A new commit runs only the mutants whose verdict could
   have changed. `supercov mutants` measures the checkout again and keeps an
   earlier run's verdict for each mutant where nothing it depends on changed;
@@ -487,9 +474,9 @@ the latest one saved for its commit, or else the latest one saved.
 `supercov mutants --shard k/n -- <command>` is `supercov -- <command>` with
 the mutants' probes on, then `runs latest mutants test --shard k/n`, keeping
 earlier verdicts as after an edit. On a checkout unchanged since a run it
-restored, it measures nothing, as below. Name the command after `--`: without it,
-`supercov mutants` takes the latest run's, which after a merge is the merge.
-Every job must measure the same commit with the same dependencies, as for any
+restored, it measures nothing, as below. Give the command after `--` when
+the merged runs' commands differ. Every job must use the same commit and
+dependencies, as for any
 merge ([CLI reference](cli.md#combine-shards)).
 
 - **The shares.** Every job deals the same split, whatever its own
@@ -712,7 +699,8 @@ no mutants shows none of this.
   the pass names it (`[supercov] tests/api.test.ts does not run beside a copy
   of itself ...`). If both copies time out, the driver retries the baseline
   alone. For node:test, the measured starting point includes the child
-  process's wall time through exit, including cleanup and open handles. Giving such a test a free port makes it fast again. Two
+  process's wall time through exit, including cleanup and open handles.
+  Giving the test a free port lets it run in parallel again. Two
   copies without a mutant that share a server can both pass, as either
   server answers alike; such a file is not caught, and only its own free
   port makes its verdicts sound.
