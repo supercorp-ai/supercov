@@ -2727,9 +2727,17 @@ fn create_coverage_view_with_model(
                 tests_by_hit.add(hit, &id, ids);
                 test_hits.push(hit);
             }
+            // Vitest's runtime snapshot comes from the test's own realm. Its
+            // probes know the active assertion, including when there is none.
+            // Several later assertions can start in the millisecond of a hit.
+            let fallback_phases = if !browser && raw.provenance.runner == "vitest" {
+                &[][..]
+            } else {
+                ordered_phases.as_slice()
+            };
             for event in &snapshot.events {
                 let explicit = event.phase_id.is_some();
-                let Some(phase_id) = correlate_event(event, &ordered_phases) else {
+                let Some(phase_id) = correlate_event(event, fallback_phases) else {
                     continue;
                 };
                 let Some(phase) = phases_by_id.get_mut(phase_id) else {
