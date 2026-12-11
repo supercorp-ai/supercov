@@ -392,6 +392,33 @@ fn an_interrupted_rust_pass_judges_nothing_it_cut_short_and_resumes() {
     project.git(&["init", "-q"]);
     project.supercov(&["--", "cargo", "test"]).succeeds();
 
+    let ownership = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "mutants",
+            "test",
+            "--plan",
+            "--json",
+            "--plan-shards",
+            "2",
+        ])
+        .json();
+    project.write("shards.json", &ownership.to_string());
+    let remaining = || {
+        project
+            .supercov(&[
+                "runs",
+                "latest",
+                "mutants",
+                "test",
+                "--plan",
+                "--json",
+                "--shard-plan",
+                "shards.json",
+            ])
+            .json()
+    };
     project.write("hold", "");
     let pass = project
         .supercov_command(&["runs", "latest", "mutants", "test", "--json"])
@@ -439,6 +466,20 @@ fn an_interrupted_rust_pass_judges_nothing_it_cut_short_and_resumes() {
         "{listed}"
     );
 
+    // The interrupted candidate has no verdict. It and every other open
+    // mutant have one owner from the original common plan.
+    let pending = remaining();
+    let mut ids = std::collections::BTreeSet::new();
+    for row in pending["remainingShards"].as_array().unwrap() {
+        for mutant in row["mutants"].as_array().unwrap() {
+            let id = mutant.as_str().unwrap();
+            assert!(ids.insert(id));
+            assert_eq!(ownership["shardPlan"]["owners"][id], row["shard"]);
+        }
+    }
+    assert_eq!(ids.len(), pending["mutants"].as_array().unwrap().len());
+    assert!(!ids.is_empty());
+
     // The rest: `true` runs `b` alone, which kills it as it does `<=`.
     std::fs::remove_file(project.root.join("hold")).unwrap();
     let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
@@ -450,6 +491,7 @@ fn an_interrupted_rust_pass_judges_nothing_it_cut_short_and_resumes() {
         ),
         "{said}"
     );
+    assert_eq!(remaining()["remainingShards"], serde_json::json!([]));
     assert_eq!(reply["summary"]["killed"], 5, "{reply}\n{said}");
     let listed = project
         .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])

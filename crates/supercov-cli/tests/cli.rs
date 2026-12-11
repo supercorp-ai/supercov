@@ -25724,6 +25724,35 @@ fn packed_runs_answer_after_unpacking_without_the_original() {
             ])
             .json()
     };
+    assert!(
+        project
+            .supercov(&["runs", "pack", "--help"])
+            .succeeds()
+            .contains("archive.tgz")
+    );
+    for args in [
+        vec!["runs", "pack"],
+        vec!["runs", "pack", "latest", "--for", "merge"],
+        vec!["runs", "pack", "latest", "--for", "other"],
+        vec!["runs", "pack", "latest", "--for", "merge", "--for", "query"],
+        vec!["runs", "pack", "latest", "--output", "a", "--output", "b"],
+    ] {
+        assert!(project.supercov(&args).exits(2).contains("Usage:"));
+    }
+    assert!(
+        project
+            .supercov(&[
+                "runs",
+                "pack",
+                "latest",
+                "--for",
+                "merge",
+                "--output",
+                &format!(".supercov/runs/{run}/recursive.tgz")
+            ])
+            .exits(2)
+            .contains("outside")
+    );
     let original = ask();
     let store = project.root.join(".supercov/runs").join(&run);
     for mode in ["merge", "query"] {
@@ -25767,6 +25796,100 @@ fn shared_plan_reports_only_the_shards_still_needed() {
         ])
         .json();
     project.write("shards.json", &plan.to_string());
+    let invalid = |args: &[&str]| {
+        let mut words = vec!["runs", &run, "mutants", "test"];
+        words.extend_from_slice(args);
+        project.supercov(&words).exits(2)
+    };
+    for args in [
+        vec!["--plan-shards", "0"],
+        vec!["--plan-shards", "2"],
+        vec!["--plan-shards", "2", "--plan"],
+        vec!["--plan-shards", "2", "--plan", "--json", "--shard", "1/2"],
+        vec![
+            "--plan-shards",
+            "2",
+            "--plan",
+            "--json",
+            "--shard-plan",
+            "shards.json",
+        ],
+        vec!["--cost-history", "unused"],
+        vec!["--shard-plan"],
+        vec!["--shard-plan", "shards.json"],
+    ] {
+        assert!(invalid(&args).contains("--"));
+    }
+    for (name, value) in [
+        ("missing-count", serde_json::json!({})),
+        (
+            "zero-count",
+            serde_json::json!({"shardPlan":{"count":0,"mutantSet":"x","owners":{}}}),
+        ),
+        (
+            "bad-owner",
+            serde_json::json!({"shardPlan":{"count":2,"mutantSet":"x","owners":{"a":3}}}),
+        ),
+    ] {
+        project.write(name, &value.to_string());
+        assert!(!invalid(&["--shard-plan", name, "--plan", "--json"]).is_empty());
+    }
+    assert!(invalid(&["--shard-plan", "absent.json", "--plan", "--json"]).contains("absent.json"));
+    assert!(invalid(&["--shard-plan", "shards.json", "--shard", "1/3"]).contains("mismatched"));
+    let mut stale = plan.clone();
+    stale["shardPlan"]["mutantSet"] = serde_json::json!("another set");
+    project.write("stale.json", &stale.to_string());
+    assert!(
+        invalid(&["--shard-plan", "stale.json", "--plan", "--json"])
+            .contains("different mutant set")
+    );
+    let mut stale = plan.clone();
+    let owners = stale["shardPlan"]["owners"].as_object_mut().unwrap();
+    let key = owners.keys().next().unwrap().clone();
+    let entry = owners.remove(&key).unwrap();
+    project.write("stale.json", &stale.to_string());
+    assert!(
+        invalid(&["--shard-plan", "stale.json", "--plan", "--json"])
+            .contains("different mutant set")
+    );
+    stale["shardPlan"]["owners"]["foreign"] = entry;
+    project.write("stale.json", &stale.to_string());
+    assert!(
+        invalid(&["--shard-plan", "stale.json", "--plan", "--json"])
+            .contains("different mutant set")
+    );
+    let representative = plan["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row.get("decided").is_none())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let history = serde_json::json!({
+        "schemaVersion": 1, "run": run, "mutantSet": plan["mutantSet"],
+        "mutants": {
+            (representative): {"status":"killed","durationMs":100000},
+            "from an older checkout":{"status":"killed","durationMs":1}
+        }
+    });
+    project.write("history.json", &history.to_string());
+    let by_history = project
+        .supercov(&[
+            "runs",
+            &run,
+            "mutants",
+            "test",
+            "--plan",
+            "--json",
+            "--plan-shards",
+            "2",
+            "--cost-history",
+            "history.json",
+        ])
+        .json();
+    assert_eq!(by_history["shardPlan"]["owners"][representative], 1);
+    assert_eq!(by_history["mutants"], plan["mutants"]);
     let remaining = || {
         project
             .supercov(&[

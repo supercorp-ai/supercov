@@ -1335,13 +1335,18 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
     // and left the rest without a verdict. Each mutant's share follows from
     // its id alone, so jobs whose measurements differ deal alike.
     let ownership = match (&options.shard_plan, options.plan_shards) {
-        (Some(path), _) => Some(shard_ownership::read(path, &narrowed, options.shard)?),
-        (_, Some(count)) => Some(shard_ownership::assign(
-            &narrowed,
-            count.get(),
-            options.cost_history.as_deref(),
-            &same_code.duplicates,
-        )?),
+        (Some(path), _) => {
+            Some(shard_ownership::read(path, &narrowed, options.shard).map_err(Stop::Refused)?)
+        }
+        (_, Some(count)) => Some(
+            shard_ownership::assign(
+                &narrowed,
+                count.get(),
+                options.cost_history.as_deref(),
+                &same_code.duplicates,
+            )
+            .map_err(Stop::Refused)?,
+        ),
         _ => None,
     };
     let share = options.shard.map(|(k, n)| {
