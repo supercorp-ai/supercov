@@ -4379,7 +4379,10 @@ pub(crate) fn archive_tests_and_mutants(
             |_| true,
             |entry| {
                 let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
-                if name.starts_with("node-test-process-") && name.ends_with(".jsonl") {
+                if name
+                    .strip_suffix(".jsonl")
+                    .is_some_and(|stem| stem.starts_with("node-test-process-"))
+                {
                     for line in entry.contents.split(|byte| *byte == b'\n') {
                         if let Ok(timing) = serde_json::from_slice::<ProcessTime>(line) {
                             let wall = file_wall_ms.entry(timing.file).or_default();

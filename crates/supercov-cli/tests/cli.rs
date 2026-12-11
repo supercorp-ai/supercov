@@ -26778,6 +26778,18 @@ fn mutation_shards_prefer_a_complete_merge_and_bare_merge_combines_their_reports
     let large = measure("large");
     project.supercov(&["merge", &small, &large]).succeeds();
     let baseline = project.latest();
+    // A newer merge can hold the same part again, or only a disjoint
+    // part. Neither has a strict superset of the newest run's tests.
+    let small_again = measure("small");
+    project
+        .supercov(&["merge", &small, &small_again])
+        .succeeds();
+    let same_part_merge = project.latest();
+    let large_again = measure("large");
+    project
+        .supercov(&["merge", &large, &large_again])
+        .succeeds();
+    let disjoint_merge = project.latest();
     let newest_partial = measure("small");
     let plan = project
         .supercov(&[
@@ -26825,7 +26837,16 @@ fn mutation_shards_prefer_a_complete_merge_and_bare_merge_combines_their_reports
     let runs = project.root.join(".supercov/runs");
     let away = project.root.join(".supercov/baselines");
     std::fs::create_dir(&away).unwrap();
-    for id in [small, large, baseline, newest_partial] {
+    for id in [
+        small,
+        large,
+        baseline,
+        small_again,
+        same_part_merge,
+        large_again,
+        disjoint_merge,
+        newest_partial,
+    ] {
         std::fs::rename(runs.join(&id), away.join(&id)).unwrap();
     }
     let merged = project.supercov(&["merge"]).succeeds();
@@ -32623,6 +32644,23 @@ fn mutants_test_narrows_shares_and_gates_what_it_asks_about() {
         project.supercov(&command)
     };
     gated(&[]).succeeds();
+    let all = gated(&["--format", "markdown", "--all"]).succeeds();
+    assert!(all.contains("Mutation score"), "{all}");
+    let missing_format = gated(&["--all"]);
+    assert_eq!(missing_format.code(), 2);
+    assert!(
+        missing_format
+            .stderr()
+            .contains("--all requires --format markdown")
+    );
+    let wrong_format =
+        project.supercov(&["runs", "latest", "mutants", "--format", "jsonl", "--all"]);
+    assert_eq!(wrong_format.code(), 2);
+    assert!(
+        wrong_format
+            .stderr()
+            .contains("--all requires --format markdown")
+    );
     let survivor = "src/cart.js:2:7-2:16:EqualityOperator:>";
     let failed = gated(&["--fail-on", "survived"]).exits(1);
     assert!(
