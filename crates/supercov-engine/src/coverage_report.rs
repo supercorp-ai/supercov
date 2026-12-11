@@ -2898,11 +2898,20 @@ fn create_coverage_view_with_model(
             let Some(timestamp_ms) = record.timestamp_ms else {
                 continue;
             };
+            // node:test writes its own probes as server records. An absent
+            // phase there means no assertion was active, even if the next
+            // one starts in this millisecond. Keep time correlation for
+            // background requests that carried no test context.
+            let fallback = if raw.provenance.runner == "node:test" && record.request.is_none() {
+                &[][..]
+            } else {
+                ordered_phases.as_slice()
+            };
             let explicit = record.phase_id.is_some();
             let Some(phase_id) = record
                 .phase_id
                 .as_deref()
-                .or_else(|| phase_at(&ordered_phases, timestamp_ms))
+                .or_else(|| phase_at(fallback, timestamp_ms))
             else {
                 continue;
             };
@@ -7615,6 +7624,36 @@ mod tests {
     }
     /// A server record naming a phase its test does not have counts for no
     /// phase, as one stamped before every phase does not.
+    #[test]
+    fn only_a_background_request_needs_the_clock_in_node_test() {
+        let request: CoverageReportRequest = serde_json::from_value(serde_json::json!({
+            "runId": "run",
+            "manifest": { "decisions": [], "points": [], "branches": [] },
+            "rawResults": [{
+                "test": "test", "status": "passed",
+                "provenance": {"runner":"node:test", "source":"runner-default", "kind":"unit"},
+                "phases": [{
+                    "id": "p", "kind": "assertion",
+                    "operation": "assert.ok", "startedAtMs": 5, "endedAtMs": 6
+                }],
+                "browser": [],
+                "server": [
+                    { "type": "hit", "id": "before", "timestampMs": 5 },
+                    { "type": "hit", "id": "inside", "timestampMs": 5, "phaseId": "p" },
+                    { "type": "hit", "id": "request", "timestampMs": 5, "request": 1 }
+                ]
+            }],
+            "generatedAt": "time",
+            "testExitCode": 0
+        }))
+        .unwrap();
+        let report = analyze_coverage_results(&request).unwrap();
+        let phase = &report.view.phases[0];
+        assert_eq!(phase.explicit_server_events, 1);
+        assert_eq!(phase.inferred_server_events, 1);
+        assert_eq!(phase.server_events, 2);
+    }
+
     #[test]
     fn a_server_record_of_no_phase_of_its_test_counts_for_none() {
         let request: CoverageReportRequest = serde_json::from_value(serde_json::json!({

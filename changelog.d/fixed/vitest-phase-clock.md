@@ -1,1 +1,1 @@
-- Vitest line coverage now attributes work done before an assertion to its test, even when the assertion starts in the same millisecond.
+- Vitest and `node:test` line coverage now attributes work done before an assertion to its test, even when the assertion starts in the same millisecond.

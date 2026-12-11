@@ -5,9 +5,8 @@
 //
 //   node scripts/speed/evidence-parity.mjs <project> base=<binary> new=<binary>
 //
-// Two runs of one binary that differ say the suite does not run the same way
-// each time, and the binaries' answers are then not compared; copies that
-// differ, or answers that differ where each binary's own agree, fail.
+// The candidate must repeat every answer. Compare every view the base
+// repeats, and require identical evidence even when a base view varies.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -81,6 +80,14 @@ function copies(workspaces) {
   return found;
 }
 
+// Hash one view at a time. Keeping four pretty-printed copies and their
+// line arrays in memory took several times the space of the answers.
+function views(file) {
+  const values = JSON.parse(readFileSync(file, 'utf8'));
+  return Object.fromEntries(Object.entries(values).map(([key, value]) =>
+    [key, createHash('sha256').update(JSON.stringify(value)).digest('hex')]));
+}
+
 const runs = {};
 for (const round of [1, 2]) {
   for (const { label, path } of binaries) {
@@ -96,18 +103,13 @@ for (const round of [1, 2]) {
     const answered = spawnSync('node', [answers, path, directory, run, file], { encoding: 'utf8', maxBuffer: 1 << 30 });
     assert.equal(answered.status, 0, `answers for ${key}: ${answered.stderr.slice(-2000)}`);
     const workspaces = join(directory, '.supercov', 'workspaces');
-    runs[key] = { answers: readFileSync(file, 'utf8'), copies: existsSync(workspaces) ? copies(workspaces) : {} };
+    runs[key] = { answers: views(file), copies: existsSync(workspaces) ? copies(workspaces) : {} };
   }
 }
 rmSync(directory, { recursive: true, force: true });
 
-// The lines of two answers files that differ, the first few of them.
 function differing(a, b) {
-  const [left, right] = [a.split('\n'), b.split('\n')];
-  const lines = [];
-  for (let index = 0; index < Math.max(left.length, right.length); index++)
-    if (left[index] !== right[index]) lines.push(index + 1);
-  return lines;
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(key => a[key] !== b[key]);
 }
 const rows = [];
 let failed = false;
@@ -119,18 +121,21 @@ const copiesDiffer = changedCopies.length > 0;
 if (copiesDiffer) failed = true;
 assert.ok(copied > 0, 'no instrumented copy was kept');
 for (const [a, b] of [['base-1', 'base-2'], ['new-1', 'new-2'], ['base-1', 'new-1'], ['base-2', 'new-2']]) {
-  const lines = differing(runs[a].answers, runs[b].answers);
-  rows.push(`| ${name} | ${a} | ${b} | ${lines.length} |`);
-  if (lines.length) console.log(`${a} against ${b}: lines ${lines.slice(0, 20).join(', ')}`);
+  const changed = differing(runs[a].answers, runs[b].answers);
+  rows.push(`| ${name} | ${a} | ${b} | ${changed.join(', ') || 'none'} |`);
 }
-const own = differing(runs['base-1'].answers, runs['base-2'].answers).length + differing(runs['new-1'].answers, runs['new-2'].answers).length;
-const across = differing(runs['base-1'].answers, runs['new-1'].answers).length + differing(runs['base-2'].answers, runs['new-2'].answers).length;
-if (own === 0 && across > 0) failed = true;
+const unstableBase = differing(runs['base-1'].answers, runs['base-2'].answers);
+const unstableNew = differing(runs['new-1'].answers, runs['new-2'].answers);
+const changed = differing(runs['base-1'].answers, runs['new-1'].answers)
+  .filter(key => !unstableBase.includes(key));
+if (unstableNew.length || changed.length || unstableBase.includes('evidence')) failed = true;
 const summary = [
   `${name}: ${copied} instrumented copies, ${copiesDiffer ? 'which differ between the binaries' : 'equal byte for byte between the binaries'}.`,
-  own === 0 ? 'Each binary answers the same in both of its runs.' : 'A binary answers differently in its two runs: the suite does not run the same way each time, and the binaries are not compared.',
+  unstableNew.length ? `Candidate varies in ${unstableNew.join(', ')}.` : 'The candidate repeated every answer.',
+  unstableBase.length ? `Base varies in ${unstableBase.join(', ')}.` : 'The base repeated every answer.',
+  changed.length ? `Differences in stable views: ${changed.join(', ')}.` : 'All stable views match.',
   '',
-  '| Project | Run | Against | Lines that differ |',
+  '| Project | Run | Against | Views that differ |',
   '|---|---|---|---|',
   ...rows,
   '',
