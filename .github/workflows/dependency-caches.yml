@@ -223,7 +223,8 @@ jobs:
           bash .github/fetch-verified.sh \
             "https://github.com/JetBrains/kotlin/releases/download/v$version/kotlin-compiler-$version.zip" \
             "$RUNNER_TEMP/kotlin.zip" sha256
-          unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP"
+          (cd "$RUNNER_TEMP" && jar xf kotlin.zip)
+          chmod +x "$RUNNER_TEMP"/kotlinc/bin/*
           echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
       - name: Fetch the JUnit Platform console runner
         shell: bash
