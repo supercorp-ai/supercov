@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: strong-js-bench-${{ github.ref }}
@@ -34,48 +35,13 @@ env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
 
 jobs:
-  build:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'strong-bench')
-    name: Build ${{ matrix.variant }}
+  selection:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      matrix:
-        include:
-          - variant: old
-            ref: 95e1cb100b3264d6121818de75e69ce6f53e0e54
-          - variant: new
-            ref: ${{ github.event.pull_request.head.sha || github.sha }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ matrix.ref }}
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: strong-js-bench
-          save-if: ${{ matrix.variant == 'old' }}
-      # Release code without the whole-program optimisation (Cargo.toml).
-      - run: cargo build --profile measure --bin supercov
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supercov-${{ matrix.variant }}
-          path: target/measure/supercov
-          retention-days: 3
-
-  # Both binaries on one runner, taking turns (old, new, new, old): runners
-  # differ by more than the change measured, and the second run of a pair
-  # finds a warmer machine. The two old runs also show how much a verdict
-  # moves with no change at all.
-  measure:
-    needs: build
-    name: ${{ matrix.project }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
-        project: [ufo, pathe, cookie-es, wide]
+        project: [ufo, pathe, wide, cookie-es, camelcase, classnames]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -83,32 +49,25 @@ jobs:
           node-version: 24
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: 48954112875
           pattern: supercov-*
           path: bin
-      - run: chmod +x bin/*/supercov && nproc
-      - uses: ./.github/actions/system-packages
+      - uses: actions/download-artifact@v4
         with:
-          command: npx -y playwright@1.60.0 install-deps chromium
-          key: apt-chromium-strong-bench-${{ runner.os }}-${{ runner.arch }}-1.60.0
-          prefix: apt-chromium-strong-bench-${{ runner.os }}-${{ runner.arch }}-
-      - name: Measure and strong pass, old and new in turn
-        run: |
-          # Each plain suite starts from its own checkout. Previous versions
-          # can leave copies of test files in the project's hidden directories.
-          for turn in old-1 new-1 new-2 old-2; do
+          github-token: ${{ github.token }}
+          run-id: 48953496475
+          name: supercov-new
+          path: bin/supercov-start
+      - run: |
+          chmod +x bin/*/supercov
+          for variant in old new start; do
             node benchmarks/mutation/js-runners/run.mjs --project ${{ matrix.project }} \
-              --supercov "bin/supercov-${turn%-*}/supercov" --out "$RUNNER_TEMP/out/$turn" --work "$RUNNER_TEMP/work/$turn" --skip-stryker 1
+              --supercov "bin/supercov-$variant/supercov" --out "$RUNNER_TEMP/out/$variant" --work "$RUNNER_TEMP/work/$variant" --skip-stryker 1
           done
-      - name: Where a browser job's time goes
-        if: matrix.project == 'mini-throttle'
-        run: node benchmarks/mutation/js-runners/diag-browser.mjs "$RUNNER_TEMP/work/old-2/${{ matrix.project }}" 5 | tee "$RUNNER_TEMP/out/diag-browser.txt"
-      - name: Old against new
-        run: |
-          node benchmarks/mutation/js-runners/compare.mjs "$RUNNER_TEMP/out/old-1,$RUNNER_TEMP/out/old-2" "$RUNNER_TEMP/out/new-1,$RUNNER_TEMP/out/new-2" --markdown \
-            | tee -a "$GITHUB_STEP_SUMMARY"
-      - if: ${{ !cancelled() }}
+      - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bench-${{ matrix.project }}
+          name: plans-${{ matrix.project }}
           path: ${{ runner.temp }}/out
           retention-days: 7
