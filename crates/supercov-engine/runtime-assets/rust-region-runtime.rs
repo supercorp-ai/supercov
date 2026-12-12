@@ -588,7 +588,10 @@ mod __SUPERCOV_MODULE__ {
     // Anything `!` turns into a bool: `assert!(was_seen)` compiles with a
     // `&bool` (tokio iterates `for was_seen in &seen`), since the macro only
     // negates its operand.
-    #[inline(always)]
+    // In a debug build the condition updates and the final vector
+    // check can share code across all compound decisions. Keep the
+    // fast path of single-condition probes at the call site.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn condition<V: std::ops::Not<Output = bool>>(value: V, frame: &mut DecisionFrame, index: usize) -> bool {
         let value = !!value;
         if index < frame.conditions && index < MAX_CONDITIONS {
@@ -629,7 +632,7 @@ mod __SUPERCOV_MODULE__ {
         decision(value, &mut frame);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn decision(value: bool, frame: &mut DecisionFrame) -> bool {
         if frame.recordable {
             #[cfg(any(unix, windows))]
