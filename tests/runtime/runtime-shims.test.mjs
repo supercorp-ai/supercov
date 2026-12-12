@@ -1869,6 +1869,79 @@ test("a test's spy on Map, Set or Array methods sees none of the runtime's calls
   assert.equal(decisions, 1);
 });
 
+test("decision events distinguish width, outcome, phase and decision across both probe APIs", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { columnarEvents } = await import("../../runtime/javascript/snapshots.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+  const widths = [1, 2, 30, 31, 32];
+  const files = widths.map(width => runtime.registerProbeV2({ key: "vectors", points: 0, decisionWidths: [width, width] }));
+  for (const testId of ["one", "two"]) {
+    runtime.resetCoverage(testId);
+    for (const phaseId of ["p", "q", "p"]) {
+      runtime.withCoverageCarrier({ scope, phaseId }, () => {
+        for (const [i, width] of widths.entries()) {
+          for (const index of [0, 1]) {
+            for (const outcome of [true, false]) {
+              const frame = runtime.mcdcBegin("~dvectors." + index, width);
+              runtime.mcdcCondition(frame, 0, true);
+              if (index === 0) runtime.mcdcEnd(frame, outcome);
+              files[i].end(index, 2, outcome);
+              if (index === 1) runtime.mcdcEnd(frame, outcome);
+            }
+          }
+        }
+      });
+    }
+    const snapshot = runtime.coverageSnapshot();
+    assert.equal(snapshot.decisions.length, 2);
+    for (const [index, decision] of snapshot.decisions.entries()) {
+      assert.equal(decision.id, "~dvectors." + index);
+      assert.deepEqual(decision.vectors, widths.flatMap(width => [true, false].map(outcome => ({
+        values: [true, ...Array(width - 1).fill(null)], outcome,
+      }))));
+      for (const phase of ["p", "q"]) {
+        const events = snapshot.events.filter(event => event.id === decision.id && event.phaseId === phase);
+        assert.deepEqual(events.map(event => event.vector), decision.vectors);
+      }
+    }
+    assert.equal(snapshot.events.length, 40);
+    assert.deepEqual(runtime.coverageSnapshotColumns(), columnarEvents(snapshot));
+  }
+});
+
+test("hit positions and decision vectors stay local to each test across aliases and phases", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { columnarEvents } = await import("../../runtime/javascript/snapshots.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  const definition = { key: "shared", points: 3, pointAliases: [2, 0], decisionWidths: [2] };
+  const first = runtime.registerProbeV2(definition);
+  const second = runtime.registerProbeV2(definition);
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+  for (const order of [[0, 1], [1, 0]]) {
+    runtime.resetCoverage("order-" + order[0]);
+    for (const phaseId of ["before", "after", "before"]) {
+      runtime.withCoverageCarrier({ scope, phaseId }, () => {
+        for (const index of order) first.hit(index);
+        second.hit(2);
+        runtime.coverageHit("~pshared.0");
+        first.end(0, 2, true);
+        second.end(0, 2, true);
+        second.end(0, 5, false);
+      });
+    }
+    const snapshot = runtime.coverageSnapshot();
+    assert.deepEqual(snapshot.hits, order.map(index => "~pshared." + index));
+    assert.deepEqual(snapshot.decisions, [{ id: "~dshared.0", vectors: [
+      { values: [true, null], outcome: true }, { values: [true, false], outcome: false },
+    ] }]);
+    assert.deepEqual(snapshot.events.map(event => event.phaseId), [
+      "before", "before", "before", "before", "after", "after", "after", "after",
+    ]);
+    assert.deepEqual(runtime.coverageSnapshotColumns(), columnarEvents(snapshot));
+  }
+});
+
 // Events are kept as columns, not an object each. What a snapshot-kept run
 // writes (coverageSnapshotColumns) is what columnarEvents made of the
 // snapshot's events, byte for byte, and coverageSnapshot still gives every
