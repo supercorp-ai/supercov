@@ -137,13 +137,30 @@ fn digest_files(root: &Path, files: &[String]) -> Option<String> {
     Some(format!("{:x}", digest.finalize()))
 }
 
+// Independent executables can each be hundreds of megabytes. Hash the
+// complete contents on both reads, with no more than four open at once.
+fn artifact_digest(path: &Path) -> std::io::Result<(u64, String)> {
+    let mut file = fs::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 128 * 1024];
+    let mut bytes = 0;
+    loop {
+        let read = fs::read_from(&mut file, &mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        bytes += read as u64;
+    }
+    Ok((bytes, format!("{:x}", hasher.finalize())))
+}
+
 fn fingerprint_artifacts(
     target_directory: &Path,
     artifacts: &[PathBuf],
 ) -> Result<Vec<RustArtifactFingerprint>, String> {
     let canonical_target = fs::canonicalize(target_directory).map_err(|error| error.to_string())?;
-    let mut fingerprints = Vec::new();
-    for artifact in artifacts {
+    let mut fingerprints = crate::threads::parallel_map_up_to(artifacts, 4, |artifact| {
         let artifact = fs::canonicalize(artifact).map_err(|error| error.to_string())?;
         let relative = artifact
             .strip_prefix(&canonical_target)
@@ -165,13 +182,15 @@ fn fingerprint_artifacts(
                 artifact.display()
             ));
         }
-        let bytes = fs::read(&artifact).map_err(|error| error.to_string())?;
-        fingerprints.push(RustArtifactFingerprint {
+        let (bytes, sha256) = artifact_digest(&artifact).map_err(|error| error.to_string())?;
+        Ok(RustArtifactFingerprint {
             path: relative,
-            bytes: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
-        });
-    }
+            bytes,
+            sha256,
+        })
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>, String>>()?;
     fingerprints.sort_by(|left, right| left.path.cmp(&right.path));
     fingerprints.dedup_by(|left, right| left.path == right.path);
     Ok(fingerprints)
@@ -181,7 +200,7 @@ fn artifacts_match(target_directory: &Path, expected: &[RustArtifactFingerprint]
     if expected.is_empty() || expected.windows(2).any(|pair| pair[0].path >= pair[1].path) {
         return false;
     }
-    expected.iter().all(|expected| {
+    crate::threads::parallel_map_up_to(expected, 4, |expected| {
         if !safe_relative(&expected.path) {
             return false;
         }
@@ -189,11 +208,15 @@ fn artifacts_match(target_directory: &Path, expected: &[RustArtifactFingerprint]
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             return false;
         };
-        if !metadata.file_type().is_file() || metadata.len() != expected.bytes {
+        if !metadata.file_type().is_file() {
             return false;
         }
-        fs::read(path).is_ok_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == expected.sha256)
+        // The size and digest must describe the same bytes.
+        artifact_digest(&path)
+            .is_ok_and(|(bytes, digest)| bytes == expected.bytes && digest == expected.sha256)
     })
+    .into_iter()
+    .all(|matches| matches)
 }
 
 pub fn read_rust_build_cache(
@@ -340,7 +363,8 @@ mod tests {
         assert_eq!(digest_files(&root, &["missing.rs".into()]), None);
         let target = root.join("target");
         fs::write(target.join("debug/bin"), "binary").unwrap();
-        fs::write(target.join("debug/other"), "other").unwrap();
+        let mut other = vec![7; 256 * 1024 + 1];
+        fs::write(target.join("debug/other"), &other).unwrap();
         fs::write(root.join("outside"), "x").unwrap();
         let fingerprints = fingerprint_artifacts(
             &target,
@@ -359,6 +383,22 @@ mod tests {
             ["debug/bin", "debug/other"]
         );
         assert!(artifacts_match(&target, &fingerprints));
+        assert_eq!(
+            fingerprints[1].sha256,
+            format!("{:x}", Sha256::digest(&other))
+        );
+        *other.last_mut().unwrap() = 0;
+        fs::write(target.join("debug/other"), &other).unwrap();
+        assert!(!artifacts_match(&target, &fingerprints));
+        *other.last_mut().unwrap() = 7;
+        fs::write(target.join("debug/other"), &other).unwrap();
+        assert!(artifacts_match(&target, &fingerprints));
+        assert!(
+            crate::fault::during("fs.read_from@2", || {
+                fingerprint_artifacts(&target, &[target.join("debug/other")])
+            })
+            .is_err()
+        );
         // Each step of fingerprinting that fails is refused: the target and
         // the artifact resolved, the artifact looked at and read; a file
         // that cannot be read is no digest.
@@ -366,7 +406,8 @@ mod tests {
             "fs.canonicalize",
             "fs.canonicalize@2",
             "fs.symlink_metadata",
-            "fs.read",
+            "fs.open",
+            "fs.read_from",
         ] {
             assert!(
                 crate::fault::during(fault, || {
