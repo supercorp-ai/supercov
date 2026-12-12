@@ -4065,6 +4065,10 @@ fn analyze_views(request: &CoverageReportRequest) -> Result<AnalyzedViews, Repor
     let view = view?;
     let mut passed = passed.map(|result| result.expect("built whole above"));
     let mut failed = failed.expect("built whole above");
+    if let Some(excluded) = &left_out {
+        assert!(build(&passing)? == view_without(&view, excluded));
+        eprintln!("Matched independently built passing view for {} results", passing.len());
+    }
     let omitted = left_out.into_iter().flatten().map(str::to_owned).collect();
     let execution = match request.test_exit_code {
         ExitCodeInput::Missing => None,
