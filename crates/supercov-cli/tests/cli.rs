@@ -18874,7 +18874,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.file_type@1",
             "fs.create_dir_all@9",
             "fs.rename@6",
-            "fs.open@10",
+            "fs.open_with#evidence-archive.write-entries.open-with => evidence-archive.write-entries.open-with",
             "fs.canonicalize@9",
             "fs.canonicalize@10",
             "fs.canonicalize@11",
