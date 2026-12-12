@@ -4094,20 +4094,21 @@ fn analyze_views(request: &CoverageReportRequest) -> Result<AnalyzedViews, Repor
 
 /// The tests of the results outside `passing` (a subsequence of `results`,
 /// in order) when none of those results recorded anything -- no phase, no
-/// snapshot, no server record -- and none of their tests has a result in
+/// snapshot data, no server record -- and none of their tests has a result in
 /// `passing`: the whole view without those tests is then the passed view.
 fn silent_left_out<'a>(
     results: &'a [RawTestResult],
     passing: &[&RawTestResult],
 ) -> Option<BTreeSet<&'a str>> {
+    // A skipped Vitest case can still flush an empty snapshot.
+    let empty = RuntimeSnapshot::default();
     let mut kept = passing.iter().peekable();
     let left_out = results
         .iter()
         .filter(|raw| kept.next_if(|kept| std::ptr::eq(**kept, *raw)).is_none())
         .map(|raw| {
             (raw.phases.is_empty()
-                && raw.runtime.is_empty()
-                && raw.browser.is_empty()
+                && raw.runtime.iter().chain(&raw.browser).all(|s| s == &empty)
                 && raw.server.is_empty())
             .then(|| raw_test_id(raw))
         })
@@ -7321,6 +7322,26 @@ mod tests {
             );
         }
 
+        let mut flushed = request.clone();
+        flushed.raw_results[0]
+            .runtime
+            .push(RuntimeSnapshot::default());
+        flushed.raw_results[2]
+            .browser
+            .push(RuntimeSnapshot::default());
+        let passing = passing_coverage_results(&flushed.raw_results);
+        assert_eq!(
+            silent_left_out(&flushed.raw_results, &passing)
+                .unwrap()
+                .len(),
+            3
+        );
+        check_publication(&flushed);
+        assert_eq!(
+            analyze_coverage_results(&flushed).unwrap(),
+            analyze_coverage_results(&request).unwrap()
+        );
+
         // A result outside it that recorded something: built.
         let mut observed = request.clone();
         observed.raw_results[0].runtime = raw("x", 0, "skipped", &["unreached"]).runtime;
@@ -7340,7 +7361,9 @@ mod tests {
                     error: None,
                 })
             },
-            |result: &mut RawTestResult| result.browser = raw("x", 0, "skipped", &[]).runtime,
+            |result: &mut RawTestResult| {
+                result.browser = raw("x", 0, "skipped", &["unreached"]).runtime
+            },
             |result: &mut RawTestResult| {
                 result.server.push(ServerRecord {
                     record_type: "hit".into(),
