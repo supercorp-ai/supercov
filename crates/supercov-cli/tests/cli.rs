@@ -17649,11 +17649,17 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
         );
         project.write(
             "src/lib.rs",
-            "pub mod one;\n\n/// ```\n/// assert_eq!(w::double(1), 2);\n/// ```\npub fn double(n: u32) -> u32 {\n    if n == 0 { 0 } else { n * 2 }\n}\n\n/// ```\n/// assert_eq!(w::half(4), 2);\n/// ```\n///\n/// ```should_panic\n/// w::half(1);\n/// ```\npub fn half(n: u32) -> u32 {\n    assert!(n % 2 == 0, \"odd\");\n    n / 2\n}\n",
+            "pub mod one; pub mod earlier;\n\n/// ```\n/// assert_eq!(w::double(1), 2);\n/// ```\npub fn double(n: u32) -> u32 {\n    if n == 0 { 0 } else { n * 2 }\n}\n\n/// ```\n/// assert_eq!(w::half(4), 2);\n/// ```\n///\n/// ```should_panic\n/// w::half(1);\n/// ```\npub fn half(n: u32) -> u32 {\n    assert!(n % 2 == 0, \"odd\");\n    n / 2\n}\n",
         );
         project.write(
             "src/one.rs",
             "/// ```\n/// assert_eq!(w::one::one(), 1);\n/// ```\npub fn one() -> u32 {\n    1\n}\n",
+        );
+        // A shorter batch sorts before lib.rs by path. Running the longer
+        // one first must preserve which tests reached which function.
+        project.write(
+            "src/earlier.rs",
+            "/// ```\n/// assert_eq!(w::earlier::add(1), 2);\n/// ```\n///\n/// ```\n/// assert_eq!(w::earlier::add(3), 4);\n/// ```\npub fn add(n: u32) -> u32 {\n    n + 1\n}\n",
         );
         project.write(".gitignore", "target/\n");
         project.git(&["init", "-q"]);
@@ -17664,7 +17670,7 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
     let ran = project.supercov(&["--", "cargo", "test", "-q"]);
     assert_eq!(ran.code(), 0, "{}", ran.stderr());
     assert!(
-        ran.stderr().contains("Rust coverage: 4 test(s)"),
+        ran.stderr().contains("Rust coverage: 6 test(s)"),
         "{}",
         ran.stderr()
     );
@@ -17681,6 +17687,16 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
             && line.contains("src/lib.rs - half (line 14)")
             && !line.contains("double (line 3)"),
         "{line}"
+    );
+
+    let earlier = project
+        .supercov(&["runs", "latest", "line", "src/earlier.rs:9"])
+        .succeeds();
+    assert!(
+        earlier.contains("src/earlier.rs - earlier::add (line 1)")
+            && earlier.contains("src/earlier.rs - earlier::add (line 5)")
+            && !earlier.contains("src/lib.rs -"),
+        "{earlier}"
     );
 
     let stand_in = "env:SUPERCOV_DOCTEST_WRAPPER_ROOT/";

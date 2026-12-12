@@ -1154,6 +1154,10 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         }
         plans.push((vec![name.clone()], arguments));
     }
+    // Each batch runs serially. Start the largest files first so a long
+    // batch is less likely to leave other workers idle at the end. Results
+    // are still sorted by test name before they are reported.
+    plans.sort_by_key(|(names, _)| std::cmp::Reverse(names.len()));
     let outputs = Mutex::new(Vec::<(Vec<String>, Output)>::new());
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism()
