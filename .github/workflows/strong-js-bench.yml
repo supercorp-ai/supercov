@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: strong-js-bench-${{ github.ref }}
@@ -34,36 +35,7 @@ env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
 
 jobs:
-  build:
-    name: Build ${{ matrix.variant }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      matrix:
-        include:
-          - variant: base
-            ref: 82c90171c2700bc58fd3eb2e4f9c4fcc127b5c59
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ matrix.ref }}
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: speed-${{ matrix.variant }}
-      # Line tables and symbols, for the diagnostic pass's native profile.
-      - run: cargo build --profile measure -p supercov
-        env:
-          CARGO_PROFILE_MEASURE_DEBUG: line-tables-only
-          CARGO_PROFILE_MEASURE_STRIP: none
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supercov-${{ matrix.variant }}
-          path: target/measure/supercov
-          retention-days: 3
-
   measure:
-    needs: build
     name: Measure ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -71,24 +43,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - app: bulletproof
-            label: bulletproof
-            node: 22
-            rounds: 3
-          - app: rallly
-            label: rallly
-            node: 24
-            rounds: 3
-          - app: excalidraw
-            label: excalidraw
-            node: 22
-            rounds: 3
-            suites: unit
-            answers: 0
           - app: hono
             label: hono
             node: 24
-            rounds: 4
+            rounds: 1
+            diagnose: 1
             answers: 0
     # Rallly's tests reach Postgres and Mailpit where its .env.test says.
     steps:
@@ -115,6 +74,8 @@ jobs:
           node-version: ${{ matrix.node }}
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: 48975234530
           pattern: supercov-*
           path: binaries
       - run: chmod +x binaries/*/supercov
@@ -192,7 +153,6 @@ jobs:
             ${{ runner.temp }}/speed/evidence-unit/
           retention-days: 7
   rust:
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     strategy:
@@ -207,6 +167,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: 48975234530
           pattern: supercov-*
           path: binaries
       - run: chmod +x binaries/*/supercov
@@ -214,7 +176,7 @@ jobs:
         env:
           SUPERCOV_BINARIES: base=binaries/supercov-base/supercov
           SPEED_PROJECT: ${{ matrix.project }}
-          SPEED_ROUNDS: 4
+          SPEED_ROUNDS: 3
           SPEED_OUTPUT: ${{ runner.temp }}/speed
       - if: always()
         uses: actions/upload-artifact@v4

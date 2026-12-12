@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 const projects = {
   'rust-semver': {
     repo: 'https://github.com/dtolnay/semver', ref: '1.0.23',
-    test: 'cargo test',
+    test: 'cargo test --lib --tests',
   },
   'rust-ripgrep': {
     repo: 'https://github.com/BurntSushi/ripgrep', ref: '14.1.1',
@@ -23,11 +23,11 @@ const projects = {
   },
   'rust-bytes': {
     repo: 'https://github.com/tokio-rs/bytes', ref: 'v1.7.2',
-    test: 'cargo test',
+    test: 'cargo test --lib --tests',
   },
   'rust-serde-json': {
     repo: 'https://github.com/serde-rs/json', ref: 'v1.0.128',
-    test: 'cargo test',
+    test: 'cargo test --lib --tests',
   },
   'python-click': {
     repo: 'https://github.com/pallets/click', ref: '8.1.7',
