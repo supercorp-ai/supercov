@@ -39,6 +39,13 @@ threads-required = "num-test-threads"
 filter = "binary(cli) & (test(mutants_test_runs_tap_mutants_one_job_at_a_time) | test(mutants_test_runs_node_test_mocha_jest_and_ava_mutants_one_job_at_a_time))"
 threads-required = "num-test-threads"
 
+# This gate starts four workers and needs a failing control to finish
+# before its eight-second budget. Another Vitest suite running alongside
+# it left the gate with no verdicts before its deadline on Node 24.
+[[profile.default.overrides]]
+filter = "binary(cli) & test(=the_mutation_gate_fails_on_an_error_before_the_budget_runs_out)"
+threads-required = "num-test-threads"
+
 # On Windows a CLI test that waits on something that never comes held its
 # slot for the job's whole budget, and the tests behind it never ran: stop it
 # after ten minutes, so it fails by name and the rest still run. The longest
