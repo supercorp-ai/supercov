@@ -71,26 +71,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - app: bulletproof
-            label: bulletproof
-            node: 22
-            rounds: 4
-            suites: unit
-          - app: rallly
-            label: rallly
-            node: 24
-            rounds: 4
-            suites: unit
-          - app: excalidraw
-            label: excalidraw
-            node: 22
-            rounds: 2
-            suites: unit
-            answers: 0
           - app: hono
             label: hono
             node: 24
-            rounds: 4
+            rounds: 3
             answers: 1
     # Rallly's tests reach Postgres and Mailpit where its .env.test says.
     steps:
@@ -181,39 +165,4 @@ jobs:
             ${{ runner.temp }}/speed/results/**/trace.zip
             ${{ runner.temp }}/speed/base-evidence-unit/
             ${{ runner.temp }}/speed/evidence-unit/
-          retention-days: 7
-  rust:
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 55
-    strategy:
-      fail-fast: false
-      matrix:
-        project: [rust-wide, rust-semver, rust-bytes, rust-serde-json, rust-ripgrep]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: supercov-*
-          path: binaries
-      - run: chmod +x binaries/*/supercov
-      - run: node scripts/speed/languages.mjs
-        env:
-          SUPERCOV_BINARIES: new=binaries/supercov-new/supercov
-          SPEED_PROJECT: ${{ matrix.project }}
-          SPEED_ROUNDS: 3
-          SPEED_OUTPUT: ${{ runner.temp }}/speed
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: speed-${{ matrix.project }}
-          path: |
-            ${{ runner.temp }}/speed/summary.md
-            ${{ runner.temp }}/speed/*.jsonl
-            ${{ runner.temp }}/speed/logs
-            ${{ runner.temp }}/speed/answers
           retention-days: 7

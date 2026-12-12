@@ -435,7 +435,7 @@ async function suiteRun(round, variant, suite, binary) {
   rmSync(transformCache, { recursive: true, force: true });
   // Supercov's copy is kept, for the traces of the tests that failed in it.
   const env = { PLAYWRIGHT_JSON_OUTPUT_NAME: report, SUPERCOV_KEEP_WORKSPACE: '1', PWTEST_CACHE_DIR: transformCache };
-  if (variant === 'preload' || variant === 'adapter') {
+  if (!binary && variant !== 'plain') {
     // Diagnostic only. Run the unchanged suite from its own project with
     // either just Node's startup hooks or those hooks plus Vitest setup.
     const cache = join(output, 'diagnostic-setup');
@@ -447,7 +447,24 @@ async function suiteRun(round, variant, suite, binary) {
     env.SUPERCOV_RUN_ID = 'diagnostic';
     env.SUPERCOV_PROJECT_ROOT = project;
     env.SUPERCOV_SOURCE_PROJECT_ROOT = project;
-    if (variant === 'adapter') {
+    const file = (name) => join(config, 'node_modules', name + '.mjs');
+    if (['runtime', 'supervisor', 'both'].includes(variant)) {
+      const maps = "import Module from 'node:module';Module.setSourceMapsSupport(true,{nodeModules:false,generatedCode:true});";
+      const startup = variant === 'runtime' ? '' : "const glue=await import('./launchSupervisor.mjs');glue.installLaunchSupervisor();";
+      const runtime = variant === 'supervisor' ? '' : "globalThis.__SUPERCOV_DIRECT_RUNTIME__=await import('./runtime.mjs');";
+      writeFileSync(file('register'), maps + startup + runtime);
+    }
+    if (['config','limits','hooks','adapter'].includes(variant)) {
+      if (variant !== 'adapter') {
+        writeFileSync(file('vitest'), variant === 'hooks' ?
+          "import { beforeEach,afterEach,afterAll } from 'vitest';beforeEach(context=>{});afterEach(context=>{});afterAll(()=>{});afterAll(()=>{});" : "export {};");
+        if (variant === 'config') {
+          const path = join(config,'vitest.config.mjs');
+          const source = readFileSync(path,'utf8');
+          assert.ok(source.includes('test.maxConcurrency = 1;'));
+          writeFileSync(path,source.replace('test.maxConcurrency = 1;','').replace('maxConcurrency: 1,',''));
+        }
+      }
       env.SUPERCOV_GENERATED_VITEST_CONFIG = join(config, 'vitest.config.mjs');
       env.SUPERCOV_EVIDENCE_DIR = join(config, 'diagnostic');
       mkdirSync(env.SUPERCOV_EVIDENCE_DIR, {recursive:true});
@@ -554,10 +571,9 @@ for (let round = 1; round <= rounds; round += 1) {
   const shift = (round - 1 + Number(process.env.SPEED_ORDER_OFFSET ?? 0)) % variants.length;
   let order = variants.map((_, index) => variants[(index + shift) % variants.length]);
   if (round % 2 === 0) order = order.reverse();
-  if (round === 1) order = [{name:'plain'}, ...binaries, {name:'adapter'}, {name:'preload'}];
-  else if (round === 2) order = [{name:'preload'}, {name:'adapter'}, ...binaries, {name:'plain'}];
-  else if (round === 3) order = [{name:'adapter'}, {name:'plain'}, {name:'preload'}, ...binaries];
-  else order = [...binaries, {name:'preload'}, {name:'plain'}, {name:'adapter'}];
+  const stages=['plain','new','runtime','supervisor','both','preload','config','limits','hooks','adapter'];
+  const names = round===1 ? stages : round===2 ? stages.reverse() : ['limits','plain','both','hooks','preload','new','supervisor','adapter','runtime','config'];
+  order = names.map(name => name==='new' ? binaries[0] : {name});
   for (const { name, path } of order) {
     rmSync(join(project, '.supercov'), { recursive: true, force: true });
     if (!path) {
