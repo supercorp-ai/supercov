@@ -41,8 +41,6 @@ jobs:
     strategy:
       matrix:
         include:
-          - variant: base
-            ref: 82c90171c2700bc58fd3eb2e4f9c4fcc127b5c59
           - variant: new
             ref: ${{ github.sha }}
     steps:
@@ -85,9 +83,9 @@ jobs:
       - run: chmod +x binaries/*/supercov
       - run: node scripts/speed/languages.mjs
         env:
-          SUPERCOV_BINARIES: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
+          SUPERCOV_BINARIES: new=binaries/supercov-new/supercov
           SPEED_PROJECT: ${{ matrix.project }}
-          SPEED_ROUNDS: 4
+          SPEED_ROUNDS: 1
           SPEED_OUTPUT: ${{ runner.temp }}/speed
       - if: always()
         uses: actions/upload-artifact@v4

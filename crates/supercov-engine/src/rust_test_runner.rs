@@ -1363,14 +1363,25 @@ pub(crate) fn snapshot_reader(
         // test may build and run a program instrumented on its own -- a fixture
         // prepared inside the instrumented workspace -- and that program
         // inherits the evidence directory; its obligations are not this run's.
-        let regions = read_rust_region_directory(directory, &probes.token, probes)
-            .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?
-            .into_iter()
+        let raw = read_rust_region_directory(directory, &probes.token, probes)
+            .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?;
+        let known = manifest_alternatives(&project.manifest);
+        let fresh_gates = gated_obligations(probes);
+        let original = raw.clone().into_iter().map(|(_, mut observations)| {
+            observations.retain(|entry| keeps(entry, &known, &fresh_gates));
+            observations
+        });
+        let previous = previous_snapshot_regions(&project.manifest, original, attempt)?;
+        let regions = raw.into_iter()
             .map(|(_, mut observations)| {
                 observations.retain(|entry| keeps(entry, &index.alternatives, &gated));
                 observations
             });
-        snapshot_regions(&index, regions, attempt)
+        let current = snapshot_regions(&index, regions, attempt)?;
+        assert_eq!(serde_json::to_vec(&(&previous.snapshot, &previous.phases)).unwrap(),
+                   serde_json::to_vec(&(&current.snapshot, &current.phases)).unwrap());
+        eprintln!("Verified same observations {attempt}");
+        Ok(current)
     }
 }
 
@@ -1486,6 +1497,178 @@ pub(crate) fn snapshot_regions(
                 }
                 RustProbeObservation::Hit { id } => {
                     if !points.contains(id.as_str()) && !alternatives.contains(id.as_str()) {
+                        return Err(RustTestRunnerError::UnknownProbe(id));
+                    }
+                    hits.insert(id.clone());
+                    pending.entry(thread).or_default().push(PendingRecord {
+                        event_type: "hit",
+                        id,
+                        vector: None,
+                        sequence,
+                    });
+                }
+                RustProbeObservation::Decision {
+                    id,
+                    values,
+                    outcome,
+                } => {
+                    let Some(meta) = decisions.get(id.as_str()) else {
+                        return Err(RustTestRunnerError::UnknownProbe(id));
+                    };
+                    if values.len() != meta.conditions.len() {
+                        return Err(RustTestRunnerError::InvalidVector {
+                            id,
+                            expected: meta.conditions.len(),
+                            actual: values.len(),
+                        });
+                    }
+                    hits.insert(format!(
+                        "{}:outcome:{}",
+                        meta.id,
+                        if outcome { "true" } else { "false" }
+                    ));
+                    vectors
+                        .entry(meta.id.clone())
+                        .or_default()
+                        .insert((values.clone(), outcome));
+                    pending.entry(thread).or_default().push(PendingRecord {
+                        event_type: "decision",
+                        id,
+                        vector: Some(McdcVector { values, outcome }),
+                        sequence,
+                    });
+                }
+                RustProbeObservation::Assertion { id } => {
+                    // The marker names the statement that asserts: a point
+                    // of this manifest, or an assertion site in test code.
+                    let Some(point) = asserting.get(id.as_str()) else {
+                        return Err(RustTestRunnerError::UnknownProbe(id));
+                    };
+                    let witnessed = pending.remove(&thread).unwrap_or_default();
+                    let phase_id = format!("{attempt}:assertion:{sequence}");
+                    phases.push(CoveragePhase {
+                        id: phase_id.clone(),
+                        kind: "assertion".into(),
+                        operation: format!(
+                            "Rust assertion at {}:{}:{}",
+                            point.file, point.line, point.column
+                        ),
+                        source: Some(point.source.clone()),
+                        caused_by_phase_id: None,
+                        started_at_ms: witnessed.first().map_or(sequence, |record| record.sequence),
+                        ended_at_ms: Some(sequence),
+                        // Reaching the marker is the proof: a failing
+                        // assertion panics before it.
+                        status: Some("passed".into()),
+                        error: None,
+                    });
+                    for record in witnessed {
+                        events.push(RuntimeEvent {
+                            event_type: record.event_type.into(),
+                            id: record.id,
+                            vector: record.vector,
+                            timestamp_ms: record.sequence,
+                            phase_id: Some(phase_id.clone()),
+                            environment: "server".into(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let mut decision_snapshots = Vec::new();
+    for (id, observed) in vectors {
+        decision_snapshots.push(DecisionSnapshot {
+            id,
+            vectors: observed
+                .into_iter()
+                .map(|(values, outcome)| McdcVector { values, outcome })
+                .collect(),
+        });
+    }
+    Ok(RustEvidence {
+        snapshot: RuntimeSnapshot {
+            decisions: decision_snapshots,
+            hits: hits.into_iter().collect(),
+            events,
+            logicals: Vec::new(),
+            comparisons: values
+                .into_iter()
+                .map(
+                    |(id, outcomes)| crate::coverage_report::ComparisonSnapshot {
+                        id,
+                        outcomes: outcomes.into_iter().collect(),
+                    },
+                )
+                .collect(),
+            ..Default::default()
+        },
+        phases,
+    })
+}
+
+fn previous_snapshot_regions(
+    manifest: &CoverageManifest,
+    regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry>>,
+    attempt: &str,
+) -> Result<RustEvidence, RustTestRunnerError> {
+    let points = manifest
+        .points
+        .iter()
+        .map(|point| (point.id.as_str(), point))
+        .collect::<BTreeMap<_, _>>();
+    // An assertion in test code, which is not measured, names a site instead.
+    let asserting = manifest
+        .points
+        .iter()
+        .chain(&manifest.assertion_sites)
+        .map(|point| (point.id.as_str(), point))
+        .collect::<BTreeMap<_, _>>();
+    let alternatives = manifest
+        .branches
+        .iter()
+        .flat_map(|branch| {
+            branch
+                .alternatives
+                .iter()
+                .map(|alternative| alternative.id.as_str())
+        })
+        .collect::<BTreeSet<_>>();
+    let decisions = manifest
+        .decisions
+        .iter()
+        .map(|decision| (decision.id.as_str(), decision))
+        .collect::<BTreeMap<_, _>>();
+    let mut hits = BTreeSet::new();
+    let mut values = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut vectors = BTreeMap::<String, BTreeSet<(Vec<Option<bool>>, bool)>>::new();
+    // Records a thread wrote since its last assertion. An assertion witnesses
+    // its own thread's records and no other's: a test that spawns threads
+    // interleaves them in one file.
+    let mut pending = BTreeMap::<u64, Vec<PendingRecord>>::new();
+    let mut events = Vec::new();
+    let mut phases = Vec::new();
+    // Records carry no clock. The order they were written in is what matters,
+    // and a sequence number preserves exactly that.
+    let mut sequence = 0_i64;
+    for observations in regions {
+        for entry in observations {
+            sequence += 1;
+            let thread = entry.thread;
+            match entry.observation {
+                // A value probe's outcome is a value the weak report reads,
+                // never a point covered.
+                RustProbeObservation::Hit { id } if id.starts_with("rs:value:") => {
+                    let (site, outcome) = id
+                        .split_once('#')
+                        .expect("a value probe's id names its outcome");
+                    values
+                        .entry(site.to_owned())
+                        .or_default()
+                        .insert(outcome.to_owned());
+                }
+                RustProbeObservation::Hit { id } => {
+                    if !points.contains_key(id.as_str()) && !alternatives.contains(id.as_str()) {
                         return Err(RustTestRunnerError::UnknownProbe(id));
                     }
                     hits.insert(id.clone());
