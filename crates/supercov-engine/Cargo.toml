@@ -24,6 +24,7 @@ cargo-config2.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
+tempfile.workspace = true
 libc.workspace = true
 memmap2.workspace = true
 nextest-metadata.workspace = true

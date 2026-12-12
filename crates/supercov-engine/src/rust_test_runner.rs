@@ -808,6 +808,21 @@ pub(crate) fn rust_libtest_selection(
     })
 }
 
+fn test_scratch_directory(command: &mut Command) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.prefix("sc-").tempdir()?;
+    #[cfg(windows)]
+    command.env("TMP", dir.path()).env("TEMP", dir.path());
+    #[cfg(not(windows))]
+    command.env("TMPDIR", dir.path());
+    Ok(dir)
+}
+
 /// Independent native test processes and standalone doctest workers
 /// share the same libtest limit, with a command-line override first.
 pub(crate) fn libtest_parallelism(requested: Option<usize>) -> usize {
@@ -2612,6 +2627,12 @@ pub fn run_prepared_rust_tests(
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(task) = tasks.get(index) else { break };
                     let run = |command: &mut Command| {
+                        // Each libtest process starts its own scratch-file counters at
+                        // zero. Keep simultaneous native cases from deleting one
+                        // another's files, including files used by their children.
+                        let _scratch = (workers > 1 && launcher.runner.is_none())
+                            .then(|| test_scratch_directory(command))
+                            .transpose()?;
                         if uncaptured {
                             crate::child_signal_guard::output_streamed(
                                 command.arg("--nocapture"),
