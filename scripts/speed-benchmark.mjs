@@ -111,6 +111,15 @@ const applications = {
     const project = join(root, 'apps/nextjs-app');
     run(project, 'npx', ['-y', 'yarn@1.22.22', 'install', '--frozen-lockfile', '--non-interactive'], 'install');
     copyFileSync(join(project, '.env.example'), join(project, '.env'));
+    // Falso 7.2 draws both bodies from 100 paragraphs. When they match,
+    // the discussion still satisfies getByText(comment.body) after deletion.
+    // Keep the original assertions and distinguish the two inputs in every run.
+    const smoke = join(project, 'e2e/tests/smoke.spec.ts');
+    const source = readFileSync(smoke, 'utf8');
+    const declaration = 'const comment = createComment();';
+    assert.ok(source.includes(declaration), 'Bulletproof smoke fixture changed');
+    writeFileSync(smoke, source.replace(declaration, `${declaration}
+  comment.body = 'Comment: ' + comment.body;`));
     // One worker: the flow's user shares one team, whose discussion list each
     // repetition empties again. A production build, as CI serves it, without
     // the lint \`next build\` runs first: the same for every variant, and a
@@ -152,10 +161,6 @@ export default defineConfig({
         { name: 'unit', command: ['npx', 'vitest', 'run'], mayFail: true },
         {
           name: 'e2e',
-          // On a shared runner the flow now and then misses a timeout, and the
-          // repetition after it finds that one's discussion left behind: a
-          // failure is counted, and the passing repetitions are what is timed.
-          mayFail: true,
           command: ['npx', 'playwright', 'test', '--config', 'playwright.speed.config.ts', '--repeat-each', String(repeat)],
         },
       ],
@@ -173,6 +178,18 @@ export default defineConfig({
     const pnpm = ['-y', 'pnpm@12.14.0'];
     run(root, 'npx', [...pnpm, 'install', '--frozen-lockfile'], 'install');
     run(root, 'npx', [...pnpm, 'db:generate'], 'db-generate');
+    // The test creates a personal membership and a team membership in quick
+    // succession. Rallly selects by lastSelectedAt alone. A tie can open the
+    // empty personal space for the recipient or invalidate the bystander check.
+    const members = join(project, 'tests/member-removal-content.spec.ts');
+    const source = readFileSync(members, 'utf8');
+    const create = 'await prisma.spaceMember.create({';
+    assert.equal(source.split(create).length, 2, 'Rallly membership fixture changed');
+    writeFileSync(members, source.replace(create, `await prisma.spaceMember.updateMany({
+    where: { userId: user.id },
+    data: { lastSelectedAt: new Date(0) },
+  });
+  ${create}`));
     // Its own configuration, with the build in the command (Supercov measures
     // the server it builds) and the one worker its suite is written for: the
     // tests share one database and one mailbox.
