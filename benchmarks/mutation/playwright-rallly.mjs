@@ -69,10 +69,10 @@ function reset(label) {
 }
 const command = ["npx", "playwright", "test", "--config", "playwright.bench.config.ts", ...specs];
 reset("measure");
-run("supercov-measure", [supercov, "--", ...command], { cwd: project, env: { SUPERCOV_MUTANTS: "1" }, mayFail: true });
+run("supercov-measure", [supercov, "--", ...command], { cwd: project, env: { SUPERCOV_MUTANTS: "1" } });
 reset("strong");
 const strong = run("supercov-strong", [supercov, "runs", "latest", "mutants", "test", "--budget", budget, "--json"], { cwd: project, env: { SUPERCOV_STRONG_KEEP: "1" }, mayFail: true });
-run("supercov-export", [supercov, "runs", "latest", "mutants", "--format", "jsonl", "--output", join(out, "supercov-mutants.jsonl")], { cwd: project, mayFail: true });
+run("supercov-export", [supercov, "runs", "latest", "mutants", "--format", "jsonl", "--output", join(out, "supercov-mutants.jsonl")], { cwd: project });
 let pass = {};
 try {
     pass = JSON.parse(strong.stdout);
@@ -85,3 +85,6 @@ if (existsSync(strongDirectory))
     cpSync(strongDirectory, join(out, "strong"), { recursive: true });
 writeFileSync(join(out, "summary.json"), JSON.stringify({ project: "rallly", specs, budget: Number(budget), seconds: { ...seconds, supercovStrong: seconds["supercov-strong"] }, supercovSummary: pass.summary ?? null, driver: pass.passes ?? [] }, null, 2));
 console.log(JSON.stringify({ seconds, summary: pass.summary, passes: pass.passes }, null, 1));
+// Preserve the diagnostic files above even when the pass was interrupted.
+if (strong.status !== 0 || !pass.summary?.ran)
+    throw new Error("No successful mutation pass in supercov-strong.log");
