@@ -17896,6 +17896,36 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
         "{output}"
     );
     assert!(record.is_null());
+    // Test output is never a merged-harness announcement in a batch.
+    project.write_script(
+        "bin/intentional-failure",
+        "#!/bin/sh\necho 'running 0 tests'\necho 'own stderr' >&2\nexit 42\n",
+    );
+    let (ran, record) = runtool(
+        "batch-output",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - a (line 1) ... ")],
+        "",
+    );
+    assert_eq!(ran.code(), 42, "{}", ran.stderr());
+    assert!(ran.stdout().contains("running 0 tests"));
+    assert!(ran.stderr().contains("own stderr"));
+    assert_eq!(record["kind"], "standalone");
+    assert_eq!(record["name"], "src/lib.rs - a (line 1)");
+    let (ran, _) = runtool(
+        "missing-binary",
+        "batched",
+        "bin/missing",
+        &[("harness.out", "test src/lib.rs - b (line 2) ... ")],
+        "",
+    );
+    ran.exits(101);
+    assert!(
+        std::fs::read_to_string(project.root.join("missing-binary.error"))
+            .unwrap()
+            .contains("could not launch")
+    );
     // A binary listing nothing leaves no listing behind.
     let (ran, record) = runtool("empty-list", "list", "bin/doctest", &[], "");
     ran.succeeds();
