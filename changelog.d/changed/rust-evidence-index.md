@@ -1,1 +1,0 @@
-- Rust matches observations to the coverage manifest with shared lookup tables. Each test’s hit list stays sorted and every assertion retains the events it witnessed in order.
