@@ -215,7 +215,12 @@ var storageKey = "__supercov_coverage_" + testId;
 var phaseStorageKey = "__supercov_phase";
 var pendingDefaults = /* @__PURE__ */ new Map();
 function vectorKey(vector) {
-  return vector.values.map((value) => value === null ? "-" : value ? "T" : "F").join("") + ":" + (vector.outcome ? "T" : "F");
+  let key = "";
+  for (let index = 0; index < vector.values.length; index += 1) {
+    const value = vector.values[index];
+    key += value === null ? "-" : value ? "T" : "F";
+  }
+  return key + (vector.outcome ? ":T" : ":F");
 }
 function getFs() {
   if (isBrowser || typeof process === "undefined")
@@ -244,7 +249,11 @@ function createState() {
   var _a8, _b, _c, _d;
   const state2 = {
     decisions: /* @__PURE__ */ new Map(),
-    hits: /* @__PURE__ */ new Set(),
+    // A hit's position in the snapshot is its insertion order. Use the same
+    // index for its last epoch and the event columns, so neither needs a
+    // second table keyed by every point in the test.
+    hits: /* @__PURE__ */ new Map(),
+    hitEpochs: [],
     // The events as columns, one entry per event: a first hit of every point
     // of every test was an object of its own, millions on a large suite,
     // turned into columns again for the evidence (eventColumns).
@@ -305,7 +314,8 @@ function createState() {
       });
     }
     for (const id of (_c = stored.hits) != null ? _c : [])
-      state2.hits.add(id);
+      if (!state2.hits.has(id))
+        state2.hits.set(id, state2.hits.size);
     for (const event of (_d = stored.events) != null ? _d : [])
       recordEvent(state2, event.type, event.id, event.vector, event.timestampMs, event.phaseId, event.environment);
   } catch (e) {
@@ -401,6 +411,7 @@ function activateProbeV2Key(key, force = false) {
         for (const outcome of outcomes.keys())
           outcomes.set(outcome, 0);
       }
+      state.hitEpochs.fill(0);
       state.logicalEpochs.clear();
     }
     epoch = state.probeV2NextEpoch;
@@ -536,7 +547,7 @@ function comparisonSnapshot() {
 function coverageSnapshot() {
   const snapshot = {
     decisions: decisionSnapshot(),
-    hits: [...state.hits],
+    hits: [...state.hits.keys()],
     events: eventObjects(state.eventLog),
     logicals: logicalSnapshot()
   };
@@ -549,7 +560,7 @@ function coverageSnapshot() {
 function coverageSnapshotColumns() {
   const log = state.eventLog;
   const decisions = decisionSnapshot();
-  const hits = [...state.hits];
+  const hits = [...state.hits.keys()];
   const logicals = logicalSnapshot();
   // The comparisons go with the columns as with the objects: a snapshot
   // without them reads as if no comparison ran.
@@ -567,9 +578,7 @@ function coverageSnapshotColumns() {
   };
   // An event that is one of the hits names it by its position in `hits`
   // (snapshots.mjs's columnarEvents says why).
-  const hitAt = /* @__PURE__ */ new Map();
-  for (let position = 0; position < hits.length; position += 1)
-    hitAt.set(hits[position], position);
+  const hitAt = state.hits;
   const columns = { id: [], type: [], phase: [], environment: [], t: [], vector: {} };
   let previous = 0;
   for (let position = 0; position < log.id.length; position += 1) {
@@ -602,6 +611,7 @@ function coverageSnapshotColumns() {
 function resetCoverage(testId2) {
   state.decisions.clear();
   state.hits.clear();
+  state.hitEpochs = [];
   state.eventLog = emptyEventLog();
   state.logicals.clear();
   state.comparisons.clear();
@@ -2435,14 +2445,17 @@ function withRequestPhase(handler, event) {
 // Whether `event` was already recorded, recording it if not. Kept per phase,
 // so a first hit looks up its id alone: one key joining the phase, the type
 // and the id was built and hashed for every first hit of every test.
-function eventSeen(seen, type, id, vector, phaseId) {
+function eventSeen(seen, type, id, vector, phaseId, decisionKey) {
   const phase = phaseId != null ? phaseId : "unscoped";
   let keys = builtinMapGet.call(seen, phase);
   if (keys === void 0) {
     keys = /* @__PURE__ */ new Set();
     builtinMapSet.call(seen, phase, keys);
   }
-  const key = type === "hit" ? id : `${type}\0${type === "decision" ? `${id}:${vectorKey(vector)}` : id}`;
+  // A fresh decision already has its vector key. Restored events need one.
+  if (type === "decision" && decisionKey === void 0)
+    decisionKey = vectorKey(vector);
+  const key = type === "hit" ? id : `${type}\0${type === "decision" ? `${id}:${decisionKey}` : id}`;
   if (builtinSetHas.call(keys, key))
     return true;
   builtinSetAdd.call(keys, key);
@@ -2456,8 +2469,8 @@ function phaseEventKey(phaseId) {
 // An event's fields into the columns, unless it was recorded already; what
 // hitEvent or decisionEvent would build of them is what coverageSnapshot
 // gives back.
-function recordEvent(into, type, id, vector, timestampMs, phaseId, environment) {
-  if (eventSeen(into.eventKeys, type, id, vector, phaseEventKey(phaseId)))
+function recordEvent(into, type, id, vector, timestampMs, phaseId, environment, decisionKey) {
+  if (eventSeen(into.eventKeys, type, id, vector, phaseEventKey(phaseId), decisionKey))
     return false;
   const log = into.eventLog;
   log.type[log.type.length] = type;
@@ -2468,8 +2481,8 @@ function recordEvent(into, type, id, vector, timestampMs, phaseId, environment) 
   log.environment[log.environment.length] = environment;
   return true;
 }
-function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment) {
-  if (!recordEvent(state, type, id, vector, timestampMs, phaseId, environment))
+function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment, decisionKey) {
+  if (!recordEvent(state, type, id, vector, timestampMs, phaseId, environment, decisionKey))
     return false;
   workerEvidenceChanged();
   return true;
@@ -2480,14 +2493,18 @@ function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment)
 // repeat.
 function coverageHit(id) {
   const clock = state.probeV2Clock;
-  if (clock.fast && state.hitEpochs !== void 0 && builtinMapGet.call(state.hitEpochs, id) === clock.e)
+  const position = builtinMapGet.call(state.hits, id);
+  if (clock.fast && position !== void 0 && state.hitEpochs[position] === clock.e)
     return;
-  recordCoverageHit(id);
+  recordCoverageHit(id, position);
 }
 // resetCoverage forces a fresh epoch, so a hit skipped above was recorded in
 // this epoch after the last reset and is in state.hits already.
-function recordCoverageHit(id) {
-  builtinSetAdd.call(state.hits, id);
+function recordCoverageHit(id, position) {
+  if (position === void 0) {
+    position = state.hits.size;
+    builtinMapSet.call(state.hits, id, position);
+  }
   const clock = state.probeV2Clock;
   let epoch = clock.e;
   if (!clock.fast) {
@@ -2498,11 +2515,9 @@ function recordCoverageHit(id) {
   } else if (epoch !== epoch) {
     epoch = resolveProbeV2Epoch();
   }
-  if (!state.hitEpochs)
-    state.hitEpochs = /* @__PURE__ */ new Map();
-  if (builtinMapGet.call(state.hitEpochs, id) === epoch)
+  if (state.hitEpochs[position] === epoch)
     return;
-  builtinMapSet.call(state.hitEpochs, id, epoch);
+  state.hitEpochs[position] = epoch;
   const timestampMs = Date.now();
   const phaseId = currentPhaseId();
   if (isBrowser) {
@@ -2685,9 +2700,8 @@ function recordCoverageHitV2(file, index) {
     if (file.hitEpochs[index] === epoch)
       return;
     file.hitEpochs[index] = epoch;
-    // New in this context for this file: recordCoverageHit makes the check
-    // coverageHit would, across files and aliases, without a second lookup.
-    recordCoverageHit(id);
+    // A different file instance or an alias may have recorded the same id.
+    recordCoverageHit(id, builtinMapGet.call(state.hits, id));
     const selections = file.selectionPoints;
     if (selections !== void 0 && index >= selections[0] && index < selections[0] + 4 * selections[1])
       recordLogicalOutcome(id, index - selections[0] & 3);
@@ -2749,10 +2763,15 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
         return value;
       builtinMapSet.call(seen, vectorIndex, epoch);
     }
-    if (!builtinMapHas.call(state.decisions, id))
-      builtinMapSet.call(state.decisions, id, { id, vectors: /* @__PURE__ */ new Map() });
+    let decision = builtinMapGet.call(state.decisions, id);
+    if (!decision) {
+      decision = { id, vectors: /* @__PURE__ */ new Map() };
+      builtinMapSet.call(state.decisions, id, decision);
+    }
     const vector = decodeProbeV2Vector(file.decisionWidths[decisionIndex], encoded, outcome);
-    return vector ? mcdcEnd({ id, values: vector.values }, value) : value;
+    if (vector)
+      recordDecision(decision, vector);
+    return value;
   } finally {
     if (fallbackEpoch)
       file.clock.e = previousEpoch;
@@ -3834,20 +3853,22 @@ function mcdcEnd(frame, value) {
   const decision = builtinMapGet.call(state.decisions, frame.id);
   if (!decision)
     return value;
-  const vector = { values: frame.values, outcome: Boolean(value) };
+  recordDecision(decision, { values: frame.values, outcome: Boolean(value) });
+  return value;
+}
+function recordDecision(decision, vector) {
   const key = vectorKey(vector);
   builtinMapSet.call(decision.vectors, key, vector);
   const timestampMs = Date.now();
   const phaseId = currentPhaseId();
   if (isBrowser) {
-    if (recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "browser"))
+    if (recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "browser", key))
       persistBrowser();
   } else if (state.runtimeSnapshots) {
-    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server");
+    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server", key);
   } else {
     appendServerDecision(phaseId ? { type: "decision", id: decision.id, vector, timestampMs, phaseId } : { type: "decision", id: decision.id, vector, timestampMs });
   }
-  return value;
 }
 const directRuntimeApi = {
   activateCoverageScope,
