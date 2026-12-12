@@ -206,7 +206,7 @@ impl Drop for NumberingScope<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InsertionKind {
     End,
-    Direct,
+    Direct(Option<u32>),
     Start,
 }
 
@@ -547,15 +547,26 @@ fn blank(bytes: &mut [u8]) {
 fn push_direct(insertions: &mut Vec<Insertion>, offset: usize, text: String) {
     insertions.push(Insertion {
         offset,
-        kind: InsertionKind::Direct,
+        kind: InsertionKind::Direct(None),
         scope_len: 0,
         rank: 0,
         text,
     });
 }
 
+fn push_hit(insertions: &mut Vec<Insertion>, offset: usize, runtime_path: &str, ordinal: u32) {
+    insertions.push(Insertion {
+        offset,
+        kind: InsertionKind::Direct(Some(ordinal)),
+        scope_len: 0,
+        rank: 0,
+        text: format!("{runtime_path}::hit({ordinal});"),
+    });
+}
+
 fn apply_insertions(
     source: &str,
+    runtime_path: &str,
     insertions: Vec<Insertion>,
 ) -> Result<String, RustInstrumenterError> {
     if insertions
@@ -573,7 +584,7 @@ fn apply_insertions(
         left.offset.cmp(&right.offset).then_with(|| {
             let kind_order = |kind: InsertionKind| match kind {
                 InsertionKind::End => 0,
-                InsertionKind::Direct => 1,
+                InsertionKind::Direct(_) => 1,
                 InsertionKind::Start => 2,
             };
             kind_order(left.kind)
@@ -584,7 +595,7 @@ fn apply_insertions(
                         .cmp(&right.scope_len)
                         .then_with(|| right.rank.cmp(&left.rank))
                         .then_with(|| right_order.cmp(left_order)),
-                    InsertionKind::Direct => left_order.cmp(right_order),
+                    InsertionKind::Direct(_) => left_order.cmp(right_order),
                     InsertionKind::Start => right
                         .scope_len
                         .cmp(&left.scope_len)
@@ -593,10 +604,27 @@ fn apply_insertions(
                 })
         })
     });
-    let insertions = insertions
+    let mut insertions = insertions
         .into_iter()
         .map(|(_, insertion)| insertion)
         .collect::<Vec<_>>();
+
+    // Function entry and the first statement often run together. Only
+    // pair adjacent direct hits after all filtering and nesting, when
+    // nothing but whitespace can occur between them.
+    for index in 1..insertions.len() {
+        let (before, after) = insertions.split_at_mut(index);
+        let first = &mut before[index - 1];
+        let second = &mut after[0];
+        if let (InsertionKind::Direct(Some(a)), InsertionKind::Direct(Some(b))) =
+            (first.kind, second.kind)
+            && source[first.offset..second.offset].trim().is_empty()
+        {
+            first.text = format!("{runtime_path}::hit_pair({a}, {b});");
+            second.text.clear();
+            second.kind = InsertionKind::Direct(None);
+        }
+    }
 
     let mut output = source.to_owned();
     let mut index = insertions.len();
@@ -2840,10 +2868,11 @@ fn numbered_file(
                             range: TextRange,
                             id: String| {
         if !has_attrs {
-            push_direct(
+            push_hit(
                 insertions,
                 before_its_line(root, source, usize::from(range.start())),
-                format!("{runtime_path}::hit({});", hit_ordinal(&id)),
+                runtime_path,
+                hit_ordinal(&id),
             );
             return;
         }
@@ -2852,10 +2881,11 @@ fn numbered_file(
             return;
         };
         if let ast::Expr::BlockExpr(block) = &expression {
-            push_direct(
+            push_hit(
                 insertions,
                 block_entry(block),
-                format!("{runtime_path}::hit({});", hit_ordinal(&id)),
+                runtime_path,
+                hit_ordinal(&id),
             );
             return;
         }
@@ -3027,10 +3057,11 @@ fn numbered_file(
             function.syntax().text_range(),
             label.as_deref().unwrap_or(""),
         );
-        push_direct(
+        push_hit(
             &mut insertions,
             block_entry(&body),
-            format!("{runtime_path}::hit({});", hit_ordinal(&id)),
+            runtime_path,
+            hit_ordinal(&id),
         );
     }
 
@@ -3043,10 +3074,11 @@ fn numbered_file(
         }
         let id = stable_id(file, "function", closure.syntax().text_range(), "<closure>");
         if let ast::Expr::BlockExpr(block) = &body {
-            push_direct(
+            push_hit(
                 &mut insertions,
                 block_entry(block),
-                format!("{runtime_path}::hit({});", hit_ordinal(&id)),
+                runtime_path,
+                hit_ordinal(&id),
             );
         } else {
             let range = body.syntax().text_range();
@@ -3485,7 +3517,7 @@ fn numbered_file(
         let mut kept = Vec::with_capacity(insertions.len());
         let mut pending = insertions.into_iter();
         while let Some(insertion) = pending.next() {
-            if insertion.kind == InsertionKind::Direct {
+            if matches!(insertion.kind, InsertionKind::Direct(_)) {
                 if !strictly_inside(insertion.offset) {
                     kept.push(insertion);
                 }
@@ -3615,7 +3647,7 @@ fn numbered_file(
     let code = crate::fault::or(
         "rust-insertions",
         || Err(RustInstrumenterError::InvalidRange),
-        || apply_insertions(source, insertions),
+        || apply_insertions(source, runtime_path, insertions),
     )?;
     let code = if crate::fault::injected("rust-unparsable-transform") {
         format!("{code} {{")
@@ -3866,6 +3898,7 @@ mod __supercov_runtime_v1 {
         pub fn new(_: u32, _: usize) -> Self { Self }
     }
     pub fn hit(_: u32) {}
+    pub fn hit_pair(_: u32, _: u32) {}
     pub fn arms(_: &[u32], _: usize) {}
     pub fn logical(left: bool, _: bool, _: u32, _: u32) -> bool { left }
     pub fn for_loop<I: IntoIterator>(iterable: I, _: u32, _: u32) -> I::IntoIter {
@@ -4350,7 +4383,7 @@ async fn async_adds() {
         );
         let tests = &transformed.code[transformed.code.find("#[cfg(test)]").unwrap()..];
         assert_eq!(tests.matches("::assertion(").count(), 2, "{tests}");
-        assert!(!tests.contains("::hit("), "{tests}");
+        assert!(!tests.contains("::hit"), "{tests}");
         assert!(!tests.contains("::logical("), "{tests}");
 
         // A whole test file the same way.
@@ -4362,7 +4395,7 @@ async fn async_adds() {
         .unwrap();
         assert!(file.manifest.points.is_empty());
         assert_eq!(file.manifest.assertion_sites.len(), 1);
-        assert!(!file.code.contains("::hit("));
+        assert!(!file.code.contains("::hit"));
     }
 
     #[test]
@@ -6258,7 +6291,7 @@ pub fn documented(value: i32) -> i32 {
         let insert = |offset| {
             let mut insertions = Vec::new();
             push_direct(&mut insertions, offset, "x".into());
-            apply_insertions("aé", insertions)
+            apply_insertions("aé", "crate::runtime", insertions)
         };
         assert_eq!(insert(1), Ok("axé".into()));
         assert_eq!(insert(3), Ok("aéx".into()));
