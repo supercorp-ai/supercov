@@ -1,0 +1,1 @@
+- Large Rust doctest runs find a free evidence directory with fewer filesystem calls. A batched doctest now writes its output directly to rustdoc, so printing `running 0 tests` can no longer make it lose its coverage.
