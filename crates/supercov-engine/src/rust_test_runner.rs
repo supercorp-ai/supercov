@@ -54,6 +54,22 @@ pub struct RustFrontendRun {
     pub execution_ms: f64,
 }
 
+fn result_path(index: usize) -> String {
+    format!("results/{index:08}/mcdc.json")
+}
+
+/// The same records as `archive_entries`, transferred without cloning
+/// their hits, decisions and per-thread events.
+pub(crate) fn archived_results(
+    results: Vec<RawTestResult>,
+) -> crate::coverage_report::ParsedResults {
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(index, result)| (result_path(index), vec![result]))
+        .collect()
+}
+
 impl RustFrontendRun {
     pub fn archive_entries(&self) -> Vec<EvidenceArchiveEntry> {
         let model = PersistedCoverageModel::from_declaration(
@@ -80,7 +96,7 @@ impl RustFrontendRun {
         ];
         for (index, result) in self.request.raw_results.iter().enumerate() {
             entries.push(EvidenceArchiveEntry {
-                path: format!("results/{index:08}/mcdc.json"),
+                path: result_path(index),
                 contents: serde_json::to_vec(result).expect("plain data serializes"),
             });
         }
@@ -5487,16 +5503,22 @@ mod tests {
         );
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
         let archive = root.join("evidence.raw.gz");
-        write_archive(run.archive_entries(), &archive).unwrap();
-        let report = analyze_coverage_archive(&ArchiveReportRequest {
+        let entries = crate::evidence_archive::canonicalize_entries(run.archive_entries()).unwrap();
+        write_archive(entries.clone(), &archive).unwrap();
+        let request = ArchiveReportRequest {
             archive_path: archive,
             run_id: "rust-fixture".into(),
             generated_at: "2026-08-26T00:00:00.000Z".into(),
             integrity: None,
             test_exit_code: ExitCodeInput::Present(Some(0)),
             test_filter: None,
-        })
-        .unwrap();
+        };
+        let report = analyze_coverage_archive(&request).unwrap();
+        let parsed = super::archived_results(run.request.raw_results);
+        let direct =
+            crate::coverage_report::analyze_coverage_entries(&request, &entries, Some(parsed))
+                .unwrap();
+        assert_eq!(direct, report);
         assert_eq!(report.view.tests.len(), 16);
         assert!(report.view.summary.lines.covered > 0);
         assert!(report.view.summary.decisions > 0);
