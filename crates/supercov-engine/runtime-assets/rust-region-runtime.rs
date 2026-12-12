@@ -255,7 +255,10 @@ mod __SUPERCOV_MODULE__ {
     #[cfg(any(unix, windows))]
     static SEEN: [AtomicU8; HITS] = [UNSEEN; HITS];
 
-    #[inline(always)]
+    // A debug build can share the probe body across call sites. Forcing
+    // it into each one also made rustc emit the same checks in every
+    // monomorphization of an instrumented generic function.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn hit(ordinal: u32) {
         let ordinal = ordinal as usize;
         if ordinal >= HITS {
@@ -276,7 +279,7 @@ mod __SUPERCOV_MODULE__ {
     #[cfg(any(unix, windows))]
     static PREDECESSORS: [AtomicU32; HITS] = [NO_PREDECESSOR; HITS];
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn hit_pair(first: u32, second: u32) {
         #[cfg(any(unix, windows))]
         if first != u32::MAX && (second as usize) < HITS &&
@@ -319,7 +322,7 @@ mod __SUPERCOV_MODULE__ {
     /// Control passed a statement that asserts, so every assertion in it
     /// held: a failing one panics instead. What this thread recorded before
     /// this point was in scope for that check.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn assertion(ordinal: u32) {
         let ordinal = ordinal as usize;
         if ordinal >= ASSERTIONS {
@@ -346,7 +349,7 @@ mod __SUPERCOV_MODULE__ {
     /// One arm of a match was selected. `ids` holds each arm's `not selected`
     /// and `selected` ordinals in source order, so every arm before `selected`
     /// was considered and passed over.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn arms(ids: &[u32], selected: usize) {
         let chosen = ids[2 * selected + 1] as usize;
         // A selected ordinal names one match arm by file and source span.
@@ -381,7 +384,7 @@ mod __SUPERCOV_MODULE__ {
 
     /// The left operand of `&&` or `||`: it short-circuits when it equals
     /// `short_circuits_when`, otherwise the right operand is about to run.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn logical(left: bool, short_circuits_when: bool, short_circuit: u32, evaluated: u32) -> bool {
         hit(if left == short_circuits_when { short_circuit } else { evaluated });
         left
@@ -416,13 +419,13 @@ mod __SUPERCOV_MODULE__ {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn for_loop<I: IntoIterator>(iterable: I, zero: u32, entered: u32) -> ForLoop<I::IntoIter> {
         ForLoop { inner: iterable.into_iter(), first: true, zero, entered }
     }
 
     /// A `while` body ran: clear the loop's flag on the first entry.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn entered(first: &mut bool, id: u32) {
         if *first {
             *first = false;
@@ -431,7 +434,7 @@ mod __SUPERCOV_MODULE__ {
     }
 
     /// A `while` loop is over: a flag still set means the body never ran.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn zero_iterations(first: bool, id: u32) {
         if first {
             hit(id);
@@ -540,7 +543,7 @@ mod __SUPERCOV_MODULE__ {
 
     /// A let chain got to condition `index` (0 marks the chain evaluated at
     /// all). Always true, so it sits in the chain as an operand.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn reached(frame: &mut DecisionFrame, index: usize) -> bool {
         if index < MAX_CONDITIONS {
             frame.reached |= 1u64 << index;
@@ -588,7 +591,7 @@ mod __SUPERCOV_MODULE__ {
     // Anything `!` turns into a bool: `assert!(was_seen)` compiles with a
     // `&bool` (tokio iterates `for was_seen in &seen`), since the macro only
     // negates its operand.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn condition<V: std::ops::Not<Output = bool>>(value: V, frame: &mut DecisionFrame, index: usize) -> bool {
         let value = !!value;
         if index < frame.conditions && index < MAX_CONDITIONS {
@@ -608,7 +611,7 @@ mod __SUPERCOV_MODULE__ {
     // For a decision that is its own condition the only observations
     // are ([false], false) and ([true], true). Look for the same bits
     // as decision() before building a frame in an unoptimized test.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn single_condition<V: std::ops::Not<Output = bool>>(value: V, id: u32) -> bool {
         let value = !!value;
         #[cfg(any(unix, windows))]
@@ -629,7 +632,7 @@ mod __SUPERCOV_MODULE__ {
         decision(value, &mut frame);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn decision(value: bool, frame: &mut DecisionFrame) -> bool {
         if frame.recordable {
             #[cfg(any(unix, windows))]
