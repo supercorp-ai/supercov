@@ -286,12 +286,20 @@ export default {
     const text = readFileSync(config, 'utf8');
     assert.ok(text.includes('maximumFileSizeToCacheInBytes: 2.3 * 1024 ** 2'), 'Excalidraw no longer limits its precache as expected');
     writeFileSync(config, text.replace('maximumFileSizeToCacheInBytes: 2.3 * 1024 ** 2', 'maximumFileSizeToCacheInBytes: 64 * 1024 ** 2'));
+    // The crop suite compares two aspect ratios with exact equality. A
+    // random scale can change the last bit, even for the same dimensions.
+    // Use the midpoint of its range for every variant and keep the assertion.
+    const crop = join(project, 'packages/element/tests/cropElement.test.tsx');
+    const source = readFileSync(crop, 'utf8');
+    const randomScale = 'const scale = 1 + Math.random() * 5;';
+    assert.equal(source.split(randomScale).length, 2, 'Expected one random crop scale');
+    writeFileSync(crop, source.replace(randomScale, 'const scale = 3.5;'));
     return {
       project,
       description: 'the Vite build once',
       outputs: ['excalidraw-app/build'],
       suites: [
-        { name: 'unit', command: ['npx', 'vitest', 'run'], mayFail: true },
+        { name: 'unit', command: ['npx', 'vitest', 'run'] },
         // A build runs no test: Supercov publishes no run of its own for it.
         { name: 'build', command: ['npx', '-y', 'yarn@1.22.22', '--cwd', 'excalidraw-app', 'build:app:docker'], build: true },
       ],
