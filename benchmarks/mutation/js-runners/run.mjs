@@ -82,7 +82,7 @@ const environment = { SUPERCOV_SOURCE_ROOTS: project.sources };
 // A project marked `values: false` is measured as a plain run: its mutants are
 // listed after it, and planned from reach alone.
 const measure = run("supercov-measure", [supercov, "--", ...project.test], { cwd: directory, env: { ...environment, ...(project.values === false ? {} : { SUPERCOV_MUTANTS: "1" }) } });
-const strong = run("supercov-strong", [supercov, "runs", "latest", "mutants", "test", "--json"], { cwd: directory, env: environment });
+const strong = run("supercov-strong", [supercov, "runs", "latest", "mutants", "test", "--shard", "1/8", "--json"], { cwd: directory, env: { ...environment, NODE_OPTIONS: "--cpu-prof --cpu-prof-interval=200 --cpu-prof-dir=" + process.env.RUNNER_TEMP + "/out/cpu" } });
 run("supercov-export", [supercov, "runs", "latest", "mutants", "--format", "jsonl", "--output", join(out, "supercov-mutants.jsonl")], { cwd: directory, env: environment });
 let pass = {};
 try {

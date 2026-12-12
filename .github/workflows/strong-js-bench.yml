@@ -75,7 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [ufo, pathe, cookie-es]
+        project: [ufo]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -93,17 +93,11 @@ jobs:
           prefix: apt-chromium-strong-bench-${{ runner.os }}-${{ runner.arch }}-
       - name: Measure and strong pass, old and new in turn
         run: |
-          for turn in old-1 new-1 new-2 old-2; do
+          mkdir -p "$RUNNER_TEMP/out/cpu"
+          for turn in new-1; do
             node benchmarks/mutation/js-runners/run.mjs --project ${{ matrix.project }} \
               --supercov "bin/supercov-${turn%-*}/supercov" --out "$RUNNER_TEMP/out/$turn" --work "$RUNNER_TEMP/work" --skip-stryker 1
           done
-      - name: Where a browser job's time goes
-        if: matrix.project == 'mini-throttle'
-        run: node benchmarks/mutation/js-runners/diag-browser.mjs "$RUNNER_TEMP/work/${{ matrix.project }}" 5 | tee "$RUNNER_TEMP/out/diag-browser.txt"
-      - name: Old against new
-        run: |
-          node benchmarks/mutation/js-runners/compare.mjs "$RUNNER_TEMP/out/old-1,$RUNNER_TEMP/out/old-2" "$RUNNER_TEMP/out/new-1,$RUNNER_TEMP/out/new-2" --markdown \
-            | tee -a "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
