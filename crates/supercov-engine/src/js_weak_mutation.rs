@@ -567,21 +567,22 @@ fn rust_valued(mutant: &CandidateMutant, records: &Records<'_>) -> (Status, Reas
             _ if matches!(operator, "==" | "!=") => Some((relation == "eq") == (operator == "==")),
             _ => relational_value(operator, relation),
         };
-        // Each evaluation's two values; `None` where the operands could not
-        // be ordered. (A comparison site that ran has an evaluation.)
-        let values = relations
+        // A set has no observation order. Cite the same actual differing
+        // relation on every read, even when several prove infection.
+        let mut unknown = false;
+        let differing = relations
             .iter()
-            .map(|relation| {
-                (
-                    relation,
-                    value(operator, relation).zip(value(replacement, relation)),
-                )
-            })
-            .collect::<Vec<_>>();
-        if let Some((relation, _)) = values
-            .iter()
-            .find(|(_, values)| values.is_some_and(|(original, mutated)| original != mutated))
-        {
+            .filter(
+                |relation| match value(operator, relation).zip(value(replacement, relation)) {
+                    Some((original, mutated)) => original != mutated,
+                    None => {
+                        unknown = true;
+                        false
+                    }
+                },
+            )
+            .min();
+        if let Some(relation) = differing {
             return verdict_of(
                 INFECTED,
                 "comparison-differs",
@@ -590,7 +591,7 @@ fn rust_valued(mutant: &CandidateMutant, records: &Records<'_>) -> (Status, Reas
                 ),
             );
         }
-        if values.iter().any(|(_, values)| values.is_none()) {
+        if unknown {
             return verdict_of(
                 Status::Unknown,
                 "non-primitive-operands",

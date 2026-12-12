@@ -122,12 +122,29 @@ pub fn find_witnesses_for_conditions(
             });
         }
     }
+    // Up to four vectors give at most six pairs. Check them directly in
+    // witness order instead of allocating masks for each condition.
+    if vectors.len() <= 4 {
+        return Ok((0..width)
+            .map(|target| {
+                vectors.iter().enumerate().find_map(|(first, left)| {
+                    vectors[first + 1..]
+                        .iter()
+                        .position(|right| is_independence_pair(left, right, target))
+                        .map(|offset| WitnessIndexes {
+                            first,
+                            second: first + 1 + offset,
+                        })
+                })
+            })
+            .collect());
+    }
     let mut outcomes = [Bits::empty(vectors.len()), Bits::empty(vectors.len())];
     let mut false_values = (0..width)
         .map(|_| Bits::empty(vectors.len()))
         .collect::<Vec<_>>();
     let mut true_values = false_values.clone();
-    for (index, vector) in vectors.iter().enumerate() {
+    vectors.iter().enumerate().for_each(|(index, vector)| {
         outcomes[usize::from(vector.outcome)].insert(index);
         vector
             .values
@@ -138,14 +155,12 @@ pub fn find_witnesses_for_conditions(
                 Some(true) => true_values[condition].insert(index),
                 None => {}
             });
-    }
+    });
 
     let witnesses = (0..width)
         .map(|target| {
-            for (left_index, left) in vectors.iter().enumerate() {
-                let Some(left_target) = left.values[target] else {
-                    continue;
-                };
+            vectors.iter().enumerate().find_map(|(left_index, left)| {
+                let left_target = left.values[target]?;
                 let mut candidates = outcomes[usize::from(!left.outcome)].clone();
                 candidates.and_assign(if left_target {
                     &false_values[target]
@@ -162,14 +177,11 @@ pub fn find_witnesses_for_conditions(
                         Some(true) => candidates.and_not_assign(&false_values[condition]),
                         None => {}
                     });
-                if let Some(second) = candidates.first() {
-                    return Some(WitnessIndexes {
-                        first: left_index,
-                        second,
-                    });
-                }
-            }
-            None
+                candidates.first().map(|second| WitnessIndexes {
+                    first: left_index,
+                    second,
+                })
+            })
         })
         .collect();
     Ok(witnesses)

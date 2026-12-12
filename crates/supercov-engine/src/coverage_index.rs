@@ -742,7 +742,10 @@ fn check_view(view: &CoverageView) -> Result<(), CoverageIndexError> {
 
 const CHECKED: &str = "a view is checked before any record is written";
 
-fn file_gaps(view: &CoverageView, selected: Option<&Selected>) -> Vec<(String, MutableFileGap)> {
+fn file_gaps(
+    view: &CoverageView,
+    selected: Option<&Selected>,
+) -> (Vec<(String, MutableFileGap)>, Vec<usize>) {
     let mut files = BTreeMap::<String, MutableFileGap>::new();
     for line in &view.lines {
         let gap = gap_for(&mut files, &line.file);
@@ -783,28 +786,28 @@ fn file_gaps(view: &CoverageView, selected: Option<&Selected>) -> Vec<(String, M
             }
         }
     }
+    // Both kinds of gap records use the same selected witnesses. Keep the
+    // missing count in decision order until the records are written.
+    let mut missing = Vec::with_capacity(view.decisions.len());
     for decision in &view.decisions {
         let gap = gap_for(&mut files, &decision.meta.file);
         gap.totals[4] += decision.meta.conditions.len();
-        let selected_vectors = decision
+        let vectors = decision
             .vector_observations
             .iter()
             .filter(|observation| includes_selected(&observation.tests, selected, true))
             .map(|observation| observation.vector.clone())
             .collect::<Vec<_>>();
         let witnesses =
-            find_witnesses_for_conditions(&selected_vectors, decision.meta.conditions.len())
-                .expect(CHECKED);
-        // A decision has conditions, each with its witness or none.
-        witnesses
-            .into_iter()
+            find_witnesses_for_conditions(&vectors, decision.meta.conditions.len()).expect(CHECKED);
+        let count = witnesses
+            .iter()
             .enumerate()
-            .for_each(|(index, witness)| {
-                if witness.is_none() {
-                    gap.missing_mcdc_conditions += 1;
-                    classify(gap, 4, selected, decision.conditions[index].covered);
-                }
-            });
+            .filter(|(_, witness)| witness.is_none())
+            .inspect(|(index, _)| classify(gap, 4, selected, decision.conditions[*index].covered))
+            .count();
+        gap.missing_mcdc_conditions += count;
+        missing.push(count);
     }
     for limitation in &view.limitations {
         let (file, kind) = limitation_kind(limitation);
@@ -817,7 +820,7 @@ fn file_gaps(view: &CoverageView, selected: Option<&Selected>) -> Vec<(String, M
             _ => 8,
         };
     }
-    files.into_iter().collect()
+    (files.into_iter().collect(), missing)
 }
 
 fn file_gap_record(
@@ -928,19 +931,11 @@ fn projections(view: &CoverageView) -> Vec<(Option<String>, Option<String>, Sele
 fn decision_gap_record(
     view_id: CoverageViewId,
     decision: &crate::coverage_report::DecisionResult,
-    selected: Option<&Selected>,
+    missing: usize,
     kind: Option<&str>,
     runner: Option<&str>,
     strings: &mut StringTable,
 ) -> [u8; DECISION_GAP_RECORD_SIZE] {
-    let vectors = decision
-        .vector_observations
-        .iter()
-        .filter(|observation| includes_selected(&observation.tests, selected, true))
-        .map(|observation| observation.vector.clone())
-        .collect::<Vec<_>>();
-    let witnesses =
-        find_witnesses_for_conditions(&vectors, decision.meta.conditions.len()).expect(CHECKED);
     let mut record = [0_u8; DECISION_GAP_RECORD_SIZE];
     record[0] = view_id as u8;
     put_u32(
@@ -971,11 +966,7 @@ fn decision_gap_record(
     put_u64(&mut record, 32, usize_u64(decision.meta.line));
     put_u64(&mut record, 40, usize_u64(decision.meta.column));
     put_u64(&mut record, 48, usize_u64(decision.meta.conditions.len()));
-    put_u64(
-        &mut record,
-        56,
-        usize_u64(witnesses.iter().filter(|witness| witness.is_none()).count()),
-    );
+    put_u64(&mut record, 56, usize_u64(missing));
     record
 }
 
@@ -1101,10 +1092,12 @@ struct Projected {
     /// covers.
     summary: Option<CoverageSummary>,
     gaps: Vec<(String, MutableFileGap)>,
+    missing: Vec<usize>,
 }
 
 impl Projected {
     fn of(view: &CoverageView, selected: Option<&Selected>, summarized: bool) -> Self {
+        let (gaps, missing) = file_gaps(view, selected);
         Self {
             summary: summarized.then(|| {
                 selected.map_or_else(
@@ -1115,7 +1108,8 @@ impl Projected {
                     },
                 )
             }),
-            gaps: file_gaps(view, selected),
+            gaps,
+            missing,
         }
     }
 }
@@ -2725,11 +2719,11 @@ where
             },
             &mut strings,
         ));
-        for decision in &view.decisions {
+        for (decision, &missing) in view.decisions.iter().zip(&whole.missing) {
             decision_gaps.extend_from_slice(&decision_gap_record(
                 id,
                 decision,
-                None,
+                missing,
                 None,
                 None,
                 &mut strings,
@@ -2748,11 +2742,11 @@ where
                 &mut strings,
                 &mut relations,
             ));
-            for decision in &view.decisions {
+            for (decision, &missing) in view.decisions.iter().zip(&projected.missing) {
                 decision_gaps.extend_from_slice(&decision_gap_record(
                     id,
                     decision,
-                    Some(selected),
+                    missing,
                     kind.as_deref(),
                     runner.as_deref(),
                     &mut strings,
@@ -5521,7 +5515,7 @@ mod tests {
         }
         let selected = Selected::default();
         for filter in [None, Some(&selected)] {
-            let gaps = file_gaps(&report.view, filter);
+            let (gaps, _) = file_gaps(&report.view, filter);
             let (_, gap) = &gaps[0];
             assert_eq!(gap.uncovered_lines, 0);
             assert_eq!(gap.uncovered_statements, 0);
@@ -5532,7 +5526,7 @@ mod tests {
         // Actual missed obligations must still appear.
         report.view.lines[0].measured = true;
         report.view.points[0].measured = true;
-        let gaps = file_gaps(&report.view, None);
+        let (gaps, _) = file_gaps(&report.view, None);
         assert_eq!(gaps[0].1.uncovered_lines, 1);
         assert_eq!(gaps[0].1.uncovered_statements, 1);
     }

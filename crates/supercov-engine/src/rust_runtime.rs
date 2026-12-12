@@ -203,31 +203,46 @@ pub fn parse_rust_region(
     const HEADER: usize = 128;
     const PAGE: usize = 4096;
     const ENTRY: usize = 32;
-    let u64_at = |offset: usize| -> Option<u64> {
-        bytes
-            .get(offset..offset + 8)
-            .map(|word| u64::from_le_bytes(word.try_into().unwrap_or([0; 8])))
+    // marked_slots yields only complete slots, including on a truncated page.
+    let u64_at = |offset: usize| {
+        u64::from_le_bytes(
+            bytes[offset..offset + 8]
+                .try_into()
+                .expect("eight bytes of a slot"),
+        )
     };
     let RegionHeader {
         entries_per_decision,
         body_at,
     } = region_header(bytes, token, layout)?;
-    let touched = |offset: usize| -> bool {
-        let page = (offset - body_at) / PAGE;
-        bytes
-            .get(HEADER + page / 8)
-            .is_some_and(|byte| byte & (1 << (page % 8)) != 0)
+    // Visit only slots that start on marked pages. Tables can start partway
+    // through a page, and a decision can span two pages. Round both bounds
+    // up so its first byte alone determines which page owns it.
+    let marked_slots = |start: usize, stride: usize, count: usize| {
+        let slots = count.min(bytes.len().saturating_sub(start) / stride);
+        let first = start - body_at;
+        let end = first + slots * stride;
+        (first / PAGE..end.div_ceil(PAGE))
+            .filter(move |page| {
+                bytes
+                    .get(HEADER + page / 8)
+                    .is_some_and(|byte| byte & (1 << (page % 8)) != 0)
+            })
+            .flat_map(move |page| {
+                let offset = page * PAGE;
+                let low = offset.saturating_sub(first).div_ceil(stride);
+                let high = (offset + PAGE - first).div_ceil(stride);
+                low..high.min(slots)
+            })
     };
     let slot = |offset: usize| -> Option<(u64, u64)> {
-        if !touched(offset) {
-            return None;
-        }
-        let value = u64_at(offset)?;
+        let value = u64_at(offset);
         (value != 0).then_some((value >> 32, value & 0xffff_ffff))
     };
     let mut records = Vec::<(u64, RustProbeEntry)>::new();
     let hits_at = body_at;
-    for (ordinal, id) in layout.hits.iter().enumerate() {
+    for ordinal in marked_slots(hits_at, 8, layout.hits.len()) {
+        let id = &layout.hits[ordinal];
         if let Some((sequence, thread)) = slot(hits_at + ordinal * 8) {
             records.push((
                 sequence,
@@ -239,7 +254,8 @@ pub fn parse_rust_region(
         }
     }
     let assertions_at = hits_at + layout.hits.len() * 8;
-    for (ordinal, id) in layout.assertions.iter().enumerate() {
+    for ordinal in marked_slots(assertions_at, 8, layout.assertions.len()) {
+        let id = &layout.assertions[ordinal];
         if let Some((sequence, thread)) = slot(assertions_at + ordinal * 8) {
             records.push((
                 sequence,
@@ -263,38 +279,34 @@ pub fn parse_rust_region(
     // A slot past the end of the file holds nothing, so only the slots the
     // file has are read: a damaged header naming billions of entries per
     // decision reads as what is there instead of looping through them.
-    let slots = bytes.len().saturating_sub(decisions_at) / ENTRY;
-    for (ordinal, id) in layout.decisions.iter().enumerate() {
-        let first_slot = ordinal.saturating_mul(entries_per_decision);
-        if first_slot >= slots {
-            break;
+    let slots = layout.decisions.len().saturating_mul(entries_per_decision);
+    for entry in marked_slots(decisions_at, ENTRY, slots) {
+        let at = decisions_at + entry * ENTRY;
+        if bytes[at] != 2 {
+            continue;
         }
-        for entry in 0..entries_per_decision.min(slots - first_slot) {
-            let at = decisions_at + (first_slot + entry) * ENTRY;
-            if !touched(at) || bytes.get(at) != Some(&2) {
-                continue;
-            }
-            let outcome = bytes.get(at + 1).copied().unwrap_or(0) == 2;
-            let width = bytes.get(at + 2).copied().unwrap_or(0) as usize;
-            let values = bytes
-                .get(at + 16..at + 32)
-                .map(|word| u128::from_le_bytes(word.try_into().unwrap_or([0; 16])))
-                .unwrap_or(0);
-            let Some(first) = u64_at(at + 8).filter(|value| *value != 0) else {
-                continue;
-            };
-            records.push((
-                first >> 32,
-                RustProbeEntry {
-                    thread: first & 0xffff_ffff,
-                    observation: RustProbeObservation::Decision {
-                        id: id.clone(),
-                        values: vector(values, width),
-                        outcome,
-                    },
+        let id = &layout.decisions[entry / entries_per_decision];
+        let outcome = bytes.get(at + 1).copied().unwrap_or(0) == 2;
+        let width = bytes.get(at + 2).copied().unwrap_or(0) as usize;
+        let values = bytes
+            .get(at + 16..at + 32)
+            .map(|word| u128::from_le_bytes(word.try_into().unwrap_or([0; 16])))
+            .unwrap_or(0);
+        let first = u64_at(at + 8);
+        if first == 0 {
+            continue;
+        }
+        records.push((
+            first >> 32,
+            RustProbeEntry {
+                thread: first & 0xffff_ffff,
+                observation: RustProbeObservation::Decision {
+                    id: id.clone(),
+                    values: vector(values, width),
+                    outcome,
                 },
-            ));
-        }
+            },
+        ));
     }
     // Overflow: `D <sequence> <thread> <ordinal> <values> <outcome>`.
     for (index, line) in overflow
@@ -1584,6 +1596,31 @@ fn main() {
         bytes[56..56 + TOKEN.len()].copy_from_slice(TOKEN.as_bytes());
         bytes[72..76].copy_from_slice(&(probes.cfgs.len() as u32).to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn sparse_region_skips_whole_pages_between_recorded_slots() {
+        let probes = layout(&["p"; 1600], &["first", "last"]);
+        let mut bytes = empty_region(&probes);
+        bytes.resize(4096 * 5, 0);
+        bytes[28..32].copy_from_slice(&8u32.to_le_bytes());
+        bytes[32..36].copy_from_slice(&4096u32.to_le_bytes());
+        bytes[128] = 0b1001;
+        for ordinal in [0, 511, 512, 1535, 1536, 1599] {
+            let at = 4096 + ordinal * 8;
+            bytes[at..at + 8].copy_from_slice(&(ordinal as u64 + 1).to_le_bytes());
+        }
+        let at = 4096 + 1600 * 8 + 15 * 32;
+        bytes[at] = 2;
+        bytes[at + 8] = 42;
+        let entries = parse_rust_region(&bytes, None, TOKEN, &probes).unwrap();
+        assert_eq!(
+            entries.iter().map(|entry| entry.thread).collect::<Vec<_>>(),
+            [1, 512, 1537, 1600, 42]
+        );
+        assert!(
+            matches!(&entries[4].observation, RustProbeObservation::Decision { id, .. } if id == "last")
+        );
     }
 
     #[test]
