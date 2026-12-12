@@ -1399,6 +1399,11 @@ fn main() {
 "#;
         let transformed =
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
+        assert!(
+            transformed.code.contains("::single_condition("),
+            "{}",
+            transformed.code
+        );
         let runtime = region_runtime(&transformed.probes);
         let directory = temporary_directory("dedup");
         let input = directory.join("main.rs");
