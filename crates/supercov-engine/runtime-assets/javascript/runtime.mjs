@@ -469,6 +469,10 @@ function resolveProbeV2Epoch() {
 // checked `fast` first. What sets the epoch while not fast restores it before
 // instrumented code runs, or does not set it.
 function withProbeV2Context(context, callback) {
+  // A request can schedule its continuation before the first instrumented
+  // module registers. A hook enabled at registration can miss that pending
+  // promise, leaving its probes on the caller's epoch when it resumes.
+  installProbeV2AsyncHook();
   if (!state.probeV2Clock.fast)
     return callback();
   const previous = state.probeV2Clock.e;
@@ -1941,6 +1945,8 @@ function enterCoverageCarrier(carrier) {
   if (!serverPhaseStorage)
     return () => {
     };
+  // An in-place assertion can start async work before registration too.
+  installProbeV2AsyncHook();
   const previousStore = serverPhaseStorage.getStore();
   const previousEpoch = state.probeV2Clock.e;
   const fast = state.probeV2Clock.fast;
