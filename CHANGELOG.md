@@ -1,5 +1,24 @@
 # Changelog
 
+## 5.1.0
+
+**Added**
+
+- Mutation workers can share one cost-balanced plan with `--plan-shards` and `--shard-plan`. After a partial merge, the plan lists the pending mutants on each shard and the command to finish them.
+- `supercov runs pack` packages a stored run for a merge worker or a reviewer. Both profiles keep the evidence and saved mutation results.
+
+**Changed**
+
+- Merging mutation shards that share one baseline now reads its test names once. On 12 KotlinPoet shards the median merge took 1.54 seconds, down from 2.38 seconds.
+- The GitHub Action sends smaller run archives to the merge job by leaving out rebuildable query indexes.
+
+**Fixed**
+
+- When AVA ends a test file at its own inactivity limit, Supercov now checks it again with a control and reports a repeated timeout instead of counting the unfinished file as a kill.
+- `backgroundServerRecords` now counts records received before attribution. Two processes reporting the same hit in the same millisecond no longer change that total.
+- A JVM mutant that fills the heap before the timer fires now counts as a `timeout` after the test passes again without it. The mutation score stays the same whichever limit it hits first.
+- Vitest and `node:test` line coverage now attributes work done before an assertion to its test, even when the assertion starts in the same millisecond.
+
 ## 5.0.3
 
 **Added**

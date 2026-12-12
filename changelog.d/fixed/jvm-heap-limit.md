@@ -1,1 +1,0 @@
-- A JVM mutant that fills the heap before the timer fires now counts as a `timeout` after the test passes again without it. The mutation score stays the same whichever limit it hits first.
