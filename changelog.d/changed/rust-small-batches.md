@@ -1,0 +1,1 @@
+- Small Rust packages can spread documentation tests across workers even when most examples share one file.

@@ -30,7 +30,7 @@
 //! Earlier editions, and cases rustdoc cannot merge, compile to one binary per
 //! doctest, and rustdoc names none of them for the runtool. A list pass
 //! learns the names. Each serial batch identifies the active test by
-//! libtest's output. Large full listings can share the work across
+//! libtest's output. Full listings can share the work across
 //! workers, with the selection checked before and after each run. A
 //! standalone case outside a batch gets its name in the environment.
 //!
@@ -658,7 +658,7 @@ fn file_batches(
 
 type DoctestPlan = (Vec<String>, Vec<String>);
 
-/// A rustdoc invocation reads the crate, even for one test. For a large
+/// A rustdoc invocation reads the crate, even for one test. For an
 /// unfiltered run, spread the listing across workers by the last digit of
 /// the line number. Each worker needs at most nine skips. Skips match
 /// anywhere in a name, so verify their actual selections before launch.
@@ -667,7 +667,9 @@ fn package_batches(
     passthrough: &[String],
     workers: usize,
 ) -> Option<Vec<DoctestPlan>> {
-    let parts = workers.min(names.len() / 8).min(10);
+    // Keep at least two cases per batch. With four doctests across
+    // files of three and one, two batches can finish in two rounds.
+    let parts = workers.min(names.len() / 2).min(10);
     if parts < 2 {
         return None;
     }
@@ -1728,6 +1730,22 @@ pub fn rustdoc_wrapper_root(arguments: &[String]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_packages_pair_cases_even_when_most_share_a_file() {
+        let cases = [
+            "lib.rs - a (line 19)",
+            "lib.rs - b (line 442)",
+            "lib.rs - c (line 385)",
+            "parse.rs - d (line 11)",
+        ]
+        .map(str::to_owned);
+        let plans = package_batches(&cases, &[], 4).unwrap();
+        assert_eq!(plans.len(), 2);
+        assert!(plans.iter().all(|(batch, _)| batch.len() == 2));
+        assert!(package_batches(&cases, &[], 1).is_none());
+        assert!(package_batches(&cases[..3], &[], 4).is_none());
+    }
 
     #[test]
     fn splits_only_when_the_skips_select_every_name_once() {
