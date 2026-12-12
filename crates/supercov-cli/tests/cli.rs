@@ -8689,17 +8689,22 @@ fn the_mutation_gate_fails_on_an_error_before_the_budget_runs_out() {
     project.write("test/slow.test.js",
         "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { triple } from '../src/slow.js';\ntest('slow', async () => { if (process.env.SUPERCOV_ACTIVE_MUTANT?.includes('src/slow.js')) await new Promise((done) => setTimeout(done, 60_000)); assert.equal(triple(3), 9); });\n");
     project.supercov(&["--", "node", "--test"]).succeeds();
-    let pass = project.supercov(&[
-        "runs",
-        "latest",
-        "mutants",
-        "test",
-        "--budget",
-        "8",
-        "--fail-on",
-        "error",
-        "--json",
-    ]);
+    // Two slow mutants can occupy two workers until the budget expires.
+    // Leave room for the failing controls even when the slow file goes first.
+    let pass = project.supercov_with(
+        &[
+            "runs",
+            "latest",
+            "mutants",
+            "test",
+            "--budget",
+            "8",
+            "--fail-on",
+            "error",
+            "--json",
+        ],
+        &[("SUPERCOV_STRONG_WORKERS", "4")],
+    );
     let said = pass.stderr();
     let reply = pass.json();
     assert_eq!(pass.code(), 1, "{reply}\n{said}");

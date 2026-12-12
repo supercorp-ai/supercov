@@ -654,7 +654,8 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     // Only the bare command the driver itself runs under. A custom loader,
     // a test runner flag or a wrapper can also affect the parent process.
     const nodeArgs = nodeTestFile && nodeTestWords(command, nodeTestFile, root);
-    const nodeResident = residentAllowed && nodeArgs?.length === 3 && nodeArgs[0] === "node" &&
+    // Jobs that can rebuild WebAssembly must keep the build serialization below.
+    const nodeResident = residentAllowed && !environment.SUPERCOV_WASM_STRONG && nodeArgs?.length === 3 && nodeArgs[0] === "node" &&
         !process.execArgv.length && !environment.NODE_TEST_CONTEXT && !environment.NODE_V8_COVERAGE &&
         (!environment.NODE_OPTIONS || environment.NODE_OPTIONS.startsWith("--enable-source-maps --import=" + new URL("./register.mjs", import.meta.url).href + " --require="));
     const nodeHosts = residentHosts({ script: "strongNodeHost.mjs", root, environment, log: join(work, "node-test-hosts.log"), asCommand: true });
