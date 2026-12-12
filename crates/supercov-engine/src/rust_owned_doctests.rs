@@ -680,34 +680,39 @@ fn package_batches(
         .collect::<Vec<_>>();
     digits.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     let mut sizes = vec![0; parts];
-    let mut filters = vec![Vec::new(); parts];
-    for (skip, count) in digits {
-        let least = (0..parts)
-            .min_by_key(|&index| sizes[index])
-            .expect("two or more workers");
-        sizes[least] += count;
-        for (index, skips) in filters.iter_mut().enumerate() {
-            if index != least {
-                skips.push(skip.clone());
-            }
-        }
-    }
-    let mut plans = Vec::new();
-    for skips in filters {
-        let selected = names
-            .iter()
-            .filter(|name| !skips.iter().any(|skip| name.contains(skip)))
-            .cloned()
-            .collect::<Vec<_>>();
-        if selected.len() < 2 {
-            return None;
-        }
-        let mut args = passthrough.to_vec();
-        args.extend(["--test-threads".to_owned(), "1".to_owned()]);
-        for skip in skips {
-            args.extend(["--skip".to_owned(), skip]);
-        }
-        plans.push((selected, args));
+    let assignments = digits
+        .into_iter()
+        .map(|(skip, count)| {
+            let least = (0..parts)
+                .min_by_key(|&index| sizes[index])
+                .expect("two or more workers");
+            sizes[least] += count;
+            (skip, least)
+        })
+        .collect::<Vec<_>>();
+    // Check precisely the arguments we'll pass to rustdoc, using the
+    // same selection as the user's filters.
+    let plans = (0..parts)
+        .map(|worker| {
+            let mut args = passthrough.to_vec();
+            args.extend(["--test-threads".to_owned(), "1".to_owned()]);
+            args.extend(
+                assignments
+                    .iter()
+                    .filter(|(_, owner)| *owner != worker)
+                    .flat_map(|(skip, _)| ["--skip".to_owned(), skip.clone()]),
+            );
+            let harness = parse_harness_arguments(&args);
+            let selected = names
+                .iter()
+                .filter(|name| harness.selects(name))
+                .cloned()
+                .collect::<Vec<_>>();
+            (selected, args)
+        })
+        .collect::<Vec<_>>();
+    if plans.iter().any(|(group, _)| group.len() < 2) {
+        return None;
     }
     let mut expected = names.iter().collect::<Vec<_>>();
     let mut actual = plans
