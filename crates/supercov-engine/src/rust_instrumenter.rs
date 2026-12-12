@@ -2678,6 +2678,20 @@ fn instrument_decision(
     let id = stable_id(file, "decision", range, kind);
     let mut condition_ranges = Vec::new();
     RustObligationCollector::atomic_condition_ranges(condition, &mut condition_ranges);
+    // When the condition is the entire expression its value and the
+    // decision's outcome coincide. Keep the existing wrappers when the
+    // ranges differ so nested probes keep their evaluation order.
+    if condition_ranges.as_slice() == [range] {
+        push_wrapper(
+            insertions,
+            range,
+            range,
+            0,
+            format!("({{ {runtime_path}::single_condition(("),
+            format!("), {}) }})", decision_ordinal(&id)),
+        );
+        return true;
+    }
     push_wrapper(
         insertions,
         range,
@@ -3897,6 +3911,7 @@ mod __supercov_runtime_v1 {
     }
     impl<T> TryProbe for T {}
     pub fn condition<V: std::ops::Not<Output = bool>>(value: V, _: &mut DecisionFrame, _: usize) -> bool { !!value }
+    pub fn single_condition<V: std::ops::Not<Output = bool>>(value: V, _: u32) -> bool { !!value }
     pub fn decision(value: bool, _: &mut DecisionFrame) -> bool { value }
     pub fn reached(_: &mut DecisionFrame, _: usize) -> bool { true }
     pub fn decision_chain(_: &mut DecisionFrame, _: bool, _: &[(usize, u32, u32)]) {}
@@ -4727,20 +4742,20 @@ fn main() {
         assert!(
             transformed
                 .code
-                .contains(", if ({ let mut __supercov_decision_")
+                .contains(", if ({ crate::__supercov_runtime_v1::single_condition(")
         );
         // `vec![x; n]`: the element takes probes as an array element would.
         assert!(
             transformed
                 .code
-                .contains("vec![if ({ let mut __supercov_decision_")
+                .contains("vec![if ({ crate::__supercov_runtime_v1::single_condition(")
         );
         // A standalone `matches!` is a decision; one that is already an `if`
         // condition's atom is not doubled.
         assert!(
             transformed
                 .code
-                .contains("let small = ({ let mut __supercov_decision_")
+                .contains("let small = ({ crate::__supercov_runtime_v1::single_condition(")
         );
         assert_eq!(
             transformed
@@ -5182,7 +5197,7 @@ fn main() {
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
         // The runtime `if` in `scaled` is still instrumented -- declining a
         // const initialiser must not decline the whole file.
-        assert!(transformed.code.contains("::decision("));
+        assert!(transformed.code.contains("::single_condition("));
         let ids = transformed
             .manifest
             .limitations
@@ -5386,7 +5401,7 @@ fn main() {
             "probe injected into a GlobalAlloc impl:\n{allocator}"
         );
         // ...while `classify`, right next to it, is still measured.
-        assert!(transformed.code.contains("::decision("));
+        assert!(transformed.code.contains("::single_condition("));
         let ids = transformed
             .manifest
             .limitations

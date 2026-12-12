@@ -568,6 +568,30 @@ mod __SUPERCOV_MODULE__ {
     #[cfg(any(unix, windows))]
     static VECTORS: [AtomicU32; DECISIONS] = [NO_VECTORS; DECISIONS];
 
+    // For a decision that is its own condition the only observations
+    // are ([false], false) and ([true], true). Look for the same bits
+    // as decision() before building a frame in an unoptimized test.
+    #[inline(always)]
+    pub fn single_condition<V: std::ops::Not<Output = bool>>(value: V, id: u32) -> bool {
+        let value = !!value;
+        #[cfg(any(unix, windows))]
+        if (id as usize) < DECISIONS {
+            let bit = if value { 1 << 5 } else { 1 << 2 };
+            if VECTORS[id as usize].load(Ordering::Relaxed) & bit != 0 {
+                return value;
+            }
+        }
+        record_single_condition(value, id);
+        value
+    }
+
+    #[inline(never)]
+    fn record_single_condition(value: bool, id: u32) {
+        let mut frame = DecisionFrame::new(id, 1);
+        frame.values = if value { 2 } else { 1 };
+        decision(value, &mut frame);
+    }
+
     #[inline(always)]
     pub fn decision(value: bool, frame: &mut DecisionFrame) -> bool {
         if frame.recordable {

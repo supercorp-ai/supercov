@@ -1404,6 +1404,11 @@ fn main() {
             "{}",
             transformed.code
         );
+        assert!(
+            transformed.code.contains("::single_condition("),
+            "{}",
+            transformed.code
+        );
         let runtime = region_runtime(&transformed.probes);
         let directory = temporary_directory("dedup");
         let input = directory.join("main.rs");
