@@ -8,6 +8,8 @@ mod __SUPERCOV_MODULE__ {
     // (`#![no_implicit_prelude]`): std is brought in explicitly and every name
     // below is imported in full.
     extern crate std;
+    #[cfg(supercov_native_probes)]
+    extern crate supercov_native_probes as checks;
     use std::cmp::{Ord, PartialEq, PartialOrd};
     use std::convert::From;
     use std::iter::{IntoIterator, Iterator};
@@ -255,6 +257,13 @@ mod __SUPERCOV_MODULE__ {
     #[cfg(any(unix, windows))]
     static SEEN: [AtomicU8; HITS] = [UNSEEN; HITS];
 
+    #[cfg(supercov_native_probes)]
+    #[inline(always)]
+    pub fn hit(ordinal: u32) {
+        checks::first(&SEEN, ordinal, record_hit)
+    }
+
+    #[cfg(not(supercov_native_probes))]
     #[inline(always)]
     pub fn hit(ordinal: u32) {
         let ordinal = ordinal as usize;
@@ -276,6 +285,13 @@ mod __SUPERCOV_MODULE__ {
     #[cfg(any(unix, windows))]
     static PREDECESSORS: [AtomicU32; HITS] = [NO_PREDECESSOR; HITS];
 
+    #[cfg(supercov_native_probes)]
+    #[inline(always)]
+    pub fn hit_pair(first: u32, second: u32) {
+        checks::pair(&PREDECESSORS, first, second, record_pair)
+    }
+
+    #[cfg(not(supercov_native_probes))]
     #[inline(always)]
     pub fn hit_pair(first: u32, second: u32) {
         #[cfg(any(unix, windows))]
@@ -319,6 +335,13 @@ mod __SUPERCOV_MODULE__ {
     /// Control passed a statement that asserts, so every assertion in it
     /// held: a failing one panics instead. What this thread recorded before
     /// this point was in scope for that check.
+    #[cfg(supercov_native_probes)]
+    #[inline(always)]
+    pub fn assertion(ordinal: u32) {
+        checks::first(&ASSERTED, ordinal, record_assertion)
+    }
+
+    #[cfg(not(supercov_native_probes))]
     #[inline(always)]
     pub fn assertion(ordinal: u32) {
         let ordinal = ordinal as usize;
@@ -346,6 +369,13 @@ mod __SUPERCOV_MODULE__ {
     /// One arm of a match was selected. `ids` holds each arm's `not selected`
     /// and `selected` ordinals in source order, so every arm before `selected`
     /// was considered and passed over.
+    #[cfg(supercov_native_probes)]
+    #[inline(always)]
+    pub fn arms(ids: &[u32], selected: usize) {
+        checks::arms(&SEEN, ids, selected, record_arms)
+    }
+
+    #[cfg(not(supercov_native_probes))]
     #[inline(always)]
     pub fn arms(ids: &[u32], selected: usize) {
         let chosen = ids[2 * selected + 1] as usize;
@@ -608,6 +638,13 @@ mod __SUPERCOV_MODULE__ {
     // For a decision that is its own condition the only observations
     // are ([false], false) and ([true], true). Look for the same bits
     // as decision() before building a frame in an unoptimized test.
+    #[cfg(supercov_native_probes)]
+    #[inline(always)]
+    pub fn single_condition<V: std::ops::Not<Output = bool>>(value: V, id: u32) -> bool {
+        checks::single(&VECTORS, !!value, id, record_single_condition)
+    }
+
+    #[cfg(not(supercov_native_probes))]
     #[inline(always)]
     pub fn single_condition<V: std::ops::Not<Output = bool>>(value: V, id: u32) -> bool {
         let value = !!value;
@@ -716,6 +753,8 @@ mod __SUPERCOV_MODULE__ {
     // deduplicated in memory so a hot loop writes each once.
     mod overflow {
         extern crate std;
+    #[cfg(supercov_native_probes)]
+    extern crate supercov_native_probes as checks;
         use super::*;
 
         const SLOTS: usize = 1 << 11;
@@ -837,6 +876,8 @@ mod __SUPERCOV_MODULE__ {
     #[cfg(any(unix, windows))]
     mod channel {
         extern crate std;
+    #[cfg(supercov_native_probes)]
+    extern crate supercov_native_probes as checks;
         use super::*;
         use std::fs::OpenOptions;
         use std::sync::Mutex;
@@ -933,6 +974,8 @@ mod __SUPERCOV_MODULE__ {
         #[cfg(unix)]
         mod platform {
             extern crate std;
+    #[cfg(supercov_native_probes)]
+    extern crate supercov_native_probes as checks;
             use super::*;
             use std::os::fd::AsRawFd as _;
 
@@ -1003,6 +1046,8 @@ mod __SUPERCOV_MODULE__ {
         #[cfg(windows)]
         mod platform {
             extern crate std;
+    #[cfg(supercov_native_probes)]
+    extern crate supercov_native_probes as checks;
             use super::*;
             use std::os::windows::io::AsRawHandle as _;
 
@@ -1049,6 +1094,8 @@ mod __SUPERCOV_MODULE__ {
     #[cfg(not(any(unix, windows, target_os = "wasi")))]
     mod channel {
         extern crate std;
+    #[cfg(supercov_native_probes)]
+    extern crate supercov_native_probes as checks;
         use super::*;
 
         // Static memory, 8-aligned: a wasm host reads it through the exports
@@ -1086,6 +1133,8 @@ mod __SUPERCOV_MODULE__ {
     #[cfg(target_os = "wasi")]
     mod channel {
         extern crate std;
+    #[cfg(supercov_native_probes)]
+    extern crate supercov_native_probes as checks;
         use super::*;
 
         /// The test's evidence directory: the one Supercov named for this

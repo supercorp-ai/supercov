@@ -1421,7 +1421,28 @@ fn main() {
         let binary = directory.join("program");
         let evidence = directory.join("evidence");
         fs::write(&input, format!("{}\n{runtime}", transformed.code)).unwrap();
+        let library = directory.join("libsupercov_native_probes.rlib");
+        let support = Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "--crate-name",
+                "supercov_native_probes",
+                "--crate-type=rlib",
+                "-O",
+            ])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime-assets/rust-probe-library.rs"))
+            .arg("-o")
+            .arg(library)
+            .output()
+            .unwrap();
+        assert!(
+            support.status.success(),
+            "{}",
+            String::from_utf8_lossy(&support.stderr)
+        );
         let compile = Command::new("rustc")
+            .args(["--cfg", "supercov_native_probes", "-L"])
+            .arg(&directory)
             .arg("--edition=2024")
             .arg(&input)
             .arg("-o")
