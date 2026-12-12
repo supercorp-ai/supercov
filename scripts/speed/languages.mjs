@@ -195,6 +195,13 @@ for (let round = 0; round < rounds; round += 1) {
   for (const variant of order) measure(variant, round, 'warm');
 }
 
+// A separate trace after the paired samples, limited to program launches.
+// Keep the compiler arguments, with no environment or execution data.
+for (const [label, cwd, prefix] of [['plain',plainDir,''], ['new',dirs.new,binaries[0].path + ' -- ']]) {
+  const calls = join(output, 'logs', label + '-doc.trace');
+  shell(cwd, 'strace -f -qq -ttt -e trace=execve -s 180 -o ' + calls + ' ' + prefix + 'cargo test --doc', label+'-doc-diagnostic');
+}
+
 // Diagnostics, apart from the timed rounds: where the measured run's time goes.
 const diagnose = process.env.SPEED_DIAGNOSE === '1' ? binaries[binaries.length - 1] : undefined;
 if (diagnose) {
