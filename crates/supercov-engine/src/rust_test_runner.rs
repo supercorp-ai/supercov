@@ -2488,7 +2488,6 @@ pub fn run_prepared_rust_tests(
     fs::create_dir_all(&evidence_root)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
     let mut results = Vec::new();
-    let mut overall_exit = 0;
     let execution_started = Instant::now();
     if invocation.kind == RustCargoCommandKind::NextestRun {
         // nextest builds, schedules and retries on its own; this program is
@@ -2823,12 +2822,48 @@ pub fn run_prepared_rust_tests(
     // Each completed process has its own directory. Read them together,
     // consuming the results (including errors) in libtest order. Assign
     // attempt ids from the original tasks, even for an interrupted run.
-    let snapshot = snapshot_reader(project);
-    let observations = crate::threads::parallel_map(&outcomes, |outcome| {
-        let task = &outcome.task;
-        let attempt_id = format!("{run_id}:{:04}:{:08}", task.artifact_index, task.test_index);
-        let evidence = snapshot(&task.directory, &attempt_id);
-        (attempt_id, evidence)
+    // All libtest children have exited, including their Worker handoff.
+    // The next command only writes under doctests/. Let Cargo start it
+    // while we decode the finished directories. Keep the deadline and
+    // subprocess handling on this thread, and propagate errors in order.
+    let mut overall_exit = outcomes
+        .iter()
+        .rev()
+        .map(|outcome| outcome.output.status.code().unwrap_or(1))
+        .find(|&exit| exit != 0)
+        .unwrap_or(0);
+    let read = || {
+        let snapshot = snapshot_reader(project);
+        crate::threads::parallel_map(&outcomes, |outcome| {
+            let task = &outcome.task;
+            let attempt_id = format!("{run_id}:{:04}:{:08}", task.artifact_index, task.test_index);
+            let evidence = snapshot(&task.directory, &attempt_id);
+            (attempt_id, evidence)
+        })
+    };
+    let (observations, doctest_results) = std::thread::scope(|scope| {
+        let observations = scope.spawn(read);
+        // A nextest run has returned above: this is `cargo test`. Past the
+        // run's deadline its doctests are not started either.
+        let doctest_results =
+            if selection.run_doctests && !crate::child_signal_guard::deadline_passed() {
+                crate::rust_owned_doctests::run_doctests(
+                    project,
+                    &invocation,
+                    &selection,
+                    &evidence_root.join("doctests"),
+                    run_id,
+                    diagnostics,
+                    &mut overall_exit,
+                )
+            } else {
+                Ok(Vec::new())
+            };
+
+        (
+            observations.join().unwrap_or_else(crate::threads::rethrow),
+            doctest_results,
+        )
     });
     for (outcome, (attempt_id, evidence)) in outcomes.into_iter().zip(observations) {
         let ProcessTask {
@@ -2847,9 +2882,6 @@ pub fn run_prepared_rust_tests(
         let exit = output.status.code().unwrap_or(1);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let skipped = libtest_skipped(exit, &stdout);
-        if exit != 0 {
-            overall_exit = exit;
-        }
         let evidence = evidence?;
         results.push(RawTestResult {
             duration_ms: Some(duration_ms),
@@ -2895,22 +2927,7 @@ pub fn run_prepared_rust_tests(
             server: Vec::new(),
         });
     }
-    // A nextest run has returned above: this is `cargo test`. Past the
-    // run's deadline its doctests are not started either.
-    let doctest_results = if selection.run_doctests && !crate::child_signal_guard::deadline_passed()
-    {
-        crate::rust_owned_doctests::run_doctests(
-            project,
-            &invocation,
-            &selection,
-            &evidence_root.join("doctests"),
-            run_id,
-            diagnostics,
-            &mut overall_exit,
-        )?
-    } else {
-        Vec::new()
-    };
+    let doctest_results = doctest_results?;
     let project = &without_uncompiled_sources(project, diagnostics)?;
     // Only observed runners may be declared. A run with no tests at all keeps
     // the libtest declaration, as it always has.

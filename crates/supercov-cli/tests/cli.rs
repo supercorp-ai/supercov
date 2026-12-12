@@ -13205,20 +13205,32 @@ fn rust_results_across_worker_batches_keep_their_own_hits() {
             "#[test] fn case_{n:02}() {{ assert_eq!(pick({n}), {expected}); }}\n"
         ));
     }
+    let doc_line = source.lines().count() + 1;
+    source.push_str("/// ```\n/// assert_eq!(w::only_doc(), 42);\n/// ```\npub fn only_doc() -> u32 {\n    42\n}\n");
     project.write("src/lib.rs", &source);
     project.git(&["init", "-q"]);
-    project
-        .supercov(&["--", "cargo", "test", "--lib"])
-        .succeeds();
+    project.supercov(&["--", "cargo", "test"]).succeeds();
     let run = project.supercov(&["runs", "latest", "--json"]).json();
-    assert_eq!(run["data"]["tests"], 66, "{run}");
+    assert_eq!(run["data"]["tests"], 67, "{run}");
     let hit = project
         .supercov(&["runs", "latest", "line", "src/lib.rs:3"])
         .succeeds();
     assert!(
-        hit.contains("case_64") && !hit.contains("case_63") && !hit.contains("case_65"),
+        hit.contains("case_64")
+            && !hit.contains("case_63")
+            && !hit.contains("case_65")
+            && !hit.contains("only_doc"),
         "{hit}"
     );
+    let doc = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "line",
+            &format!("src/lib.rs:{}", doc_line + 4),
+        ])
+        .succeeds();
+    assert!(doc.contains("only_doc") && !doc.contains("case_"), "{doc}");
 }
 
 #[test]
