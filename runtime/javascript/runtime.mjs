@@ -2609,20 +2609,19 @@ function registerProbeV2(definition) {
     if (hitEpochs[index] !== clock.e)
       recordCoverageHitV2Apart(file, index);
   };
-  // What a decision's outcome calls: this file's end, by decision alone, with
-  // its vector and the outcome, which a false one leaves out (`end(3, 1)`,
-  // `end(3, 2, 1)`). It records what mcdcEndV2(file, ...) does, and makes the
-  // same check first, so the call stays as small as the probe.
+  // A single argument names both the decision and its lone condition's
+  // outcome. Its two possible vectors occupy slots 2 and 5 in the same
+  // epoch table used by the general recorder.
   const decisionEpochs = file.decisionEpochs;
-  file.end = (decisionIndex, encoded, outcome) => {
-    if (encoded === 0)
+  file.end = (index, encoded, outcome) => {
+    if (encoded !== void 0) {
+      mcdcEndV2(file, index, encoded, outcome);
       return;
-    if (clock.fast) {
-      const seen = decisionEpochs[decisionIndex];
-      if (seen !== void 0 && seen.size === void 0 && seen[encoded * 2 + (outcome ? 1 : 0)] === clock.e)
-        return;
     }
-    recordMcdcEndV2(file, decisionIndex, encoded, outcome);
+    const decision = index >>> 1;
+    const bit = index & 1;
+    if (!clock.fast || decisionEpochs[decision][bit ? 5 : 2] !== clock.e)
+      recordMcdcEndV2Apart(file, decision, bit + 1, bit);
   };
   if (isBrowser) {
     state.probeV2Clock.fast = true;
@@ -2727,6 +2726,8 @@ function mcdcEndV2(file, decisionIndex, encoded, value) {
   }
   return recordMcdcEndV2(file, decisionIndex, encoded, value);
 }
+// Keep recording out of the hot probe's inlining budget, as for hits.
+var recordMcdcEndV2Apart = typeof Proxy === "function" ? new Proxy(recordMcdcEndV2, {}) : recordMcdcEndV2;
 function recordMcdcEndV2(file, decisionIndex, encoded, value) {
   const id = probeDecisionName(file, decisionIndex);
   if (!id || !Number.isSafeInteger(encoded) || encoded < 0)

@@ -1869,6 +1869,38 @@ test("a test's spy on Map, Set or Array methods sees none of the runtime's calls
   assert.equal(decisions, 1);
 });
 
+test("a one-argument decision probe shares exact epochs with the general recorder", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  const file = runtime.registerProbeV2({ key: "single", points: 0, decisionWidths: [2, 1, 1] });
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+  for (const testId of ["one", "two"]) {
+    runtime.resetCoverage(testId);
+    for (const phaseId of ["first", "second", "first"]) {
+      runtime.withCoverageCarrier({ scope, phaseId }, () => {
+        file.end(2);
+        file.end(1, 1);
+        file.end(1, 2, 1);
+        file.end(3);
+        file.end(5);
+        file.end(5);
+        file.end(0, 7, false);
+        file.end(0, 0);
+      });
+    }
+    const snapshot = runtime.coverageSnapshot();
+    const expected = [
+      { id: "~dsingle.1", vectors: [{ values: [false], outcome: false }, { values: [true], outcome: true }] },
+      { id: "~dsingle.2", vectors: [{ values: [true], outcome: true }] },
+      { id: "~dsingle.0", vectors: [{ values: [false, true], outcome: false }] },
+    ];
+    assert.deepEqual(snapshot.decisions, expected);
+    assert.deepEqual(snapshot.events.map(({ id, vector, phaseId }) => ({ id, vector, phaseId })),
+      ["first", "second"].flatMap(phaseId => expected.flatMap(({ id, vectors }) =>
+        vectors.map(vector => ({ id, vector, phaseId })))));
+  }
+});
+
 // Events are kept as columns, not an object each. What a snapshot-kept run
 // writes (coverageSnapshotColumns) is what columnarEvents made of the
 // snapshot's events, byte for byte, and coverageSnapshot still gives every

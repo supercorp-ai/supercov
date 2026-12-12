@@ -1,0 +1,1 @@
+- JavaScript coverage uses a smaller probe for decisions where one condition determines the entire result.

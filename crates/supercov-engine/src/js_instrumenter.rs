@@ -11721,6 +11721,14 @@ struct AppliedDecision {
     forced: [Option<u64>; 2],
 }
 
+impl AppliedDecision {
+    /// A single condition whose value is the outcome has just two
+    /// observations. Number them together with the decision itself.
+    fn single_slot(&self, outcome: bool) -> Option<usize> {
+        (self.forced == [Some(1), Some(2)]).then_some(2 * self.index + usize::from(outcome))
+    }
+}
+
 /// What a decision's caller reads of its temporaries besides the vectors.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecisionReads {
@@ -12082,6 +12090,9 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
 
     /// `outcome`, as the code generator prints it.
     fn outcome_text(&self, applied: &AppliedDecision, outcome: bool) -> String {
+        if let Some(slot) = applied.single_slot(outcome) {
+            return format!("{}({})", self.probe_end_v2, crate::js_edits::number(slot));
+        }
         let vector = match applied.forced[usize::from(outcome)] {
             Some(vector) => crate::js_edits::number(vector as usize),
             None => self.encoded_text(applied),
@@ -12322,6 +12333,15 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         // Where the outcome says which conditions were evaluated and what
         // each was, the vector is that number: what the temporaries would sum
         // to at every evaluation that reaches this call.
+        if let Some(slot) = applied.single_slot(outcome) {
+            return self.ast.expression_call(
+                Span::default(),
+                self.identifier(&self.probe_end_v2),
+                NONE,
+                self.ast.vec1(Argument::from(self.number(slot as u64))),
+                false,
+            );
+        }
         let vector = match applied.forced[usize::from(outcome)] {
             Some(vector) => self.number(vector),
             None => self.encoded(applied),
@@ -18467,9 +18487,9 @@ export function shapes(n: number): unknown {
             "\t\t}\n\t\tt3 && END(1, t3 + +!!t4 + 3 * +!!t5);\n\t}",
             // A lone condition's value is the outcome: each branch records its
             // one vector, and the test is left as written.
-            "if (!list) {\n\t\tEND(2, 2, 1);",
-            "} else {\n\t\tEND(2, 1);",
-            "return list ? (void END(3, 2, 1), list[0]) : (void END(3, 1), undefined);",
+            "if (!list) {\n\t\tEND(5);",
+            "} else {\n\t\tEND(4);",
+            "return list ? (void END(7), list[0]) : (void END(6), undefined);",
         ] {
             assert!(shaped.contains(expected), "{expected}\n{shaped}");
         }
@@ -18498,18 +18518,18 @@ export function shapes(n: number): unknown {
             "src/guards.ts",
         );
         for expected in [
-            "if (item < 0) {\n\t\t\t\t\t\tEND(0, 2, 1);",
-            "continue;\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(0, 1);",
-            "if (item > 9) {\n\t\t\t\t\t\tEND(1, 2, 1);",
-            "break;\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(1, 1);",
+            "if (item < 0) {\n\t\t\t\t\t\tEND(1);",
+            "continue;\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(0);",
+            "if (item > 9) {\n\t\t\t\t\t\tEND(3);",
+            "break;\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(2);",
             // Its last statement is an `if`, which may run to its end.
-            "if (t0 = 1, item === 5) {\n\t\t\t\t\t\tEND(2, 2, 1), t0 = 0;",
-            "t0 && END(2, 1);",
-            "if (n) {\n\t\t\t\t\t\t\t\tEND(3, 2, 1);",
-            "return n;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\t1 && END(3, 1);",
-            "throw new Error(\"seven\");\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(4, 1);",
-            "done: if (t1 = 1, n > 3) {\n\t\t\tEND(5, 2, 1), t1 = 0;",
-            "\t\t}\n\t\tt1 && END(5, 1);",
+            "if (t0 = 1, item === 5) {\n\t\t\t\t\t\tEND(5), t0 = 0;",
+            "t0 && END(4);",
+            "if (n) {\n\t\t\t\t\t\t\t\tEND(7);",
+            "return n;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\t1 && END(6);",
+            "throw new Error(\"seven\");\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(8);",
+            "done: if (t1 = 1, n > 3) {\n\t\t\tEND(11), t1 = 0;",
+            "\t\t}\n\t\tt1 && END(10);",
         ] {
             assert!(shaped.contains(expected), "{expected}\n{shaped}");
         }
@@ -18536,14 +18556,14 @@ export function shapes(n: number): unknown {
             // The label stays on its loop, for `continue walk`.
             // A lone condition keeps only the frame, which says a test ran
             // whose outcome is not yet recorded.
-            "{\n\t\twalk: while (t0 = 1, i < limit) {\n\t\t\tEND(0, 2, 1), t0 = 0;",
-            "\t\t}\n\t\tt0 && END(0, 1);\n\t}",
+            "{\n\t\twalk: while (t0 = 1, i < limit) {\n\t\t\tEND(1), t0 = 0;",
+            "\t\t}\n\t\tt0 && END(0);\n\t}",
             // A `do … while` body runs before its test: the frame says whether
             // one came before this iteration, and starts cleared.
-            "{\n\t\tt1 = 0;\n\t\tdo {\n\t\t\tt1 && (END(2, 2, 1), t1 = 0);",
-            "} while (t1 = 1, i > 0);\n\t\tt1 && END(2, 1);\n\t}",
-            "for (let j = 0; t2 = 1, j < limit; j++) {\n\t\t\tEND(3, 2, 1), t2 = 0;",
-            "\t\t}\n\t\tt2 && END(3, 1);\n\t}",
+            "{\n\t\tt1 = 0;\n\t\tdo {\n\t\t\tt1 && (END(5), t1 = 0);",
+            "} while (t1 = 1, i > 0);\n\t\tt1 && END(4);\n\t}",
+            "for (let j = 0; t2 = 1, j < limit; j++) {\n\t\t\tEND(7), t2 = 0;",
+            "\t\t}\n\t\tt2 && END(6);\n\t}",
         ] {
             assert!(shaped.contains(expected), "{expected}\n{shaped}");
         }
@@ -18620,7 +18640,7 @@ export function shapes(n: number): unknown {
             "src/defaults.ts",
         );
         assert!(
-            shaped.contains("n > 5 ? (void END(0, 2, 1), \"high\") : (void END(0, 1), \"low\")"),
+            shaped.contains("n > 5 ? (void END(1), \"high\") : (void END(0), \"low\")"),
             "{shaped}"
         );
         assert!(!shaped.contains("=> {"), "{shaped}");
@@ -18642,7 +18662,7 @@ export function shapes(n: number): unknown {
         );
         for expected in [
             "static {\n\t\tlet t0;\n",
-            "if (t0 = 1, n > 1) {\n\t\t\t\tEND(0, 2, 1), t0 = 0;",
+            "if (t0 = 1, n > 1) {\n\t\t\t\tEND(1), t0 = 0;",
             // A parameter default has no body to declare in: the arrow holds
             // the whole conditional expression, so its branches still see
             // what the test narrowed.
