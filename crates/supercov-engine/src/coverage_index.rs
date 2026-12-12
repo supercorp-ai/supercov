@@ -1114,23 +1114,44 @@ impl Projected {
     }
 }
 
-/// [`Projected`] for each selection, in their order, and whether it is
-/// summarized.
-fn projected_all(view: &CoverageView, selections: &[(Option<&Selected>, bool)]) -> Vec<Projected> {
+/// A kind, runner and kind/runner pair can select the same tests. Compute
+/// the gaps and summary once per distinct set of test IDs. Keep the whole
+/// view (None) separate, and write every selector in its original order.
+fn projected_all(
+    view: &CoverageView,
+    selections: &[(Option<&Selected>, bool)],
+) -> Vec<std::rc::Rc<Projected>> {
+    let mut distinct: Vec<(Option<&Selected>, bool)> = Vec::new();
+    let mut order = Vec::with_capacity(selections.len());
+    for &(selected, summarized) in selections {
+        if let Some(index) = distinct.iter().position(|(ids, _)| *ids == selected) {
+            distinct[index].1 |= summarized;
+            order.push(index);
+        } else {
+            order.push(distinct.len());
+            distinct.push((selected, summarized));
+        }
+    }
     std::thread::scope(|scope| {
-        let workers = selections
-            .iter()
-            .map(|&(selected, summarized)| {
+        let workers = distinct
+            .into_iter()
+            .map(|(selected, summarized)| {
                 scope.spawn(move || Projected::of(view, selected, summarized))
             })
             .collect::<Vec<_>>();
-        workers
+        let results = workers
             .into_iter()
             .map(|worker| {
-                worker
-                    .join()
-                    .expect("a projection is worked out without a panic")
+                std::rc::Rc::new(
+                    worker
+                        .join()
+                        .expect("a projection is worked out without a panic"),
+                )
             })
+            .collect::<Vec<_>>();
+        order
+            .into_iter()
+            .map(|index| results[index].clone())
             .collect()
     })
 }
@@ -5644,6 +5665,28 @@ mod tests {
         }
         assert_eq!(shared_relations.values, text_relations.values);
         assert_eq!(shared_strings.strings, text_strings.strings);
+    }
+
+    #[test]
+    fn projections_share_only_identical_sets_of_tests() {
+        let report = report();
+        let first = Selected::from_iter(["a".to_owned(), "b".to_owned()]);
+        let same = Selected::from_iter(["b".to_owned(), "a".to_owned()]);
+        let other = Selected::from_iter(["a".to_owned(), "c".to_owned()]);
+        let projections = projected_all(
+            &report.view,
+            &[
+                (None, true),
+                (Some(&first), false),
+                (Some(&other), true),
+                (Some(&same), true),
+            ],
+        );
+        assert_eq!(projections.len(), 4);
+        assert!(std::rc::Rc::ptr_eq(&projections[1], &projections[3]));
+        assert!(projections[3].summary.is_some());
+        assert!(!std::rc::Rc::ptr_eq(&projections[0], &projections[1]));
+        assert!(!std::rc::Rc::ptr_eq(&projections[1], &projections[2]));
     }
 
     #[test]
