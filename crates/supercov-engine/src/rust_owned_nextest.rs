@@ -37,7 +37,8 @@ use crate::{
     },
     rust_test_runner::{
         CargoTestInvocation, RustTestRunnerError, capped_rustflags, instrumented_stack_environment,
-        io_error, nextest_list_invocation, nextest_version_arguments, relative_source, snapshot,
+        io_error, nextest_list_invocation, nextest_version_arguments, relative_source,
+        snapshot_reader,
     },
 };
 
@@ -263,6 +264,7 @@ pub(crate) fn run_nextest(
     let mut remote_workers = false;
     let mut started_workers = Vec::new();
     let mut results = Vec::with_capacity(records.len());
+    let snapshot = snapshot_reader(project);
     for record in records {
         let key = (record.binary_id.clone(), record.test_name.clone());
         if !selected.contains(&key) {
@@ -302,12 +304,7 @@ pub(crate) fn run_nextest(
                 .map_err(RustTestRunnerError::Io)?,
             );
         }
-        let evidence = snapshot(
-            &project.manifest,
-            &project.probes,
-            &record.evidence,
-            &attempt_id,
-        )?;
+        let evidence = snapshot(&record.evidence, &attempt_id)?;
         results.push(RawTestResult {
             duration_ms: Some(record.duration_ms),
             span: None,
