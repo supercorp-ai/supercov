@@ -1114,23 +1114,48 @@ impl Projected {
     }
 }
 
-/// [`Projected`] for each selection, in their order, and whether it is
-/// summarized.
-fn projected_all(view: &CoverageView, selections: &[(Option<&Selected>, bool)]) -> Vec<Projected> {
+/// A kind, runner and kind/runner pair can select the same tests. Compute
+/// the gaps and summary once per distinct set of test IDs. Keep the whole
+/// view (None) separate, and write every selector in its original order.
+fn projected_all<'a>(
+    view: &CoverageView,
+    selections: impl IntoIterator<Item = (&'a Selected, bool)>,
+) -> Vec<std::rc::Rc<Projected>> {
+    // Every report starts with the whole view, even without any filters.
+    let mut distinct: Vec<(Option<&Selected>, bool)> = vec![(None, true)];
+    let order = selections
+        .into_iter()
+        .map(|(selected, summarized)| {
+            if let Some(index) = distinct.iter().position(|(ids, _)| *ids == Some(selected)) {
+                distinct[index].1 |= summarized;
+                index
+            } else {
+                let index = distinct.len();
+                distinct.push((Some(selected), summarized));
+                index
+            }
+        })
+        .collect::<Vec<_>>();
     std::thread::scope(|scope| {
-        let workers = selections
-            .iter()
-            .map(|&(selected, summarized)| {
+        let workers = distinct
+            .into_iter()
+            .map(|(selected, summarized)| {
                 scope.spawn(move || Projected::of(view, selected, summarized))
             })
             .collect::<Vec<_>>();
-        workers
+        let results = workers
             .into_iter()
             .map(|worker| {
-                worker
-                    .join()
-                    .expect("a projection is worked out without a panic")
+                std::rc::Rc::new(
+                    worker
+                        .join()
+                        .expect("a projection is worked out without a panic"),
+                )
             })
+            .collect::<Vec<_>>();
+        std::iter::once(0)
+            .chain(order)
+            .map(|index| results[index].clone())
             .collect()
     })
 }
@@ -2291,14 +2316,10 @@ where
         let selections = projections(view);
         let mut projected = projected_all(
             view,
-            &std::iter::once((None, true))
-                .chain(
-                    selections
-                        .iter()
-                        .map(|(_, _, selected)| (Some(selected), true)),
-                )
-                .chain((!tested.is_empty()).then_some((Some(&tested), false)))
-                .collect::<Vec<_>>(),
+            selections
+                .iter()
+                .map(|(_, _, selected)| (selected, true))
+                .chain((!tested.is_empty()).then_some((&tested, false))),
         )
         .into_iter();
         let whole = projected.next().expect("the whole view is projected");
@@ -5644,6 +5665,26 @@ mod tests {
         }
         assert_eq!(shared_relations.values, text_relations.values);
         assert_eq!(shared_strings.strings, text_strings.strings);
+    }
+
+    #[test]
+    fn projections_share_only_identical_sets_of_tests() {
+        let report = report();
+        let first = Selected::from_iter(["a".to_owned(), "b".to_owned()]);
+        let same = Selected::from_iter(["b".to_owned(), "a".to_owned()]);
+        let other = Selected::from_iter(["a".to_owned(), "c".to_owned()]);
+        let projections = projected_all(
+            &report.view,
+            [(&first, false), (&other, true), (&same, true)],
+        );
+        assert_eq!(projections.len(), 4);
+        let whole = projected_all(&report.view, []);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].summary.as_ref(), Some(&report.view.summary));
+        assert!(std::rc::Rc::ptr_eq(&projections[1], &projections[3]));
+        assert!(projections[3].summary.is_some());
+        assert!(!std::rc::Rc::ptr_eq(&projections[0], &projections[1]));
+        assert!(!std::rc::Rc::ptr_eq(&projections[1], &projections[2]));
     }
 
     #[test]
