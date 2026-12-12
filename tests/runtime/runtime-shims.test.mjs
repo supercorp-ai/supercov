@@ -1562,13 +1562,13 @@ test("a registered file no module holds is collected, and the epochs' wrap clear
   assert.equal(epoch, 1);
 });
 
-test("Vitest strong workers reuse compiled code while evaluating each copy in isolation", () => {
+test("Vitest workers reuse compiled Vite wrappers while evaluating each copy in isolation", () => {
   const cacheUrl = new URL("../../runtime/javascript/atomic.mjs", import.meta.url).href;
   const directory = mkdtempSync(resolve(tmpdir(), "supercov-switch-cache-"));
   const script = `
     import vm from "node:vm";
     import { installCompileCache, saveCompileCache } from ${JSON.stringify(cacheUrl)};
-    installCompileCache(${JSON.stringify(directory)}, true);
+    installCompileCache(${JSON.stringify(directory)});
     const state = vm.runInThisContext[Symbol.for("supercov.compileCache")];
     const wrapper = "'use strict';async (__vite_ssr_exports__,slot)=>{{let calls=0;return [slot.a, ++calls, '" + String.fromCharCode(Number(process.argv[2])) + "']}}";
     const test = vm.runInThisContext(wrapper, { filename: "/project/test.ts", columnOffset: -51 });

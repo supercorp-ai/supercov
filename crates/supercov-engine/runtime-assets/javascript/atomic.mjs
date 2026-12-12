@@ -225,7 +225,7 @@ export function writePlaywrightCacheWhole() {
     syncBuiltinESMExports();
 }
 
-// Compiled code for instrumented modules, kept for the rest of the run.
+// Compiled code for Vitest modules, kept for the rest of the run.
 //
 // Vitest evaluates every module a test file imports in a fresh worker for
 // each test file, and compiles each again: an instrumented module is several
@@ -236,7 +236,7 @@ export function writePlaywrightCacheWhole() {
 // match, so a module behaves as it would have either way.
 //
 // `vm.runInThisContext` is what Vitest's module runner calls; it is wrapped
-// for instrumented text alone. Each compiled module's code is written once
+// for instrumented text and Vite module wrappers. Each compiled module's code is written once
 // its test file is done, when it holds the functions the file ran as well as
 // the module's top level, for the workers after it to start from.
 
@@ -247,20 +247,20 @@ const STATE = Symbol.for("supercov.compileCache");
 const MARK = "__supercov";
 
 /**
- * Wraps `vm.runInThisContext` in this process to compile instrumented text
+ * Wraps `vm.runInThisContext` in this process to compile Vitest modules
  * from what `directory` keeps. Once per process: every copy of the runtime
  * shares the one wrapper.
  */
-export function installCompileCache(directory, strong = false) {
+export function installCompileCache(directory) {
     if (!directory || vm.runInThisContext[STATE])
         return;
     const original = vm.runInThisContext;
     const state = { directory, unsaved: [] };
     const cached = function runInThisContext(code, options) {
-        // A strong pass runs the test module itself once per mutant. Keep
-        // Vitest's Vite wrappers too, leaving ordinary vm calls alone.
+        // A setup module runs for every test file, a test module again for
+        // each mutant. Reuse compiled code only, never the evaluated module.
         if (typeof code !== "string" || (options !== undefined && (options === null || typeof options !== "object")) ||
-            !(code.includes(MARK) || (strong && code.startsWith("'use strict';async (__vite_ssr_exports__,"))))
+            !(code.startsWith("'use strict';async (__vite_ssr_exports__,") || code.includes(MARK)))
             return Reflect.apply(original, this, arguments);
         const key = createHash("sha256")
             .update(code, "utf16le")

@@ -1,0 +1,1 @@
+- Vitest reuses compiled setup modules across test files. Each worker still evaluates its own copy.

@@ -99,7 +99,7 @@ const runtime = globalThis.__SUPERCOV_DIRECT_RUNTIME__ ?? (await import("./runti
 const assignment = claimed;
 // The baseline leaves V8's compiled modules for the isolated copies. Each
 // copy still evaluates the code and switches on its own mutant.
-installCompileCache(process.env["SUPERCOV_COMPILE_CACHE"], true);
+installCompileCache(process.env["SUPERCOV_COMPILE_CACHE"]);
 afterAll(saveCompileCache);
 const chosen = new Set(assignment?.tests ?? []);
 let killed = false;
