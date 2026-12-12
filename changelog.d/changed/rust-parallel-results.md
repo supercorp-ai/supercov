@@ -1,0 +1,1 @@
+- After the Rust test processes exit, Supercov reads their coverage in parallel and returns the results in test order.

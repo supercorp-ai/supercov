@@ -2757,13 +2757,20 @@ pub fn run_prepared_rust_tests(
     crate::rust_libtest_report::write_reports(diagnostics, &reports)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
     let snapshot = snapshot_reader(project);
-    for outcome in outcomes {
+    // Every process has exited and its Worker windows have been collected.
+    // Read the independent regions in parallel, preserving libtest order
+    // for the results, the first read error and the last failing exit code.
+    let recorded = crate::threads::parallel_map(&outcomes, |outcome| {
+        let task = &outcome.task;
+        let attempt_id = format!("{run_id}:{:04}:{:08}", task.artifact_index, task.test_index);
+        let evidence = snapshot(&task.directory, &attempt_id);
+        (attempt_id, evidence)
+    });
+    for (outcome, (attempt_id, evidence)) in outcomes.into_iter().zip(recorded) {
         let ProcessTask {
             artifact_index,
-            test_index,
             artifact,
             test,
-            directory,
             ..
         } = outcome.task;
         // Target names are not workspace-unique: two packages may both
@@ -2771,7 +2778,6 @@ pub fn run_prepared_rust_tests(
         // libtest name is stable and unique within the frozen workspace.
         let test_id = format!("{}::{test}", artifact.source);
         let worker_id = format!("artifact-{artifact_index:04}");
-        let attempt_id = format!("{run_id}:{artifact_index:04}:{test_index:08}");
         let output = outcome.output;
         let duration_ms = outcome.duration_ms;
         let exit = output.status.code().unwrap_or(1);
@@ -2780,7 +2786,7 @@ pub fn run_prepared_rust_tests(
         if exit != 0 {
             overall_exit = exit;
         }
-        let evidence = snapshot(&directory, &attempt_id)?;
+        let evidence = evidence?;
         results.push(RawTestResult {
             duration_ms: Some(duration_ms),
             span: None,
