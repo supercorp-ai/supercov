@@ -268,6 +268,36 @@ mod __SUPERCOV_MODULE__ {
         record_hit(ordinal);
     }
 
+    // Cache the exact predecessor of a hit only after both observations
+    // reached the region. Sites sharing an ordinal can replace a pair,
+    // but cannot suppress a different pair.
+    #[cfg(any(unix, windows))]
+    const NO_PREDECESSOR: AtomicU32 = AtomicU32::new(0);
+    #[cfg(any(unix, windows))]
+    static PREDECESSORS: [AtomicU32; HITS] = [NO_PREDECESSOR; HITS];
+
+    #[inline(always)]
+    pub fn hit_pair(first: u32, second: u32) {
+        #[cfg(any(unix, windows))]
+        if first != u32::MAX && (second as usize) < HITS &&
+            PREDECESSORS[second as usize].load(Ordering::Relaxed) == !first {
+            return;
+        }
+        record_pair(first, second);
+    }
+
+    #[inline(never)]
+    fn record_pair(first: u32, second: u32) {
+        hit(first);
+        hit(second);
+        #[cfg(any(unix, windows))]
+        if (first as usize) < HITS && (second as usize) < HITS &&
+            SEEN[first as usize].load(Ordering::Relaxed) != 0 &&
+            SEEN[second as usize].load(Ordering::Relaxed) != 0 {
+            PREDECESSORS[second as usize].store(!first, Ordering::Relaxed);
+        }
+    }
+
     #[inline(never)]
     fn record_hit(ordinal: usize) {
         let Some(base) = region() else { return };

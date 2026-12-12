@@ -1,0 +1,1 @@
+- Rust coverage can check two adjacent probes together on repeat visits after recording both hits in order.
