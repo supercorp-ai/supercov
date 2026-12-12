@@ -2566,6 +2566,7 @@ pub fn run_prepared_rust_tests(
         rustc_target_libdir(project, &invocation)?
     };
     // A binary none of whose tests were asked for, and how many it has.
+    eprintln!("[measurement] artifacts {:?}", execution_started.elapsed());
     let mut unasked = Vec::new();
     for (artifact_index, artifact) in artifacts.iter().enumerate() {
         let tests = list_tests(
@@ -2603,6 +2604,7 @@ pub fn run_prepared_rust_tests(
     // Each child runs just one test. Apply libtest's concurrency setting
     // here, where the independent test processes are actually scheduled.
     let requested = libtest_selection.test_threads;
+    eprintln!("[measurement] listing {:?}", execution_started.elapsed());
     let workers = libtest_parallelism(requested).min(tasks.len().max(1));
     let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
     let next = AtomicUsize::new(0);
@@ -2695,6 +2697,7 @@ pub fn run_prepared_rust_tests(
             });
         });
     });
+    eprintln!("[measurement] children {:?}", execution_started.elapsed());
     let mut outcomes = outcomes
         .into_inner()
         .expect("Rust test result lock poisoned")
@@ -2797,6 +2800,7 @@ pub fn run_prepared_rust_tests(
         .collect::<Vec<_>>();
     crate::rust_libtest_report::write_reports(diagnostics, &reports)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
+    eprintln!("[measurement] output {:?}", execution_started.elapsed());
     let snapshot = snapshot_reader(project);
     for outcome in outcomes {
         let ProcessTask {
@@ -2868,6 +2872,7 @@ pub fn run_prepared_rust_tests(
     }
     // A nextest run has returned above: this is `cargo test`. Past the
     // run's deadline its doctests are not started either.
+    eprintln!("[measurement] snapshots {:?}", execution_started.elapsed());
     let doctest_results = if selection.run_doctests && !crate::child_signal_guard::deadline_passed()
     {
         crate::rust_owned_doctests::run_doctests(
@@ -2882,6 +2887,7 @@ pub fn run_prepared_rust_tests(
     } else {
         Vec::new()
     };
+    eprintln!("[measurement] doctests {:?}", execution_started.elapsed());
     let project = &without_uncompiled_sources(project, diagnostics)?;
     // Only observed runners may be declared. A run with no tests at all keeps
     // the libtest declaration, as it always has.

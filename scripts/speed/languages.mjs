@@ -12,6 +12,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statS
 import { join, resolve } from 'node:path';
 
 const projects = {
+  'rust-wide': {test:'cargo test'},
   'rust-semver': {
     repo: 'https://github.com/dtolnay/semver', ref: '1.0.23',
     test: 'cargo test',
@@ -19,7 +20,7 @@ const projects = {
   'rust-ripgrep': {
     repo: 'https://github.com/BurntSushi/ripgrep', ref: '14.1.1',
     test: 'cargo test --workspace',
-    rounds: 1,
+    rounds: 4,
   },
   'rust-bytes': {
     repo: 'https://github.com/tokio-rs/bytes', ref: 'v1.7.2',
@@ -107,6 +108,13 @@ function shell(cwd, command, label, mayFail = false) {
 // Each binary measures its own clone, so one's cache never serves another.
 function clone(label) {
   const dir = resolve(output, '..', `project-${label}`);
+  if (name === 'rust-wide') {
+    mkdirSync(join(dir,'src'),{recursive:true});
+    writeFileSync(join(dir,"Cargo.toml"),'[package]\nname="many"\nversion="0.1.0"\nedition="2021"\n');
+    writeFileSync(join(dir,'src/lib.rs'),Array.from({length:600},(_,i)=> `pub fn f${i}(n:i32)->i32 { if n > 1 && n < 100 { n+${i} } else { n-1 } }\n#[test] fn case_${i}() { assert_eq!(f${i}(2), ${i+2}); }\n`).join(''));
+    shell(dir,"git init -q && git add Cargo.toml src && git -c user.email=bench@example.invalid -c user.name=benchmark commit -qm fixture",`generate-${label}`);
+    return dir;
+  }
   if (!existsSync(dir)) {
     shell(resolve(output, '..'), `git clone -q --depth 1 --branch ${project.ref} ${project.repo} ${dir}`, `clone-${label}`);
     if (project.setup) shell(dir, project.setup, `setup-${label}`);
@@ -218,7 +226,7 @@ if (diagnose) {
     const { seconds } = shell(dir, `${process.env.SPEED_PERF} record -F 999 -g -o ${data} -- ${diagnose.path} -- ${project.test}`, 'diag-perf', true);
     delete process.env.SUPERCOV_VERBOSE;
     record({ project: name, variant: 'diag-perf', round: 0, kind: 'diag', seconds });
-    shell(dir, `${process.env.SPEED_PERF} report -i ${data} --stdio --no-children --comm supercov --sort symbol --percent-limit 0.3 -g none > ${diag}/perf-supercov.txt 2>&1; ${process.env.SPEED_PERF} report -i ${data} --stdio --children --comm supercov --sort symbol --percent-limit 2 -g none > ${diag}/perf-supercov-inclusive.txt 2>&1; ${process.env.SPEED_PERF} report -i ${data} --stdio --no-children --sort comm,dso --percent-limit 0.5 > ${diag}/perf-processes.txt 2>&1; rm -f ${data}`, 'diag-perf-report', true);
+    shell(dir, `${process.env.SPEED_PERF} report -i ${data} --stdio --no-children --sort comm,symbol --percent-limit 0.05 -g none > ${diag}/perf-supercov.txt 2>&1; ${process.env.SPEED_PERF} report -i ${data} --stdio --children --sort comm,symbol --percent-limit 0.2 -g none > ${diag}/perf-supercov-inclusive.txt 2>&1; ${process.env.SPEED_PERF} report -i ${data} --stdio --no-children --sort comm,dso --percent-limit 0.5 > ${diag}/perf-processes.txt 2>&1; rm -f ${data}`, 'diag-perf-report', true);
   }
   if (name.startsWith('python-') && process.env.SUPERCOV_PYSPY_BIN) {
     process.env.SUPERCOV_PYSPY = diag;
@@ -226,6 +234,12 @@ if (diagnose) {
     delete process.env.SUPERCOV_PYSPY;
     record({ project: name, variant: 'diag-pyspy', round: 0, kind: 'diag', seconds });
     shell(plainDir, `sudo -n ${process.env.SUPERCOV_PYSPY_BIN} record --rate 500 --format raw -o ${diag}/plain.txt -- ${project.test}`, 'diag-python-pyspy-plain', true);
+  }
+  if (name === 'rust-bytes' || name === 'rust-serde-json') {
+    for (const kind of ['tests','doc']) {
+      shell(plainDir, 'time cargo test --'+kind, 'split-'+kind+'-plain');
+      shell(dir, 'time '+diagnose.path+' -- cargo test --'+kind, 'split-'+kind+'-new');
+    }
   }
   if (name.startsWith('rust-')) {
     const { seconds } = shell(dir, `${diagnose.path} -- ${project.test} 2>&1 | ts -s '%.s' || true`, 'diag-rust-ts', true);
