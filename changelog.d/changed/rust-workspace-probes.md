@@ -1,0 +1,1 @@
+- Rust coverage prepares a workspace faster by reusing the parsed source until a macro rewrite changes it, keeping probe numbers across files and inserting probes in one pass.

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     coverage_report::CoverageManifest,
-    rust_instrumenter::{instrument_rust_file_numbered, test_code_path, test_item},
+    rust_instrumenter::{ProbeNumbering, test_code_path, test_item},
     rust_runtime::render_rust_region_runtime,
 };
 
@@ -977,7 +977,7 @@ pub fn prepare_rust_project_for(
     };
     // One numbering spans the workspace: a file may be compiled into several
     // crates, and every crate's runtime maps the same region.
-    let mut probes = crate::rust_instrumenter::RustProbeLayout::default();
+    let mut numbering = ProbeNumbering::default();
     // Never none: no source left by the roots was refused above.
     sources.iter().try_for_each(|(relative, source)| -> Result<(), RustProjectError> {
         let test_file = tests.contains(relative) || test_code_path(relative);
@@ -995,13 +995,12 @@ pub fn prepare_rust_project_for(
             .all(|other| other == first)
             .then_some(*first)
             .flatten();
-        let transformed = match instrument_rust_file_numbered(
+        let transformed = match numbering.instrument(
             relative,
             source,
             &runtime_path,
             test_file,
             file_cfg,
-            &mut probes,
         ) {
             Ok(transformed) => transformed,
             // A bug in Supercov, kept to this file: it compiles as written,
@@ -1037,6 +1036,7 @@ pub fn prepare_rust_project_for(
         Ok(())
     })?;
 
+    let mut probes = numbering.layout;
     preparation.instrument_ms = elapsed(started);
     let started = std::time::Instant::now();
     decline_proc_macro_obligations(&workspace, &proc_macro_roots, &mut manifest);
@@ -2379,7 +2379,7 @@ fn integration_choice() {
     #[test]
     fn merging_refuses_a_repeated_obligation_and_keeps_one_limitation_per_site() {
         let instrumented = || {
-            instrument_rust_file_numbered(
+            crate::rust_instrumenter::instrument_rust_file_numbered(
                 "src/lib.rs",
                 "pub fn one(flag: bool) -> i32 { if flag { 1 } else { 0 } }\n",
                 "crate::__supercov_runtime_v1",

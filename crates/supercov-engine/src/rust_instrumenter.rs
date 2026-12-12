@@ -99,8 +99,8 @@ pub struct RustCfgGate {
 }
 
 #[derive(Default)]
-struct ProbeNumbering {
-    layout: RustProbeLayout,
+pub(crate) struct ProbeNumbering {
+    pub(crate) layout: RustProbeLayout,
     hits: std::collections::HashMap<String, u32>,
     assertions: std::collections::HashMap<String, u32>,
     decisions: std::collections::HashMap<String, u32>,
@@ -184,22 +184,18 @@ fn decision_ordinal(id: &str) -> u32 {
 
 /// Hands this thread's numbering back when an instrumentation ends, however
 /// it ends.
-struct NumberingScope<'a> {
-    layout: &'a mut RustProbeLayout,
-}
+struct NumberingScope<'a>(&'a mut ProbeNumbering);
 
 impl<'a> NumberingScope<'a> {
-    fn enter(layout: &'a mut RustProbeLayout) -> Self {
-        let taken = std::mem::take(layout);
-        NUMBERING.with(|numbering| *numbering.borrow_mut() = ProbeNumbering::from_layout(taken));
-        Self { layout }
+    fn enter(numbering: &'a mut ProbeNumbering) -> Self {
+        NUMBERING.with(|cell| std::mem::swap(&mut *cell.borrow_mut(), numbering));
+        Self(numbering)
     }
 }
 
 impl Drop for NumberingScope<'_> {
     fn drop(&mut self) {
-        *self.layout =
-            NUMBERING.with(|numbering| std::mem::take(&mut *numbering.borrow_mut()).layout);
+        NUMBERING.with(|cell| std::mem::swap(&mut *cell.borrow_mut(), self.0));
     }
 }
 
@@ -626,18 +622,17 @@ fn apply_insertions(
         }
     }
 
-    let mut output = source.to_owned();
-    let mut index = insertions.len();
-    while index > 0 {
-        let offset = insertions[index - 1].offset;
-        let start = insertions[..index].partition_point(|insertion| insertion.offset < offset);
-        let text = insertions[start..index]
-            .iter()
-            .map(|insertion| insertion.text.as_str())
-            .collect::<String>();
-        output.insert_str(offset, &text);
-        index = start;
+    // The edits already have their final order. Copy each source byte
+    // once, even in a large file with thousands of probe sites.
+    let extra = insertions.iter().map(|edit| edit.text.len()).sum::<usize>();
+    let mut output = String::with_capacity(source.len() + extra);
+    let mut start = 0;
+    for edit in insertions {
+        output.push_str(&source[start..edit.offset]);
+        output.push_str(&edit.text);
+        start = edit.offset;
     }
+    output.push_str(&source[start..]);
     Ok(output)
 }
 
@@ -1515,19 +1510,6 @@ const ASSERTION_STATEMENT_MACROS: &[&str] = &[
     "debug_assert_ne",
 ];
 
-/// The source as the instrumenter reads it: every expression macro rewritten
-/// so its arguments parse as expressions, offsets intact. `assertions` holds
-/// the argument-list ranges of `assert!`-like calls.
-struct ExpressionView {
-    text: String,
-    assertions: Vec<TextRange>,
-    /// The whole `assert!`-like calls, as opposed to their arguments: a
-    /// statement containing one is a statement that asserts.
-    assertion_calls: Vec<TextRange>,
-    /// The ranges of whole `matches!(...)` calls: each is a boolean decision.
-    matches: Vec<TextRange>,
-}
-
 /// The editions tried when parsing, newest first: a file that parses under
 /// the newest is the common case, and an older one accepts words the newest
 /// reserves -- `gen` is an identifier before 2024, and crates still call
@@ -1571,35 +1553,6 @@ pub fn set_value_probes(on: bool) {
 /// macro is read as code. `None` where no edition parses it.
 pub(crate) fn parse_source(source: &str) -> Option<(SourceFile, Edition)> {
     parse_any_edition(source).ok()
-}
-
-fn expression_view(source: &str, edition: Edition) -> ExpressionView {
-    let mut text = source.to_owned();
-    let mut assertions = Vec::new();
-    let mut assertion_calls = Vec::new();
-    let mut matches = Vec::new();
-    // A macro inside another macro's arguments is tokens until the outer one
-    // reads as a call, so rewrite, re-parse, and repeat until nothing changes.
-    for _ in 0..16 {
-        let tree = SourceFile::parse(&text, edition).tree();
-        let Some(next) = rewrite_expression_macros(
-            &text,
-            &tree,
-            edition,
-            &mut assertions,
-            &mut assertion_calls,
-            &mut matches,
-        ) else {
-            break;
-        };
-        text = next;
-    }
-    ExpressionView {
-        text,
-        assertions,
-        assertion_calls,
-        matches,
-    }
 }
 
 /// Whether a macro call is a statement of its own or a block's tail: there
@@ -1759,14 +1712,37 @@ fn fits_offsets(length: usize) -> Result<(), RustInstrumenterError> {
 fn parse_for_instrumentation(source: &str) -> Result<ParsedSource, RustInstrumenterError> {
     let (tree, edition) = fits_offsets(source.len())
         .and_then(|()| parse_any_edition(source).map_err(RustInstrumenterError::Parse))?;
-    let view = expression_view(source, edition);
-    let parsed_view = SourceFile::parse(&view.text, edition);
-    if parsed_view.errors().is_empty() {
+    // Start from the tree that selected the edition. Only parse again
+    // after a rewrite exposes another macro. Validate the final view,
+    // including the last rewrite if nesting reached the pass limit.
+    let mut text = std::borrow::Cow::Borrowed(source);
+    let mut view = tree.clone();
+    let mut rewritten = None;
+    let mut assertions = Vec::new();
+    let mut assertion_calls = Vec::new();
+    let mut matches = Vec::new();
+    for _ in 0..16 {
+        let Some(next) = rewrite_expression_macros(
+            &text,
+            &view,
+            edition,
+            &mut assertions,
+            &mut assertion_calls,
+            &mut matches,
+        ) else {
+            break;
+        };
+        let parsed = SourceFile::parse(&next, edition);
+        view = parsed.tree();
+        rewritten = Some(parsed);
+        text = std::borrow::Cow::Owned(next);
+    }
+    if rewritten.is_none_or(|parsed| parsed.errors().is_empty()) {
         Ok(ParsedSource {
-            tree: parsed_view.tree(),
-            assertions: view.assertions,
-            assertion_calls: view.assertion_calls,
-            matches: view.matches,
+            tree: view,
+            assertions,
+            assertion_calls,
+            matches,
             edition,
         })
     } else {
@@ -2770,15 +2746,34 @@ pub fn instrument_rust_file_numbered(
     cfg: Option<&TargetCfg>,
     layout: &mut RustProbeLayout,
 ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
-    // One file's bug costs that file its measurement, not the run.
-    crate::contained::contained(|| {
-        crate::fault::or(
-            "instrument-panic",
-            || panic!("injected fault at instrument-panic"),
-            || numbered_file(file, source, runtime_path, test_file, cfg, layout),
-        )
-    })
-    .unwrap_or_else(|message| Err(RustInstrumenterError::Internal(message)))
+    let mut numbering = ProbeNumbering::from_layout(std::mem::take(layout));
+    let result = numbering.instrument(file, source, runtime_path, test_file, cfg);
+    *layout = numbering.layout;
+    result
+}
+
+impl ProbeNumbering {
+    /// A workspace keeps the three id indexes across files. Reconstructing
+    /// them from the layout cloned every earlier file's ids on each file.
+    pub(crate) fn instrument(
+        &mut self,
+        file: &str,
+        source: &str,
+        runtime_path: &str,
+        test_file: bool,
+        cfg: Option<&TargetCfg>,
+    ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
+        let _numbering = NumberingScope::enter(self);
+        // One file's bug costs that file its measurement, not the run.
+        crate::contained::contained(|| {
+            crate::fault::or(
+                "instrument-panic",
+                || panic!("injected fault at instrument-panic"),
+                || numbered_file(file, source, runtime_path, test_file, cfg),
+            )
+        })
+        .unwrap_or_else(|message| Err(RustInstrumenterError::Internal(message)))
+    }
 }
 
 fn numbered_file(
@@ -2787,17 +2782,10 @@ fn numbered_file(
     runtime_path: &str,
     test_file: bool,
     cfg: Option<&TargetCfg>,
-    layout: &mut RustProbeLayout,
 ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
-    let _numbering = NumberingScope::enter(layout);
     if !valid_runtime_path(runtime_path) {
         return Err(RustInstrumenterError::InvalidRuntimePath);
     }
-    // Parsing is the whole cost of preparing a workspace -- 33s of regex's
-    // 34s, 18s of tokio's 19s -- and every file was parsed twice: once to
-    // build the manifest and once to place the probes. Each parse tries the
-    // editions in turn and then rewrites the expression view to a fixpoint,
-    // re-parsing each round.
     let parsed = parse_for_instrumentation(source)?;
     let tests = test_code_ranges(parsed.tree.syntax(), test_file);
     let compiled_out = compiled_out_ranges(parsed.tree.syntax(), cfg);
@@ -6634,12 +6622,53 @@ pub fn documented(value: i32) -> i32 {
         assert_eq!(statements, [false, true, true]);
     }
 
+    #[test]
+    fn workspace_numbering_matches_a_layout_resumed_between_files() {
+        let mut workspace = ProbeNumbering::default();
+        let mut layout = RustProbeLayout::default();
+        let runtime = "crate::__supercov_runtime_v1";
+        for (file, source) in [
+            (
+                "src/a.rs",
+                "pub fn a(x: bool) { if x { assert!(matches!(Some(x), Some(true))); } }",
+            ),
+            (
+                "src/b.rs",
+                "pub fn b(é: bool) { if é { assert_eq!(é, true); } }",
+            ),
+            (
+                "src/a.rs",
+                "pub fn a(x: bool) { if x { assert!(matches!(Some(x), Some(true))); } }",
+            ),
+        ] {
+            let actual = workspace
+                .instrument(file, source, runtime, false, None)
+                .unwrap();
+            let expected =
+                instrument_rust_file_numbered(file, source, runtime, false, None, &mut layout)
+                    .unwrap();
+            assert_eq!(actual.code, expected.code);
+            assert_eq!(workspace.layout, layout);
+        }
+        assert!(
+            !layout.hits.is_empty()
+                && !layout.assertions.is_empty()
+                && !layout.decisions.is_empty()
+        );
+    }
+
     /// What the expression view leaves as written: a `vec!` whose arguments
     /// are neither an argument list nor an array, and one that forms a
     /// statement; and what it rewrites in place, line breaks kept.
     #[test]
     fn the_expression_view_keeps_every_line_where_it_was() {
-        let view = |source: &str| expression_view(source, Edition::Edition2024).text;
+        let view = |source: &str| {
+            parse_for_instrumentation(source)
+                .unwrap()
+                .tree
+                .syntax()
+                .to_string()
+        };
         for kept in [
             "fn f() -> Vec<u8> { let v = vec!(0; 3); v }\n",
             "fn f() -> Vec<u8> { let v = vec![1 => 2]; v }\n",
