@@ -1877,7 +1877,7 @@ fn run_javascript(
         ..metadata
     };
     let run_directory =
-        crate::lifecycle::publish_archived_run(&root, &metadata, &archive_path, archived)
+        crate::lifecycle::publish_analyzed_run(&root, &metadata, &archive_path, archived)
             .map_err(|error| error.to_string())?;
     crate::run_store::write_outside_loads(&run_directory, &outside);
     let terminal_status = if execution.exit_code == 0 {

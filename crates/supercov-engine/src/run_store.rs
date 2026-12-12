@@ -1366,9 +1366,11 @@ fn prune_filtered_indexes(kept: &Path) {
 /// them back from the analysis meant analysing the evidence again, about
 /// 12 s per run on supergateway, so publication writes them beside the index.
 pub fn statement_spans(report: &CoverageReport) -> Vec<serde_json::Value> {
-    report
-        .view
-        .points
+    spans_of_view(&report.view)
+}
+
+fn spans_of_view(view: &crate::coverage_report::CoverageView) -> Vec<serde_json::Value> {
+    view.points
         .iter()
         .filter(|p| p.meta.kind == crate::coverage_analysis::PointKind::Statement)
         .filter_map(|p| {
@@ -1442,8 +1444,11 @@ pub fn read_statement_spans(run: &StoredRun) -> Option<Vec<serde_json::Value>> {
     serde_json::from_slice(&bytes).ok()
 }
 
-pub(crate) fn write_statement_spans(run: &StoredRun, report: &CoverageReport) -> io::Result<()> {
-    let bytes = serde_json::to_vec(&statement_spans(report)).expect("plain data serializes");
+pub(crate) fn write_statement_spans(
+    run: &StoredRun,
+    view: &crate::coverage_report::CoverageView,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&spans_of_view(view)).expect("plain data serializes");
     fs::write(run.directory.join(STATEMENT_SPANS_FILE), bytes)
 }
 
@@ -1456,9 +1461,15 @@ pub fn read_assessment_input(
     serde_json::from_reader(flate2::read::GzDecoder::new(io::BufReader::new(file))).ok()
 }
 
-pub(crate) fn write_assessment_input(run: &StoredRun, report: &CoverageReport) -> io::Result<()> {
-    let bytes = serde_json::to_vec(&crate::assertion_coverage::assessment_input(report))
-        .expect("plain data serializes");
+pub(crate) fn write_assessment_input(
+    run: &StoredRun,
+    report: &crate::coverage_report::AnalyzedViews,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&crate::assertion_coverage::assessment_for(
+        report.passing_observations(),
+        &report.omitted,
+    ))
+    .expect("plain data serializes");
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(&bytes).expect("writing to memory");
     fs::write(
@@ -1533,12 +1544,16 @@ fn hex(bytes: &[u8]) -> String {
 /// a run whose tests passed, and of a failed run what its passing tests ran.
 /// Its checkout is not compared here: it is as if it still matched.
 pub fn run_view_from_report(run: &StoredRun, report: &CoverageReport) -> crate::run_view::RunView {
+    run_view_from_observations(run, &report.view, &report.filters.passed)
+}
+
+pub(crate) fn run_view_from_observations(
+    run: &StoredRun,
+    whole: &crate::coverage_report::CoverageView,
+    passing: &crate::coverage_report::CoverageView,
+) -> crate::run_view::RunView {
     let passed = run.metadata.test_exit_code == Some(0);
-    let view = if passed {
-        &report.view
-    } else {
-        &report.filters.passed
-    };
+    let view = if passed { whole } else { passing };
     crate::run_view::build(
         &run.id,
         &run.metadata.started_at,

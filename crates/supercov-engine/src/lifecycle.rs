@@ -972,8 +972,8 @@ pub fn publish_run(
 /// so it need not read the archive back: the analysis of the archived
 /// request, and the assertion inputs archived beside it. Each must be what
 /// the archive gives; a frontend that cannot say so leaves it out.
-pub struct Archived {
-    pub report: Option<crate::coverage_report::CoverageReport>,
+pub struct Archived<R = crate::coverage_report::CoverageReport> {
+    pub report: Option<R>,
     pub inputs: Option<crate::source_manifest::InputManifest>,
     /// The statement exclusions archived beside `inputs`
     /// (`statement-exclusions.json`), which reading the archive back gives
@@ -1004,14 +1004,20 @@ pub(crate) fn archive_and_analyze(
     inputs: crate::source_manifest::InputManifest,
     parsed: crate::coverage_report::ParsedResults,
     request: &crate::coverage_report::ArchiveReportRequest,
-) -> Result<(crate::evidence_archive::EvidenceArchiveMetadata, Archived), String> {
+) -> Result<
+    (
+        crate::evidence_archive::EvidenceArchiveMetadata,
+        Archived<crate::coverage_report::AnalyzedViews>,
+    ),
+    String,
+> {
     let entries = crate::source_capture::append_manifest(entries, &inputs);
     let entries = crate::evidence_archive::canonicalize_entries(entries)
         .map_err(|error| error.to_string())?;
     let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
     let (raw, report) = std::thread::scope(|scope| {
         let analysis = scope.spawn(|| {
-            crate::coverage_report::analyze_coverage_entries(request, &entries, Some(parsed)).ok()
+            crate::coverage_report::analyze_entry_views(request, &entries, Some(parsed)).ok()
         });
         let raw = crate::evidence_archive::write_canonical_archive(&entries, &request.archive_path);
         (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
@@ -1047,11 +1053,20 @@ pub(crate) enum RunPublicationFault {
     DerivedWrites,
 }
 
+pub(crate) fn publish_analyzed_run(
+    root: &Path,
+    metadata: &RunMetadata,
+    evidence_source: &Path,
+    archived: Archived<crate::coverage_report::AnalyzedViews>,
+) -> Result<PathBuf, LifecycleError> {
+    publish_run_with_fault(root, metadata, evidence_source, archived, None)
+}
+
 pub(crate) fn publish_run_with_fault(
     root: &Path,
     metadata: &RunMetadata,
     evidence_source: &Path,
-    archived: Archived,
+    archived: Archived<impl Into<crate::coverage_report::AnalyzedViews>>,
     fault: Option<RunPublicationFault>,
 ) -> Result<PathBuf, LifecycleError> {
     // Every run says which release recorded it.
@@ -1076,14 +1091,14 @@ pub(crate) fn publish_run_with_fault(
     // from the analysis alone, so it is begun now, beside the copying and
     // hashing of the evidence below: it is the last and longest step of
     // publishing a large run, and only its header needs that digest.
-    let report = archived.report.map(std::sync::Arc::new);
+    let report = archived.report.map(Into::into).map(std::sync::Arc::new);
     let parts = archived.parts;
     let early_sections = report
         .as_ref()
         .filter(|_| metadata.merged != Some(true))
         .map(|report| {
             let report = std::sync::Arc::clone(report);
-            std::thread::spawn(move || crate::coverage_index::coverage_index_sections(&report))
+            std::thread::spawn(move || crate::coverage_index::publication_sections(&report))
         });
     checked_id(&metadata.id)?;
     let destination = root.join(".supercov/runs").join(&metadata.id);
@@ -1146,6 +1161,7 @@ pub(crate) fn publish_run_with_fault(
     } else {
         crate::run_store::analyze_stored_run(&staged)
             .ok()
+            .map(Into::into)
             .map(std::sync::Arc::new)
     };
     let statement_exclusions = archived.statement_exclusions;
@@ -1191,7 +1207,7 @@ pub(crate) fn publish_run_with_fault(
             [
                 scope.spawn(move || {
                     let sections = early_sections.map_or_else(
-                        || crate::coverage_index::coverage_index_sections(report),
+                        || crate::coverage_index::publication_sections(report),
                         |early| early.join().unwrap_or_else(crate::threads::rethrow),
                     );
                     if crate::run_store::write_query_index_with(
@@ -1205,7 +1221,7 @@ pub(crate) fn publish_run_with_fault(
                     }
                 }),
                 scope.spawn(move || {
-                    if crate::run_store::write_statement_spans(derived, report).is_err() {
+                    if crate::run_store::write_statement_spans(derived, &report.view).is_err() {
                         let _ = fs::remove_file(
                             derived
                                 .directory
@@ -1225,7 +1241,11 @@ pub(crate) fn publish_run_with_fault(
                 // The view every report and gate reads: without it, each
                 // analysed the evidence again.
                 scope.spawn(move || {
-                    let view = crate::run_store::run_view_from_report(derived, report);
+                    let view = crate::run_store::run_view_from_observations(
+                        derived,
+                        &report.view,
+                        report.passing_observations(),
+                    );
                     if crate::run_store::write_run_view(derived, view, (evidence_sha256, copied))
                         .is_err()
                     {
@@ -1240,7 +1260,7 @@ pub(crate) fn publish_run_with_fault(
             root,
             &staging,
             metadata,
-            analysed.as_deref(),
+            analysed.as_deref().map(|report| &report.view),
             archived_inputs,
         );
         for written in index.into_iter().flatten() {

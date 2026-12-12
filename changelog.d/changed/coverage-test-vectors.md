@@ -1,1 +1,1 @@
-- Coverage reports now reuse a test’s condition vectors while collecting its hits and phases. Tests that see a few vectors avoid a separate lookup table per decision.
+- JavaScript and Rust runs reuse hits, phases and condition vectors when the passing tests account for all recorded coverage. Skipped tests still appear in the full report.

@@ -2208,15 +2208,15 @@ pub fn coverage_summaries_by_file(
 /// and in `no test`, and the rows added up to more than the run's total. A
 /// setup scope of a kind with no test has no row: a server started there is
 /// in the total only, and that is what `no test` is for.
-pub(crate) fn entries_in_kind_rows(view: &CoverageView) -> BTreeSet<String> {
-    let with_tests = view
-        .tests
-        .iter()
+pub(crate) fn entries_in_kind_rows<'a>(
+    tests: impl Iterator<Item = &'a TestCoverageResult> + Clone,
+) -> BTreeSet<String> {
+    let with_tests = tests
+        .clone()
         .filter(|test| test.role == "test")
         .map(|test| test.provenance.kind.as_str())
         .collect::<BTreeSet<_>>();
-    view.tests
-        .iter()
+    tests
         .filter(|test| {
             coverage_is_its_own(&test.attribution)
                 && (test.role == "test"
@@ -2224,19 +2224,6 @@ pub(crate) fn entries_in_kind_rows(view: &CoverageView) -> BTreeSet<String> {
         })
         .map(|test| test.id.clone())
         .collect()
-}
-
-/// What the tests of a view cover between them, leaving out what ran while
-/// no test was running: start-up, module loading, work between tests.
-pub(crate) fn summary_for_tests(view: &CoverageView) -> Result<CoverageSummary, ReportError> {
-    let selected = entries_in_kind_rows(view);
-    summary_for_results(
-        &view.decisions,
-        &view.points,
-        &view.branches,
-        &view.lines,
-        Some(&selected),
-    )
 }
 
 fn summary_for_results<'a>(
@@ -3842,9 +3829,9 @@ fn create_coverage_view_with_model(
 /// Each test occurs once in a view. Count all the members of each
 /// group, but only attribute evidence a test owns. For example, a parallel
 /// Go test with no attribution still counts as a test that ran.
-fn dimension_coverage(
+fn dimension_coverage<'a>(
     field: &str,
-    tests: &[TestCoverageResult],
+    tests: impl IntoIterator<Item = &'a TestCoverageResult>,
     mut summarize: impl FnMut(&str, &[&TestCoverageResult]) -> CoverageSummary,
 ) -> Vec<DimensionCoverage> {
     let mut groups = BTreeMap::<&str, Vec<_>>::new();
@@ -3969,6 +3956,62 @@ pub fn analyze_coverage_view(
 pub fn analyze_coverage_results(
     request: &CoverageReportRequest,
 ) -> Result<CoverageReport, ReportError> {
+    analyze_views(request).map(AnalyzedViews::into_report)
+}
+
+/// The index and the other publication files can read the original
+/// observations directly when the passed view just leaves silent tests
+/// out. Only an owned report needs a second copy of every hit and vector.
+pub(crate) struct AnalyzedViews {
+    pub view: CoverageView,
+    execution: Option<ExecutionResult>,
+    pub passed: Option<CoverageView>,
+    pub omitted: BTreeSet<String>,
+    pub failed: CoverageView,
+    pub mutation: Option<crate::coverage_index::MutationResults>,
+    pub passed_is_whole: bool,
+}
+
+impl From<CoverageReport> for AnalyzedViews {
+    fn from(report: CoverageReport) -> Self {
+        Self {
+            view: report.view,
+            execution: report.execution,
+            passed: Some(report.filters.passed),
+            omitted: BTreeSet::new(),
+            failed: report.filters.failed,
+            mutation: report.mutation,
+            passed_is_whole: report.passed_is_whole,
+        }
+    }
+}
+
+impl AnalyzedViews {
+    pub fn passing_observations(&self) -> &CoverageView {
+        self.passed.as_ref().unwrap_or(&self.view)
+    }
+
+    fn into_report(self) -> CoverageReport {
+        let passed = self.passed.unwrap_or_else(|| {
+            view_without(
+                &self.view,
+                &self.omitted.iter().map(String::as_str).collect(),
+            )
+        });
+        CoverageReport {
+            view: self.view,
+            execution: self.execution,
+            filters: CoverageFilters {
+                passed,
+                failed: self.failed,
+            },
+            mutation: self.mutation,
+            passed_is_whole: self.passed_is_whole,
+        }
+    }
+}
+
+fn analyze_views(request: &CoverageReportRequest) -> Result<AnalyzedViews, ReportError> {
     check_results(request)?;
     let default_model = javascript_coverage_model();
     let coverage_model = request.coverage_model.as_ref().unwrap_or(&default_model);
@@ -4020,15 +4063,9 @@ pub fn analyze_coverage_results(
     // The passing and failing results are the whole view's, fewer of them:
     // what built whole builds in part.
     let view = view?;
-    let (passed, failed) = (
-        match (passed, &left_out) {
-            (Some(passed), _) => passed.expect("built whole above"),
-            (None, left_out) => {
-                view_without(&view, left_out.as_ref().expect("left out when not built"))
-            }
-        },
-        failed.expect("built whole above"),
-    );
+    let mut passed = passed.map(|result| result.expect("built whole above"));
+    let mut failed = failed.expect("built whole above");
+    let omitted = left_out.into_iter().flatten().map(str::to_owned).collect();
     let execution = match request.test_exit_code {
         ExitCodeInput::Missing => None,
         ExitCodeInput::Present(test_exit_code) => Some(ExecutionResult {
@@ -4037,17 +4074,19 @@ pub fn analyze_coverage_results(
         }),
     };
     let mut view = view;
-    let mut passed = passed;
-    let mut failed = failed;
     if let Some(integrity) = &request.integrity {
         view.integrity = Some(integrity.clone());
-        passed.integrity = Some(integrity.clone());
+        if let Some(view) = &mut passed {
+            view.integrity = Some(integrity.clone());
+        }
         failed.integrity = Some(integrity.clone());
     }
-    Ok(CoverageReport {
+    Ok(AnalyzedViews {
         view,
         execution,
-        filters: CoverageFilters { passed, failed },
+        passed,
+        omitted,
+        failed,
         mutation: None,
         passed_is_whole: passing_is_all,
     })
@@ -4081,6 +4120,33 @@ fn silent_left_out<'a>(
         .iter()
         .all(|test| !passing_tests.contains(test))
         .then_some(left_out)
+}
+
+/// A silent test can change the counts or remove an entire group.
+/// It cannot contribute a hit or a witness to any remaining row.
+pub(crate) fn kept_dimensions<'a>(
+    view: &CoverageView,
+    tests: impl Iterator<Item = &'a TestCoverageResult> + Clone,
+) -> (Vec<DimensionCoverage>, Vec<DimensionCoverage>) {
+    let dimension = |field, rows: &[DimensionCoverage]| {
+        let previous = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.kind
+                        .as_deref()
+                        .or(row.runner.as_deref())
+                        .expect("dimension name"),
+                    &row.summary,
+                )
+            })
+            .collect::<FastMap<_, _>>();
+        dimension_coverage(field, tests.clone(), |value, _| previous[value].clone())
+    };
+    (
+        dimension("kind", &view.coverage_by_kind),
+        dimension("runner", &view.coverage_by_runner),
+    )
 }
 
 /// `view` without the tests `left_out`, which recorded nothing: as
@@ -4157,28 +4223,8 @@ fn view_without(view: &CoverageView, left_out: &BTreeSet<&str>) -> CoverageView 
                 })
             })
             .collect::<Vec<_>>();
-        // A silent test can change the counts or remove an entire group.
-        // It cannot contribute a hit or a witness to any remaining row.
-        let dimension = |field, rows: &[DimensionCoverage]| {
-            let previous = rows
-                .iter()
-                .map(|row| {
-                    (
-                        row.kind
-                            .as_deref()
-                            .or(row.runner.as_deref())
-                            .expect("dimension name"),
-                        &row.summary,
-                    )
-                })
-                .collect::<FastMap<_, _>>();
-            dimension_coverage(field, &tests, |value, _| previous[value].clone())
-        };
-        (
-            test_files,
-            dimension("kind", &view.coverage_by_kind),
-            dimension("runner", &view.coverage_by_runner),
-        )
+        let (kinds, runners) = kept_dimensions(view, tests.iter());
+        (test_files, kinds, runners)
     };
     CoverageView {
         generated_at: view.generated_at.clone(),
@@ -4491,7 +4537,7 @@ pub fn analyze_coverage_archive(
     request: &ArchiveReportRequest,
 ) -> Result<CoverageReport, ReportError> {
     let (_, normalized, transport, _, mutation) = archive_request(request)?;
-    finish_archive_analysis(normalized, transport, mutation)
+    finish_archive_analysis(normalized, transport, mutation).map(AnalyzedViews::into_report)
 }
 
 /// One view of a stored run's evidence (`analyze_coverage_view`), with what
@@ -4526,12 +4572,14 @@ fn finish_archive_analysis(
     normalized: CoverageReportRequest,
     transport: TransportStats,
     mutation: Option<crate::coverage_index::MutationResults>,
-) -> Result<CoverageReport, ReportError> {
-    let report = analyze_coverage_results(&normalized).map(|mut report| {
+) -> Result<AnalyzedViews, ReportError> {
+    let report = analyze_views(&normalized).map(|mut report| {
         report.mutation = mutation;
         report.view.transport = Some(transport.clone());
-        report.filters.passed.transport = Some(transport.clone());
-        report.filters.failed.transport = Some(transport);
+        if let Some(passed) = &mut report.passed {
+            passed.transport = Some(transport.clone());
+        }
+        report.failed.transport = Some(transport);
         report
     });
     // Every test's records, gigabytes of small allocations on a large run:
@@ -4667,6 +4715,14 @@ pub fn analyze_coverage_entries(
     entries: &[EvidenceArchiveEntry],
     parsed: Option<ParsedResults>,
 ) -> Result<CoverageReport, ReportError> {
+    analyze_entry_views(request, entries, parsed).map(AnalyzedViews::into_report)
+}
+
+pub(crate) fn analyze_entry_views(
+    request: &ArchiveReportRequest,
+    entries: &[EvidenceArchiveEntry],
+    parsed: Option<ParsedResults>,
+) -> Result<AnalyzedViews, ReportError> {
     // A parsed result is taken by path in archive_request_from. Only the
     // compressor needs its bytes, which can total hundreds of megabytes.
     let parsed_results = parsed.is_some();
@@ -7076,6 +7132,24 @@ mod tests {
         assert_eq!(phase_at(&instant, 200), Some("second"));
     }
 
+    // Compare every byte, including projections, counts, order and the
+    // individual references into the shared vector and phase tables.
+    fn check_publication(request: &CoverageReportRequest) {
+        let analyzed = analyze_views(request).unwrap();
+        let report = analyze_coverage_results(request).unwrap();
+        assert_eq!(
+            crate::coverage_index::publication_sections(&analyzed).unwrap(),
+            crate::coverage_index::coverage_index_sections(&report).unwrap()
+        );
+        assert_eq!(
+            crate::assertion_coverage::assessment_for(
+                analyzed.passing_observations(),
+                &analyzed.omitted
+            ),
+            crate::assertion_coverage::assessment_input(&report)
+        );
+    }
+
     /// A run whose every result passed takes its passed view from the whole
     /// view rather than building it again, and it is what building it again
     /// gives: the passing results are all of them, in order.
@@ -7104,6 +7178,7 @@ mod tests {
             integrity: None,
             test_exit_code: ExitCodeInput::Missing,
         };
+        check_publication(&request);
         let report = analyze_coverage_results(&request).unwrap();
         let passing = passing_coverage_results(&request.raw_results);
         assert_eq!(passing.len(), request.raw_results.len());
@@ -7180,6 +7255,7 @@ mod tests {
                 "skipped first"
             ]))
         );
+        check_publication(&request);
         let report = analyze_coverage_results(&request).unwrap();
         let built =
             analyze_coverage_view(&request, crate::coverage_index::CoverageViewId::Passed).unwrap();
@@ -7202,6 +7278,7 @@ mod tests {
         same.provenance = setup.provenance.clone();
         mixed.raw_results[4].provenance.kind = "component".into();
         mixed.raw_results.extend([setup, same]);
+        check_publication(&mixed);
         let report = analyze_coverage_results(&mixed).unwrap();
         let passed = &report.filters.passed;
         assert_eq!(
@@ -7285,6 +7362,7 @@ mod tests {
                 None
             );
         }
+        check_publication(&observed);
         let report = analyze_coverage_results(&observed).unwrap();
         assert_eq!(
             report.filters.passed,
@@ -7299,6 +7377,7 @@ mod tests {
             .push(raw("skipped first", 1, "passed", &["b"]));
         let passing = passing_coverage_results(&retried.raw_results);
         assert_eq!(silent_left_out(&retried.raw_results, &passing), None);
+        check_publication(&retried);
         let report = analyze_coverage_results(&retried).unwrap();
         assert_eq!(
             report.filters.passed,

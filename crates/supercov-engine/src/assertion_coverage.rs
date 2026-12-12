@@ -414,10 +414,17 @@ pub struct InputPoint {
 }
 
 pub fn assessment_input(report: &CoverageReport) -> AssessmentInput {
-    let view = &report.filters.passed;
+    assessment_for(&report.filters.passed, &BTreeSet::new())
+}
+
+pub(crate) fn assessment_for(
+    view: &crate::coverage_report::CoverageView,
+    omitted: &BTreeSet<String>,
+) -> AssessmentInput {
     let tests = view
         .tests
         .iter()
+        .filter(|test| !omitted.contains(&test.id))
         .map(|test| InputTest {
             id: test.id.clone(),
             file: test.file.clone(),

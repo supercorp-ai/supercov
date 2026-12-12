@@ -14,7 +14,8 @@ use crate::{
         CoverageCount, CoverageSummary, McdcVector, find_witnesses_for_conditions,
     },
     coverage_report::{
-        CoverageModel, CoverageReport, CoverageView, TransportStats, coverage_summary_for_tests,
+        CoverageModel, CoverageReport, CoverageView, TestCoverageResult, TransportStats,
+        coverage_summary_for_tests,
     },
     interned::Id,
     query_index::{QueryIndex, QueryIndexError, QueryIndexSection},
@@ -884,14 +885,12 @@ type Selected = crate::interned::FastSet<String>;
 /// The kind a file's coverage by every test together is filed under.
 pub const ALL_TESTS: &str = "";
 
-fn projections(view: &CoverageView) -> Vec<(Option<String>, Option<String>, Selected)> {
-    let kinds = view
-        .tests
+fn projections(tests: &[&TestCoverageResult]) -> Vec<(Option<String>, Option<String>, Selected)> {
+    let kinds = tests
         .iter()
         .map(|test| test.provenance.kind.clone())
         .collect::<BTreeSet<_>>();
-    let runners = view
-        .tests
+    let runners = tests
         .iter()
         .map(|test| test.provenance.runner.clone())
         .collect::<BTreeSet<_>>();
@@ -911,8 +910,7 @@ fn projections(view: &CoverageView) -> Vec<(Option<String>, Option<String>, Sele
     selectors
         .into_iter()
         .filter_map(|(kind, runner)| {
-            let selected = view
-                .tests
+            let selected = tests
                 .iter()
                 .filter(|test| {
                     kind.as_ref()
@@ -1161,6 +1159,7 @@ fn projected_all<'a>(
 }
 
 fn projection_record(
+    tests: &[&TestCoverageResult],
     (view_id, view, scope): (CoverageViewId, &CoverageView, &Option<ScopeProjection<'_>>),
     (selected, projected): (Option<&Selected>, &Projected),
     kind: Option<&str>,
@@ -1313,8 +1312,7 @@ fn projection_record(
         ),
     );
 
-    let selected_tests = view
-        .tests
+    let selected_tests = tests
         .iter()
         .filter(|test| selected.is_none_or(|selected| selected.contains(&test.id)))
         .collect::<Vec<_>>();
@@ -2048,6 +2046,25 @@ pub fn coverage_index_sections(
         .map(Ok::<_, CoverageIndexError>),
         report.passed_is_whole,
         Some(&report.view),
+        None,
+    )?;
+    sections.extend(mutation_sections(report.mutation.as_ref())?);
+    Ok(sections)
+}
+
+pub(crate) fn publication_sections(
+    report: &crate::coverage_report::AnalyzedViews,
+) -> Result<Vec<QueryIndexSection>, CoverageIndexError> {
+    let mut sections = sections_from(
+        [
+            (CoverageViewId::All, &report.view),
+            (CoverageViewId::Passed, report.passing_observations()),
+            (CoverageViewId::Failed, &report.failed),
+        ]
+        .map(Ok::<_, CoverageIndexError>),
+        report.passed_is_whole,
+        Some(&report.view),
+        report.passed.is_none().then_some(&report.omitted),
     )?;
     sections.extend(mutation_sections(report.mutation.as_ref())?);
     Ok(sections)
@@ -2063,7 +2080,7 @@ where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
-    sections_from(views, false, None)
+    sections_from(views, false, None, None)
 }
 
 /// [`coverage_index_sections_from`], told whether the passed view is the
@@ -2083,7 +2100,7 @@ where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
-    sections_from(views, passed_is_whole, None)
+    sections_from(views, passed_is_whole, None, None)
 }
 
 /// Where the whole view's own records lie in each section, as (start, end)
@@ -2193,6 +2210,7 @@ fn sections_from<V, E>(
     views: impl IntoIterator<Item = Result<(CoverageViewId, V), E>>,
     passed_is_whole: bool,
     whole_view: Option<&crate::coverage_report::CoverageView>,
+    omitted: Option<&BTreeSet<String>>,
 ) -> Result<Vec<QueryIndexSection>, E>
 where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
@@ -2295,9 +2313,17 @@ where
             test_decisions.len(),
         ]);
         let view = owned.borrow();
+        // A shared passed view points at the whole observation tables.
+        // Exclude the silent tests from every selection and all counts.
+        let excluded = omitted.filter(|_| id == CoverageViewId::Passed);
+        let tests = view
+            .tests
+            .iter()
+            .filter(|test| excluded.is_none_or(|ids| !ids.contains(&test.id)))
+            .collect::<Vec<_>>();
         let copied = blocks.as_ref().filter(|_| {
             id == CoverageViewId::Passed
-                && whole_view.is_some_and(|whole| copies_whole(whole, view))
+                && (excluded.is_some() || whole_view.is_some_and(|whole| copies_whole(whole, view)))
         });
         let mut recorded = WholeBlocks::default();
         check_view(view)?;
@@ -2310,10 +2336,9 @@ where
         // read e2e 18.18%, every other kind 0.00% and 100.00% in all, and
         // nothing said that the rest ran while no test was running. Filed
         // under the name the tests' own dimension has, which no kind can be.
-        let tested = crate::coverage_report::entries_in_kind_rows(view)
-            .into_iter()
-            .collect::<Selected>();
-        let selections = projections(view);
+        let attributed = crate::coverage_report::entries_in_kind_rows(tests.iter().copied());
+        let tested = attributed.iter().cloned().collect::<Selected>();
+        let selections = projections(&tests);
         let mut projected = projected_all(
             view,
             selections
@@ -2324,6 +2349,7 @@ where
         .into_iter();
         let whole = projected.next().expect("the whole view is projected");
         projection_records.extend_from_slice(&projection_record(
+            &tests,
             (id, view, &scope),
             (None, &whole),
             None,
@@ -2359,7 +2385,7 @@ where
         }
         recorded.lines = (at, line_records.len());
         if let Some(copied) = copied {
-            for test in &view.tests {
+            for test in tests.iter().copied() {
                 let ranges = &copied.tests[test.id.as_str()];
                 copy_as_passed(&mut test_summaries, ranges[0], TEST_SUMMARY_RECORD_SIZE);
                 copy_as_passed(&mut test_retries, ranges[1], TEST_RETRY_RECORD_SIZE);
@@ -2369,7 +2395,7 @@ where
                 mark_also_passed(&mut test_decisions, ranges[5], TEST_DECISION_RECORD_SIZE);
             }
         } else {
-            for test in &view.tests {
+            for test in tests.iter().copied() {
                 let at = [
                     test_summaries.len(),
                     test_retries.len(),
@@ -2698,7 +2724,13 @@ where
         ];
         recorded.obligations = std::array::from_fn(|at_| (at[at_], end[at_]));
         let unnamed = || CoverageIndexError::InvalidRecord("dimension name");
-        for value in &view.coverage_by_kind {
+        let kept =
+            excluded.map(|_| crate::coverage_report::kept_dimensions(view, tests.iter().copied()));
+        let (kinds, runners) = kept.as_ref().map_or(
+            (&view.coverage_by_kind, &view.coverage_by_runner),
+            |(k, r)| (k, r),
+        );
+        for value in kinds {
             let name = value.kind.as_deref().ok_or_else(unnamed)?;
             dimensions.extend_from_slice(&dimension_record(
                 id,
@@ -2708,7 +2740,7 @@ where
                 &mut strings,
             ));
         }
-        for value in &view.coverage_by_runner {
+        for value in runners {
             let name = value.runner.as_deref().ok_or_else(unnamed)?;
             dimensions.extend_from_slice(&dimension_record(
                 id,
@@ -2718,7 +2750,7 @@ where
                 &mut strings,
             ));
         }
-        let role = |role: &str| view.tests.iter().filter(|test| test.role == role).count();
+        let role = |role: &str| tests.iter().filter(|test| test.role == role).count();
         dimensions.extend_from_slice(&dimension_record(
             id,
             CoverageDimension::Tests,
@@ -2728,15 +2760,14 @@ where
                 runner: None,
                 tests: role("test"),
                 setups: role("setup"),
-                attributed: view
-                    .tests
+                attributed: tests
                     .iter()
                     .filter(|test| {
                         test.role == "test"
                             && crate::coverage_report::coverage_is_its_own(&test.attribution)
                     })
                     .count(),
-                summary: crate::coverage_report::summary_for_tests(view).expect(CHECKED),
+                summary: coverage_summary_for_tests(view, &attributed).expect(CHECKED),
             },
             &mut strings,
         ));
@@ -2756,6 +2787,7 @@ where
         for (kind, runner, selected) in &selections {
             let projected = projected.next().expect("each selection is projected");
             projection_records.extend_from_slice(&projection_record(
+                &tests,
                 (id, view, &scope),
                 (Some(selected), &projected),
                 kind.as_deref(),
@@ -6930,6 +6962,7 @@ mod tests {
                 .map(Ok),
                 false,
                 None,
+                None,
             )
             .unwrap();
             built.extend(mutation_sections(whole.mutation.as_ref()).unwrap());
@@ -6976,6 +7009,7 @@ mod tests {
                 .map(Ok),
                 false,
                 None,
+                None,
             )
             .unwrap();
             built.extend(mutation_sections(run.mutation.as_ref()).unwrap());
@@ -7017,6 +7051,7 @@ mod tests {
                 ]
                 .map(Ok),
                 false,
+                None,
                 None,
             )
             .unwrap();
@@ -7167,6 +7202,7 @@ mod tests {
             ]
             .map(Ok),
             false,
+            None,
             None,
         )
         .unwrap();

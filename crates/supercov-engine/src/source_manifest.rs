@@ -507,7 +507,7 @@ pub(crate) fn prepare_publication_with(
     root: &Path,
     directory: &Path,
     metadata: &RunMetadata,
-    analysed: Option<&CoverageReport>,
+    analysed: Option<&crate::coverage_report::CoverageView>,
     archived: Option<RunManifest>,
 ) -> Result<(), String> {
     if metadata.merged == Some(true) {
@@ -533,14 +533,14 @@ pub(crate) fn prepare_publication_with(
     let analysed = match analysed {
         Some(report) => Some(report),
         None => {
-            owned = coverage(&run).ok();
+            owned = coverage(&run).ok().map(|report| report.view);
             owned.as_ref()
         }
     };
     // What each test ran, so a later edit can be told apart from code the test
     // never reached. Evidence that will not analyse leaves the record out.
     if let Some(executions) = analysed.and_then(|report| {
-        executions(
+        view_executions(
             report,
             &input.manifest,
             current.as_ref().ok().map(|inputs| &inputs.files),
@@ -571,6 +571,14 @@ pub fn executions(
     manifest: &InputManifest,
     sources: Option<&Files>,
 ) -> Option<Executions> {
+    view_executions(&coverage.view, manifest, sources)
+}
+
+fn view_executions(
+    coverage: &crate::coverage_report::CoverageView,
+    manifest: &InputManifest,
+    sources: Option<&Files>,
+) -> Option<Executions> {
     // Each point's file, by index into `files`, and unit. Hits are looked up
     // millions of times on a large run, so the lookup hashes with Fx and a
     // test's hits are grouped by file index before any name is copied.
@@ -581,7 +589,7 @@ pub fn executions(
     // Where each source's lines start, found once per file: walking the file
     // for each of its points was most of publishing a run that ran no test.
     let mut line_starts_by_file: crate::interned::FastMap<&str, Vec<usize>> = Default::default();
-    for point in &coverage.view.points {
+    for point in &coverage.points {
         let meta = &point.meta;
         let Some(code) = manifest
             .files
@@ -619,7 +627,7 @@ pub fn executions(
     // credited with has no test file, and the loop below skips it -- which is
     // exactly the record a parallel suite's coverage lives in.
     let mut covered_by_file = vec![Vec::new(); files.len()];
-    for test in &coverage.view.tests {
+    for test in &coverage.tests {
         for hit in &test.hits {
             if let Some((file, unit)) = located.get(hit.as_str()) {
                 covered_by_file[*file].push(*unit);
@@ -639,7 +647,7 @@ pub fn executions(
         .collect::<BTreeMap<_, _>>();
 
     let mut tests: BTreeMap<TestSelector, Execution> = BTreeMap::new();
-    for test in &coverage.view.tests {
+    for test in &coverage.tests {
         let Some(file) = &test.file else {
             continue;
         };
@@ -2016,7 +2024,13 @@ mod tests {
         metadata: &RunMetadata,
         analysed: Option<&CoverageReport>,
     ) -> Result<(), String> {
-        prepare_publication_with(root, directory, metadata, analysed, None)
+        prepare_publication_with(
+            root,
+            directory,
+            metadata,
+            analysed.map(|report| &report.view),
+            None,
+        )
     }
 
     fn recorded(run: &StoredRun) -> Executions {
