@@ -264,6 +264,11 @@ type EventColumns, read = closed {
 
 type EventId, read = string | uint
 
+type EventRuns, read = closed {
+  phases: [string]
+  data: [int]
+}
+
 type Execution, written = closed {
   test: TestSelector
   passed: boolean
@@ -793,6 +798,7 @@ type RuntimeSnapshot, read = closed {
   hits?: [string]
   events?: [RuntimeEvent]
   eventColumns?: EventColumns | null
+  eventRuns?: EventRuns | null
   logicals?: [LogicalSnapshot]
   comparisons?: [ComparisonSnapshot]
   phaseId?: string | null

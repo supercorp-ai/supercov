@@ -577,9 +577,51 @@ function coverageSnapshot() {
     snapshot.comparisons = comparisonSnapshot();
   return snapshot;
 }
+// A Vitest worker has one environment. Consecutive events often have
+// the same millisecond and phase too. Write those once per run, retaining
+// the order and every individual hit and decision, including clock jumps.
+function snapshotEventRuns(log, decisions) {
+  const vectors = new Map();
+  for (const decision of decisions)
+    for (const vector of decision.vectors)
+      builtinMapSet.call(vectors, vector, -1 - vectors.size);
+  const phases = new Map();
+  const data = [];
+  let timestamp = 0;
+  let phase;
+  let count;
+  for (let position = 0; position < log.id.length; position += 1) {
+    if (log.environment[position] !== "server")
+      return;
+    const time = log.timestampMs[position];
+    const current = log.phaseId[position] || void 0;
+    if (position === 0 || time !== timestamp || current !== phase) {
+      let at = -1;
+      if (current !== void 0) {
+        at = builtinMapGet.call(phases, current);
+        if (at === void 0) {
+          at = phases.size;
+          builtinMapSet.call(phases, current, at);
+        }
+      }
+      if (!Number.isSafeInteger(time - timestamp))
+        return;
+      data.push(time - timestamp, at, 0);
+      count = data.length - 1;
+      timestamp = time;
+      phase = current;
+    }
+    const id = log.type[position] === "hit" ? log.id[position] : builtinMapGet.call(vectors, log.vector[position]);
+    if (typeof id !== "number")
+      return;
+    data[count] += 1;
+    data.push(id);
+  }
+  return { phases: [...phases.keys()], data };
+}
 // coverageSnapshot as snapshots.mjs's columnarEvents gives it, built from the
 // columns the events are kept in rather than from an object per event.
-function coverageSnapshotColumns() {
+function coverageSnapshotColumns(groupEvents = false) {
   const log = state.eventLog;
   const decisions = decisionSnapshot();
   const hits = [...state.hits];
@@ -589,6 +631,11 @@ function coverageSnapshotColumns() {
   const comparisons = state.comparisons.size ? { comparisons: comparisonSnapshot() } : {};
   if (log.id.length === 0)
     return { decisions, hits, events: [], logicals, ...comparisons };
+  if (groupEvents) {
+    const eventRuns = snapshotEventRuns(log, decisions);
+    if (eventRuns)
+      return { decisions, hits, logicals, ...comparisons, eventRuns };
+  }
   const tables = { types: /* @__PURE__ */ new Map(), phases: /* @__PURE__ */ new Map(), environments: /* @__PURE__ */ new Map() };
   const index = (table, value) => {
     let found = table.get(value);

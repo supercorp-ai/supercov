@@ -261,11 +261,91 @@ struct RuntimeSnapshotWire {
     #[serde(default)]
     event_columns: Option<EventColumns>,
     #[serde(default)]
+    event_runs: Option<EventRuns>,
+    #[serde(default)]
     logicals: Vec<LogicalSnapshot>,
     #[serde(default)]
     comparisons: Vec<ComparisonSnapshot>,
     #[serde(default)]
     phase_id: Option<String>,
+}
+
+/// Consecutive Vitest worker events with a common clock and phase.
+/// A run starts with a timestamp delta, phase (-1 for none), and count.
+/// Nonnegative references index hits. The complement of a negative
+/// reference indexes vectors in decision order, then observation order.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct EventRuns {
+    phases: Vec<String>,
+    data: Vec<i64>,
+}
+
+impl EventRuns {
+    fn decode(
+        self,
+        hits: &[String],
+        decisions: &[DecisionSnapshot],
+        phase_only: bool,
+    ) -> Result<Vec<RuntimeEvent>, String> {
+        let vectors = decisions
+            .iter()
+            .flat_map(|d| d.vectors.iter().map(|v| (&d.id, v)))
+            .collect::<Vec<_>>();
+        let mut events = Vec::new();
+        let mut data = self.data.as_slice();
+        let mut timestamp = 0_i64;
+        while !data.is_empty() {
+            let [delta, phase, count, rest @ ..] = data else {
+                return Err("incomplete event run header".into());
+            };
+            timestamp = timestamp
+                .checked_add(*delta)
+                .ok_or("an event timestamp overflows")?;
+            let phase_id = match *phase {
+                -1 => None,
+                at => Some(
+                    self.phases
+                        .get(usize::try_from(at).unwrap_or(usize::MAX))
+                        .ok_or("an event phase outside its table")?,
+                ),
+            };
+            let (references, tail) = usize::try_from(*count)
+                .ok()
+                .filter(|n| *n > 0)
+                .and_then(|n| rest.split_at_checked(n))
+                .ok_or("invalid event run length")?;
+            data = tail;
+            references
+                .iter()
+                .try_for_each(|&reference| -> Result<(), String> {
+                    let (event_type, id, vector) = if reference < 0 {
+                        let &(id, vector) = vectors
+                            .get(usize::try_from(!reference).unwrap_or(usize::MAX))
+                            .ok_or("an event naming a vector the snapshot does not have")?;
+                        ("decision", id, Some(vector))
+                    } else {
+                        let id = hits
+                            .get(usize::try_from(reference).unwrap_or(usize::MAX))
+                            .ok_or("an event naming a hit the snapshot does not have")?;
+                        ("hit", id, None)
+                    };
+                    if !phase_only || phase_id.is_some() {
+                        events.push(RuntimeEvent {
+                            event_type: event_type.to_owned(),
+                            id: id.clone(),
+                            vector: vector.cloned(),
+                            timestamp_ms: timestamp,
+                            phase_id: phase_id.cloned(),
+                            environment: "server".into(),
+                        });
+                    }
+                    Ok(())
+                })?;
+        }
+        Ok(events)
+    }
 }
 
 /// Events by column. `type`, `phase` and `environment` index the tables of
@@ -417,6 +497,16 @@ impl RuntimeSnapshotWire {
     fn into_snapshot(self, explicit_only: bool) -> Result<RuntimeSnapshot, String> {
         let wire = self;
         let mut events = wire.events;
+        if let Some(runs) = wire.event_runs {
+            if wire.event_columns.is_some() || !events.is_empty() {
+                return Err("a snapshot mixing event runs with other events".into());
+            }
+            events = runs.decode(
+                &wire.hits,
+                &wire.decisions,
+                explicit_only && !wire.hits.is_empty(),
+            )?;
+        }
         if let Some(columns) = wire.event_columns {
             // An events-only record also establishes the presence of
             // observations for the runner's identity checks.
@@ -5314,6 +5404,64 @@ mod tests {
         assert_eq!(again.comparisons, read.comparisons);
         let plain = serde_json::to_string(&RuntimeSnapshot::default()).unwrap();
         assert!(!plain.contains("comparisons"), "{plain}");
+    }
+
+    #[test]
+    fn vitest_event_runs_restore_the_order_and_check_every_reference() {
+        let snapshot = serde_json::json!({
+            "hits": ["a","b"],
+            "decisions": [{"id":"d", "vectors":[{"values":[true,null], "outcome":true},{"values":[false,true],"outcome":false}]}],
+            "eventRuns":{"phases":["p"], "data":[10,-1,2,0,-2,-3,0,3,-1,1,-2]}
+        });
+        let mut record = serde_json::to_value(raw("a", 0, "passed", &[])).unwrap();
+        record["runtime"] = serde_json::json!([snapshot]);
+        record["provenance"]["runner"] = serde_json::json!("vitest");
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let mut expected: RawTestResult = serde_json::from_slice(&bytes).unwrap();
+        let events = &expected.runtime[0].events;
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.id.as_str(), e.timestamp_ms, e.phase_id.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("a", 10, None),
+                ("d", 10, None),
+                ("d", 7, Some("p")),
+                ("b", 7, Some("p")),
+                ("d", 7, Some("p"))
+            ]
+        );
+        assert_eq!(events[1].vector, events[4].vector);
+        assert_ne!(events[1].vector, events[2].vector);
+        expected.runtime[0].events.drain(..2);
+        assert_eq!(javascript_view_result(&bytes).unwrap(), expected);
+        for bad in [
+            vec![1],
+            vec![0, 0, 0],
+            vec![0, 0, -1],
+            vec![0, 0, 2, 0],
+            vec![0, -2, 1, 1],
+            vec![0, 1, 1, 1],
+            vec![0, -1, 1, 2],
+            vec![0, -1, 1, i64::MIN],
+            vec![i64::MAX, -1, 1, 0, 1, 0, 1, 1],
+        ] {
+            let mut invalid = record.clone();
+            invalid["runtime"][0]["eventRuns"]["data"] = serde_json::json!(bad);
+            assert!(javascript_view_result(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
+        for extra in [
+            serde_json::json!({"events":[expected.runtime[0].events[0]]}),
+            serde_json::json!({"eventColumns":{"types":[],"phases":[],"environments":[],"id":[],"type":[],"phase":[],"environment":[],"t":[]}}),
+        ] {
+            let mut invalid = record.clone();
+            invalid["runtime"][0]
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(javascript_view_result(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
     }
 
     #[test]

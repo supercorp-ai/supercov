@@ -162,3 +162,33 @@ test("a test's record written with its pages' kept texts is its JSON.stringify",
   assert.equal(recordLine(record), JSON.stringify(record));
   assert.equal(recordLine({ ...record, browser: [] }), JSON.stringify({ ...record, browser: [] }));
 });
+
+test("Vitest decision references restore interleaved vectors and repeated phases in event order", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  runtime.resetCoverage("references");
+  const file = runtime.registerProbeV2({
+    file: "src/ref.js", key: "ref", points: 1, decisionWidths: [2, 1], pointAliases: [], decisionAliases: [],
+  });
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+  try {
+    for (const phaseId of ["t-0:before", "t-0:after"]) {
+      runtime.withCoverageCarrier({ scope, phaseId }, () => {
+        runtime.coverageHitV2(file, 0);
+        runtime.mcdcEndV2(file, 0, 2, true);
+        runtime.mcdcEndV2(file, 1, 2, true);
+        runtime.mcdcEndV2(file, 0, 1, false);
+      });
+    }
+    const packed = JSON.parse(JSON.stringify(runtime.coverageSnapshotColumns(true)));
+    assert.deepEqual(packed.eventRuns.phases, ["t-0:before", "t-0:after"]);
+    assert.deepEqual(eventsOfColumns(packed), runtime.coverageSnapshot());
+    packed.eventRuns.data[3] = -4;
+    assert.throws(() => eventsOfColumns(packed), /invalid event reference/);
+    packed.eventRuns.data[2] = 0;
+    assert.throws(() => eventsOfColumns(packed), /invalid event run/);
+  } finally {
+    runtime.resetCoverage();
+  }
+});

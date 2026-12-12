@@ -128,6 +128,31 @@ export function expandSnapshot(value) {
  * back. Anything else is returned as it is.
  */
 export function eventsOfColumns(snapshot) {
+    if (snapshot?.eventRuns) {
+        const { eventRuns: { data, phases }, ...rest } = snapshot;
+        const vectors = rest.decisions.flatMap(({ id, vectors }) => vectors.map(vector => ({ id, vector })));
+        const events = [];
+        let timestampMs = 0;
+        for (let i = 0; i < data.length;) {
+            timestampMs += data[i++];
+            const phase = data[i++];
+            const count = data[i++];
+            if (!Number.isSafeInteger(count) || count < 1 || count > data.length - i || (phase !== -1 && phases[phase] === undefined))
+                throw new Error("invalid event run");
+            for (let n = 0; n < count; n++) {
+                const index = data[i++];
+                const event = index < 0 ? { type: "decision", ...vectors[-1 - index] } : { type: "hit", id: rest.hits[index] };
+                if (event.id === undefined)
+                    throw new Error("invalid event reference");
+                event.timestampMs = timestampMs;
+                if (phase !== -1)
+                    event.phaseId = phases[phase];
+                event.environment = "server";
+                events.push(event);
+            }
+        }
+        return { ...rest, events };
+    }
     const columns = snapshot?.eventColumns;
     if (!columns || typeof columns !== "object")
         return snapshot;
