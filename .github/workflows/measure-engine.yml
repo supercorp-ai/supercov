@@ -1,0 +1,45 @@
+name: Compare planning and coverage
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          ref: v5.1.0
+          path: base
+      - uses: actions/checkout@v6
+        with:
+          ref: 3a9ef005d2e548d9afa4d83dc314020637892938
+          path: candidate
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: strong-js-bench
+          save-if: false
+      - name: Build each binary
+        run: |
+          export CARGO_TARGET_DIR="$PWD/target"
+          for variant in base candidate; do
+            cp compare.rs "$variant/crates/supercov-engine/examples/compare.rs"
+            touch "$variant"/crates/supercov-engine/src/{coverage_analysis,coverage_index,rust_runtime,strong_plan}.rs
+            (cd "$variant" && cargo build --profile measure -p supercov --bin supercov && cargo build --profile measure -p supercov-engine --example compare --example publish_profile)
+            mkdir "$RUNNER_TEMP/$variant"
+            cp target/measure/{supercov,examples/compare,examples/publish_profile} "$RUNNER_TEMP/$variant/"
+          done
+          ! cmp "$RUNNER_TEMP/base/supercov" "$RUNNER_TEMP/candidate/supercov"
+      - name: Compare hot paths
+        run: |
+          for v in base candidate candidate base; do
+            echo "$v"
+            "$RUNNER_TEMP/$v/compare"
+          done
+      - name: Compare per-test answers and timed plans
+        run: python3 compare.py
