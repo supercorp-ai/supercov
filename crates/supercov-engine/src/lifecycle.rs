@@ -1016,6 +1016,10 @@ pub(crate) fn archive_and_analyze(
         let raw = crate::evidence_archive::write_canonical_archive(&entries, &request.archive_path);
         (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
     });
+    let actual = report.as_ref().expect("direct report");
+    let reread = crate::coverage_report::analyze_coverage_archive(request).expect("archived report");
+    assert!(actual == &reread, "direct report differs from archived report");
+    eprintln!("[verification] identical direct and reloaded reports for {} tests", actual.view.tests.len());
     std::thread::spawn(move || drop(entries));
     Ok((
         raw.map_err(|error| error.to_string())?,
