@@ -1,11 +1,11 @@
-run run_f32a7a082edc4d4b
+run run_86e5c050cd6d91fb
 command: python3 -m pytest -q
 
 Coverage
   Lines      71.43% (10/14)
   Branches   58.33% (7/12)
   MC/DC      40.00% (2/5)
-Assertions   not assessed — npx supercov runs run_f32a7a082edc4d4b assertions assess
+Assertions   not assessed — npx supercov runs run_86e5c050cd6d91fb assertions assess
 
 By test kind
   unit            3 test(s)  lines  64.29%  branches  58.33%  MC/DC  40.00%
@@ -26,9 +26,9 @@ Remaining
   Files with measurement limits     0
 
 Commands
-  npx supercov runs 'run_f32a7a082edc4d4b' files
-  npx supercov runs 'run_f32a7a082edc4d4b' gaps
-  npx supercov runs 'run_f32a7a082edc4d4b' kinds
-  npx supercov runs 'run_f32a7a082edc4d4b' runners
-  npx supercov runs 'run_f32a7a082edc4d4b' scope
-  npx supercov runs run_f32a7a082edc4d4b --help
+  npx supercov runs 'run_86e5c050cd6d91fb' files
+  npx supercov runs 'run_86e5c050cd6d91fb' gaps
+  npx supercov runs 'run_86e5c050cd6d91fb' kinds
+  npx supercov runs 'run_86e5c050cd6d91fb' runners
+  npx supercov runs 'run_86e5c050cd6d91fb' scope
+  npx supercov runs run_86e5c050cd6d91fb --help
