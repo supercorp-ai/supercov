@@ -197,6 +197,9 @@ let askStats = async () => undefined;
 // (vitestStrongSpawner.mjs's stand-ins ask as Vitest tells them the file),
 // and whether any copy got its assignment this way.
 let claimRun;
+// A continuous pass can read a failure as soon as the worker has written it.
+// The message carries no verdict. The usual file and baseline checks decide.
+let wakeOnFailure;
 let mainClaims = false;
 // The continuous pass learns each test file's project and environment from
 // Vitest's "start" to its worker.
@@ -355,6 +358,10 @@ function forkThroughSpawner(ahead) {
                 this.stderr.write(record.stderr);
             else if ("message" in record) {
                 const message = record.message;
+                if (message?.supercovStrongFailure === true) {
+                    wakeOnFailure?.();
+                    return;
+                }
                 // The kept "start" was answered already: the process's own
                 // answer lets the "run" go, or fails it.
                 if (this.pendingRun && message?.__vitest_worker_response__ && message.type === "started") {
@@ -418,7 +425,7 @@ function forkThroughSpawner(ahead) {
                     context: {
                         ...message.context,
                         files,
-                        providedContext: { ...provided, supercovStrong: { ...provided.supercovStrong, claim: claimed.index } },
+                        providedContext: { ...provided, supercovStrong: { ...provided.supercovStrong, claim: claimed.index, notifyFailure: Boolean(wakeOnFailure) } },
                     },
                 };
             }
@@ -2120,7 +2127,14 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             });
             let cancelled = false;
             while (!settledRun) {
-                await Promise.race([ran, pause(CONTINUOUS_LOOK_MS)]);
+                let timer;
+                const changed = new Promise((resolve) => {
+                    wakeOnFailure = resolve;
+                    timer = setTimeout(resolve, CONTINUOUS_LOOK_MS);
+                });
+                await Promise.race([ran, changed]);
+                wakeOnFailure = undefined;
+                clearTimeout(timer);
                 look();
                 if (over && !cancelled) {
                     cancelled = true;

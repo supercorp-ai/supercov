@@ -14,6 +14,7 @@
 import { appendFileSync, readFileSync, existsSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { isMainThread } from "node:worker_threads";
+import { installCompileCache, saveCompileCache } from "./atomic.mjs";
 import { afterAll, afterEach, beforeAll, beforeEach, inject, vi } from "vitest";
 
 /** The test file's path from the project root, as the plan names it. */
@@ -66,6 +67,7 @@ function claim() {
     return {
         ...JSON.parse(readFileSync(`${directory}/${index}.json`, "utf8")),
         // The mutant got its verdict from another copy meanwhile.
+        notifyFailure: provided.notifyFailure,
         skip: existsSync(`${directory}/${index}.skip`),
         out: `${directory}/${index}.out`,
         claimed: { log: `${provided.stage}/claimed`, line: `${key}/${index}` },
@@ -95,6 +97,10 @@ if (claimed?.surplus || claimed?.skip) {
 // Loaded only by a copy that runs.
 const runtime = globalThis.__SUPERCOV_DIRECT_RUNTIME__ ?? (await import("./runtime.mjs"));
 const assignment = claimed;
+// The baseline leaves V8's compiled modules for the isolated copies. Each
+// copy still evaluates the code and switches on its own mutant.
+installCompileCache(process.env["SUPERCOV_COMPILE_CACHE"], true);
+afterAll(saveCompileCache);
 const chosen = new Set(assignment?.tests ?? []);
 let killed = false;
 // Set once the active mutant was evaluated past the hit limit.
@@ -236,8 +242,17 @@ afterEach((context) => {
     // A test that fails without the mutant too (its file's baseline says)
     // decides nothing: the copy goes on past it.
     const failsWithout = !limitNow && assignment.continueAfter?.includes(`vitest:${context.task.id}`);
-    if ((failed || limitNow) && assignment.mutant && !failsWithout)
+    if ((failed || limitNow) && assignment.mutant && !failsWithout) {
         killed = true;
+        // The report above is durable before waking the reporter. When the
+        // channel is gone its regular poll still reads the same report.
+        if (assignment.notifyFailure && isMainThread && process.connected) {
+            try {
+                process.send({ supercovStrongFailure: true }, () => {});
+            }
+            catch {}
+        }
+    }
 });
 
 // Work a mutant left going after the tests (a loop that never ends between
