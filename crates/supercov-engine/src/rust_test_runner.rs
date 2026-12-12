@@ -10,6 +10,7 @@
 
 use crate::fault_fs as fs;
 use crate::fault_process::Launch;
+use crate::interned::{FastMap, FastSet};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -94,12 +95,15 @@ impl RustFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        for (index, result) in self.request.raw_results.iter().enumerate() {
-            entries.push(EvidenceArchiveEntry {
+        let records = crate::threads::parallel_map(&self.request.raw_results, |result| {
+            serde_json::to_vec(result).expect("plain data serializes")
+        });
+        entries.extend(records.into_iter().enumerate().map(|(index, contents)| {
+            EvidenceArchiveEntry {
                 path: result_path(index),
-                contents: serde_json::to_vec(result).expect("plain data serializes"),
-            });
-        }
+                contents,
+            }
+        }));
         entries
     }
 }
@@ -1370,10 +1374,10 @@ struct PendingRecord {
 /// The manifest and the probe layout stay fixed while a batch of tests
 /// is read. Share their lookups, keeping observations local to each attempt.
 pub(crate) struct EvidenceIndex<'a> {
-    points: BTreeSet<&'a str>,
-    asserting: BTreeMap<&'a str, &'a crate::coverage_report::PointMeta>,
-    alternatives: BTreeSet<&'a str>,
-    decisions: BTreeMap<&'a str, &'a crate::coverage_report::DecisionMeta>,
+    points: FastSet<&'a str>,
+    asserting: FastMap<&'a str, &'a crate::coverage_report::PointMeta>,
+    alternatives: FastSet<&'a str>,
+    decisions: FastMap<&'a str, &'a crate::coverage_report::DecisionMeta>,
 }
 
 impl<'a> EvidenceIndex<'a> {
@@ -1424,7 +1428,7 @@ pub(crate) fn snapshot_reader(
 }
 
 /// Every branch alternative of `manifest`, by id.
-fn manifest_alternatives(manifest: &CoverageManifest) -> BTreeSet<&str> {
+fn manifest_alternatives(manifest: &CoverageManifest) -> FastSet<&str> {
     manifest
         .branches
         .iter()
@@ -1438,7 +1442,7 @@ fn manifest_alternatives(manifest: &CoverageManifest) -> BTreeSet<&str> {
 }
 
 /// Every obligation behind a `#[cfg]` the target alone does not settle.
-fn gated_obligations(probes: &crate::rust_instrumenter::RustProbeLayout) -> BTreeSet<&str> {
+fn gated_obligations(probes: &crate::rust_instrumenter::RustProbeLayout) -> FastSet<&str> {
     probes
         .cfgs
         .iter()
@@ -1453,16 +1457,15 @@ fn gated_obligations(probes: &crate::rust_instrumenter::RustProbeLayout) -> BTre
 /// whether `entry` is anything but such a `missed`.
 fn keeps(
     entry: &crate::rust_runtime::RustProbeEntry,
-    known: &BTreeSet<&str>,
-    gated: &BTreeSet<&str>,
+    known: &FastSet<&str>,
+    gated: &FastSet<&str>,
 ) -> bool {
     let crate::rust_runtime::RustProbeObservation::Hit { id } = &entry.observation else {
         return true;
     };
-    known.contains(id.as_str())
-        || !id
-            .strip_suffix(":missed")
-            .is_some_and(|branch| gated.contains(branch))
+    !id.strip_suffix(":missed")
+        .is_some_and(|branch| gated.contains(branch))
+        || known.contains(id.as_str())
 }
 
 /// What the tests recorded of the alternatives `settled` left out of
@@ -1505,7 +1508,9 @@ pub(crate) fn snapshot_regions(
         alternatives,
         decisions,
     } = index;
-    let mut hits = BTreeSet::new();
+    // Hit order in the snapshot is lexical. Events keep observation order,
+    // including observations from other regions of this attempt.
+    let mut hits = Vec::new();
     let mut values = BTreeMap::<String, BTreeSet<String>>::new();
     let mut vectors = BTreeMap::<String, BTreeSet<(Vec<Option<bool>>, bool)>>::new();
     // Records a thread wrote since its last assertion. An assertion witnesses
@@ -1537,7 +1542,7 @@ pub(crate) fn snapshot_regions(
                     if !points.contains(id.as_str()) && !alternatives.contains(id.as_str()) {
                         return Err(RustTestRunnerError::UnknownProbe(id));
                     }
-                    hits.insert(id.clone());
+                    hits.push(id.clone());
                     pending.entry(thread).or_default().push(PendingRecord {
                         event_type: "hit",
                         id,
@@ -1560,7 +1565,7 @@ pub(crate) fn snapshot_regions(
                             actual: values.len(),
                         });
                     }
-                    hits.insert(format!(
+                    hits.push(format!(
                         "{}:outcome:{}",
                         meta.id,
                         if outcome { "true" } else { "false" }
@@ -1614,6 +1619,8 @@ pub(crate) fn snapshot_regions(
             }
         }
     }
+    hits.sort_unstable();
+    hits.dedup();
     let mut decision_snapshots = Vec::new();
     for (id, observed) in vectors {
         decision_snapshots.push(DecisionSnapshot {
@@ -1627,7 +1634,7 @@ pub(crate) fn snapshot_regions(
     Ok(RustEvidence {
         snapshot: RuntimeSnapshot {
             decisions: decision_snapshots,
-            hits: hits.into_iter().collect(),
+            hits,
             events,
             logicals: Vec::new(),
             comparisons: values
@@ -2813,14 +2820,21 @@ pub fn run_prepared_rust_tests(
         .collect::<Vec<_>>();
     crate::rust_libtest_report::write_reports(diagnostics, &reports)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
+    // Each completed process has its own directory. Read them together,
+    // consuming the results (including errors) in libtest order. Assign
+    // attempt ids from the original tasks, even for an interrupted run.
     let snapshot = snapshot_reader(project);
-    for outcome in outcomes {
+    let observations = crate::threads::parallel_map(&outcomes, |outcome| {
+        let task = &outcome.task;
+        let attempt_id = format!("{run_id}:{:04}:{:08}", task.artifact_index, task.test_index);
+        let evidence = snapshot(&task.directory, &attempt_id);
+        (attempt_id, evidence)
+    });
+    for (outcome, (attempt_id, evidence)) in outcomes.into_iter().zip(observations) {
         let ProcessTask {
             artifact_index,
-            test_index,
             artifact,
             test,
-            directory,
             ..
         } = outcome.task;
         // Target names are not workspace-unique: two packages may both
@@ -2828,7 +2842,6 @@ pub fn run_prepared_rust_tests(
         // libtest name is stable and unique within the frozen workspace.
         let test_id = format!("{}::{test}", artifact.source);
         let worker_id = format!("artifact-{artifact_index:04}");
-        let attempt_id = format!("{run_id}:{artifact_index:04}:{test_index:08}");
         let output = outcome.output;
         let duration_ms = outcome.duration_ms;
         let exit = output.status.code().unwrap_or(1);
@@ -2837,7 +2850,7 @@ pub fn run_prepared_rust_tests(
         if exit != 0 {
             overall_exit = exit;
         }
-        let evidence = snapshot(&directory, &attempt_id)?;
+        let evidence = evidence?;
         results.push(RawTestResult {
             duration_ms: Some(duration_ms),
             span: None,
@@ -4901,6 +4914,33 @@ mod tests {
         assert_eq!(first.snapshot.events.len(), 1);
         assert_eq!(first.snapshot.events[0].id, "alt");
         assert_eq!(first.phases[0].id, "attempt:assertion:3");
+
+        // A helper process can reach the same sites. Hits are a sorted
+        // set, while each witnessed occurrence keeps its phase and order.
+        let region = || {
+            vec![
+                entry(1, O::Hit { id: "p".into() }),
+                entry(1, O::Hit { id: "alt".into() }),
+                entry(1, O::Assertion { id: "p".into() }),
+            ]
+        };
+        let repeated = snapshot_regions(&index, [region(), region()], "helper").unwrap();
+        assert_eq!(repeated.snapshot.hits, ["alt", "p"]);
+        let witnessed = repeated
+            .snapshot
+            .events
+            .iter()
+            .map(|event| (event.id.as_str(), event.phase_id.as_deref().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            witnessed,
+            [
+                ("p", "helper:assertion:3"),
+                ("alt", "helper:assertion:3"),
+                ("p", "helper:assertion:6"),
+                ("alt", "helper:assertion:6"),
+            ]
+        );
 
         // The second test uses the same lookup tables and thread number,
         // but cannot witness the first test's pending decision.

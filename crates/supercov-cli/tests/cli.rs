@@ -13193,6 +13193,35 @@ fn c_must_not_start() {
 }
 
 #[test]
+fn rust_results_across_worker_batches_keep_their_own_hits() {
+    let project = Project::empty("rust-results");
+    small_crate(&project);
+    let mut source = String::from(
+        "pub fn pick(n: u32) -> u32 {\n    if n == 64 {\n        return 9;\n    }\n    0\n}\n",
+    );
+    for n in 0..66 {
+        let expected = if n == 64 { 9 } else { 0 };
+        source.push_str(&format!(
+            "#[test] fn case_{n:02}() {{ assert_eq!(pick({n}), {expected}); }}\n"
+        ));
+    }
+    project.write("src/lib.rs", &source);
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    let run = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(run["data"]["tests"], 66, "{run}");
+    let hit = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:3"])
+        .succeeds();
+    assert!(
+        hit.contains("case_64") && !hit.contains("case_63") && !hit.contains("case_65"),
+        "{hit}"
+    );
+}
+
+#[test]
 fn rust_serial_tests_finish_in_order_and_keep_distinct_evidence() {
     for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads=1"][..])] {
         let project = Project::empty("rust-serial");
