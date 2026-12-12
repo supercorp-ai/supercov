@@ -29699,17 +29699,13 @@ fn mutants_test_runs_alone_a_survivor_no_attempt_ran() {
 #[test]
 fn a_survivor_no_attempt_ran_keeps_no_progress_when_the_budget_stops_it_alone() {
     let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules");
-    let available = std::process::Command::new("node")
-        .args(["--input-type=module", "-e", "import { chromium } from '@playwright/test'; import { existsSync } from 'node:fs'; process.exit(existsSync(chromium.executablePath()) ? 0 : 1)"])
-        .current_dir(modules.parent().unwrap())
-        .output()
-        .is_ok_and(|output| output.status.success());
-    if !available {
+    // This suite uses Playwright's APIRequestContext, without a browser.
+    if !modules.join("@playwright/test").exists() {
         assert!(
             std::env::var_os("SUPERCOV_REQUIRE_BROWSER").is_none(),
-            "Playwright and Chromium are required"
+            "Playwright is required"
         );
-        eprintln!("skipping: Playwright or Chromium is unavailable");
+        eprintln!("skipping: Playwright is unavailable");
         return;
     }
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -29801,6 +29797,11 @@ fn a_survivor_no_attempt_ran_keeps_no_progress_when_the_budget_stops_it_alone() 
     };
     // The budget ends while the round alone waits for its server.
     project.write("support/slow-alone", "");
+    let (_, initial) = divided_id();
+    assert_eq!(
+        initial["weak"]["reach"], "reached",
+        "the worker's original hit is missing: {initial}"
+    );
     let stopped = project.supercov_with(
         &[
             "runs", "latest", "mutants", "test", "--json", "--budget", "60",
@@ -29810,6 +29811,11 @@ fn a_survivor_no_attempt_ran_keeps_no_progress_when_the_budget_stops_it_alone() 
     let said = stopped.stderr();
     let (id, divided) = divided_id();
     let context = format!("{divided}\n{}\n{said}", saved());
+    assert!(
+        !said.is_empty(),
+        "initial: {initial}\n{context}\n{}",
+        stopped.stdout()
+    );
     contains_all(
         &said,
         &[

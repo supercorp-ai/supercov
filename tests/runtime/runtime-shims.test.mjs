@@ -2137,3 +2137,40 @@ test("a module-level literal is read through a proxy that records which keys eac
   const failing = trackV2({ hit: () => { throw new Error("no"); } }, 0, [], { a: 1 });
   assert.equal(failing.a, 1);
 });
+
+test("a forked worker publishes scoped evidence before sending its reply", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "supercov-ipc-"));
+  const runtime = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href;
+  const transport = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/transport.mjs")).href;
+  try {
+    const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+      import assert from "node:assert/strict";
+      import { readFileSync } from "node:fs";
+      import { serverEvidencePath } from ${JSON.stringify(transport)};
+      const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+      const path = serverEvidencePath(scope);
+      const reply = { value: 10 };
+      const callback = () => {};
+      // Inspect the file at the instant IPC hands off the reply. The
+      // parent can stop the worker before it gets its next microtask.
+      process.send = function(message, done) {
+        assert.equal(this, process);
+        assert.equal(message, reply);
+        assert.equal(done, callback);
+        const records = readFileSync(path, "utf8").trim().split("\\n").map(line => JSON.parse(line));
+        const hits = records.filter(record => record.type === "hit");
+        assert.deepEqual(hits.map(record => [record.id, record.phaseId]), [["double", "t-0:phase:0"]]);
+        return false;
+      };
+      const runtime = await import(${JSON.stringify(runtime)});
+      runtime.withCoverageCarrier({ version: 1, scope, phaseId: "t-0:phase:0" }, () => {
+        runtime.coverageHit("double");
+        assert.equal(process.send(reply, callback), false);
+        assert.equal(process.send(reply, callback), false);
+      });
+    `], { encoding: "utf8", env: { ...process.env, SUPERCOV_SERVER_EVIDENCE_ROOT: root } });
+    assert.equal(child.status, 0, child.stderr);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
