@@ -24226,6 +24226,57 @@ fn a_summary_whose_unclassified_source_cannot_be_read_is_refused() {
     );
 }
 
+#[test]
+fn one_test_keeps_all_six_condition_vectors() {
+    let project = Project::cart("many-vectors");
+    project.write(
+        "src/check.js",
+        "export function check(a, b, c, d, e) {\n  return a && b && c && d && e ? 1 : 0;\n}\n",
+    );
+    project.write(
+        "test/check.test.js",
+        r#"import test from "node:test";
+import assert from "node:assert/strict";
+import { check } from "../src/check.js";
+
+test("each input matters", () => {
+  for (const n of [4, 0, 3, 1, 5, 2, 0, 2, 5]) {
+    assert.equal(check(n > 0, n > 1, n > 2, n > 3, n > 4), Number(n === 5));
+  }
+});
+"#,
+    );
+    project.commit("condition vectors");
+    project.measure(&[]);
+    let decision = project
+        .supercov(&["runs", "latest", "decision", "src/check.js:2"])
+        .succeeds();
+    let vectors = decision
+        .lines()
+        .filter_map(|line| line.trim().split_once("  tests="))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        vectors.iter().map(|(value, _)| *value).collect::<Vec<_>>(),
+        [
+            "TTTTF -> F",
+            "F---- -> F",
+            "TTTF- -> F",
+            "TF--- -> F",
+            "TTTTT -> T",
+            "TTF-- -> F"
+        ],
+        "{decision}"
+    );
+    assert!(
+        vectors.iter().all(|(_, count)| count.starts_with("1 ")),
+        "{decision}"
+    );
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/check.js:2"])
+        .succeeds();
+    assert!(line.contains("each input matters"), "{line}");
+}
+
 /// A worker's empty event table is still a test that ran. Its neighbour's
 /// hit must stay with that neighbour when both records enter the report.
 #[test]

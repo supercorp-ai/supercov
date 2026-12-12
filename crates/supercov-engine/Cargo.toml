@@ -51,6 +51,7 @@ siphasher.workspace = true
 globset.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+smallvec.workspace = true
 sha2.workspace = true
 supercov-contracts.workspace = true
 sysinfo.workspace = true
