@@ -27498,6 +27498,62 @@ fn mutants_test_kills_and_keeps_what_the_vitest_tests_can_and_cannot_tell() {
     assert_eq!(again["summary"]["killed"], 8, "{again}");
 }
 
+/// A strong switch copies the JSX into its alternate branch. Closing tags
+/// and text in that copy must survive the layout of the switch.
+#[cfg(unix)]
+#[test]
+fn vitest_switches_logical_expressions_with_jsx_children() {
+    let project = vitest_mutants_project("strong-jsx");
+    project.write(
+        "src/view.tsx",
+        r#"export function view(text) { return text && <p>{text}</p>; }
+export function badge(text) { return text && <b label={text}/>; }
+export function title(text) { return text && <p>It's {text}</p>; }
+"#,
+    );
+    project.write(
+        "test/cart.test.js",
+        r#"import { expect, it } from "vitest";
+import { view, badge, title } from "../src/view.tsx";
+it("renders labels", () => {
+  expect(view("ready").props.children).toBe("ready");
+  expect(badge("ready").props.label).toBe("ready");
+  expect(title("ready").props.children[0]).toBe("It's ");
+  expect(view(false)).toBe(false);
+  expect(badge(false)).toBe(false);
+  expect(title(false)).toBe(false);
+});
+"#,
+    );
+    project.commit("jsx");
+    project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(reply["summary"]["error"], 0, "{reply}");
+    let listed = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "mutants",
+            "src/view.tsx",
+            "--json",
+            "--limit",
+            "0",
+        ])
+        .json();
+    let logical: Vec<_> = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["mutator"] == "LogicalOperator")
+        .collect();
+    assert_eq!(logical.len(), 3, "{listed}");
+    for mutant in logical {
+        assert_eq!(mutant["strong"]["status"], "killed", "{mutant}");
+    }
+}
+
 /// A test that passes during measurement can still fail in both the
 /// switched build and its unmutated control. It cannot prove survival.
 #[cfg(unix)]

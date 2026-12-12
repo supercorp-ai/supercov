@@ -68,8 +68,16 @@ function diff(before, after) {
     return { counts, violations, kindChanges };
 }
 
-const olds = oldDirs.map((directory) => ({ verdicts: verdicts(directory), summary: summary(directory) }));
-const news = (newDirs ?? []).map((directory) => ({ verdicts: verdicts(directory), summary: summary(directory) }));
+// An aborted pass can still export all the planned mutants. Two lists of
+// undecided mutants would then look like perfect agreement.
+function readRun(directory) {
+    const run = { verdicts: verdicts(directory), summary: summary(directory) };
+    if (!run.summary.supercovSummary?.ran || ![...run.verdicts.values()].some((status) => detected(status) || status === "survived"))
+        throw new Error(`No mutation verdicts to compare in ${directory}`);
+    return run;
+}
+const olds = oldDirs.map(readRun);
+const news = (newDirs ?? []).map(readRun);
 const seconds = (run) => run.summary.seconds?.supercovStrong;
 // The jobs driver's summary, or the Vitest pass's (its counts in `profile`).
 const driver = (run) => {

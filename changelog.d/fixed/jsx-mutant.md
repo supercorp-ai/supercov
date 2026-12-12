@@ -1,0 +1,1 @@
+- Mutation testing now handles JSX closing tags and self-closing elements in copied expressions. A closing tag could stop the entire pass before any mutant ran.
