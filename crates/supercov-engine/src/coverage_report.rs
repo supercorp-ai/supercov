@@ -346,7 +346,9 @@ impl EventColumns {
         {
             return Err("event columns of different lengths".into());
         }
-        let mut vectors = self.vector;
+        // Both streams are in event order. Advance the sparse vector
+        // column once per decision, without searching it for every hit.
+        let mut vectors = self.vector.into_iter().peekable();
         let mut timestamp = 0_i64;
         let mut events = Vec::with_capacity(count);
         for (index, id) in self.id.into_iter().enumerate() {
@@ -383,13 +385,15 @@ impl EventColumns {
             events.push(RuntimeEvent {
                 event_type,
                 id,
-                vector: vectors.remove(&index),
+                vector: vectors
+                    .next_if(|(at, _)| *at == index)
+                    .map(|(_, vector)| vector),
                 timestamp_ms: timestamp,
                 phase_id,
                 environment,
             });
         }
-        if !vectors.is_empty() {
+        if vectors.next().is_some() {
             return Err("an event vector without its event".into());
         }
         Ok(events)
@@ -4939,15 +4943,19 @@ impl<'a> ProbePlaces<'a> {
                     }
                     _ => &[],
                 };
-                let copies = followers
-                    .iter()
-                    .map(|follower| RuntimeEvent {
-                        id: (*follower).to_owned(),
-                        ..event.clone()
-                    })
-                    .collect::<Vec<_>>();
+                let leader = snapshot.events.len();
                 snapshot.events.push(event);
-                snapshot.events.extend(copies);
+                for follower in followers {
+                    let event = &snapshot.events[leader];
+                    snapshot.events.push(RuntimeEvent {
+                        id: (*follower).to_owned(),
+                        event_type: event.event_type.clone(),
+                        vector: event.vector.clone(),
+                        timestamp_ms: event.timestamp_ms,
+                        phase_id: event.phase_id.clone(),
+                        environment: event.environment.clone(),
+                    });
+                }
             }
             places.logicals(&mut snapshot.logicals);
         }
@@ -5030,26 +5038,38 @@ impl<'a> ProbePlaces<'a> {
             return;
         }
         let mut merged: Vec<LogicalSnapshot> = Vec::with_capacity(logicals.len());
-        // One of them resolves, so there is one at least.
-        logicals.drain(..).for_each(|mut logical| {
-            if let Some(resolved) = self.id(&logical.id, 'p') {
+        // A snapshot can cover thousands of branches. Index them by the
+        // resolved branch name and keep the output in first-seen order.
+        let mut positions = FastMap::<&str, usize>::default();
+        positions.reserve(logicals.len());
+        logicals.iter_mut().for_each(|logical| {
+            let id = if let Some(resolved) = self.id(&logical.id, 'p') {
                 let Some((branch, _)) = resolved
                     .rsplit_once(':')
                     .filter(|(branch, _)| !branch.is_empty())
                 else {
                     return;
                 };
-                logical.id = branch.to_owned();
-            }
-            match merged.iter_mut().find(|existing| existing.id == logical.id) {
-                Some(existing) => {
-                    for vector in logical.vectors {
+                branch
+            } else {
+                &logical.id
+            };
+            match positions.get(id) {
+                Some(&index) => {
+                    let existing = &mut merged[index];
+                    for vector in logical.vectors.drain(..) {
                         if !existing.vectors.contains(&vector) {
                             existing.vectors.push(vector);
                         }
                     }
                 }
-                None => merged.push(logical),
+                None => {
+                    positions.insert(id, merged.len());
+                    merged.push(LogicalSnapshot {
+                        id: id.to_owned(),
+                        vectors: std::mem::take(&mut logical.vectors),
+                    });
+                }
             }
         });
         *logicals = merged;
