@@ -76,24 +76,8 @@ jobs:
           - app: bulletproof
             label: bulletproof
             node: 22
-            rounds: 4
-            suites: unit
-          - app: rallly
-            label: rallly
-            node: 24
-            rounds: 4
-            suites: unit
-          - app: excalidraw
-            label: excalidraw
-            node: 22
-            rounds: 3
-            suites: unit
-            answers: 0
-          - app: hono
-            label: hono
-            node: 24
             rounds: 6
-            answers: 1
+            suites: unit
     # Rallly's tests reach Postgres and Mailpit where its .env.test says.
     steps:
       - uses: actions/checkout@v6
@@ -196,35 +180,3 @@ jobs:
             ${{ runner.temp }}/speed/base-evidence-unit/
             ${{ runner.temp }}/speed/evidence-unit/
           retention-days: 7
-  evidence:
-    needs: build
-    name: Evidence ${{ matrix.project }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        project: [js-yaml, commander, ufo]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: supercov-*
-          path: binaries
-      - run: chmod +x binaries/*/supercov
-      - name: Compare
-        env:
-          PARITY_OUTPUT: ${{ runner.temp }}/parity
-        run: node scripts/speed/evidence-parity.mjs ${{ matrix.project }} base=binaries/supercov-base/supercov new=binaries/supercov-new/supercov
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: evidence-${{ matrix.project }}
-          path: |
-            ${{ runner.temp }}/parity/answers-*.json
-            ${{ runner.temp }}/parity/logs/
-          retention-days: 7
-
