@@ -77,3 +77,82 @@ test("a worker installed outside node_modules still loads it", t => {
   const root = project(t, ".yarn/unplugged/playwright/lib/worker/workerProcessEntry.js");
   assert.deepEqual(run(root), ["runner", "worker"]);
 });
+
+test("live contexts prepare together and every frame gets the phase and its own browser's cookies", (t) => {
+  const root = project(t, "worker.js");
+  writeFileSync(resolve(root, "node_modules/@playwright/test/index.js"), `
+    exports.test = { extend: fixtures => fixtures };
+    exports.expect = () => {};
+    exports.chromium = new class { async launchPersistentContext(context) { return context; } };
+  `);
+  writeFileSync(resolve(root, "suite.mjs"), `
+    import assert from "node:assert/strict";
+    import { runInNewContext } from "node:vm";
+    import { chromium, test } from "./.supercov/node_modules/playwright.mjs";
+    const registered = [];
+    let release;
+    const slow = new Promise(resolve => release = resolve);
+    class Page {
+      constructor(owner) { this.owner = owner; this.phases = []; }
+      context() { return this.owner; }
+      workers() { return []; }
+      on() {}
+      frames() { return [this]; }
+      async goto() {}
+      async evaluate(fn, args) {
+        if (!args?.id) return;
+        const frame = { args, document: {}, location: { hostname: "localhost" }, localStorage: { setItem() {} } };
+        runInNewContext("(" + fn + ")(args)", frame);
+        this.phases.push(frame.__SUPERCOV_PHASE_ID__);
+      }
+    }
+    class Context {
+      constructor(id, engine) { this.id = id; this.engine = engine; this.page = new Page(this); this.batches = []; }
+      browser() { return { browserType: () => ({ name: () => this.engine }) }; }
+      async addInitScript() {}
+      async exposeBinding() {}
+      serviceWorkers() { return []; }
+      pages() { return [this.page]; }
+      handlers = [];
+      listeners() { return this.handlers; }
+      on(event, handler) {
+        if (event === "page") {
+          registered.push(this.id);
+          this.handlers.push(handler);
+        }
+      }
+      async addCookies(cookies) {
+        this.batches.push(cookies);
+        if (this.id === 0) await slow;
+        if (this.id === 2) release();
+      }
+    }
+    const contexts = [new Context(0, "chromium"), new Context(1, "firefox"), new Context(2, "chromium")];
+    for (const context of contexts) await chromium.launchPersistentContext(context);
+    registered.length = 0;
+    const info = { project: { use: {} }, workerIndex: 0, testId: "test", title: "test", titlePath: ["test"], file: "suite.mjs", retry: 0, status: "passed" };
+    await test.mcdcAutoCollect[0]({}, async () => {
+      assert.deepEqual(registered, [0, 1, 2]);
+      await test.page({ page: contexts[0].page }, async page => {
+        await page.goto("http://localhost/");
+        await page.goto("http://localhost/again");
+      }, info);
+    }, info);
+    for (const context of contexts) {
+      assert.equal(context.batches.length, 3);
+      assert.equal(context.page.phases.length, 2);
+      assert.notEqual(context.page.phases[0], context.page.phases[1]);
+      for (const [i, phase] of context.page.phases.entries()) {
+        const cookies = context.batches[i + 1];
+        assert.equal(cookies.some(c => c.sameSite === "Lax"), context.engine !== "chromium");
+        const site = cookies.find(c => c.name === "__supercov_phase_site");
+        assert.equal(decodeURIComponent(site.value), phase);
+      }
+    }
+  `);
+  const result = spawnSync(process.execPath, ["suite.mjs"], {
+    cwd: root, encoding: "utf8", timeout: 10000,
+    env: { ...process.env, SUPERCOV_EVIDENCE_DIR: resolve(root, "evidence") },
+  });
+  assert.equal(result.status, 0, result.stderr);
+});

@@ -337,6 +337,7 @@ class CoveragePhaseController {
     // eslint-disable-next-line no-useless-constructor
     constructor(scope, configuredHeaders = {}, baseURL) {
         this.scope = scope;
+        this.scopeValue = encodeCoverageScope(scope);
         this.configuredHeaders = configuredHeaders;
         // Where the app under test is served: the project's base URL, and the
         // local hosts a web server listens on. A cookie is kept per host, for
@@ -350,6 +351,8 @@ class CoveragePhaseController {
             // A base URL Playwright itself would refuse.
         }
         this.appHosts = [...new Set(hosts)];
+        this.coveredHosts = this.appHosts.map((url) => new URL(url).hostname);
+        this.secureHosts = this.appHosts.map((url) => new URL(url)).filter(siteCopyAccepted).map((host) => host.hostname);
     }
     allPages() {
         return [...this.pages];
@@ -503,12 +506,18 @@ class CoveragePhaseController {
     async adoptTrackedContexts() {
         if (this.disposed)
             return;
+        // Open contexts can live for the whole suite. Send their scripts
+        // and cookies together, then register their pages in discovery
+        // order, independent of which browser replies first.
+        let previous;
         for (const context of liveTrackedContexts()) {
-            if (!this.contexts.has(context)) {
-                const headersKnown = trackedContextConfiguredHeaders.has(context);
-                await internally(context, () => this.registerContext(context, { adopted: !headersKnown })).catch(() => undefined);
-            }
+            if (this.contexts.has(context))
+                continue;
+            const after = previous;
+            const adopted = !trackedContextConfiguredHeaders.has(context);
+            previous = internally(context, () => this.registerContext(context, { adopted, after })).catch(() => after);
         }
+        await previous;
     }
     /**
      * Start the pages an earlier test left open (a page a serial describe
@@ -625,7 +634,7 @@ class CoveragePhaseController {
         for (const worker of page.workers())
             void this.registerWorker(worker);
     }
-    async registerContext(context, { adopted = false } = {}) {
+    async registerContext(context, { adopted = false, after } = {}) {
         context = unwrapped(context);
         if (this.contexts.has(context) || this.disposed)
             return;
@@ -633,9 +642,9 @@ class CoveragePhaseController {
         patchContextPrototype(context);
         if (adopted)
             this.adoptedContexts.add(context);
-        return internally(context, () => this.registerContextNow(context, adopted));
+        return internally(context, () => this.registerContextNow(context, adopted, after));
     }
-    async registerContextNow(context, adopted) {
+    async registerContextNow(context, adopted, after) {
         if (timingBuckets) {
             const copies = (contextScriptCopies.get(context) ?? 0) + 1;
             contextScriptCopies.set(context, copies);
@@ -674,7 +683,7 @@ class CoveragePhaseController {
         parts.push(`(${announceAttempt})(${JSON.stringify({
             attemptId: this.scope.attemptId,
             scopeHeader: COVERAGE_SCOPE_HEADER,
-            scopeValue: encodeCoverageScope(this.scope),
+            scopeValue: this.scopeValue,
             scopeCookie: COVERAGE_SCOPE_COOKIE,
             scopeSiteCookie: COVERAGE_SCOPE_SITE_COOKIE,
             siteCopyHosts: adopted ? [] : this.siteCopyHosts(context),
@@ -701,6 +710,8 @@ class CoveragePhaseController {
             if (timingBuckets)
                 contextScriptCopies.set(context, 1);
         }
+        if (after)
+            await after;
         const register = (page) => {
             const pending = this.registerPage(page).finally(() => this.pendingRegistrations.delete(pending));
             this.pendingRegistrations.add(pending);
@@ -775,7 +786,7 @@ class CoveragePhaseController {
         }, {
             attemptId: this.scope.attemptId,
             scopeHeader: COVERAGE_SCOPE_HEADER,
-            scopeValue: encodeCoverageScope(this.scope),
+            scopeValue: this.scopeValue,
             phaseHeader: COVERAGE_PHASE_HEADER,
             phase: phaseId,
         })
@@ -1081,7 +1092,7 @@ class CoveragePhaseController {
         const optionIndex = 1;
         const phaseId = this.requestPhaseId();
         const coverageHeaders = {
-            [COVERAGE_SCOPE_HEADER]: encodeCoverageScope(this.scope),
+            [COVERAGE_SCOPE_HEADER]: this.scopeValue,
             ...(phaseId ? { [COVERAGE_PHASE_HEADER]: phaseId } : {}),
         };
         const options = scoped[optionIndex] && typeof scoped[optionIndex] === "object"
@@ -1116,10 +1127,13 @@ class CoveragePhaseController {
         return internally(this.anyOwner(), () => this.activateInBrowserNow(phaseId, documentPhaseId));
     }
     async activateInBrowserNow(phaseId, documentPhaseId) {
+        // One cookie set per browser policy, still written to every
+        // context on every phase. A test can clear cookies between calls.
+        const sets = new Map();
         await Promise.all([
             timed("activate.contextHeaders", () => Promise.all([...this.contexts]
                 .filter((context) => !this.adoptedContexts.has(context) && !this.closedContexts.has(context))
-                .map((context) => this.updateContextHeaders(context, phaseId, documentPhaseId)))),
+                .map((context) => this.updateContextHeaders(context, phaseId, documentPhaseId, sets)))),
             this.activateFrames(phaseId),
             this.activateWorkers(phaseId),
             // A context whose headers are not known gets no cookies, so its
@@ -1159,44 +1173,23 @@ class CoveragePhaseController {
         // beside this; a document there writing them again was a round trip
         // to the cookie store per cookie, on every action. A context whose
         // headers are not known gets none, so its documents still write them.
-        const covered = (page) => this.adoptedContexts.has(page.context())
-            ? []
-            : this.appHosts.map((url) => new URL(url).hostname);
-        await timed("activate.frameEvaluate", () => Promise.all([...pages].filter((page) => !page.isClosed?.()).flatMap((page) => page.frames().map((frame) => [frame, covered(page)])).map(([frame, coveredHosts]) => frame
-            .evaluate(({ id, attemptId, storageKey, scopeCookie, scopeValue, phaseCookie, scopeSiteCookie, phaseSiteCookie, coveredHosts }) => {
-            globalThis.__SUPERCOV_PHASE_ID__ = id;
-            const coverageGlobal = globalThis;
-            // A document that loaded under an earlier test's attempt (a page
-            // adopted mid-life from a shared context) follows the current one.
-            coverageGlobal.__SUPERCOV_ATTEMPT__ = { attemptId, scopeValue };
-            coverageGlobal.__SUPERCOV_MCDC_TEST_ID__ = attemptId;
-            coverageGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__?.(attemptId, id);
-            try {
-                localStorage.setItem(storageKey, id);
-                if (coveredHosts.includes(location.hostname))
-                    return;
-                document.cookie = `${scopeCookie}=${encodeURIComponent(scopeValue)}; Path=/; SameSite=Lax`;
-                document.cookie = `${phaseCookie}=${encodeURIComponent(id)}; Path=/; SameSite=Lax`;
-                if (globalThis.isSecureContext) {
-                    document.cookie = `${scopeSiteCookie}=${encodeURIComponent(scopeValue)}; Path=/; SameSite=None; Secure`;
-                    document.cookie = `${phaseSiteCookie}=${encodeURIComponent(id)}; Path=/; SameSite=None; Secure`;
-                }
-            }
-            catch {
-                // Sandboxed/cross-origin frames may not expose localStorage.
-            }
-        }, {
+        const scope = {
             id: phaseId,
             attemptId: this.scope.attemptId,
             storageKey: PHASE_STORAGE_KEY,
             scopeCookie: COVERAGE_SCOPE_COOKIE,
-            scopeValue: encodeCoverageScope(this.scope),
+            scopeValue: this.scopeValue,
             phaseCookie: COVERAGE_PHASE_COOKIE,
             scopeSiteCookie: COVERAGE_SCOPE_SITE_COOKIE,
             phaseSiteCookie: COVERAGE_PHASE_SITE_COOKIE,
-            coveredHosts,
-        })
-            .catch(() => timingCount("activate.frameRefused")))));
+            coveredHosts: this.coveredHosts,
+        };
+        const adopted = { ...scope, coveredHosts: [] };
+        await timed("activate.frameEvaluate", () => Promise.all([...pages].filter((page) => !page.isClosed?.()).flatMap((page) => {
+            const args = this.adoptedContexts.has(page.context()) ? adopted : scope;
+            return page.frames().map((frame) => frame.evaluate(activateFrame, args)
+                .catch(() => timingCount("activate.frameRefused")));
+        })));
     }
     async activateWorkers(phaseId) {
         await timed("activate.workerEvaluate", () => Promise.all([...this.workers].map(async (worker) => {
@@ -1235,12 +1228,10 @@ class CoveragePhaseController {
      * new document runs (`announceAttempt`).
      */
     siteCopyHosts(context) {
-        return isChromium(context)
-            ? this.appHosts.map((url) => new URL(url)).filter(siteCopyAccepted).map((host) => host.hostname)
-            : [];
+        return isChromium(context) ? this.secureHosts : [];
     }
-    async updateContextHeaders(context, phaseId, documentPhaseId) {
-        const scope = encodeURIComponent(encodeCoverageScope(this.scope));
+    contextCookies(siteCopyHosts, phaseId, documentPhaseId) {
+        const scope = encodeURIComponent(this.scopeValue);
         const phase = phaseId ? encodeURIComponent(phaseId) : undefined;
         const documentPhase = documentPhaseId ? encodeURIComponent(documentPhaseId) : undefined;
         const pairs = (scopeName, phaseName, documentName) => [
@@ -1258,7 +1249,6 @@ class CoveragePhaseController {
         // what each action cost the browser's network service. Every reader
         // takes either copy. Other browsers, and a context whose browser is
         // not known, keep both.
-        const siteCopyHosts = this.siteCopyHosts(context);
         const byHost = this.appHosts.map((url) => {
             const host = new URL(url);
             // For the app's own site: requests, navigations and sockets.
@@ -1287,7 +1277,18 @@ class CoveragePhaseController {
             if (!distinct.has(key))
                 distinct.set(key, cookie);
         }
-        await context.addCookies([...distinct.values()]).catch((error) => {
+        return { cookies: [...distinct.values()], byHost };
+    }
+    async updateContextHeaders(context, phaseId, documentPhaseId, sets) {
+        const hosts = this.siteCopyHosts(context);
+        const site = hosts.length > 0;
+        let batch = sets?.get(site);
+        if (!batch) {
+            batch = this.contextCookies(hosts, phaseId, documentPhaseId);
+            sets?.set(site, batch);
+        }
+        const { cookies, byHost } = batch;
+        await context.addCookies(cookies).catch((error) => {
             timingCount(timingBuckets ? `activate.cookiesRefused: ${String(error?.message ?? error).split("\n")[0].slice(0, 120)}` : "activate.cookiesRefused");
             return Promise.all(byHost.map(({ cookies, refused }) => context.addCookies(cookies).catch(() => {
                 timingCount("activate.hostCookiesRefused");
@@ -1318,13 +1319,29 @@ class CoveragePhaseController {
         await this.scriptUpdate.catch(() => undefined);
     }
 }
-/**
- * A page's or worker's evidence. It holds an event for every hit of every
- * phase, tens of thousands of objects on a large frontend, and Playwright
- * returns an object value by value: reading it took half a second a page at
- * the end of every test (20,000 events: 470 ms, against 34 ms as one JSON
- * string), and doubled a 76-test suite's time.
- */
+function activateFrame({ id, attemptId, storageKey, scopeCookie, scopeValue, phaseCookie, scopeSiteCookie, phaseSiteCookie, coveredHosts }) {
+    globalThis.__SUPERCOV_PHASE_ID__ = id;
+    const coverageGlobal = globalThis;
+    // A document that loaded under an earlier test's attempt (a page
+    // adopted mid-life from a shared context) follows the current one.
+    coverageGlobal.__SUPERCOV_ATTEMPT__ = { attemptId, scopeValue };
+    coverageGlobal.__SUPERCOV_MCDC_TEST_ID__ = attemptId;
+    coverageGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__?.(attemptId, id);
+    try {
+        localStorage.setItem(storageKey, id);
+        if (coveredHosts.includes(location.hostname))
+            return;
+        document.cookie = `${scopeCookie}=${encodeURIComponent(scopeValue)}; Path=/; SameSite=Lax`;
+        document.cookie = `${phaseCookie}=${encodeURIComponent(id)}; Path=/; SameSite=Lax`;
+        if (globalThis.isSecureContext) {
+            document.cookie = `${scopeSiteCookie}=${encodeURIComponent(scopeValue)}; Path=/; SameSite=None; Secure`;
+            document.cookie = `${phaseSiteCookie}=${encodeURIComponent(id)}; Path=/; SameSite=None; Secure`;
+        }
+    }
+    catch {
+        // Sandboxed/cross-origin frames may not expose localStorage.
+    }
+}
 /**
  * The attempt a new document belongs to, for the app's server: its cookies,
  * and the header its fetch sends to its own origin.
@@ -1447,6 +1464,13 @@ function prepareContext(context) {
     }
     return prepared;
 }
+/**
+ * A page's or worker's evidence. It holds an event for every hit of every
+ * phase, tens of thousands of objects on a large frontend, and Playwright
+ * returns an object value by value: reading it took half a second a page at
+ * the end of every test (20,000 events: 470 ms, against 34 ms as one JSON
+ * string), and doubled a 76-test suite's time.
+ */
 function readSnapshot(target) {
     return target
         .evaluate(() => {
@@ -1600,7 +1624,10 @@ function patchContextPrototype(context) {
     });
     for (const page of context.pages())
         patchPagePrototype(page);
-    context.on?.("page", patchPagePrototype);
+    // A worker-scoped context is adopted afresh by each test. Keep one
+    // listener for it, reinstalling it if the suite removed its listeners.
+    if (!context.listeners?.("page").includes(patchPagePrototype))
+        context.on?.("page", patchPagePrototype);
 }
 function patchPagePrototype(page) {
     patchOnce(page, "close", (original) => async function (...args) {
