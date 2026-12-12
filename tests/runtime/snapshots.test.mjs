@@ -199,3 +199,42 @@ test("Vitest decision references restore interleaved vectors and repeated phases
     runtime.resetCoverage();
   }
 });
+
+test("grouped events keep every phase and timestamp through repeated decisions and a clock rewind", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  runtime.resetCoverage("runs");
+  const file = runtime.registerProbeV2({
+    file: "src/runs.js", key: "runs", points: 2, decisionWidths: [2], decisionAliases: [],
+  });
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "r", testKey: "r", retry: 0, attemptId: "r-0" };
+  const now = Date.now;
+  let time = 90;
+  try {
+    Date.now = () => time;
+    for (const phaseId of ["r-0:a", "r-0:b", "r-0:a"]) {
+      runtime.withCoverageCarrier({ scope, phaseId }, () => {
+        file.hit(0);
+        file.end(0, 2, 1);
+        file.end(0, 9, 1); // a third digit cannot fit this decision
+        time = 85;
+        file.hit(1);
+        file.end(0, 4, 0);
+      });
+    }
+    const packed = runtime.coverageSnapshotColumns(true);
+    assert.deepEqual(packed.eventRuns.data, [90, 0, 2, 0, -1, -5, 0, 2, 1, -2, 0, 1, 4, 0, -1, 1, -2]);
+    const full = runtime.coverageSnapshot();
+    assert.deepEqual(full.decisions[0].vectors, [
+      { values: [true, null], outcome: true },
+      { values: [false, false], outcome: false },
+    ]);
+    assert.deepEqual(eventsOfColumns(packed), full);
+    assert.deepEqual(eventsOfColumns(runtime.coverageSnapshotColumns()), full);
+    assert.deepEqual(runtime.coverageSnapshotColumns(true), packed);
+  } finally {
+    Date.now = now;
+    runtime.resetCoverage();
+  }
+});
