@@ -1,0 +1,1 @@
+- JavaScript coverage reuses each hit's position when recording phases and writing test results. MC/DC events reuse the decision's vector key.
