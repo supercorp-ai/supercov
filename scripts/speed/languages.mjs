@@ -20,7 +20,7 @@ const projects = {
   'rust-ripgrep': {
     repo: 'https://github.com/BurntSushi/ripgrep', ref: '14.1.1',
     test: 'cargo test --workspace',
-    rounds: 4,
+    rounds: 1,
   },
   'rust-bytes': {
     repo: 'https://github.com/tokio-rs/bytes', ref: 'v1.7.2',

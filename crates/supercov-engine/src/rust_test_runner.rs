@@ -996,10 +996,12 @@ fn build_test_artifacts(
         .args(invocation.arguments)
         .current_dir(&project.workspace_root)
         .env("CARGO_TARGET_DIR", &project.target_directory)
+        .env("CARGO_LOG", "cargo::core::compiler::fingerprint=info")
         .env("RUSTFLAGS", capped_rustflags(project, lint_invocation))
         // fault-site: rust-test-runner.build-test-artifacts
         .launch_output()
         .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
+    eprintln!("[cargo] {}", String::from_utf8_lossy(&output.stderr));
     if !output.status.success() {
         // With --message-format=json the compiler's diagnostics travel on
         // stdout as JSON and Cargo's own summary on stderr; show both, or a
@@ -1408,19 +1410,36 @@ pub(crate) fn snapshot_reader(
     let index = EvidenceIndex::new(&project.manifest);
     let probes = &project.probes;
     let gated = gated_obligations(probes);
+    let prior = previous::EvidenceIndex::new(&project.manifest);
+    let old_gated = previous::gated_obligations(probes);
     move |directory, attempt| {
         // Evidence files are named by the instrumentation that wrote them. A
         // test may build and run a program instrumented on its own -- a fixture
         // prepared inside the instrumented workspace -- and that program
         // inherits the evidence directory; its obligations are not this run's.
         let regions = read_rust_region_directory(directory, &probes.token, probes)
-            .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?
-            .into_iter()
-            .map(|(_, mut observations)| {
-                observations.retain(|entry| keeps(entry, &index.alternatives, &gated));
-                observations
-            });
-        snapshot_regions(&index, regions, attempt)
+            .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?;
+        let expected = previous::snapshot_regions(
+            &prior,
+            regions.iter().map(|(_, entries)| {
+                entries
+                    .iter()
+                    .filter(|entry| previous::keeps(entry, &prior.alternatives, &old_gated))
+                    .cloned()
+                    .collect()
+            }),
+            attempt,
+        )?;
+        let regions = regions.into_iter().map(|(_, mut observations)| {
+            observations.retain(|entry| keeps(entry, &index.alternatives, &gated));
+            observations
+        });
+        let actual = snapshot_regions(&index, regions, attempt)?;
+        assert!(
+            actual.snapshot == expected.snapshot && actual.phases == expected.phases,
+            "mismatch for {attempt}"
+        );
+        Ok(actual)
     }
 }
 
@@ -1649,6 +1668,237 @@ pub(crate) fn snapshot_regions(
     })
 }
 
+mod previous {
+    use super::*;
+    pub(crate) struct EvidenceIndex<'a> {
+        points: BTreeSet<&'a str>,
+        asserting: BTreeMap<&'a str, &'a crate::coverage_report::PointMeta>,
+        pub(super) alternatives: BTreeSet<&'a str>,
+        decisions: BTreeMap<&'a str, &'a crate::coverage_report::DecisionMeta>,
+    }
+
+    impl<'a> EvidenceIndex<'a> {
+        pub(crate) fn new(manifest: &'a CoverageManifest) -> Self {
+            Self {
+                points: manifest
+                    .points
+                    .iter()
+                    .map(|point| point.id.as_str())
+                    .collect(),
+                // An assertion in test code names a site outside the measured points.
+                asserting: manifest
+                    .points
+                    .iter()
+                    .chain(&manifest.assertion_sites)
+                    .map(|point| (point.id.as_str(), point))
+                    .collect(),
+                alternatives: manifest_alternatives(manifest),
+                decisions: manifest
+                    .decisions
+                    .iter()
+                    .map(|decision| (decision.id.as_str(), decision))
+                    .collect(),
+            }
+        }
+    }
+
+    /// Every branch alternative of `manifest`, by id.
+    fn manifest_alternatives(manifest: &CoverageManifest) -> BTreeSet<&str> {
+        manifest
+            .branches
+            .iter()
+            .flat_map(|branch| {
+                branch
+                    .alternatives
+                    .iter()
+                    .map(|alternative| alternative.id.as_str())
+            })
+            .collect()
+    }
+
+    /// Every obligation behind a `#[cfg]` the target alone does not settle.
+    pub(super) fn gated_obligations(
+        probes: &crate::rust_instrumenter::RustProbeLayout,
+    ) -> BTreeSet<&str> {
+        probes
+            .cfgs
+            .iter()
+            .flat_map(|gate| gate.obligations.iter().map(String::as_str))
+            .collect()
+    }
+
+    /// A match arm behind a `#[cfg]` no build compiled is still in the match's
+    /// table, so a later arm's selection passes over it and hits its `missed`.
+    /// The arm is not in that build: there was nothing to pass over. Once the
+    /// gate is settled its branch leaves the manifest, and its `missed` with it:
+    /// whether `entry` is anything but such a `missed`.
+    pub(super) fn keeps(
+        entry: &crate::rust_runtime::RustProbeEntry,
+        known: &BTreeSet<&str>,
+        gated: &BTreeSet<&str>,
+    ) -> bool {
+        let crate::rust_runtime::RustProbeObservation::Hit { id } = &entry.observation else {
+            return true;
+        };
+        known.contains(id.as_str())
+            || !id
+                .strip_suffix(":missed")
+                .is_some_and(|branch| gated.contains(branch))
+    }
+
+    pub(crate) fn snapshot_regions(
+        index: &EvidenceIndex<'_>,
+        regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry>>,
+        attempt: &str,
+    ) -> Result<RustEvidence, RustTestRunnerError> {
+        let EvidenceIndex {
+            points,
+            asserting,
+            alternatives,
+            decisions,
+        } = index;
+        let mut hits = BTreeSet::new();
+        let mut values = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut vectors = BTreeMap::<String, BTreeSet<(Vec<Option<bool>>, bool)>>::new();
+        // Records a thread wrote since its last assertion. An assertion witnesses
+        // its own thread's records and no other's: a test that spawns threads
+        // interleaves them in one file.
+        let mut pending = BTreeMap::<u64, Vec<PendingRecord>>::new();
+        let mut events = Vec::new();
+        let mut phases = Vec::new();
+        // Records carry no clock. The order they were written in is what matters,
+        // and a sequence number preserves exactly that.
+        let mut sequence = 0_i64;
+        for observations in regions {
+            for entry in observations {
+                sequence += 1;
+                let thread = entry.thread;
+                match entry.observation {
+                    // A value probe's outcome is a value the weak report reads,
+                    // never a point covered.
+                    RustProbeObservation::Hit { id } if id.starts_with("rs:value:") => {
+                        let (site, outcome) = id
+                            .split_once('#')
+                            .expect("a value probe's id names its outcome");
+                        values
+                            .entry(site.to_owned())
+                            .or_default()
+                            .insert(outcome.to_owned());
+                    }
+                    RustProbeObservation::Hit { id } => {
+                        if !points.contains(id.as_str()) && !alternatives.contains(id.as_str()) {
+                            return Err(RustTestRunnerError::UnknownProbe(id));
+                        }
+                        hits.insert(id.clone());
+                        pending.entry(thread).or_default().push(PendingRecord {
+                            event_type: "hit",
+                            id,
+                            vector: None,
+                            sequence,
+                        });
+                    }
+                    RustProbeObservation::Decision {
+                        id,
+                        values,
+                        outcome,
+                    } => {
+                        let Some(meta) = decisions.get(id.as_str()) else {
+                            return Err(RustTestRunnerError::UnknownProbe(id));
+                        };
+                        if values.len() != meta.conditions.len() {
+                            return Err(RustTestRunnerError::InvalidVector {
+                                id,
+                                expected: meta.conditions.len(),
+                                actual: values.len(),
+                            });
+                        }
+                        hits.insert(format!(
+                            "{}:outcome:{}",
+                            meta.id,
+                            if outcome { "true" } else { "false" }
+                        ));
+                        vectors
+                            .entry(meta.id.clone())
+                            .or_default()
+                            .insert((values.clone(), outcome));
+                        pending.entry(thread).or_default().push(PendingRecord {
+                            event_type: "decision",
+                            id,
+                            vector: Some(McdcVector { values, outcome }),
+                            sequence,
+                        });
+                    }
+                    RustProbeObservation::Assertion { id } => {
+                        // The marker names the statement that asserts: a point
+                        // of this manifest, or an assertion site in test code.
+                        let Some(point) = asserting.get(id.as_str()) else {
+                            return Err(RustTestRunnerError::UnknownProbe(id));
+                        };
+                        let witnessed = pending.remove(&thread).unwrap_or_default();
+                        let phase_id = format!("{attempt}:assertion:{sequence}");
+                        phases.push(CoveragePhase {
+                            id: phase_id.clone(),
+                            kind: "assertion".into(),
+                            operation: format!(
+                                "Rust assertion at {}:{}:{}",
+                                point.file, point.line, point.column
+                            ),
+                            source: Some(point.source.clone()),
+                            caused_by_phase_id: None,
+                            started_at_ms: witnessed
+                                .first()
+                                .map_or(sequence, |record| record.sequence),
+                            ended_at_ms: Some(sequence),
+                            // Reaching the marker is the proof: a failing
+                            // assertion panics before it.
+                            status: Some("passed".into()),
+                            error: None,
+                        });
+                        for record in witnessed {
+                            events.push(RuntimeEvent {
+                                event_type: record.event_type.into(),
+                                id: record.id,
+                                vector: record.vector,
+                                timestamp_ms: record.sequence,
+                                phase_id: Some(phase_id.clone()),
+                                environment: "server".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut decision_snapshots = Vec::new();
+        for (id, observed) in vectors {
+            decision_snapshots.push(DecisionSnapshot {
+                id,
+                vectors: observed
+                    .into_iter()
+                    .map(|(values, outcome)| McdcVector { values, outcome })
+                    .collect(),
+            });
+        }
+        Ok(RustEvidence {
+            snapshot: RuntimeSnapshot {
+                decisions: decision_snapshots,
+                hits: hits.into_iter().collect(),
+                events,
+                logicals: Vec::new(),
+                comparisons: values
+                    .into_iter()
+                    .map(
+                        |(id, outcomes)| crate::coverage_report::ComparisonSnapshot {
+                            id,
+                            outcomes: outcomes.into_iter().collect(),
+                        },
+                    )
+                    .collect(),
+                ..Default::default()
+            },
+            phases,
+        })
+    }
+}
 pub(crate) fn rust_coverage_model() -> CoverageModelDeclaration {
     CoverageModelDeclaration {
         language: "rust".into(),

@@ -261,7 +261,9 @@ pub(crate) fn run_doctests(
     let program = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(io_error)?;
+    let timer = std::time::Instant::now();
     let real_rustdoc = real_rustdoc(std::env::var_os("RUSTDOC"), project, invocation)?;
+    eprintln!("[doc] sysroot {:?}", timer.elapsed());
     let output = crate::child_signal_guard::output(
         Command::new(&invocation.program)
             .args(&selection.doctest_arguments)
@@ -269,12 +271,18 @@ pub(crate) fn run_doctests(
             .env("CARGO_TARGET_DIR", &project.target_directory)
             .env("RUSTFLAGS", capped_rustflags(project, invocation))
             .env("RUSTDOC", &program)
+            .env("CARGO_LOG", "cargo::core::compiler::fingerprint=info")
             .env(WRAPPER_ROOT_ENV, root)
             .env(REAL_RUSTDOC_ENV, &real_rustdoc)
             .env(crate::rust_runtime::PROBE_TOKEN_ENV, &project.probes.token)
             .env(crate::rust_runtime::RUN_ID_ENV, run_id),
     )
     .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
+    eprintln!(
+        "[doc] total {:?} {}",
+        timer.elapsed(),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let exit = output.status.code().unwrap_or(1);
 
     let mut packages = Vec::new();
@@ -1003,11 +1011,13 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
     // harness index maps to its name. rustdoc lists the cases it would run
     // standalone; a merged harness lists its own through the runtool. The
     // user's harness arguments stay out of it: the listing must be complete.
+    let timer = std::time::Instant::now();
     let listing = rustdoc(
         &["--list".into(), "--format".into(), "terse".into()],
         "list",
         &[],
     )?;
+    eprintln!("[doc] {} listing {:?}", package, timer.elapsed());
     if !listing.status.success() {
         relay(&listing);
         return Ok(listing.status.code().unwrap_or(1));
@@ -1307,6 +1317,7 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         serde_json::to_vec(&record).expect("plain data serializes"),
     )
     .map_err(io_error)?;
+    eprintln!("[doc] finished {:?}", timer.elapsed());
     Ok(exit_code)
 }
 
