@@ -1,0 +1,1 @@
+- JavaScript workers that keep coverage in snapshots start tracking asynchronous callbacks when they first need to carry a request or assertion across callbacks.

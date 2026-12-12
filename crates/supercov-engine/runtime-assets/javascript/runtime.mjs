@@ -288,6 +288,7 @@ function createState() {
     probeV2ContextEpochs: /* @__PURE__ */ new Map(),
     probeV2NextEpoch: 1,
     probeV2HookInstalled: false,
+    probeV2HasCarrier: false,
     pendingServerAppends: /* @__PURE__ */ new Map(),
     createdEvidenceDirectories: /* @__PURE__ */ new Set(),
     serverFlushScheduled: false,
@@ -469,6 +470,7 @@ function resolveProbeV2Epoch() {
 // checked `fast` first. What sets the epoch while not fast restores it before
 // instrumented code runs, or does not set it.
 function withProbeV2Context(context, callback) {
+  installProbeV2AsyncHook(true);
   if (!state.probeV2Clock.fast)
     return callback();
   const previous = state.probeV2Clock.e;
@@ -479,15 +481,36 @@ function withProbeV2Context(context, callback) {
     state.probeV2Clock.e = previous;
   }
 }
-function installProbeV2AsyncHook() {
+// Until the first carrier, a snapshot worker has one scope at a time.
+// Its scope and reset calls already move the clock. Enabling an async hook
+// also makes Node track every promise a runner creates, even in a worker
+// that never enters a request or assertion. Enable it before a carrier
+// can start any async work, including one entered before the first file
+// registered. Both orders and all runtime copies share this state.
+function installProbeV2AsyncHook(carrier = false) {
   var _a8;
   if (isBrowser || state.probeV2HookInstalled || typeof process === "undefined")
     return;
+  if (carrier) {
+    // If enabling the hook fails, every probe must resolve its context
+    // itself. Later registrations cannot defer once a carrier has run.
+    state.probeV2HasCarrier = true;
+    state.probeV2Clock.fast = false;
+    state.probeV2Clock.e = NaN;
+  } else if (state.probeV2Clock.fast) {
+    return;
+  }
   try {
     const getBuiltinModule = process.getBuiltinModule;
     const createHook = (_a8 = getBuiltinModule == null ? void 0 : getBuiltinModule("node:async_hooks")) == null ? void 0 : _a8.createHook;
     if (!createHook)
       return;
+    // Without a fixed run ID, a background timer can change tests
+    // between ticks through __SUPERCOV_MCDC_TEST_ID__ alone.
+    if (!state.probeV2HasCarrier && state.runtimeSnapshots && process.env["SUPERCOV_RUN_ID"] && !environmentRequestContext()) {
+      state.probeV2Clock.fast = true;
+      return;
+    }
     const epochs = [];
     createHook({
       // NaN, which no epoch equals: the callback's first probe works out
@@ -1941,6 +1964,7 @@ function enterCoverageCarrier(carrier) {
   if (!serverPhaseStorage)
     return () => {
     };
+  installProbeV2AsyncHook(true);
   const previousStore = serverPhaseStorage.getStore();
   const previousEpoch = state.probeV2Clock.e;
   const fast = state.probeV2Clock.fast;

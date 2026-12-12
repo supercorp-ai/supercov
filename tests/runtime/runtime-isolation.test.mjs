@@ -257,3 +257,73 @@ test("work outside any request is recorded again for each test", () => {
   `);
   assert.notEqual(recorded[1], recorded[0], "the second test's hit is recorded at its own epoch");
 });
+
+test("a snapshot worker starts tracking callbacks at its first carrier, across copies", () => {
+  const recorded = run(`
+    const hooks = process.getBuiltinModule("node:async_hooks");
+    const create = hooks.createHook;
+    let enabled = 0;
+    hooks.createHook = (callbacks) => {
+      const hook = create(callbacks);
+      return { enable() { enabled += 1; return hook.enable(); } };
+    };
+    const file = runtime.registerProbeV2({ key: "k", points: 1, decisionWidths: [1] });
+    runtime.activateCoverageScope(scope("a"));
+    runtime.resetCoverage("a");
+    const record = () => { file.hit(0); file.end(0, 2, 1); };
+    record();
+    await Promise.resolve();
+    record();
+    const before = enabled;
+    const other = await import(${JSON.stringify(runtimeUrl + "?carrier")});
+    const carrier = { version: 1, scope: scope("a"), phaseId: "a-0:phase:1" };
+    await other.withCoverageCarrier(carrier, async () => {
+      await Promise.resolve();
+      record();
+    });
+    record();
+    const events = runtime.coverageSnapshot().events.map(({ type, phaseId }) => [type, phaseId]);
+    console.log(JSON.stringify({ before, enabled, events }));
+  `);
+  assert.equal(recorded.before, 0);
+  assert.equal(recorded.enabled, 1);
+  assert.deepEqual(recorded.events, [
+    ["hit", null], ["decision", null],
+    ["hit", "a-0:phase:1"], ["decision", "a-0:phase:1"],
+  ]);
+});
+
+test("a carrier started before registration keeps its phase when it resumes", () => {
+  const recorded = run(`
+    runtime.activateCoverageScope(scope("a"));
+    runtime.resetCoverage("a");
+    let file;
+    const pending = runtime.withCoverageCarrier({ scope: scope("a"), phaseId: "a-0:phase:1" }, async () => {
+      await Promise.resolve();
+      file.hit(0);
+    });
+    file = runtime.registerProbeV2({ key: "k", points: 1, decisionWidths: [] });
+    file.hit(0);
+    await pending;
+    console.log(JSON.stringify(runtime.coverageSnapshot().events.map(event => event.phaseId)));
+  `);
+  assert.deepEqual(recorded, [null, "a-0:phase:1"]);
+});
+
+test("failed hook activation leaves subsequent files checking every carrier", () => {
+  const recorded = run(`
+    const hooks = process.getBuiltinModule("node:async_hooks");
+    hooks.createHook = () => ({ enable() { throw new Error("hooks unavailable"); } });
+    const file = runtime.registerProbeV2({ key: "k", points: 1, decisionWidths: [] });
+    runtime.activateCoverageScope(scope("a"));
+    runtime.resetCoverage("a");
+    file.hit(0);
+    await runtime.withCoverageCarrier({ scope: scope("a"), phaseId: "a-0:phase:1" }, async () => {
+      runtime.registerProbeV2({ key: "l", points: 1, decisionWidths: [] });
+      await Promise.resolve();
+      file.hit(0);
+    });
+    console.log(JSON.stringify([file.clock.fast, runtime.coverageSnapshot().events.map(event => event.phaseId)]));
+  `);
+  assert.deepEqual(recorded, [false, [null, "a-0:phase:1"]]);
+});
