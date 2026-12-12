@@ -1018,6 +1018,12 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         &[],
     )?;
     eprintln!("[doc] {} listing {:?}", package, timer.elapsed());
+    let errors = String::from_utf8_lossy(&listing.stderr);
+    eprintln!("[diagnose] {} bytes {:?}", errors.len(), errors.chars().take(1850).collect::<String>());
+    let timer = std::time::Instant::now();
+    let preview = command_for(&["--list".into(), "--format".into(), "terse".into()], "list", &[]).args(["-A", "unused_parens"]).output().unwrap();
+    eprintln!("[diagnose] preview {:?} {} bytes {:?}", timer.elapsed(), preview.stderr.len(), String::from_utf8_lossy(&preview.stderr).chars().take(580).collect::<String>());
+    assert_eq!(listing.stdout, preview.stdout);
     if !listing.status.success() {
         relay(&listing);
         return Ok(listing.status.code().unwrap_or(1));
