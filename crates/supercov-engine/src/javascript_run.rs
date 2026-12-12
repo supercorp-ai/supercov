@@ -232,7 +232,67 @@ fn parse_records_in_order<R: Sync, T: Send>(
     parsed.into_iter().map(|(_, result)| result).collect()
 }
 
+// Vitest writes one append-only journal per worker. Parse large journals
+// while other workers run. These reads are speculative: only collect_sources
+// decides which files exist and which bytes the run publishes.
+struct ParsedJournal {
+    bytes: Vec<u8>,
+    results: Vec<RawTestResult>,
+}
+type Journals = BTreeMap<String, ParsedJournal>;
+
+fn read_journals(directory: &Path, journals: &mut Journals) {
+    use crate::fault_fs as fs;
+    let Ok(files) = fs::read_dir(directory) else {
+        return;
+    };
+    for file in files.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("vitest-worker-")
+            || !name.ends_with(".mcdc.jsonl")
+            || journals.contains_key(&name)
+        {
+            continue;
+        }
+        let path = file.path();
+        if let Ok(metadata) = fs::symlink_metadata(&path)
+            && metadata.is_file()
+            && metadata.len() >= 65536
+            && let Ok(bytes) = fs::read(&path)
+            && let Some(lines) = bytes.strip_suffix(b"\n")
+            && let Ok(results) = lines
+                .split(|b| *b == b'\n')
+                .map(crate::coverage_report::javascript_view_result)
+                .collect::<Result<Vec<_>, _>>()
+        {
+            journals.insert(name, ParsedJournal { bytes, results });
+        }
+    }
+}
+
+fn while_tests_run<T>(directory: &Path, execute: impl FnOnce() -> T) -> (T, Journals) {
+    std::thread::scope(|scope| {
+        let (stop, signal) = std::sync::mpsc::channel::<()>();
+        let reader = scope.spawn(move || {
+            let mut journals = Journals::new();
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                signal.recv_timeout(std::time::Duration::from_secs(2))
+            {
+                read_journals(directory, &mut journals);
+            }
+            journals
+        });
+        let result = execute();
+        drop(stop);
+        (
+            result,
+            reader.join().unwrap_or_else(crate::threads::rethrow),
+        )
+    })
+}
+
 fn javascript_archive_entries(
+    mut journals: Journals,
     mut entries: Vec<EvidenceArchiveEntry>,
     manifest: &crate::javascript_frontend::JavascriptManifest,
     run_id: &str,
@@ -248,11 +308,20 @@ fn javascript_archive_entries(
     // another on the run's own thread, a large Vitest run's records were
     // most of its evidence step. The first record in order that fails is
     // the error, as when they were read in turn.
+    let mut parsed = crate::coverage_report::ParsedResults::default();
     let mut records = Vec::<(&[u8], &str, Option<usize>)>::new();
     for entry in &entries {
         if entry.path == "mcdc.json" || entry.path.ends_with("/mcdc.json") {
             records.push((&entry.contents, &entry.path, None));
         } else if entry.path == "mcdc.jsonl" || entry.path.ends_with(".mcdc.jsonl") {
+            // A journal can be replaced, extended, truncated or removed.
+            // Compare every byte, including the final newline, before reuse.
+            if let Some(journal) = journals.remove(&entry.path)
+                && journal.bytes == entry.contents
+            {
+                parsed.insert(entry.path.clone(), journal.results);
+                continue;
+            }
             let contents = entry
                 .contents
                 .strip_suffix(b"\n")
@@ -280,7 +349,7 @@ fn javascript_archive_entries(
             Some(line) => format!("invalid {path} record at line {line}: {error}"),
         })
     })?;
-    if results.is_empty() {
+    if parsed.is_empty() && results.is_empty() {
         let status = match exit_code {
             0 => "passed",
             supercov_contracts::COMMAND_TIMEOUT_EXIT_CODE => "timedOut",
@@ -320,12 +389,15 @@ fn javascript_archive_entries(
         results.push(command_result);
     }
     let mut by_runner = BTreeMap::<String, Vec<&RawTestResult>>::new();
-    results.iter().for_each(|result| {
-        by_runner
-            .entry(result.provenance.runner.clone())
-            .or_default()
-            .push(result);
-    });
+    results
+        .iter()
+        .chain(parsed.values().flatten())
+        .for_each(|result| {
+            by_runner
+                .entry(result.provenance.runner.clone())
+                .or_default()
+                .push(result);
+        });
     if entries
         .iter()
         .any(|entry| entry.path.starts_with("server/background/") && entry.path.ends_with(".jsonl"))
@@ -360,7 +432,6 @@ fn javascript_archive_entries(
         path: "frontend.json".into(),
         contents: serde_json::to_vec(&declaration).expect("plain data serializes"),
     });
-    let mut parsed = crate::coverage_report::ParsedResults::default();
     // A result at least: the command's, where no test wrote one.
     paths
         .into_iter()
@@ -1206,54 +1277,63 @@ fn run_javascript(
     let supervisor = ProcessSupervisor::new_crash_safe(watchdog_program)
         .map_err(|error| DirectJavascriptRunError::Failed(error.to_string()))?;
     let output_baseline = std::cell::RefCell::new(None);
-    let execution = match execute_plan_with_supervisor(
-        &supervisor,
-        &plan,
-        options,
-        diagnostics,
-        |phase, diagnostics| {
-            {
-                // The snapshot boundary sits before the user's command, so
-                // only the command's own effects flow back to the real
-                // project afterwards.
-                *output_baseline.borrow_mut() =
-                    Some(workspace_output_baseline(&workspace).map_err(|error| {
-                        OrchestrationError::PhaseSetup {
-                            phase: phase.name.clone(),
-                            reason: error.to_string(),
-                        }
-                    })?);
-                if frontend.assertion_calls > 0 {
+    let mut execute = || {
+        execute_plan_with_supervisor(
+            &supervisor,
+            &plan,
+            options,
+            diagnostics,
+            |phase, diagnostics| {
+                {
+                    // The snapshot boundary sits before the user's command, so
+                    // only the command's own effects flow back to the real
+                    // project afterwards.
+                    *output_baseline.borrow_mut() =
+                        Some(workspace_output_baseline(&workspace).map_err(|error| {
+                            OrchestrationError::PhaseSetup {
+                                phase: phase.name.clone(),
+                                reason: error.to_string(),
+                            }
+                        })?);
+                    if frontend.assertion_calls > 0 {
+                        writeln!(
+                            diagnostics,
+                            "[supercov] attributed {} native node:assert call(s)",
+                            frontend.assertion_calls
+                        )
+                        .map_err(|error| {
+                            OrchestrationError::PhaseSetup {
+                                phase: phase.name.clone(),
+                                reason: error.to_string(),
+                            }
+                        })?;
+                    }
                     writeln!(
                         diagnostics,
-                        "[supercov] attributed {} native node:assert call(s)",
-                        frontend.assertion_calls
+                        "[supercov] running in isolated workspace: {}",
+                        shell_words(&request.command)
                     )
                     .map_err(|error| OrchestrationError::PhaseSetup {
                         phase: phase.name.clone(),
                         reason: error.to_string(),
                     })?;
                 }
-                writeln!(
-                    diagnostics,
-                    "[supercov] running in isolated workspace: {}",
-                    shell_words(&request.command)
-                )
-                .map_err(|error| OrchestrationError::PhaseSetup {
-                    phase: phase.name.clone(),
-                    reason: error.to_string(),
-                })?;
-            }
-            // fault-site: javascript-run.run-javascript.update-run-state-1
-            update_run_state(&root, &run_id, RunStateStatus::Testing, &started_at, None).map_err(
-                |error| OrchestrationError::PhaseSetup {
-                    phase: phase.name.clone(),
-                    reason: error.to_string(),
-                },
-            )?;
-            Ok(())
-        },
-    ) {
+                // fault-site: javascript-run.run-javascript.update-run-state-1
+                update_run_state(&root, &run_id, RunStateStatus::Testing, &started_at, None)
+                    .map_err(|error| OrchestrationError::PhaseSetup {
+                        phase: phase.name.clone(),
+                        reason: error.to_string(),
+                    })?;
+                Ok(())
+            },
+        )
+    };
+    let (execution, journals) = if request.strong.is_none() {
+        while_tests_run(&evidence_directory, execute)
+    } else {
+        (execute(), Journals::new())
+    };
+    let execution = match execution {
         Ok(execution) => execution,
         Err(error) => {
             let message = error.to_string();
@@ -1728,8 +1808,13 @@ fn run_javascript(
         },
     ])
     .map_err(|error| error.to_string())?;
-    let (mut entries, parsed) =
-        javascript_archive_entries(entries, &frontend.manifest, &run_id, execution.exit_code)?;
+    let (mut entries, parsed) = javascript_archive_entries(
+        journals,
+        entries,
+        &frontend.manifest,
+        &run_id,
+        execution.exit_code,
+    )?;
     // The relay, and so what it gave settings to, is Unix's alone.
     #[cfg(unix)]
     for warning in nothing_came_back(&in_containers, !servers.is_empty(), &entries) {
@@ -2545,7 +2630,8 @@ mod environment_tests {
                 contents: b"x".to_vec(),
             },
         ];
-        let (entries, _) = javascript_archive_entries(entries, &manifest(), "run_1", 0).unwrap();
+        let (entries, _) =
+            javascript_archive_entries(Journals::new(), entries, &manifest(), "run_1", 0).unwrap();
         let declaration: supercov_contracts::FrontendRunDeclaration = serde_json::from_slice(
             &entries
                 .iter()
@@ -3240,24 +3326,57 @@ mod tests {
             contents: contents.to_vec(),
         };
         let read = |entries: Vec<EvidenceArchiveEntry>, exit: i32| {
-            javascript_archive_entries(entries, &manifest, "run", exit).map(|(entries, parsed)| {
-                // Every result entry's records, as the analysis would parse
-                // them from the same bytes.
-                for entry in entries.iter().filter(|entry| {
-                    entry.path.ends_with("/mcdc.json") || entry.path.ends_with(".mcdc.jsonl")
-                }) {
-                    let text = String::from_utf8_lossy(&entry.contents);
-                    let again = text
-                        .lines()
-                        .map(|line| serde_json::from_str::<RawTestResult>(line).unwrap())
-                        .collect::<Vec<_>>();
-                    assert_eq!(parsed[&entry.path], again, "{}", entry.path);
-                }
-                entries
-            })
+            javascript_archive_entries(Journals::new(), entries, &manifest, "run", exit).map(
+                |(entries, parsed)| {
+                    // Every result entry's records, as the analysis would parse
+                    // them from the same bytes.
+                    for entry in entries.iter().filter(|entry| {
+                        entry.path.ends_with("/mcdc.json") || entry.path.ends_with(".mcdc.jsonl")
+                    }) {
+                        let text = String::from_utf8_lossy(&entry.contents);
+                        let again = text
+                            .lines()
+                            .map(|line| serde_json::from_str::<RawTestResult>(line).unwrap())
+                            .collect::<Vec<_>>();
+                        assert_eq!(parsed[&entry.path], again, "{}", entry.path);
+                    }
+                    entries
+                },
+            )
         };
         let good =
             serde_json::to_vec(&result(Some("a"), Some(0), Some(("w1", "a", 0)), true)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let name = "vitest-worker-first.mcdc.jsonl";
+        let path = dir.path().join(name);
+        let mut bytes = good.clone();
+        bytes.resize(65536, b' ');
+        bytes.push(b'\n');
+        let mut journals = Journals::new();
+        std::fs::write(&path, &bytes[..65536]).unwrap();
+        read_journals(dir.path(), &mut journals);
+        assert!(journals.is_empty());
+        std::fs::write(&path, &bytes).unwrap();
+        read_journals(dir.path(), &mut journals);
+        assert_eq!(journals[name].results.len(), 1);
+        let check = |journals: Journals, contents: &[u8]| {
+            javascript_archive_entries(journals, vec![entry(name, contents)], &manifest, "run", 0)
+        };
+        let expected = check(Journals::new(), &bytes).unwrap();
+        assert_eq!(check(journals, &bytes).unwrap(), expected);
+        let mut journals = Journals::new();
+        read_journals(dir.path(), &mut journals);
+        let mut replaced = bytes.clone();
+        replaced[0] = b'!';
+        assert!(
+            check(journals, &replaced)
+                .unwrap_err()
+                .contains("invalid vitest-worker-first.mcdc.jsonl record at line 1")
+        );
+        let mut journals = Journals::new();
+        read_journals(dir.path(), &mut journals);
+        bytes.extend_from_within(..);
+        assert_eq!(check(journals, &bytes).unwrap().1[name].len(), 2);
         for (entries, said) in [
             (
                 vec![entry("results/a/mcdc.json", b"{")],
