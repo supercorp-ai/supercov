@@ -348,13 +348,34 @@ mod __SUPERCOV_MODULE__ {
     /// was considered and passed over.
     #[inline(always)]
     pub fn arms(ids: &[u32], selected: usize) {
+        let chosen = ids[2 * selected + 1] as usize;
+        // A selected ordinal names one match arm by file and source span.
+        // Its prefix is fixed. Remember the whole prefix only once all its
+        // observations have reached the mapping, even across re-entry.
+        #[cfg(any(unix, windows))]
+        if chosen < HITS && SEEN[chosen].load(Ordering::Relaxed) == 2 {
+            return;
+        }
+        record_arms(ids, selected, chosen);
+    }
+
+    #[inline(never)]
+    fn record_arms(ids: &[u32], selected: usize, chosen: usize) {
+        #[cfg(any(unix, windows))]
+        let mut complete = true;
         for arm in 0..selected {
-            if let Some(id) = ids.get(arm * 2) {
-                hit(*id);
+            let missed = ids[arm * 2];
+            hit(missed);
+            #[cfg(any(unix, windows))]
+            {
+                complete &= (missed as usize) < HITS &&
+                    SEEN[missed as usize].load(Ordering::Relaxed) != 0;
             }
         }
-        if let Some(id) = ids.get(selected * 2 + 1) {
-            hit(*id);
+        hit(chosen as u32);
+        #[cfg(any(unix, windows))]
+        if complete && chosen < HITS && SEEN[chosen].load(Ordering::Relaxed) != 0 {
+            SEEN[chosen].store(2, Ordering::Relaxed);
         }
     }
 

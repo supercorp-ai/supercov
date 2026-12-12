@@ -1394,6 +1394,11 @@ fn main() {
     for value in 0_usize..64 {
         assert_eq!(seen, value.saturating_sub(3));
         if step(value) { seen += 1; }
+        match value % 3 {
+            0 => (),
+            1 => (),
+            _ => (),
+        }
     }
     println!("{seen}");
 }
@@ -1491,6 +1496,26 @@ fn main() {
             hits.values().all(|count| *count == 1),
             "a repeated hit was written more than once: {hits:?}"
         );
+
+        // A different arm can still run after the first one repeats.
+        // Only the two arms before the final choice can be missed.
+        let arms = observations
+            .iter()
+            .filter_map(|entry| match &entry.observation {
+                RustProbeObservation::Hit { id }
+                    if id.ends_with(":selected") || id.ends_with(":missed") =>
+                {
+                    Some(id.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(arms.len(), 5, "{arms:?}");
+        assert!(arms[0].ends_with(":selected"));
+        assert_eq!(arms[1], arms[0].replace(":selected", ":missed"));
+        assert!(arms[2].ends_with(":selected"));
+        assert_eq!(arms[3], arms[2].replace(":selected", ":missed"));
+        assert!(arms[4].ends_with(":selected"));
 
         // MC/DC needs the SET of condition vectors, not how often each recurred,
         // so a repeat of an already-seen vector carries nothing -- but every

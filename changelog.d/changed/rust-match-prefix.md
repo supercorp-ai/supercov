@@ -1,0 +1,1 @@
+- A native Rust test that selects the same match arm repeatedly checks one recorded result once all the preceding misses and the selection have been recorded.
