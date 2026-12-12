@@ -2213,3 +2213,42 @@ test("numbered vectors keep event order when a later snapshot extends an earlier
     assert.deepEqual(eventsOfColumns(wider), runtime.coverageSnapshot());
   }
 });
+
+test("a reused decision keeps old snapshots intact when aliases and unnumbered probes arrive first", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  const definition = { key: "reuse", points: 0, decisionWidths: [1, 1, 1], decisionAliases: [1, 0] };
+  const a = runtime.registerProbeV2(definition);
+  const b = runtime.registerProbeV2(definition);
+  const legacy = () => {
+    const frame = runtime.mcdcBegin("~dreuse.0", 1);
+    runtime.mcdcCondition(frame, 0, false);
+    runtime.mcdcEnd(frame, false);
+  };
+  const retained = [];
+  for (const first of [a, b, null, a]) {
+    runtime.resetCoverage("next");
+    if (first) first.end(0, 2, true);
+    else legacy();
+    a.end(2, 1, false);
+    b.end(1, 2, true);
+    legacy();
+    a.end(0, 1, false);
+    const raw = runtime.coverageSnapshot();
+    const columns = runtime.coverageSnapshotColumns(true);
+    assert.deepEqual(raw.decisions.map(d => d.id), ["~dreuse.0", "~dreuse.2"]);
+    assert.deepEqual(raw.decisions[0].vectors.map(v => v.outcome), first ? [true, false] : [false, true]);
+    assert.deepEqual(raw.events.map(event => event.vector.outcome), [Boolean(first), false, !first]);
+    retained.push([raw, columns, JSON.stringify(raw)]);
+  }
+  runtime.resetCoverage("last");
+  a.end(0, 1, false);
+  assert.deepEqual(runtime.coverageSnapshot().decisions, [
+    { id: "~dreuse.0", vectors: [{ values: [false], outcome: false }] }
+  ]);
+  for (const [raw, columns, expected] of retained) {
+    assert.equal(JSON.stringify(raw), expected);
+    assert.deepEqual(eventsOfColumns(columns), raw);
+  }
+});

@@ -549,10 +549,14 @@ runtimeGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__ = (browserTestId, browserPhase
   activateProbeV2Key(`browser\0${browserTestId}\0${browserPhaseId != null ? browserPhaseId : "unscoped"}`);
 };
 function decisionSnapshot() {
-  return [...state.decisions.values()].map((decision) => ({
-    id: decision.id,
-    vectors: Array.from(decision.vectors.values(), materializeVector)
-  }));
+  return [...state.decisions.values()].map((decision) => {
+    const vectors = decision.first === void 0 ? [] : [materializeVector(decision.first)];
+    if (decision.vectors !== void 0) {
+      for (const vector of decision.vectors.values())
+        vectors.push(materializeVector(vector));
+    }
+    return { id: decision.id, vectors };
+  });
 }
 function logicalSnapshot() {
   return [...state.logicals.entries()].map(([id, vectors]) => ({
@@ -586,19 +590,25 @@ function snapshotEventRuns(log) {
   const decisions = [];
   for (const decision of state.decisions.values()) {
     const keys = [];
-    for (const [key, vector] of decision.vectors) {
-      // Wider vectors have a text key. Keep their full columns.
-      if (typeof key !== "number")
-        return;
-      keys.push(key);
-      // Each packed observation belongs to just one decision. Renumber
-      // on every snapshot since an earlier decision may have gained a vector.
-      if (vector.values === void 0)
-        vector.reference = reference--;
-      else {
-        if (vectors === void 0)
-          vectors = new Map();
-        builtinMapSet.call(vectors, vector, reference--);
+    if (decision.first !== void 0) {
+      keys.push(decision.key);
+      decision.first.reference = reference--;
+    }
+    if (decision.vectors !== void 0) {
+      for (const [key, vector] of decision.vectors) {
+        // Wider vectors have a text key. Keep their full columns.
+        if (typeof key !== "number")
+          return;
+        keys.push(key);
+        // Each packed observation belongs to just one decision. Renumber
+        // on every snapshot since an earlier decision may have gained a vector.
+        if (vector.values === void 0)
+          vector.reference = reference--;
+        else {
+          if (vectors === void 0)
+            vectors = new Map();
+          builtinMapSet.call(vectors, vector, reference--);
+        }
       }
     }
     decisions.push([decision.id, keys]);
@@ -888,7 +898,7 @@ var persistBrowserListenersInstalled = false;
 function evidenceSize() {
   let size = state.hits.length + state.eventLog.id.length;
   for (const decision of state.decisions.values())
-    size += decision.vectors.size;
+    size += (decision.first === void 0 ? 0 : 1) + (decision.vectors === void 0 ? 0 : decision.vectors.size);
   for (const vectors of state.logicals.values())
     size += vectors.size;
   for (const outcomes of state.comparisons.values())
@@ -2699,6 +2709,7 @@ function registerProbeV2(definition) {
     pointSlots: [],
     pointAliases: probeAliases(definition.pointAliases),
     decisionNames: [],
+    decisionSlots: [],
     decisionAliases: probeAliases(definition.decisionAliases),
     decisionWidths: definition.decisionWidths,
     clock: state.probeV2Clock,
@@ -2891,18 +2902,19 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
         return value;
       builtinMapSet.call(seen, vectorIndex, epoch);
     }
-    let decision = builtinMapGet.call(state.decisions, id);
-    if (decision === void 0) {
-      decision = { id, vectors: /* @__PURE__ */ new Map() };
-      builtinMapSet.call(state.decisions, id, decision);
-    }
     const width = file.decisionWidths[decisionIndex];
     if (state.runtimeSnapshots && !isBrowser && Number.isInteger(width) && width >= 0 && width <= 30) {
+      const decision = snapshotSlot(file, decisionIndex, id);
       // The leading ternary digit makes the width part of the key.
       // An encoding that does not fit the width is not a vector.
       if (vectorIndex < vectorOffsets[width])
         snapshotDecision(decision, vectorOffsets[width] + vectorIndex, width, encoded, outcome);
       return value;
+    }
+    let decision = builtinMapGet.call(state.decisions, id);
+    if (decision === void 0) {
+      decision = { id, vectors: /* @__PURE__ */ new Map() };
+      builtinMapSet.call(state.decisions, id, decision);
     }
     const vector = decodeProbeV2Vector(width, encoded, outcome);
     if (vector)
@@ -4016,11 +4028,48 @@ function materializeVector(vector) {
     vector.decoded = decodeProbeV2Vector(vector.width, vector.encoded, vector.outcome);
   return vector.decoded;
 }
+// Keep one reusable slot for a numbered decision on the module that
+// owns it. The first file or API to observe that id in a test sets its
+// position. Aliases and duplicate evaluations must use that same entry.
+function snapshotSlot(file, index, id) {
+  let slot = file.decisionSlots[index];
+  if (slot !== void 0 && slot.reset === state.reset)
+    return slot;
+  const active = builtinMapGet.call(state.decisions, id);
+  if (active !== void 0)
+    return active;
+  if (slot === void 0) {
+    slot = file.decisionSlots[index] = {
+      id, reset: void 0, key: 0, first: void 0, vectors: void 0,
+      packed: { __proto__: null, width: 0, encoded: 0, outcome: false, decoded: void 0, phase: void 0, reference: 0 }
+    };
+  }
+  slot.reset = state.reset;
+  slot.first = void 0;
+  slot.vectors = void 0;
+  builtinMapSet.call(state.decisions, id, slot);
+  return slot;
+}
 function snapshotDecision(decision, key, width, encoded, outcome) {
-  let vector = builtinMapGet.call(decision.vectors, key);
-  if (vector === void 0) {
-    vector = { __proto__: null, width, encoded, outcome, decoded: void 0, phase: void 0, reference: 0 };
-    builtinMapSet.call(decision.vectors, key, vector);
+  let vector;
+  if (decision.vectors === void 0 && decision.first === void 0) {
+    vector = decision.first = decision.packed;
+    decision.key = key;
+    vector.width = width;
+    vector.encoded = encoded;
+    vector.outcome = outcome;
+    vector.decoded = void 0;
+    vector.phase = void 0;
+  } else if (decision.first !== void 0 && decision.key === key) {
+    vector = decision.first;
+  } else {
+    if (decision.vectors === void 0)
+      decision.vectors = new Map();
+    vector = builtinMapGet.call(decision.vectors, key);
+    if (vector === void 0) {
+      vector = { __proto__: null, width, encoded, outcome, decoded: void 0, phase: void 0, reference: 0 };
+      builtinMapSet.call(decision.vectors, key, vector);
+    }
   }
   snapshotDecisionEvent(decision, vector);
 }
@@ -4043,6 +4092,10 @@ function snapshotDecisionEvent(decision, vector) {
 function recordDecision(decision, vector, encoded) {
   const snapshot = !isBrowser && state.runtimeSnapshots;
   const key = isBrowser ? vectorKey(vector) : encoded === void 0 ? snapshotVectorKey(vector) : encoded;
+  if (snapshot && decision.first !== void 0 && decision.key === key)
+    return snapshotDecisionEvent(decision, decision.first);
+  if (decision.vectors === void 0)
+    decision.vectors = new Map();
   const known = snapshot && builtinMapGet.call(decision.vectors, key);
   if (known)
     vector = known;
