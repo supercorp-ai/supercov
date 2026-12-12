@@ -209,6 +209,7 @@ pub(crate) fn publish(
         .collect::<BTreeSet<_>>();
     let background_runner = names.iter().next().cloned().unwrap_or_default();
     let run_id = &metadata.id;
+    let index_by_id = crate::rust_test_runner::EvidenceIndex::new(&manifest);
     let mut raw_results = Vec::new();
     served
         .iter()
@@ -218,7 +219,7 @@ pub(crate) fn publish(
             let credited = by_test.remove(&index);
             let attributed = credited.is_some();
             let evidence = crate::rust_test_runner::snapshot_regions(
-                &manifest,
+                &index_by_id,
                 credited.unwrap_or_default(),
                 &attempt_id,
             )
@@ -272,7 +273,7 @@ pub(crate) fn publish(
         };
         let attempt_id = format!("{run_id}:worker:background");
         let evidence =
-            crate::rust_test_runner::snapshot_regions(&manifest, background, &attempt_id)
+            crate::rust_test_runner::snapshot_regions(&index_by_id, background, &attempt_id)
                 .map_err(|error| error.to_string())?;
         let test_id = "rust::background".to_owned();
         raw_results.push(RawTestResult {
