@@ -202,3 +202,49 @@ test("Vitest decision references restore interleaved vectors and repeated phases
     runtime.resetCoverage();
   }
 });
+
+test("later decision vectors keep earlier snapshots, references and assertion phases intact", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  runtime.resetCoverage("decision-order");
+  const file = runtime.registerProbeV2({
+    file: "src/ordered.js", key: "ordered", points: 0, decisionWidths: [2, 1],
+  });
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+  const emit = (phaseId, work) => runtime.withCoverageCarrier({ scope, phaseId }, work);
+  try {
+    emit("t-0:a", () => {
+      runtime.mcdcEndV2(file, 0, 1, false);
+      runtime.mcdcEndV2(file, 1, 2, true);
+    });
+    const first = runtime.coverageSnapshotColumns(true);
+    const original = runtime.coverageSnapshot();
+    for (const phase of ["t-0:a", "t-0:b", "t-0:a", "t-0:b"]) {
+      emit(phase, () => {
+        for (const value of [false, true]) {
+          const frame = runtime.mcdcBegin("ordinary", 2);
+          runtime.mcdcCondition(frame, 0, value);
+          runtime.mcdcEnd(frame, value);
+        }
+        runtime.mcdcEndV2(file, 0, 5, false);
+        runtime.mcdcEndV2(file, 0, 8, true);
+        runtime.mcdcEndV2(file, 0, 1, false);
+        runtime.mcdcEndV2(file, 1, 2, true);
+      });
+    }
+    const grouped = runtime.coverageSnapshotColumns(true);
+    const full = runtime.coverageSnapshot();
+    assert.deepEqual(eventsOfColumns(first), original);
+    assert.deepEqual(eventsOfColumns(grouped), full);
+    assert.deepEqual(eventsOfColumns(runtime.coverageSnapshotColumns()), full);
+    assert.deepEqual(full.decisions.map(d => d.vectors.length), [3, 1, 2]);
+    assert.deepEqual(full.decisions[0].vectors.map(v => v.values), [[false, null], [true, false], [true, true]]);
+    assert.deepEqual(full.events.map(e => e.phaseId), [...Array(6).fill("t-0:a"), ...Array(6).fill("t-0:b")]);
+    runtime.resetCoverage("next");
+    runtime.mcdcEndV2(file, 0, 8, true);
+    assert.deepEqual(runtime.coverageSnapshot().decisions[0].vectors, [{ values: [true, true], outcome: true }]);
+  } finally {
+    runtime.resetCoverage();
+  }
+});

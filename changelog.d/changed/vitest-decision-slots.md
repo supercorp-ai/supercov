@@ -1,0 +1,1 @@
+- Vitest keeps the first result of each decision directly and allocates a lookup table only when the test reaches a second outcome. Every distinct condition vector and the phases where it ran remain available.

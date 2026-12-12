@@ -159,7 +159,7 @@ function backgroundEvidencePath(runId, processId = typeof process === "undefined
 // first hits made three more, failing a test that passes without it.
 var builtinMapGet = Map.prototype.get;
 var builtinMapSet = Map.prototype.set;
-var builtinMapHas = Map.prototype.has;
+var builtinIncludes = Array.prototype.includes;
 var builtinSetAdd = Set.prototype.add;
 var builtinSetHas = Set.prototype.has;
 var builtinWeakMapGet = WeakMap.prototype.get;
@@ -255,13 +255,14 @@ function includePoint(into, slot) {
 }
 // Snapshot hits already carry their position. A restored browser event
 // can also name an id absent from the hit list.
+var snapshotObservation = Symbol.for("supercov.snapshotObservation");
 function eventObjects(log, hits) {
   const events = new Array(log.id.length);
   for (let position = 0; position < events.length; position += 1) {
     const phaseId = log.phaseId[position];
     const raw = log.id[position];
     const id = typeof raw === "number" ? hits[raw] : raw;
-    events[position] = log.type[position] === "hit" ? hitEvent(id, log.timestampMs[position], phaseId, log.environment[position]) : decisionEvent(id, log.vector[position], log.timestampMs[position], phaseId, log.environment[position]);
+    events[position] = log.type[position] === "hit" ? hitEvent(id, log.timestampMs[position], phaseId, log.environment[position]) : decisionEvent(id, log.type[position] === snapshotObservation ? observedVector(log.vector[position]) : log.vector[position], log.timestampMs[position], phaseId, log.environment[position]);
   }
   return events;
 }
@@ -548,16 +549,34 @@ runtimeGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__ = (browserTestId, browserPhase
   state.probeV2Clock.fast = true;
   activateProbeV2Key(`browser\0${browserTestId}\0${browserPhaseId != null ? browserPhaseId : "unscoped"}`);
 };
+// A test usually sees just one vector of a decision. Keep that vector
+// directly on the decision. Allocate a map only for additional outcomes.
+// Browser storage and a server's stream publish full vectors as they run.
+function newDecision(id) {
+  return !isBrowser && state.runtimeSnapshots
+    ? { id, first: void 0, more: void 0 }
+    : { id, vectors: new Map() };
+}
+function observedVector(entry) {
+  if (entry.vector === void 0)
+    entry.vector = decodeProbeV2Vector(entry.width, entry.encoded, entry.outcome);
+  return entry.vector;
+}
 function decisionSnapshot() {
-  return [...state.decisions.values()].map((decision) => ({
-    id: decision.id,
-    vectors: [...decision.vectors.values()]
-  }));
+  return [...state.decisions.values()].map((decision) => {
+    if (decision.vectors)
+      return { id: decision.id, vectors: [...decision.vectors.values()] };
+    const vectors = decision.first ? [observedVector(decision.first)] : [];
+    if (decision.more)
+      for (const entry of decision.more.values())
+        vectors.push(observedVector(entry));
+    return { id: decision.id, vectors };
+  });
 }
 function logicalSnapshot() {
-  return [...state.logicals.entries()].map(([id, vectors]) => ({
+  return [...state.logicals.entries()].map(([id, codes]) => ({
     id,
-    vectors: [...vectors.values()]
+    vectors: codes.map((outcome) => ({ right: outcome >= 2, truthy: (outcome & 1) === 1 }))
   }));
 }
 function comparisonSnapshot() {
@@ -581,26 +600,31 @@ function coverageSnapshot() {
 // the same millisecond and phase too. Write those once per run, retaining
 // the order and every individual hit and decision, including clock jumps.
 function snapshotEventRuns(log) {
-  const vectors = new Map();
+  let reference = -1;
   const decisions = [];
   for (const decision of state.decisions.values()) {
+    // A module can run before snapshots are enabled. Its ordinary
+    // decision map still goes through the full column writer.
+    if (decision.vectors)
+      return;
     const keys = [];
-    for (const [key, vector] of decision.vectors) {
-      // Wider vectors have a text key. Keep their full columns.
-      if (typeof key !== "number")
+    if (decision.first) {
+      if (typeof decision.first.key !== "number")
         return;
-      keys.push(key);
-      builtinMapSet.call(vectors, vector, -1 - vectors.size);
+      decision.first.reference = reference--;
+      keys.push(decision.first.key);
+      if (decision.more) {
+        for (const entry of decision.more.values()) {
+          if (typeof entry.key !== "number")
+            return;
+          entry.reference = reference--;
+          keys.push(entry.key);
+        }
+      }
     }
     decisions.push([decision.id, keys]);
   }
-  const logicals = [];
-  for (const [id, observations] of state.logicals) {
-    const keys = [];
-    for (const value of observations.values())
-      keys.push((value.right ? 2 : 0) + (value.truthy ? 1 : 0));
-    logicals.push([id, keys]);
-  }
+  const logicals = [...state.logicals].map(([id, codes]) => [id, codes.slice()]);
   const phases = new Map();
   const data = [];
   let timestamp = 0;
@@ -627,7 +651,7 @@ function snapshotEventRuns(log) {
       timestamp = time;
       phase = current;
     }
-    const id = log.type[position] === "hit" ? log.id[position] : builtinMapGet.call(vectors, log.vector[position]);
+    const id = log.type[position] === "hit" ? log.id[position] : log.type[position] === snapshotObservation ? log.vector[position].reference : void 0;
     if (typeof id !== "number")
       return;
     data[count] += 1;
@@ -668,14 +692,15 @@ function coverageSnapshotColumns(groupEvents = false) {
     const slot = typeof id === "number" ? void 0 : builtinMapGet.call(state.points, id);
     columns.id.push(slot !== void 0 && slot.reset === state.reset ? slot.position : id);
     const phaseId = log.phaseId[position];
-    columns.type.push(index(tables.types, log.type[position]));
+    const observation = log.type[position] === snapshotObservation;
+    columns.type.push(index(tables.types, observation ? "decision" : log.type[position]));
     // An event built without a phase -- phaseId falsy -- has none.
     columns.phase.push(phaseId ? index(tables.phases, phaseId) : -1);
     columns.environment.push(index(tables.environments, log.environment[position]));
     columns.t.push(log.timestampMs[position] - previous);
     previous = log.timestampMs[position];
     if (log.type[position] !== "hit")
-      columns.vector[position] = log.vector[position];
+      columns.vector[position] = observation ? observedVector(log.vector[position]) : log.vector[position];
   }
   return {
     decisions,
@@ -877,7 +902,7 @@ function evidenceSize() {
   for (const decision of state.decisions.values())
     size += decision.vectors.size;
   for (const vectors of state.logicals.values())
-    size += vectors.size;
+    size += vectors.length;
   for (const outcomes of state.comparisons.values())
     size += outcomes.size;
   return size;
@@ -2880,13 +2905,19 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
     }
     let decision = builtinMapGet.call(state.decisions, id);
     if (decision === void 0) {
-      decision = { id, vectors: /* @__PURE__ */ new Map() };
+      decision = newDecision(id);
       builtinMapSet.call(state.decisions, id, decision);
     }
     const width = file.decisionWidths[decisionIndex];
-    const vector = decodeProbeV2Vector(width, encoded, outcome);
-    if (vector)
-      recordDecision(decision, vector, width <= 30 ? vectorOffsets[width] + vectorIndex : void 0);
+    if (!decision.vectors && Number.isSafeInteger(width) && width >= 0 && width <= 30) {
+      // As in the decoder, reject any digit beyond the last condition.
+      if (vectorIndex < vectorOffsets[width])
+        snapshotDecision(decision, vectorOffsets[width] + vectorIndex, void 0, width, encoded, outcome);
+    } else {
+      const vector = decodeProbeV2Vector(width, encoded, outcome);
+      if (vector)
+        recordDecision(decision, vector, width <= 30 ? vectorOffsets[width] + vectorIndex : void 0);
+    }
     return value;
   } finally {
     if (fallbackEpoch)
@@ -2946,12 +2977,12 @@ function recordSelectionOutcome(id, outcome) {
 function recordLogicalOutcome(branchId, outcome) {
   let vectors = builtinMapGet.call(state.logicals, branchId);
   if (!vectors) {
-    vectors = /* @__PURE__ */ new Map();
+    vectors = [];
     builtinMapSet.call(state.logicals, branchId, vectors);
   }
   const key = selectionOutcomeKeys[outcome];
-  if (!builtinMapHas.call(vectors, key)) {
-    builtinMapSet.call(vectors, key, { right: outcome >= 2, truthy: (outcome & 1) === 1 });
+  if (!builtinIncludes.call(vectors, outcome)) {
+    vectors[vectors.length] = outcome;
     workerEvidenceChanged();
   }
   if (isBrowser || state.runtimeSnapshots)
@@ -3954,7 +3985,7 @@ function loopEnd(frame) {
 }
 function mcdcBegin(id, width) {
   if (!state.decisions.has(id)) {
-    state.decisions.set(id, { id, vectors: /* @__PURE__ */ new Map() });
+    state.decisions.set(id, newDecision(id));
   }
   return {
     id,
@@ -3986,9 +4017,33 @@ function mcdcEnd(frame, value) {
     recordDecision(decision, { values: frame.values, outcome: Boolean(value) });
   return value;
 }
+function snapshotDecision(decision, key, vector, width, encoded, outcome) {
+  const timestampMs = Date.now();
+  const phaseId = currentPhaseId();
+  const phase = phaseId || "unscoped";
+  let entry = decision.first;
+  if (entry && entry.key !== key)
+    entry = decision.more && builtinMapGet.call(decision.more, key);
+  if (!entry) {
+    entry = { key, vector, width, encoded, outcome, phase, reference: void 0 };
+    if (!decision.first)
+      decision.first = entry;
+    else {
+      if (!decision.more)
+        decision.more = new Map();
+      builtinMapSet.call(decision.more, key, entry);
+    }
+  } else if (entry.phase === phase || eventSeen(state.eventKeys, "decision", decision.id, void 0, phase, entry)) {
+    return;
+  }
+  appendEvent(state.eventLog, snapshotObservation, decision.id, entry, timestampMs, phaseId, "server");
+  workerEvidenceChanged();
+}
 function recordDecision(decision, vector, encoded) {
   const snapshot = !isBrowser && state.runtimeSnapshots;
   const key = isBrowser ? vectorKey(vector) : encoded === void 0 ? snapshotVectorKey(vector) : encoded;
+  if (!decision.vectors)
+    return snapshotDecision(decision, key, vector);
   const known = snapshot && builtinMapGet.call(decision.vectors, key);
   if (known)
     vector = known;
