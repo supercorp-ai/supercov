@@ -1562,6 +1562,32 @@ test("a registered file no module holds is collected, and the epochs' wrap clear
   assert.equal(epoch, 1);
 });
 
+test("Vitest strong workers reuse compiled code while evaluating each copy in isolation", () => {
+  const cacheUrl = new URL("../../runtime/javascript/atomic.mjs", import.meta.url).href;
+  const directory = mkdtempSync(resolve(tmpdir(), "supercov-switch-cache-"));
+  const script = `
+    import vm from "node:vm";
+    import { installCompileCache, saveCompileCache } from ${JSON.stringify(cacheUrl)};
+    installCompileCache(${JSON.stringify(directory)}, true);
+    const state = vm.runInThisContext[Symbol.for("supercov.compileCache")];
+    const wrapper = "'use strict';async (__vite_ssr_exports__,slot)=>{{let calls=0;return [slot.a, ++calls, '" + String.fromCharCode(Number(process.argv[2])) + "']}}";
+    const test = vm.runInThisContext(wrapper, { filename: "/project/test.ts", columnOffset: -51 });
+    const answer = await test({}, { a: Number(process.argv[1]) });
+    const compiled = state.unsaved.length;
+    saveCompileCache();
+    console.log(JSON.stringify({ answer, compiled }));
+  `;
+  try {
+    for (const [index, unit, compiled] of [[-1, 0xd800, 1], [0, 0xd800, 0], [1, 0xd801, 1]]) {
+      const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script, "--", String(index), String(unit)], { encoding: "utf8", timeout: 15000 });
+      assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+      assert.deepEqual(JSON.parse(ran.stdout), { answer: [index, 1, String.fromCharCode(unit)], compiled });
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 // Vitest compiles every instrumented module again in each test file's
 // worker. The first worker leaves what V8 compiled, the next starts from it
 // and gets the same results; text that is not instrumented, and the

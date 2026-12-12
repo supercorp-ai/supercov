@@ -1,0 +1,1 @@
+- Vitest mutation runs reuse compiled modules in fresh workers. A worker alerts the reporter when a test fails so it can check the failure against the control straight away.
