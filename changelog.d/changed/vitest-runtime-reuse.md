@@ -1,0 +1,1 @@
+- Vitest reuses the loaded JavaScript coverage runtime when it starts an isolated test file.

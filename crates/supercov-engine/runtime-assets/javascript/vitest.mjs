@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { relative, resolve, sep } from "node:path";
 import { afterAll, afterEach, beforeEach } from "vitest";
-import { coverageSnapshot as localCoverageSnapshot, coverageSnapshotColumns as localCoverageSnapshotColumns, activateCoverageScope as localActivateCoverageScope, enableRuntimeSnapshotEvidence as localEnableRuntimeSnapshotEvidence, resetCoverage as localResetCoverage, takeNodeAssertionPhases as localTakeNodeAssertionPhases, } from "./runtime.mjs";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
 import { strongJob } from "./strongJob.mjs";
 import { appendEvidenceRecord, installCompileCache, saveCompileCache } from "./atomic.mjs";
@@ -15,15 +14,10 @@ const startedAt = new Map();
 // The clock as it is now: a test that fakes timers fakes `performance.now`
 // too, and a duration read from it can come out negative.
 const realNow = performance.now.bind(performance);
-const runtimeGlobal = globalThis;
-const runtime = runtimeGlobal.__SUPERCOV_DIRECT_RUNTIME__ ?? {
-    activateCoverageScope: localActivateCoverageScope,
-    coverageSnapshot: localCoverageSnapshot,
-    coverageSnapshotColumns: localCoverageSnapshotColumns,
-    enableRuntimeSnapshotEvidence: localEnableRuntimeSnapshotEvidence,
-    resetCoverage: localResetCoverage,
-    takeNodeAssertionPhases: localTakeNodeAssertionPhases,
-};
+// Direct instrumentation loads the runtime before Vitest starts. An
+// unconditional import also made Vite transform and evaluate a second
+// copy for every isolated file. Load it here only for a fresh realm.
+const runtime = globalThis.__SUPERCOV_DIRECT_RUNTIME__ ?? await import("./runtime.mjs");
 // Vitest persists one in-memory runtime snapshot per test. Writing the same
 // events through the server JSONL transport would be both redundant and
 // unattributed, and turns hot unit-test loops into synchronous filesystem IO.
