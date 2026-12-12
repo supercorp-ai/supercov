@@ -582,12 +582,15 @@ impl Default for TestProvenance {
     }
 }
 
+/// A stored test result with every runtime event decoded.
+pub type RawTestResult = TestResultRecord<RuntimeSnapshot>;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg_attr(test, schemars(rename = "RawTestResult"))]
 #[serde(bound(deserialize = "S: Deserialize<'de>"))]
-pub struct RawTestResult<S = RuntimeSnapshot> {
+pub struct TestResultRecord<S> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -650,7 +653,7 @@ pub struct RawTestResult<S = RuntimeSnapshot> {
 /// an unphased event for time correlation. Browser and remote evidence
 /// still need time correlation, even for the same Vitest test.
 pub(crate) fn javascript_view_result(bytes: &[u8]) -> Result<RawTestResult, serde_json::Error> {
-    let raw: RawTestResult<RuntimeSnapshotWire> = serde_json::from_slice(bytes)?;
+    let raw: TestResultRecord<RuntimeSnapshotWire> = serde_json::from_slice(bytes)?;
     let explicit_only = raw.provenance.runner == "vitest";
     let runtime = raw
         .runtime
@@ -5338,6 +5341,15 @@ mod tests {
             assert_eq!(javascript_view_result(&bytes).unwrap(), expected);
         }
         record["provenance"]["runner"] = serde_json::json!("vitest");
+        // A runtime with events alone still establishes attribution.
+        let mut events_only = record.clone();
+        events_only["runtime"][0]["hits"] = serde_json::json!([]);
+        events_only["runtime"][0]["eventColumns"]["id"] = serde_json::json!(["a", "d", "b"]);
+        let bytes = serde_json::to_vec(&events_only).unwrap();
+        assert_eq!(
+            javascript_view_result(&bytes).unwrap(),
+            serde_json::from_slice::<RawTestResult>(&bytes).unwrap()
+        );
         record["runtime"][0]["eventColumns"]["id"][0] = serde_json::json!(2);
         assert!(
             javascript_view_result(&serde_json::to_vec(&record).unwrap())

@@ -1,1 +1,1 @@
-- Large JavaScript coverage reports read decision vectors in event order and look up logical branches by name.
+- Large Vitest runs build coverage reports faster while keeping every event in the saved run.
