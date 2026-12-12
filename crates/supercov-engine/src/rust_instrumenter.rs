@@ -2543,18 +2543,38 @@ fn instrument_let_chain(
         ));
     }
 
-    let mark = format!("{runtime_path}::reached(&mut {frame}, 0);");
-    let record_false = format!("{runtime_path}::decision_chain(&mut {frame}, false, {table});");
-    let mut prefix = format!(
-        "{{ const {table}: &[(usize, u32, u32)] = &[{}]; let mut {frame} = {runtime_path}::DecisionFrame::new({}, {}); ",
-        operators.join(", "),
-        decision_ordinal(&id),
-        atoms.len()
-    );
-    if single_let {
-        prefix.push_str(&mark);
-        prefix.push(' ');
-    }
+    // A lone pattern's condition is exactly its outcome. Record it at the
+    // branch entry, without starting and resolving a chain on every turn.
+    // The loop's break marker still distinguishes an exit from a failed match.
+    let ordinal = decision_ordinal(&id);
+    let (mut prefix, mark, record_true, record_false) = if matches!(
+        condition,
+        ast::Expr::LetExpr(_)
+    ) {
+        (
+            "{ ".to_owned(),
+            String::new(),
+            format!("{runtime_path}::single_condition(true, {ordinal});"),
+            format!("{runtime_path}::single_condition(false, {ordinal});"),
+        )
+    } else {
+        let mark = format!("{runtime_path}::reached(&mut {frame}, 0);");
+        let mut prefix = format!(
+            "{{ const {table}: &[(usize, u32, u32)] = &[{}]; let mut {frame} = {runtime_path}::DecisionFrame::new({ordinal}, {}); ",
+            operators.join(", "),
+            atoms.len()
+        );
+        if single_let {
+            prefix.push_str(&mark);
+            prefix.push(' ');
+        }
+        (
+            prefix,
+            mark,
+            format!("{runtime_path}::decision_chain(&mut {frame}, true, {table});"),
+            format!("{runtime_path}::decision_chain(&mut {frame}, false, {table});"),
+        )
+    };
     if let Some(broke) = &broke {
         prefix.push_str(&format!("let mut {broke} = false; "));
     }
@@ -2601,9 +2621,7 @@ fn instrument_let_chain(
     if broke.is_some() {
         entry.push_str(&format!(" {mark}"));
     }
-    entry.push_str(&format!(
-        " {runtime_path}::decision_chain(&mut {frame}, true, {table});"
-    ));
+    entry.push_str(&format!(" {record_true}"));
     push_direct(insertions, body_offset, entry);
     if let Some(broke) = &broke {
         for break_range in own_breaks(&body, label) {
@@ -4969,6 +4987,9 @@ fn main() {
         let transformed =
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
         assert!(!transformed.code.contains("&& let"));
+        assert!(!transformed.code.contains("::decision_chain("));
+        assert!(transformed.code.contains("::single_condition(true,"));
+        assert!(transformed.code.contains("::single_condition(false,"));
         assert!(transformed.code.contains("__supercov_broke_"));
         assert_eq!(transformed.code.matches("= true; break").count(), 2);
         for edition in ["2021", "2024"] {
