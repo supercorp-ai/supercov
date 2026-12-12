@@ -1,1 +1,1 @@
-- A native Rust test that selects the same match arm repeatedly checks one recorded result once all the preceding misses and the selection have been recorded.
+- Native Rust coverage records which match arms were skipped the first time a test selects an arm. Repeating that choice takes one check.
