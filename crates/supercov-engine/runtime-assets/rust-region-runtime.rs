@@ -530,9 +530,27 @@ mod __SUPERCOV_MODULE__ {
         value
     }
 
+    // Like SEEN, these bits live for one native test. Each condition uses
+    // two bits (0 skipped, 1 false, 2 true). With the outcome as the low
+    // bit, one condition occupies bits 0..=5, two occupy 8..=29.
+    #[cfg(any(unix, windows))]
+    const NO_VECTORS: AtomicU32 = AtomicU32::new(0);
+    #[cfg(any(unix, windows))]
+    static VECTORS: [AtomicU32; DECISIONS] = [NO_VECTORS; DECISIONS];
+
     #[inline(always)]
     pub fn decision(value: bool, frame: &mut DecisionFrame) -> bool {
         if frame.recordable {
+            #[cfg(any(unix, windows))]
+            if frame.conditions == 1 || frame.conditions == 2 {
+                let seen = &VECTORS[frame.id as usize];
+                let start = if frame.conditions == 1 { 0 } else { 8 };
+                let bit = 1u32 << (start + 2 * frame.values as u32 + value as u32);
+                if seen.load(Ordering::Relaxed) & bit == 0 && record_decision(value, frame) {
+                    seen.fetch_or(bit, Ordering::Relaxed);
+                }
+                return value;
+            }
             record_decision(value, frame);
         }
         value
@@ -544,8 +562,8 @@ mod __SUPERCOV_MODULE__ {
     /// Entries go 0 (empty) -> 1 (being written) -> 2 (readable); a reader
     /// that meets one mid-write looks again.
     #[inline(never)]
-    fn record_decision(outcome: bool, frame: &DecisionFrame) {
-        let Some(base) = region() else { return };
+    fn record_decision(outcome: bool, frame: &DecisionFrame) -> bool {
+        let Some(base) = region() else { return false };
         let width = if frame.conditions < MAX_CONDITIONS { frame.conditions } else { MAX_CONDITIONS };
         let tag = (if outcome { 2u8 } else { 1u8 }, width as u8);
         let area = DECISIONS_AT + frame.id as usize * DECISION_ENTRIES * ENTRY;
@@ -566,7 +584,7 @@ mod __SUPERCOV_MODULE__ {
                             && base.add(entry + 16).cast::<u128>().read_unaligned() == frame.values
                     };
                     if same {
-                        return;
+                        return true;
                     }
                     slot += 1;
                 }
@@ -588,7 +606,7 @@ mod __SUPERCOV_MODULE__ {
                     // next page: a host that reads only marked pages (a
                     // Worker's take) must read that page too.
                     mark(base, entry + ENTRY - 1);
-                    return;
+                    return true;
                 }
                 _ => {
                     // Another thread is writing this entry: wait for it.
@@ -597,6 +615,7 @@ mod __SUPERCOV_MODULE__ {
             }
         }
         overflow::decision(base, frame.id, outcome, width, frame.values);
+        false
     }
 
     // --------------------------------------------------------------- overflow

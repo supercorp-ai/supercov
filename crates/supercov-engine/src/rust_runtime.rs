@@ -1102,6 +1102,7 @@ fn main() {
     for _ in 0..100 {
         choose(false, true);
         choose(true, true);
+        choose(true, false);
     }
     println!("{} {}", choose(false, true), choose(true, true));
 }
@@ -1176,7 +1177,8 @@ fn main() {
             decisions,
             [
                 (vec![Some(false), None], false),
-                (vec![Some(true), Some(true)], true)
+                (vec![Some(true), Some(true)], true),
+                (vec![Some(true), Some(false)], false),
             ]
         );
         fs::remove_dir_all(directory).unwrap();
