@@ -21,6 +21,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { join, resolve } from 'node:path';
 
 const binaries = (process.env.SUPERCOV_BINARIES ?? '')
@@ -156,9 +157,21 @@ export default defineConfig({
       project,
       description: `the e2e flow repeated ${repeat} times`,
       suites: [
-        // The app's own unit tests compare a time to the minute, and fail now
-        // and then as the minute turns: plain or measured alike.
-        { name: 'unit', command: ['npx', 'vitest', 'run'], mayFail: true },
+        {
+          name: 'unit',
+          command: ['npx', 'vitest', 'run'],
+          // The discussion fixture and the mock API stamp the same row
+          // independently. The assertion compares their formatted minutes.
+          // Give every variant at least half a minute before the next tick.
+          // The wait precedes timing and sampling. A failure still fails CI.
+          async beforeRun() {
+            const remaining = 60_000 - (Date.now() % 60_000);
+            if (remaining < 30_000) {
+              console.log(`[speed] waiting ${remaining}ms for a fresh minute before Bulletproof's unit suite`);
+              await delay(remaining);
+            }
+          },
+        },
         {
           name: 'e2e',
           command: ['npx', 'playwright', 'test', '--config', 'playwright.speed.config.ts', '--repeat-each', String(repeat)],
@@ -392,7 +405,7 @@ function retiredInstructions(file, event) {
   return Number.isFinite(count) ? count : undefined;
 }
 
-function suiteRun(round, variant, suite, binary) {
+async function suiteRun(round, variant, suite, binary) {
   reset(`${round}-${variant}-${suite.name}`);
   // Every run builds from nothing, as on a fresh CI checkout: Supercov's copy
   // never has the project's build, and a plain run after the first found the
@@ -419,18 +432,23 @@ function suiteRun(round, variant, suite, binary) {
     : [plainCommand, ...plainArgs];
   // CPU by kind of process (scripts/speed/cpu-sampler.py), on Linux.
   const cpuFile = join(output, `cpu-${round}-${variant}-${suite.name}.json`);
+  await suite.beforeRun?.();
   const sampler = process.platform === 'linux'
     ? spawn('python3', [new URL('./speed/cpu-sampler.py', import.meta.url).pathname, cpuFile], { stdio: 'ignore' })
     : undefined;
-  const { seconds } = run(
-    project,
-    command,
-    args,
-    `${round}-${variant}-${suite.name}`,
-    env,
-    suite.mayFail,
-  );
-  sampler?.kill();
+  let seconds;
+  try {
+    ({ seconds } = run(
+      project,
+      command,
+      args,
+      `${round}-${variant}-${suite.name}`,
+      env,
+      suite.mayFail,
+    ));
+  } finally {
+    sampler?.kill();
+  }
   const extra = existsSync(report) ? flowTimes(report) : {};
   const count = perfStat ? retiredInstructions(counts, perfStat.event) : undefined;
   if (count !== undefined) extra[perfStat.event === 'task-clock' ? 'cpuMs' : 'instructions'] = count;
@@ -487,10 +505,10 @@ for (let round = 1; round <= rounds; round += 1) {
   for (const { name, path } of order) {
     rmSync(join(project, '.supercov'), { recursive: true, force: true });
     if (!path) {
-      for (const suite of suites) suiteRun(round, 'plain', suite);
+      for (const suite of suites) await suiteRun(round, 'plain', suite);
       continue;
     }
-    for (const suite of suites) suiteRun(round, name, suite, path);
+    for (const suite of suites) await suiteRun(round, name, suite, path);
     const { seconds } = run(project, path, ['merge'], `${round}-${name}-merge`);
     sample(round, name, 'merge', seconds);
   }
@@ -520,6 +538,7 @@ if (process.env.SPEED_DIAGNOSE === '1') {
     const unit = suites.find((suite) => suite.name === 'unit');
     if (unit) try {
       reset('samply-unit');
+      await unit.beforeRun?.();
       run(
         project,
         process.env.SPEED_SAMPLY,
@@ -566,6 +585,7 @@ if (process.env.SPEED_DIAGNOSE === '1') {
       const directory = join(output, 'profiles', `${variant}-${suite.name}`);
       mkdirSync(directory, { recursive: true });
       const options = `${process.env.NODE_OPTIONS ?? ''} --require=${exitOnSignal} --cpu-prof --cpu-prof-dir=${directory}`.trim();
+      await suite.beforeRun?.();
       const [command, ...args] = binary ? [binary, '--', ...suite.command] : suite.command;
       // The browser's pages too, for a suite that drives one.
       const pages = browserProfile && suite.name === 'e2e' ? join(output, `browser-profile-${variant}.json`) : undefined;
