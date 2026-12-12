@@ -8689,17 +8689,22 @@ fn the_mutation_gate_fails_on_an_error_before_the_budget_runs_out() {
     project.write("test/slow.test.js",
         "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { triple } from '../src/slow.js';\ntest('slow', async () => { if (process.env.SUPERCOV_ACTIVE_MUTANT?.includes('src/slow.js')) await new Promise((done) => setTimeout(done, 60_000)); assert.equal(triple(3), 9); });\n");
     project.supercov(&["--", "node", "--test"]).succeeds();
-    let pass = project.supercov(&[
-        "runs",
-        "latest",
-        "mutants",
-        "test",
-        "--budget",
-        "8",
-        "--fail-on",
-        "error",
-        "--json",
-    ]);
+    // Two slow mutants can occupy two workers until the budget expires.
+    // Leave room for the failing controls even when the slow file goes first.
+    let pass = project.supercov_with(
+        &[
+            "runs",
+            "latest",
+            "mutants",
+            "test",
+            "--budget",
+            "8",
+            "--fail-on",
+            "error",
+            "--json",
+        ],
+        &[("SUPERCOV_STRONG_WORKERS", "4")],
+    );
     let said = pass.stderr();
     let reply = pass.json();
     assert_eq!(pass.code(), 1, "{reply}\n{said}");
@@ -20454,20 +20459,21 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
 #[test]
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
-        ("fs.rename@49", "runtime.d.mts"),
-        ("fs.rename@50", "playwright.mjs"),
-        ("fs.rename@52", "playwright.config.mjs"),
-        ("fs.rename@53", "vitest.config.mjs"),
-        ("fs.rename@55", ".layout/src/cart.js.json"),
-        ("fs.rename@57", "vitestCommands.mjs"),
+        ("fs.rename@49", "strongNodeHost.mjs"),
+        ("fs.rename@50", "runtime.d.mts"),
+        ("fs.rename@51", "playwright.mjs"),
+        ("fs.rename@53", "playwright.config.mjs"),
+        ("fs.rename@54", "vitest.config.mjs"),
+        ("fs.rename@56", ".layout/src/cart.js.json"),
+        ("fs.rename@58", "vitestCommands.mjs"),
         ("fs.create_dir_all@13", ".authored/test"),
-        ("fs.rename@59", "test/cart.test.js"),
-        ("fs.rename@60", "authored-sources.json"),
-        ("fs.rename@61", "statement-exclusions.json"),
-        ("fs.rename@62", "mutants.json"),
-        ("fs.rename@63", "manifest.json"),
-        ("fs.rename@64", "instrumentation-complete"),
-        ("fs.rename@65", "injected fault at fs"),
+        ("fs.rename@60", "test/cart.test.js"),
+        ("fs.rename@61", "authored-sources.json"),
+        ("fs.rename@62", "statement-exclusions.json"),
+        ("fs.rename@63", "mutants.json"),
+        ("fs.rename@64", "manifest.json"),
+        ("fs.rename@65", "instrumentation-complete"),
+        ("fs.rename@66", "injected fault at fs"),
     ] {
         let project = Project::cart("js-copy-writes");
         project.write(".gitignore", "out/\nnode_modules/\n");
@@ -27900,7 +27906,7 @@ fn mutants_test_runs_node_test_mocha_jest_and_ava_mutants_one_job_at_a_time() {
             (
                 "test/cart.test.js",
                 &esm_cart(
-                    "import assert from \"node:assert/strict\";\nimport { it } from \"node:test\";\n",
+                    "import assert from \"node:assert/strict\";\nimport { it } from \"node:test\";\nimport { writeFileSync } from \"node:fs\";\nwriteFileSync(`job-${process.pid}`, \"\", {flag: \"wx\"});\n",
                     false,
                 ),
             ),
@@ -27910,7 +27916,17 @@ fn mutants_test_runs_node_test_mocha_jest_and_ava_mutants_one_job_at_a_time() {
             ),
         ],
     );
-    assert_cart_verdicts(&node, &["node", "--test"], "node:test");
+    let reply = assert_cart_verdicts(&node, &["node", "--test"], "node:test");
+    let pass = &reply["passes"][0];
+    assert!(pass["residentJobs"].as_u64().unwrap_or(0) > 0, "{reply}");
+    assert_eq!(pass["residentFallbacks"], 0, "{reply}");
+    // A flag that changes how the coordinator runs stays on the command.
+    let flagged = assert_cart_verdicts(
+        &node,
+        &["node", "--test", "--test-concurrency=1"],
+        "node:test",
+    );
+    assert_eq!(flagged["passes"][0]["residentJobs"], 0, "{flagged}");
     // A suite of ES modules runs each job in a fresh thread of a resident
     // Mocha.
     let mocha = job_runner_project(

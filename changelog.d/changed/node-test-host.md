@@ -1,0 +1,1 @@
+- For plain `node --test` mutation runs, Supercov keeps the test coordinator running between jobs. Each test file still starts in a fresh process with its mutant active from startup.
