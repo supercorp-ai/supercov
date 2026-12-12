@@ -1099,6 +1099,10 @@ fn main() {
 }
 
 fn main() {
+    for _ in 0..100 {
+        choose(false, true);
+        choose(true, true);
+    }
     println!("{} {}", choose(false, true), choose(true, true));
 }
 "#;
@@ -1131,6 +1135,34 @@ fn main() {
         let files = read_regions(&evidence, &transformed.probes);
         assert_eq!(files.len(), 1);
         let observations = files.values().next().unwrap();
+        // A second test process executes the same hot sites. Every hit
+        // belongs to both tests, exactly once within each.
+        let second = directory.join("second");
+        assert!(
+            Command::new(&binary)
+                .env("SUPERCOV_RUST_EVIDENCE_DIR", &second)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let other = read_regions(&second, &transformed.probes);
+        let hit_ids = |entries: &[RustProbeEntry]| {
+            entries
+                .iter()
+                .filter_map(|entry| match &entry.observation {
+                    RustProbeObservation::Hit { id } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let hits = hit_ids(observations);
+        assert!(!hits.is_empty());
+        assert_eq!(
+            hits.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            hits.len()
+        );
+        assert_eq!(hits, hit_ids(other.values().next().unwrap()));
         let decisions = observations
             .iter()
             .filter_map(|entry| match &entry.observation {
