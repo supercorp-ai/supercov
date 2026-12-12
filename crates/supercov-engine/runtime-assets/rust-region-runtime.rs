@@ -311,6 +311,11 @@ mod __SUPERCOV_MODULE__ {
         SEEN[ordinal].store(1, Ordering::Relaxed);
     }
 
+    // Each assertion slot records the first successful return and its
+    // thread. A native test owns the mapping until exit, just as for hits.
+    #[cfg(any(unix, windows))]
+    static ASSERTED: [AtomicU8; ASSERTIONS] = [UNSEEN; ASSERTIONS];
+
     /// Control passed a statement that asserts, so every assertion in it
     /// held: a failing one panics instead. What this thread recorded before
     /// this point was in scope for that check.
@@ -320,11 +325,22 @@ mod __SUPERCOV_MODULE__ {
         if ordinal >= ASSERTIONS {
             return;
         }
+        #[cfg(any(unix, windows))]
+        if ASSERTED[ordinal].load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        record_assertion(ordinal);
+    }
+
+    #[inline(never)]
+    fn record_assertion(ordinal: usize) {
         let Some(base) = region() else { return };
         let offset = ASSERTIONS_AT + ordinal * 8;
         if atomic_u64(base, offset).load(Ordering::Relaxed) == 0 {
             sight(base, offset);
         }
+        #[cfg(any(unix, windows))]
+        ASSERTED[ordinal].store(1, Ordering::Relaxed);
     }
 
     /// One arm of a match was selected. `ids` holds each arm's `not selected`
