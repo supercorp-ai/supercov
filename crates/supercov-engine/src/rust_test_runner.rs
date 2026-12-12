@@ -24,7 +24,7 @@ use std::{
     time::Instant,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use supercov_contracts::{
     AttributionPrecision, ExecutionModel, FrontendAttribution, FrontendLimitation,
     FrontendLimitationScope, FrontendRunDeclaration, FrontendRunnerDeclaration,
@@ -71,6 +71,120 @@ pub(crate) fn archived_results(
         .collect()
 }
 
+// A witnessed Rust hit already has its id in the snapshot. Write its
+// position and keep the phase name once, through the same event columns
+// the reader uses for JavaScript. No event is sorted or deduplicated.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum EventName<'a> {
+    Hit(usize),
+    Text(&'a str),
+}
+
+#[derive(Serialize)]
+struct Columns<'a> {
+    types: [&'static str; 2],
+    phases: Vec<&'a str>,
+    environments: [&'static str; 1],
+    id: Vec<EventName<'a>>,
+    #[serde(rename = "type")]
+    kind: Vec<u8>,
+    phase: Vec<usize>,
+    environment: Vec<u8>,
+    t: Vec<i64>,
+    vector: BTreeMap<usize, &'a McdcVector>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchivedSnapshot<'a> {
+    hits: &'a [String],
+    decisions: &'a [DecisionSnapshot],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    comparisons: &'a [crate::coverage_report::ComparisonSnapshot],
+    event_columns: Columns<'a>,
+}
+
+fn archive_snapshot(snapshot: &RuntimeSnapshot) -> ArchivedSnapshot<'_> {
+    // snapshot_regions emits only assertion events from the test process.
+    // Rust logical operators are hit points, with no logical snapshots.
+    assert!(snapshot.logicals.is_empty() && snapshot.phase_id.is_none());
+    let count = snapshot.events.len();
+    let mut columns = Columns {
+        types: ["hit", "decision"],
+        phases: vec![],
+        environments: ["server"],
+        id: Vec::with_capacity(count),
+        kind: Vec::with_capacity(count),
+        phase: Vec::with_capacity(count),
+        environment: vec![0; count],
+        t: Vec::with_capacity(count),
+        vector: BTreeMap::new(),
+    };
+    let hits = snapshot
+        .hits
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect::<FastMap<_, _>>();
+    let mut previous = 0;
+    for (index, event) in snapshot.events.iter().enumerate() {
+        let phase = event
+            .phase_id
+            .as_deref()
+            .expect("witnessed by an assertion");
+        if columns.phases.last() != Some(&phase) {
+            columns.phases.push(phase);
+        }
+        columns.phase.push(columns.phases.len() - 1);
+        // Sequence numbers are nonnegative, but threads can be witnessed
+        // out of sequence. Preserve the signed difference.
+        columns.t.push(event.timestamp_ms - previous);
+        previous = event.timestamp_ms;
+        assert_eq!(event.environment, "server");
+        if let Some(vector) = &event.vector {
+            assert_eq!(event.event_type, "decision");
+            columns.id.push(EventName::Text(&event.id));
+            columns.kind.push(1);
+            columns.vector.insert(index, vector);
+        } else {
+            assert_eq!(event.event_type, "hit");
+            columns.id.push(EventName::Hit(hits[event.id.as_str()]));
+            columns.kind.push(0);
+        }
+    }
+    ArchivedSnapshot {
+        hits: &snapshot.hits,
+        decisions: &snapshot.decisions,
+        comparisons: &snapshot.comparisons,
+        event_columns: columns,
+    }
+}
+
+fn encode_result(raw: &RawTestResult) -> Vec<u8> {
+    let record = crate::coverage_report::TestResultRecord {
+        runtime: raw.runtime.iter().map(archive_snapshot).collect(),
+        test_id: raw.test_id.clone(),
+        scope: raw.scope.clone(),
+        test: raw.test.clone(),
+        test_file: raw.test_file.clone(),
+        title: raw.title.clone(),
+        retry: raw.retry,
+        status: raw.status.clone(),
+        expected_status: raw.expected_status.clone(),
+        flaky: raw.flaky,
+        provenance: raw.provenance.clone(),
+        role: raw.role.clone(),
+        attribution: raw.attribution.clone(),
+        phases: raw.phases.clone(),
+        browser: raw.browser.clone(),
+        server: raw.server.clone(),
+        span: raw.span,
+        duration_ms: raw.duration_ms,
+    };
+    serde_json::to_vec(&record).expect("plain data serializes")
+}
+
 impl RustFrontendRun {
     pub fn archive_entries(&self) -> Vec<EvidenceArchiveEntry> {
         let model = PersistedCoverageModel::from_declaration(
@@ -95,9 +209,7 @@ impl RustFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        let records = crate::threads::parallel_map(&self.request.raw_results, |result| {
-            serde_json::to_vec(result).expect("plain data serializes")
-        });
+        let records = crate::threads::parallel_map(&self.request.raw_results, encode_result);
         entries.extend(records.into_iter().enumerate().map(|(index, contents)| {
             EvidenceArchiveEntry {
                 path: result_path(index),
@@ -4942,6 +5054,31 @@ mod tests {
             ]
         );
 
+        let ordered = snapshot_regions(
+            &index,
+            [vec![
+                entry(1, O::Hit { id: "p".into() }),
+                entry(
+                    2,
+                    O::Decision {
+                        id: "d".into(),
+                        values: vec![None, Some(false)],
+                        outcome: false,
+                    },
+                ),
+                entry(2, O::Assertion { id: "p".into() }),
+                entry(1, O::Assertion { id: "p".into() }),
+            ]],
+            "ordered",
+        )
+        .unwrap()
+        .snapshot;
+        for snapshot in [&repeated.snapshot, &ordered] {
+            let bytes = serde_json::to_vec(&super::archive_snapshot(snapshot)).unwrap();
+            let decoded = serde_json::from_slice::<super::RuntimeSnapshot>(&bytes).unwrap();
+            assert_eq!(&decoded, snapshot);
+        }
+
         // The second test uses the same lookup tables and thread number,
         // but cannot witness the first test's pending decision.
         let second = snapshot_regions(
@@ -5544,6 +5681,12 @@ mod tests {
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
         let archive = root.join("evidence.raw.gz");
         let entries = crate::evidence_archive::canonicalize_entries(run.archive_entries()).unwrap();
+        for (index, raw) in run.request.raw_results.iter().enumerate() {
+            let path = super::result_path(index);
+            let record = entries.iter().find(|e| e.path == path).unwrap();
+            let decoded = serde_json::from_slice::<super::RawTestResult>(&record.contents).unwrap();
+            assert_eq!(&decoded, raw);
+        }
         write_archive(entries.clone(), &archive).unwrap();
         let request = ArchiveReportRequest {
             archive_path: archive,
