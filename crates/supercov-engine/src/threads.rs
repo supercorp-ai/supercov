@@ -6,6 +6,18 @@ pub(crate) fn rethrow<T>(panic: Box<dyn std::any::Any + Send>) -> T {
     std::panic::resume_unwind(panic)
 }
 
+/// Run independent queries together, joining both before the caller can
+/// use either answer. The first runs on the calling thread.
+pub(crate) fn both<A, B: Send>(
+    first: impl FnOnce() -> A,
+    second: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    std::thread::scope(|scope| {
+        let other = scope.spawn(second);
+        (first(), other.join().unwrap_or_else(rethrow))
+    })
+}
+
 /// `items.iter().map(work)`, spread over the machine's cores, in order.
 pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism()

@@ -261,13 +261,17 @@ pub(crate) fn run_doctests(
     let program = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(io_error)?;
-    let real_rustdoc = real_rustdoc(std::env::var_os("RUSTDOC"), project, invocation)?;
+    let (real_rustdoc, flags) = crate::threads::both(
+        || real_rustdoc(std::env::var_os("RUSTDOC"), project, invocation),
+        || capped_rustflags(project, invocation),
+    );
+    let real_rustdoc = real_rustdoc?;
     let output = crate::child_signal_guard::output(
         Command::new(&invocation.program)
             .args(&selection.doctest_arguments)
             .current_dir(&project.workspace_root)
             .env("CARGO_TARGET_DIR", &project.target_directory)
-            .env("RUSTFLAGS", capped_rustflags(project, invocation))
+            .env("RUSTFLAGS", flags)
             .env("RUSTDOC", &program)
             .env(WRAPPER_ROOT_ENV, root)
             .env(REAL_RUSTDOC_ENV, &real_rustdoc)

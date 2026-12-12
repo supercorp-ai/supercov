@@ -1,0 +1,1 @@
+- Rust coverage checks tool versions, runner settings and library paths in parallel where the answers are independent.

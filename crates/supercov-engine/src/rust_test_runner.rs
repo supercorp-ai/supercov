@@ -2567,20 +2567,24 @@ pub fn run_prepared_rust_tests(
         .collect::<Vec<_>>();
     let mut tasks = Vec::new();
     // Through the target runner the user configured, when there is one.
-    let launcher =
-        ArtifactLauncher::for_invocation(project, &invocation, &evidence_root.join("hooks"))?
-            .with_environment(runner_environment);
+    let (launcher, target_libdir) = crate::threads::both(
+        || ArtifactLauncher::for_invocation(project, &invocation, &evidence_root.join("hooks")),
+        || {
+            if artifacts.is_empty() {
+                Ok(PathBuf::new())
+            } else {
+                rustc_target_libdir(project, &invocation)
+            }
+        },
+    );
+    let launcher = launcher?.with_environment(runner_environment);
     if let Some(browser) = launcher.unmeasured_browser() {
         let _ = writeln!(
             diagnostics,
             "[supercov] wasm tests run in {browser} are not measured: Supercov reads a browser's wasm through Chrome only (`wasm-pack test --chrome`)"
         );
     }
-    let target_libdir = if artifacts.is_empty() {
-        PathBuf::new()
-    } else {
-        rustc_target_libdir(project, &invocation)?
-    };
+    let target_libdir = target_libdir?;
     // A binary none of whose tests were asked for, and how many it has.
     let mut unasked = Vec::new();
     for (artifact_index, artifact) in artifacts.iter().enumerate() {
