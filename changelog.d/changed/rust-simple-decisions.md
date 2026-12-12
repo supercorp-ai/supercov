@@ -1,0 +1,1 @@
+- Rust coverage checks whether a simple condition has already produced the same result before building its decision record.
