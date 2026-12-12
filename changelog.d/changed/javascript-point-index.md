@@ -1,0 +1,1 @@
+- JavaScript coverage records hit positions as tests run, sharing each point across aliases and keeping each phase’s first hit.
