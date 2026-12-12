@@ -1,0 +1,1 @@
+- JavaScript coverage preserves statement boundaries when a logical assignment follows a line without a semicolon. Merging adjacent probes could turn the previous value into a function call.

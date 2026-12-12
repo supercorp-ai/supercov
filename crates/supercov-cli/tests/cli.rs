@@ -36885,6 +36885,38 @@ fn a_run_that_left_kinds_out_has_no_obligation_of_them_anywhere() {
     assert!(!merged.contains("not measured in this run"), "{merged}");
 }
 
+#[test]
+fn javascript_logical_assignments_preserve_statement_boundaries() {
+    let project = Project::empty("assignment-boundaries");
+    project.write("package.json", r#"{ "private": true, "type": "module" }"#);
+    project.write(
+        "src/render.js",
+        r#"export function render(callbacks) {
+  let text = ''
+  callbacks ||= []
+  callbacks &&= callbacks.slice()
+  callbacks[0] ??= 'new'
+  return text + callbacks[0]
+}
+"#,
+    );
+    project.write(
+        "test/render.test.js",
+        r#"import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { render } from '../src/render.js'
+test('empty', () => assert.equal(render(), 'new'))
+test('existing', () => assert.equal(render(['old']), 'old'))
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("render");
+    project.measure(&[]);
+    project
+        .supercov(&["--metric", "branches", "--", "node", "--test"])
+        .succeeds();
+}
+
 /// A run that leaves branches out places none of their probes: its evidence
 /// records no decision and no selection, and each test reaches exactly the
 /// statements and functions it reaches in a run of every kind.
