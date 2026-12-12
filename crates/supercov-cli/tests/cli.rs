@@ -13107,6 +13107,48 @@ pub fn second() -> u32 {
 }
 
 #[test]
+fn rust_lone_patterns_record_exhaustion_but_not_a_break_as_a_miss() {
+    let project = Project::empty("rust-pattern");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn scan(mut values: &[Option<i32>]) {
+    while let Some((head, tail)) = values.split_first() {
+        if let Some(value) = head {
+            if *value == 0 { break; }
+        }
+        if (if let Some(inner) = head { *inner < 0 } else { false }) { return; }
+        values = tail;
+    }
+}
+
+#[test]
+fn breaks() { scan(&[None, Some(0)]); }
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    let decision = |line: &str| {
+        project
+            .supercov(&["runs", "latest", "decision", line])
+            .succeeds()
+    };
+    let loop_result = decision("src/lib.rs:2");
+    assert!(
+        loop_result.contains("T -> T") && !loop_result.contains("F -> F"),
+        "{loop_result}"
+    );
+    contains_all(&decision("src/lib.rs:3"), &["F -> F", "T -> T"]);
+    project.edit("src/lib.rs", "Some(0)", "Some(1)");
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    contains_all(&decision("src/lib.rs:2"), &["T -> T", "F -> F"]);
+}
+
+#[test]
 fn rust_serial_tests_finish_in_order_and_keep_distinct_evidence() {
     for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads=1"][..])] {
         let project = Project::empty("rust-serial");
