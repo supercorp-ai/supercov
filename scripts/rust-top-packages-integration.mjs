@@ -518,27 +518,41 @@ class Box {
 function unused(a) {
   return a ? 1 : 2;
 }
-module.exports = { mixed, Box, unused };
+function guard(x) {
+  if (!x) return 'none';
+  const parts = [x];
+  return parts.join(',');
+}
+module.exports = { mixed, Box, unused, guard };
 `);
+  // \`guard\` returns early: what follows runs only when its test was false,
+  // and V8 counts it so. Supercov records that false outcome after the \`if\`
+  // as \`1 && end()\`; V8 gives the right operand of \`&&\` a range, which the
+  // copy's map leaves on Supercov's text, so the range after the guard keeps
+  // its own count. A plain \`end()\` call there loses that range: Node's and
+  // c8's reports then read the rest of the function as run once per call.
   const body = `  assert.equal(mixed({ name: 'n', mode: 'a' }, [1, 20]).total, 1);
   assert.equal(mixed().label, 'small');
   assert.equal(mixed({ count: 2, extra: { ab: 1 }, cb: () => 3 }, [0, 3]).total, 5);
   assert.equal(new Box(2).doubled, 4);
+  assert.equal(guard(0), 'none');
+  assert.equal(guard('a'), 'a');
+  assert.equal(guard('b'), 'b');
 `;
   write(reports, 'test/node.test.js', `const test = require('node:test');
 const assert = require('node:assert/strict');
-const { mixed, Box } = require('../src/mixed.js');
+const { mixed, Box, guard } = require('../src/mixed.js');
 test('mixed', () => {
 ${body}});
 `);
   write(reports, 'test/jest.test.js', `const assert = require('node:assert/strict');
-const { mixed, Box } = require('../src/mixed.js');
+const { mixed, Box, guard } = require('../src/mixed.js');
 test('mixed', () => {
 ${body}});
 `);
   write(reports, 'test/vitest.test.mjs', `import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { mixed, Box } from '../src/mixed.js';
+import { mixed, Box, guard } from '../src/mixed.js';
 test('mixed', () => {
 ${body}});
 `);
