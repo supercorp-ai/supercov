@@ -13107,6 +13107,48 @@ pub fn second() -> u32 {
 }
 
 #[test]
+fn rust_lone_patterns_record_exhaustion_but_not_a_break_as_a_miss() {
+    let project = Project::empty("rust-pattern");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn scan(mut values: &[Option<i32>]) {
+    while let Some((head, tail)) = values.split_first() {
+        if let Some(value) = head {
+            if *value == 0 { break; }
+        }
+        if (if let Some(inner) = head { *inner < 0 } else { false }) { return; }
+        values = tail;
+    }
+}
+
+#[test]
+fn breaks() { scan(&[None, Some(0)]); }
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    let decision = |line: &str| {
+        project
+            .supercov(&["runs", "latest", "decision", line])
+            .succeeds()
+    };
+    let loop_result = decision("src/lib.rs:2");
+    assert!(
+        loop_result.contains("T -> T") && !loop_result.contains("F -> F"),
+        "{loop_result}"
+    );
+    contains_all(&decision("src/lib.rs:3"), &["F -> F", "T -> T"]);
+    project.edit("src/lib.rs", "Some(0)", "Some(1)");
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    contains_all(&decision("src/lib.rs:2"), &["T -> T", "F -> F"]);
+}
+
+#[test]
 fn rust_parallel_tests_have_distinct_temporary_directories() {
     let scratch = Project::empty("rust-temp-parent");
     let parent = scratch.root.to_str().unwrap();
@@ -17832,6 +17874,51 @@ fn a_per_name_doctest_pass_must_run_its_doctest_alone_and_once() {
 }
 
 #[test]
+fn rustdoc_checks_the_example_but_does_not_diagnose_generated_parentheses() {
+    let project = Project::empty("rustdoc-generated-parens");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"/// ```
+/// assert!(w::between(3));
+/// ```
+///
+/// ```compile_fail
+/// #![deny(unused_parens)]
+/// if (w::between(3)) {}
+/// ```
+pub fn between(n: u32) -> bool {
+    if n > 1 && n < 8 {
+        return true;
+    }
+    false
+}
+"#,
+    );
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov_with(
+        &["--", "cargo", "test", "--doc"],
+        &[("RUSTDOCFLAGS", "-D warnings")],
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 2 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:11"])
+        .succeeds();
+    assert!(line.contains("src/lib.rs - between (line 1)"), "{line}");
+    assert!(!line.contains("line 5)"), "{line}");
+}
+
+#[test]
 fn doctests_of_one_large_file_keep_each_tests_own_lines() {
     let project = Project::empty("large-doctest-file");
     project.write(
@@ -18969,7 +19056,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.file_type@1",
             "fs.create_dir_all@9",
             "fs.rename@6",
-            "fs.open@10",
+            "fs.open_with#evidence-archive.write-entries.open-with => evidence-archive.write-entries.open-with",
             "fs.canonicalize@9",
             "fs.canonicalize@10",
             "fs.canonicalize@11",
