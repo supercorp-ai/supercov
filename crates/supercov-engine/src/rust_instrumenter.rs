@@ -2692,18 +2692,26 @@ fn instrument_decision(
         );
         return true;
     }
-    push_wrapper(
-        insertions,
-        range,
-        range,
-        0,
-        format!(
-            "({{ let mut {frame_name} = {runtime_path}::DecisionFrame::new({}, {}); {runtime_path}::decision((",
-            decision_ordinal(&id),
-            condition_ranges.len()
-        ),
-        format!("), &mut {frame_name}) }})"),
-    );
+    let ordinal = decision_ordinal(&id);
+    let count = condition_ranges.len();
+    let (begin, end, observe) = if count == 2 {
+        // Each operand runs at most once per evaluation. Keep two bits
+        // apiece, initially zero for an operand that is short-circuited.
+        (
+            format!("({{ let mut {frame_name} = 0u32; {runtime_path}::pair_decision(("),
+            format!("), {frame_name}, {ordinal}) }})"),
+            "pair_condition",
+        )
+    } else {
+        (
+            format!(
+                "({{ let mut {frame_name} = {runtime_path}::DecisionFrame::new({ordinal}, {count}); {runtime_path}::decision(("
+            ),
+            format!("), &mut {frame_name}) }})"),
+            "condition",
+        )
+    };
+    push_wrapper(insertions, range, range, 0, begin, end);
     // Each condition's scope is the condition itself, so a wrapper that
     // started earlier and ends where this condition ends -- the left operand
     // of a logical operator -- closes after it, not before.
@@ -2717,7 +2725,7 @@ fn instrument_decision(
                 atomic_range,
                 atomic_range,
                 1,
-                format!("{runtime_path}::condition(("),
+                format!("{runtime_path}::{observe}(("),
                 format!("), &mut {frame_name}, {index})"),
             );
         });
@@ -3911,6 +3919,8 @@ mod __supercov_runtime_v1 {
     }
     impl<T> TryProbe for T {}
     pub fn condition<V: std::ops::Not<Output = bool>>(value: V, _: &mut DecisionFrame, _: usize) -> bool { !!value }
+    pub fn pair_condition<V: std::ops::Not<Output = bool>>(value: V, _: &mut u32, _: usize) -> bool { !!value }
+    pub fn pair_decision(value: bool, _: u32, _: u32) -> bool { value }
     pub fn single_condition<V: std::ops::Not<Output = bool>>(value: V, _: u32) -> bool { !!value }
     pub fn decision(value: bool, _: &mut DecisionFrame) -> bool { value }
     pub fn reached(_: &mut DecisionFrame, _: usize) -> bool { true }
@@ -5232,7 +5242,7 @@ fn main() {
 "#;
         let transformed =
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
-        assert_eq!(transformed.code.matches("::decision(").count(), 2);
+        assert_eq!(transformed.code.matches("::pair_decision(").count(), 2);
         let original = compile_and_run(source, "attributed-let-original");
         let instrumented = compile_and_run(
             &format!("{}\n{NOOP_RUNTIME}", transformed.code),

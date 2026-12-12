@@ -568,6 +568,35 @@ mod __SUPERCOV_MODULE__ {
     #[cfg(any(unix, windows))]
     static VECTORS: [AtomicU32; DECISIONS] = [NO_VECTORS; DECISIONS];
 
+    // Two operands need no frame until the first sighting of a vector.
+    // The value word is local to this evaluation, including across awaits.
+    #[inline(always)]
+    pub fn pair_condition<V: std::ops::Not<Output = bool>>(value: V, values: &mut u32, index: usize) -> bool {
+        let value = !!value;
+        *values |= if index == 0 { if value { 2 } else { 1 } } else if value { 8 } else { 4 };
+        value
+    }
+
+    #[inline(always)]
+    pub fn pair_decision(value: bool, values: u32, id: u32) -> bool {
+        #[cfg(any(unix, windows))]
+        if (id as usize) < DECISIONS {
+            let bit = 1u32 << (8 + 2 * values + value as u32);
+            if VECTORS[id as usize].load(Ordering::Relaxed) & bit != 0 {
+                return value;
+            }
+        }
+        record_pair_decision(value, values, id);
+        value
+    }
+
+    #[inline(never)]
+    fn record_pair_decision(value: bool, values: u32, id: u32) {
+        let mut frame = DecisionFrame::new(id, 2);
+        frame.values = values as u128;
+        decision(value, &mut frame);
+    }
+
     // For a decision that is its own condition the only observations
     // are ([false], false) and ([true], true). Look for the same bits
     // as decision() before building a frame in an unoptimized test.

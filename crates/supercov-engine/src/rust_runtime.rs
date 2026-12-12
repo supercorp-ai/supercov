@@ -1103,6 +1103,9 @@ fn main() {
         choose(false, true);
         choose(true, true);
         choose(true, false);
+        for (a, b) in [(true, false), (false, true), (false, false)] {
+            if a || b { std::hint::black_box(1); }
+        }
     }
     println!("{} {}", choose(false, true), choose(true, true));
 }
@@ -1179,6 +1182,9 @@ fn main() {
                 (vec![Some(false), None], false),
                 (vec![Some(true), Some(true)], true),
                 (vec![Some(true), Some(false)], false),
+                (vec![Some(true), None], true),
+                (vec![Some(false), Some(true)], true),
+                (vec![Some(false), Some(false)], false),
             ]
         );
         fs::remove_dir_all(directory).unwrap();

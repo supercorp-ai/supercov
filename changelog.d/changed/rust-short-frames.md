@@ -1,0 +1,1 @@
+- Rust coverage records two-condition decisions with a smaller local value, preserving short-circuit order and every observed combination.
