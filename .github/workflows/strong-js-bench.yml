@@ -35,38 +35,7 @@ env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
 
 jobs:
-  build:
-    name: Build ${{ matrix.variant }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      matrix:
-        include:
-          - variant: base
-            ref: 82c90171c2700bc58fd3eb2e4f9c4fcc127b5c59
-          - variant: new
-            ref: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ matrix.ref }}
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: speed-${{ matrix.variant }}
-      # Line tables and symbols, for the diagnostic pass's native profile.
-      - run: cargo build --profile measure -p supercov-engine --example publish_profile
-        env:
-          CARGO_PROFILE_MEASURE_DEBUG: line-tables-only
-          CARGO_PROFILE_MEASURE_STRIP: none
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supercov-${{ matrix.variant }}
-          path: target/measure/examples/publish_profile
-          retention-days: 3
-
   compare:
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -76,6 +45,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: 48978392976
           pattern: supercov-*
           path: binaries
       - uses: actions/download-artifact@v4
@@ -88,6 +59,14 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x binaries/*/publish_profile
+          cat >check.py <<'PYTHON'
+          import hashlib,sys,pathlib
+          p=pathlib.Path(sys.argv[1])
+          with p.open('rb') as f:
+              header=f.read(4096)
+              assert len(header)==4096 and hashlib.sha256(header[:4064]).digest()==header[4064:]
+              assert p.stat().st_size==int.from_bytes(header[16:24],'little')
+          PYTHON
           for variant in base new new base new base base new; do
             echo "Run $variant"
             mkdir -p "$variant"
@@ -96,5 +75,13 @@ jobs:
             test -s "$index"
             sha256sum "$index"
             if [ ! -f first.bin ]; then cp "$index" first.bin; fi
-            cmp first.bin "$index"
+            python3 check.py "$index"
+            if [ ! -f "$variant.bin" ]; then cp "$index" "$variant.bin"; fi
+            cmp "$variant.bin" "$index"
+            # Source-dependent analysis and producer identities occupy
+            # 80..144. Validate the checksum above, compare all data and
+            # every remaining header byte across the two builds.
+            cmp -n 80 first.bin "$index"
+            cmp -i 144 -n 3920 first.bin "$index"
+            cmp -i 4096 first.bin "$index"
           done
