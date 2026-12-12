@@ -14,19 +14,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 5
+          fetch-depth: 10
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.version }}
-      - uses: actions/download-artifact@v4
-        with:
-          run-id: 49028372389
-          github-token: ${{ github.token }}
-          name: supercov-base
-          path: /tmp/engine
       - run: |
           set -eu
-          chmod +x /tmp/engine/supercov
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build -p supercov
           python -m pip install pytest pytest-xdist pytest-rerunfailures pytest-subtests
           python -m pip list | grep pytest
           python - <<'PY'
@@ -57,7 +51,7 @@ jobs:
           PY
                 export SUPERCOV_PYTHON_CRASH_MARKER="$directory/crashed"
                 command=(python -m pytest -q -p no:cacheprovider -n 1 --reruns 1 tests_extended/test_crash.py)
-                if [ "$runner" = measured ]; then command=(/tmp/engine/supercov -- "${command[@]}"); fi
+                if [ "$runner" = measured ]; then command=("$GITHUB_WORKSPACE/target/debug/supercov" -- "${command[@]}"); fi
                 code=0
                 "${command[@]}" > /tmp/pytest.log 2>&1 || code=$?
                 echo "$revision $runner exit $code"
@@ -67,8 +61,8 @@ jobs:
                   test "$code" = 0
                   grep -F '1 passed, 1 rerun' /tmp/pytest.log
                   if [ "$runner" = measured ]; then
-                    /tmp/engine/supercov runs latest decision app/shapes.py:26
-                    /tmp/engine/supercov runs latest decision app/shapes.py:26 --filter failed
+                    "$GITHUB_WORKSPACE/target/debug/supercov" runs latest decision app/shapes.py:26
+                    "$GITHUB_WORKSPACE/target/debug/supercov" runs latest decision app/shapes.py:26 --filter failed
                   fi
                 fi
               )
@@ -76,5 +70,4 @@ jobs:
           done
       - name: Exercise the complete unmodified gate with the fixture fix
         run: |
-          CARGO_PROFILE_DEV_DEBUG=0 cargo build -p supercov
           SUPERCOV_PYTHON="$(which python)" node scripts/python-integration.mjs
