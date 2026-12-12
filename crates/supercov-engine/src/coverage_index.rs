@@ -2067,6 +2067,18 @@ pub(crate) fn publication_sections(
         report.passed.is_none().then_some(&report.omitted),
     )?;
     sections.extend(mutation_sections(report.mutation.as_ref())?);
+    if report.passed.is_none() {
+        let passed = crate::coverage_report::view_without(&report.view,&report.omitted.iter().map(String::as_str).collect());
+        let mut expected = sections_from(
+            [(CoverageViewId::All, &report.view),
+             (CoverageViewId::Passed, &passed),
+             (CoverageViewId::Failed, &report.failed)].map(Ok::<_, CoverageIndexError>),
+            report.passed_is_whole,Some(&report.view),None)?;
+        expected.extend(mutation_sections(report.mutation.as_ref())?);
+        assert!(expected == sections);
+        assert!(crate::assertion_coverage::assessment_for(&passed, &BTreeSet::new()) == crate::assertion_coverage::assessment_for(&report.view,&report.omitted));
+        eprintln!("Matching all index sections ({}) and assertion inputs for {} tests, {} phases and {} omitted tests", sections.len(),report.view.tests.len(), report.view.phases.len(), report.omitted.len());
+    }
     Ok(sections)
 }
 

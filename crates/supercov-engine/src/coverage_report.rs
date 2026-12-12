@@ -4156,7 +4156,7 @@ pub(crate) fn kept_dimensions<'a>(
 /// phase -- is the same; its tests, test files and kind and runner rows are
 /// those of the tests left. Its large parts are copied side by side: one
 /// after another, copying Excalidraw's whole view took 1.5 s.
-fn view_without(view: &CoverageView, left_out: &BTreeSet<&str>) -> CoverageView {
+pub(crate) fn view_without(view: &CoverageView, left_out: &BTreeSet<&str>) -> CoverageView {
     let (decisions, points, branches, lines, phases, tests) = std::thread::scope(|scope| {
         let decisions = scope.spawn(|| view.decisions.clone());
         let points = scope.spawn(|| view.points.clone());
