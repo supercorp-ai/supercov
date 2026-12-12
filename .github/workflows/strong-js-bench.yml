@@ -76,13 +76,7 @@ jobs:
             node: 22
             rounds: 1
             suites: unit
-            answers: 1
-            diagnose: 1
-          - app: hono
-            label: hono
-            node: 24
-            rounds: 1
-            answers: 1
+            answers: 0
             diagnose: 1
     # Rallly's tests reach Postgres and Mailpit where its .env.test says.
     steps:
@@ -184,5 +178,5 @@ jobs:
             ${{ runner.temp }}/speed/browser-profile-*
             ${{ runner.temp }}/speed/logs/
             ${{ runner.temp }}/speed/results/**/trace.zip
-            ${{ runner.temp }}/speed/base-evidence-unit/
+            ${{ runner.temp }}/speed/evidence-unit/
           retention-days: 7
