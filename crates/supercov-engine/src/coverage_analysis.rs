@@ -144,7 +144,7 @@ pub fn find_witnesses_for_conditions(
         .map(|_| Bits::empty(vectors.len()))
         .collect::<Vec<_>>();
     let mut true_values = false_values.clone();
-    for (index, vector) in vectors.iter().enumerate() {
+    vectors.iter().enumerate().for_each(|(index, vector)| {
         outcomes[usize::from(vector.outcome)].insert(index);
         vector
             .values
@@ -155,14 +155,12 @@ pub fn find_witnesses_for_conditions(
                 Some(true) => true_values[condition].insert(index),
                 None => {}
             });
-    }
+    });
 
     let witnesses = (0..width)
         .map(|target| {
-            for (left_index, left) in vectors.iter().enumerate() {
-                let Some(left_target) = left.values[target] else {
-                    continue;
-                };
+            vectors.iter().enumerate().find_map(|(left_index, left)| {
+                let left_target = left.values[target]?;
                 let mut candidates = outcomes[usize::from(!left.outcome)].clone();
                 candidates.and_assign(if left_target {
                     &false_values[target]
@@ -179,14 +177,11 @@ pub fn find_witnesses_for_conditions(
                         Some(true) => candidates.and_not_assign(&false_values[condition]),
                         None => {}
                     });
-                if let Some(second) = candidates.first() {
-                    return Some(WitnessIndexes {
-                        first: left_index,
-                        second,
-                    });
-                }
-            }
-            None
+                candidates.first().map(|second| WitnessIndexes {
+                    first: left_index,
+                    second,
+                })
+            })
         })
         .collect();
     Ok(witnesses)

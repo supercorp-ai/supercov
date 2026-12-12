@@ -203,10 +203,13 @@ pub fn parse_rust_region(
     const HEADER: usize = 128;
     const PAGE: usize = 4096;
     const ENTRY: usize = 32;
-    let u64_at = |offset: usize| -> Option<u64> {
-        bytes
-            .get(offset..offset + 8)
-            .map(|word| u64::from_le_bytes(word.try_into().unwrap_or([0; 8])))
+    // marked_slots yields only complete slots, including on a truncated page.
+    let u64_at = |offset: usize| {
+        u64::from_le_bytes(
+            bytes[offset..offset + 8]
+                .try_into()
+                .expect("eight bytes of a slot"),
+        )
     };
     let RegionHeader {
         entries_per_decision,
@@ -233,7 +236,7 @@ pub fn parse_rust_region(
             })
     };
     let slot = |offset: usize| -> Option<(u64, u64)> {
-        let value = u64_at(offset)?;
+        let value = u64_at(offset);
         (value != 0).then_some((value >> 32, value & 0xffff_ffff))
     };
     let mut records = Vec::<(u64, RustProbeEntry)>::new();
@@ -289,9 +292,10 @@ pub fn parse_rust_region(
             .get(at + 16..at + 32)
             .map(|word| u128::from_le_bytes(word.try_into().unwrap_or([0; 16])))
             .unwrap_or(0);
-        let Some(first) = u64_at(at + 8).filter(|value| *value != 0) else {
+        let first = u64_at(at + 8);
+        if first == 0 {
             continue;
-        };
+        }
         records.push((
             first >> 32,
             RustProbeEntry {

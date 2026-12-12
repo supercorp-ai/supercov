@@ -800,13 +800,12 @@ fn file_gaps(
             .collect::<Vec<_>>();
         let witnesses =
             find_witnesses_for_conditions(&vectors, decision.meta.conditions.len()).expect(CHECKED);
-        let mut count = 0;
-        for (index, witness) in witnesses.iter().enumerate() {
-            if witness.is_none() {
-                count += 1;
-                classify(gap, 4, selected, decision.conditions[index].covered);
-            }
-        }
+        let count = witnesses
+            .iter()
+            .enumerate()
+            .filter(|(_, witness)| witness.is_none())
+            .inspect(|(index, _)| classify(gap, 4, selected, decision.conditions[*index].covered))
+            .count();
         gap.missing_mcdc_conditions += count;
         missing.push(count);
     }
