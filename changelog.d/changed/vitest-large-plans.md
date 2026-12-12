@@ -1,0 +1,1 @@
+- Vitest checks pending mutants when a result can change their verdict. Large plans can span more than 125,000 combinations of mutants and test files without overflowing the call stack when setting the test timeout.
