@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { fixtureDockerfile } from './docker-fixture-images.mjs';
 import { freePort } from './free-ports.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
@@ -106,7 +107,7 @@ try {
     const port = await freePort();
     for (const [file, text] of Object.entries({ ...go, ...entry.files(port) })) {
       mkdirSync(dirname(resolve(cwd, file)), { recursive: true });
-      writeFileSync(resolve(cwd, file), text);
+      writeFileSync(resolve(cwd, file), file === 'Dockerfile' ? fixtureDockerfile(text) : text);
     }
     const installed = run(cwd, 'npm', ['install', '--no-audit', '--no-fund', '--loglevel', 'error']);
     assert.equal(installed.status, 0, installed.stderr);
