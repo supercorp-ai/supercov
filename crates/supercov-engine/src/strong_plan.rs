@@ -881,6 +881,8 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
             by_point.entry(point.clone()).or_default().push(at);
         }
         seen.push(Seen {
+            test: (role_of(raw) == "test")
+                .then(|| test_index[raw.test_id.as_ref().unwrap_or(&raw.test)]),
             record,
             seen: own,
             server: server_runs(raw),
@@ -890,6 +892,11 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
 
     // Each mutant is planned on its own, from what is read above, on every
     // core.
+    // A broad mutant can compare the same paths thousands of times.
+    let test_stems = tests
+        .iter()
+        .map(|test| test.file.as_deref().map(file_stem))
+        .collect::<Vec<_>>();
     let each = listed
         .files
         .iter()
@@ -965,7 +972,6 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
                     by_point: &by_point,
                     unbounded: &unbounded,
                     tests: &tests,
-                    test_index: &test_index,
                     by_file: &by_file,
                     whole: &whole,
                     language: &planned.language,
@@ -979,10 +985,11 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
                     .reads
                     .as_ref()
                     .filter(|_| mutant.function.is_none() && !reach_only);
-                let mut chosen = broad.chosen.clone();
-                let mut whole_files = broad.whole_files.clone();
+                let tested = !broad.chosen.is_empty();
+                let mut chosen = broad.chosen;
+                let mut whole_files = broad.whole_files;
                 if let Some(reads) = reads {
-                    let broad_count = broad.chosen.keys().filter(|test| runnable[**test]).count();
+                    let broad_count = chosen.keys().filter(|test| runnable[**test]).count();
                     if whole.hits.contains(&reads.escape) {
                         planned.narrowed = Some(Narrowed {
                             from: broad_count,
@@ -1006,7 +1013,6 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
                 // the run could have caused (a run with no test, a test
                 // file's modules loaded with no test of it), and no test
                 // can kill it. StrykerJS calls it NoCoverage.
-                let tested = !broad.chosen.is_empty();
                 let mut candidates = chosen
                     .into_iter()
                     .filter(|(test, _)| runnable[*test])
@@ -1016,15 +1022,16 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
                 // (`JvmAnnotationsTest` for `JvmAnnotations.kt`): it is the
                 // likeliest to kill it, and the first kill ends the
                 // mutant's run. Then the fastest.
-                let own = |test: &PlannedTest| !names_its_test_file(file, test);
-                candidates.sort_by(|a, b| {
-                    let (ta, tb) = (&tests[a.test], &tests[b.test]);
-                    (own(ta), ta.duration_ms.is_none(), ta.duration_ms, &ta.name).cmp(&(
-                        own(tb),
-                        tb.duration_ms.is_none(),
-                        tb.duration_ms,
-                        &tb.name,
-                    ))
+                let source = file_stem(file);
+                candidates.sort_by_key(|candidate| {
+                    let test = &tests[candidate.test];
+                    let own = names_its_test_file(&source, test_stems[candidate.test].as_deref());
+                    (
+                        !own,
+                        test.duration_ms.is_none(),
+                        test.duration_ms,
+                        &test.name,
+                    )
                 });
                 if !tested {
                     planned.decided = Some(Decided::NoCoverage);
@@ -1033,8 +1040,10 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
                     planned.decided = Some(Decided::Survived);
                     planned.reason = Some(
                         // Narrowed to none of the tests that could run.
-                        if planned.narrowed.is_some()
-                            && broad.chosen.keys().any(|test| runnable[*test])
+                        if planned
+                            .narrowed
+                            .as_ref()
+                            .is_some_and(|narrowed| narrowed.from > 0)
                         {
                             "no-test-read-it"
                         } else {
@@ -1061,6 +1070,7 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
 
 /// One record's own observations, by its place among the run's.
 struct Seen<'r> {
+    test: Option<usize>,
     record: usize,
     seen: Observations,
     server: ServerRuns<'r>,
@@ -1088,7 +1098,6 @@ struct Selecting<'r> {
     by_point: &'r HashMap<String, Vec<usize>>,
     unbounded: &'r [usize],
     tests: &'r [PlannedTest],
-    test_index: &'r HashMap<String, usize>,
     by_file: &'r BTreeMap<String, Vec<usize>>,
     whole: &'r Observations,
     language: &'r str,
@@ -1171,6 +1180,7 @@ impl Selecting<'_> {
         let mut covering = HashSet::<usize>::new();
         for at in records {
             let Seen {
+                test,
                 record,
                 seen: own,
                 server,
@@ -1178,8 +1188,7 @@ impl Selecting<'_> {
             } = &self.seen[at];
             let raw = &self.raw_results[*record];
             let role = role_of(raw);
-            let test = (role == "test")
-                .then(|| self.test_index[&raw.test_id.clone().unwrap_or_else(|| raw.test.clone())]);
+            let test = *test;
             // Every test record was indexed by this id above.
             if let Some(test) = test
                 && (may_reach(mutant, own)
@@ -1381,20 +1390,14 @@ impl StrongPlan {
     }
 }
 
-/// Whether `test`'s file is named after `file` (`a/Cart.kt` and
-/// `test/CartTest.kt`, `cart.test.ts`, `test_cart.py`): its file name
-/// without extension holds the source's, whatever the case.
-fn names_its_test_file(file: &str, test: &PlannedTest) -> bool {
-    let stem = |path: &str| {
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        name.split('.').next().unwrap_or(name).to_ascii_lowercase()
-    };
-    let source = stem(file);
-    !source.is_empty()
-        && test
-            .file
-            .as_deref()
-            .is_some_and(|test_file| stem(test_file).contains(&source))
+fn file_stem(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.split('.').next().unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Whether the test file name contains the source name, ignoring case and extensions.
+fn names_its_test_file(source: &str, test: Option<&str>) -> bool {
+    !source.is_empty() && test.is_some_and(|name| name.contains(source))
 }
 
 /// The share (0 to n - 1) of n that the mutant `id` is in: the first eight
@@ -1420,19 +1423,9 @@ mod tests {
 
     #[test]
     fn a_test_file_named_after_the_source_is_its_own() {
-        let test = |file: Option<&str>| PlannedTest {
-            id: "t".into(),
-            file: file.map(str::to_owned),
-            name: "t".into(),
-            title: None,
-            runner: "r".into(),
-            duration_ms: None,
-            span: None,
-            runnable: true,
-            failed: false,
-            skipped: false,
+        let own = |file: &str, test_file: Option<&str>| {
+            names_its_test_file(&file_stem(file), test_file.map(file_stem).as_deref())
         };
-        let own = |file, test_file| names_its_test_file(file, &test(test_file));
         assert!(own(
             "src/jvm/JvmAnnotations.kt",
             Some("test/jvm/JvmAnnotationsTest.kt")

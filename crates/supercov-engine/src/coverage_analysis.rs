@@ -122,6 +122,23 @@ pub fn find_witnesses_for_conditions(
             });
         }
     }
+    // Up to four vectors give at most six pairs. Check them directly in
+    // witness order instead of allocating masks for each condition.
+    if vectors.len() <= 4 {
+        return Ok((0..width)
+            .map(|target| {
+                vectors.iter().enumerate().find_map(|(first, left)| {
+                    vectors[first + 1..]
+                        .iter()
+                        .position(|right| is_independence_pair(left, right, target))
+                        .map(|offset| WitnessIndexes {
+                            first,
+                            second: first + 1 + offset,
+                        })
+                })
+            })
+            .collect());
+    }
     let mut outcomes = [Bits::empty(vectors.len()), Bits::empty(vectors.len())];
     let mut false_values = (0..width)
         .map(|_| Bits::empty(vectors.len()))

@@ -1,0 +1,2 @@
+- Coverage reports reuse the same MC/DC results for file and decision gaps. Rust skips untouched pages when reading probe data.
+- Mutation planning reuses test identities and file names when choosing and sorting candidates.
