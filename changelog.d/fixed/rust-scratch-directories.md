@@ -1,0 +1,1 @@
+- Parallel native Rust tests now get separate temporary directories under the caller’s temporary root. Tests that use process-local counters for filenames can no longer delete each other’s temporary files.

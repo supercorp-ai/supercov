@@ -154,17 +154,18 @@ const dirs = Object.fromEntries(binaries.map(({ label }) => [label, clone(label)
 
 function measure(variant, round, kind) {
   if (variant === 'plain') {
-    const { seconds, status } = shell(plainDir, project.test, `${kind}-${round}-plain`, true);
+    const { seconds, status } = shell(plainDir, project.test, `${kind}-${round}-plain`);
     record({ project: name, variant, round, kind, seconds, status });
     return;
   }
   const binary = binaries.find(({ label }) => label === variant);
   const dir = dirs[variant];
-  const { seconds, status } = shell(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`, true);
+  const { seconds, status } = shell(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`);
   const run = newestRun(dir);
-  const timings = run ? runTimings(dir, run) : undefined;
+  assert.ok(run, `${variant} did not produce a coverage run`);
+  const timings = runTimings(dir, run);
   record({ project: name, variant, round, kind, seconds, status, run, timings });
-  if (run && kind === 'warm' && round <= (process.env.SPEED_FULL_ANSWERS === '1' ? 0 : 1)) {
+  if (kind === 'warm' && round <= (process.env.SPEED_FULL_ANSWERS === '1' ? 0 : 1)) {
     // Two of each binary: what differs between them is the suite's own
     // variation, against which the binaries are compared.
     const out = join(output, 'answers', round === 0 ? `${variant}.json` : `${variant}-2.json`);
@@ -173,7 +174,7 @@ function measure(variant, round, kind) {
     // compared, the records are not.
     const quick = process.env.SPEED_FULL_ANSWERS === '1' ? [] : ['--quick'];
     const result = spawnSync('node', [answers, binary.path, dir, run, out, ...quick], { encoding: 'utf8', maxBuffer: 1 << 30 });
-    if (result.status !== 0) console.log(`answers for ${variant} failed: ${result.stderr.slice(-2000)}`);
+    assert.equal(result.status, 0, `answers for ${variant} failed: ${result.stderr.slice(-2000)}`);
   }
 }
 

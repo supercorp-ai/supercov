@@ -13107,6 +13107,92 @@ pub fn second() -> u32 {
 }
 
 #[test]
+fn rust_parallel_tests_have_distinct_temporary_directories() {
+    let scratch = Project::empty("rust-temp-parent");
+    let parent = scratch.root.to_str().unwrap();
+    let project = Project::empty("rust-parallel-temp");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn claim() {
+    let dir = std::env::temp_dir();
+    assert!(dir.starts_with(std::env::var("TEMP_PARENT").unwrap()));
+    std::fs::create_dir(dir.join("case-0")).unwrap();
+}
+
+#[test]
+fn first() { claim(); }
+
+#[test]
+fn second() { claim(); }
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--lib", "--", "--test-threads=2"],
+            &[
+                ("TMPDIR", parent),
+                ("TMP", parent),
+                ("TEMP", parent),
+                ("TEMP_PARENT", parent),
+            ],
+        )
+        .succeeds();
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:4"])
+        .succeeds();
+    assert!(line.contains("first") && line.contains("second"), "{line}");
+    assert!(!scratch.root.join("case-0").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_parallel_tests_stop_when_the_temporary_parent_disappears() {
+    let scratch = Project::empty("rust-temp-unavailable");
+    let parent = scratch.root.join("parent");
+    let target = scratch.root.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &parent).unwrap();
+    let project = Project::empty("rust-temp-failure");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"fn remove_parent() {
+    // Whichever worker finishes first blocks the third launch.
+    let path = std::env::var("TEMP_PARENT").unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(!std::path::Path::new(&path).exists());
+}
+
+#[test]
+fn a_first() { remove_parent(); }
+
+#[test]
+fn b_second() { remove_parent(); }
+
+#[test]
+fn c_must_not_start() {
+    std::fs::write("unexpected", "ran").unwrap();
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    let path = parent.to_str().unwrap();
+    let ran = project.supercov_with(
+        &["--", "cargo", "test", "--lib", "--", "--test-threads=2"],
+        &[("TMPDIR", path), ("TEMP_PARENT", path)],
+    );
+    assert_ne!(ran.code(), 0);
+    assert!(
+        ran.stderr().contains("could not launch Rust test process"),
+        "{}",
+        ran.stderr()
+    );
+    assert!(!project.root.join("unexpected").exists());
+}
+
+#[test]
 fn rust_serial_tests_finish_in_order_and_keep_distinct_evidence() {
     for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads=1"][..])] {
         let project = Project::empty("rust-serial");
