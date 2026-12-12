@@ -7,7 +7,6 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import { writeNodeTestProcessTime } from "./runnerEvidence.mjs";
 
 // A project's own coverage tool measures what runs, and under Supercov that is
 // the instrumented copy, whose probes are branches no test was written to
@@ -132,8 +131,10 @@ export async function adaptRunnerEntry(entrypoint) {
     // own, passing or failing by what its top level asserts. What runs there
     // is that test's. A file that names node:test keeps its top level
     // counting for the run, as it always did.
-    if (process.env.NODE_TEST_CONTEXT === "child-v8" && process.env.SUPERCOV_EVIDENCE_DIR && !process.env.SUPERCOV_STRONG && entrypoint)
+    if (process.env.NODE_TEST_CONTEXT === "child-v8" && process.env.SUPERCOV_EVIDENCE_DIR && !process.env.SUPERCOV_STRONG && entrypoint) {
+        const { writeNodeTestProcessTime } = await import("./runnerEvidence.mjs");
         process.once("exit", () => writeNodeTestProcessTime(entrypoint, performance.now()));
+    }
     if (process.env.NODE_TEST_CONTEXT && process.env.SUPERCOV_EVIDENCE_DIR && entrypoint && !namesNodeTest(entrypoint))
         await recordNodeTestTopLevel(entrypoint);
     useGeneratedVitestConfig(entrypoint);

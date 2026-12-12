@@ -3,10 +3,34 @@
 // instrumented copies when it exits (v8Coverage.cjs), before its parent reads
 // them: c8 when its child exits, Node's test runner after its last test. A
 // preload of its own (`--require`): Node's test runner loads no `--import`
-// preload in its own process. Every process loads it, so it holds only the
-// patch; the reader loads where a child wrote V8's coverage.
+// preload in its own process. The reader loads where a child wrote V8's coverage.
 const childProcess = require("node:child_process");
 const { resolve } = require("node:path");
+// Node runs --require before linking --import. Enable the run's compile
+// cache here so each test process can reuse the preload itself as well as
+// the packages it imports. Node validates the code against the source.
+function enableNodeCompileCache(directory) {
+    // Keep a command's own cache. On Windows node --test can hang with
+    // this cache, and worker threads can stall AVA on cache writes at exit.
+    if (!directory || process.platform === "win32" || process.env.NODE_COMPILE_CACHE !== undefined ||
+        !require("node:worker_threads").isMainThread)
+        return;
+    const Module = require("node:module");
+    if (typeof Module.enableCompileCache !== "function")
+        return;
+    // npm and npx load hundreds of modules once and run no project code.
+    // Their children load this hook independently.
+    try {
+        if (/[\\/]npm[\\/]bin[\\/]np[mx]-cli\.js$/.test(require("node:fs").realpathSync(process.argv[1] ?? "")))
+            return;
+    }
+    catch {
+        // An eval or stdin script may have no entry file.
+    }
+    Module.enableCompileCache(resolve(directory, "node"));
+}
+enableNodeCompileCache(process.env.SUPERCOV_COMPILE_CACHE);
+
 const PATCHED = Symbol.for("supercov.v8CoverageSpawn");
 // Every child starts through `ChildProcess.prototype.spawn`, Node's test
 // runner's too, whose `spawn` was taken before `child_process` was patched
