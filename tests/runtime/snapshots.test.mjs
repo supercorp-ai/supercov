@@ -169,7 +169,7 @@ test("Vitest decision references restore interleaved vectors and repeated phases
   runtime.enableRuntimeSnapshotEvidence();
   runtime.resetCoverage("references");
   const file = runtime.registerProbeV2({
-    file: "src/ref.js", key: "ref", points: 1, decisionWidths: [2, 1], pointAliases: [], decisionAliases: [],
+    file: "src/ref.js", key: "ref", points: 4, selectionPoints: [0, 1], pointAliases: [1, 0, 3, 2], decisionWidths: [2, 1, 30, 31], decisionAliases: [],
   });
   const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
   try {
@@ -179,12 +179,19 @@ test("Vitest decision references restore interleaved vectors and repeated phases
         runtime.mcdcEndV2(file, 0, 2, true);
         runtime.mcdcEndV2(file, 1, 2, true);
         runtime.mcdcEndV2(file, 0, 1, false);
+        runtime.mcdcEndV2(file, 2, 3 ** 30 - 1, true);
+        for (let i = 1; i < 4; i++) runtime.coverageHitV2(file, i);
       });
     }
     const packed = JSON.parse(JSON.stringify(runtime.coverageSnapshotColumns(true)));
     assert.deepEqual(packed.eventRuns.phases, ["t-0:before", "t-0:after"]);
     assert.deepEqual(eventsOfColumns(packed), runtime.coverageSnapshot());
-    packed.eventRuns.data[3] = -4;
+    assert.deepEqual(packed.eventRuns.logicals.map(([, keys]) => keys), [[0, 1], [2, 3]]);
+    runtime.mcdcEndV2(file, 3, 1, true);
+    const wide = runtime.coverageSnapshotColumns(true);
+    assert.ok(wide.eventColumns);
+    assert.deepEqual(eventsOfColumns(wide), runtime.coverageSnapshot());
+    packed.eventRuns.data[3] = -5;
     assert.throws(() => eventsOfColumns(packed), /invalid event reference/);
     packed.eventRuns.data[2] = 0;
     assert.throws(() => eventsOfColumns(packed), /invalid event run/);

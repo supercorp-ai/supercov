@@ -580,11 +580,27 @@ function coverageSnapshot() {
 // A Vitest worker has one environment. Consecutive events often have
 // the same millisecond and phase too. Write those once per run, retaining
 // the order and every individual hit and decision, including clock jumps.
-function snapshotEventRuns(log, decisions) {
+function snapshotEventRuns(log) {
   const vectors = new Map();
-  for (const decision of decisions)
-    for (const vector of decision.vectors)
+  const decisions = [];
+  for (const decision of state.decisions.values()) {
+    const keys = [];
+    for (const [key, vector] of decision.vectors) {
+      // Wider vectors have a text key. Keep their full columns.
+      if (typeof key !== "number")
+        return;
+      keys.push(key);
       builtinMapSet.call(vectors, vector, -1 - vectors.size);
+    }
+    decisions.push([decision.id, keys]);
+  }
+  const logicals = [];
+  for (const [id, observations] of state.logicals) {
+    const keys = [];
+    for (const value of observations.values())
+      keys.push((value.right ? 2 : 0) + (value.truthy ? 1 : 0));
+    logicals.push([id, keys]);
+  }
   const phases = new Map();
   const data = [];
   let timestamp = 0;
@@ -617,25 +633,25 @@ function snapshotEventRuns(log, decisions) {
     data[count] += 1;
     data.push(id);
   }
-  return { phases: [...phases.keys()], data };
+  return { phases: [...phases.keys()], data, decisions, logicals };
 }
 // coverageSnapshot as snapshots.mjs's columnarEvents gives it, built from the
 // columns the events are kept in rather than from an object per event.
 function coverageSnapshotColumns(groupEvents = false) {
   const log = state.eventLog;
-  const decisions = decisionSnapshot();
   const hits = [...state.hits];
-  const logicals = logicalSnapshot();
   // The comparisons go with the columns as with the objects: a snapshot
   // without them reads as if no comparison ran.
   const comparisons = state.comparisons.size ? { comparisons: comparisonSnapshot() } : {};
+  if (groupEvents && log.id.length) {
+    const eventRuns = snapshotEventRuns(log);
+    if (eventRuns)
+      return { hits, ...comparisons, eventRuns };
+  }
+  const decisions = decisionSnapshot();
+  const logicals = logicalSnapshot();
   if (log.id.length === 0)
     return { decisions, hits, events: [], logicals, ...comparisons };
-  if (groupEvents) {
-    const eventRuns = snapshotEventRuns(log, decisions);
-    if (eventRuns)
-      return { decisions, hits, logicals, ...comparisons, eventRuns };
-  }
   const tables = { types: /* @__PURE__ */ new Map(), phases: /* @__PURE__ */ new Map(), environments: /* @__PURE__ */ new Map() };
   const index = (table, value) => {
     let found = table.get(value);

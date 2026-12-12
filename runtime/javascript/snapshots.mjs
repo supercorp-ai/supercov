@@ -129,7 +129,24 @@ export function expandSnapshot(value) {
  */
 export function eventsOfColumns(snapshot) {
     if (snapshot?.eventRuns) {
-        const { eventRuns: { data, phases }, ...rest } = snapshot;
+        const { eventRuns: { data, phases, decisions, logicals }, ...rest } = snapshot;
+        rest.decisions = decisions.map(([id, keys]) => ({ id, vectors: keys.map(key => {
+            const values = [];
+            let digits = Math.floor(key / 2);
+            while (digits > 1) {
+                const digit = digits % 3;
+                values.push(digit === 0 ? null : digit === 2);
+                digits = Math.floor(digits / 3);
+            }
+            if (digits !== 1 || values.length > 30 || !Number.isSafeInteger(key))
+                throw new Error("invalid decision key");
+            return { values, outcome: key % 2 === 1 };
+        }) }));
+        rest.logicals = logicals.map(([id, keys]) => ({ id, vectors: keys.map(key => {
+            if (!Number.isInteger(key) || key < 0 || key > 3)
+                throw new Error("invalid logical outcome");
+            return { right: key >= 2, truthy: key % 2 === 1 };
+        }) }));
         const vectors = rest.decisions.flatMap(({ id, vectors }) => vectors.map(vector => ({ id, vector })));
         const events = [];
         let timestampMs = 0;

@@ -267,6 +267,8 @@ type EventId, read = string | uint
 type EventRuns, read = closed {
   phases: [string]
   data: [int]
+  decisions: [(string, [uint])]
+  logicals: [(string, [uint])]
 }
 
 type Execution, written = closed {

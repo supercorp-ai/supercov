@@ -280,6 +280,38 @@ struct RuntimeSnapshotWire {
 struct EventRuns {
     phases: Vec<String>,
     data: Vec<i64>,
+    decisions: Vec<(String, Vec<u64>)>,
+    logicals: Vec<(String, Vec<u8>)>,
+}
+
+/// snapshotVectorKey uses the low bit for the outcome. Read conditions
+/// least significant first, stopping at the leading ternary one so that
+/// even the last unevaluated condition keeps its place.
+fn snapshot_vector(key: u64) -> Result<McdcVector, String> {
+    let mut digits = key / 2;
+    let mut values = Vec::new();
+    while digits > 1 {
+        let digit = digits % 3;
+        values.push((digit != 0).then_some(digit == 2));
+        digits /= 3;
+    }
+    if digits != 1 || values.len() > 30 {
+        return Err("invalid decision key".into());
+    }
+    Ok(McdcVector {
+        values,
+        outcome: key % 2 == 1,
+    })
+}
+
+fn snapshot_logical(key: u8) -> Result<LogicalVector, String> {
+    if key > 3 {
+        return Err("invalid logical outcome".into());
+    }
+    Ok(LogicalVector {
+        right: key >= 2,
+        truthy: key % 2 == 1,
+    })
 }
 
 impl EventRuns {
@@ -495,12 +527,35 @@ impl TryFrom<RuntimeSnapshotWire> for RuntimeSnapshot {
 
 impl RuntimeSnapshotWire {
     fn into_snapshot(self, explicit_only: bool) -> Result<RuntimeSnapshot, String> {
-        let wire = self;
+        let mut wire = self;
         let mut events = wire.events;
-        if let Some(runs) = wire.event_runs {
+        if let Some(mut runs) = wire.event_runs {
             if wire.event_columns.is_some() || !events.is_empty() {
                 return Err("a snapshot mixing event runs with other events".into());
             }
+            if !wire.decisions.is_empty() || !wire.logicals.is_empty() {
+                return Err("a snapshot mixing event runs with other vectors".into());
+            }
+            wire.decisions = std::mem::take(&mut runs.decisions)
+                .into_iter()
+                .map(|(id, keys)| {
+                    let vectors = keys
+                        .into_iter()
+                        .map(snapshot_vector)
+                        .collect::<Result<_, _>>()?;
+                    Ok(DecisionSnapshot { id, vectors })
+                })
+                .collect::<Result<_, String>>()?;
+            wire.logicals = std::mem::take(&mut runs.logicals)
+                .into_iter()
+                .map(|(id, keys)| {
+                    let vectors = keys
+                        .into_iter()
+                        .map(snapshot_logical)
+                        .collect::<Result<_, _>>()?;
+                    Ok(LogicalSnapshot { id, vectors })
+                })
+                .collect::<Result<_, String>>()?;
             events = runs.decode(
                 &wire.hits,
                 &wire.decisions,
@@ -5410,8 +5465,8 @@ mod tests {
     fn vitest_event_runs_restore_the_order_and_check_every_reference() {
         let snapshot = serde_json::json!({
             "hits": ["a","b"],
-            "decisions": [{"id":"d", "vectors":[{"values":[true,null], "outcome":true},{"values":[false,true],"outcome":false}]}],
-            "eventRuns":{"phases":["p"], "data":[10,-1,2,0,-2,-3,0,3,-1,1,-2]}
+            "eventRuns":{"phases":["p"], "data":[10,-1,2,0,-2,-3,0,3,-1,1,-2],
+                "decisions":[["d",[23,32]]], "logicals":[["a",[0,1,2,3]]]}
         });
         let mut record = serde_json::to_value(raw("a", 0, "passed", &[])).unwrap();
         record["runtime"] = serde_json::json!([snapshot]);
@@ -5432,6 +5487,28 @@ mod tests {
                 ("d", 7, Some("p"))
             ]
         );
+        assert_eq!(
+            events[1].vector,
+            Some(McdcVector {
+                values: vec![Some(false), Some(true)],
+                outcome: false
+            })
+        );
+        assert_eq!(
+            events[2].vector,
+            Some(McdcVector {
+                values: vec![Some(true), None],
+                outcome: true
+            })
+        );
+        assert_eq!(
+            expected.runtime[0].logicals[0]
+                .vectors
+                .iter()
+                .map(|v| (v.right, v.truthy))
+                .collect::<Vec<_>>(),
+            [(false, false), (false, true), (true, false), (true, true)]
+        );
         assert_eq!(events[1].vector, events[4].vector);
         assert_ne!(events[1].vector, events[2].vector);
         expected.runtime[0].events.drain(..2);
@@ -5451,7 +5528,19 @@ mod tests {
             invalid["runtime"][0]["eventRuns"]["data"] = serde_json::json!(bad);
             assert!(javascript_view_result(&serde_json::to_vec(&invalid).unwrap()).is_err());
         }
+        for (field, key) in [
+            ("decisions", 0),
+            ("decisions", 4),
+            ("decisions", 2 * 3u64.pow(31)),
+            ("logicals", 4),
+        ] {
+            let mut invalid = record.clone();
+            invalid["runtime"][0]["eventRuns"][field][0][1][0] = serde_json::json!(key);
+            assert!(javascript_view_result(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
         for extra in [
+            serde_json::json!({"decisions":[{"id":"d","vectors":[]}]}),
+            serde_json::json!({"logicals":[{"id":"a","vectors":[]}]}),
             serde_json::json!({"events":[expected.runtime[0].events[0]]}),
             serde_json::json!({"eventColumns":{"types":[],"phases":[],"environments":[],"id":[],"type":[],"phase":[],"environment":[],"t":[]}}),
         ] {
