@@ -4535,9 +4535,21 @@ pub fn analyze_coverage_entries(
     entries: &[EvidenceArchiveEntry],
     parsed: Option<ParsedResults>,
 ) -> Result<CoverageReport, ReportError> {
+    // A parsed result is taken by path in archive_request_from. Only the
+    // compressor needs its bytes, which can total hundreds of megabytes.
+    let parsed_results = parsed.is_some();
     let (_, normalized, transport, (), mutation) =
-        archive_request_from(request, parsed, false, |mut visit| {
-            entries.iter().cloned().try_for_each(&mut visit)
+        archive_request_from(request, parsed, false, |visit| {
+            entries.iter().try_for_each(|entry| {
+                if parsed_results && (is_mcdc_result(&entry.path) || is_mcdc_journal(&entry.path)) {
+                    visit(EvidenceArchiveEntry {
+                        path: entry.path.clone(),
+                        contents: Vec::new(),
+                    })
+                } else {
+                    visit(entry.clone())
+                }
+            })
         })
         .map(|(frontend, normalized, transport, digest, mutation, _)| {
             (frontend, normalized, transport, digest, mutation)
