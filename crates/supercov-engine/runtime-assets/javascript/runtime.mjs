@@ -1451,6 +1451,17 @@ function serverTransportError(runId, cause) {
   failure.cause = cause;
   return failure;
 }
+// A parent may finish the request and stop its forked worker as soon
+// as it receives a reply, before the queued microtask runs. Publish the
+// worker's pending records before IPC makes its work visible.
+if (!isBrowser && typeof process !== "undefined" && typeof process.send === "function") {
+  process.send = new Proxy(process.send, {
+    apply(send, receiver, args) {
+      flushServerAppends();
+      return Reflect.apply(send, receiver, args);
+    }
+  });
+}
 function flushServerAppends() {
   const pending = state.pendingServerAppends;
   if (pending.size === 0 && state.pendingBackgroundAppends.size === 0)

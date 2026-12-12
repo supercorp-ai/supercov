@@ -1,0 +1,1 @@
+- Node workers write pending coverage before replying over IPC, so a parent that immediately stops a worker can read the hits that produced the reply.
