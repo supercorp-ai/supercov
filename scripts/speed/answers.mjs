@@ -49,8 +49,7 @@ function archive() {
 }
 
 const entries = archive();
-// Stable names for the random ids: an attempt by its test and retry, a worker
-// by its order, the run as RUN.
+// Stable names for the random ids: an attempt by its test and retry, the run as RUN.
 const names = new Map();
 names.set(run, 'RUN');
 for (const { text } of entries)
@@ -63,13 +62,13 @@ for (const { text } of entries)
 for (const { path, text } of entries)
   for (const match of `${path}\n${text}`.matchAll(/\b([0-9a-f]{24})-(\d+)-([0-9a-z]{11})\b/g))
     if (!names.has(match[0])) names.set(match[0], `ATTEMPT(${match[1]}#${match[2]})`);
-for (const { text } of entries)
-  for (const match of text.matchAll(/"workerId":"([^"]+)"/g))
-    if (!names.has(match[1])) names.set(match[1], `WORKER${names.size}`);
 const workspace = /\/\.supercov\/workspaces\/[^"\s]*/g;
 
 function scrub(value, key) {
   if (typeof value === 'string') {
+    // Pool assignment can vary between identical runs. Keep each event's
+    // test, attempt, phase and retry, independent of which worker wrote it.
+    if (key === 'workerId') return 'WORKER';
     let text = value.replace(workspace, 'WORKSPACE').split(project).join('PROJECT');
     for (const [from, to] of names) if (text.includes(from)) text = text.split(from).join(to);
     text = text.replace(/run_[0-9a-f]{16}/g, 'RUN').replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, 'TIME');
@@ -98,6 +97,7 @@ function scrub(value, key) {
     const object = {};
     for (const name of Object.keys(value).sort()) {
       if (/^(timestampMs|startedAtMs|endedAtMs|durationMs|at|t|pid|ppid|generatedAt|createdAt|duration|elapsedMs|timings|span|sha256|bytes|size|mtime.*|.*Ms)$/.test(name)) continue;
+      if (name === 'child' && value.event === 'child-exit' && typeof value.child === 'number') continue;
       object[scrub(name)] = scrub(value[name], name);
     }
     return object;
@@ -161,6 +161,8 @@ for (const { path, text } of entries) {
     .replace(/^execution\.host\..*\.jsonl$/, 'execution.host.jsonl')
     .replace(/^server\/background\/process-.*\.jsonl$/, 'server/background/process.jsonl')
     .replace(/^playwright-(worker|status)-.*\.mcdc\.jsonl$/, 'playwright-$1.mcdc.jsonl')
+    .replace(/^vitest-(worker|status)-.*\.mcdc\.jsonl$/, 'vitest-$1.mcdc.jsonl')
+    .replace(/^node-test-process-.*\.jsonl$/, 'node-test-process.jsonl')
     .replace(/^node_test-.*\.mcdc\.jsonl$/, 'node_test.mcdc.jsonl');
   if (/\.jsonl$/.test(path)) (answers.evidence[name] ??= []).push(...text.split('\n').filter(Boolean).map((line) => JSON.parse(line)));
   else (answers.evidence[name] ??= []).push(/\.json$/.test(path) ? JSON.parse(text) : text);

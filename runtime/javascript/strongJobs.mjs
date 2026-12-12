@@ -462,7 +462,7 @@ function residentHosts({ script, args, root, environment, log, asCommand = false
                             stop(child);
                         else
                             idle.push(child);
-                        settle({ timedOut: false, error: message.error, fallback: message.fallback, tainted: message.tainted });
+                        settle({ timedOut: message.runnerTimedOut === true, error: message.error, fallback: message.fallback, tainted: message.tainted });
                     }
                 };
                 const exited = () => settle({ timedOut: false, error: "the resident runner ended" });
@@ -999,7 +999,9 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                 // A resident runner's limit is tighter than a command's, which
                 // starts the runner and the browser within it: the job runs
                 // again as a command, with a command's limit.
-                const asCommand = Boolean(result.resident);
+                // Only AVA's API reports its own inactivity timeout. Keep that
+                // signal on the retry rather than losing it in a command exit.
+                const asCommand = result.resident && runnerOf.get(group.file) !== "ava";
                 const controlLimit = baselineLimit(group.file, chosen);
                 const limitAfter = (control) => 3 * Math.max(baseline.durationMs, control.durationMs) + aloneGraceMs;
                 const control = { mutant: null, file: group.file, tests: chosen, bail: false, limitMs: controlLimit, priority: -1, command: asCommand };

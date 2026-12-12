@@ -129,6 +129,7 @@ public final class SupercovStrongPass {
     public boolean failed;
     boolean timedOut;
     public boolean mutantTimeout;
+    boolean heapExhausted;
     public String reason;
     /** The test's thread, where it ran past its time. */
     Thread worker;
@@ -136,27 +137,26 @@ public final class SupercovStrongPass {
     /** Records a failure, keeping the first one's reason. */
     public void fail(Throwable error) {
       failed = true;
-      if (error != null && isMutantTimeout(error)) {
-        mutantTimeout = true;
+      // JUnit and build tools may wrap either limit. Check the type, since
+      // an assertion's text alone can also say "Java heap space".
+      for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+        if (cause.getClass().getName().equals("com.supercorp.supercov.Supercov$MutantTimeoutError")) {
+          mutantTimeout = true;
+        }
+        if (cause instanceof OutOfMemoryError
+            && (String.valueOf(cause.getMessage()).startsWith("Java heap space")
+                || "GC overhead limit exceeded".equals(cause.getMessage()))) {
+          heapExhausted = true;
+        }
+        if (cause.getCause() == cause) {
+          break;
+        }
       }
       if (reason == null && error != null) {
         String message = String.valueOf(error);
         reason = message.length() > 300 ? message.substring(0, 300) : message;
       }
     }
-  }
-
-  /** A mutant's timeout thrown by any loader's copy of the runtime. */
-  static boolean isMutantTimeout(Throwable error) {
-    for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-      if (cause.getClass().getName().equals("com.supercorp.supercov.Supercov$MutantTimeoutError")) {
-        return true;
-      }
-      if (cause.getCause() == cause) {
-        break;
-      }
-    }
-    return false;
   }
 
   private final Map<Integer, Test> tests = new HashMap<>();
@@ -790,6 +790,12 @@ public final class SupercovStrongPass {
           System.err.println(
               "supercov: " + test.name + " fails without the mutant too after it ran: "
                   + confirmation.reason);
+          return false;
+        }
+        // An allocating loop may run out of heap before its deadline.
+        // Only classify a heap failure after the clean control above.
+        if (outcome.heapExhausted) {
+          write(mutant, "timeout", test.name, ran, started, "the mutant exhausted the JVM heap");
           return false;
         }
         write(mutant, "killed", test.name, ran, started, outcome.reason);

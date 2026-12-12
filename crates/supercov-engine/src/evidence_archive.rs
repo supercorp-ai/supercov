@@ -843,16 +843,27 @@ impl<W: Write> ParallelGzip<W> {
 
 impl<W: Write> Write for ParallelGzip<W> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.pending.extend_from_slice(buffer);
-        self.total += buffer.len() as u64;
         let batch = self.piece * self.threads;
-        // A piece is held back so that the last one, which ends the stream,
-        // is never empty while there was input.
-        while self.pending.len() > batch {
-            let pending = std::mem::take(&mut self.pending);
-            self.compress(&pending[..batch], false)?;
-            self.pending = pending[batch..].to_vec();
+        let mut rest = buffer;
+        // Hold one batch for the final block. Large entries can then be
+        // compressed straight from the caller's slice without copying their
+        // remaining bytes into a fresh buffer after every batch.
+        if !self.pending.is_empty() && rest.len() > batch - self.pending.len() {
+            let (fill, tail) = rest.split_at(batch - self.pending.len());
+            self.pending.extend_from_slice(fill);
+            let mut pending = std::mem::take(&mut self.pending);
+            self.compress(&pending, false)?;
+            pending.clear();
+            self.pending = pending;
+            rest = tail;
         }
+        while rest.len() > batch {
+            let (piece, tail) = rest.split_at(batch);
+            self.compress(piece, false)?;
+            rest = tail;
+        }
+        self.pending.extend_from_slice(rest);
+        self.total += buffer.len() as u64;
         Ok(buffer.len())
     }
 
@@ -1887,6 +1898,20 @@ mod tests {
             bytes.extend_from_slice(header);
             assert!(read_framed_entries(&mut &bytes[..], |_| true, |_| Ok(())).is_err());
         }
+    }
+
+    #[test]
+    fn large_writes_cross_multiple_compression_batches() {
+        let input = noise(257, 42);
+        let mut gzip = ParallelGzip::with_pieces(GZIP_HEADER.to_vec(), 16, 2);
+        gzip.write_all(&input[..32]).unwrap();
+        gzip.write_all(&input[32..]).unwrap();
+        let compressed = gzip.finish().unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(compressed.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, input);
     }
 
     #[test]

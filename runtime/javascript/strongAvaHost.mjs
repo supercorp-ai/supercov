@@ -20,7 +20,7 @@
 // The driver forks it in the project's copy and sends
 //   { type: "init", args: [<the command's arguments to ava>] }
 //   { type: "job", id, file: <absolute test file>, mutant: { file, index } | null, environment: {...} }
-// and it answers { type: "ready", error? } and { type: "done", id, error?, tainted? }:
+// and it answers { type: "ready", error? } and { type: "done", id, error?, runnerTimedOut?, tainted? }:
 // `tainted` that this process runs no further job.
 import { realpathSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -87,8 +87,10 @@ async function init(args) {
 // run makes them.
 async function runJob({ environment, mutant }) {
     Object.assign(process.env, environment, { SUPERCOV_ACTIVE_MUTANT: mutant ? `${mutant.file}#${mutant.index}` : "-" });
-    await run.call(api, runOptions);
-    return sharedWorker ? { tainted: true } : {};
+    const status = await run.call(api, runOptions);
+    // AVA ends the worker itself on inactivity, before our deadline.
+    // Its tests then have no final records, just as on a crash.
+    return { runnerTimedOut: status.stats.timeouts > 0, tainted: sharedWorker };
 }
 
 process.on("message", (message) => {

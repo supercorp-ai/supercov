@@ -1,0 +1,2 @@
+- Merging mutation shards that share one baseline now reads its test names once. On 12 KotlinPoet shards the median merge took 1.54 seconds, down from 2.38 seconds.
+- The GitHub Action sends smaller run archives to the merge job by leaving out rebuildable query indexes.

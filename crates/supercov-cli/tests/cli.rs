@@ -8072,6 +8072,61 @@ it("reads", () => {
     );
 }
 
+/// A hit before an assertion belongs only to its test even if the clock
+/// gives it the exact timestamp of a later assertion. A hit inside the
+/// assertion still has its recorded phase.
+#[cfg(unix)]
+#[test]
+fn node_test_keeps_hits_before_an_assertion_out_of_its_phase() {
+    let project = linked_project(
+        "node-phase-clock",
+        &[
+            (
+                "package.json",
+                r#"{ "name": "phase-clock", "type": "module" }"#,
+            ),
+            (
+                "src/read.js",
+                "export function before() {\n  return 3;\n}\nexport function inside() {\n  return 4;\n}\n",
+            ),
+            (
+                "test/read.test.js",
+                r#"import { it } from "node:test";
+import assert from "node:assert/strict";
+import { before, inside } from "../src/read.js";
+it("reads", () => {
+  const clock = Date.now;
+  Date.now = () => 123456;
+  try {
+    const value = before();
+    assert.equal(value, 3);
+    assert.equal(inside(), 4);
+  } finally {
+    Date.now = clock;
+  }
+});
+"#,
+            ),
+        ],
+    );
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    let line = |place| {
+        project
+            .supercov(&["runs", "latest", "line", place, "--json"])
+            .json()
+    };
+    let before = line("src/read.js:2");
+    assert_eq!(before["data"]["totalTests"], 1, "{before}");
+    assert_eq!(before["data"]["totalPhases"], 0, "{before}");
+    let inside = line("src/read.js:5");
+    assert_eq!(inside["data"]["totalTests"], 1, "{inside}");
+    assert_eq!(inside["data"]["totalPhases"], 1, "{inside}");
+    assert_eq!(
+        inside["data"]["phases"][0]["source"], "test/read.test.js:10:5",
+        "{inside}"
+    );
+}
+
 /// Vitest reads `@vitest-environment` (and `@jest-environment`) anywhere in
 /// a test file; a rewritten file keeps each where the file had it, and each
 /// test runs where it asks to, the project's default a browser-like
@@ -21976,6 +22031,61 @@ fn a_standalone_doctest_another_s_name_holds_is_run_with_a_skip() {
     );
 }
 
+/// A loop allocating until the heap fills can hit either limit first.
+/// Simulate the heap failure without putting the test runner under pressure.
+#[test]
+fn java_mutants_that_exhaust_the_heap_hit_a_limit_instead_of_an_assertion() {
+    if !std::process::Command::new("mvn")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let project = Project::empty("jvm-mutant-heap");
+    small_maven_project(&project);
+    project.write(
+        "src/main/java/w/W.java",
+        "package w;\npublic class W { public static int twice(int n) { return n * 2; } }\n",
+    );
+    project.write(
+        "src/test/java/w/WTest.java",
+        r#"package w;
+import org.junit.jupiter.api.Test;
+class WTest {
+    @Test void check() {
+        int result = W.twice(2);
+        if (result == 1) throw new RuntimeException(new OutOfMemoryError("Java heap space: failed reallocation of scalar replaced objects"));
+        if (result != 4) throw new AssertionError("Java heap space");
+    }
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov(&["mutants", "--json", "--", "mvn", "-q", "test"]);
+    let verdicts = saved_strong_verdicts(&project)
+        .unwrap_or_else(|| panic!("{} {}", ran.stdout(), ran.stderr()));
+    let verdict = |suffix: &str| {
+        verdicts["mutants"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| id.ends_with(suffix))
+            .unwrap_or_else(|| panic!("{verdicts}"))
+            .1
+            .clone()
+    };
+    let heap = verdict(":Math:/");
+    assert_eq!(heap["status"], "timeout", "{verdicts}");
+    assert!(heap["reason"].as_str().unwrap().contains("heap"), "{heap}");
+    assert_eq!(
+        verdict(":PrimitiveReturns:0")["status"],
+        "killed",
+        "{verdicts}"
+    );
+}
+
 /// Java mutants through Maven, end to end: the run lists PIT's mutants
 /// and records their values, the strong pass runs each in the build's own
 /// test JVM against its candidates, a switch javac refuses is `unviable`
@@ -25698,6 +25808,424 @@ fn a_strong_pass_keeps_what_it_decides_and_says_what_cannot_gate() {
             && refused.contains("no strong driver for run-cart.mjs"),
         "{refused}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn packed_runs_answer_after_unpacking_without_the_original() {
+    let project = vitest_mutants_project("strong-packed-run");
+    project
+        .supercov_with(
+            &["--", "npx", "vitest", "run"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let run = project.latest();
+    let ask = || {
+        project
+            .supercov(&[
+                "runs",
+                &run,
+                "line",
+                "src/cart.js:2",
+                "--limit",
+                "0",
+                "--json",
+            ])
+            .json()
+    };
+    assert!(
+        project
+            .supercov(&["runs", "pack", "--help"])
+            .succeeds()
+            .contains("archive.tgz")
+    );
+    for args in [
+        vec!["runs", "pack"],
+        vec!["runs", "pack", "latest"],
+        vec!["runs", "pack", "latest", "--for", "merge"],
+        vec!["runs", "pack", "latest", "--for", "other"],
+        vec!["runs", "pack", "latest", "--for", "merge", "--for", "query"],
+        vec!["runs", "pack", "latest", "--output", "a", "--output", "b"],
+    ] {
+        assert!(project.supercov(&args).exits(2).contains("Usage:"));
+    }
+    assert!(
+        project
+            .supercov(&[
+                "runs",
+                "pack",
+                "latest",
+                "--for",
+                "merge",
+                "--output",
+                &format!(".supercov/runs/{run}/recursive.tgz")
+            ])
+            .exits(2)
+            .contains("outside")
+    );
+    for (selector, output) in [
+        ("absent", "a.tgz"),
+        ("latest", "missing/a.tgz"),
+        ("latest", "/"),
+    ] {
+        project
+            .supercov(&[
+                "runs", "pack", selector, "--for", "merge", "--output", output,
+            ])
+            .exits(2);
+    }
+    for fault in [
+        "fs.read_dir#run-store.discover-runs",
+        "fs.canonicalize#run-pack.source",
+        "fs.read_dir entry#run-pack.entries",
+        "fs.file_type#run-pack.kind",
+    ] {
+        let reply = project
+            .supercov_with(
+                &[
+                    "runs",
+                    "pack",
+                    "latest",
+                    "--for",
+                    "merge",
+                    "--output",
+                    "broken.tgz",
+                ],
+                &[("SUPERCOV_TEST_FAULT", fault)],
+            )
+            .exits(2);
+        assert!(reply.contains("fault"), "{reply}");
+        assert!(!project.root.join("broken.tgz").exists());
+    }
+    // A dangling destination link passes the existence check, but publishing
+    // must still refuse to replace it or create its missing target.
+    let taken = project.root.join("taken.tgz");
+    std::os::unix::fs::symlink("missing.tgz", &taken).unwrap();
+    assert!(
+        project
+            .supercov(&[
+                "runs",
+                "pack",
+                "latest",
+                "--for",
+                "query",
+                "--output",
+                "taken.tgz"
+            ])
+            .exits(2)
+            .contains("taken.tgz")
+    );
+    assert_eq!(
+        std::fs::read_link(taken).unwrap(),
+        std::path::Path::new("missing.tgz")
+    );
+    assert!(!project.root.join("missing.tgz").exists());
+    let original = ask();
+    let store = project.root.join(".supercov/runs").join(&run);
+    let part = store.join("parts/run_abcd");
+    std::fs::create_dir_all(&part).unwrap();
+    let link = part.join("link");
+    std::os::unix::fs::symlink(&store, &link).unwrap();
+    assert!(
+        project
+            .supercov(&[
+                "runs",
+                "pack",
+                "latest",
+                "--for",
+                "merge",
+                "--output",
+                "broken.tgz"
+            ])
+            .exits(2)
+            .contains("unsupported run entry")
+    );
+    std::fs::remove_file(link).unwrap();
+    std::fs::write(part.join("evidence.raw.gz"), b"part data").unwrap();
+    for mode in ["merge", "query"] {
+        let filename = format!("{mode}.tgz");
+        let args = ["runs", "pack", &run, "--for", mode, "--output", &filename];
+        project.supercov(&args).succeeds();
+        assert!(project.supercov(&args).exits(2).contains("already exists"));
+        let backup = project.root.join("unpacked-input");
+        std::fs::rename(&store, &backup).unwrap();
+        let file = std::fs::File::open(project.root.join(filename)).unwrap();
+        tar::Archive::new(flate2::read::GzDecoder::new(file))
+            .unpack(&project.root)
+            .unwrap();
+        assert_eq!(store.join("query-index.v1.bin").exists(), mode == "query");
+        assert_eq!(
+            std::fs::read(part.join("evidence.raw.gz")).unwrap(),
+            b"part data"
+        );
+        assert_eq!(ask(), original);
+        std::fs::remove_dir_all(&backup).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_plan_reports_only_the_shards_still_needed() {
+    let project = vitest_mutants_project("strong-shared-plan");
+    let source = project.read("src/cart.js");
+    project.write("src/cart.js", "");
+    project.commit("empty cart");
+    let base = project.git(&["rev-parse", "HEAD"]);
+    let base = base.trim();
+    project.write("src/cart.js", &source);
+    project.commit("add cart");
+    project
+        .supercov_with(
+            &["--", "npx", "vitest", "run"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let run = project.latest();
+    let plan = project
+        .supercov(&[
+            "runs",
+            &run,
+            "mutants",
+            "test",
+            "--plan",
+            "--plan-shards",
+            "2",
+            "--json",
+        ])
+        .json();
+    project.write("shards.json", &plan.to_string());
+    let invalid = |args: &[&str]| {
+        let mut words = vec!["runs", &run, "mutants", "test"];
+        words.extend_from_slice(args);
+        project.supercov(&words).exits(2)
+    };
+    for args in [
+        vec!["--plan-shards", "0"],
+        vec!["--plan-shards", "2"],
+        vec!["--plan-shards", "2", "--plan"],
+        vec!["--plan-shards", "2", "--plan", "--json", "--shard", "1/2"],
+        vec![
+            "--plan-shards",
+            "2",
+            "--plan",
+            "--json",
+            "--shard-plan",
+            "shards.json",
+        ],
+        vec!["--cost-history", "unused"],
+        vec!["--shard-plan"],
+        vec!["--shard-plan", "shards.json"],
+        vec!["--shard-plan", "shards.json", "--plan"],
+    ] {
+        assert!(invalid(&args).contains("--"));
+    }
+    for (name, value) in [
+        ("missing-count", serde_json::json!({})),
+        (
+            "zero-count",
+            serde_json::json!({"shardPlan":{"count":0,"mutantSet":"x","owners":{}}}),
+        ),
+        (
+            "bad-owner",
+            serde_json::json!({"shardPlan":{"count":2,"mutantSet":"x","owners":{"a":3}}}),
+        ),
+    ] {
+        project.write(name, &value.to_string());
+        assert!(!invalid(&["--shard-plan", name, "--plan", "--json"]).is_empty());
+    }
+    assert!(invalid(&["--shard-plan", "absent.json", "--plan", "--json"]).contains("absent.json"));
+    assert!(invalid(&["--shard-plan", "shards.json", "--shard", "1/3"]).contains("mismatched"));
+    let mut stale = plan.clone();
+    stale["shardPlan"]["mutantSet"] = serde_json::json!("another set");
+    project.write("stale.json", &stale.to_string());
+    assert!(
+        invalid(&["--shard-plan", "stale.json", "--plan", "--json"])
+            .contains("different mutant set")
+    );
+    let mut stale = plan.clone();
+    let owners = stale["shardPlan"]["owners"].as_object_mut().unwrap();
+    let key = owners.keys().next().unwrap().clone();
+    let entry = owners.remove(&key).unwrap();
+    project.write("stale.json", &stale.to_string());
+    assert!(
+        invalid(&["--shard-plan", "stale.json", "--plan", "--json"])
+            .contains("different mutant set")
+    );
+    stale["shardPlan"]["owners"]["foreign"] = entry;
+    project.write("stale.json", &stale.to_string());
+    assert!(
+        invalid(&["--shard-plan", "stale.json", "--plan", "--json"])
+            .contains("different mutant set")
+    );
+    let representative = plan["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row.get("decided").is_none())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    project.write(
+        "empty.json",
+        &serde_json::json!({
+            "schemaVersion": 1, "run": run, "mutantSet": plan["mutantSet"], "mutants": {}
+        })
+        .to_string(),
+    );
+    let estimate = |base: &str| {
+        project
+            .supercov(&[
+                "runs",
+                &run,
+                "mutants",
+                "test",
+                "--plan",
+                "--json",
+                "--plan-shards",
+                "2",
+                "--cost-history",
+                "empty.json",
+                "--diff",
+                base,
+            ])
+            .json()
+    };
+    assert_eq!(estimate(base)["shardPlan"], plan["shardPlan"]);
+    assert_eq!(
+        estimate("HEAD")["shardPlan"]["owners"],
+        serde_json::json!({})
+    );
+    let history = serde_json::json!({
+        "schemaVersion": 1, "run": run, "mutantSet": plan["mutantSet"],
+        "mutants": {
+            (representative): {"status":"killed","durationMs":100000},
+            "from an older checkout":{"status":"killed","durationMs":1}
+        }
+    });
+    project.write("history.json", &history.to_string());
+    let by_history = project
+        .supercov(&[
+            "runs",
+            &run,
+            "mutants",
+            "test",
+            "--plan",
+            "--json",
+            "--plan-shards",
+            "2",
+            "--cost-history",
+            "history.json",
+        ])
+        .json();
+    assert_eq!(by_history["shardPlan"]["owners"][representative], 1);
+    assert_eq!(by_history["mutants"], plan["mutants"]);
+    assert!(
+        invalid(&[
+            "--plan",
+            "--json",
+            "--plan-shards",
+            "2",
+            "--cost-history",
+            "missing.json"
+        ])
+        .contains("missing.json")
+    );
+    let scoped = project
+        .supercov(&[
+            "runs",
+            &run,
+            "mutants",
+            "test",
+            "--plan",
+            "--json",
+            "--shard-plan",
+            "shards.json",
+            "--file",
+            "src/cart.js",
+            "--diff",
+            base,
+            "--timeout-factor",
+            "2",
+            "--",
+            "npx",
+            "vitest",
+            "run",
+        ])
+        .json();
+    let args = scoped["remainingShards"][0]["command"].as_array().unwrap();
+    assert!(
+        args.ends_with(
+            &[
+                "--file",
+                "src/cart.js",
+                "--diff",
+                base,
+                "--timeout-factor",
+                "2",
+                "--",
+                "npx",
+                "vitest",
+                "run"
+            ]
+            .map(serde_json::Value::from)
+        )
+    );
+    let remaining = || {
+        project
+            .supercov(&[
+                "runs",
+                &run,
+                "mutants",
+                "test",
+                "--plan",
+                "--shard-plan",
+                "shards.json",
+                "--json",
+            ])
+            .json()
+    };
+    let before = remaining();
+    assert_eq!(before["remainingShards"].as_array().unwrap().len(), 2);
+    // A duplicate follows its representative only on the owning shard.
+    for (index, shard) in ["1/2", "2/2"].iter().enumerate() {
+        let single = project
+            .supercov(&[
+                "runs",
+                &run,
+                "mutants",
+                "test",
+                "--plan",
+                "--json",
+                "--shard-plan",
+                "shards.json",
+                "--shard",
+                shard,
+            ])
+            .json();
+        assert_eq!(
+            single["remainingShards"],
+            serde_json::json!([before["remainingShards"][index]])
+        );
+    }
+    let finish = |row: &serde_json::Value| {
+        let args = row["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .map(|a| a.as_str().unwrap())
+            .collect::<Vec<_>>();
+        project.supercov(&args).succeeds();
+    };
+    finish(&before["remainingShards"][0]);
+    let partial = remaining();
+    assert_eq!(
+        partial["remainingShards"],
+        serde_json::json!([before["remainingShards"][1]])
+    );
+    finish(&partial["remainingShards"][0]);
+    assert_eq!(remaining()["remainingShards"], serde_json::json!([]));
 }
 
 /// A strong pass split across machines: each shard's run holds its share of

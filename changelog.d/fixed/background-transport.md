@@ -1,0 +1,1 @@
+- `backgroundServerRecords` now counts records received before attribution. Two processes reporting the same hit in the same millisecond no longer change that total.

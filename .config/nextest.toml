@@ -33,6 +33,12 @@ test-group = "fault-sweeps"
 filter = "binary(cli) & test(bun_bootstraps_a_large_project_even_with_a_browser_config_in_a_test_fixture)"
 threads-required = "num-test-threads"
 
+# Each fixture starts a pool of mutation workers sized for this runner.
+# Beside other pools even TAP's unmutated files hit its startup deadline.
+[[profile.default.overrides]]
+filter = "binary(cli) & (test(mutants_test_runs_tap_mutants_one_job_at_a_time) | test(mutants_test_runs_node_test_mocha_jest_and_ava_mutants_one_job_at_a_time))"
+threads-required = "num-test-threads"
+
 # On Windows a CLI test that waits on something that never comes held its
 # slot for the job's whole budget, and the tests behind it never ran: stop it
 # after ten minutes, so it fails by name and the rest still run. The longest

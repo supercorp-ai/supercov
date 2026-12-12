@@ -571,3 +571,38 @@ test("a shell script's words are read only where it is one simple command, and q
     assert.equal(shellQuoted("--test-concurrency=1"), "--test-concurrency=1");
     assert.equal(shellQuoted("it's"), "'it'\\''s'");
 });
+
+test("AVA's own timeout reaches the verdict even before the job deadline", async () => {
+    const root = mkdtempSync(join(tmpdir(), "supercov-ava-limit-"));
+    try {
+        symlinkSync(resolve(import.meta.dirname, "../../node_modules"), join(root, "node_modules"), "junction");
+        writeFileSync(join(root, "package.json"), '{"type":"module"}');
+        mkdirSync(join(root, ".supercov/frontend-evidence"), { recursive: true });
+        writeFileSync(join(root, ".supercov/frontend-evidence/mutants.json"), JSON.stringify({ files: { "src/a.js": [{ id: "hang" }] } }));
+        writeFileSync(join(root, "a.test.js"), `
+            import test from "ava";
+            import { writeFileSync } from "node:fs";
+            import { join } from "node:path";
+            test("a1", async t => {
+                if (process.env.SUPERCOV_ACTIVE_MUTANT !== "-")
+                    await new Promise(() => setInterval(() => {}, 1000));
+                writeFileSync(join(process.env.SUPERCOV_EVIDENCE_DIR, "a.mcdc.jsonl"), JSON.stringify({ testId: "a1", status: "passed", retry: 0 }));
+                t.pass();
+            });
+        `);
+        const resultsPath = join(root, "results.jsonl");
+        await drive({
+            root, resultsPath, workers: 1,
+            command: ["npx", "ava", "--no-worker-threads", "--timeout=5s"],
+            plan: { tests: [test_("a1", "a.test.js", 1, "ava")], mutants: [mutant("hang", ["a1"])] },
+        });
+        const records = readFileSync(resultsPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
+        assert.equal(records.find(record => record.id === "hang")?.status, "timeout", JSON.stringify(records));
+        const summary = records.find(record => record.summary);
+        assert.equal(summary.controls, 1);
+        assert.equal(summary.residentJobs, summary.jobs);
+    }
+    finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});

@@ -1,0 +1,2 @@
+- Mutation workers can share one cost-balanced plan with `--plan-shards` and `--shard-plan`. After a partial merge, the plan lists the pending mutants on each shard and the command to finish them.
+- `supercov runs pack` packages a stored run for a merge worker or a reviewer. Both profiles keep the evidence and saved mutation results.

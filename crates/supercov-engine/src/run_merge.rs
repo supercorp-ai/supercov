@@ -1280,6 +1280,9 @@ pub fn merge_runs(
     // The strong verdicts each run saved, where they read. A run some of
     // whose tests another measured again, after a support file changed,
     // lends none: a kill there may be its old test's.
+    // Several jobs may have run mutants against one byte-identical archive.
+    // Read its test IDs only when a job lends verdicts, once for all its copies.
+    let mut tests_by_archive = BTreeMap::<usize, std::rc::Rc<BTreeSet<String>>>::new();
     let held = named
         .iter()
         .zip(&read_as)
@@ -1300,7 +1303,12 @@ pub fn merge_runs(
         .collect::<Vec<_>>()
         .into_iter()
         .map(|(index, id, document)| {
-            let tests = measured_tests(&archives[index]).into_keys().collect();
+            let tests = tests_by_archive
+                .entry(index)
+                .or_insert_with(|| {
+                    std::rc::Rc::new(measured_tests(&archives[index]).into_keys().collect())
+                })
+                .clone();
             Lender {
                 index,
                 id,
@@ -1781,7 +1789,7 @@ struct Lender {
     index: usize,
     id: String,
     document: StrongVerdicts,
-    tests: BTreeSet<String>,
+    tests: std::rc::Rc<BTreeSet<String>>,
 }
 
 /// Of each run, the first before it whose archive it holds byte for byte,

@@ -201,10 +201,14 @@ jobs:
           ls .supercov/workspaces/*/*/.supercov/rust-build-cache.json
           tar -cf - --exclude='incremental' .supercov/workspaces .supercov/cache/rust-target | zstd -T0 -3 -q -o "$RUNNER_TEMP/workspace.tar.zst"
           du -h "$RUNNER_TEMP/workspace.tar.zst"
+          cd "$RUNNER_TEMP"
+          shasum -a 256 workspace.tar.zst > workspace.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: measured-workspace-${{ matrix.os }}
-          path: ${{ runner.temp }}/workspace.tar.zst
+          path: |
+            ${{ runner.temp }}/workspace.tar.zst
+            ${{ runner.temp }}/workspace.sha256
           compression-level: 0
           retention-days: 1
 
@@ -371,6 +375,8 @@ jobs:
       # slow ones holding the Slow tier while the fast slices waited: a
       # download that crawls is given up and started again, on a new
       # connection, before the last try, which has no limit.
+      # download-artifact can report success on a short read. Check the
+      # producer's checksum before extracting anything into the checkout.
       - id: workspace-first
         uses: actions/download-artifact@v5
         timeout-minutes: 3
@@ -378,27 +384,42 @@ jobs:
         with:
           name: measured-workspace-${{ matrix.os }}
           path: ${{ runner.temp }}/workspace
-      - if: steps.workspace-first.outcome != 'success'
-        run: rm -rf "$RUNNER_TEMP/workspace"
+      - id: verify-first
+        if: steps.workspace-first.outcome == 'success'
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/workspace
+        run: shasum -a 256 -c workspace.sha256
+      - if: steps.verify-first.outcome != 'success'
+        run: rm -f "$RUNNER_TEMP/workspace/workspace.tar.zst" "$RUNNER_TEMP/workspace/workspace.sha256"
       - id: workspace-second
-        if: steps.workspace-first.outcome != 'success'
+        if: steps.verify-first.outcome != 'success'
         uses: actions/download-artifact@v5
         timeout-minutes: 6
         continue-on-error: true
         with:
           name: measured-workspace-${{ matrix.os }}
           path: ${{ runner.temp }}/workspace
-      - if: steps.workspace-first.outcome != 'success' && steps.workspace-second.outcome != 'success'
-        run: rm -rf "$RUNNER_TEMP/workspace"
-      - if: steps.workspace-first.outcome != 'success' && steps.workspace-second.outcome != 'success'
+      - id: verify-second
+        if: steps.workspace-second.outcome == 'success'
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/workspace
+        run: shasum -a 256 -c workspace.sha256
+      - if: steps.verify-first.outcome != 'success' && steps.verify-second.outcome != 'success'
+        run: rm -f "$RUNNER_TEMP/workspace/workspace.tar.zst" "$RUNNER_TEMP/workspace/workspace.sha256"
+      - id: workspace-last
+        if: steps.verify-first.outcome != 'success' && steps.verify-second.outcome != 'success'
         uses: actions/download-artifact@v5
         with:
           name: measured-workspace-${{ matrix.os }}
           path: ${{ runner.temp }}/workspace
+      - if: steps.verify-first.outcome != 'success' && steps.verify-second.outcome != 'success'
+        working-directory: ${{ runner.temp }}/workspace
+        run: shasum -a 256 -c workspace.sha256
       - name: Restore the measured workspace
+        shell: bash
         run: |
           zstd -d -q -c "$RUNNER_TEMP/workspace/workspace.tar.zst" | tar -xf -
-          rm -rf "$RUNNER_TEMP/workspace"
+          rm -f "$RUNNER_TEMP/workspace/workspace.tar.zst" "$RUNNER_TEMP/workspace/workspace.sha256"
       # The plan's selection, and the test seconds every slice deals by: the
       # same file for every slice, or a test could be dealt to none.
       - uses: actions/download-artifact@v5
