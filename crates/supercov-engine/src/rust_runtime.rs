@@ -1391,7 +1391,8 @@ fn main() {
 
 fn main() {
     let mut seen = 0;
-    for value in 0..64 {
+    for value in 0_usize..64 {
+        assert_eq!(seen, value.saturating_sub(3));
         if step(value) { seen += 1; }
     }
     println!("{seen}");
@@ -1429,6 +1430,26 @@ fn main() {
         assert_eq!(output.stdout, b"61\n");
         let files = read_regions(&evidence, &transformed.probes);
         let observations = files.values().next().unwrap();
+
+        // The assertion ran on every iteration. Its first success
+        // precedes the first decision, even after 63 more returns.
+        let mut assertions = observations.iter().enumerate().filter(|(_, entry)| {
+            matches!(entry.observation, RustProbeObservation::Assertion { .. })
+        });
+        let (asserted, assertion) = assertions.next().unwrap();
+        // The loop is also a statement containing the assertion.
+        // Its own success is recorded only once it has finished.
+        let (finished, completion) = assertions.next().unwrap();
+        assert!(assertions.next().is_none());
+        assert_ne!(assertion.observation, completion.observation);
+        let (decided, first) = observations
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| matches!(entry.observation, RustProbeObservation::Decision { .. }))
+            .unwrap();
+        assert!(asserted < decided && decided < finished);
+        assert_eq!(assertion.thread, first.thread);
+        assert_eq!(completion.thread, first.thread);
 
         // `doubled > 4` runs 64 times; its hit is recorded once.
         let mut hits = BTreeMap::<&str, usize>::new();
