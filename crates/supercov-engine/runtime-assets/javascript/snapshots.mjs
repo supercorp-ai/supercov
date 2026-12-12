@@ -128,6 +128,51 @@ export function expandSnapshot(value) {
  * back. Anything else is returned as it is.
  */
 export function eventsOfColumns(snapshot) {
+    if (snapshot?.eventRuns) {
+        const { eventRuns: { data, phases, decisions, logicals }, ...rest } = snapshot;
+        rest.decisions = decisions.map(([id, keys]) => ({ id, vectors: keys.map(key => {
+            const values = [];
+            let digits = Math.floor(key / 2);
+            while (digits > 1) {
+                const digit = digits % 3;
+                values.push(digit === 0 ? null : digit === 2);
+                digits = Math.floor(digits / 3);
+            }
+            if (digits !== 1 || values.length > 30 || !Number.isSafeInteger(key))
+                throw new Error("invalid decision key");
+            return { values, outcome: key % 2 === 1 };
+        }) }));
+        rest.logicals = logicals.map(([id, keys]) => ({ id, vectors: keys.map(key => {
+            if (!Number.isInteger(key) || key < 0 || key > 3)
+                throw new Error("invalid logical outcome");
+            return { right: key >= 2, truthy: key % 2 === 1 };
+        }) }));
+        const vectors = rest.decisions.flatMap(({ id, vectors }) => vectors.map(vector => ({ id, vector })));
+        const events = [];
+        let timestampMs = 0;
+        for (let i = 0; i < data.length;) {
+            const delta = data[i++];
+            timestampMs += delta;
+            const phase = data[i++];
+            const count = data[i++];
+            if (!Number.isSafeInteger(delta) || !Number.isSafeInteger(timestampMs) ||
+                !Number.isSafeInteger(count) || count < 1 || count > data.length - i ||
+                !Number.isSafeInteger(phase) || phase < -1 || phase >= phases.length)
+                throw new Error("invalid event run");
+            for (let n = 0; n < count; n++) {
+                const index = data[i++];
+                const event = index < 0 ? { type: "decision", ...vectors[-1 - index] } : { type: "hit", id: rest.hits[index] };
+                if (!Number.isSafeInteger(index) || event.id === undefined)
+                    throw new Error("invalid event reference");
+                event.timestampMs = timestampMs;
+                if (phase !== -1)
+                    event.phaseId = phases[phase];
+                event.environment = "server";
+                events.push(event);
+            }
+        }
+        return { ...rest, events };
+    }
     const columns = snapshot?.eventColumns;
     if (!columns || typeof columns !== "object")
         return snapshot;
