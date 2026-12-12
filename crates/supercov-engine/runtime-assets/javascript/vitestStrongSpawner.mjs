@@ -58,9 +58,18 @@ const ENVIRONMENT_PACKAGES = { jsdom: "jsdom", "happy-dom": "happy-dom" };
 
 function spawn() {
     const children = new Map();
+    // A budget stop can close the pipe after the connected check but
+    // before a reply reaches Vitest. Stop the workers on that path too.
+    const sent = (error) => {
+        if (!error)
+            return;
+        if (error.code === "EPIPE" || error.code === "ERR_IPC_CHANNEL_CLOSED")
+            return shutdown();
+        throw error;
+    };
     const tell = (record) => {
         if (process.connected)
-            process.send(record);
+            process.send(record, sent);
     };
     // Workers started ahead, by what Vitest forks them with: its worker entry,
     // arguments and options (every worker of a project gets the same).
@@ -239,10 +248,11 @@ function spawn() {
     });
 
     // Vitest's process is gone: so are its workers.
-    process.on("disconnect", () => {
+    function shutdown() {
         stopAhead();
         for (const child of children.values())
             child.kill("SIGKILL");
         process.exit(0);
-    });
+    }
+    process.on("disconnect", shutdown);
 }
