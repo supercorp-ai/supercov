@@ -10,6 +10,7 @@
 
 use crate::fault_fs as fs;
 use crate::fault_process::Launch;
+use crate::interned::{FastMap, FastSet};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -1370,10 +1371,10 @@ struct PendingRecord {
 /// The manifest and the probe layout stay fixed while a batch of tests
 /// is read. Share their lookups, keeping observations local to each attempt.
 pub(crate) struct EvidenceIndex<'a> {
-    points: BTreeSet<&'a str>,
-    asserting: BTreeMap<&'a str, &'a crate::coverage_report::PointMeta>,
-    alternatives: BTreeSet<&'a str>,
-    decisions: BTreeMap<&'a str, &'a crate::coverage_report::DecisionMeta>,
+    points: FastSet<&'a str>,
+    asserting: FastMap<&'a str, &'a crate::coverage_report::PointMeta>,
+    alternatives: FastSet<&'a str>,
+    decisions: FastMap<&'a str, &'a crate::coverage_report::DecisionMeta>,
 }
 
 impl<'a> EvidenceIndex<'a> {
@@ -1424,7 +1425,7 @@ pub(crate) fn snapshot_reader(
 }
 
 /// Every branch alternative of `manifest`, by id.
-fn manifest_alternatives(manifest: &CoverageManifest) -> BTreeSet<&str> {
+fn manifest_alternatives(manifest: &CoverageManifest) -> FastSet<&str> {
     manifest
         .branches
         .iter()
@@ -1438,7 +1439,7 @@ fn manifest_alternatives(manifest: &CoverageManifest) -> BTreeSet<&str> {
 }
 
 /// Every obligation behind a `#[cfg]` the target alone does not settle.
-fn gated_obligations(probes: &crate::rust_instrumenter::RustProbeLayout) -> BTreeSet<&str> {
+fn gated_obligations(probes: &crate::rust_instrumenter::RustProbeLayout) -> FastSet<&str> {
     probes
         .cfgs
         .iter()
@@ -1453,16 +1454,15 @@ fn gated_obligations(probes: &crate::rust_instrumenter::RustProbeLayout) -> BTre
 /// whether `entry` is anything but such a `missed`.
 fn keeps(
     entry: &crate::rust_runtime::RustProbeEntry,
-    known: &BTreeSet<&str>,
-    gated: &BTreeSet<&str>,
+    known: &FastSet<&str>,
+    gated: &FastSet<&str>,
 ) -> bool {
     let crate::rust_runtime::RustProbeObservation::Hit { id } = &entry.observation else {
         return true;
     };
-    known.contains(id.as_str())
-        || !id
-            .strip_suffix(":missed")
-            .is_some_and(|branch| gated.contains(branch))
+    !id.strip_suffix(":missed")
+        .is_some_and(|branch| gated.contains(branch))
+        || known.contains(id.as_str())
 }
 
 /// What the tests recorded of the alternatives `settled` left out of
@@ -1505,7 +1505,9 @@ pub(crate) fn snapshot_regions(
         alternatives,
         decisions,
     } = index;
-    let mut hits = BTreeSet::new();
+    // Hit order in the snapshot is lexical. Events keep observation order,
+    // including observations from other regions of this attempt.
+    let mut hits = Vec::new();
     let mut values = BTreeMap::<String, BTreeSet<String>>::new();
     let mut vectors = BTreeMap::<String, BTreeSet<(Vec<Option<bool>>, bool)>>::new();
     // Records a thread wrote since its last assertion. An assertion witnesses
@@ -1537,7 +1539,7 @@ pub(crate) fn snapshot_regions(
                     if !points.contains(id.as_str()) && !alternatives.contains(id.as_str()) {
                         return Err(RustTestRunnerError::UnknownProbe(id));
                     }
-                    hits.insert(id.clone());
+                    hits.push(id.clone());
                     pending.entry(thread).or_default().push(PendingRecord {
                         event_type: "hit",
                         id,
@@ -1560,7 +1562,7 @@ pub(crate) fn snapshot_regions(
                             actual: values.len(),
                         });
                     }
-                    hits.insert(format!(
+                    hits.push(format!(
                         "{}:outcome:{}",
                         meta.id,
                         if outcome { "true" } else { "false" }
@@ -1614,6 +1616,8 @@ pub(crate) fn snapshot_regions(
             }
         }
     }
+    hits.sort_unstable();
+    hits.dedup();
     let mut decision_snapshots = Vec::new();
     for (id, observed) in vectors {
         decision_snapshots.push(DecisionSnapshot {
@@ -1627,7 +1631,7 @@ pub(crate) fn snapshot_regions(
     Ok(RustEvidence {
         snapshot: RuntimeSnapshot {
             decisions: decision_snapshots,
-            hits: hits.into_iter().collect(),
+            hits,
             events,
             logicals: Vec::new(),
             comparisons: values
@@ -4901,6 +4905,33 @@ mod tests {
         assert_eq!(first.snapshot.events.len(), 1);
         assert_eq!(first.snapshot.events[0].id, "alt");
         assert_eq!(first.phases[0].id, "attempt:assertion:3");
+
+        // A helper process can reach the same sites. Hits are a sorted
+        // set, while each witnessed occurrence keeps its phase and order.
+        let region = || {
+            vec![
+                entry(1, O::Hit { id: "p".into() }),
+                entry(1, O::Hit { id: "alt".into() }),
+                entry(1, O::Assertion { id: "p".into() }),
+            ]
+        };
+        let repeated = snapshot_regions(&index, [region(), region()], "helper").unwrap();
+        assert_eq!(repeated.snapshot.hits, ["alt", "p"]);
+        let witnessed = repeated
+            .snapshot
+            .events
+            .iter()
+            .map(|event| (event.id.as_str(), event.phase_id.as_deref().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            witnessed,
+            [
+                ("p", "helper:assertion:3"),
+                ("alt", "helper:assertion:3"),
+                ("p", "helper:assertion:6"),
+                ("alt", "helper:assertion:6"),
+            ]
+        );
 
         // The second test uses the same lookup tables and thread number,
         // but cannot witness the first test's pending decision.
