@@ -3794,6 +3794,23 @@ fn create_coverage_view_with_model(
         summary.completeness_blocked = Some(true);
     }
 
+    // One kind and one runner often name exactly the same tests. Rebuild
+    // witnesses once per distinct set of attributed ids, never by its size.
+    let mut summaries = BTreeMap::new();
+    let mut summarize = |_: &str, members: &[&TestCoverageResult]| {
+        let selected = members
+            .iter()
+            .filter(|test| coverage_is_its_own(&test.attribution))
+            .map(|test| test.id.clone())
+            .collect::<BTreeSet<_>>();
+        summaries
+            .entry(selected)
+            .or_insert_with_key(|selected| {
+                summary_for_results(&decisions, &points, &branches, &lines, Some(selected))
+                    .expect("summarised whole above")
+            })
+            .clone()
+    };
     Ok(CoverageView {
         generated_at: generated_at.into(),
         variant: coverage_model.variant.clone(),
@@ -3809,12 +3826,8 @@ fn create_coverage_view_with_model(
         limitations: manifest.limitations.clone(),
         transport: None,
         summary,
-        coverage_by_kind: dimension_coverage(
-            "kind", &tests, &decisions, &points, &branches, &lines,
-        ),
-        coverage_by_runner: dimension_coverage(
-            "runner", &tests, &decisions, &points, &branches, &lines,
-        ),
+        coverage_by_kind: dimension_coverage("kind", &tests, &mut summarize),
+        coverage_by_runner: dimension_coverage("runner", &tests, summarize),
         decisions,
         points,
         branches,
@@ -3826,74 +3839,35 @@ fn create_coverage_view_with_model(
     })
 }
 
-/// Each dimension's row: the decisions, points, branches and lines summarised
-/// whole, over the tests of one kind or runner -- what read whole reads in
-/// part.
+/// Each test occurs once in a view. Count all the members of each
+/// group, but only attribute evidence a test owns. For example, a parallel
+/// Go test with no attribution still counts as a test that ran.
 fn dimension_coverage(
     field: &str,
     tests: &[TestCoverageResult],
-    decisions: &[DecisionResult],
-    points: &[PointResult],
-    branches: &[BranchResult],
-    lines: &[LineResult],
+    mut summarize: impl FnMut(&str, &[&TestCoverageResult]) -> CoverageSummary,
 ) -> Vec<DimensionCoverage> {
-    let values = tests
-        .iter()
-        .map(|test| {
-            if field == "kind" {
-                test.provenance.kind.clone()
-            } else {
-                test.provenance.runner.clone()
-            }
-        })
-        .collect::<BTreeSet<_>>();
-    values
+    let mut groups = BTreeMap::<&str, Vec<_>>::new();
+    for test in tests {
+        let value = if field == "kind" {
+            &test.provenance.kind
+        } else {
+            &test.provenance.runner
+        };
+        groups.entry(value).or_default().push(test);
+    }
+    groups
         .into_iter()
-        .map(|value| {
-            let in_dimension = |test: &&TestCoverageResult| {
-                if field == "kind" {
-                    test.provenance.kind == value
-                } else {
-                    test.provenance.runner == value
-                }
-            };
-            // Coverage is summarised over the tests that have coverage of
-            // their own. A Go test that called `t.Parallel()` reached real
-            // code and contributes no hits, because nothing can say which
-            // code -- so counting it here reported a package covered
-            // entirely by parallel tests as covered 0%, which is a wrong
-            // number rather than a missing one.
-            let selected = tests
+        .map(|(value, members)| DimensionCoverage {
+            kind: (field == "kind").then(|| value.to_owned()),
+            runner: (field == "runner").then(|| value.to_owned()),
+            tests: members.iter().filter(|test| test.role == "test").count(),
+            setups: members.iter().filter(|test| test.role == "setup").count(),
+            attributed: members
                 .iter()
-                .filter(in_dimension)
-                .filter(|test| coverage_is_its_own(&test.attribution))
-                .map(|test| test.id.clone())
-                .collect::<BTreeSet<_>>();
-            let counted = tests
-                .iter()
-                .filter(in_dimension)
-                .map(|test| test.id.clone())
-                .collect::<BTreeSet<_>>();
-            DimensionCoverage {
-                kind: (field == "kind").then(|| value.clone()),
-                runner: (field == "runner").then(|| value.clone()),
-                // Counted whether or not anything could be attributed to
-                // them: they ran.
-                tests: tests
-                    .iter()
-                    .filter(|test| counted.contains(&test.id) && test.role == "test")
-                    .count(),
-                setups: tests
-                    .iter()
-                    .filter(|test| counted.contains(&test.id) && test.role == "setup")
-                    .count(),
-                attributed: tests
-                    .iter()
-                    .filter(|test| selected.contains(&test.id) && test.role == "test")
-                    .count(),
-                summary: summary_for_results(decisions, points, branches, lines, Some(&selected))
-                    .expect("summarised whole above"),
-            }
+                .filter(|test| test.role == "test" && coverage_is_its_own(&test.attribution))
+                .count(),
+            summary: summarize(value, &members),
         })
         .collect()
 }
@@ -4183,9 +4157,28 @@ fn view_without(view: &CoverageView, left_out: &BTreeSet<&str>) -> CoverageView 
                 })
             })
             .collect::<Vec<_>>();
-        let dimension =
-            |field| dimension_coverage(field, &tests, &decisions, &points, &branches, &lines);
-        (test_files, dimension("kind"), dimension("runner"))
+        // A silent test can change the counts or remove an entire group.
+        // It cannot contribute a hit or a witness to any remaining row.
+        let dimension = |field, rows: &[DimensionCoverage]| {
+            let previous = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.kind
+                            .as_deref()
+                            .or(row.runner.as_deref())
+                            .expect("dimension name"),
+                        &row.summary,
+                    )
+                })
+                .collect::<FastMap<_, _>>();
+            dimension_coverage(field, &tests, |value, _| previous[value].clone())
+        };
+        (
+            test_files,
+            dimension("kind", &view.coverage_by_kind),
+            dimension("runner", &view.coverage_by_runner),
+        )
     };
     CoverageView {
         generated_at: view.generated_at.clone(),
@@ -7197,6 +7190,59 @@ mod tests {
         assert_eq!(report.filters.passed.test_files.len(), 1);
         assert_eq!(report.view.coverage_by_kind.len(), 2);
         assert_eq!(report.filters.passed.coverage_by_kind.len(), 1);
+
+        // A kind and a runner with one test each are different selections.
+        // Another kind and runner select exactly the same setup and test.
+        let mut mixed = request.clone();
+        let mut setup = raw("install", 0, "passed", &["b"]);
+        setup.role = "setup".into();
+        setup.provenance.kind = "integration".into();
+        setup.provenance.runner = "other".into();
+        let mut same = raw("runs", 0, "passed", &["a"]);
+        same.provenance = setup.provenance.clone();
+        mixed.raw_results[4].provenance.kind = "component".into();
+        mixed.raw_results.extend([setup, same]);
+        let report = analyze_coverage_results(&mixed).unwrap();
+        let passed = &report.filters.passed;
+        assert_eq!(
+            passed,
+            &analyze_coverage_view(&mixed, crate::coverage_index::CoverageViewId::Passed).unwrap()
+        );
+        let kind = |name| {
+            passed
+                .coverage_by_kind
+                .iter()
+                .find(|row| row.kind.as_deref() == Some(name))
+                .unwrap()
+        };
+        let runner = |name| {
+            passed
+                .coverage_by_runner
+                .iter()
+                .find(|row| row.runner.as_deref() == Some(name))
+                .unwrap()
+        };
+        assert_ne!(kind("component").summary, runner("vitest").summary);
+        assert_eq!(kind("integration").summary, runner("other").summary);
+        assert_eq!(
+            (
+                runner("other").tests,
+                runner("other").setups,
+                runner("other").attributed
+            ),
+            (1, 1, 1)
+        );
+        for (row, selected) in [
+            (kind("component"), vec!["second"]),
+            (runner("vitest"), vec!["other runner"]),
+            (runner("other"), vec!["install", "runs"]),
+        ] {
+            let ids = selected.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                row.summary,
+                coverage_summary_for_tests(passed, &ids).unwrap()
+            );
+        }
 
         // A result outside it that recorded something: built.
         let mut observed = request.clone();
