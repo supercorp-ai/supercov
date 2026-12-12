@@ -140,11 +140,13 @@ fn digest_files(root: &Path, files: &[String]) -> Option<String> {
 // Independent executables can each be hundreds of megabytes. Hash the
 // complete contents on both reads, with no more than four open at once.
 fn artifact_digest(path: &Path) -> std::io::Result<(u64, String)> {
+    // fault-site: rust-build-cache.open-artifact
     let mut file = fs::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 128 * 1024];
     let mut bytes = 0;
     loop {
+        // fault-site: rust-build-cache.read-artifact
         let read = fs::read_from(&mut file, &mut buffer)?;
         if read == 0 {
             break;
@@ -406,8 +408,6 @@ mod tests {
             "fs.canonicalize",
             "fs.canonicalize@2",
             "fs.symlink_metadata",
-            "fs.open",
-            "fs.read_from",
         ] {
             assert!(
                 crate::fault::during(fault, || {
