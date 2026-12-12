@@ -499,6 +499,7 @@ struct HarnessArguments {
     exact: bool,
     list: bool,
     passthrough: Vec<String>,
+    test_threads: Option<usize>,
 }
 
 fn parse_harness_arguments(arguments: &[String]) -> HarnessArguments {
@@ -535,10 +536,22 @@ fn parse_harness_arguments(arguments: &[String]) -> HarnessArguments {
         } else if TAKES_VALUE.contains(&argument.as_str()) {
             parsed.passthrough.push(argument.clone());
             if let Some(value) = arguments.get(index + 1) {
+                if argument == "--test-threads" {
+                    parsed.test_threads = value
+                        .parse::<std::num::NonZeroUsize>()
+                        .ok()
+                        .map(usize::from);
+                }
                 parsed.passthrough.push(value.clone());
                 index += 1;
             }
         } else if argument.starts_with('-') {
+            if let Some(value) = argument.strip_prefix("--test-threads=") {
+                parsed.test_threads = value
+                    .parse::<std::num::NonZeroUsize>()
+                    .ok()
+                    .map(usize::from);
+            }
             parsed.passthrough.push(argument.clone());
         } else {
             parsed.filters.push(argument.clone());
@@ -1199,7 +1212,7 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         .cloned()
         .collect::<Vec<_>>();
     let batching = !only_ignored && merged_set.is_empty() && batches_allowed(&harness.passthrough);
-    let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
+    let parallelism = crate::rust_test_runner::libtest_parallelism(harness.test_threads);
     let shared = (batching && selected_standalone.len() == all_names.len())
         .then(|| package_batches(&all_names, &harness.passthrough, parallelism))
         .flatten();
@@ -1235,7 +1248,13 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
     // Each batch runs serially. Start the largest batches first so a long
     // batch is less likely to leave other workers idle at the end. Results
     // are still sorted by test name before they are reported.
-    plans.sort_by_key(|(names, _)| std::cmp::Reverse(names.len()));
+    if parallelism == 1 {
+        // File batches and individual names came from separate lists.
+        // Restore libtest order when a single worker has both kinds.
+        plans.sort_by(|(left, _), (right, _)| left.cmp(right));
+    } else {
+        plans.sort_by_key(|(names, _)| std::cmp::Reverse(names.len()));
+    }
     let outputs = Mutex::new(Vec::<(Vec<String>, Output)>::new());
     let next = AtomicUsize::new(0);
     let workers = parallelism.min(plans.len().max(1));
@@ -2000,6 +2019,11 @@ mod tests {
         assert_eq!(harness.filters, ["classify"]);
         assert_eq!(harness.skips, ["slow"]);
         assert_eq!(harness.passthrough, ["--nocapture", "--test-threads", "2"]);
+        assert_eq!(harness.test_threads, Some(2));
+        assert_eq!(
+            parse_harness_arguments(&["--test-threads=1".into()]).test_threads,
+            Some(1)
+        );
         assert!(harness.selects("src/lib.rs - classify (line 1)"));
         assert!(!harness.selects("src/lib.rs - classify_slow (line 9)"));
         assert!(!harness.selects("src/lib.rs - doubled (line 12)"));

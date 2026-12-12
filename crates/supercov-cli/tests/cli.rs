@@ -13063,6 +13063,88 @@ fn a_changed_helper_reaches_the_tests_that_load_it_and_an_unplaced_one_reaches_a
 /// configuration to the fingerprint; `tests affected` reads such a file as a
 /// helper, and only Cargo's own configuration as a change to every test.
 #[test]
+fn rust_serial_doctests_observe_the_same_worker_limit() {
+    // The pair of tests in b.rs is batched when the environment alone
+    // selects one worker. The single test in a.rs still runs first.
+    for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads", "1"][..])] {
+        let project = Project::empty("rust-serial-docs");
+        small_crate(&project);
+        project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+        project.write(
+            "src/a.rs",
+            r#"/// ```
+/// std::fs::write("serial-step", w::a::first().to_string()).unwrap();
+/// ```
+pub fn first() -> u32 {
+    42
+}
+"#,
+        );
+        project.write(
+            "src/b.rs",
+            r#"/// ```
+/// assert_eq!(std::fs::read_to_string("serial-step").unwrap(), "42");
+/// ```
+/// ```
+/// assert_eq!(w::b::second(), 7);
+/// ```
+pub fn second() -> u32 {
+    7
+}
+"#,
+        );
+        project.git(&["init", "-q"]);
+        let mut args = vec!["--", "cargo", "test", "--doc"];
+        args.extend_from_slice(extra);
+        let ran = project.supercov_with(&args, &[("RUST_TEST_THREADS", setting)]);
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        assert!(
+            ran.stderr().contains("Rust coverage: 3 test(s)"),
+            "{}",
+            ran.stderr()
+        );
+    }
+}
+
+#[test]
+fn rust_serial_tests_finish_in_order_and_keep_distinct_evidence() {
+    for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads=1"][..])] {
+        let project = Project::empty("rust-serial");
+        small_crate(&project);
+        project.write(
+            "src/lib.rs",
+            r#"pub fn first() -> u32 {
+    42
+}
+
+#[test]
+fn a_write() {
+    std::fs::write("serial-step", first().to_string()).unwrap();
+}
+
+#[test]
+fn b_read() {
+    assert_eq!(std::fs::read_to_string("serial-step").unwrap(), "42");
+}
+"#,
+        );
+        project.git(&["init", "-q"]);
+        let mut args = vec!["--", "cargo", "test", "--lib"];
+        args.extend_from_slice(extra);
+        project
+            .supercov_with(&args, &[("RUST_TEST_THREADS", setting)])
+            .succeeds();
+        let line = project
+            .supercov(&["runs", "latest", "line", "src/lib.rs:2"])
+            .succeeds();
+        assert!(
+            line.contains("a_write") && !line.contains("b_read"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn a_rust_run_reads_a_data_file_as_a_helper_and_cargo_configuration_as_every_test() {
     let project = Project::empty("rust-helpers");
     small_crate(&project);
