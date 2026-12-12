@@ -141,12 +141,9 @@ if (!quick) files.forEach((file, index) => {
 });
 if (!quick) for (const location of [...decisionLines].sort()) answers.decision[location] = query(['decision', location, '--limit', '0']);
 // Every test the run holds, by id.
-const tests = new Set();
-for (const answer of Object.values(answers.line))
-  for (const test of (answer.data ?? answer).tests ?? []) tests.add(test.id);
-for (const execution of JSON.parse(readFileSync(join(runDir, 'test-executions.json'), 'utf8')).executions ?? [])
-  if (execution.testId) tests.add(execution.testId);
-answers.test = {};
+const plan = query(['mutants','test','--plan']);
+const tests = new Set(plan.tests.map(test=>test.id));
+console.log('read all planned tests', tests.size);
 // A large suite's tests are each in the evidence and in its lines' answers:
 // asked one by one only where there are a few hundred.
 if (!quick || tests.size <= 300)
