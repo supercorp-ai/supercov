@@ -17634,6 +17634,40 @@ fn a_per_name_doctest_pass_must_run_its_doctest_alone_and_once() {
     assert!(output.contains("could not launch"), "{output}");
 }
 
+#[test]
+fn doctests_of_one_large_file_keep_each_tests_own_lines() {
+    let project = Project::empty("large-doctest-file");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    );
+    let source = (0..20).map(|n| format!(
+        "/// ```\n/// assert_eq!(w::f{n}(), {n});\n/// ```\npub fn f{n}() -> u32 {{\n    {n}\n}}\n\n"
+    )).collect::<String>();
+    project.write("src/lib.rs", &source);
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov(&["--", "cargo", "test", "--doc", "-q"]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 20 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+    for n in 0..20 {
+        let query = format!("src/lib.rs:{}", 7 * n + 5);
+        let line = project
+            .supercov(&["runs", "latest", "line", &query])
+            .succeeds();
+        assert!(
+            line.contains(&format!("src/lib.rs - f{n} (line {})", 7 * n + 1)),
+            "{line}"
+        );
+        assert!(line.contains("(1 covering test)"), "{line}");
+    }
+}
+
 /// The doctests of one file run in one rustdoc, one after another, each
 /// named by the line its harness printed as it started it: every doctest
 /// is a test of its own, with its own evidence, as when each ran alone. A
