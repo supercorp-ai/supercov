@@ -2174,3 +2174,42 @@ test("a forked worker publishes scoped evidence before sending its reply", () =>
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("numbered vectors keep event order when a later snapshot extends an earlier decision", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+  const file = runtime.registerProbeV2({ key: "order", points: 1, decisionWidths: [2, 30, 31] });
+  for (const testId of ["one", "two"]) {
+    runtime.resetCoverage(testId);
+    file.end(0, 2, true);
+    file.hit(0);
+    file.end(1, 3 ** 30 - 1, true);
+    const frame = runtime.mcdcBegin("other", 2);
+    runtime.mcdcCondition(frame, 0, false);
+    runtime.mcdcEnd(frame, false);
+    const first = runtime.coverageSnapshotColumns(true);
+    assert.ok(first.eventRuns);
+    const decoded = runtime.coverageSnapshot();
+    assert.deepEqual(eventsOfColumns(first), decoded);
+    assert.equal(decoded.events[2].vector.values.length, 30);
+    assert.ok(decoded.events[2].vector.values.every(Boolean));
+    for (const phaseId of ["p", "q", "p"]) {
+      runtime.withCoverageCarrier({ scope, phaseId }, () => {
+        file.end(0, 5, false);
+        file.end(0, 9, true);
+        file.end(1, 3 ** 30 - 1, true);
+      });
+    }
+    const second = runtime.coverageSnapshotColumns(true);
+    assert.ok(second.eventRuns);
+    assert.deepEqual(eventsOfColumns(second), runtime.coverageSnapshot());
+    assert.equal(runtime.coverageSnapshot().events.length, 8);
+    assert.deepEqual(eventsOfColumns(first), decoded);
+    file.end(2, 1, false);
+    const wider = runtime.coverageSnapshotColumns(true);
+    assert.ok(wider.eventColumns);
+    assert.deepEqual(eventsOfColumns(wider), runtime.coverageSnapshot());
+  }
+});

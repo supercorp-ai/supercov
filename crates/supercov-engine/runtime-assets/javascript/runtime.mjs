@@ -261,7 +261,7 @@ function eventObjects(log, hits) {
     const phaseId = log.phaseId[position];
     const raw = log.id[position];
     const id = typeof raw === "number" ? hits[raw] : raw;
-    events[position] = log.type[position] === "hit" ? hitEvent(id, log.timestampMs[position], phaseId, log.environment[position]) : decisionEvent(id, log.vector[position], log.timestampMs[position], phaseId, log.environment[position]);
+    events[position] = log.type[position] === "hit" ? hitEvent(id, log.timestampMs[position], phaseId, log.environment[position]) : decisionEvent(id, materializeVector(log.vector[position]), log.timestampMs[position], phaseId, log.environment[position]);
   }
   return events;
 }
@@ -551,7 +551,7 @@ runtimeGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__ = (browserTestId, browserPhase
 function decisionSnapshot() {
   return [...state.decisions.values()].map((decision) => ({
     id: decision.id,
-    vectors: [...decision.vectors.values()]
+    vectors: Array.from(decision.vectors.values(), materializeVector)
   }));
 }
 function logicalSnapshot() {
@@ -581,7 +581,8 @@ function coverageSnapshot() {
 // the same millisecond and phase too. Write those once per run, retaining
 // the order and every individual hit and decision, including clock jumps.
 function snapshotEventRuns(log) {
-  const vectors = new Map();
+  let reference = -1;
+  let vectors;
   const decisions = [];
   for (const decision of state.decisions.values()) {
     const keys = [];
@@ -590,7 +591,15 @@ function snapshotEventRuns(log) {
       if (typeof key !== "number")
         return;
       keys.push(key);
-      builtinMapSet.call(vectors, vector, -1 - vectors.size);
+      // Each packed observation belongs to just one decision. Renumber
+      // on every snapshot since an earlier decision may have gained a vector.
+      if (vector.values === void 0)
+        vector.reference = reference--;
+      else {
+        if (vectors === void 0)
+          vectors = new Map();
+        builtinMapSet.call(vectors, vector, reference--);
+      }
     }
     decisions.push([decision.id, keys]);
   }
@@ -627,7 +636,11 @@ function snapshotEventRuns(log) {
       timestamp = time;
       phase = current;
     }
-    const id = log.type[position] === "hit" ? log.id[position] : builtinMapGet.call(vectors, log.vector[position]);
+    let id = log.id[position];
+    if (log.type[position] !== "hit") {
+      const vector = log.vector[position];
+      id = vector.values === void 0 ? vector.reference : vectors && builtinMapGet.call(vectors, vector);
+    }
     if (typeof id !== "number")
       return;
     data[count] += 1;
@@ -675,7 +688,7 @@ function coverageSnapshotColumns(groupEvents = false) {
     columns.t.push(log.timestampMs[position] - previous);
     previous = log.timestampMs[position];
     if (log.type[position] !== "hit")
-      columns.vector[position] = log.vector[position];
+      columns.vector[position] = materializeVector(log.vector[position]);
   }
   return {
     decisions,
@@ -2884,6 +2897,13 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
       builtinMapSet.call(state.decisions, id, decision);
     }
     const width = file.decisionWidths[decisionIndex];
+    if (state.runtimeSnapshots && !isBrowser && Number.isInteger(width) && width >= 0 && width <= 30) {
+      // The leading ternary digit makes the width part of the key.
+      // An encoding that does not fit the width is not a vector.
+      if (vectorIndex < vectorOffsets[width])
+        snapshotDecision(decision, vectorOffsets[width] + vectorIndex, width, encoded, outcome);
+      return value;
+    }
     const vector = decodeProbeV2Vector(width, encoded, outcome);
     if (vector)
       recordDecision(decision, vector, width <= 30 ? vectorOffsets[width] + vectorIndex : void 0);
@@ -3986,6 +4006,40 @@ function mcdcEnd(frame, value) {
     recordDecision(decision, { values: frame.values, outcome: Boolean(value) });
   return value;
 }
+// Grouped evidence uses the exact key throughout. Decode the values only
+// when a caller requests the ordinary snapshot or a wider decision needs
+// full columns. The decision and its events still share one vector.
+function materializeVector(vector) {
+  if (vector.values !== void 0)
+    return vector;
+  if (vector.decoded === void 0)
+    vector.decoded = decodeProbeV2Vector(vector.width, vector.encoded, vector.outcome);
+  return vector.decoded;
+}
+function snapshotDecision(decision, key, width, encoded, outcome) {
+  let vector = builtinMapGet.call(decision.vectors, key);
+  if (vector === void 0) {
+    vector = { __proto__: null, width, encoded, outcome, decoded: void 0, phase: void 0, reference: 0 };
+    builtinMapSet.call(decision.vectors, key, vector);
+  }
+  snapshotDecisionEvent(decision, vector);
+}
+function snapshotDecisionEvent(decision, vector) {
+  const timestampMs = Date.now();
+  const phaseId = currentPhaseId();
+  if (vector.values === void 0) {
+    const phase = phaseId || "unscoped";
+    if (vector.phase === phase)
+      return;
+    if (vector.phase === void 0) {
+      vector.phase = phase;
+      appendEvent(state.eventLog, "decision", decision.id, vector, timestampMs, phaseId, "server");
+      workerEvidenceChanged();
+      return;
+    }
+  }
+  recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server", vector);
+}
 function recordDecision(decision, vector, encoded) {
   const snapshot = !isBrowser && state.runtimeSnapshots;
   const key = isBrowser ? vectorKey(vector) : encoded === void 0 ? snapshotVectorKey(vector) : encoded;
@@ -3994,13 +4048,13 @@ function recordDecision(decision, vector, encoded) {
     vector = known;
   else
     builtinMapSet.call(decision.vectors, key, vector);
+  if (snapshot)
+    return snapshotDecisionEvent(decision, vector);
   const timestampMs = Date.now();
   const phaseId = currentPhaseId();
   if (isBrowser) {
     if (recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "browser", key))
       persistBrowser();
-  } else if (snapshot) {
-    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server", vector);
   } else {
     appendServerDecision(phaseId ? { type: "decision", id: decision.id, vector, timestampMs, phaseId } : { type: "decision", id: decision.id, vector, timestampMs });
   }
