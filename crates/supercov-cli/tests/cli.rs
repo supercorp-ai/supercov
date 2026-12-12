@@ -17822,12 +17822,16 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
             "rust-owned-doctests.run-batched.launch",
         ),
         (
-            format!("{stand_in}wait#rust-owned-doctests.run-batched.reap"),
-            "rust-owned-doctests.run-batched.reap",
+            format!("{stand_in}fs.open_with#rust-owned-doctests.run-batched.open"),
+            "rust-owned-doctests.run-batched.open",
         ),
         (
-            "__doctest-runner/fs.write#rust-owned-doctests.asked-name.write".to_owned(),
-            "rust-owned-doctests.asked-name.write",
+            format!("{stand_in}fs.read#rust-owned-doctests.run-batched.read"),
+            "rust-owned-doctests.run-batched.read",
+        ),
+        (
+            "__doctest-runner/fs.read#rust-owned-doctests.batch-name.read".to_owned(),
+            "rust-owned-doctests.batch-name.read",
         ),
     ] {
         let project = crate_with_doctests("doctest-batch-steps");
@@ -17859,6 +17863,10 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
                 project.root.join(binary).to_str().unwrap(),
             ],
             &[
+                (
+                    "SUPERCOV_DOCTEST_BATCH_OUTPUT",
+                    directory.join("harness.out").to_str().unwrap(),
+                ),
                 ("FAKE_RUSTDOC_DIR", directory.to_str().unwrap()),
                 // Neither makes this the wrapper or a merged harness's
                 // child: the runtool is named by its argument, and a child
@@ -17874,6 +17882,20 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
             .unwrap_or_default();
         (ran, record)
     };
+    // A finished case is never credited with a later binary's evidence.
+    let (ran, record) = runtool(
+        "no-active",
+        "batched",
+        "bin/doctest",
+        &[("harness.out", "test src/lib.rs - a (line 1) ... ok\n")],
+        "",
+    );
+    let output = ran.exits(101);
+    assert!(
+        output.contains("did not name the active doctest"),
+        "{output}"
+    );
+    assert!(record.is_null());
     // A binary listing nothing leaves no listing behind.
     let (ran, record) = runtool("empty-list", "list", "bin/doctest", &[], "");
     ran.succeeds();
