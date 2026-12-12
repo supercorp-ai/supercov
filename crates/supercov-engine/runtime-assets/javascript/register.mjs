@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { installLaunchSupervisor, wrapImportedCapability } from "./launchSupervisor.mjs";
 import { __supercovBindCapabilityWrapper } from "./capability.mjs";
 import { adaptRunnerEntry, noteSkippedCoverageThresholds } from "./runnerEntry.mjs";
-import { writeFileWhole, writePlaywrightCacheWhole } from "./atomic.mjs";
+import { installCompileCache, writeFileWhole, writePlaywrightCacheWhole } from "./atomic.mjs";
 // Supercov runs Node with --enable-source-maps so a stack through an
 // instrumented copy names the project's file. The flag also reads the maps
 // every package ships, which a plain run never does: a third of the CPU a
@@ -393,6 +393,12 @@ syncBuiltinESMExports();
 // without editing package scripts, Vitest configs, setup files, or test imports.
 const generatedPlaywrightConfig = process.env.SUPERCOV_GENERATED_PLAYWRIGHT_CONFIG;
 const entrypoint = process.argv[1]?.replaceAll("\\", "/") ?? "";
+// Install before Vitest evaluates any setup files. Its own setup hook
+// will save their compiled code along with the test file's modules.
+if (process.env.SUPERCOV_INSIDE_VITEST === "1" && !process.env.SUPERCOV_STRONG &&
+    /\/(?:vitest\/dist\/workers\/(?:vmF|f)orks|tinypool\/dist\/entry\/process)\.js$/.test(entrypoint))
+    installCompileCache(process.env.SUPERCOV_COMPILE_CACHE);
+
 // Node's own test coverage filters files by `--test-coverage-include` and
 // `--test-coverage-exclude` globs relative to the working directory, and the
 // instrumented copy's source map names the project's file, outside the

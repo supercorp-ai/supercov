@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import Module, { createRequire } from "node:module";
 import { relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
@@ -98,6 +98,20 @@ export default class SupercovVitestReporter {
     }
     onInit(vitest) {
         this.configureProjects?.(vitest.projects);
+        // The first workers start while the runner is still alive. Publish
+        // the code it already compiled for them, leaving user caches alone.
+        const directory = process.env.SUPERCOV_COMPILE_CACHE;
+        if (directory && process.env.NODE_COMPILE_CACHE === undefined && typeof Module.flushCompileCache === "function") {
+            try {
+                const cache = Module.getCompileCacheDir?.();
+                const ours = resolve(directory, "node");
+                if (cache === ours || cache?.startsWith(ours + sep))
+                    Module.flushCompileCache();
+            }
+            catch {
+                // A worker can always compile from source.
+            }
+        }
         istanbulThroughCopies(vitest);
         v8ThroughCopies(vitest);
         // Failures print the project's paths and code: see register.mjs.

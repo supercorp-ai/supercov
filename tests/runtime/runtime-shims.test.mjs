@@ -2174,3 +2174,38 @@ test("a forked worker publishes scoped evidence before sending its reply", () =>
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("the first Vitest workers see the runner's compiled code and cache setup modules", () => {
+  const register = new URL("../../runtime/javascript/register.mjs", import.meta.url).href;
+  const reporter = new URL("../../runtime/javascript/vitestReporter.mjs", import.meta.url).href;
+  const dir = mkdtempSync(resolve(tmpdir(), "supercov-first-workers-"));
+  const env = { ...process.env, SUPERCOV_COMPILE_CACHE: dir, NODE_COMPILE_CACHE: undefined, SUPERCOV_STRONG: undefined, SUPERCOV_INSIDE_VITEST: "1" };
+  const script = `
+    const vm = require("node:vm");
+    const Module = require("node:module");
+    let flushed = 0;
+    Module.flushCompileCache = () => { flushed++; };
+    Module.getCompileCacheDir = () => require("node:path").resolve(process.env.SUPERCOV_COMPILE_CACHE, "node", "v24");
+    const state = vm.runInThisContext[Symbol.for("supercov.compileCache")];
+    const value = vm.runInThisContext("var __supercovSetup = 6; __supercovSetup * 7");
+    import(${JSON.stringify(reporter)}).then(({ default: Reporter }) => {
+      const reporter = new Reporter();
+      reporter.onInit({});
+      Module.getCompileCacheDir = () => process.env.SUPERCOV_COMPILE_CACHE + "/node-other";
+      reporter.onInit({});
+      console.log(JSON.stringify([value, state?.unsaved.length, flushed]));
+    });
+  `;
+  try {
+    for (const [file, compiled] of [["vitest/dist/workers/forks.js", 1], ["tinypool/dist/entry/process.js", 1], ["ordinary.js", null]]) {
+      const entry = resolve(dir, file);
+      mkdirSync(resolve(entry, ".."), { recursive: true });
+      writeFileSync(entry, script);
+      const child = spawnSync(process.execPath, ["--import", register, entry], { env, encoding: "utf8", timeout: 15000 });
+      assert.equal(child.status, 0, child.stderr);
+      assert.deepEqual(JSON.parse(child.stdout.trim().split("\n").at(-1)), [42, compiled, 1]);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
