@@ -28,10 +28,11 @@
 //! non-ignored, non-`no_run` case spawns a child, so nothing is inferred.
 //!
 //! Earlier editions, and cases rustdoc cannot merge, compile to one binary per
-//! doctest, and rustdoc names none of them for the runtool. Those cases run
-//! one rustdoc invocation each, filtered to that name with `--exact`, with the
-//! name in the runtool's environment; a list pass first learns the names. It
-//! costs one crate scan per doctest and nothing is guessed.
+//! doctest, and rustdoc names none of them for the runtool. A list pass
+//! learns the names. Each serial batch identifies the active test by
+//! libtest's output. Large full listings can share the work across
+//! workers, with the selection checked before and after each run. A
+//! standalone case outside a batch gets its name in the environment.
 //!
 //! Every case ends up with the name rustdoc gives it -- `src/lib.rs - classify
 //! (line 1)` -- its status as rustdoc's harness reported it, and the evidence
@@ -655,6 +656,74 @@ fn file_batches(
     (batches, singles)
 }
 
+type DoctestPlan = (Vec<String>, Vec<String>);
+
+/// A rustdoc invocation reads the crate, even for one test. For a large
+/// unfiltered run, spread the listing across workers by the last digit of
+/// the line number. Each worker needs at most nine skips. Skips match
+/// anywhere in a name, so verify their actual selections before launch.
+fn package_batches(
+    names: &[String],
+    passthrough: &[String],
+    workers: usize,
+) -> Option<Vec<DoctestPlan>> {
+    let parts = workers.min(names.len() / 8).min(10);
+    if parts < 2 {
+        return None;
+    }
+    let mut digits = (0..10)
+        .map(|digit| {
+            let skip = format!("{digit})");
+            let count = names.iter().filter(|name| name.contains(&skip)).count();
+            (skip, count)
+        })
+        .collect::<Vec<_>>();
+    digits.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let mut sizes = vec![0; parts];
+    let assignments = digits
+        .into_iter()
+        .map(|(skip, count)| {
+            let least = (0..parts)
+                .min_by_key(|&index| sizes[index])
+                .expect("two or more workers");
+            sizes[least] += count;
+            (skip, least)
+        })
+        .collect::<Vec<_>>();
+    // Check precisely the arguments we'll pass to rustdoc, using the
+    // same selection as the user's filters.
+    let plans = (0..parts)
+        .map(|worker| {
+            let mut args = passthrough.to_vec();
+            args.extend(["--test-threads".to_owned(), "1".to_owned()]);
+            args.extend(
+                assignments
+                    .iter()
+                    .filter(|(_, owner)| *owner != worker)
+                    .flat_map(|(skip, _)| ["--skip".to_owned(), skip.clone()]),
+            );
+            let harness = parse_harness_arguments(&args);
+            let selected = names
+                .iter()
+                .filter(|name| harness.selects(name))
+                .cloned()
+                .collect::<Vec<_>>();
+            (selected, args)
+        })
+        .collect::<Vec<_>>();
+    if plans.iter().any(|(group, _)| group.len() < 2) {
+        return None;
+    }
+    let mut expected = names.iter().collect::<Vec<_>>();
+    let mut actual = plans
+        .iter()
+        .flat_map(|(group, _)| group)
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    (expected == actual).then_some(plans)
+}
+
 /// The doctest a pass printed `test NAME ... ` for and no result yet: the
 /// one running, when one runs at a time.
 fn started_doctest(text: &str) -> Option<String> {
@@ -1117,10 +1186,10 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         }
     }
 
-    // Standalone passes, in parallel. The doctests of one file run in one
-    // rustdoc, one after another, its file the filter, each named by the
+    // Standalone passes, in parallel. Each batch runs serially in one
+    // rustdoc, each doctest named by the
     // line libtest prints as it starts it (`run_batched`): the crate is read
-    // once per file rather than once per doctest. Any other doctest has a
+    // once per batch. Any other doctest has a
     // rustdoc of its own, isolated with a substring filter and skips
     // (rustdoc splits harness arguments on whitespace, so the name itself
     // can never be a filter) and named in the runtool's environment.
@@ -1130,15 +1199,24 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         .cloned()
         .collect::<Vec<_>>();
     let batching = !only_ignored && merged_set.is_empty() && batches_allowed(&harness.passthrough);
-    let (batches, singles) = file_batches(&selected_standalone, &all_names, batching);
-    let mut plans = batches
-        .into_iter()
-        .map(|(file, names)| {
-            let mut arguments = harness.passthrough.clone();
-            arguments.extend([file, "--test-threads".to_owned(), "1".to_owned()]);
-            (names, arguments)
-        })
-        .collect::<Vec<_>>();
+    let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
+    let shared = (batching && selected_standalone.len() == all_names.len())
+        .then(|| package_batches(&all_names, &harness.passthrough, parallelism))
+        .flatten();
+    let (mut plans, singles) = if let Some(plans) = shared {
+        (plans, Vec::new())
+    } else {
+        let (batches, singles) = file_batches(&selected_standalone, &all_names, batching);
+        let plans = batches
+            .into_iter()
+            .map(|(file, names)| {
+                let mut arguments = harness.passthrough.clone();
+                arguments.extend([file, "--test-threads".to_owned(), "1".to_owned()]);
+                (names, arguments)
+            })
+            .collect::<Vec<_>>();
+        (plans, singles)
+    };
     for name in &singles {
         let Some((filter, skips)) = isolate(name, &all_names) else {
             return fail_package(
@@ -1154,16 +1232,13 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         }
         plans.push((vec![name.clone()], arguments));
     }
-    // Each batch runs serially. Start the largest files first so a long
+    // Each batch runs serially. Start the largest batches first so a long
     // batch is less likely to leave other workers idle at the end. Results
     // are still sorted by test name before they are reported.
     plans.sort_by_key(|(names, _)| std::cmp::Reverse(names.len()));
     let outputs = Mutex::new(Vec::<(Vec<String>, Output)>::new());
     let next = AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(plans.len().max(1));
+    let workers = parallelism.min(plans.len().max(1));
     let launch_error = Mutex::new(None::<RustTestRunnerError>);
     std::thread::scope(|scope| {
         (0..workers).for_each(|_| {
@@ -1653,6 +1728,36 @@ pub fn rustdoc_wrapper_root(arguments: &[String]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_only_when_the_skips_select_every_name_once() {
+        let names = (1..=16)
+            .map(|line| format!("lib.rs - f (line {line})"))
+            .collect::<Vec<_>>();
+        let plans = package_batches(&names, &[], 2).unwrap();
+        assert_eq!(plans.len(), 2);
+        for (group, args) in plans {
+            assert_eq!(group.len(), 8);
+            let harness = parse_harness_arguments(&args);
+            assert_eq!(
+                group,
+                names
+                    .iter()
+                    .filter(|n| harness.selects(n))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+        }
+        for extra in ["lib.rs - no line", "lib.rs - f1) (line 2)"] {
+            let mut ambiguous = names.clone();
+            ambiguous.push(extra.to_owned());
+            assert!(package_batches(&ambiguous, &[], 2).is_none());
+        }
+        let same_digit = (1..=16)
+            .map(|line| format!("lib.rs - f (line {line}1)"))
+            .collect::<Vec<_>>();
+        assert!(package_batches(&same_digit, &[], 2).is_none());
+    }
 
     /// A file's doctests run in one rustdoc when its name selects exactly
     /// them and it holds more than one; every other doctest runs alone.
