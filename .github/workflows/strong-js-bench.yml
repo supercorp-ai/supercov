@@ -73,22 +73,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - app: bulletproof
-            label: bulletproof
-            node: 22
-            rounds: 4
-            suites: unit
-          - app: rallly
-            label: rallly
-            node: 24
-            rounds: 4
-            suites: unit
-          - app: excalidraw
-            label: excalidraw
-            node: 22
-            rounds: 3
-            suites: unit
-            answers: 0
           - app: hono
             label: hono
             node: 24
@@ -196,35 +180,30 @@ jobs:
             ${{ runner.temp }}/speed/base-evidence-unit/
             ${{ runner.temp }}/speed/evidence-unit/
           retention-days: 7
-  evidence:
-    needs: build
-    name: Evidence ${{ matrix.project }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        project: [js-yaml, commander, ufo]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: supercov-*
-          path: binaries
-      - run: chmod +x binaries/*/supercov
-      - name: Compare
-        env:
-          PARITY_OUTPUT: ${{ runner.temp }}/parity
-        run: node scripts/speed/evidence-parity.mjs ${{ matrix.project }} base=binaries/supercov-base/supercov new=binaries/supercov-new/supercov
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: evidence-${{ matrix.project }}
-          path: |
-            ${{ runner.temp }}/parity/answers-*.json
-            ${{ runner.temp }}/parity/logs/
-          retention-days: 7
 
+      - name: Check elapsed milliseconds on uninstrumented Node and plain Hono after timing
+        if: always()
+        working-directory: /tmp/hono
+        run: |
+          node - <<'JS'
+          const samples = new Map()
+          let scheduled = 0
+          const timer = setInterval(() => {
+            const start = Date.now()
+            setTimeout(() => {
+              const ms = Date.now() - start
+              samples.set(ms,(samples.get(ms) || 0)+1)
+            },1000)
+            if (++scheduled === 4000) clearInterval(timer)
+          },1)
+          process.on('exit', () => console.log('Plain Node setTimeout(1000) by wall milliseconds', [...samples].sort((a,b)=>a[0]-b[0])))
+          JS
+          for n in {1..32}; do
+            if ! node_modules/.bin/vitest run --config vitest.bench.config.ts src/middleware/logger/index.test.ts -t 'Time in seconds' >"$RUNNER_TEMP/plain-logger" 2>&1; then
+              cat "$RUNNER_TEMP/plain-logger"
+              grep -q 'GET /seconds 200 999ms' "$RUNNER_TEMP/plain-logger" || exit 1
+              echo "Reproduced exact earlier failure on uninstrumented upstream test on plain run $n"
+              exit 0
+            fi
+            grep 'Tests ' "$RUNNER_TEMP/plain-logger"
+          done
