@@ -11,11 +11,10 @@ import fs, { closeSync, openSync, readFileSync, realpathSync, unlinkSync } from 
 import path, { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { isMainThread } from "node:worker_threads";
 import { installLaunchSupervisor, wrapImportedCapability } from "./launchSupervisor.mjs";
 import { __supercovBindCapabilityWrapper } from "./capability.mjs";
 import { adaptRunnerEntry, noteSkippedCoverageThresholds } from "./runnerEntry.mjs";
-import { enableNodeCompileCache, writeFileWhole, writePlaywrightCacheWhole } from "./atomic.mjs";
+import { writeFileWhole, writePlaywrightCacheWhole } from "./atomic.mjs";
 // Supercov runs Node with --enable-source-maps so a stack through an
 // instrumented copy names the project's file. The flag also reads the maps
 // every package ships, which a plain run never does: a third of the CPU a
@@ -36,33 +35,6 @@ if (process.execArgv.includes("--check") || process.execArgv.includes("-c")) {
     else
         process.setSourceMapsEnabled?.(false);
 }
-// Before anything else loads: every module after this compiles from the
-// code the run's earlier processes left (atomic.mjs says why). Not in npm's
-// own process (`npm run`, `npx`, `npm exec`), which runs none of the
-// project's code: writing the compiled code of the hundreds of modules npm
-// loads cost each launcher more than the launchers after it saved, about
-// 3 ms per test on each of a measured Next.js suite's three. The commands it
-// launches have this preload, and the cache, of their own.
-// It is started through a link (`bin/npx`), so its script is looked at
-// where the link leads.
-const isNpmItself = (() => {
-    try {
-        return /[\\/]npm[\\/]bin[\\/]np[mx]-cli\.js$/.test(realpathSync(process.argv[1] ?? ""));
-    }
-    catch {
-        return false;
-    }
-})();
-// Nor in a worker thread. Node writes a thread's compiled code as the
-// thread ends, a temporary file and a rename for each module it compiled, and
-// a runner waits for its worker to end: AVA stops a file whose worker sends
-// nothing for 10 s ("Timed out while running tests", "Failed to exit"). On a
-// disk busy with other writes, each rename took 0.2 s, and the two workers
-// of a two-file suite spent most of a minute ending: 20 of 24 runs failed
-// where AVA alone passed. A worker thread compiles as it would without
-// Supercov; a process keeps the cache.
-if (!isNpmItself && isMainThread)
-    enableNodeCompileCache(process.env.SUPERCOV_COMPILE_CACHE);
 installLaunchSupervisor();
 // Playwright's compile cache, written whole (atomic.mjs says why).
 writePlaywrightCacheWhole();

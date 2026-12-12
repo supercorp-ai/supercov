@@ -1,0 +1,1 @@
+- JavaScript test processes reuse compiled Supercov startup code from earlier processes in the same run.
