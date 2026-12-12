@@ -2419,8 +2419,8 @@ fn instrument_let_guards(
                         *atom,
                         *atom,
                         1,
-                        format!("{runtime_path}::condition(("),
-                        format!("), &mut {frame}, {position})"),
+                        format!("{runtime_path}::condition("),
+                        format!(", &mut {frame}, {position})"),
                     );
                 } else if position > 0 {
                     push_direct(
@@ -2592,8 +2592,8 @@ fn instrument_let_chain(
                 *atom,
                 *atom,
                 1,
-                format!("{runtime_path}::condition(("),
-                format!("), &mut {frame}, {index})"),
+                format!("{runtime_path}::condition("),
+                format!(", &mut {frame}, {index})"),
             );
         }
     });
@@ -2687,22 +2687,29 @@ fn instrument_decision(
             range,
             range,
             0,
-            format!("({{ {runtime_path}::single_condition(("),
-            format!("), {}) }})", decision_ordinal(&id)),
+            format!(" {runtime_path}::single_condition("),
+            format!(", {})", decision_ordinal(&id)),
         );
         return true;
     }
+    // A block is already one condition. In a larger expression keep the
+    // grouping so the parser cannot take the block for a whole statement.
+    let (open, close) = if matches!(kind, "if" | "while" | "match-guard") {
+        ("", "")
+    } else {
+        ("(", ")")
+    };
     push_wrapper(
         insertions,
         range,
         range,
         0,
         format!(
-            "({{ let mut {frame_name} = {runtime_path}::DecisionFrame::new({}, {}); {runtime_path}::decision((",
+            "{open}{{ let mut {frame_name} = {runtime_path}::DecisionFrame::new({}, {}); {runtime_path}::decision(",
             decision_ordinal(&id),
             condition_ranges.len()
         ),
-        format!("), &mut {frame_name}) }})"),
+        format!(", &mut {frame_name}) }}{close}"),
     );
     // Each condition's scope is the condition itself, so a wrapper that
     // started earlier and ends where this condition ends -- the left operand
@@ -2717,8 +2724,8 @@ fn instrument_decision(
                 atomic_range,
                 atomic_range,
                 1,
-                format!("{runtime_path}::condition(("),
-                format!("), &mut {frame_name}, {index})"),
+                format!("{runtime_path}::condition("),
+                format!(", &mut {frame_name}, {index})"),
             );
         });
     true
@@ -3226,9 +3233,9 @@ fn numbered_file(
             left.syntax().text_range(),
             binary.syntax().text_range(),
             2,
-            format!("{runtime_path}::logical(("),
+            format!("{runtime_path}::logical("),
             format!(
-                "), {short_circuits_when}, {}, {})",
+                ", {short_circuits_when}, {}, {})",
                 hit_ordinal(&format!("{id}:short-circuit")),
                 hit_ordinal(&format!("{id}:evaluated"))
             ),
@@ -3267,8 +3274,8 @@ fn numbered_file(
             iterable.syntax().text_range(),
             iterable.syntax().text_range(),
             0,
-            format!("{runtime_path}::for_loop(("),
-            format!("), {zero}, {entered})"),
+            format!("{runtime_path}::for_loop("),
+            format!(", {zero}, {entered})"),
         );
     }
 
@@ -3344,9 +3351,9 @@ fn numbered_file(
             operand.syntax().text_range(),
             operand.syntax().text_range(),
             0,
-            format!("{runtime_path}::TryProbe::probe(("),
+            format!("{runtime_path}::TryProbe::probe("),
             format!(
-                "), {}, {})",
+                ", {}, {})",
                 hit_ordinal(&format!("{id}:continued")),
                 hit_ordinal(&format!("{id}:returned"))
             ),
@@ -4654,7 +4661,7 @@ fn classify(value: Option<bool>, fallback: bool) -> bool {
         assert!(
             transformed
                 .code
-                .contains("::condition((inner), &mut __supercov_decision_")
+                .contains("::condition(inner, &mut __supercov_decision_")
         );
         assert!(
             transformed
@@ -4742,20 +4749,20 @@ fn main() {
         assert!(
             transformed
                 .code
-                .contains(", if ({ crate::__supercov_runtime_v1::single_condition(")
+                .contains(", if  crate::__supercov_runtime_v1::single_condition(")
         );
         // `vec![x; n]`: the element takes probes as an array element would.
         assert!(
             transformed
                 .code
-                .contains("vec![if ({ crate::__supercov_runtime_v1::single_condition(")
+                .contains("vec![if  crate::__supercov_runtime_v1::single_condition(")
         );
         // A standalone `matches!` is a decision; one that is already an `if`
         // condition's atom is not doubled.
         assert!(
             transformed
                 .code
-                .contains("let small = ({ crate::__supercov_runtime_v1::single_condition(")
+                .contains("let small =  crate::__supercov_runtime_v1::single_condition(")
         );
         assert_eq!(
             transformed
@@ -5589,7 +5596,7 @@ fn main() {
             };
             assert_eq!(labels, expected, "{iterable}");
             // The adapter is given an ordinal for each outcome it may report.
-            assert!(transformed.code.contains("::for_loop(("), "{iterable}");
+            assert!(transformed.code.contains("::for_loop("), "{iterable}");
         }
     }
 
@@ -5705,11 +5712,11 @@ fn main() {
         let transformed =
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
         for marker in [
-            "::logical((",
-            "::for_loop((",
+            "::logical(",
+            "::for_loop(",
             "::entered(&mut __supercov_loop_",
             "::zero_iterations(__supercov_loop_",
-            "::TryProbe::probe((",
+            "::TryProbe::probe(",
         ] {
             assert!(transformed.code.contains(marker), "{marker} missing");
         }

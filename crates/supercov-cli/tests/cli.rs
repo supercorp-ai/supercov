@@ -17832,6 +17832,51 @@ fn a_per_name_doctest_pass_must_run_its_doctest_alone_and_once() {
 }
 
 #[test]
+fn rustdoc_checks_the_example_but_does_not_diagnose_generated_parentheses() {
+    let project = Project::empty("rustdoc-generated-parens");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"/// ```
+/// assert!(w::between(3));
+/// ```
+///
+/// ```compile_fail
+/// #![deny(unused_parens)]
+/// if (w::between(3)) {}
+/// ```
+pub fn between(n: u32) -> bool {
+    if n > 1 && n < 8 {
+        return true;
+    }
+    false
+}
+"#,
+    );
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov_with(
+        &["--", "cargo", "test", "--doc"],
+        &[("RUSTDOCFLAGS", "-D warnings")],
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 2 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:11"])
+        .succeeds();
+    assert!(line.contains("src/lib.rs - between (line 1)"), "{line}");
+    assert!(!line.contains("line 5)"), "{line}");
+}
+
+#[test]
 fn doctests_of_one_large_file_keep_each_tests_own_lines() {
     let project = Project::empty("large-doctest-file");
     project.write(
