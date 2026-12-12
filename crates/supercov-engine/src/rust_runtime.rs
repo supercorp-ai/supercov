@@ -1299,7 +1299,7 @@ fn main() {
         assert!(
             transformed
                 .code
-                .contains("fn note(size: usize) {crate::__supercov_runtime_v1::hit("),
+                .contains("fn note(size: usize) {crate::__supercov_runtime_v1::hit_pair("),
             "the free function reached from the allocator should still be probed"
         );
         let runtime = region_runtime(&transformed.probes);
@@ -1399,6 +1399,11 @@ fn main() {
 "#;
         let transformed =
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
+        assert!(
+            transformed.code.contains("::hit_pair("),
+            "{}",
+            transformed.code
+        );
         let runtime = region_runtime(&transformed.probes);
         let directory = temporary_directory("dedup");
         let input = directory.join("main.rs");
