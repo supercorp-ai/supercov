@@ -59,7 +59,7 @@ use crate::{
     rust_project::PreparedRustProject,
     rust_test_runner::{
         CargoTestInvocation, RustCargoExecutionSelection, RustTestRunnerError, capped_rustflags,
-        instrumented_stack_environment, io_error, relative_source, rustc_sysroot, snapshot,
+        instrumented_stack_environment, io_error, relative_source, rustc_sysroot, snapshot_reader,
     },
 };
 
@@ -346,6 +346,7 @@ pub(crate) fn run_doctests(
 
     let mut results = Vec::new();
     let mut index = 0_usize;
+    let snapshot = snapshot_reader(project);
     for package in packages {
         for case in package.cases {
             // rustdoc names a case by its path relative to the package; the
@@ -377,7 +378,7 @@ pub(crate) fn run_doctests(
             // identities use `/` everywhere, as the libtest path does.
             let name = case.name.replace('\\', "/");
             let attempt_id = format!("{run_id}:doctest:{index:08}");
-            let recorded = snapshot(&project.manifest, &project.probes, &evidence, &attempt_id)?;
+            let recorded = snapshot(&evidence, &attempt_id)?;
             results.push(RawTestResult {
                 duration_ms: None,
                 span: None,
@@ -1153,6 +1154,10 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         }
         plans.push((vec![name.clone()], arguments));
     }
+    // Each batch runs serially. Start the largest files first so a long
+    // batch is less likely to leave other workers idle at the end. Results
+    // are still sorted by test name before they are reported.
+    plans.sort_by_key(|(names, _)| std::cmp::Reverse(names.len()));
     let outputs = Mutex::new(Vec::<(Vec<String>, Output)>::new());
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism()

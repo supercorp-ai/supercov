@@ -1318,29 +1318,60 @@ struct PendingRecord {
     sequence: i64,
 }
 
-/// `attempt` names what this evidence belongs to, so its phase IDs are
-/// unique across the run: every test runs in a process of its own and numbers
-/// its records from one.
-pub(crate) fn snapshot(
-    manifest: &CoverageManifest,
-    probes: &crate::rust_instrumenter::RustProbeLayout,
-    directory: &Path,
-    attempt: &str,
-) -> Result<RustEvidence, RustTestRunnerError> {
-    // Evidence files are named by the instrumentation that wrote them. A
-    // test may build and run a program instrumented on its own -- a fixture
-    // prepared inside the instrumented workspace -- and that program
-    // inherits the evidence directory; its obligations are not this run's.
-    let known = manifest_alternatives(manifest);
+/// The manifest and the probe layout stay fixed while a batch of tests
+/// is read. Share their lookups, keeping observations local to each attempt.
+pub(crate) struct EvidenceIndex<'a> {
+    points: BTreeSet<&'a str>,
+    asserting: BTreeMap<&'a str, &'a crate::coverage_report::PointMeta>,
+    alternatives: BTreeSet<&'a str>,
+    decisions: BTreeMap<&'a str, &'a crate::coverage_report::DecisionMeta>,
+}
+
+impl<'a> EvidenceIndex<'a> {
+    pub(crate) fn new(manifest: &'a CoverageManifest) -> Self {
+        Self {
+            points: manifest
+                .points
+                .iter()
+                .map(|point| point.id.as_str())
+                .collect(),
+            // An assertion in test code names a site outside the measured points.
+            asserting: manifest
+                .points
+                .iter()
+                .chain(&manifest.assertion_sites)
+                .map(|point| (point.id.as_str(), point))
+                .collect(),
+            alternatives: manifest_alternatives(manifest),
+            decisions: manifest
+                .decisions
+                .iter()
+                .map(|decision| (decision.id.as_str(), decision))
+                .collect(),
+        }
+    }
+}
+
+pub(crate) fn snapshot_reader(
+    project: &PreparedRustProject,
+) -> impl Fn(&Path, &str) -> Result<RustEvidence, RustTestRunnerError> + '_ {
+    let index = EvidenceIndex::new(&project.manifest);
+    let probes = &project.probes;
     let gated = gated_obligations(probes);
-    let regions = read_rust_region_directory(directory, &probes.token, probes)
-        .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?
-        .into_iter()
-        .map(|(_, mut observations)| {
-            observations.retain(|entry| keeps(entry, &known, &gated));
-            observations
-        });
-    snapshot_regions(manifest, regions, attempt)
+    move |directory, attempt| {
+        // Evidence files are named by the instrumentation that wrote them. A
+        // test may build and run a program instrumented on its own -- a fixture
+        // prepared inside the instrumented workspace -- and that program
+        // inherits the evidence directory; its obligations are not this run's.
+        let regions = read_rust_region_directory(directory, &probes.token, probes)
+            .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?
+            .into_iter()
+            .map(|(_, mut observations)| {
+                observations.retain(|entry| keeps(entry, &index.alternatives, &gated));
+                observations
+            });
+        snapshot_regions(&index, regions, attempt)
+    }
 }
 
 /// Every branch alternative of `manifest`, by id.
@@ -1412,40 +1443,19 @@ fn drop_settled_alternatives<'a>(
     }
 }
 
-/// `snapshot` of regions already read: each one's records in the order its
-/// process wrote them. A server's windows arrive this way.
+/// Each region retains its record order. The attempt names its assertion
+/// phases because every process numbers its own records from one.
 pub(crate) fn snapshot_regions(
-    manifest: &CoverageManifest,
+    index: &EvidenceIndex<'_>,
     regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry>>,
     attempt: &str,
 ) -> Result<RustEvidence, RustTestRunnerError> {
-    let points = manifest
-        .points
-        .iter()
-        .map(|point| (point.id.as_str(), point))
-        .collect::<BTreeMap<_, _>>();
-    // An assertion in test code, which is not measured, names a site instead.
-    let asserting = manifest
-        .points
-        .iter()
-        .chain(&manifest.assertion_sites)
-        .map(|point| (point.id.as_str(), point))
-        .collect::<BTreeMap<_, _>>();
-    let alternatives = manifest
-        .branches
-        .iter()
-        .flat_map(|branch| {
-            branch
-                .alternatives
-                .iter()
-                .map(|alternative| alternative.id.as_str())
-        })
-        .collect::<BTreeSet<_>>();
-    let decisions = manifest
-        .decisions
-        .iter()
-        .map(|decision| (decision.id.as_str(), decision))
-        .collect::<BTreeMap<_, _>>();
+    let EvidenceIndex {
+        points,
+        asserting,
+        alternatives,
+        decisions,
+    } = index;
     let mut hits = BTreeSet::new();
     let mut values = BTreeMap::<String, BTreeSet<String>>::new();
     let mut vectors = BTreeMap::<String, BTreeSet<(Vec<Option<bool>>, bool)>>::new();
@@ -1475,7 +1485,7 @@ pub(crate) fn snapshot_regions(
                         .insert(outcome.to_owned());
                 }
                 RustProbeObservation::Hit { id } => {
-                    if !points.contains_key(id.as_str()) && !alternatives.contains(id.as_str()) {
+                    if !points.contains(id.as_str()) && !alternatives.contains(id.as_str()) {
                         return Err(RustTestRunnerError::UnknownProbe(id));
                     }
                     hits.insert(id.clone());
@@ -2746,6 +2756,7 @@ pub fn run_prepared_rust_tests(
         .collect::<Vec<_>>();
     crate::rust_libtest_report::write_reports(diagnostics, &reports)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
+    let snapshot = snapshot_reader(project);
     for outcome in outcomes {
         let ProcessTask {
             artifact_index,
@@ -2769,7 +2780,7 @@ pub fn run_prepared_rust_tests(
         if exit != 0 {
             overall_exit = exit;
         }
-        let evidence = snapshot(&project.manifest, &project.probes, &directory, &attempt_id)?;
+        let evidence = snapshot(&directory, &attempt_id)?;
         results.push(RawTestResult {
             duration_ms: Some(duration_ms),
             span: None,
@@ -4776,7 +4787,8 @@ mod tests {
             thread,
             observation,
         };
-        let read = |entries: Vec<RustProbeEntry>| snapshot_regions(&manifest, [entries], "attempt");
+        let index = EvidenceIndex::new(&manifest);
+        let read = |entries: Vec<RustProbeEntry>| snapshot_regions(&index, [entries], "attempt");
         for (entries, expected) in [
             (vec![entry(1, O::Hit { id: "zzz".into() })], "zzz"),
             (
@@ -4823,7 +4835,24 @@ mod tests {
             ),
             entry(1, O::Assertion { id: "p".into() }),
         ]);
-        assert_eq!(evidence.err().map(|error| error.to_string()), None);
+        let first = evidence.unwrap();
+        assert_eq!(first.snapshot.hits, ["alt", "d:outcome:false"]);
+        assert_eq!(first.snapshot.events.len(), 1);
+        assert_eq!(first.snapshot.events[0].id, "alt");
+        assert_eq!(first.phases[0].id, "attempt:assertion:3");
+
+        // The second test uses the same lookup tables and thread number,
+        // but cannot witness the first test's pending decision.
+        let second = snapshot_regions(
+            &index,
+            [vec![entry(2, O::Assertion { id: "p".into() })]],
+            "second",
+        )
+        .unwrap();
+        assert_eq!(second.phases[0].id, "second:assertion:1");
+        assert!(second.snapshot.hits.is_empty());
+        assert!(second.snapshot.decisions.is_empty());
+        assert!(second.snapshot.events.is_empty());
     }
 
     #[test]
