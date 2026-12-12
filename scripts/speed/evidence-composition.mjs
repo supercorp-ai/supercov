@@ -40,11 +40,12 @@ while (at < raw.length) {
     for (const kind of ['runtime', 'browser', 'server']) {
       for (const snapshot of record[kind] ?? []) {
         for (const [key, value] of Object.entries(snapshot)) {
-          if (key === 'eventColumns') {
-            for (const [column, data] of Object.entries(value)) add(`${kind}.eventColumns.${column}`, size(data), Array.isArray(data) ? data.length : 1);
+          if (key === 'eventColumns' || key === 'eventRuns') {
+            for (const [column, data] of Object.entries(value)) add(`${kind}.${key}.${column}`, size(data), Array.isArray(data) ? data.length : 1);
           } else {
             add(`${kind}.${key}`, size(value), Array.isArray(value) ? value.length : 1);
           }
+          if (key === 'eventRuns') for (const [, keys] of value.decisions) add(`${kind}.decisions.vectors(n)`, 0, keys.length);
           if (key === 'decisions') for (const decision of value) add(`${kind}.decisions.vectors(n)`, 0, decision.vectors?.length ?? 0);
           if (key === 'comparisons') for (const comparison of value) add(`${kind}.comparisons.outcomes(n)`, 0, comparison.outcomes?.length ?? 0);
         }
