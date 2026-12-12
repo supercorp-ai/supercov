@@ -2572,6 +2572,7 @@ pub fn run_prepared_rust_tests(
         })
         .cloned()
         .collect::<Vec<_>>();
+    eprintln!("[component] prepare {}",build_started.elapsed().as_micros());
     let mut tasks = Vec::new();
     // Through the target runner the user configured, when there is one.
     let launcher =
@@ -2626,6 +2627,7 @@ pub fn run_prepared_rust_tests(
     // Each child runs just one test. Apply libtest's concurrency setting
     // here, where the independent test processes are actually scheduled.
     let requested = libtest_selection.test_threads;
+    eprintln!("[component] list {}",build_started.elapsed().as_micros());
     let workers = libtest_parallelism(requested).min(tasks.len().max(1));
     let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
     let next = AtomicUsize::new(0);
@@ -2718,6 +2720,7 @@ pub fn run_prepared_rust_tests(
             });
         });
     });
+    eprintln!("[component] execute {}",build_started.elapsed().as_micros());
     let mut outcomes = outcomes
         .into_inner()
         .expect("Rust test result lock poisoned")
@@ -2897,6 +2900,7 @@ pub fn run_prepared_rust_tests(
     }
     // A nextest run has returned above: this is `cargo test`. Past the
     // run's deadline its doctests are not started either.
+    eprintln!("[component] records {}",build_started.elapsed().as_micros());
     let doctest_results = if selection.run_doctests && !crate::child_signal_guard::deadline_passed()
     {
         crate::rust_owned_doctests::run_doctests(
@@ -2919,6 +2923,7 @@ pub fn run_prepared_rust_tests(
         manifest: settle_cfg_gates(project, &evidence_root, diagnostics)?,
         ..project.clone()
     };
+    eprintln!("[component] docs_cfg {}",build_started.elapsed().as_micros());
     let ran_libtests = !results.is_empty();
     let ran_doctests = !doctest_results.is_empty();
     results.extend(doctest_results);
