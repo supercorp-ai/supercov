@@ -191,6 +191,9 @@ test("Vitest decision references restore interleaved vectors and repeated phases
     const wide = runtime.coverageSnapshotColumns(true);
     assert.ok(wide.eventColumns);
     assert.deepEqual(eventsOfColumns(wide), runtime.coverageSnapshot());
+    for (const data of [[0, "0", 1, 0], [1.5, 0, 1, 0], [Number.MAX_SAFE_INTEGER, 0, 1, 0, 1, 1, 1, 0]]) {
+      assert.throws(() => eventsOfColumns({ ...packed, eventRuns: { ...packed.eventRuns, data } }), /invalid event run/);
+    }
     packed.eventRuns.data[3] = -5;
     assert.throws(() => eventsOfColumns(packed), /invalid event reference/);
     packed.eventRuns.data[2] = 0;

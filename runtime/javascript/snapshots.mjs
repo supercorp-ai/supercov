@@ -151,15 +151,18 @@ export function eventsOfColumns(snapshot) {
         const events = [];
         let timestampMs = 0;
         for (let i = 0; i < data.length;) {
-            timestampMs += data[i++];
+            const delta = data[i++];
+            timestampMs += delta;
             const phase = data[i++];
             const count = data[i++];
-            if (!Number.isSafeInteger(count) || count < 1 || count > data.length - i || (phase !== -1 && phases[phase] === undefined))
+            if (!Number.isSafeInteger(delta) || !Number.isSafeInteger(timestampMs) ||
+                !Number.isSafeInteger(count) || count < 1 || count > data.length - i ||
+                !Number.isSafeInteger(phase) || phase < -1 || phase >= phases.length)
                 throw new Error("invalid event run");
             for (let n = 0; n < count; n++) {
                 const index = data[i++];
                 const event = index < 0 ? { type: "decision", ...vectors[-1 - index] } : { type: "hit", id: rest.hits[index] };
-                if (event.id === undefined)
+                if (!Number.isSafeInteger(index) || event.id === undefined)
                     throw new Error("invalid event reference");
                 event.timestampMs = timestampMs;
                 if (phase !== -1)

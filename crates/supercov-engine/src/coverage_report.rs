@@ -5522,7 +5522,10 @@ mod tests {
         let bytes = serde_json::to_vec(&only_decisions).unwrap();
         let view = javascript_view_result(&bytes).unwrap();
         assert_eq!(view.runtime[0].events.len(), 1);
-        assert_eq!(view, serde_json::from_slice::<RawTestResult>(&bytes).unwrap());
+        assert_eq!(
+            view,
+            serde_json::from_slice::<RawTestResult>(&bytes).unwrap()
+        );
         for bad in [
             vec![1],
             vec![0, 0, 0],
