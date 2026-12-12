@@ -1,1 +1,1 @@
-- Rust coverage can share a large file of documentation tests across workers when the filters select each test exactly once.
+- Rust coverage can share a package’s documentation tests across workers when the filters select each test exactly once.
