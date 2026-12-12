@@ -1868,23 +1868,31 @@ impl From<AnalysisError> for ReportError {
     }
 }
 
+// A test or phase usually sees only one or two vectors of a decision.
+// Borrow them in observation order until writing the view. Long histories
+// get a membership index so repeated observations stay cheap.
 #[derive(Clone, Default)]
-struct OrderedVectors {
-    values: Vec<McdcVector>,
-    /// Each vector's place in `values`, by the vector itself, not by a text
-    /// key made for each one.
-    indexes: FastMap<McdcVector, usize>,
+struct OrderedVectors<'v> {
+    values: smallvec::SmallVec<[&'v McdcVector; 4]>,
+    seen: Option<Box<crate::interned::FastSet<&'v McdcVector>>>,
 }
 
-impl OrderedVectors {
-    fn insert(&mut self, vector: &McdcVector) -> usize {
-        if let Some(index) = self.indexes.get(vector) {
-            return *index;
+impl<'v> OrderedVectors<'v> {
+    fn insert(&mut self, vector: &'v McdcVector) {
+        let fresh = if self.values.len() < self.values.inline_size() {
+            !self.values.contains(&vector)
+        } else {
+            self.seen
+                .get_or_insert_with(|| Box::new(self.values.iter().copied().collect()))
+                .insert(vector)
+        };
+        if fresh {
+            self.values.push(vector);
         }
-        let index = self.values.len();
-        self.values.push(vector.clone());
-        self.indexes.insert(vector.clone(), index);
-        index
+    }
+
+    fn into_vectors(self) -> Vec<McdcVector> {
+        self.values.into_iter().cloned().collect()
     }
 }
 
@@ -1899,7 +1907,7 @@ struct MutableObservation {
 }
 
 #[derive(Clone)]
-struct MutableTest {
+struct MutableTest<'v> {
     id: String,
     name: String,
     file: Option<String>,
@@ -1919,15 +1927,15 @@ struct MutableTest {
     hits: Vec<usize>,
     /// By the decision's slot (`decision_indexes`): put in id order when the
     /// view is written.
-    decisions: FastMap<usize, OrderedVectors>,
+    decisions: FastMap<usize, OrderedVectors<'v>>,
 }
 
 #[derive(Clone)]
-struct MutablePhase {
+struct MutablePhase<'v> {
     phase: CoveragePhase,
     test: Id,
     hits: Vec<usize>,
-    decisions: BTreeMap<String, OrderedVectors>,
+    decisions: BTreeMap<String, OrderedVectors<'v>>,
     browser_events: usize,
     server_events: usize,
     explicit_events: usize,
@@ -1942,7 +1950,7 @@ fn sorted<T: Clone + Ord>(values: &BTreeSet<T>) -> Vec<T> {
     values.iter().cloned().collect()
 }
 
-fn record_attempt(test: &mut MutableTest, raw: &RawTestResult) {
+fn record_attempt(test: &mut MutableTest<'_>, raw: &RawTestResult) {
     let (Some(retry), Some(raw_status)) = (raw.retry, raw.status.as_ref()) else {
         return;
     };
@@ -1981,7 +1989,7 @@ fn effective_attempt_status(attempt: &TestAttempt) -> &str {
     }
 }
 
-fn test_outcome(test: &MutableTest) -> String {
+fn test_outcome(test: &MutableTest<'_>) -> String {
     let Some(terminal) = test.attempts.values().next_back() else {
         return if test.unstarted {
             "unstarted".into()
@@ -2357,7 +2365,7 @@ fn observation_index(
 /// A test's decisions, gathered by slot, in the order of their ids: the
 /// order a map by id gave them. A slot is one id's (`decision_indexes`).
 fn decisions_in_id_order(
-    decisions: FastMap<usize, OrderedVectors>,
+    decisions: FastMap<usize, OrderedVectors<'_>>,
     slot_ids: &[String],
 ) -> Vec<TestDecisionResult> {
     let mut decisions = decisions.into_iter().collect::<Vec<_>>();
@@ -2366,7 +2374,7 @@ fn decisions_in_id_order(
         .into_iter()
         .map(|(slot, vectors)| TestDecisionResult {
             id: slot_ids[slot].clone(),
-            vectors: vectors.values,
+            vectors: vectors.into_vectors(),
         })
         .collect()
 }
@@ -2510,6 +2518,10 @@ impl References {
 
     fn add(&mut self, obligation: usize, name: &str, ids: &mut Interner) {
         let number = self.number(name, ids);
+        self.add_number(obligation, number);
+    }
+
+    fn add_number(&mut self, obligation: usize, number: u32) {
         if self.by_obligation.len() <= obligation {
             self.by_obligation.resize_with(obligation + 1, Vec::new);
         }
@@ -2819,9 +2831,9 @@ fn create_coverage_view_with_model(
     let mut tests_by_decision = vec![Vec::<u32>::new(); slots];
     let mut tests_by_hit = References::default();
     let mut hit_ids = HitIds::default();
-    let mut tests_by_id = FastMap::<Id, MutableTest>::default();
+    let mut tests_by_id = FastMap::<Id, MutableTest<'_>>::default();
     let mut test_order = Vec::<Id>::new();
-    let mut phases_by_id = FastMap::<Id, MutablePhase>::default();
+    let mut phases_by_id = FastMap::<Id, MutablePhase<'_>>::default();
     let mut phases_by_hit = References::default();
     let mut explicit_phases_by_hit = References::default();
 
@@ -2850,6 +2862,7 @@ fn create_coverage_view_with_model(
             );
         }
         let test = tests_by_id.get_mut(&id).expect("test was inserted");
+        let test_number = tests_by_hit.number(&id, ids);
         // A test's records can disagree about how exactly its coverage is its
         // own, and the least exact one is true of the whole: Playwright's
         // outcome record says nothing about coverage and often arrives first,
@@ -2911,25 +2924,18 @@ fn create_coverage_view_with_model(
                         vector,
                     );
                     let observations = &mut vectors_by_decision[slot];
-                    observations[observation_index]
-                        .tests
-                        .push(tests_by_hit.number(&id, ids));
-                    tests_by_id
-                        .get_mut(&id)
-                        .expect("registered test")
-                        .decisions
-                        .entry(slot)
-                        .or_default()
-                        .insert(vector);
+                    observations[observation_index].tests.push(test_number);
+                    test.decisions.entry(slot).or_default().insert(vector);
                 }
                 if !decision.vectors.is_empty() {
-                    tests_by_decision[slot].push(tests_by_hit.number(&id, ids));
+                    tests_by_decision[slot].push(test_number);
                 }
             }
-            let test_hits = &mut tests_by_id.get_mut(&id).expect("registered test").hits;
+            let test_hits = &mut test.hits;
+            test_hits.reserve(snapshot.hits.len());
             for hit in &snapshot.hits {
                 let hit = hit_ids.number(hit, ids);
-                tests_by_hit.add(hit, &id, ids);
+                tests_by_hit.add_number(hit, test_number);
                 test_hits.push(hit);
             }
             // Vitest's runtime snapshot comes from the test's own realm. Its
@@ -3072,17 +3078,9 @@ fn create_coverage_view_with_model(
                         vector,
                     );
                     let observations = &mut vectors_by_decision[slot];
-                    observations[index]
-                        .tests
-                        .push(tests_by_hit.number(&id, ids));
-                    tests_by_id
-                        .get_mut(&id)
-                        .expect("registered test")
-                        .decisions
-                        .entry(slot)
-                        .or_default()
-                        .insert(vector);
-                    tests_by_decision[slot].push(tests_by_hit.number(&id, ids));
+                    observations[index].tests.push(test_number);
+                    test.decisions.entry(slot).or_default().insert(vector);
+                    tests_by_decision[slot].push(test_number);
                     (decision, Some(vector))
                 } else if record.record_type == "hit" {
                     let hit = record
@@ -3090,12 +3088,8 @@ fn create_coverage_view_with_model(
                         .as_ref()
                         .ok_or_else(|| ReportError::InvalidServerRecord("missing hit id".into()))?;
                     let number = hit_ids.number(hit, ids);
-                    tests_by_hit.add(number, &id, ids);
-                    tests_by_id
-                        .get_mut(&id)
-                        .expect("registered test")
-                        .hits
-                        .push(number);
+                    tests_by_hit.add_number(number, test_number);
+                    test.hits.push(number);
                     (hit.as_str(), None)
                 } else {
                     return Err(ReportError::InvalidServerRecord(record.record_type.clone()));
@@ -3670,7 +3664,7 @@ fn create_coverage_view_with_model(
                         .into_iter()
                         .map(|(id, vectors)| TestDecisionResult {
                             id,
-                            vectors: vectors.values,
+                            vectors: vectors.into_vectors(),
                         })
                         .collect(),
                     lines,
