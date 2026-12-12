@@ -266,18 +266,19 @@ export function enableNodeCompileCache(directory) {
         return;
     Module.enableCompileCache(resolve(directory, "node"));
 }
-export function installCompileCache(directory) {
+export function installCompileCache(directory, strong = false) {
     if (!directory || vm.runInThisContext[STATE])
         return;
     const original = vm.runInThisContext;
     const state = { directory, unsaved: [] };
     const cached = function runInThisContext(code, options) {
-        // The filename-only form and anything not instrumented go as they
-        // came.
-        if (typeof code !== "string" || (options !== undefined && (options === null || typeof options !== "object")) || !code.includes(MARK))
+        // A strong pass runs the test module itself once per mutant. Keep
+        // Vitest's Vite wrappers too, leaving ordinary vm calls alone.
+        if (typeof code !== "string" || (options !== undefined && (options === null || typeof options !== "object")) ||
+            !(code.includes(MARK) || (strong && code.startsWith("'use strict';async (__vite_ssr_exports__,"))))
             return Reflect.apply(original, this, arguments);
         const key = createHash("sha256")
-            .update(code)
+            .update(code, "utf16le")
             .update("\0")
             .update(JSON.stringify([options?.filename, options?.lineOffset, options?.columnOffset]))
             .digest("hex");

@@ -93,13 +93,15 @@ jobs:
           prefix: apt-chromium-strong-bench-${{ runner.os }}-${{ runner.arch }}-
       - name: Measure and strong pass, old and new in turn
         run: |
+          # Each plain suite starts from its own checkout. Previous versions
+          # can leave copies of test files in the project's hidden directories.
           for turn in old-1 new-1 new-2 old-2; do
             node benchmarks/mutation/js-runners/run.mjs --project ${{ matrix.project }} \
-              --supercov "bin/supercov-${turn%-*}/supercov" --out "$RUNNER_TEMP/out/$turn" --work "$RUNNER_TEMP/work" --skip-stryker 1
+              --supercov "bin/supercov-${turn%-*}/supercov" --out "$RUNNER_TEMP/out/$turn" --work "$RUNNER_TEMP/work/$turn" --skip-stryker 1
           done
       - name: Where a browser job's time goes
         if: matrix.project == 'mini-throttle'
-        run: node benchmarks/mutation/js-runners/diag-browser.mjs "$RUNNER_TEMP/work/${{ matrix.project }}" 5 | tee "$RUNNER_TEMP/out/diag-browser.txt"
+        run: node benchmarks/mutation/js-runners/diag-browser.mjs "$RUNNER_TEMP/work/old-2/${{ matrix.project }}" 5 | tee "$RUNNER_TEMP/out/diag-browser.txt"
       - name: Old against new
         run: |
           node benchmarks/mutation/js-runners/compare.mjs "$RUNNER_TEMP/out/old-1,$RUNNER_TEMP/out/old-2" "$RUNNER_TEMP/out/new-1,$RUNNER_TEMP/out/new-2" --markdown \

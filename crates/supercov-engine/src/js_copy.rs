@@ -241,13 +241,20 @@ pub(crate) fn finish(
     // A statement of Supercov's that would begin a line begins one column in:
     // the space before it carries the mapping a tool needs to tell where it
     // starts (see `identity_map`).
+    // A mutant branch can contain an entire JSX tree. Its closing tags
+    // are not regular expressions and its text is not JavaScript. Keep the
+    // generator's spacing for that piece, including the text between tags.
+    let space_blocks = |text: &str| {
+        text.contains('{')
+            && !(program.source_type.is_jsx() && (text.contains("</") || text.contains("/>")))
+    };
     let mut line_start = true;
     pieces.iter_mut().enumerate().for_each(|(index, piece)| {
         match piece {
             // The author's pieces are never empty (`EditList::lay_out`).
             Piece::Source(_, end) => line_start = source[..*end as usize].ends_with('\n'),
             Piece::Inserted(text) | Piece::Replaced(text, ..) => {
-                if text.contains('{') {
+                if space_blocks(text) {
                     let spaced = spaced_blocks(text);
                     let moved = moved_by_spacing(text, &spaced);
                     replaced
@@ -263,7 +270,7 @@ pub(crate) fn finish(
                 line_start &= text.is_empty();
             }
             Piece::Statement(text) => {
-                if text.contains('{') {
+                if space_blocks(text) {
                     *text = spaced_blocks(text);
                 }
                 if line_start {

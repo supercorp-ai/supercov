@@ -31,6 +31,8 @@ function run(name, command, options = {}) {
     const seconds = (Date.now() - started) / 1000;
     writeFileSync(join(out, `${name}.log`), `$ ${command.join(" ")}\n${result.stdout ?? ""}\n${result.stderr ?? ""}\nexit ${result.status}\n`);
     console.log(`[${project.name}] ${name}: exit ${result.status} in ${seconds.toFixed(1)} s`);
+    if (args["skip-stryker"] && result.status !== 0)
+        throw new Error(`${name} failed: see ${name}.log`);
     return { seconds, status: result.status, stdout: result.stdout ?? "" };
 }
 
