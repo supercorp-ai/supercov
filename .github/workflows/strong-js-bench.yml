@@ -35,17 +35,16 @@ env:
 
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'strong-bench')
     name: Build ${{ matrix.variant }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     strategy:
       matrix:
         include:
-          - variant: old
-            ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          - variant: base
+            ref: b43c4074f86da6b63186c6b356c6b3974f107027
           - variant: new
-            ref: ${{ github.event.pull_request.head.sha || github.sha }}
+            ref: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -53,133 +52,50 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: strong-js-bench
-          save-if: ${{ matrix.variant == 'old' }}
-      # Release code without the whole-program optimisation (Cargo.toml).
-      - run: cargo build --profile measure --bin supercov
+          key: speed-${{ matrix.variant }}
+      # Line tables and symbols, for the diagnostic pass's native profile.
+      - run: cargo build --profile measure -p supercov
+        env:
+          CARGO_PROFILE_MEASURE_DEBUG: line-tables-only
+          CARGO_PROFILE_MEASURE_STRIP: none
       - uses: actions/upload-artifact@v4
         with:
           name: supercov-${{ matrix.variant }}
           path: target/measure/supercov
           retention-days: 3
 
-  # Both binaries on one runner, taking turns (old, new, new, old): runners
-  # differ by more than the change measured, and the second run of a pair
-  # finds a warmer machine. The two old runs also show how much a verdict
-  # moves with no change at all.
-  measure:
+  rust:
     needs: build
-    name: ${{ matrix.project }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
-        project: [ufo, pathe, cookie-es]
+        project: [rust-wide, rust-semver, rust-bytes, rust-serde-json]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
           node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
       - uses: actions/download-artifact@v4
         with:
           pattern: supercov-*
-          path: bin
-      - run: chmod +x bin/*/supercov && nproc
-      - uses: ./.github/actions/system-packages
-        with:
-          command: npx -y playwright@1.60.0 install-deps chromium
-          key: apt-chromium-strong-bench-${{ runner.os }}-${{ runner.arch }}-1.60.0
-          prefix: apt-chromium-strong-bench-${{ runner.os }}-${{ runner.arch }}-
-      - name: Measure and strong pass, old and new in turn
-        run: |
-          # Each plain suite starts from its own checkout. Previous versions
-          # can leave copies of test files in the project's hidden directories.
-          for turn in old-1 new-1 new-2 old-2; do
-            node benchmarks/mutation/js-runners/run.mjs --project ${{ matrix.project }} \
-              --supercov "bin/supercov-${turn%-*}/supercov" --out "$RUNNER_TEMP/out/$turn" --work "$RUNNER_TEMP/work/$turn" --skip-stryker 1
-          done
-      - name: Where a browser job's time goes
-        if: matrix.project == 'mini-throttle'
-        run: node benchmarks/mutation/js-runners/diag-browser.mjs "$RUNNER_TEMP/work/old-2/${{ matrix.project }}" 5 | tee "$RUNNER_TEMP/out/diag-browser.txt"
-      - name: Old against new
-        run: |
-          node benchmarks/mutation/js-runners/compare.mjs "$RUNNER_TEMP/out/old-1,$RUNNER_TEMP/out/old-2" "$RUNNER_TEMP/out/new-1,$RUNNER_TEMP/out/new-2" --markdown \
-            | tee -a "$GITHUB_STEP_SUMMARY"
-      - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: bench-${{ matrix.project }}
-          path: ${{ runner.temp }}/out
-          retention-days: 7
-
-  # A real Playwright suite (benchmarks/mutation/playwright-rallly.mjs): add
-  # the `strong-bench-e2e` label as well.
-  e2e:
-    needs: build
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'strong-bench-e2e')
-    name: rallly ${{ matrix.variant }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [old, new]
-    services:
-      postgres:
-        image: postgres:18-alpine
+          path: binaries
+      - run: chmod +x binaries/*/supercov
+      - run: node scripts/speed/languages.mjs
         env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: rallly
-        ports:
-          - 5450:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 5
-      mailpit:
-        image: axllent/mailpit
-        ports:
-          - 1025:1025
-          - 8025:8025
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: actions/download-artifact@v4
-        with:
-          name: supercov-${{ matrix.variant }}
-          path: bin
-      - run: chmod +x bin/supercov && nproc
-      - uses: ./.github/actions/system-packages
-        with:
-          command: npx -y playwright@1.49.1 install-deps chromium
-          key: apt-chromium-speed-${{ runner.os }}-${{ runner.arch }}-1.49.1
-          prefix: apt-chromium-speed-${{ runner.os }}-${{ runner.arch }}-
-      - name: Measure and strong pass
-        run: node benchmarks/mutation/playwright-rallly.mjs --supercov bin/supercov --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" --budget 420
-      - name: Where the pass's time went
-        if: ${{ !cancelled() }}
-        run: node benchmarks/mutation/playwright-breakdown.mjs "$RUNNER_TEMP/out/strong" --markdown | tee -a "$GITHUB_STEP_SUMMARY"
-      - if: ${{ !cancelled() }}
+          SUPERCOV_BINARIES: base=binaries/supercov-base/supercov,new=binaries/supercov-new/supercov
+          SPEED_PROJECT: ${{ matrix.project }}
+          SPEED_ROUNDS: 4
+          SPEED_OUTPUT: ${{ runner.temp }}/speed
+      - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bench-rallly-${{ matrix.variant }}
-          path: ${{ runner.temp }}/out
+          name: speed-${{ matrix.project }}
+          path: |
+            ${{ runner.temp }}/speed/summary.md
+            ${{ runner.temp }}/speed/*.jsonl
+            ${{ runner.temp }}/speed/logs
+            ${{ runner.temp }}/speed/answers
           retention-days: 7
-
-  compare:
-    needs: e2e
-    if: ${{ !cancelled() && needs.e2e.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: bench-rallly-*
-          path: bench
-      - name: Old against new
-        run: node benchmarks/mutation/js-runners/compare.mjs bench/bench-rallly-old bench/bench-rallly-new --markdown | tee -a "$GITHUB_STEP_SUMMARY"
