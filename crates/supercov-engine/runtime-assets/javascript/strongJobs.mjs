@@ -411,7 +411,10 @@ function residentHosts({ script, args, root, environment, log, asCommand = false
         child.stderr.on("data", keep);
         track(child);
         all.add(child);
-        child.once("exit", () => all.delete(child));
+        child.once("exit", () => {
+            all.delete(child);
+            rejectHost(new Error("the resident runner ended before it was ready"));
+        });
         child.on("message", function started(message) {
             if (message?.type === "started")
                 child.send({ type: "init", args: args ?? [] });
@@ -648,12 +651,21 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     // (strongAvaHost.mjs).
     const avaArgs = residentAllowed ? avaArguments(withoutNpx(command, root)) : undefined;
     const avaHosts = residentHosts({ script: "strongAvaHost.mjs", args: avaArgs, root, environment: { ...environment, SUPERCOV_STRONG_PLAN: "" }, log: join(work, "ava-hosts.log"), asCommand: true });
+    // Only the bare command the driver itself runs under. A custom loader,
+    // a test runner flag or a wrapper can also affect the parent process.
+    const nodeArgs = nodeTestFile && nodeTestWords(command, nodeTestFile, root);
+    const nodeResident = residentAllowed && nodeArgs?.length === 3 && nodeArgs[0] === "node" &&
+        !process.execArgv.length && !environment.NODE_TEST_CONTEXT && !environment.NODE_V8_COVERAGE &&
+        (!environment.NODE_OPTIONS || environment.NODE_OPTIONS.startsWith("--enable-source-maps --import=" + new URL("./register.mjs", import.meta.url).href + " --require="));
+    const nodeHosts = residentHosts({ script: "strongNodeHost.mjs", root, environment, log: join(work, "node-test-hosts.log"), asCommand: true });
     const commonJs = packageIsCommonJs(root);
     const broken = new Set();
     const residentFor = (file) => {
         const runner = runnerOf.get(file);
         if (broken.has(runner))
             return undefined;
+        if (runner === "node:test" && nodeResident && !commandOnly.has(file))
+            return nodeHosts;
         if (runner === "jest" && jestArgs)
             return jestHosts;
         if (runner === "mocha" && mochaArgs && (/\.cjs$/.test(file) || (commonJs && /\.js$/.test(file))))
@@ -1193,6 +1205,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     esmHosts.close();
     vitestHosts.close();
     avaHosts.close();
+    nodeHosts.close();
     write({ summary: true, driver: "jobs", workers, ...profile, durationMs: Date.now() - started });
     return 0;
 }

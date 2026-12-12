@@ -91,6 +91,7 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "vitestStrong.mjs",
     "vitestStrongReporter.mjs",
     "vitestStrongSpawner.mjs",
+    "strongNodeHost.mjs",
 ];
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
 

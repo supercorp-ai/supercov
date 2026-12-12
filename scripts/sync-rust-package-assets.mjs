@@ -98,6 +98,7 @@ const mappings = [
     "vitestStrong.mjs",
     "vitestStrongReporter.mjs",
     "vitestStrongSpawner.mjs",
+    "strongNodeHost.mjs",
   ]),
   ...runtimeFiles("python", [
     "sitecustomize.py",

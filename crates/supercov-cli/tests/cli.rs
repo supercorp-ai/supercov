@@ -27831,7 +27831,7 @@ fn mutants_test_runs_node_test_mocha_jest_and_ava_mutants_one_job_at_a_time() {
             (
                 "test/cart.test.js",
                 &esm_cart(
-                    "import assert from \"node:assert/strict\";\nimport { it } from \"node:test\";\n",
+                    "import assert from \"node:assert/strict\";\nimport { it } from \"node:test\";\nimport { writeFileSync } from \"node:fs\";\nwriteFileSync(`job-${process.pid}`, \"\", {flag: \"wx\"});\n",
                     false,
                 ),
             ),
@@ -27841,7 +27841,17 @@ fn mutants_test_runs_node_test_mocha_jest_and_ava_mutants_one_job_at_a_time() {
             ),
         ],
     );
-    assert_cart_verdicts(&node, &["node", "--test"], "node:test");
+    let reply = assert_cart_verdicts(&node, &["node", "--test"], "node:test");
+    let pass = &reply["passes"][0];
+    assert!(pass["residentJobs"].as_u64().unwrap_or(0) > 0, "{reply}");
+    assert_eq!(pass["residentFallbacks"], 0, "{reply}");
+    // A flag that changes how the coordinator runs stays on the command.
+    let flagged = assert_cart_verdicts(
+        &node,
+        &["node", "--test", "--test-concurrency=1"],
+        "node:test",
+    );
+    assert_eq!(flagged["passes"][0]["residentJobs"], 0, "{flagged}");
     // A suite of ES modules runs each job in a fresh thread of a resident
     // Mocha.
     let mocha = job_runner_project(
