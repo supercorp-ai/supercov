@@ -13063,6 +13063,44 @@ fn a_changed_helper_reaches_the_tests_that_load_it_and_an_unplaced_one_reaches_a
 /// configuration to the fingerprint; `tests affected` reads such a file as a
 /// helper, and only Cargo's own configuration as a change to every test.
 #[test]
+fn rust_serial_tests_finish_in_order_and_keep_distinct_evidence() {
+    for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads=1"][..])] {
+        let project = Project::empty("rust-serial");
+        small_crate(&project);
+        project.write(
+            "src/lib.rs",
+            r#"pub fn first() -> u32 {
+    42
+}
+
+#[test]
+fn a_write() {
+    std::fs::write("serial-step", first().to_string()).unwrap();
+}
+
+#[test]
+fn b_read() {
+    assert_eq!(std::fs::read_to_string("serial-step").unwrap(), "42");
+}
+"#,
+        );
+        project.git(&["init", "-q"]);
+        let mut args = vec!["--", "cargo", "test", "--lib"];
+        args.extend_from_slice(extra);
+        project
+            .supercov_with(&args, &[("RUST_TEST_THREADS", setting)])
+            .succeeds();
+        let line = project
+            .supercov(&["runs", "latest", "line", "src/lib.rs:2"])
+            .succeeds();
+        assert!(
+            line.contains("a_write") && !line.contains("b_read"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn a_rust_run_reads_a_data_file_as_a_helper_and_cargo_configuration_as_every_test() {
     let project = Project::empty("rust-helpers");
     small_crate(&project);

@@ -324,6 +324,7 @@ impl CargoTestInvocation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RustLibtestSelection {
     pub list_arguments: Vec<String>,
+    test_threads: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -801,7 +802,10 @@ pub(crate) fn rust_libtest_selection(
         }
         index += 1;
     }
-    Ok(RustLibtestSelection { list_arguments })
+    Ok(RustLibtestSelection {
+        list_arguments,
+        test_threads,
+    })
 }
 
 fn parse_libtest_threads(value: &str) -> Result<usize, RustTestRunnerError> {
@@ -2567,10 +2571,20 @@ pub fn run_prepared_rust_tests(
             });
         }
     }
-    let workers = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
+    // Each child runs just one test. Apply libtest's concurrency setting
+    // here, where the independent test processes are actually scheduled.
+    let requested = libtest_selection.test_threads;
+    let workers = requested
+        .or_else(|| {
+            std::env::var("RUST_TEST_THREADS")
+                .ok()?
+                .parse::<std::num::NonZeroUsize>()
+                .ok()
+                .map(usize::from)
+        })
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
         .min(tasks.len().max(1));
+    let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
     let next = AtomicUsize::new(0);
     let outcomes = Mutex::new(Vec::<Result<ProcessOutcome, String>>::with_capacity(
         tasks.len(),
@@ -2614,6 +2628,7 @@ pub fn run_prepared_rust_tests(
                         // iteration, and --nocapture alone cost 6.9s of its
                         // 14.4s (baseline 8.0s streamed vs 1.0s captured).
                         .args(["--exact", &task.test])
+                        .args(&thread_argument)
                         .args(&ignored_mode)
                         .args(coloured_results.then_some("--color=always"))
                         .current_dir(&task.artifact.package_directory)
@@ -4552,7 +4567,10 @@ mod tests {
 
     #[test]
     fn libtest_thread_count_is_preserved_as_runner_scheduling() {
-        for arguments in [vec!["--test-threads", "1"], vec!["--test-threads=8"]] {
+        for (arguments, count) in [
+            (vec!["--test-threads", "1"], 1),
+            (vec!["--test-threads=8"], 8),
+        ] {
             let invocation = CargoTestInvocation {
                 program: "cargo".into(),
                 kind: RustCargoCommandKind::CargoTest,
@@ -4561,6 +4579,7 @@ mod tests {
             };
             let selection = rust_libtest_selection(&invocation).unwrap();
             assert!(selection.list_arguments.is_empty());
+            assert_eq!(selection.test_threads, Some(count));
         }
     }
 
