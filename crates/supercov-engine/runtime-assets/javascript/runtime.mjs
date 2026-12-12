@@ -2482,7 +2482,10 @@ function eventSeen(seen, type, id, vector, phaseId, decisionKey) {
     keys = /* @__PURE__ */ new Set();
     builtinMapSet.call(seen, phase, keys);
   }
-  const key = type === "hit" ? id : `${type}\0${type === "decision" ? `${id}:${decisionKey === void 0 ? vectorKey(vector) : decisionKey}` : id}`;
+  // A Node snapshot gives every decision and distinct vector its own
+  // object. Its identity already includes both the decision and outcome.
+  // Restored browser events have separate objects and compare by value.
+  const key = type === "hit" ? id : typeof decisionKey === "object" ? decisionKey : `${type}\0${type === "decision" ? `${id}:${decisionKey === void 0 ? vectorKey(vector) : decisionKey}` : id}`;
   if (builtinSetHas.call(keys, key))
     return true;
   builtinSetAdd.call(keys, key);
@@ -2664,7 +2667,7 @@ function registerProbeV2(definition) {
       if (seen !== void 0 && seen.size === void 0 && seen[encoded * 2 + (outcome ? 1 : 0)] === clock.e)
         return;
     }
-    recordMcdcEndV2(file, decisionIndex, encoded, outcome);
+    recordMcdcEndV2Apart(file, decisionIndex, encoded, outcome);
   };
   if (isBrowser) {
     state.probeV2Clock.fast = true;
@@ -2771,6 +2774,8 @@ function mcdcEndV2(file, decisionIndex, encoded, value) {
   }
   return recordMcdcEndV2(file, decisionIndex, encoded, value);
 }
+// Keep the recorder out of the hot probe's inlining budget, as for hits.
+var recordMcdcEndV2Apart = typeof Proxy === "function" ? new Proxy(recordMcdcEndV2, {}) : recordMcdcEndV2;
 function recordMcdcEndV2(file, decisionIndex, encoded, value) {
   const id = probeDecisionName(file, decisionIndex);
   if (!id || !Number.isSafeInteger(encoded) || encoded < 0)
@@ -2799,10 +2804,16 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
         return value;
       builtinMapSet.call(seen, vectorIndex, epoch);
     }
-    if (!builtinMapHas.call(state.decisions, id))
-      builtinMapSet.call(state.decisions, id, { id, vectors: /* @__PURE__ */ new Map() });
-    const vector = decodeProbeV2Vector(file.decisionWidths[decisionIndex], encoded, outcome);
-    return vector ? mcdcEnd({ id, values: vector.values }, value) : value;
+    let decision = builtinMapGet.call(state.decisions, id);
+    if (decision === void 0) {
+      decision = { id, vectors: /* @__PURE__ */ new Map() };
+      builtinMapSet.call(state.decisions, id, decision);
+    }
+    const width = file.decisionWidths[decisionIndex];
+    const vector = decodeProbeV2Vector(width, encoded, outcome);
+    if (vector)
+      recordDecision(decision, vector, width <= 30 ? vectorOffsets[width] + vectorIndex : void 0);
+    return value;
   } finally {
     if (fallbackEpoch)
       file.clock.e = previousEpoch;
@@ -3880,24 +3891,45 @@ function mcdcCondition(frame, index, value) {
   frame.values[index] = Boolean(value);
   return value;
 }
+// A leading ternary 1 preserves unevaluated trailing conditions. The
+// outcome is the low bit. Through width 30 the whole key is exact in a
+// Number. Wider vectors, browser storage and server logs keep text keys.
+var vectorOffsets = Array.from({ length: 31 }, (_, width) => 2 * 3 ** width);
+function snapshotVectorKey(vector) {
+  const values = vector.values;
+  if (values.length > 30)
+    return vectorKey(vector);
+  let encoded = 1;
+  for (let index = values.length - 1; index >= 0; index -= 1) {
+    const value = values[index];
+    encoded = encoded * 3 + (value === null ? 0 : value ? 2 : 1);
+  }
+  return encoded * 2 + (vector.outcome ? 1 : 0);
+}
 function mcdcEnd(frame, value) {
   const decision = builtinMapGet.call(state.decisions, frame.id);
-  if (!decision)
-    return value;
-  const vector = { values: frame.values, outcome: Boolean(value) };
-  const key = vectorKey(vector);
-  builtinMapSet.call(decision.vectors, key, vector);
+  if (decision)
+    recordDecision(decision, { values: frame.values, outcome: Boolean(value) });
+  return value;
+}
+function recordDecision(decision, vector, encoded) {
+  const snapshot = !isBrowser && state.runtimeSnapshots;
+  const key = isBrowser ? vectorKey(vector) : encoded === void 0 ? snapshotVectorKey(vector) : encoded;
+  const known = snapshot && builtinMapGet.call(decision.vectors, key);
+  if (known)
+    vector = known;
+  else
+    builtinMapSet.call(decision.vectors, key, vector);
   const timestampMs = Date.now();
   const phaseId = currentPhaseId();
   if (isBrowser) {
     if (recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "browser", key))
       persistBrowser();
-  } else if (state.runtimeSnapshots) {
-    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server", key);
+  } else if (snapshot) {
+    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server", vector);
   } else {
     appendServerDecision(phaseId ? { type: "decision", id: decision.id, vector, timestampMs, phaseId } : { type: "decision", id: decision.id, vector, timestampMs });
   }
-  return value;
 }
 const directRuntimeApi = {
   activateCoverageScope,
