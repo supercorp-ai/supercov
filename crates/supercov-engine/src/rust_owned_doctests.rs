@@ -28,10 +28,11 @@
 //! non-ignored, non-`no_run` case spawns a child, so nothing is inferred.
 //!
 //! Earlier editions, and cases rustdoc cannot merge, compile to one binary per
-//! doctest, and rustdoc names none of them for the runtool. Those cases run
-//! one rustdoc invocation each, filtered to that name with `--exact`, with the
-//! name in the runtool's environment; a list pass first learns the names. It
-//! costs one crate scan per doctest and nothing is guessed.
+//! doctest, and rustdoc names none of them for the runtool. A list pass
+//! learns the names. Each serial batch identifies the active test by
+//! libtest's output. Large full listings can share the work across
+//! workers, with the selection checked before and after each run. A
+//! standalone case outside a batch gets its name in the environment.
 //!
 //! Every case ends up with the name rustdoc gives it -- `src/lib.rs - classify
 //! (line 1)` -- its status as rustdoc's harness reported it, and the evidence
@@ -1226,7 +1227,7 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         }
         plans.push((vec![name.clone()], arguments));
     }
-    // Each batch runs serially. Start the largest files first so a long
+    // Each batch runs serially. Start the largest batches first so a long
     // batch is less likely to leave other workers idle at the end. Results
     // are still sorted by test name before they are reported.
     plans.sort_by_key(|(names, _)| std::cmp::Reverse(names.len()));
