@@ -355,6 +355,21 @@ pub fn parse_rust_region(
     Ok(records.into_iter().map(|(_, entry)| entry).collect())
 }
 
+fn cfgs_offset(
+    bytes: &[u8],
+    token: &str,
+    layout: &crate::rust_instrumenter::RustProbeLayout,
+) -> Result<usize, RustProbeReadError> {
+    let RegionHeader {
+        entries_per_decision,
+        body_at,
+    } = region_header(bytes, token, layout)?;
+    Ok(body_at
+        + layout.hits.len() * 8
+        + layout.assertions.len() * 8
+        + layout.decisions.len() * entries_per_decision * 32)
+}
+
 /// What the builds of a run said of each `cfg` gate: bit 0 some crate was
 /// built without the gated code, bit 1 some crate with it. Zero: no process
 /// of a crate holding it ever mapped a region, and the run cannot tell.
@@ -363,14 +378,7 @@ pub fn parse_rust_region_cfgs(
     token: &str,
     layout: &crate::rust_instrumenter::RustProbeLayout,
 ) -> Result<Vec<u8>, RustProbeReadError> {
-    let RegionHeader {
-        entries_per_decision,
-        body_at,
-    } = region_header(bytes, token, layout)?;
-    let cfgs_at = body_at
-        + layout.hits.len() * 8
-        + layout.assertions.len() * 8
-        + layout.decisions.len() * entries_per_decision * 32;
+    let cfgs_at = cfgs_offset(bytes, token, layout)?;
     Ok((0..layout.cfgs.len())
         .map(|ordinal| bytes.get(cfgs_at + ordinal).copied().unwrap_or(0) & 3)
         .collect())
@@ -418,14 +426,27 @@ fn settle_under(
             && name.starts_with(&format!("{token}-"))
             && name.ends_with(".region")
         {
-            // fault-site: rust-runtime.settle-under.read-file
-            let bytes = fs::read(entry.path())
-                .map_err(|error| RustProbeReadError::Io(error.to_string()))?;
-            // Both as long as the layout's cfgs, which are some.
+            // The test reader has already read its hits, assertions and
+            // vectors. Settlement needs only the validated header and the
+            // cfg table, even when the file has megabytes of empty slots.
+            use std::io::{Read, SeekFrom};
+            let io = |error: std::io::Error| RustProbeReadError::Io(error.to_string());
+            // fault-site: rust-runtime.settle-under.open
+            let mut file = fs::open(entry.path()).map_err(io)?;
+            let mut bytes = Vec::with_capacity(128.max(settled.len()));
+            // fault-site: rust-runtime.settle-under.header
+            fs::read_to_end_from(&mut (&mut file).take(128), &mut bytes).map_err(io)?;
+            let offset = cfgs_offset(&bytes, token, layout)?;
+            // fault-site: rust-runtime.settle-under.seek
+            fs::seek(&mut file, SeekFrom::Start(offset as u64)).map_err(io)?;
+            bytes.clear();
+            // fault-site: rust-runtime.settle-under.cfgs
+            fs::read_to_end_from(&mut file.take(settled.len() as u64), &mut bytes).map_err(io)?;
+            // A truncated tail leaves the missing predicates unobserved.
             settled
                 .iter_mut()
-                .zip(parse_rust_region_cfgs(&bytes, token, layout)?)
-                .for_each(|(slot, bits)| *slot |= bits);
+                .zip(bytes)
+                .for_each(|(slot, bits)| *slot |= bits & 3);
         }
     }
     Ok(())
@@ -1824,7 +1845,10 @@ fn main() {
             "fs.read_dir entry#rust-runtime.settle-under.read-dir",
             "fs.read_dir entry#rust-runtime.settle-under.read-dir@2",
             "fs.file_type#rust-runtime.settle-under.file-type",
-            "fs.read#rust-runtime.settle-under.read-file",
+            "fs.open#rust-runtime.settle-under.open",
+            "fs.read_to_end_from#rust-runtime.settle-under.header",
+            "fs.seek#rust-runtime.settle-under.seek",
+            "fs.read_to_end_from#rust-runtime.settle-under.cfgs",
         ] {
             let read =
                 crate::fault::during(fault, || read_rust_cfg_settlement(&root, TOKEN, &probes));
@@ -1833,6 +1857,27 @@ fn main() {
                 "{fault}: {read:?}"
             );
         }
+        // A distant predicate follows slots for every decision. A
+        // partial read credits the bytes present, just like a memory region.
+        probes.hits.push("hit".into());
+        probes.decisions.push("decision".into());
+        probes.cfgs.push(probes.cfgs[0].clone());
+        let mut distant = empty_region(&probes);
+        distant[28..32].copy_from_slice(&256_u32.to_le_bytes());
+        distant.resize(128 + 8 + 256 * 32, 0);
+        distant.push(0xfe);
+        let path = root.join(format!("test-1/{TOKEN}-1.region"));
+        fs::write(&path, &distant).unwrap();
+        assert_eq!(
+            read_rust_cfg_settlement(&root, TOKEN, &probes),
+            Ok(vec![2, 0])
+        );
+        distant.push(1);
+        fs::write(&path, &distant).unwrap();
+        assert_eq!(
+            read_rust_cfg_settlement(&root, TOKEN, &probes),
+            super::parse_rust_region_cfgs(&distant, TOKEN, &probes)
+        );
         // A region that is none.
         fs::write(root.join(format!("{TOKEN}-9.region")), b"not a region").unwrap();
         assert_eq!(

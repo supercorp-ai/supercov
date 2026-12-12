@@ -23904,6 +23904,26 @@ fn a_rust_run_whose_step_after_the_build_fails_says_so() {
             "fs.read_dir#rust-runtime.settle-under.read-dir",
             "rust-runtime.settle-under.read-dir",
         ),
+        (
+            &["cargo", "test"][..],
+            "fs.open#rust-runtime.settle-under.open",
+            "rust-runtime.settle-under.open",
+        ),
+        (
+            &["cargo", "test"][..],
+            "fs.read_to_end_from#rust-runtime.settle-under.header",
+            "rust-runtime.settle-under.header",
+        ),
+        (
+            &["cargo", "test"][..],
+            "fs.seek#rust-runtime.settle-under.seek",
+            "rust-runtime.settle-under.seek",
+        ),
+        (
+            &["cargo", "test"][..],
+            "fs.read_to_end_from#rust-runtime.settle-under.cfgs",
+            "rust-runtime.settle-under.cfgs",
+        ),
     ] {
         let project = Project::empty("rust-settlement");
         project.write(
