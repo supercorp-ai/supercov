@@ -215,7 +215,12 @@ var storageKey = "__supercov_coverage_" + testId;
 var phaseStorageKey = "__supercov_phase";
 var pendingDefaults = /* @__PURE__ */ new Map();
 function vectorKey(vector) {
-  return vector.values.map((value) => value === null ? "-" : value ? "T" : "F").join("") + ":" + (vector.outcome ? "T" : "F");
+  let key = "";
+  for (let index = 0; index < vector.values.length; index += 1) {
+    const value = vector.values[index];
+    key += value === null ? "-" : value ? "T" : "F";
+  }
+  return key + (vector.outcome ? ":T" : ":F");
 }
 function getFs() {
   if (isBrowser || typeof process === "undefined")
@@ -230,13 +235,33 @@ function getFs() {
 function emptyEventLog() {
   return { type: [], id: [], vector: [], timestampMs: [], phaseId: [], environment: [] };
 }
-// The events as they were recorded, each the object hitEvent or
-// decisionEvent built, in their key order.
-function eventObjects(log) {
+// One slot per point, shared by aliases, repeated evaluations of a file and
+// calls by id. Slots keep neither a file nor an old snapshot alive.
+function pointSlot(into, id) {
+  let slot = builtinMapGet.call(into.points, id);
+  if (slot === void 0) {
+    slot = { id, epoch: 0, reset: void 0, position: -1, phase: void 0 };
+    builtinMapSet.call(into.points, id, slot);
+  }
+  return slot;
+}
+function includePoint(into, slot) {
+  if (slot.reset !== into.reset) {
+    slot.reset = into.reset;
+    slot.position = into.hits.length;
+    slot.phase = void 0;
+    into.hits[slot.position] = slot.id;
+  }
+}
+// Snapshot hits already carry their position. A restored browser event
+// can also name an id absent from the hit list.
+function eventObjects(log, hits) {
   const events = new Array(log.id.length);
   for (let position = 0; position < events.length; position += 1) {
     const phaseId = log.phaseId[position];
-    events[position] = log.type[position] === "hit" ? hitEvent(log.id[position], log.timestampMs[position], phaseId, log.environment[position]) : decisionEvent(log.id[position], log.vector[position], log.timestampMs[position], phaseId, log.environment[position]);
+    const raw = log.id[position];
+    const id = typeof raw === "number" ? hits[raw] : raw;
+    events[position] = log.type[position] === "hit" ? hitEvent(id, log.timestampMs[position], phaseId, log.environment[position]) : decisionEvent(id, log.vector[position], log.timestampMs[position], phaseId, log.environment[position]);
   }
   return events;
 }
@@ -244,7 +269,9 @@ function createState() {
   var _a8, _b, _c, _d;
   const state2 = {
     decisions: /* @__PURE__ */ new Map(),
-    hits: /* @__PURE__ */ new Set(),
+    hits: [],
+    points: /* @__PURE__ */ new Map(),
+    reset: {},
     // The events as columns, one entry per event: a first hit of every point
     // of every test was an object of its own, millions on a large suite,
     // turned into columns again for the evidence (eventColumns).
@@ -305,7 +332,7 @@ function createState() {
       });
     }
     for (const id of (_c = stored.hits) != null ? _c : [])
-      state2.hits.add(id);
+      includePoint(state2, pointSlot(state2, id));
     for (const event of (_d = stored.events) != null ? _d : [])
       recordEvent(state2, event.type, event.id, event.vector, event.timestampMs, event.phaseId, event.environment);
   } catch (e) {
@@ -397,6 +424,8 @@ function activateProbeV2Key(key, force = false) {
             vectors.clear();
         }
       }
+      for (const slot of state.points.values())
+        slot.epoch = 0;
       for (const outcomes of state.comparisons.values()) {
         for (const outcome of outcomes.keys())
           outcomes.set(outcome, 0);
@@ -541,7 +570,7 @@ function coverageSnapshot() {
   const snapshot = {
     decisions: decisionSnapshot(),
     hits: [...state.hits],
-    events: eventObjects(state.eventLog),
+    events: eventObjects(state.eventLog, state.hits),
     logicals: logicalSnapshot()
   };
   if (state.comparisons.size)
@@ -569,17 +598,12 @@ function coverageSnapshotColumns() {
     }
     return found;
   };
-  // An event that is one of the hits names it by its position in `hits`
-  // (snapshots.mjs's columnarEvents says why).
-  const hitAt = /* @__PURE__ */ new Map();
-  for (let position = 0; position < hits.length; position += 1)
-    hitAt.set(hits[position], position);
   const columns = { id: [], type: [], phase: [], environment: [], t: [], vector: {} };
   let previous = 0;
   for (let position = 0; position < log.id.length; position += 1) {
     const id = log.id[position];
-    const at = hitAt.get(id);
-    columns.id.push(at === void 0 ? id : at);
+    const slot = typeof id === "number" ? void 0 : builtinMapGet.call(state.points, id);
+    columns.id.push(slot !== void 0 && slot.reset === state.reset ? slot.position : id);
     const phaseId = log.phaseId[position];
     columns.type.push(index(tables.types, log.type[position]));
     // An event built without a phase -- phaseId falsy -- has none.
@@ -605,7 +629,8 @@ function coverageSnapshotColumns() {
 }
 function resetCoverage(testId2) {
   state.decisions.clear();
-  state.hits.clear();
+  state.hits = [];
+  state.reset = {};
   state.eventLog = emptyEventLog();
   state.logicals.clear();
   state.comparisons.clear();
@@ -785,7 +810,7 @@ var persistBrowserListenersInstalled = false;
 // How much evidence the document holds. Every part of it only grows until a
 // reset, so the same size twice is the same evidence.
 function evidenceSize() {
-  let size = state.hits.size + state.eventLog.id.length;
+  let size = state.hits.length + state.eventLog.id.length;
   for (const decision of state.decisions.values())
     size += decision.vectors.size;
   for (const vectors of state.logicals.values())
@@ -1713,16 +1738,21 @@ function environmentRequestContext() {
   decodedEnvironmentCarrier = { env, context };
   return context;
 }
-function currentRequestContext() {
+function carriedRequestContext() {
   const stored = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore();
   if (stored !== void 0) {
     if ((stored.scope || stored.phaseId) && !answered(stored))
       return stored;
-    return runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__ ? { scope: runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__ } : {};
+    return void 0;
   }
   const environment = environmentRequestContext();
   if ((environment == null ? void 0 : environment.scope) || (environment == null ? void 0 : environment.phaseId))
     return environment;
+}
+function currentRequestContext() {
+  const carried = carriedRequestContext();
+  if (carried)
+    return carried;
   return runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__ ? { scope: runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__ } : {};
 }
 function activateCoverageScope(scope) {
@@ -2171,7 +2201,11 @@ function currentPhaseId() {
     // Where the process knows which test is running, only that test's phases
     // are honoured; a server process, which learns its test from the request,
     // keeps the carried phase.
-    const context = currentRequestContext();
+    // The fallback active scope carries no phase. A hit outside a request
+    // need not build a context object just to read an absent field.
+    const context = carriedRequestContext();
+    if (!context)
+      return void 0;
     const active = runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__;
     if (context.phaseId && active && !phaseBelongsToAttempt(context.phaseId, active.attemptId))
       return void 0;
@@ -2441,14 +2475,14 @@ function withRequestPhase(handler, event) {
 // Whether `event` was already recorded, recording it if not. Kept per phase,
 // so a first hit looks up its id alone: one key joining the phase, the type
 // and the id was built and hashed for every first hit of every test.
-function eventSeen(seen, type, id, vector, phaseId) {
+function eventSeen(seen, type, id, vector, phaseId, decisionKey) {
   const phase = phaseId != null ? phaseId : "unscoped";
   let keys = builtinMapGet.call(seen, phase);
   if (keys === void 0) {
     keys = /* @__PURE__ */ new Set();
     builtinMapSet.call(seen, phase, keys);
   }
-  const key = type === "hit" ? id : `${type}\0${type === "decision" ? `${id}:${vectorKey(vector)}` : id}`;
+  const key = type === "hit" ? id : `${type}\0${type === "decision" ? `${id}:${decisionKey === void 0 ? vectorKey(vector) : decisionKey}` : id}`;
   if (builtinSetHas.call(keys, key))
     return true;
   builtinSetAdd.call(keys, key);
@@ -2462,20 +2496,22 @@ function phaseEventKey(phaseId) {
 // An event's fields into the columns, unless it was recorded already; what
 // hitEvent or decisionEvent would build of them is what coverageSnapshot
 // gives back.
-function recordEvent(into, type, id, vector, timestampMs, phaseId, environment) {
-  if (eventSeen(into.eventKeys, type, id, vector, phaseEventKey(phaseId)))
+function recordEvent(into, type, id, vector, timestampMs, phaseId, environment, decisionKey) {
+  if (eventSeen(into.eventKeys, type, id, vector, phaseEventKey(phaseId), decisionKey))
     return false;
-  const log = into.eventLog;
+  appendEvent(into.eventLog, type, id, vector, timestampMs, phaseId, environment);
+  return true;
+}
+function appendEvent(log, type, id, vector, timestampMs, phaseId, environment) {
   log.type[log.type.length] = type;
   log.id[log.id.length] = id;
   log.vector[log.vector.length] = vector;
   log.timestampMs[log.timestampMs.length] = timestampMs;
   log.phaseId[log.phaseId.length] = phaseId;
   log.environment[log.environment.length] = environment;
-  return true;
 }
-function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment) {
-  if (!recordEvent(state, type, id, vector, timestampMs, phaseId, environment))
+function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment, decisionKey) {
+  if (!recordEvent(state, type, id, vector, timestampMs, phaseId, environment, decisionKey))
     return false;
   workerEvidenceChanged();
   return true;
@@ -2485,16 +2521,10 @@ function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment)
 // each built and serialized its record before the transport dropped it as a
 // repeat.
 function coverageHit(id) {
+  const slot = pointSlot(state, id);
   const clock = state.probeV2Clock;
-  if (clock.fast && state.hitEpochs !== void 0 && builtinMapGet.call(state.hitEpochs, id) === clock.e)
+  if (clock.fast && slot.epoch === clock.e)
     return;
-  recordCoverageHit(id);
-}
-// resetCoverage forces a fresh epoch, so a hit skipped above was recorded in
-// this epoch after the last reset and is in state.hits already.
-function recordCoverageHit(id) {
-  builtinSetAdd.call(state.hits, id);
-  const clock = state.probeV2Clock;
   let epoch = clock.e;
   if (!clock.fast) {
     const previousEpoch = clock.e;
@@ -2504,20 +2534,31 @@ function recordCoverageHit(id) {
   } else if (epoch !== epoch) {
     epoch = resolveProbeV2Epoch();
   }
-  if (!state.hitEpochs)
-    state.hitEpochs = /* @__PURE__ */ new Map();
-  if (builtinMapGet.call(state.hitEpochs, id) === epoch)
+  recordPoint(slot, epoch);
+}
+function recordPoint(slot, epoch) {
+  if (slot.epoch === epoch)
     return;
-  builtinMapSet.call(state.hitEpochs, id, epoch);
+  slot.epoch = epoch;
+  includePoint(state, slot);
+  const id = slot.id;
   const timestampMs = Date.now();
   const phaseId = currentPhaseId();
   if (isBrowser) {
     if (recordBrowserEvent("hit", id, void 0, timestampMs, phaseId, "browser"))
       persistBrowser();
   } else if (state.runtimeSnapshots) {
-    // What appendServer does with a snapshot-kept run's record, without the
-    // record: an object built per first hit only to be read once.
-    recordBrowserEvent("hit", id, void 0, timestampMs, phaseId, "server");
+    // Most points are reached in just one phase of a test. Keep that phase
+    // on the point and use the per-phase sets only for additional phases.
+    const phase = phaseId || "unscoped";
+    if (slot.phase === phase)
+      return;
+    if (slot.phase === void 0)
+      slot.phase = phase;
+    else if (eventSeen(state.eventKeys, "hit", id, void 0, phase))
+      return;
+    appendEvent(state.eventLog, "hit", slot.position, void 0, timestampMs, phaseId, "server");
+    workerEvidenceChanged();
   } else {
     appendServerHit(id, timestampMs, phaseId);
   }
@@ -2565,6 +2606,7 @@ function registerProbeV2(definition) {
     key: definition.key,
     pointCount,
     pointNames: [],
+    pointSlots: [],
     pointAliases: probeAliases(definition.pointAliases),
     decisionNames: [],
     decisionAliases: probeAliases(definition.decisionAliases),
@@ -2677,9 +2719,13 @@ function coverageHitV2(file, index) {
 // hits as calls, 2 s of one worker's time.
 var recordCoverageHitV2Apart = typeof Proxy === "function" ? new Proxy(recordCoverageHitV2, {}) : recordCoverageHitV2;
 function recordCoverageHitV2(file, index) {
-  const id = probePointName(file, index);
-  if (!id)
-    return;
+  let slot = file.pointSlots[index];
+  if (slot === void 0) {
+    const id = probePointName(file, index);
+    if (!id)
+      return;
+    slot = file.pointSlots[index] = pointSlot(state, id);
+  }
   const fallbackEpoch = !file.clock.fast;
   const previousEpoch = file.clock.e;
   if (fallbackEpoch)
@@ -2691,12 +2737,10 @@ function recordCoverageHitV2(file, index) {
     if (file.hitEpochs[index] === epoch)
       return;
     file.hitEpochs[index] = epoch;
-    // New in this context for this file: recordCoverageHit makes the check
-    // coverageHit would, across files and aliases, without a second lookup.
-    recordCoverageHit(id);
+    recordPoint(slot, epoch);
     const selections = file.selectionPoints;
     if (selections !== void 0 && index >= selections[0] && index < selections[0] + 4 * selections[1])
-      recordLogicalOutcome(id, index - selections[0] & 3);
+      recordLogicalOutcome(slot.id, index - selections[0] & 3);
   } finally {
     if (fallbackEpoch)
       file.clock.e = previousEpoch;
@@ -3846,10 +3890,10 @@ function mcdcEnd(frame, value) {
   const timestampMs = Date.now();
   const phaseId = currentPhaseId();
   if (isBrowser) {
-    if (recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "browser"))
+    if (recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "browser", key))
       persistBrowser();
   } else if (state.runtimeSnapshots) {
-    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server");
+    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server", key);
   } else {
     appendServerDecision(phaseId ? { type: "decision", id: decision.id, vector, timestampMs, phaseId } : { type: "decision", id: decision.id, vector, timestampMs });
   }
