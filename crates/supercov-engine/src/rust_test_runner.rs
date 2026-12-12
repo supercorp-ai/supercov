@@ -808,6 +808,20 @@ pub(crate) fn rust_libtest_selection(
     })
 }
 
+/// Independent native test processes and standalone doctest workers
+/// share the same libtest limit, with a command-line override first.
+pub(crate) fn libtest_parallelism(requested: Option<usize>) -> usize {
+    requested
+        .or_else(|| {
+            std::env::var("RUST_TEST_THREADS")
+                .ok()?
+                .parse::<std::num::NonZeroUsize>()
+                .ok()
+                .map(usize::from)
+        })
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+}
+
 fn parse_libtest_threads(value: &str) -> Result<usize, RustTestRunnerError> {
     match value.parse::<usize>() {
         Ok(0) => Err(RustTestRunnerError::UnsupportedCommand(
@@ -2574,16 +2588,7 @@ pub fn run_prepared_rust_tests(
     // Each child runs just one test. Apply libtest's concurrency setting
     // here, where the independent test processes are actually scheduled.
     let requested = libtest_selection.test_threads;
-    let workers = requested
-        .or_else(|| {
-            std::env::var("RUST_TEST_THREADS")
-                .ok()?
-                .parse::<std::num::NonZeroUsize>()
-                .ok()
-                .map(usize::from)
-        })
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
-        .min(tasks.len().max(1));
+    let workers = libtest_parallelism(requested).min(tasks.len().max(1));
     let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
     let next = AtomicUsize::new(0);
     let outcomes = Mutex::new(Vec::<Result<ProcessOutcome, String>>::with_capacity(
