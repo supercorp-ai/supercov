@@ -1519,6 +1519,26 @@ test("without an async hook a probe's epoch is NaN, so each request works out it
   assert.equal(hits, 1);
 });
 
+test("only reached decisions allocate vectors and each test records them independently", async () => {
+  const { registerProbeV2, resetCoverage, coverageSnapshot, mcdcEndV2 } = await import("../../runtime/javascript/runtime.mjs");
+  const file = registerProbeV2({ key: "lazy", points: 0, decisionWidths: [2, 7, 6, 2], decisionAliases: [3, 0] });
+  assert.deepEqual(file.decisionEpochs, [undefined, undefined, undefined, undefined]);
+  for (const attempt of ["first", "second"]) {
+    resetCoverage(attempt);
+    file.end(0, 2, 1);
+    file.end(3, 2, 1);
+    assert.equal(mcdcEndV2(file, 1, 1, false), false);
+    file.end(1, 1);
+    file.end(2, 0);
+    assert.equal(file.decisionEpochs[2], undefined);
+    assert.deepEqual(coverageSnapshot().decisions, [
+      { id: "~dlazy.0", vectors: [{ values: [true, null], outcome: true }] },
+      { id: "~dlazy.1", vectors: [{ values: [false, null, null, null, null, null, null], outcome: false }] },
+    ]);
+  }
+  resetCoverage();
+});
+
 // Vitest evaluates a module again for every test file, and each evaluation
 // registers its file anew. The runtime keeps no evaluation alive once no
 // module holds its file, and the epochs' wrap still clears every live file.
@@ -1526,7 +1546,7 @@ test("a registered file no module holds is collected, and the epochs' wrap clear
   const runtimeUrl = new URL("../../runtime/javascript/runtime.mjs", import.meta.url).href;
   const script = `
     const runtime = await import(${JSON.stringify(runtimeUrl)});
-    const definition = (key) => ({ file: "src/" + key + ".js", key, points: 2, decisionWidths: [2], pointAliases: [], decisionAliases: [] });
+    const definition = (key) => ({ file: "src/" + key + ".js", key, points: 2, decisionWidths: [2, 7, 1], pointAliases: [], decisionAliases: [] });
     const collected = new Set();
     const registry = new FinalizationRegistry((key) => collected.add(key));
     const evaluations = 5000;
@@ -1535,6 +1555,8 @@ test("a registered file no module holds is collected, and the epochs' wrap clear
     const live = runtime.registerProbeV2(definition("live"));
     runtime.resetCoverage("wrap");
     live.hitEpochs[0] === live.clock.e || live.hit(0);
+    live.end(0, 1);
+    live.end(1, 1);
     const before = live.hitEpochs[0];
     for (let round = 0; round < 20 && collected.size < evaluations; round += 1) {
       globalThis.gc();
@@ -1547,6 +1569,7 @@ test("a registered file no module holds is collected, and the epochs' wrap clear
     const held = [...state.probeV2Files].map((entry) => entry.deref()?.key);
     state.probeV2NextEpoch = 4294967294;
     runtime.resetCoverage("past the wrap");
+    if (live.decisionEpochs[0][2] !== 0 || live.decisionEpochs[1].size || live.decisionEpochs[2] !== undefined) throw Error("decision epochs after wrap");
     console.log(JSON.stringify({ collected: collected.size, held, before, after: live.hitEpochs[0], epoch: live.clock.e, later: later.key }));
   `;
   const ran = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], { encoding: "utf8", timeout: 30000 });
