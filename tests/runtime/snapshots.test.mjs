@@ -202,3 +202,38 @@ test("Vitest decision references restore interleaved vectors and repeated phases
     runtime.resetCoverage();
   }
 });
+
+test("numbered hits and decisions preserve intervening phases and clock reversals", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  runtime.resetCoverage("runs");
+  const file = runtime.registerProbeV2({ key: "runs", points: 3, decisionWidths: [1] });
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+  const now = Date.now;
+  try {
+    let time = 101;
+    Date.now = () => time;
+    file.hit(1);
+    file.end(0, 2, true);
+    runtime.withCoverageCarrier({ scope, phaseId: "other" }, () => {
+      file.end(0, 2, true);
+      file.hit(1);
+    });
+    file.hit(0);
+    time = 90;
+    file.hit(2);
+    file.end(0, 1, false);
+    const grouped = runtime.coverageSnapshotColumns(true);
+    assert.deepEqual(grouped.eventRuns.data, [101, -1, 2, 0, -1, 0, 0, 2, -1, 0, 0, -1, 1, 1, -11, -1, 2, 2, -2]);
+    for (const snapshot of [grouped, runtime.coverageSnapshotColumns()]) {
+      const decoded = eventsOfColumns(snapshot);
+      assert.deepEqual(decoded.events.map(e => e.timestampMs), [101, 101, 101, 101, 101, 90, 90]);
+      assert.deepEqual(decoded.events.map(e => e.phaseId), [undefined, undefined, "other", "other", undefined, undefined, undefined]);
+      assert.deepEqual(decoded, runtime.coverageSnapshot());
+    }
+  } finally {
+    Date.now = now;
+    runtime.resetCoverage("done");
+  }
+});

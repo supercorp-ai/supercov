@@ -233,7 +233,7 @@ function getFs() {
   }
 }
 function emptyEventLog() {
-  return { type: [], id: [], vector: [], timestampMs: [], phaseId: [], environment: [] };
+  return { entries: [], runs: [] };
 }
 // One slot per point, shared by aliases, repeated evaluations of a file and
 // calls by id. Slots keep neither a file nor an old snapshot alive.
@@ -256,14 +256,28 @@ function includePoint(into, slot) {
 // Snapshot hits already carry their position. A restored browser event
 // can also name an id absent from the hit list.
 function eventObjects(log, hits) {
-  const events = new Array(log.id.length);
-  for (let position = 0; position < events.length; position += 1) {
-    const phaseId = log.phaseId[position];
-    const raw = log.id[position];
+  const events = new Array(log.entries.length);
+  eachEvent(log, (position, type, raw, vector, time, phase, environment) => {
     const id = typeof raw === "number" ? hits[raw] : raw;
-    events[position] = log.type[position] === "hit" ? hitEvent(id, log.timestampMs[position], phaseId, log.environment[position]) : decisionEvent(id, materializeVector(log.vector[position]), log.timestampMs[position], phaseId, log.environment[position]);
-  }
+    events[position] = type === "hit" ? hitEvent(id, time, phase, environment) : decisionEvent(id, vector, time, phase, environment);
+  });
   return events;
+}
+// A numbered hit needs only its position. A packed vector already names
+// its decision. Only restored and unnumbered events need separate fields.
+function eachEvent(log, visit) {
+  const { entries, runs } = log;
+  let index = 0;
+  for (let at = 0; at < runs.length; at += 4) {
+    const end = runs[at + 3];
+    for (; index < end; index++) {
+      const entry = entries[index];
+      if (typeof entry === "number")
+        visit(index, "hit", entry, void 0, runs[at], runs[at + 1], runs[at + 2]);
+      else
+        visit(index, entry.type, entry.id, "vector" in entry ? entry.vector : materializeVector(entry), runs[at], runs[at + 1], runs[at + 2]);
+    }
+  }
 }
 function createState() {
   var _a8, _b, _c, _d;
@@ -272,9 +286,7 @@ function createState() {
     hits: [],
     points: /* @__PURE__ */ new Map(),
     reset: {},
-    // The events as columns, one entry per event: a first hit of every point
-    // of every test was an object of its own, millions on a large suite,
-    // turned into columns again for the evidence (eventColumns).
+    // One entry per event, with time, phase and environment per run.
     eventLog: emptyEventLog(),
     // Per value-position logical expression (`a && b`, `a || b`, `a ?? b`): the distinct
     // (right operand evaluated?, result truthy?) pairs seen, keyed by branch id.
@@ -610,60 +622,56 @@ function snapshotEventRuns(log) {
       keys.push((value.right ? 2 : 0) + (value.truthy ? 1 : 0));
     logicals.push([id, keys]);
   }
+  const { entries, runs } = log;
   const phases = new Map();
-  const data = [];
+  const data = new Array(entries.length + runs.length / 4 * 3);
   let timestamp = 0;
-  let phase;
-  let count;
-  for (let position = 0; position < log.id.length; position += 1) {
-    if (log.environment[position] !== "server")
+  let position = 0;
+  let next = 0;
+  for (let start = 0; start < runs.length; start += 4) {
+    const time = runs[start];
+    const current = runs[start + 1];
+    if (runs[start + 2] !== "server" || !Number.isSafeInteger(time - timestamp))
       return;
-    const time = log.timestampMs[position];
-    const current = log.phaseId[position] || void 0;
-    if (position === 0 || time !== timestamp || current !== phase) {
-      let at = -1;
-      if (current !== void 0) {
-        at = builtinMapGet.call(phases, current);
-        if (at === void 0) {
-          at = phases.size;
-          builtinMapSet.call(phases, current, at);
-        }
+    let at = -1;
+    if (current) {
+      at = builtinMapGet.call(phases, current);
+      if (at === void 0) {
+        at = phases.size;
+        builtinMapSet.call(phases, current, at);
       }
-      if (!Number.isSafeInteger(time - timestamp))
+    }
+    const end = runs[start + 3];
+    data[next++] = time - timestamp;
+    data[next++] = at;
+    data[next++] = end - position;
+    timestamp = time;
+    for (; position < end; position++) {
+      const entry = entries[position];
+      const id = typeof entry === "number" ? entry : "vector" in entry ? vectors && builtinMapGet.call(vectors, entry.vector) : entry.reference;
+      if (typeof id !== "number")
         return;
-      data.push(time - timestamp, at, 0);
-      count = data.length - 1;
-      timestamp = time;
-      phase = current;
+      data[next++] = id;
     }
-    let id = log.id[position];
-    if (log.type[position] !== "hit") {
-      const vector = log.vector[position];
-      id = vector.values === void 0 ? vector.reference : vectors && builtinMapGet.call(vectors, vector);
-    }
-    if (typeof id !== "number")
-      return;
-    data[count] += 1;
-    data.push(id);
   }
   return { phases: [...phases.keys()], data, decisions, logicals };
 }
 // coverageSnapshot as snapshots.mjs's columnarEvents gives it, built from the
-// columns the events are kept in rather than from an object per event.
+// runs the worker kept without allocating an object for every hit.
 function coverageSnapshotColumns(groupEvents = false) {
   const log = state.eventLog;
   const hits = [...state.hits];
   // The comparisons go with the columns as with the objects: a snapshot
   // without them reads as if no comparison ran.
   const comparisons = state.comparisons.size ? { comparisons: comparisonSnapshot() } : {};
-  if (groupEvents && log.id.length) {
+  if (groupEvents && log.entries.length) {
     const eventRuns = snapshotEventRuns(log);
     if (eventRuns)
       return { hits, ...comparisons, eventRuns };
   }
   const decisions = decisionSnapshot();
   const logicals = logicalSnapshot();
-  if (log.id.length === 0)
+  if (log.entries.length === 0)
     return { decisions, hits, events: [], logicals, ...comparisons };
   const tables = { types: /* @__PURE__ */ new Map(), phases: /* @__PURE__ */ new Map(), environments: /* @__PURE__ */ new Map() };
   const index = (table, value) => {
@@ -676,20 +684,17 @@ function coverageSnapshotColumns(groupEvents = false) {
   };
   const columns = { id: [], type: [], phase: [], environment: [], t: [], vector: {} };
   let previous = 0;
-  for (let position = 0; position < log.id.length; position += 1) {
-    const id = log.id[position];
+  eachEvent(log, (position, type, id, vector, time, phaseId, environment) => {
     const slot = typeof id === "number" ? void 0 : builtinMapGet.call(state.points, id);
     columns.id.push(slot !== void 0 && slot.reset === state.reset ? slot.position : id);
-    const phaseId = log.phaseId[position];
-    columns.type.push(index(tables.types, log.type[position]));
-    // An event built without a phase -- phaseId falsy -- has none.
+    columns.type.push(index(tables.types, type));
     columns.phase.push(phaseId ? index(tables.phases, phaseId) : -1);
-    columns.environment.push(index(tables.environments, log.environment[position]));
-    columns.t.push(log.timestampMs[position] - previous);
-    previous = log.timestampMs[position];
-    if (log.type[position] !== "hit")
-      columns.vector[position] = materializeVector(log.vector[position]);
-  }
+    columns.environment.push(index(tables.environments, environment));
+    columns.t.push(time - previous);
+    previous = time;
+    if (type !== "hit")
+      columns.vector[position] = vector;
+  });
   return {
     decisions,
     hits,
@@ -886,7 +891,7 @@ var persistBrowserListenersInstalled = false;
 // How much evidence the document holds. Every part of it only grows until a
 // reset, so the same size twice is the same evidence.
 function evidenceSize() {
-  let size = state.hits.length + state.eventLog.id.length;
+  let size = state.hits.length + state.eventLog.entries.length;
   for (const decision of state.decisions.values())
     size += decision.vectors.size;
   for (const vectors of state.logicals.values())
@@ -2583,22 +2588,31 @@ function eventSeen(seen, type, id, vector, phaseId, decisionKey) {
 function phaseEventKey(phaseId) {
   return phaseId ? phaseId : void 0;
 }
-// An event's fields into the columns, unless it was recorded already; what
+// An event's fields into the log, unless it was recorded already; what
 // hitEvent or decisionEvent would build of them is what coverageSnapshot
 // gives back.
 function recordEvent(into, type, id, vector, timestampMs, phaseId, environment, decisionKey) {
   if (eventSeen(into.eventKeys, type, id, vector, phaseEventKey(phaseId), decisionKey))
     return false;
-  appendEvent(into.eventLog, type, id, vector, timestampMs, phaseId, environment);
+  const entry = vector && decisionKey === vector && vector.values === void 0 ? vector : { type, id, vector };
+  appendEvent(into.eventLog, entry, timestampMs, phaseId, environment);
   return true;
 }
-function appendEvent(log, type, id, vector, timestampMs, phaseId, environment) {
-  log.type[log.type.length] = type;
-  log.id[log.id.length] = id;
-  log.vector[log.vector.length] = vector;
-  log.timestampMs[log.timestampMs.length] = timestampMs;
-  log.phaseId[log.phaseId.length] = phaseId;
-  log.environment[log.environment.length] = environment;
+// Save each change of timestamp, phase or environment and the exclusive
+// end of that run. Never join equal runs across an intervening event.
+function appendEvent(log, entry, timestampMs, phaseId, environment) {
+  const runs = log.runs;
+  const last = runs.length - 4;
+  const position = log.entries.length;
+  log.entries[position] = entry;
+  if (last >= 0 && runs[last] === timestampMs && runs[last + 1] === phaseId && runs[last + 2] === environment)
+    runs[last + 3] = position + 1;
+  else {
+    runs[last + 4] = timestampMs;
+    runs[last + 5] = phaseId;
+    runs[last + 6] = environment;
+    runs[last + 7] = position + 1;
+  }
 }
 function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment, decisionKey) {
   if (!recordEvent(state, type, id, vector, timestampMs, phaseId, environment, decisionKey))
@@ -2647,7 +2661,7 @@ function recordPoint(slot, epoch) {
       slot.phase = phase;
     else if (eventSeen(state.eventKeys, "hit", id, void 0, phase))
       return;
-    appendEvent(state.eventLog, "hit", slot.position, void 0, timestampMs, phaseId, "server");
+    appendEvent(state.eventLog, slot.position, timestampMs, phaseId, "server");
     workerEvidenceChanged();
   } else {
     appendServerHit(id, timestampMs, phaseId);
@@ -4019,7 +4033,7 @@ function materializeVector(vector) {
 function snapshotDecision(decision, key, width, encoded, outcome) {
   let vector = builtinMapGet.call(decision.vectors, key);
   if (vector === void 0) {
-    vector = { __proto__: null, width, encoded, outcome, decoded: void 0, phase: void 0, reference: 0 };
+    vector = { __proto__: null, type: "decision", id: decision.id, width, encoded, outcome, decoded: void 0, phase: void 0, reference: 0 };
     builtinMapSet.call(decision.vectors, key, vector);
   }
   snapshotDecisionEvent(decision, vector);
@@ -4033,7 +4047,7 @@ function snapshotDecisionEvent(decision, vector) {
       return;
     if (vector.phase === void 0) {
       vector.phase = phase;
-      appendEvent(state.eventLog, "decision", decision.id, vector, timestampMs, phaseId, "server");
+      appendEvent(state.eventLog, vector, timestampMs, phaseId, "server");
       workerEvidenceChanged();
       return;
     }
