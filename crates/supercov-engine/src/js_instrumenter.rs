@@ -6016,7 +6016,7 @@ fn instrument_candidate_with_binding(
     let probe_hit_at_v2 = names.allocate("__scH");
     // The file's own decision end, bound to it like its hit.
     let probe_end_v2 = names.allocate("__scE");
-    let _probe_decisions_v2 = names.allocate("__supercovProbeDecisionsV2");
+    let probe_fixed_v2 = names.allocate("__scD");
     let _probe_complete_v2 = names.allocate("__supercovProbeCompleteV2");
     let parenthesized_assignment_value = names.allocate("__supercovParenthesizedAssignmentValue");
     let with_request_phase = names.allocate("__supercovWithRequestPhase");
@@ -6315,6 +6315,7 @@ fn instrument_candidate_with_binding(
         mcdc_condition: mcdc_condition.clone(),
         mcdc_end: mcdc_end.clone(),
         probe_end_v2: probe_end_v2.clone(),
+        probe_fixed_v2: probe_fixed_v2.clone(),
         names,
         scope_declarations: Vec::new(),
         decision_index: 0,
@@ -6726,7 +6727,10 @@ fn instrument_candidate_with_binding(
                         probe_part(&probe_hit_at_v2, "hit"),
                     ]
                     .into_iter()
-                    .chain((!decision_ids.is_empty()).then(|| probe_part(&probe_end_v2, "end"))),
+                    .chain((!decision_ids.is_empty()).then(|| probe_part(&probe_end_v2, "end")))
+                    .chain(
+                        (!decision_ids.is_empty()).then(|| probe_part(&probe_fixed_v2, "fixed")),
+                    ),
                 ),
                 false,
             ),
@@ -11570,6 +11574,7 @@ struct ControlProbeV2Transformer<'a, 's> {
     /// The file's own decision end, bound to it: `end(decision, vector)`
     /// records the false outcome, `end(decision, vector, 1)` the true one.
     probe_end_v2: String,
+    probe_fixed_v2: String,
     names: CandidateNames<'s>,
     scope_declarations: Vec<Vec<String>>,
     decision_index: usize,
@@ -11719,6 +11724,16 @@ struct AppliedDecision {
     /// number rather than one computed from the temporaries, which then hold
     /// nothing anyone reads (`ValueShape::forced_vector`).
     forced: [Option<u64>; 2],
+}
+
+impl AppliedDecision {
+    // When just the first atom ran, pack its truth and the decision's
+    // outcome separately: a negation can make them different.
+    fn fixed_index(&self, outcome: bool) -> Option<usize> {
+        self.forced[usize::from(outcome)]
+            .filter(|&vector| vector <= 2)
+            .map(|vector| self.index * 4 + (vector as usize - 1) * 2 + usize::from(outcome))
+    }
 }
 
 /// What a decision's caller reads of its temporaries besides the vectors.
@@ -12082,6 +12097,13 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
 
     /// `outcome`, as the code generator prints it.
     fn outcome_text(&self, applied: &AppliedDecision, outcome: bool) -> String {
+        if let Some(index) = applied.fixed_index(outcome) {
+            return format!(
+                "{}({})",
+                self.probe_fixed_v2,
+                crate::js_edits::number(index)
+            );
+        }
         let vector = match applied.forced[usize::from(outcome)] {
             Some(vector) => crate::js_edits::number(vector as usize),
             None => self.encoded_text(applied),
@@ -12322,6 +12344,15 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         // Where the outcome says which conditions were evaluated and what
         // each was, the vector is that number: what the temporaries would sum
         // to at every evaluation that reaches this call.
+        if let Some(index) = applied.fixed_index(outcome) {
+            return self.ast.expression_call(
+                Span::default(),
+                self.identifier(&self.probe_fixed_v2),
+                NONE,
+                self.ast.vec1(Argument::from(self.number(index as u64))),
+                false,
+            );
+        }
         let vector = match applied.forced[usize::from(outcome)] {
             Some(vector) => self.number(vector),
             None => self.encoded(applied),
@@ -18360,7 +18391,7 @@ export function shapes(n: number): unknown {
     }
 
     /// The instrumented code with what records a decision's outcome written
-    /// `END(`, and the decisions' temporaries named `t0`, `t1`, … in the order
+    /// `END(` or `FIXED(`, and the decisions' temporaries named `t0`, `t1`, … in the order
     /// they are declared.
     /// `source` instrumented with the probes off, which are not what these
     /// shapes are of: with them on, a relational condition is also the
@@ -18375,17 +18406,18 @@ export function shapes(n: number): unknown {
 
     fn decision_shape(source: &str, file: &str) -> String {
         let output = without_probes(source, file);
-        // The file's own end, `__scE<n>`, bound beside its hit.
-        let bound = output
-            .code
-            .find("= __scF")
-            .and_then(|_| output.code.find("__scE"))
-            .expect("an outcome is recorded");
-        let length = output.code[bound..]
-            .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
-            .unwrap();
-        let call = format!("{}(", &output.code[bound..bound + length]);
-        let code = output.code.replace(&call, "END(");
+        let mut code = output.code;
+        for (binding, replacement) in [(".end", "END("), (".fixed", "FIXED(")] {
+            let at = code.find(binding).expect("an outcome is recorded");
+            let name = code[..at]
+                .rsplit_once(" = ")
+                .unwrap()
+                .0
+                .split_whitespace()
+                .last()
+                .unwrap();
+            code = code.replace(&format!("{name}("), replacement);
+        }
         let mut names: Vec<&str> = Vec::new();
         let mut shaped = String::new();
         let mut rest = code.as_str();
@@ -18467,9 +18499,9 @@ export function shapes(n: number): unknown {
             "\t\t}\n\t\tt3 && END(1, t3 + +!!t4 + 3 * +!!t5);\n\t}",
             // A lone condition's value is the outcome: each branch records its
             // one vector, and the test is left as written.
-            "if (!list) {\n\t\tEND(2, 2, 1);",
-            "} else {\n\t\tEND(2, 1);",
-            "return list ? (void END(3, 2, 1), list[0]) : (void END(3, 1), undefined);",
+            "if (!list) {\n\t\tFIXED(11);",
+            "} else {\n\t\tFIXED(8);",
+            "return list ? (void FIXED(15), list[0]) : (void FIXED(12), undefined);",
         ] {
             assert!(shaped.contains(expected), "{expected}\n{shaped}");
         }
@@ -18498,18 +18530,18 @@ export function shapes(n: number): unknown {
             "src/guards.ts",
         );
         for expected in [
-            "if (item < 0) {\n\t\t\t\t\t\tEND(0, 2, 1);",
-            "continue;\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(0, 1);",
-            "if (item > 9) {\n\t\t\t\t\t\tEND(1, 2, 1);",
-            "break;\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(1, 1);",
+            "if (item < 0) {\n\t\t\t\t\t\tFIXED(3);",
+            "continue;\n\t\t\t\t\t}\n\t\t\t\t\t1 && FIXED(0);",
+            "if (item > 9) {\n\t\t\t\t\t\tFIXED(7);",
+            "break;\n\t\t\t\t\t}\n\t\t\t\t\t1 && FIXED(4);",
             // Its last statement is an `if`, which may run to its end.
-            "if (t0 = 1, item === 5) {\n\t\t\t\t\t\tEND(2, 2, 1), t0 = 0;",
-            "t0 && END(2, 1);",
-            "if (n) {\n\t\t\t\t\t\t\t\tEND(3, 2, 1);",
-            "return n;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\t1 && END(3, 1);",
-            "throw new Error(\"seven\");\n\t\t\t\t\t}\n\t\t\t\t\t1 && END(4, 1);",
-            "done: if (t1 = 1, n > 3) {\n\t\t\tEND(5, 2, 1), t1 = 0;",
-            "\t\t}\n\t\tt1 && END(5, 1);",
+            "if (t0 = 1, item === 5) {\n\t\t\t\t\t\tFIXED(11), t0 = 0;",
+            "t0 && FIXED(8);",
+            "if (n) {\n\t\t\t\t\t\t\t\tFIXED(15);",
+            "return n;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\t1 && FIXED(12);",
+            "throw new Error(\"seven\");\n\t\t\t\t\t}\n\t\t\t\t\t1 && FIXED(16);",
+            "done: if (t1 = 1, n > 3) {\n\t\t\tFIXED(23), t1 = 0;",
+            "\t\t}\n\t\tt1 && FIXED(20);",
         ] {
             assert!(shaped.contains(expected), "{expected}\n{shaped}");
         }
@@ -18536,14 +18568,14 @@ export function shapes(n: number): unknown {
             // The label stays on its loop, for `continue walk`.
             // A lone condition keeps only the frame, which says a test ran
             // whose outcome is not yet recorded.
-            "{\n\t\twalk: while (t0 = 1, i < limit) {\n\t\t\tEND(0, 2, 1), t0 = 0;",
-            "\t\t}\n\t\tt0 && END(0, 1);\n\t}",
+            "{\n\t\twalk: while (t0 = 1, i < limit) {\n\t\t\tFIXED(3), t0 = 0;",
+            "\t\t}\n\t\tt0 && FIXED(0);\n\t}",
             // A `do … while` body runs before its test: the frame says whether
             // one came before this iteration, and starts cleared.
-            "{\n\t\tt1 = 0;\n\t\tdo {\n\t\t\tt1 && (END(2, 2, 1), t1 = 0);",
-            "} while (t1 = 1, i > 0);\n\t\tt1 && END(2, 1);\n\t}",
-            "for (let j = 0; t2 = 1, j < limit; j++) {\n\t\t\tEND(3, 2, 1), t2 = 0;",
-            "\t\t}\n\t\tt2 && END(3, 1);\n\t}",
+            "{\n\t\tt1 = 0;\n\t\tdo {\n\t\t\tt1 && (FIXED(11), t1 = 0);",
+            "} while (t1 = 1, i > 0);\n\t\tt1 && FIXED(8);\n\t}",
+            "for (let j = 0; t2 = 1, j < limit; j++) {\n\t\t\tFIXED(15), t2 = 0;",
+            "\t\t}\n\t\tt2 && FIXED(12);\n\t}",
         ] {
             assert!(shaped.contains(expected), "{expected}\n{shaped}");
         }
@@ -18620,7 +18652,7 @@ export function shapes(n: number): unknown {
             "src/defaults.ts",
         );
         assert!(
-            shaped.contains("n > 5 ? (void END(0, 2, 1), \"high\") : (void END(0, 1), \"low\")"),
+            shaped.contains("n > 5 ? (void FIXED(3), \"high\") : (void FIXED(0), \"low\")"),
             "{shaped}"
         );
         assert!(!shaped.contains("=> {"), "{shaped}");
@@ -18642,7 +18674,7 @@ export function shapes(n: number): unknown {
         );
         for expected in [
             "static {\n\t\tlet t0;\n",
-            "if (t0 = 1, n > 1) {\n\t\t\t\tEND(0, 2, 1), t0 = 0;",
+            "if (t0 = 1, n > 1) {\n\t\t\t\tFIXED(3), t0 = 0;",
             // A parameter default has no body to declare in: the arrow holds
             // the whole conditional expression, so its branches still see
             // what the test narrowed.

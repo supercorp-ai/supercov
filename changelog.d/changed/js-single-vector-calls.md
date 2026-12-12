@@ -1,0 +1,1 @@
+- Repeated JavaScript decisions with one known condition now check one number before recording the same outcome again.

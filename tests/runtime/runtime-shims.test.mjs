@@ -1869,6 +1869,34 @@ test("a test's spy on Map, Set or Array methods sees none of the runtime's calls
   assert.equal(decisions, 1);
 });
 
+test("fixed decisions keep the atom separate from the outcome across phases and resets", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  const file = runtime.registerProbeV2({ key: "fixed", points: 0, decisionWidths: [1, 1, 2] });
+  for (const testId of ["one", "two"]) {
+    runtime.resetCoverage(testId);
+    const scope = { version: 1, runId: "run", workerId: "w", testId, testKey: testId, retry: 0, attemptId: testId };
+    for (const phaseId of ["p", "q", "p"]) {
+      runtime.withCoverageCarrier({ scope, phaseId }, () => {
+        for (const index of [1, 2, 4, 7, 1, 2, 4, 7, 8, 2 ** 32, -1, 4.5]) file.fixed(index);
+        file.end(0, 1, true);
+        file.end(1, 2, true);
+        file.end(2, 1);
+      });
+    }
+    const snapshot = runtime.coverageSnapshot();
+    assert.deepEqual(snapshot.decisions.map(d => d.vectors), [
+      [{ values: [false], outcome: true }, { values: [true], outcome: false }],
+      [{ values: [false], outcome: false }, { values: [true], outcome: true }],
+      [{ values: [false, null], outcome: false }],
+    ]);
+    for (const phase of ["p", "q"]) {
+      assert.deepEqual(snapshot.events.filter(e => e.phaseId === phase).map(e => e.vector),
+        snapshot.decisions.flatMap(d => d.vectors));
+    }
+  }
+});
+
 test("decision events distinguish width, outcome, phase and decision across both probe APIs", async () => {
   const runtime = await import("../../runtime/javascript/runtime.mjs");
   const { columnarEvents } = await import("../../runtime/javascript/snapshots.mjs");

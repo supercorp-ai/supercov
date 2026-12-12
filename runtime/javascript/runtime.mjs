@@ -417,6 +417,7 @@ function activateProbeV2Key(key, force = false) {
         if (file === void 0)
           continue;
         file.hitEpochs.fill(0);
+        file.fixedEpochs.fill(0);
         for (const vectors of file.decisionEpochs) {
           if (vectors.size === void 0)
             vectors.fill(0);
@@ -2690,6 +2691,7 @@ function registerProbeV2(definition) {
     decisionWidths: definition.decisionWidths,
     clock: state.probeV2Clock,
     hitEpochs: new Uint32Array(pointCount),
+    fixedEpochs: new Uint32Array(4 * definition.decisionWidths.length),
     // A narrow decision's vectors in an array, a wide one's in a Map, told
     // apart by `size`, which only the Map has: `instanceof Uint32Array` read
     // the global on every evaluation, and under Vitest's jsdom environment
@@ -2727,6 +2729,14 @@ function registerProbeV2(definition) {
   file.hit = (index) => {
     if (hitEpochs[index] !== clock.e)
       recordCoverageHitV2Apart(file, index);
+  };
+  // One atom, known at the call site. The hot path has the same
+  // single epoch check as a hit. The recorder still handles deduplication
+  // with other probes for this decision and resolves the current context.
+  const fixedEpochs = file.fixedEpochs;
+  file.fixed = (index) => {
+    if (fixedEpochs[index] !== clock.e)
+      recordFixedApart(file, index);
   };
   // What a decision's outcome calls: this file's end, by decision alone, with
   // its vector and the outcome, which a false one leaves out (`end(3, 1)`,
@@ -2850,6 +2860,13 @@ function mcdcEndV2(file, decisionIndex, encoded, value) {
 }
 // Keep the recorder out of the hot probe's inlining budget, as for hits.
 var recordMcdcEndV2Apart = typeof Proxy === "function" ? new Proxy(recordMcdcEndV2, {}) : recordMcdcEndV2;
+var recordFixedApart = typeof Proxy === "function" ? new Proxy(recordFixed, {}) : recordFixed;
+function recordFixed(file, index) {
+  if (!Number.isSafeInteger(index) || index < 0 || index >= file.fixedEpochs.length)
+    return;
+  file.fixedEpochs[index] = file.clock.e;
+  recordMcdcEndV2(file, Math.floor(index / 4), 1 + (index >> 1 & 1), index & 1);
+}
 function recordMcdcEndV2(file, decisionIndex, encoded, value) {
   const id = probeDecisionName(file, decisionIndex);
   if (!id || !Number.isSafeInteger(encoded) || encoded < 0)
