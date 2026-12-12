@@ -274,7 +274,10 @@ struct RuntimeSnapshotWire {
 /// each decision event's vector under its position. An `id` is the event's
 /// id, or, where it is one of the snapshot's hits, that hit's position in
 /// `hits`: a test's every first hit is in both, and writing each id twice
-/// was a third of what a test's evidence held.
+/// was a third of what a test's evidence held. A negative id is a decision
+/// event: -1 is the first vector of the first decision, then the remaining
+/// vectors in decision order. Each such event still has its own timestamp,
+/// environment and phase.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -293,13 +296,14 @@ struct EventColumns {
 }
 
 /// An event's id as a column holds it: written out, or the position of the
-/// snapshot's hit it is.
+/// snapshot's hit or decision observation it is.
 enum EventId {
     Text(String),
     Hit(usize),
+    Observation(usize),
 }
 
-/// Written out, or a hit's position.
+/// Written out, or a signed position.
 #[cfg(test)]
 impl schemars::JsonSchema for EventId {
     fn schema_name() -> std::borrow::Cow<'static, str> {
@@ -307,7 +311,7 @@ impl schemars::JsonSchema for EventId {
     }
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "anyOf": [generator.subschema_for::<String>(), generator.subschema_for::<usize>()]
+            "anyOf": [generator.subschema_for::<String>(), generator.subschema_for::<i64>()]
         })
     }
 }
@@ -318,10 +322,16 @@ impl<'de> Deserialize<'de> for EventId {
         impl serde::de::Visitor<'_> for Visitor {
             type Value = EventId;
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("an event id or the position of a hit")
+                formatter.write_str("an event id or the position of a hit or decision vector")
             }
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<EventId, E> {
                 Ok(EventId::Text(value.to_owned()))
+            }
+            // JSON delivers negative integers here and nonnegative ones to visit_u64.
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<EventId, E> {
+                Ok(EventId::Observation(
+                    usize::try_from(!value).unwrap_or(usize::MAX),
+                ))
             }
             // A position no snapshot has is refused where it is looked up.
             fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<EventId, E> {
@@ -333,7 +343,12 @@ impl<'de> Deserialize<'de> for EventId {
 }
 
 impl EventColumns {
-    fn decode(self, hits: &[String], phase_only: bool) -> Result<Vec<RuntimeEvent>, String> {
+    fn decode(
+        self,
+        hits: &[String],
+        decisions: &[DecisionSnapshot],
+        phase_only: bool,
+    ) -> Result<Vec<RuntimeEvent>, String> {
         let count = self.id.len();
         if [
             self.event_type.len(),
@@ -351,15 +366,8 @@ impl EventColumns {
         let mut vectors = self.vector.into_iter().peekable();
         let mut timestamp = 0_i64;
         let mut events = Vec::with_capacity(if phase_only { 0 } else { count });
+        let mut observations = None;
         for (index, id) in self.id.into_iter().enumerate() {
-            let id = match id {
-                EventId::Text(id) => std::borrow::Cow::Owned(id),
-                EventId::Hit(at) => std::borrow::Cow::Borrowed(
-                    hits.get(at)
-                        .ok_or("an event naming a hit the snapshot does not have")?
-                        .as_str(),
-                ),
-            };
             timestamp = timestamp
                 .checked_add(self.t[index])
                 .ok_or("an event timestamp overflows")?;
@@ -384,6 +392,31 @@ impl EventColumns {
             let vector = vectors
                 .next_if(|(at, _)| *at == index)
                 .map(|(_, vector)| vector);
+            let mut observed = None;
+            let id = match id {
+                EventId::Text(id) => std::borrow::Cow::Owned(id),
+                EventId::Hit(at) => std::borrow::Cow::Borrowed(
+                    hits.get(at)
+                        .ok_or("an event naming a hit the snapshot does not have")?
+                        .as_str(),
+                ),
+                EventId::Observation(at) => {
+                    if event_type != "decision" || vector.is_some() {
+                        return Err("invalid decision event reference".into());
+                    }
+                    let table = observations.get_or_insert_with(|| {
+                        decisions
+                            .iter()
+                            .flat_map(|d| d.vectors.iter().map(|v| (d.id.as_str(), v)))
+                            .collect::<Vec<_>>()
+                    });
+                    let &(name, value) = table
+                        .get(at)
+                        .ok_or("an event naming a missing decision vector")?;
+                    observed = Some(value);
+                    std::borrow::Cow::Borrowed(name)
+                }
+            };
             // Validate every event, including its timestamp delta and table
             // references. Only allocate strings for events the view uses.
             if phase_only && phase_id.is_none() {
@@ -392,7 +425,7 @@ impl EventColumns {
             events.push(RuntimeEvent {
                 event_type: event_type.clone(),
                 id: id.into_owned(),
-                vector,
+                vector: vector.or_else(|| observed.cloned()),
                 timestamp_ms: timestamp,
                 phase_id,
                 environment: environment.clone(),
@@ -421,7 +454,7 @@ impl RuntimeSnapshotWire {
             // An events-only record also establishes the presence of
             // observations for the runner's identity checks.
             let phase_only = explicit_only && !wire.hits.is_empty();
-            events.extend(columns.decode(&wire.hits, phase_only)?);
+            events.extend(columns.decode(&wire.hits, &wire.decisions, phase_only)?);
         }
         Ok(RuntimeSnapshot {
             decisions: wire.decisions,
@@ -5344,6 +5377,58 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("an event naming a hit")
+        );
+    }
+
+    #[test]
+    fn decision_positions_rebuild_the_exact_vector_and_validate_omitted_events() {
+        let mut snapshot = serde_json::json!({
+            "decisions":[
+                {"id":"d", "vectors":[{"values":[true,null],"outcome":true}, {"values":[false,true],"outcome":false}]},
+                {"id":"e", "vectors":[{"values":[true],"outcome":true}]}
+            ],
+            "eventColumns":{
+                "types":["decision","hit"],"phases":["p"],"environments":["server"],
+                "id":[-1,-3,-2,-1],"type":[0,0,0,0],"phase":[-1,0,0,0],
+                "environment":[0,0,0,0],"t":[11,-2,3,7]
+            }
+        });
+        let read: RuntimeSnapshot = serde_json::from_value(snapshot.clone()).unwrap();
+        for (index, (decision, vector, time)) in [(0, 0, 11), (1, 0, 9), (0, 1, 12), (0, 0, 19)]
+            .into_iter()
+            .enumerate()
+        {
+            let event = &read.events[index];
+            assert_eq!(event.id, read.decisions[decision].id);
+            assert_eq!(
+                event.vector.as_ref(),
+                Some(&read.decisions[decision].vectors[vector])
+            );
+            assert_eq!(event.timestamp_ms, time);
+            assert_eq!(event.phase_id.as_deref(), (index > 0).then_some("p"));
+        }
+        let mut record = serde_json::to_value(raw("a", 0, "passed", &[])).unwrap();
+        record["provenance"]["runner"] = serde_json::json!("vitest");
+        record["runtime"] = serde_json::json!([snapshot]);
+        let parse =
+            |value: &serde_json::Value| javascript_view_result(&serde_json::to_vec(value).unwrap());
+        assert_eq!(parse(&record).unwrap().runtime[0], read);
+        record["runtime"][0]["hits"] = serde_json::json!(["hit"]);
+        assert_eq!(parse(&record).unwrap().runtime[0].events, read.events[1..]);
+        record["runtime"][0]["eventColumns"]["id"][0] = serde_json::json!(-4);
+        assert!(
+            parse(&record)
+                .unwrap_err()
+                .to_string()
+                .contains("missing decision vector")
+        );
+        snapshot["eventColumns"]["vector"] =
+            serde_json::json!({"0":{"values":[true],"outcome":true}});
+        assert!(
+            serde_json::from_value::<RuntimeSnapshot>(snapshot)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid decision event reference")
         );
     }
 

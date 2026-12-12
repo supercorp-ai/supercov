@@ -1,1 +1,2 @@
 - Large JavaScript coverage reports read decision vectors in event order and look up logical branches by name.
+- Vitest stores each decision vector once per test. Events keep their individual timestamps, phases and order.

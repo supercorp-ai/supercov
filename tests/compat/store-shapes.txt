@@ -262,7 +262,7 @@ type EventColumns, read = closed {
   vector?: {uint: McdcVector}
 }
 
-type EventId, read = string | uint
+type EventId, read = string | int
 
 type Execution, written = closed {
   test: TestSelector

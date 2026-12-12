@@ -132,16 +132,24 @@ export function eventsOfColumns(snapshot) {
     if (!columns || typeof columns !== "object")
         return snapshot;
     const { eventColumns: _columns, ...rest } = snapshot;
+    let observations;
     const events = [];
     let timestampMs = 0;
     for (let position = 0; position < columns.id.length; position += 1) {
         const raw = columns.id[position];
-        const id = typeof raw === "number" ? rest.hits[raw] : raw;
+        let id = typeof raw === "number" ? rest.hits[raw] : raw;
+        let vector = columns.vector?.[position];
         const type = columns.types[columns.type[position]];
         const phase = columns.phase[position];
         const environment = columns.environments[columns.environment[position]];
         timestampMs += columns.t[position];
-        const event = type === "hit" ? { type, id } : { type, id, vector: columns.vector[position] };
+        if (typeof raw === "number" && raw < 0) {
+            observations ??= rest.decisions.flatMap((decision) => decision.vectors.map((value) => [decision.id, value]));
+            if (type !== "decision" || vector !== undefined || !observations[-1 - raw])
+                throw new Error("invalid decision event reference");
+            [id, vector] = observations[-1 - raw];
+        }
+        const event = type === "hit" ? { type, id } : { type, id, vector };
         event.timestampMs = timestampMs;
         if (phase !== -1)
             event.phaseId = columns.phases[phase];

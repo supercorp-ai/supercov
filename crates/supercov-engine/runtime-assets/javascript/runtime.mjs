@@ -579,7 +579,7 @@ function coverageSnapshot() {
 }
 // coverageSnapshot as snapshots.mjs's columnarEvents gives it, built from the
 // columns the events are kept in rather than from an object per event.
-function coverageSnapshotColumns() {
+function coverageSnapshotColumns(indexDecisionVectors = false) {
   const log = state.eventLog;
   const decisions = decisionSnapshot();
   const hits = [...state.hits];
@@ -598,12 +598,22 @@ function coverageSnapshotColumns() {
     }
     return found;
   };
+  // Vitest keeps the very same vector object in the decision and every
+  // phase where it occurred. Number those objects in snapshot order. A
+  // negative position identifies both the decision and its exact vector.
+  const positions = indexDecisionVectors ? new Map() : void 0;
+  if (positions) {
+    for (const decision of decisions)
+      for (const vector of decision.vectors)
+        builtinMapSet.call(positions, vector, -1 - positions.size);
+  }
   const columns = { id: [], type: [], phase: [], environment: [], t: [], vector: {} };
   let previous = 0;
   for (let position = 0; position < log.id.length; position += 1) {
     const id = log.id[position];
     const slot = typeof id === "number" ? void 0 : builtinMapGet.call(state.points, id);
-    columns.id.push(slot !== void 0 && slot.reset === state.reset ? slot.position : id);
+    const reference = positions && log.type[position] === "decision" ? builtinMapGet.call(positions, log.vector[position]) : void 0;
+    columns.id.push(reference !== void 0 ? reference : slot !== void 0 && slot.reset === state.reset ? slot.position : id);
     const phaseId = log.phaseId[position];
     columns.type.push(index(tables.types, log.type[position]));
     // An event built without a phase -- phaseId falsy -- has none.
@@ -611,7 +621,7 @@ function coverageSnapshotColumns() {
     columns.environment.push(index(tables.environments, log.environment[position]));
     columns.t.push(log.timestampMs[position] - previous);
     previous = log.timestampMs[position];
-    if (log.type[position] !== "hit")
+    if (log.type[position] !== "hit" && reference === void 0)
       columns.vector[position] = log.vector[position];
   }
   return {

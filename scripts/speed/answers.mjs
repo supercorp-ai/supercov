@@ -84,12 +84,13 @@ function scrub(value, key) {
     // hit's id by name, its phase and kind by name, its time left out.
     const columns = value.eventColumns;
     const { eventColumns: _columns, ...rest } = value;
+    const observations = (value.decisions ?? []).flatMap(({ id, vectors }) => vectors.map(vector => ({ id, vector })));
     const rows = columns.id.map((id, position) => ({
-      id: typeof id === 'number' ? value.hits[id] : id,
+      id: typeof id !== 'number' ? id : id < 0 ? observations[-1 - id].id : value.hits[id],
       type: columns.types[columns.type[position]],
       phase: columns.phase[position] === -1 ? null : columns.phases[columns.phase[position]],
       environment: columns.environments[columns.environment[position]],
-      vector: columns.vector?.[position],
+      vector: typeof id === 'number' && id < 0 ? observations[-1 - id].vector : columns.vector?.[position],
     }));
     return scrub({ ...rest, events: rows }, key);
   }
