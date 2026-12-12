@@ -111,6 +111,15 @@ const applications = {
     const project = join(root, 'apps/nextjs-app');
     run(project, 'npx', ['-y', 'yarn@1.22.22', 'install', '--frozen-lockfile', '--non-interactive'], 'install');
     copyFileSync(join(project, '.env.example'), join(project, '.env'));
+    // Falso 7.2 draws both bodies from 100 paragraphs. When they match,
+    // the discussion still satisfies getByText(comment.body) after deletion.
+    // Keep the original assertions and distinguish the two inputs in every run.
+    const smoke = join(project, 'e2e/tests/smoke.spec.ts');
+    const source = readFileSync(smoke, 'utf8');
+    const declaration = 'const comment = createComment();';
+    assert.ok(source.includes(declaration), 'Bulletproof smoke fixture changed');
+    writeFileSync(smoke, source.replace(declaration, `${declaration}
+  comment.body = 'Comment: ' + comment.body;`));
     // One worker: the flow's user shares one team, whose discussion list each
     // repetition empties again. A production build, as CI serves it, without
     // the lint \`next build\` runs first: the same for every variant, and a
@@ -152,10 +161,6 @@ export default defineConfig({
         { name: 'unit', command: ['npx', 'vitest', 'run'], mayFail: true },
         {
           name: 'e2e',
-          // On a shared runner the flow now and then misses a timeout, and the
-          // repetition after it finds that one's discussion left behind: a
-          // failure is counted, and the passing repetitions are what is timed.
-          mayFail: true,
           command: ['npx', 'playwright', 'test', '--config', 'playwright.speed.config.ts', '--repeat-each', String(repeat)],
         },
       ],
