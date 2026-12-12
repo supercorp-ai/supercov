@@ -1,0 +1,1 @@
+- Each Rust documentation test reads its name directly from the serial harness output. A missing name stops the run instead of leaving the test waiting.

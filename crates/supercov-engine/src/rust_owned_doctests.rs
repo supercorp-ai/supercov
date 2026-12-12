@@ -41,12 +41,12 @@
 //! evidence to a guess.
 
 use crate::fault_fs as fs;
-use crate::fault_process::{Launch, Reap};
+use crate::fault_process::Launch;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -77,9 +77,8 @@ pub const CHILD_BINARY_ENV: &str = "SUPERCOV_DOCTEST_CHILD_BINARY";
 /// rustdoc's own protocol for merged doctest harnesses.
 pub const RUSTDOC_BIN_PATH_ENV: &str = "RUSTDOC_DOCTEST_BIN_PATH";
 pub const RUSTDOC_RUN_NB_TEST_ENV: &str = "RUSTDOC_DOCTEST_RUN_NB_TEST";
-/// Where a batch's runtools ask which doctest they were handed (see
-/// `run_batched`).
-pub const BATCH_DIR_ENV: &str = "SUPERCOV_DOCTEST_BATCH_DIR";
+/// The serial harness's output, shared with the runtool it starts.
+const BATCH_OUTPUT_ENV: &str = "SUPERCOV_DOCTEST_BATCH_OUTPUT";
 /// The argument that puts this program in runtool mode.
 pub const RUNTOOL_MODE_ARGUMENT: &str = "__doctest-runner";
 
@@ -734,112 +733,32 @@ fn started_doctest(text: &str) -> Option<String> {
         .map(|name| without_test_mode(name).to_owned())
 }
 
-/// One rustdoc running a batch of doctests, its output as `launch_output`
-/// gives it. The output is read as it is written, so each runtool that asks
-/// in `batch` which doctest it was handed is told (`answer_runtools`).
-fn run_batched(command: &mut Command, batch: &Path) -> Result<Output, RustTestRunnerError> {
-    // A runtool asks here; one that cannot finds no answer and fails its
-    // doctest, and the batch's check says so.
-    // fault-site: rust-owned-doctests.run-batched.create-dir-all
-    let _ = fs::create_dir_all(batch);
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+/// A serial harness flushes the name before starting the runtool, then
+/// waits for it. Give the runtool a separate reader of that output. The
+/// parent used to poll a directory every millisecond and copy the whole
+/// output each time to answer a request for the name.
+fn run_batched(command: &mut Command, path: &Path) -> Result<Output, RustTestRunnerError> {
+    // fault-site: rust-owned-doctests.run-batched.open
+    let stdout = fs::open_with(fs::OpenOptions::new().write(true).create_new(true), path)
+        .map_err(io_error)?;
+    let mut output = command
+        .env(BATCH_OUTPUT_ENV, path)
+        .stdout(stdout)
         // fault-site: rust-owned-doctests.run-batched.launch
-        .launch()
+        .launch_output()
         .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
-    let mut stdout = child.stdout.take().expect("rustdoc's output is piped");
-    let mut stderr = child.stderr.take().expect("rustdoc's errors are piped");
-    let printed = Mutex::new(Vec::new());
-    let errors = std::thread::scope(|scope| {
-        let errors = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stderr.read_to_end(&mut bytes);
-            bytes
-        });
-        let reading = scope.spawn(|| {
-            let mut chunk = [0_u8; 8192];
-            loop {
-                let read = stdout.read(&mut chunk).unwrap_or(0);
-                if read == 0 {
-                    break;
-                }
-                printed
-                    .lock()
-                    .expect("doctest output lock")
-                    .extend_from_slice(&chunk[..read]);
-            }
-        });
-        // Once at least, and once after the output ended: a reader done
-        // before the first look still has its last request answered.
-        loop {
-            let finished = reading.is_finished();
-            let text =
-                String::from_utf8_lossy(&printed.lock().expect("doctest output lock")).into_owned();
-            answer_runtools(batch, &text);
-            if finished {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        errors.join().unwrap_or_default()
-    });
-    let status = child
-        // fault-site: rust-owned-doctests.run-batched.reap
-        .reap()
-        .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
-    Ok(Output {
-        status,
-        stdout: printed.into_inner().expect("doctest output lock"),
-        stderr: errors,
+    // fault-site: rust-owned-doctests.run-batched.read
+    output.stdout = fs::read(path).map_err(io_error)?;
+    Ok(output)
+}
+
+fn batch_name() -> Result<String, RustTestRunnerError> {
+    let path = std::env::var_os(BATCH_OUTPUT_ENV).unwrap_or_default();
+    // fault-site: rust-owned-doctests.batch-name.read
+    let bytes = fs::read(path).map_err(io_error)?;
+    started_doctest(&String::from_utf8_lossy(&bytes)).ok_or_else(|| {
+        RustTestRunnerError::Context("the serial harness did not name the active doctest".into())
     })
-}
-
-/// Tells each runtool waiting in `batch` which doctest it was handed: the
-/// one rustdoc's harness started and has not finished. A batch runs one
-/// doctest at a time; libtest prints and flushes `test NAME ... ` before it
-/// starts one, and the doctest waits for its runtool, so the line of the
-/// runtool that asks is in the pipe already. Until it is read, nothing is
-/// started and the runtool waits.
-fn answer_runtools(batch: &Path, text: &str) {
-    let Some(started) = started_doctest(text) else {
-        return;
-    };
-    // fault-site: rust-owned-doctests.answer-runtools.read-dir
-    for entry in fs::read_dir(batch).into_iter().flatten().flatten() {
-        let asked = entry.path();
-        if asked
-            .extension()
-            .is_some_and(|extension| extension == "want")
-        {
-            let answer = asked.with_extension("name");
-            let pending = asked.with_extension("answer");
-            // Whole or not at all: written beside, then renamed.
-            // fault-site: rust-owned-doctests.answer-runtools.write
-            let _ = fs::write(&pending, started.as_bytes())
-                .and_then(|()| fs::rename(&pending, &answer))
-                .and_then(|()| fs::remove_file(&asked));
-        }
-    }
-}
-
-/// Which doctest the wrapper says this runtool was handed: asked in the
-/// batch's directory, under this process's id, and waited for.
-fn asked_name() -> Result<String, RustTestRunnerError> {
-    let batch = std::env::var_os(BATCH_DIR_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let stem = batch.join(std::process::id().to_string());
-    // fault-site: rust-owned-doctests.asked-name.write
-    fs::write(stem.with_extension("want"), b"").map_err(io_error)?;
-    loop {
-        // fault-site: rust-owned-doctests.asked-name.read
-        if let Ok(name) = fs::read_to_string(stem.with_extension("name")) {
-            return Ok(name);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
 }
 
 /// The lines libtest prints for each test, as `(name, status)`.
@@ -1248,13 +1167,11 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
                     let Some((names, arguments)) = plans.get(index) else {
                         break;
                     };
-                    let batch = package_dir.join("batches").join(format!("{index:08}"));
                     let ran = if let [name] = names.as_slice() {
                         rustdoc(arguments, "named", &[(NAME_ENV, name)])
                     } else {
-                        let batch_text = batch.to_string_lossy();
-                        let environment = [(BATCH_DIR_ENV, batch_text.as_ref())];
-                        run_batched(&mut command_for(arguments, "batched", &environment), &batch)
+                        let path = package_dir.join(format!("batch-{index:08}.stdout"));
+                        run_batched(&mut command_for(arguments, "batched", &[]), &path)
                     };
                     match ran {
                         Ok(output) => outputs
@@ -1563,10 +1480,10 @@ fn doctest_runtool_inner(arguments: &[String]) -> Result<i32, RustTestRunnerErro
             Ok(output.status.code().unwrap_or(1))
         }
         "named" | "batched" => {
-            // Asked before the binary runs, while the harness's line for it
-            // is the last it printed (see `answer_runtools`).
-            let asked = if mode == "batched" {
-                Some(asked_name()?)
+            // Read the name before the binary runs, while the harness
+            // is waiting for this invocation.
+            let active = if mode == "batched" {
+                Some(batch_name()?)
             } else {
                 None
             };
@@ -1586,7 +1503,7 @@ fn doctest_runtool_inner(arguments: &[String]) -> Result<i32, RustTestRunnerErro
                 // fault-site: rust-owned-doctests.doctest-runtool-inner.write-record-2
                 write_record(&record_path, &Invocation::EmptyHarness)?;
             } else {
-                let name = match asked {
+                let name = match active {
                     Some(name) => name,
                     None => std::env::var(NAME_ENV).map_err(|_| {
                         RustTestRunnerError::Context(
@@ -1825,33 +1742,6 @@ mod tests {
             None
         );
         assert_eq!(started_doctest(""), None);
-    }
-
-    /// A runtool waiting in a batch is told the doctest started, once it is,
-    /// and a file that is not a question is left alone.
-    #[test]
-    fn a_waiting_runtool_is_told_the_doctest_started() {
-        let batch = std::env::temp_dir().join(format!(
-            "supercov-doctest-batch-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&batch).unwrap();
-        fs::write(batch.join("7.want"), b"").unwrap();
-        fs::write(batch.join("note.txt"), b"").unwrap();
-        answer_runtools(&batch, "running 1 test\n");
-        assert!(!batch.join("7.name").exists());
-        answer_runtools(&batch, "running 1 test\ntest src/lib.rs - a (line 1) ... ");
-        assert_eq!(
-            fs::read_to_string(batch.join("7.name")).unwrap(),
-            "src/lib.rs - a (line 1)"
-        );
-        assert!(!batch.join("7.want").exists());
-        assert!(batch.join("note.txt").exists());
-        fs::remove_dir_all(&batch).ok();
     }
 
     #[test]
