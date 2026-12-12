@@ -178,6 +178,18 @@ export default defineConfig({
     const pnpm = ['-y', 'pnpm@12.14.0'];
     run(root, 'npx', [...pnpm, 'install', '--frozen-lockfile'], 'install');
     run(root, 'npx', [...pnpm, 'db:generate'], 'db-generate');
+    // The test creates a personal membership and a team membership in quick
+    // succession. Rallly selects by lastSelectedAt alone. A tie can open the
+    // empty personal space for the recipient or invalidate the bystander check.
+    const members = join(project, 'tests/member-removal-content.spec.ts');
+    const source = readFileSync(members, 'utf8');
+    const create = 'await prisma.spaceMember.create({';
+    assert.equal(source.split(create).length, 2, 'Rallly membership fixture changed');
+    writeFileSync(members, source.replace(create, `await prisma.spaceMember.updateMany({
+    where: { userId: user.id },
+    data: { lastSelectedAt: new Date(0) },
+  });
+  ${create}`));
     // Its own configuration, with the build in the command (Supercov measures
     // the server it builds) and the one worker its suite is written for: the
     // tests share one database and one mailbox.
