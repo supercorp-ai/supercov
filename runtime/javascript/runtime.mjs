@@ -417,12 +417,10 @@ function activateProbeV2Key(key, force = false) {
         if (file === void 0)
           continue;
         file.hitEpochs.fill(0);
-        for (const vectors of file.decisionEpochs) {
-          if (vectors.size === void 0)
-            vectors.fill(0);
-          else
+        file.decisionEpochs.fill(0);
+        for (const vectors of file.wideDecisions)
+          if (vectors !== void 0)
             vectors.clear();
-        }
       }
       for (const slot of state.points.values())
         slot.epoch = 0;
@@ -2679,6 +2677,21 @@ function probeDecisionName(file, place) {
 function registerProbeV2(definition) {
   var _a8, _b;
   const pointCount = definition.points;
+  // One epoch table per file. Each narrow decision has one slot per
+  // vector and outcome. Wider decisions have a sparse map instead.
+  const offsets = [];
+  const wideDecisions = [];
+  let length = 0;
+  for (const width of definition.decisionWidths) {
+    if (width <= 6) {
+      offsets.push(length);
+      length += vectorOffsets[width];
+    } else {
+      wideDecisions[offsets.length] = new Map();
+      offsets.push(-1);
+    }
+  }
+  const decisionEpochs = new Uint32Array(length);
   const file = {
     key: definition.key,
     pointCount,
@@ -2690,11 +2703,9 @@ function registerProbeV2(definition) {
     decisionWidths: definition.decisionWidths,
     clock: state.probeV2Clock,
     hitEpochs: new Uint32Array(pointCount),
-    // A narrow decision's vectors in an array, a wide one's in a Map, told
-    // apart by `size`, which only the Map has: `instanceof Uint32Array` read
-    // the global on every evaluation, and under Vitest's jsdom environment
-    // each read is a getter call, most of a canvas app's measured unit time.
-    decisionEpochs: definition.decisionWidths.map((width) => width <= 6 ? new Uint32Array(2 * 3 ** width) : /* @__PURE__ */ new Map()),
+    decisionEpochs,
+    offsets,
+    wideDecisions,
     pendingDefaults: new Uint32Array(definition.defaultCount || 0),
     // A selection's outcomes -- short falsy, short truthy, right falsy, right
     // truthy -- are four consecutive points per site from the first index.
@@ -2732,15 +2743,12 @@ function registerProbeV2(definition) {
   // its vector and the outcome, which a false one leaves out (`end(3, 1)`,
   // `end(3, 2, 1)`). It records what mcdcEndV2(file, ...) does, and makes the
   // same check first, so the call stays as small as the probe.
-  const decisionEpochs = file.decisionEpochs;
   file.end = (decisionIndex, encoded, outcome) => {
     if (encoded === 0)
       return;
-    if (clock.fast) {
-      const seen = decisionEpochs[decisionIndex];
-      if (seen !== void 0 && seen.size === void 0 && seen[encoded * 2 + (outcome ? 1 : 0)] === clock.e)
-        return;
-    }
+    const offset = offsets[decisionIndex];
+    if (offset >= 0 && decisionEpochs[offset + encoded * 2 + (outcome ? 1 : 0)] === clock.e)
+      return;
     recordMcdcEndV2Apart(file, decisionIndex, encoded, outcome);
   };
   if (isBrowser) {
@@ -2840,12 +2848,9 @@ function mcdcEndV2(file, decisionIndex, encoded, value) {
   // never reached it. Every evaluation evaluates its first condition.
   if (encoded === 0)
     return value;
-  const clock = file.clock;
-  if (clock.fast) {
-    const seen = file.decisionEpochs[decisionIndex];
-    if (seen !== void 0 && seen.size === void 0 && seen[encoded * 2 + (value ? 1 : 0)] === clock.e)
-      return value;
-  }
+  const offset = file.offsets[decisionIndex];
+  if (offset >= 0 && file.decisionEpochs[offset + encoded * 2 + (value ? 1 : 0)] === file.clock.e)
+    return value;
   return recordMcdcEndV2(file, decisionIndex, encoded, value);
 }
 // Keep the recorder out of the hot probe's inlining budget, as for hits.
@@ -2866,14 +2871,19 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
     resolveProbeV2Epoch();
   try {
     const epoch = file.clock.e;
-    const seen = file.decisionEpochs[decisionIndex];
-    if (!seen)
-      return value;
-    if (seen.size === void 0) {
-      if (seen[vectorIndex] === epoch)
+    const offset = file.offsets[decisionIndex];
+    if (offset >= 0) {
+      // A malformed vector must never mark the next decision's slots.
+      if (vectorIndex >= vectorOffsets[file.decisionWidths[decisionIndex]])
         return value;
-      seen[vectorIndex] = epoch;
+      const slot = offset + vectorIndex;
+      if (file.decisionEpochs[slot] === epoch)
+        return value;
+      file.decisionEpochs[slot] = epoch;
     } else {
+      const seen = file.wideDecisions[decisionIndex];
+      if (!seen)
+        return value;
       if (builtinMapGet.call(seen, vectorIndex) === epoch)
         return value;
       builtinMapSet.call(seen, vectorIndex, epoch);

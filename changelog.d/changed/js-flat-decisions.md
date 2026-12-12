@@ -1,0 +1,1 @@
+- JavaScript stores small decisions in a shared table per file, keeping each condition vector and outcome distinct across tests and phases.

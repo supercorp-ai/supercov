@@ -1869,6 +1869,31 @@ test("a test's spy on Map, Set or Array methods sees none of the runtime's calls
   assert.equal(decisions, 1);
 });
 
+test("dense decision epochs stay disjoint across sparse decisions and invalid encodings", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  const file = runtime.registerProbeV2({ key: "dense", points: 0, decisionWidths: [1, 7, 1, 6] });
+  for (const testId of ["before", "after"]) {
+    runtime.resetCoverage(testId);
+    // The oversized encodings would alias the next narrow decision's true vector.
+    file.end(0, 5, true);
+    runtime.mcdcEndV2(file, 0, 5, false);
+    file.end(2, 2, true);
+    file.end(1, 2186, true);
+    file.end(3, 728, true);
+    file.end(0, 1, false);
+    for (const [index, encoded] of [[2, 2], [1, 2186], [3, 728]]) {
+      assert.equal(runtime.mcdcEndV2(file, index, encoded, true), true);
+    }
+    const snapshot = runtime.coverageSnapshot();
+    assert.deepEqual(snapshot.decisions, [2, 1, 3, 0].map(index => ({
+      id: "~ddense." + index,
+      vectors: [{ values: Array(file.decisionWidths[index]).fill(index !== 0), outcome: index !== 0 }],
+    })));
+    assert.equal(snapshot.events.length, 4);
+  }
+});
+
 test("decision events distinguish width, outcome, phase and decision across both probe APIs", async () => {
   const runtime = await import("../../runtime/javascript/runtime.mjs");
   const { columnarEvents } = await import("../../runtime/javascript/snapshots.mjs");
