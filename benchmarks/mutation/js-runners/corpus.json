@@ -595,6 +595,30 @@
         "coverageAnalysis": "perTest"
       },
       "note": "Vitest's own strong pass (the continuous pass), as in benchmarks/mutation/corpus.json: the strong pass speed workflow's Vitest projects."
+    },
+    {
+      "name": "wide",
+      "runner": "vitest",
+      "commit": "wide",
+      "install": [
+        "npm",
+        "install",
+        "--no-fund",
+        "--no-audit"
+      ],
+      "test": [
+        "npx",
+        "vitest",
+        "run"
+      ],
+      "sources": "src/shared.js",
+      "mutate": [
+        "src/shared.js"
+      ],
+      "stryker": {
+        "testRunner": "vitest",
+        "coverageAnalysis": "perTest"
+      }
     }
   ]
 }

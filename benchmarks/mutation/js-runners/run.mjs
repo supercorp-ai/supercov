@@ -49,8 +49,26 @@ const directory = join(work, project.name);
 if (!existsSync(directory)) {
     mkdirSync(directory, { recursive: true });
     execFileSync("git", ["init", "-q"], { cwd: directory });
+    if (project.name === "wide") {
+        mkdirSync(join(directory, 'src'));
+        mkdirSync(join(directory, 'test'));
+        writeFileSync(join(directory, "package.json"), JSON.stringify({private:true, type:"module",devDependencies:{vitest:"4.1.9"}}));
+        const count = 220;
+        writeFileSync(join(directory, "src/shared.js"), Array.from({length:count}, (_,i) =>
+            "export function f"+i+"(n){return n + "+(i+1)+";}").join("\n"));
+        for (let k=0;k<110;k++) {
+            writeFileSync(join(directory, 'test', 'calc'+k+'.test.js'), `
+import {it,expect} from 'vitest';
+import * as f from '../src/shared.js';
+it('calculates results for ${k}',()=>{
+    expect(Array.from({length:${count}}, (_,i)=>f['f'+i](${k}))).toEqual(Array.from({length:${count}},(_,i)=>i+${k+1}));
+});
+`);
+        }
+    } else {
     execFileSync("git", ["fetch", "-q", "--depth", "1", project.repo, project.commit], { cwd: directory });
     execFileSync("git", ["checkout", "-q", "FETCH_HEAD"], { cwd: directory });
+    }
 }
 const install = run("install", project.install, { cwd: directory });
 if (install.status !== 0)
