@@ -246,20 +246,39 @@ mod __SUPERCOV_MODULE__ {
 
     // ------------------------------------------------------------ hit probes
 
-    /// A statement, function or branch alternative ran. Only the first
-    /// sighting in a process carries information, and each test runs in a
-    /// process of its own: after it, a probe is one load.
+    // A native process owns one test for its lifetime. A byte per hit lets
+    // a repeat skip the mapping lookup. The mapped slot still decides which
+    // thread recorded the hit, even across crates sharing that mapping.
+    // Wasm hosts can clear the mapping between tests and always read it.
+    #[cfg(any(unix, windows))]
+    const UNSEEN: AtomicU8 = AtomicU8::new(0);
+    #[cfg(any(unix, windows))]
+    static SEEN: [AtomicU8; HITS] = [UNSEEN; HITS];
+
     #[inline(always)]
     pub fn hit(ordinal: u32) {
         let ordinal = ordinal as usize;
         if ordinal >= HITS {
             return;
         }
+        #[cfg(any(unix, windows))]
+        if SEEN[ordinal].load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        record_hit(ordinal);
+    }
+
+    #[inline(never)]
+    fn record_hit(ordinal: usize) {
         let Some(base) = region() else { return };
         let offset = HITS_AT + ordinal * 8;
         if atomic_u64(base, offset).load(Ordering::Relaxed) == 0 {
             sight(base, offset);
         }
+        // Only remember a hit after the region was available. Opening it
+        // can re-enter an instrumented allocator before a probe can write.
+        #[cfg(any(unix, windows))]
+        SEEN[ordinal].store(1, Ordering::Relaxed);
     }
 
     /// Control passed a statement that asserts, so every assertion in it
