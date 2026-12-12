@@ -99,8 +99,8 @@ pub struct RustCfgGate {
 }
 
 #[derive(Default)]
-struct ProbeNumbering {
-    layout: RustProbeLayout,
+pub(crate) struct ProbeNumbering {
+    pub(crate) layout: RustProbeLayout,
     hits: std::collections::HashMap<String, u32>,
     assertions: std::collections::HashMap<String, u32>,
     decisions: std::collections::HashMap<String, u32>,
@@ -182,24 +182,19 @@ fn decision_ordinal(id: &str) -> u32 {
     })
 }
 
-/// Hands this thread's numbering back when an instrumentation ends, however
-/// it ends.
-struct NumberingScope<'a> {
-    layout: &'a mut RustProbeLayout,
-}
+/// Keep the same indices for all files in a workspace. Swap them back on
+/// return, including when a file fails partway through instrumentation.
+struct NumberingScope<'a>(&'a mut ProbeNumbering);
 
-impl<'a> NumberingScope<'a> {
-    fn enter(layout: &'a mut RustProbeLayout) -> Self {
-        let taken = std::mem::take(layout);
-        NUMBERING.with(|numbering| *numbering.borrow_mut() = ProbeNumbering::from_layout(taken));
-        Self { layout }
+impl NumberingScope<'_> {
+    fn swap(&mut self) {
+        NUMBERING.with_borrow_mut(|current| std::mem::swap(current, self.0));
     }
 }
 
 impl Drop for NumberingScope<'_> {
     fn drop(&mut self) {
-        *self.layout =
-            NUMBERING.with(|numbering| std::mem::take(&mut *numbering.borrow_mut()).layout);
+        self.swap();
     }
 }
 
@@ -2770,15 +2765,33 @@ pub fn instrument_rust_file_numbered(
     cfg: Option<&TargetCfg>,
     layout: &mut RustProbeLayout,
 ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
-    // One file's bug costs that file its measurement, not the run.
-    crate::contained::contained(|| {
-        crate::fault::or(
-            "instrument-panic",
-            || panic!("injected fault at instrument-panic"),
-            || numbered_file(file, source, runtime_path, test_file, cfg, layout),
-        )
-    })
-    .unwrap_or_else(|message| Err(RustInstrumenterError::Internal(message)))
+    let mut numbering = ProbeNumbering::from_layout(std::mem::take(layout));
+    let result = numbering.instrument(file, source, runtime_path, test_file, cfg);
+    *layout = numbering.layout;
+    result
+}
+
+impl ProbeNumbering {
+    pub(crate) fn instrument(
+        &mut self,
+        file: &str,
+        source: &str,
+        runtime_path: &str,
+        test_file: bool,
+        cfg: Option<&TargetCfg>,
+    ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
+        // One file's bug costs that file its measurement, not the run.
+        crate::contained::contained(|| {
+            let mut scope = NumberingScope(self);
+            scope.swap();
+            crate::fault::or(
+                "instrument-panic",
+                || panic!("injected fault at instrument-panic"),
+                || numbered_file(file, source, runtime_path, test_file, cfg),
+            )
+        })
+        .unwrap_or_else(|message| Err(RustInstrumenterError::Internal(message)))
+    }
 }
 
 fn numbered_file(
@@ -2787,9 +2800,7 @@ fn numbered_file(
     runtime_path: &str,
     test_file: bool,
     cfg: Option<&TargetCfg>,
-    layout: &mut RustProbeLayout,
 ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
-    let _numbering = NumberingScope::enter(layout);
     if !valid_runtime_path(runtime_path) {
         return Err(RustInstrumenterError::InvalidRuntimePath);
     }

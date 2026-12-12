@@ -13107,6 +13107,30 @@ pub fn second() -> u32 {
 }
 
 #[test]
+fn rust_identical_modules_keep_separate_hits_and_assertions() {
+    let project = Project::empty("rust-module-indices");
+    small_crate(&project);
+    project.write("src/lib.rs", "mod left; mod right;\n");
+    for name in ["left", "right"] {
+        project.write(
+            &format!("src/{name}.rs"),
+            "fn choose(a: bool, b: bool) -> u32 {\n    if a && b {\n        7\n    } else {\n        8\n    }\n}\n#[test] fn check() { assert_eq!(choose(true, true), 7); }\n",
+        );
+    }
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    for (name, other) in [("left", "right"), ("right", "left")] {
+        let line = project
+            .supercov(&["runs", "latest", "line", &format!("src/{name}.rs:3")])
+            .succeeds();
+        assert!(line.contains(&format!("{name}::check")), "{line}");
+        assert!(!line.contains(&format!("{other}::check")), "{line}");
+    }
+}
+
+#[test]
 fn rust_parallel_tests_have_distinct_temporary_directories() {
     let scratch = Project::empty("rust-temp-parent");
     let parent = scratch.root.to_str().unwrap();

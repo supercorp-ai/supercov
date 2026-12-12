@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     coverage_report::CoverageManifest,
-    rust_instrumenter::{instrument_rust_file_numbered, test_code_path, test_item},
+    rust_instrumenter::{ProbeNumbering, test_code_path, test_item},
     rust_runtime::render_rust_region_runtime,
 };
 
@@ -796,70 +796,66 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn merge_manifest(
-    destination: &mut CoverageManifest,
-    mut source: CoverageManifest,
-) -> Result<(), RustProjectError> {
-    let mut ids = destination
-        .points
-        .iter()
-        .map(|point| point.id.as_str())
-        .chain(
-            destination
-                .decisions
-                .iter()
-                .map(|decision| decision.id.as_str()),
-        )
-        .chain(destination.branches.iter().map(|branch| branch.id.as_str()))
-        .collect::<BTreeSet<_>>();
-    for id in source
-        .points
-        .iter()
-        .map(|point| point.id.as_str())
-        .chain(source.decisions.iter().map(|decision| decision.id.as_str()))
-        .chain(source.branches.iter().map(|branch| branch.id.as_str()))
-    {
-        if !ids.insert(id) {
-            return Err(RustProjectError::DuplicateObligation(id.into()));
-        }
-    }
-    destination.points.append(&mut source.points);
-    destination
-        .assertion_sites
-        .append(&mut source.assertion_sites);
-    destination.decisions.append(&mut source.decisions);
-    destination.branches.append(&mut source.branches);
-    // Obligations the file declined -- a `const fn` body, a `GlobalAlloc`
-    // implementation -- are declined for the project too.
-    destination.unmeasured.append(&mut source.unmeasured);
-    // A limitation is one site in one file. Deduping on the id alone kept a
-    // single macro-expansion limitation for the whole project, charged to
-    // whichever file merged first.
-    let site = |value: &serde_json::Value| {
-        (
-            value
-                .get("id")
-                .and_then(|id| id.as_str())
-                .map(str::to_owned),
-            value
-                .get("file")
-                .and_then(|file| file.as_str())
-                .map(str::to_owned),
-            value.get("line").and_then(serde_json::Value::as_u64),
-            value.get("column").and_then(serde_json::Value::as_u64),
-        )
-    };
-    for limitation in source.limitations {
-        let key = site(&limitation);
-        if !destination
-            .limitations
+// Each file contributes its IDs once. Rebuilding the index of the entire
+// project for every source made preparation quadratic in the file count.
+type LimitationSite = (Option<String>, Option<String>, Option<u64>, Option<u64>);
+
+#[derive(Default)]
+struct ManifestIndex {
+    ids: crate::interned::FastSet<String>,
+    sites: crate::interned::FastSet<LimitationSite>,
+}
+
+impl ManifestIndex {
+    fn merge(
+        &mut self,
+        destination: &mut CoverageManifest,
+        mut source: CoverageManifest,
+    ) -> Result<(), RustProjectError> {
+        for id in source
+            .points
             .iter()
-            .any(|existing| site(existing) == key)
+            .map(|point| point.id.as_str())
+            .chain(source.decisions.iter().map(|decision| decision.id.as_str()))
+            .chain(source.branches.iter().map(|branch| branch.id.as_str()))
         {
-            destination.limitations.push(limitation);
+            if !self.ids.insert(id.to_owned()) {
+                return Err(RustProjectError::DuplicateObligation(id.into()));
+            }
         }
+        destination.points.append(&mut source.points);
+        destination
+            .assertion_sites
+            .append(&mut source.assertion_sites);
+        destination.decisions.append(&mut source.decisions);
+        destination.branches.append(&mut source.branches);
+        // Obligations the file declined -- a `const fn` body, a `GlobalAlloc`
+        // implementation -- are declined for the project too.
+        destination.unmeasured.append(&mut source.unmeasured);
+        // A limitation is one site in one file. Deduping on the id alone kept a
+        // single macro-expansion limitation for the whole project, charged to
+        // whichever file merged first.
+        let site = |value: &serde_json::Value| {
+            (
+                value
+                    .get("id")
+                    .and_then(|id| id.as_str())
+                    .map(str::to_owned),
+                value
+                    .get("file")
+                    .and_then(|file| file.as_str())
+                    .map(str::to_owned),
+                value.get("line").and_then(serde_json::Value::as_u64),
+                value.get("column").and_then(serde_json::Value::as_u64),
+            )
+        };
+        for limitation in source.limitations {
+            if self.sites.insert(site(&limitation)) {
+                destination.limitations.push(limitation);
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub fn prepare_rust_project(
@@ -977,7 +973,8 @@ pub fn prepare_rust_project_for(
     };
     // One numbering spans the workspace: a file may be compiled into several
     // crates, and every crate's runtime maps the same region.
-    let mut probes = crate::rust_instrumenter::RustProbeLayout::default();
+    let mut numbering = ProbeNumbering::default();
+    let mut index = ManifestIndex::default();
     // Never none: no source left by the roots was refused above.
     sources.iter().try_for_each(|(relative, source)| -> Result<(), RustProjectError> {
         let test_file = tests.contains(relative) || test_code_path(relative);
@@ -995,13 +992,12 @@ pub fn prepare_rust_project_for(
             .all(|other| other == first)
             .then_some(*first)
             .flatten();
-        let transformed = match instrument_rust_file_numbered(
+        let transformed = match numbering.instrument(
             relative,
             source,
             &runtime_path,
             test_file,
             file_cfg,
-            &mut probes,
         ) {
             Ok(transformed) => transformed,
             // A bug in Supercov, kept to this file: it compiles as written,
@@ -1026,7 +1022,7 @@ pub fn prepare_rust_project_for(
                 });
             }
         };
-        merge_manifest(&mut manifest, transformed.manifest)
+        index.merge(&mut manifest, transformed.manifest)
             .expect("obligation ids carry their file, so files never share one");
         fs::write(workspace.join(relative), transformed.code).map_err(|error| {
             RustProjectError::Io {
@@ -1037,6 +1033,9 @@ pub fn prepare_rust_project_for(
         Ok(())
     })?;
 
+    drop(index);
+    let mut probes = std::mem::take(&mut numbering.layout);
+    drop(numbering);
     preparation.instrument_ms = elapsed(started);
     let started = std::time::Instant::now();
     decline_proc_macro_obligations(&workspace, &proc_macro_roots, &mut manifest);
@@ -2377,9 +2376,34 @@ fn integration_choice() {
     }
 
     #[test]
+    fn retaining_probe_indices_gives_the_same_code_and_ordinals_as_rebuilding_them() {
+        let mut numbering = ProbeNumbering::default();
+        let mut rebuilt = crate::rust_instrumenter::RustProbeLayout::default();
+        let runtime = "crate::__supercov_runtime_v1";
+        let source = "pub fn f(a: bool, b: bool) { if a && b { assert!(b); } }\n";
+        for file in ["src/a.rs", "src/b.rs", "src/a.rs", "src/c.rs"] {
+            let actual = numbering
+                .instrument(file, source, runtime, false, None)
+                .unwrap();
+            let expected = crate::rust_instrumenter::instrument_rust_file_numbered(
+                file,
+                source,
+                runtime,
+                false,
+                None,
+                &mut rebuilt,
+            )
+            .unwrap();
+            assert_eq!(actual.code, expected.code);
+            assert_eq!(actual.manifest, expected.manifest);
+            assert_eq!(numbering.layout, rebuilt);
+        }
+    }
+
+    #[test]
     fn merging_refuses_a_repeated_obligation_and_keeps_one_limitation_per_site() {
         let instrumented = || {
-            instrument_rust_file_numbered(
+            crate::rust_instrumenter::instrument_rust_file_numbered(
                 "src/lib.rs",
                 "pub fn one(flag: bool) -> i32 { if flag { 1 } else { 0 } }\n",
                 "crate::__supercov_runtime_v1",
@@ -2390,18 +2414,21 @@ fn integration_choice() {
             .unwrap()
             .manifest
         };
-        let mut destination = instrumented();
+        let mut first = instrumented();
+        let mut index = ManifestIndex::default();
         let limitation =
             serde_json::json!({"id": "note", "file": "src/lib.rs", "line": 1, "column": 0});
-        destination.limitations.push(limitation.clone());
+        first.limitations.push(limitation.clone());
         let mut source = CoverageManifest {
             points: Vec::new(),
             decisions: Vec::new(),
             branches: Vec::new(),
             ..instrumented()
         };
+        let mut destination = source.clone();
+        index.merge(&mut destination, first).unwrap();
         source.limitations.push(limitation.clone());
-        merge_manifest(&mut destination, source).unwrap();
+        index.merge(&mut destination, source).unwrap();
         assert_eq!(
             destination
                 .limitations
@@ -2411,7 +2438,7 @@ fn integration_choice() {
             1
         );
         assert!(matches!(
-            merge_manifest(&mut destination, instrumented()),
+            index.merge(&mut destination, instrumented()),
             Err(RustProjectError::DuplicateObligation(_))
         ));
     }

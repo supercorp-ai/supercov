@@ -1,0 +1,1 @@
+- Preparing Rust coverage for a workspace now indexes probes and coverage obligations once as files are added.
