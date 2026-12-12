@@ -1773,14 +1773,6 @@ fn run_javascript(
     // exclusions beside it: publication decompressed the archive it had just
     // been given to find the two.
     let manifest = recorded_inputs.manifest();
-    let entries = crate::source_capture::append_manifest(entries, &manifest);
-    let entries = crate::evidence_archive::canonicalize_entries(entries)
-        .map_err(|error| error.to_string())?;
-    let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
-    // The evidence is analysed as publication would analyse the archive --
-    // the same entries in its order, with the run's integrity record -- while
-    // the archive is compressed: publication read a gigabyte of it back and
-    // parsed it again only once it had been written.
     let analysis_request = crate::coverage_report::ArchiveReportRequest {
         archive_path: archive_path.clone(),
         run_id: run_id.clone(),
@@ -1789,20 +1781,8 @@ fn run_javascript(
         test_exit_code: crate::coverage_report::ExitCodeInput::Present(Some(execution.exit_code)),
         test_filter: None,
     };
-    let (raw, analysed) = std::thread::scope(|scope| {
-        let analysis = scope.spawn(|| {
-            crate::coverage_report::analyze_coverage_entries(
-                &analysis_request,
-                &entries,
-                Some(parsed),
-            )
-            .ok()
-        });
-        let raw = crate::evidence_archive::write_canonical_archive(&entries, &archive_path);
-        (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
-    });
-    std::thread::spawn(move || drop(entries));
-    let raw = raw.map_err(|error| error.to_string())?;
+    let (raw, archived) =
+        crate::lifecycle::archive_and_analyze(entries, manifest, parsed, &analysis_request)?;
     // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-3
     remove_stored_tree_deferred(&root, &workspace.join(".supercov/evidence"))
         .map_err(|error| error.to_string())?;
@@ -1896,18 +1876,9 @@ fn run_javascript(
         companions: (!companions.is_empty()).then_some(companions),
         ..metadata
     };
-    let run_directory = crate::lifecycle::publish_archived_run(
-        &root,
-        &metadata,
-        &archive_path,
-        crate::lifecycle::Archived {
-            report: analysed,
-            inputs: Some(manifest),
-            statement_exclusions,
-            parts: None,
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let run_directory =
+        crate::lifecycle::publish_archived_run(&root, &metadata, &archive_path, archived)
+            .map_err(|error| error.to_string())?;
     crate::run_store::write_outside_loads(&run_directory, &outside);
     let terminal_status = if execution.exit_code == 0 {
         RunStateStatus::Complete

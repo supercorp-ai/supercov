@@ -1,0 +1,1 @@
+- Rust prepares the first coverage report while writing the archive, reusing each test’s observations instead of reading them all back.

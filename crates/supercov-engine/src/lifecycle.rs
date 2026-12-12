@@ -996,6 +996,38 @@ impl Default for Archived {
     }
 }
 
+/// Analyse the same ordered entries being compressed. Each result in
+/// `parsed` corresponds to one archive path. The archive remains the
+/// source for subsequent queries and for publication if analysis fails.
+pub(crate) fn archive_and_analyze(
+    entries: Vec<crate::evidence_archive::EvidenceArchiveEntry>,
+    inputs: crate::source_manifest::InputManifest,
+    parsed: crate::coverage_report::ParsedResults,
+    request: &crate::coverage_report::ArchiveReportRequest,
+) -> Result<(crate::evidence_archive::EvidenceArchiveMetadata, Archived), String> {
+    let entries = crate::source_capture::append_manifest(entries, &inputs);
+    let entries = crate::evidence_archive::canonicalize_entries(entries)
+        .map_err(|error| error.to_string())?;
+    let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
+    let (raw, report) = std::thread::scope(|scope| {
+        let analysis = scope.spawn(|| {
+            crate::coverage_report::analyze_coverage_entries(request, &entries, Some(parsed)).ok()
+        });
+        let raw = crate::evidence_archive::write_canonical_archive(&entries, &request.archive_path);
+        (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
+    });
+    std::thread::spawn(move || drop(entries));
+    Ok((
+        raw.map_err(|error| error.to_string())?,
+        Archived {
+            report,
+            inputs: Some(inputs),
+            statement_exclusions,
+            parts: None,
+        },
+    ))
+}
+
 /// `publish_run` for a frontend that holds what it archived; see `Archived`.
 pub fn publish_archived_run(
     root: &Path,

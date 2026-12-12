@@ -577,16 +577,79 @@ function coverageSnapshot() {
     snapshot.comparisons = comparisonSnapshot();
   return snapshot;
 }
+// A Vitest worker has one environment. Consecutive events often have
+// the same millisecond and phase too. Write those once per run, retaining
+// the order and every individual hit and decision, including clock jumps.
+function snapshotEventRuns(log) {
+  const vectors = new Map();
+  const decisions = [];
+  for (const decision of state.decisions.values()) {
+    const keys = [];
+    for (const [key, vector] of decision.vectors) {
+      // Wider vectors have a text key. Keep their full columns.
+      if (typeof key !== "number")
+        return;
+      keys.push(key);
+      builtinMapSet.call(vectors, vector, -1 - vectors.size);
+    }
+    decisions.push([decision.id, keys]);
+  }
+  const logicals = [];
+  for (const [id, observations] of state.logicals) {
+    const keys = [];
+    for (const value of observations.values())
+      keys.push((value.right ? 2 : 0) + (value.truthy ? 1 : 0));
+    logicals.push([id, keys]);
+  }
+  const phases = new Map();
+  const data = [];
+  let timestamp = 0;
+  let phase;
+  let count;
+  for (let position = 0; position < log.id.length; position += 1) {
+    if (log.environment[position] !== "server")
+      return;
+    const time = log.timestampMs[position];
+    const current = log.phaseId[position] || void 0;
+    if (position === 0 || time !== timestamp || current !== phase) {
+      let at = -1;
+      if (current !== void 0) {
+        at = builtinMapGet.call(phases, current);
+        if (at === void 0) {
+          at = phases.size;
+          builtinMapSet.call(phases, current, at);
+        }
+      }
+      if (!Number.isSafeInteger(time - timestamp))
+        return;
+      data.push(time - timestamp, at, 0);
+      count = data.length - 1;
+      timestamp = time;
+      phase = current;
+    }
+    const id = log.type[position] === "hit" ? log.id[position] : builtinMapGet.call(vectors, log.vector[position]);
+    if (typeof id !== "number")
+      return;
+    data[count] += 1;
+    data.push(id);
+  }
+  return { phases: [...phases.keys()], data, decisions, logicals };
+}
 // coverageSnapshot as snapshots.mjs's columnarEvents gives it, built from the
 // columns the events are kept in rather than from an object per event.
-function coverageSnapshotColumns() {
+function coverageSnapshotColumns(groupEvents = false) {
   const log = state.eventLog;
-  const decisions = decisionSnapshot();
   const hits = [...state.hits];
-  const logicals = logicalSnapshot();
   // The comparisons go with the columns as with the objects: a snapshot
   // without them reads as if no comparison ran.
   const comparisons = state.comparisons.size ? { comparisons: comparisonSnapshot() } : {};
+  if (groupEvents && log.id.length) {
+    const eventRuns = snapshotEventRuns(log);
+    if (eventRuns)
+      return { hits, ...comparisons, eventRuns };
+  }
+  const decisions = decisionSnapshot();
+  const logicals = logicalSnapshot();
   if (log.id.length === 0)
     return { decisions, hits, events: [], logicals, ...comparisons };
   const tables = { types: /* @__PURE__ */ new Map(), phases: /* @__PURE__ */ new Map(), environments: /* @__PURE__ */ new Map() };
@@ -2493,7 +2556,10 @@ function eventSeen(seen, type, id, vector, phaseId, decisionKey) {
     keys = /* @__PURE__ */ new Set();
     builtinMapSet.call(seen, phase, keys);
   }
-  const key = type === "hit" ? id : `${type}\0${type === "decision" ? `${id}:${decisionKey === void 0 ? vectorKey(vector) : decisionKey}` : id}`;
+  // A Node snapshot gives every decision and distinct vector its own
+  // object. Its identity already includes both the decision and outcome.
+  // Restored browser events have separate objects and compare by value.
+  const key = type === "hit" ? id : typeof decisionKey === "object" ? decisionKey : `${type}\0${type === "decision" ? `${id}:${decisionKey === void 0 ? vectorKey(vector) : decisionKey}` : id}`;
   if (builtinSetHas.call(keys, key))
     return true;
   builtinSetAdd.call(keys, key);
@@ -2675,7 +2741,7 @@ function registerProbeV2(definition) {
       if (seen !== void 0 && seen.size === void 0 && seen[encoded * 2 + (outcome ? 1 : 0)] === clock.e)
         return;
     }
-    recordMcdcEndV2(file, decisionIndex, encoded, outcome);
+    recordMcdcEndV2Apart(file, decisionIndex, encoded, outcome);
   };
   if (isBrowser) {
     state.probeV2Clock.fast = true;
@@ -2782,6 +2848,8 @@ function mcdcEndV2(file, decisionIndex, encoded, value) {
   }
   return recordMcdcEndV2(file, decisionIndex, encoded, value);
 }
+// Keep the recorder out of the hot probe's inlining budget, as for hits.
+var recordMcdcEndV2Apart = typeof Proxy === "function" ? new Proxy(recordMcdcEndV2, {}) : recordMcdcEndV2;
 function recordMcdcEndV2(file, decisionIndex, encoded, value) {
   const id = probeDecisionName(file, decisionIndex);
   if (!id || !Number.isSafeInteger(encoded) || encoded < 0)
@@ -2810,10 +2878,16 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
         return value;
       builtinMapSet.call(seen, vectorIndex, epoch);
     }
-    if (!builtinMapHas.call(state.decisions, id))
-      builtinMapSet.call(state.decisions, id, { id, vectors: /* @__PURE__ */ new Map() });
-    const vector = decodeProbeV2Vector(file.decisionWidths[decisionIndex], encoded, outcome);
-    return vector ? mcdcEnd({ id, values: vector.values }, value) : value;
+    let decision = builtinMapGet.call(state.decisions, id);
+    if (decision === void 0) {
+      decision = { id, vectors: /* @__PURE__ */ new Map() };
+      builtinMapSet.call(state.decisions, id, decision);
+    }
+    const width = file.decisionWidths[decisionIndex];
+    const vector = decodeProbeV2Vector(width, encoded, outcome);
+    if (vector)
+      recordDecision(decision, vector, width <= 30 ? vectorOffsets[width] + vectorIndex : void 0);
+    return value;
   } finally {
     if (fallbackEpoch)
       file.clock.e = previousEpoch;
@@ -3891,24 +3965,45 @@ function mcdcCondition(frame, index, value) {
   frame.values[index] = Boolean(value);
   return value;
 }
+// A leading ternary 1 preserves unevaluated trailing conditions. The
+// outcome is the low bit. Through width 30 the whole key is exact in a
+// Number. Wider vectors, browser storage and server logs keep text keys.
+var vectorOffsets = Array.from({ length: 31 }, (_, width) => 2 * 3 ** width);
+function snapshotVectorKey(vector) {
+  const values = vector.values;
+  if (values.length > 30)
+    return vectorKey(vector);
+  let encoded = 1;
+  for (let index = values.length - 1; index >= 0; index -= 1) {
+    const value = values[index];
+    encoded = encoded * 3 + (value === null ? 0 : value ? 2 : 1);
+  }
+  return encoded * 2 + (vector.outcome ? 1 : 0);
+}
 function mcdcEnd(frame, value) {
   const decision = builtinMapGet.call(state.decisions, frame.id);
-  if (!decision)
-    return value;
-  const vector = { values: frame.values, outcome: Boolean(value) };
-  const key = vectorKey(vector);
-  builtinMapSet.call(decision.vectors, key, vector);
+  if (decision)
+    recordDecision(decision, { values: frame.values, outcome: Boolean(value) });
+  return value;
+}
+function recordDecision(decision, vector, encoded) {
+  const snapshot = !isBrowser && state.runtimeSnapshots;
+  const key = isBrowser ? vectorKey(vector) : encoded === void 0 ? snapshotVectorKey(vector) : encoded;
+  const known = snapshot && builtinMapGet.call(decision.vectors, key);
+  if (known)
+    vector = known;
+  else
+    builtinMapSet.call(decision.vectors, key, vector);
   const timestampMs = Date.now();
   const phaseId = currentPhaseId();
   if (isBrowser) {
     if (recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "browser", key))
       persistBrowser();
-  } else if (state.runtimeSnapshots) {
-    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server", key);
+  } else if (snapshot) {
+    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server", vector);
   } else {
     appendServerDecision(phaseId ? { type: "decision", id: decision.id, vector, timestampMs, phaseId } : { type: "decision", id: decision.id, vector, timestampMs });
   }
-  return value;
 }
 const directRuntimeApi = {
   activateCoverageScope,

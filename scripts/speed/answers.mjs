@@ -12,6 +12,7 @@
 // are replaced by stable names, and lists are sorted after that. A change meant
 // not to change what Supercov measures leaves two runs' files equal byte for
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
+import { eventsOfColumns } from '../../runtime/javascript/snapshots.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
@@ -78,6 +79,11 @@ function scrub(value, key) {
   if (Array.isArray(value)) {
     const items = value.map((item) => scrub(item, key));
     return items.map((item) => [JSON.stringify(item), item]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, item]) => item);
+  }
+  if (value?.eventRuns) {
+    const { events, ...rest } = eventsOfColumns(value);
+    return scrub({ ...rest, events: events.map(({ id, type, phaseId, environment, vector }) =>
+      ({ id, type, phase: phaseId ?? null, environment, vector })) }, key);
   }
   if (value && typeof value === 'object' && value.eventColumns && Array.isArray(value.eventColumns.id)) {
     // Columns as one row per event, so sorting keeps each event whole: a

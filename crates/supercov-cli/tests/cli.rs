@@ -13149,6 +13149,121 @@ fn breaks() { scan(&[None, Some(0)]); }
 }
 
 #[test]
+fn rust_parallel_tests_have_distinct_temporary_directories() {
+    let scratch = Project::empty("rust-temp-parent");
+    let parent = scratch.root.to_str().unwrap();
+    let project = Project::empty("rust-parallel-temp");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn claim() {
+    let dir = std::env::temp_dir();
+    assert!(dir.starts_with(std::env::var("TEMP_PARENT").unwrap()));
+    std::fs::create_dir(dir.join("case-0")).unwrap();
+}
+
+#[test]
+fn first() { claim(); }
+
+#[test]
+fn second() { claim(); }
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--lib", "--", "--test-threads=2"],
+            &[
+                ("TMPDIR", parent),
+                ("TMP", parent),
+                ("TEMP", parent),
+                ("TEMP_PARENT", parent),
+            ],
+        )
+        .succeeds();
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:4"])
+        .succeeds();
+    assert!(line.contains("first") && line.contains("second"), "{line}");
+    assert!(!scratch.root.join("case-0").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_parallel_tests_stop_when_the_temporary_parent_disappears() {
+    let scratch = Project::empty("rust-temp-unavailable");
+    let parent = scratch.root.join("parent");
+    let target = scratch.root.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &parent).unwrap();
+    let project = Project::empty("rust-temp-failure");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"fn remove_parent() {
+    // Whichever worker finishes first blocks the third launch.
+    let path = std::env::var("TEMP_PARENT").unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(!std::path::Path::new(&path).exists());
+}
+
+#[test]
+fn a_first() { remove_parent(); }
+
+#[test]
+fn b_second() { remove_parent(); }
+
+#[test]
+fn c_must_not_start() {
+    std::fs::write("unexpected", "ran").unwrap();
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    let path = parent.to_str().unwrap();
+    let ran = project.supercov_with(
+        &["--", "cargo", "test", "--lib", "--", "--test-threads=2"],
+        &[("TMPDIR", path), ("TEMP_PARENT", path)],
+    );
+    assert_ne!(ran.code(), 0);
+    assert!(
+        ran.stderr().contains("could not launch Rust test process"),
+        "{}",
+        ran.stderr()
+    );
+    assert!(!project.root.join("unexpected").exists());
+}
+
+#[test]
+fn rust_results_across_worker_batches_keep_their_own_hits() {
+    let project = Project::empty("rust-results");
+    small_crate(&project);
+    let mut source = String::from(
+        "pub fn pick(n: u32) -> u32 {\n    if n == 64 {\n        return 9;\n    }\n    0\n}\n",
+    );
+    for n in 0..66 {
+        let expected = if n == 64 { 9 } else { 0 };
+        source.push_str(&format!(
+            "#[test] fn case_{n:02}() {{ assert_eq!(pick({n}), {expected}); }}\n"
+        ));
+    }
+    project.write("src/lib.rs", &source);
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    let run = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(run["data"]["tests"], 66, "{run}");
+    let hit = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:3"])
+        .succeeds();
+    assert!(
+        hit.contains("case_64") && !hit.contains("case_63") && !hit.contains("case_65"),
+        "{hit}"
+    );
+}
+
+#[test]
 fn rust_serial_tests_finish_in_order_and_keep_distinct_evidence() {
     for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads=1"][..])] {
         let project = Project::empty("rust-serial");
@@ -17938,6 +18053,72 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
         "{output}"
     );
     assert!(record.is_null());
+    // Test output is never a merged-harness announcement in a batch.
+    project.write_script(
+        "bin/intentional-failure",
+        "#!/bin/sh\necho 'running 0 tests'\necho 'own stderr' >&2\nexit 42\n",
+    );
+    let (ran, record) = runtool(
+        "batch-output",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - a (line 1) ... ")],
+        "",
+    );
+    assert_eq!(ran.code(), 42, "{}", ran.stderr());
+    assert!(ran.stdout().contains("running 0 tests"));
+    assert!(ran.stderr().contains("own stderr"));
+    assert_eq!(record["kind"], "standalone");
+    assert_eq!(record["name"], "src/lib.rs - a (line 1)");
+    // A dangling link is absent to the initial existence check but
+    // occupied to exclusive creation, just like a concurrent claim.
+    let claims = project.root.join("occupied/invocations");
+    std::fs::create_dir_all(&claims).unwrap();
+    let first = claims.join("00000000.claim");
+    std::os::unix::fs::symlink("missing", &first).unwrap();
+    let (ran, record) = runtool(
+        "occupied",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - c (line 3) ... ")],
+        "",
+    );
+    ran.exits(42);
+    assert!(record.is_null());
+    assert!(first.is_symlink());
+    let next: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(claims.join("00000001.json")).unwrap()).unwrap();
+    assert_eq!(next["name"], "src/lib.rs - c (line 3)");
+    let (ran, record) = runtool(
+        "unrecorded-batch",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - d (line 4) ... ")],
+        "fs.write#rust-owned-doctests.doctest-runtool-inner.write-batch-record",
+    );
+    let error = ran.exits(101);
+    assert!(
+        fired_at(
+            &error,
+            "rust-owned-doctests.doctest-runtool-inner.write-batch-record"
+        ),
+        "{error}"
+    );
+    assert!(!error.contains("own stderr"), "{error}");
+    assert!(record.is_null());
+    let (ran, _) = runtool(
+        "missing-binary",
+        "batched",
+        "bin/missing",
+        &[("harness.out", "test src/lib.rs - b (line 2) ... ")],
+        "",
+    );
+    ran.exits(101);
+    assert!(
+        std::fs::read_to_string(project.root.join("missing-binary.error"))
+            .unwrap()
+            .contains("could not launch")
+    );
     // A binary listing nothing leaves no listing behind.
     let (ran, record) = runtool("empty-list", "list", "bin/doctest", &[], "");
     ran.succeeds();
@@ -24287,6 +24468,41 @@ fn a_summary_whose_unclassified_source_cannot_be_read_is_refused() {
             "coverage-query.coverage-summary-query.unclassified-source"
         ),
         "{said}"
+    );
+}
+
+/// A worker's empty event table is still a test that ran. Its neighbour's
+/// hit must stay with that neighbour when both records enter the report.
+#[test]
+fn an_empty_event_table_counts_its_test_without_claiming_a_hit() {
+    let project = Project::cart("empty-event-table");
+    project.write(
+        "test/empty.test.js",
+        r#"import test from "node:test";
+import fs from "node:fs";
+import path from "node:path";
+
+test("writes a worker record", () => {
+  const directory = path.join(process.env.SUPERCOV_SERVER_EVIDENCE_ROOT, process.env.SUPERCOV_RUN_ID);
+  fs.mkdirSync(directory, { recursive: true });
+  const eventRuns = { phases: [], data: [], decisions: [], logicals: [] };
+  const record = { test: "empty worker", testId: "vitest:empty", status: "passed", runtime: [{ hits: [], eventRuns }] };
+  fs.writeFileSync(path.join(directory, "empty.mcdc.jsonl"), JSON.stringify(record) + "\n");
+});
+"#,
+    );
+    project.commit("empty worker");
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    let run = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(run["data"]["tests"], 5, "{run}");
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/cart.js:2"])
+        .succeeds();
+    assert!(
+        line.contains("total adds prices")
+            && line.contains("total applies a coupon")
+            && !line.contains("empty worker"),
+        "{line}"
     );
 }
 
