@@ -157,6 +157,8 @@ function backgroundEvidencePath(runId, processId = typeof process === "undefined
 // as they were when the runtime loaded: a test that spies on
 // Map.prototype.set counts the calls its own code makes, and Supercov's
 // first hits made three more, failing a test that passes without it.
+var ProbeArray = Uint32Array;
+var ProbeMap = Map;
 var builtinMapGet = Map.prototype.get;
 var builtinMapSet = Map.prototype.set;
 var builtinMapHas = Map.prototype.has;
@@ -391,6 +393,8 @@ function activateProbeV2Key(key, force = false) {
           continue;
         file.hitEpochs.fill(0);
         for (const vectors of file.decisionEpochs) {
+          if (vectors === void 0)
+            continue;
           if (vectors.size === void 0)
             vectors.fill(0);
           else
@@ -2565,11 +2569,13 @@ function registerProbeV2(definition) {
     decisionWidths: definition.decisionWidths,
     clock: state.probeV2Clock,
     hitEpochs: new Uint32Array(pointCount),
+    // Vitest loads the same module for many tests. Allocate vector storage
+    // only for decisions a module evaluation actually reaches.
     // A narrow decision's vectors in an array, a wide one's in a Map, told
     // apart by `size`, which only the Map has: `instanceof Uint32Array` read
     // the global on every evaluation, and under Vitest's jsdom environment
     // each read is a getter call, most of a canvas app's measured unit time.
-    decisionEpochs: definition.decisionWidths.map((width) => width <= 6 ? new Uint32Array(2 * 3 ** width) : /* @__PURE__ */ new Map()),
+    decisionEpochs: definition.decisionWidths.map(() => void 0),
     pendingDefaults: new Uint32Array(definition.defaultCount || 0),
     // A selection's outcomes -- short falsy, short truthy, right falsy, right
     // truthy -- are four consecutive points per site from the first index.
@@ -2737,9 +2743,13 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
     resolveProbeV2Epoch();
   try {
     const epoch = file.clock.e;
-    const seen = file.decisionEpochs[decisionIndex];
-    if (!seen)
-      return value;
+    let seen = file.decisionEpochs[decisionIndex];
+    if (seen === void 0) {
+      const width = file.decisionWidths[decisionIndex];
+      if (width === void 0)
+        return value;
+      seen = file.decisionEpochs[decisionIndex] = width <= 6 ? new ProbeArray(2 * 3 ** width) : new ProbeMap();
+    }
     if (seen.size === void 0) {
       if (seen[vectorIndex] === epoch)
         return value;
