@@ -1,0 +1,1 @@
+- JavaScript coverage allocates space for decision vectors when a test first reaches a decision. Loading a module leaves its unused decisions unallocated.
