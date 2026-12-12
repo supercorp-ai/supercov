@@ -115,12 +115,9 @@ enum Invocation {
     /// A merged harness: its printed lines, in order, and the child each
     /// spawned (by index).
     Merged { cases: Vec<MergedCase> },
-    /// One doctest binary in a per-name pass.
-    Standalone {
-        name: String,
-        exit_code: i32,
-        evidence: PathBuf,
-    },
+    /// One standalone binary. Its status comes from the harness,
+    /// which also accounts for tests that are expected to panic.
+    Standalone { name: String, evidence: PathBuf },
     /// A merged harness that matched no case in a per-name pass.
     EmptyHarness,
     /// A binary run in the list pass; nothing to attribute.
@@ -906,9 +903,27 @@ fn listed_names(text: &str) -> Vec<String> {
 #[track_caller]
 fn next_sequence(directory: &Path, prefix: &str) -> Result<usize, RustTestRunnerError> {
     fs::create_dir_all(directory).map_err(io_error)?;
-    (0_usize..)
+    // Claims are consecutive and never removed during the run. Locate
+    // the end of that prefix without trying to create every earlier file
+    // for every case. Only exclusive creation below assigns a number, so
+    // simultaneous workers can use the same starting hint.
+    let marker = |candidate: usize| directory.join(format!("{prefix}{candidate:08}.claim"));
+    let mut start = 0;
+    let mut step = 1;
+    while marker(step - 1).exists() {
+        start = step;
+        step *= 2;
+    }
+    step = start;
+    while step > 1 {
+        step /= 2;
+        if marker(start + step - 1).exists() {
+            start += step;
+        }
+    }
+    (start..)
         .find_map(|candidate| {
-            let marker = directory.join(format!("{prefix}{candidate:08}.claim"));
+            let marker = marker(candidate);
             match fs::open_with(fs::OpenOptions::new().write(true).create_new(true), &marker) {
                 Ok(_) => Some(Ok(candidate)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
@@ -1501,16 +1516,33 @@ fn doctest_runtool_inner(arguments: &[String]) -> Result<i32, RustTestRunnerErro
         "named" | "batched" => {
             // Read the name before the binary runs, while the harness
             // is waiting for this invocation.
-            let active = if mode == "batched" {
-                Some(batch_name()?)
-            } else {
-                None
-            };
             let evidence = directory.join("evidence");
             fs::create_dir_all(&evidence).map_err(io_error)?;
-            let output = Command::new(&binary)
+            let mut command = Command::new(&binary);
+            command
+                .stdin(std::process::Stdio::null())
                 .envs(instrumented_stack_environment())
-                .envs(evidence_environment(probe_token(), &evidence)?)
+                .envs(evidence_environment(probe_token(), &evidence)?);
+            if mode == "batched" {
+                // A batch never includes a merged harness. Rustdoc captures
+                // the binary's output and status itself. In particular its
+                // text is the test's own, even if it says "running 0 tests".
+                let name = batch_name()?;
+                write_record(&record_path, &Invocation::Standalone { name, evidence })?;
+                #[cfg(unix)]
+                let error = std::os::unix::process::CommandExt::exec(&mut command);
+                #[cfg(not(unix))]
+                let error = match command.launch_status() {
+                    Ok(status) => return Ok(status.code().unwrap_or(1)),
+                    Err(error) => error,
+                };
+                // A failed launch must also fail a should_panic example.
+                return fail_package(
+                    &package_dir,
+                    format!("could not launch {}: {error}", binary.display()),
+                );
+            }
+            let output = command
                 // fault-site: rust-owned-doctests.doctest-runtool-inner.launch-output-3
                 .launch_output()
                 .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
@@ -1522,22 +1554,12 @@ fn doctest_runtool_inner(arguments: &[String]) -> Result<i32, RustTestRunnerErro
                 // fault-site: rust-owned-doctests.doctest-runtool-inner.write-record-2
                 write_record(&record_path, &Invocation::EmptyHarness)?;
             } else {
-                let name = match active {
-                    Some(name) => name,
-                    None => std::env::var(NAME_ENV).map_err(|_| {
-                        RustTestRunnerError::Context(
-                            "a per-name doctest pass did not name its doctest".into(),
-                        )
-                    })?,
-                };
-                write_record(
-                    &record_path,
-                    &Invocation::Standalone {
-                        name,
-                        exit_code: exit,
-                        evidence,
-                    },
-                )?;
+                let name = std::env::var(NAME_ENV).map_err(|_| {
+                    RustTestRunnerError::Context(
+                        "a per-name doctest pass did not name its doctest".into(),
+                    )
+                })?;
+                write_record(&record_path, &Invocation::Standalone { name, evidence })?;
             }
             relay(&output);
             Ok(exit)
