@@ -1,0 +1,1 @@
+- Supercov looks up each shared hit once when recording which source files and declarations a test reached.

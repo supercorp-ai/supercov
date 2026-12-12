@@ -614,32 +614,28 @@ pub fn executions(
             probed.entry(meta.file.clone()).or_default().insert(unit);
         }
     }
-    // Everything the run reached, whoever reached it. Collected before the
-    // per-test loop because the record that holds what no test could be
-    // credited with has no test file, and the loop below skips it -- which is
-    // exactly the record a parallel suite's coverage lives in.
-    let mut covered_by_file = vec![Vec::new(); files.len()];
-    for test in &coverage.view.tests {
-        for hit in &test.hits {
-            if let Some((file, unit)) = located.get(hit.as_str()) {
-                covered_by_file[*file].push(*unit);
-            }
-        }
-    }
-    let covered = files
-        .iter()
-        .zip(covered_by_file)
-        .filter(|(_, units)| !units.is_empty())
-        .map(|(file, units)| {
-            (
-                (*file).to_owned(),
-                units.into_iter().collect::<BTreeSet<_>>(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-
+    // A report keeps its interned hit strings alive throughout this walk.
+    // Look up each allocation by text once, including unknown hits. Hits
+    // of records without a test file still count towards the run as a whole.
+    let mut locations = crate::interned::FastMap::default();
+    let mut by_file = vec![Vec::new(); files.len()];
+    let mut touched = Vec::new();
     let mut tests: BTreeMap<TestSelector, Execution> = BTreeMap::new();
     for test in &coverage.view.tests {
+        for hit in &test.hits {
+            let allocation = hit.as_str().as_ptr() as usize;
+            let location = *locations
+                .entry(allocation)
+                .or_insert_with(|| located.get(hit.as_str()).copied());
+            if let Some((file, unit)) = location
+                && test.file.is_some()
+            {
+                if by_file[file].is_empty() {
+                    touched.push(file);
+                }
+                by_file[file].push(unit);
+            }
+        }
         let Some(file) = &test.file else {
             continue;
         };
@@ -668,19 +664,19 @@ pub fn executions(
         } else if !crate::coverage_report::coverage_is_complete(&test.attribution) {
             record.attribution = test.attribution.clone();
         }
-        let mut reached = test
-            .hits
-            .iter()
-            .filter_map(|hit| located.get(hit.as_str()).copied())
-            .collect::<Vec<_>>();
-        reached.sort_unstable();
-        for group in reached.chunk_by(|left, right| left.0 == right.0) {
+        // A test's units are sorted once below, after its retries have
+        // been combined. Keep the buckets for the next test.
+        for index in touched.drain(..) {
             record
                 .files
-                .entry(files[group[0].0].to_owned())
+                .entry(files[index].to_owned())
                 .or_default()
-                .extend(group.iter().map(|(_, unit)| *unit));
+                .append(&mut by_file[index]);
         }
+    }
+    let mut covered = BTreeMap::<&str, BTreeSet<usize>>::new();
+    for (file, unit) in locations.into_values().flatten() {
+        covered.entry(files[file]).or_default().insert(unit);
     }
     let mut tests = tests.into_values().collect::<Vec<_>>();
     for record in &mut tests {
@@ -697,7 +693,7 @@ pub fn executions(
             .collect(),
         covered: covered
             .into_iter()
-            .map(|(file, units)| (file, units.into_iter().collect()))
+            .map(|(file, units)| (file.to_owned(), units.into_iter().collect()))
             .collect(),
     })
 }
@@ -2854,6 +2850,31 @@ mod tests {
             executions.tests[0].attribution,
             crate::coverage_report::ATTRIBUTION_PARTIAL
         );
+    }
+
+    #[test]
+    fn fileless_hits_contribute_to_the_run_without_leaking_into_the_next_test() {
+        let project = Project::new("fileless-hits");
+        let run = project.published(
+            "partial",
+            crate::run_store::create_partial_test_run,
+            &["src/app.js", "tests/app.test.js"],
+        );
+        let mut report = coverage(&run).unwrap();
+        let manifest = load_manifest(&run).unwrap().manifest;
+        let before = executions(&report, &manifest, None).unwrap();
+        assert!(!before.covered.is_empty());
+        let mut background = report.view.tests[0].clone();
+        background.file = None;
+        background.hits.extend(background.hits.clone());
+        background.hits.push("no source location".into());
+        report.view.tests[0].hits.clear();
+        report.view.tests.insert(0, background);
+        let after = executions(&report, &manifest, None).unwrap();
+        assert_eq!(before.covered, after.covered);
+        assert_eq!(before.probed, after.probed);
+        assert_eq!(after.tests.len(), 1);
+        assert!(after.tests[0].files.is_empty());
     }
 
     /// JavaScript columns are placed in the run's sources: with none, or
