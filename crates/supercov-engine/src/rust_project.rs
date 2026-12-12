@@ -1646,7 +1646,7 @@ fn integration_choice() {
         // Test code keeps its markers and nothing else.
         let helpers = fs::read_to_string(root.join("src/helpers.rs")).unwrap();
         assert!(helpers.contains("::assertion("), "{helpers}");
-        assert!(!helpers.contains("::hit("), "{helpers}");
+        assert!(!helpers.contains("::hit"), "{helpers}");
         fs::remove_dir_all(&root).ok();
     }
 
@@ -1928,7 +1928,9 @@ fn integration_choice() {
             .position(|id| id == &function.id)
             .unwrap();
         assert_eq!(
-            instrumented.matches(&format!("::hit({ordinal});")).count(),
+            instrumented
+                .matches(&format!("::hit_pair({ordinal}, "))
+                .count(),
             1
         );
         let build = Command::new("cargo")
