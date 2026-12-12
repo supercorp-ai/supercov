@@ -1,0 +1,1 @@
+- Rust coverage now records the outcome of a single `if let` or `while let` pattern directly. Leaving the loop with `break` still counts only the matches that ran.
