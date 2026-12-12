@@ -142,6 +142,7 @@ if (!quick) files.forEach((file, index) => {
 if (!quick) for (const location of [...decisionLines].sort()) answers.decision[location] = query(['decision', location, '--limit', '0']);
 // Every test the run holds, by id.
 const plan = query(['mutants','test','--plan']);
+answers.test = {};
 const tests = new Set(plan.tests.map(test=>test.id));
 console.log('read all planned tests', tests.size);
 // A large suite's tests are each in the evidence and in its lines' answers:
