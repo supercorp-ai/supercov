@@ -1,0 +1,1 @@
+- Large Rust suites now read completed test records and encode the archive in parallel while preserving test order and assertion attribution.

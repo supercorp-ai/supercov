@@ -95,12 +95,15 @@ impl RustFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        for (index, result) in self.request.raw_results.iter().enumerate() {
-            entries.push(EvidenceArchiveEntry {
+        let records = crate::threads::parallel_map(&self.request.raw_results, |result| {
+            serde_json::to_vec(result).expect("plain data serializes")
+        });
+        entries.extend(records.into_iter().enumerate().map(|(index, contents)| {
+            EvidenceArchiveEntry {
                 path: result_path(index),
-                contents: serde_json::to_vec(result).expect("plain data serializes"),
-            });
-        }
+                contents,
+            }
+        }));
         entries
     }
 }
@@ -2817,14 +2820,21 @@ pub fn run_prepared_rust_tests(
         .collect::<Vec<_>>();
     crate::rust_libtest_report::write_reports(diagnostics, &reports)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
+    // Each completed process has its own directory. Read them together,
+    // consuming the results (including errors) in libtest order. Assign
+    // attempt ids from the original tasks, even for an interrupted run.
     let snapshot = snapshot_reader(project);
-    for outcome in outcomes {
+    let observations = crate::threads::parallel_map(&outcomes, |outcome| {
+        let task = &outcome.task;
+        let attempt_id = format!("{run_id}:{:04}:{:08}", task.artifact_index, task.test_index);
+        let evidence = snapshot(&task.directory, &attempt_id);
+        (attempt_id, evidence)
+    });
+    for (outcome, (attempt_id, evidence)) in outcomes.into_iter().zip(observations) {
         let ProcessTask {
             artifact_index,
-            test_index,
             artifact,
             test,
-            directory,
             ..
         } = outcome.task;
         // Target names are not workspace-unique: two packages may both
@@ -2832,7 +2842,6 @@ pub fn run_prepared_rust_tests(
         // libtest name is stable and unique within the frozen workspace.
         let test_id = format!("{}::{test}", artifact.source);
         let worker_id = format!("artifact-{artifact_index:04}");
-        let attempt_id = format!("{run_id}:{artifact_index:04}:{test_index:08}");
         let output = outcome.output;
         let duration_ms = outcome.duration_ms;
         let exit = output.status.code().unwrap_or(1);
@@ -2841,7 +2850,7 @@ pub fn run_prepared_rust_tests(
         if exit != 0 {
             overall_exit = exit;
         }
-        let evidence = snapshot(&directory, &attempt_id)?;
+        let evidence = evidence?;
         results.push(RawTestResult {
             duration_ms: Some(duration_ms),
             span: None,
