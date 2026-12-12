@@ -1742,25 +1742,23 @@ test("the mutants' probes record whether Stryker's replacement would differ, run
 // Node's compile cache goes where the run keeps compiled code, and a
 // command's own NODE_COMPILE_CACHE is left alone.
 test("a process compiles into the run's cache unless the command named its own", () => {
-  const atomicUrl = new URL("../../runtime/javascript/atomic.mjs", import.meta.url).href;
+  const hook = resolve(import.meta.dirname, "../../runtime/javascript/v8CoverageHook.cjs");
   const directory = mkdtempSync(resolve(tmpdir(), "supercov-node-cache-"));
   const script = `
-    const { enableNodeCompileCache } = await import(${JSON.stringify(atomicUrl)});
     const module = await import("node:module");
-    enableNodeCompileCache(process.env.CACHE);
     console.log(JSON.stringify({ dir: module.getCompileCacheDir?.() ?? null, supported: typeof module.enableCompileCache === "function" }));
   `;
   const run = (env) => {
-    const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000, env: { ...process.env, NODE_COMPILE_CACHE: undefined, ...env } });
+    const ran = spawnSync(process.execPath, ["--require", hook, "--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000, env: { ...process.env, NODE_COMPILE_CACHE: undefined, ...env } });
     assert.equal(ran.status, 0, ran.stdout + ran.stderr);
     return JSON.parse(ran.stdout.trim().split("\n").at(-1));
   };
   try {
-    const ours = run({ CACHE: directory });
+    const ours = run({ SUPERCOV_COMPILE_CACHE: directory });
     if (ours.supported)
       assert.ok(ours.dir.startsWith(resolve(directory, "node")), ours.dir);
     const theirs = resolve(directory, "theirs");
-    const kept = run({ CACHE: directory, NODE_COMPILE_CACHE: theirs });
+    const kept = run({ SUPERCOV_COMPILE_CACHE: directory, NODE_COMPILE_CACHE: theirs });
     if (kept.supported)
       assert.ok(kept.dir.startsWith(theirs), kept.dir);
   } finally {
