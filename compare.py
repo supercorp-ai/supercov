@@ -39,10 +39,15 @@ for lang in ('js','rust'):
         counts[v].extend(map(float,re.findall(r'publication ([0-9.]+)ms',pr.stderr)[1:]))
         print(lang,v,'index',[(f.name,hashlib.sha256(f.read_bytes()).hexdigest()) for f in scratch.glob('.supercov/runs/*/query-index*.bin')])
     print(lang,'publication ms',{v:statistics.median(c) for v,c in counts.items()},flush=True)
-    for task,args in [('plan',['mutants','test','--plan']),('coverage',['file','src/cart.js' if lang=='js' else 'src/lib.rs','--limit','0'])]:
+    index=root/'.supercov/runs'/stored/'query-index.v1.bin'
+    for task,args in [('plan',['mutants','test','--plan']),('rebuild',['file','src/cart.js' if lang=='js' else 'src/lib.rs','--limit','0']),('warm',['file','src/cart.js' if lang=='js' else 'src/lib.rs','--limit','0'])]:
         timings={k:[] for k in bins}
         ref=None
         for v in ['base','candidate']+['base','candidate','candidate','base']*4:
+            if task=='rebuild':
+                index.unlink(missing_ok=True)
+            if task=='warm':
+                run(v,'runs',stored,*args,'--json')
             sec,data=run(v,'runs',stored,*args,'--json')
             timings[v].append(sec)
             if ref is None:
@@ -57,9 +62,41 @@ for lang in ('js','rust'):
                 print(list(difflib.unified_diff(json.dumps(json.loads(ref),indent=1).splitlines(),json.dumps(json.loads(data),indent=1).splitlines(),n=1))[:18],flush=True)
                 raise ValueError('different answers')
         print(lang,task,'identical',hashlib.sha256(ref).hexdigest(),{v: round(statistics.median(t[1:])*1000,3) for v,t in timings.items()},flush=True)
-    for v in bins:
-        subprocess.run(['node','scripts/speed/answers.mjs',bins[v],root,stored,'/tmp/'+lang+v+'.json'],check=True)
-    subprocess.run(['node','scripts/speed/canonical-answers.mjs','/tmp/'+lang+'base.json','/tmp/'+lang+'candidate.json'],check=True)
+    outputs=[]
+    for v in ('base','candidate','candidate'):
+        index.unlink(missing_ok=True)
+        path=Path('/tmp/'+lang+v+str(len(outputs))+'.json')
+        subprocess.run(['node','scripts/speed/answers.mjs',bins[v],root,stored,path],check=True)
+        outputs.append(path)
+    def identical(a,b):
+        subprocess.run(['node','scripts/speed/canonical-answers.mjs',a,b],check=True)
+    identical(outputs[1],outputs[2])
+    if lang=='rust':
+        # Independently validate the witness chosen by each version from the
+        # exact set of inputs that reach each comparison in the Cargo fixture.
+        import operator
+        ops={'==':operator.eq, '!=':operator.ne, '<':operator.lt, '>':operator.gt, '<=':operator.le, '>=':operator.ge}
+        docs=[json.loads(path.read_text()) for path in outputs[:2]]
+        changes=0
+        byid={m['id']:m for m in docs[1]['mutants']['data']['mutants']}
+        for old in docs[0]['mutants']['data']['mutants']:
+            new=byid[old['id']]
+            if old['weak']['reason']==new['weak']['reason']: continue
+            assert old['status']==new['status']=='infected'
+            i=int(old['id'].split(':')[1])-1
+            replacement=old['id'].split(':')[-1]
+            original=old['original']
+            print('checking witness',old['id'],original,old['weak']['reason'],new['weak']['reason'],flush=True)
+            op='>=' if '>=' in original else '<'
+            boundary=i if op=='>=' else i+60
+            possible=sorted(set('lt' if x<boundary else 'gt' if x>boundary else 'eq' for x in range(0 if op=='>=' else i,64) if ops[op](x,boundary)!=ops[replacement](x,boundary)))
+            reasons=[f'the operands were {r}, where `{replacement}` gives the other value' for r in possible]
+            assert old['weak']['reason'] in reasons and new['weak']['reason']==reasons[0],(old,new,reasons)
+            old['weak']['reason']=new['weak']['reason']
+            changes+=1
+        print('independently verified changed witnesses',changes,flush=True)
+        outputs[0].write_text(json.dumps(docs[0]))
+    identical(outputs[0],outputs[1])
     statuses=[]
     for v in bins:
         root=Path(tempfile.mkdtemp())

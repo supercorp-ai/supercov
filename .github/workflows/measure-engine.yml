@@ -14,7 +14,7 @@ jobs:
           path: base
       - uses: actions/checkout@v6
         with:
-          ref: 3a9ef005d2e548d9afa4d83dc314020637892938
+          ref: a0b40a937bed39764aac61b47582ecc8241f7d9b
           path: candidate
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: actions/setup-node@v6
