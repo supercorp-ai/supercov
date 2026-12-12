@@ -275,7 +275,7 @@ fn javascript_archive_entries(
         .map(|(_, path, _)| (*path).to_owned())
         .collect::<Vec<_>>();
     let mut results = parse_records_in_order(&records, |(bytes, path, line)| {
-        serde_json::from_slice::<RawTestResult>(bytes).map_err(|error| match line {
+        crate::coverage_report::javascript_view_result(bytes).map_err(|error| match line {
             None => format!("invalid {path}: {error}"),
             Some(line) => format!("invalid {path} record at line {line}: {error}"),
         })
