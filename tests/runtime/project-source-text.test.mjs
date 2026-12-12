@@ -133,3 +133,45 @@ test("without a compile cache the lengths are worked out in each process", t => 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).sandboxed, "instrumented");
 });
+
+test("sandbox lookup reads only same-size candidates and compares their full text", t => {
+  const { copy, authored } = project(t);
+  const modules = resolve(copy, ".supercov/node_modules");
+  const files = ["assets/missing.js", "assets/widget.js", "assets/other.js", "assets/large.js"];
+  writeFileSync(resolve(modules, "authored-sources.json"), JSON.stringify(files));
+  const other = authored.replace("authored", "café123");
+  assert.equal(Buffer.byteLength(other), Buffer.byteLength(authored));
+  writeFileSync(resolve(modules, ".authored/assets/other.js"), other);
+  writeFileSync(resolve(modules, ".authored/assets/large.js"), authored.repeat(3));
+  writeFileSync(resolve(copy, "assets/other.js"), "void globalThis.__SUPERCOV_DIRECT_RUNTIME__; window.label = 'other';");
+  writeFileSync(resolve(copy, "trace.cjs"), `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const read = fs.readFileSync;
+    globalThis.reads = [];
+    fs.readFileSync = function (file, ...args) {
+      if (String(file).includes(".authored")) reads.push(path.basename(file));
+      return read.call(this, file, ...args);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  const code = `
+    globalThis.__SUPERCOV_DIRECT_RUNTIME__ = { registerProbeV2: () => "probe" };
+    const vm = require("node:vm");
+    const labels = ${JSON.stringify([other, authored, authored.replace("authored", "unlisted"), other])}.map(text => {
+      const window = {};
+      vm.runInNewContext(text, { window });
+      return window.label;
+    });
+    process.stdout.write(JSON.stringify({ labels, reads }));
+  `;
+  const env = { SUPERCOV_COMPILE_CACHE: resolve(copy, ".supercov/evidence/compile-cache-test") };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = run(copy, ["--require=./trace.cjs", "-e", code], env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), {
+      labels: ["other", "instrumented", "unlisted", "other"],
+      reads: ["widget.js", "other.js"],
+    });
+  }
+});

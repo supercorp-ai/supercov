@@ -1,0 +1,1 @@
+- When a Node sandbox runs JavaScript from a measured file, Supercov compares the full text only with sources of the same size, with a full search for rewritten sources.

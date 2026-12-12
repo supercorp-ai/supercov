@@ -254,11 +254,11 @@ function installProjectSourceText() {
     fs.promises.readFile = function readFile(target, ...rest) {
         return Reflect.apply(readPromise, this, [asAuthored(target, readFile), ...rest]);
     };
-    // Measured files by their authored text, read the first time a `vm` call
-    // is given text as long as one of them.
-    let byText;
-    // How long each measured file's text is. Every process of a run looked
-    // at each file to know: a stat and two paths per file, about a third of
+    // Keep the lengths in file order. A spec running a short script in
+    // jsdom can match the length of one measured file. Reading all the
+    // others then cost a large suite several seconds across its workers.
+    // Every process used to look at each file to know its size, a stat
+    // and two paths per file, about a third of
     // a second of CPU per process of a Vitest suite of 900 measured files.
     // What the author wrote stays as it is for the run, so its lengths are
     // worked out once, by the first process, and kept beside the run's
@@ -275,40 +275,69 @@ function installProjectSourceText() {
         const changed = exists(changedRoot);
         if (!changed && kept !== undefined) {
             try {
-                return new Set(JSON.parse(String(Reflect.apply(readSync, fs, [kept, "utf8"]))));
+                const sizes = JSON.parse(String(Reflect.apply(readSync, fs, [kept, "utf8"])));
+                if (Array.isArray(sizes))
+                    return sizes;
             }
             catch { }
         }
-        const found = new Set();
+        const found = [];
         for (const file of authored) {
             try {
-                found.add(fs.statSync(changed ? authoredText(file) : resolve(authoredRoot, file)).size);
+                found.push(fs.statSync(changed ? authoredText(file) : resolve(authoredRoot, file)).size);
             }
-            catch { }
+            catch {
+                found.push(null);
+            }
         }
         if (!changed && kept !== undefined) {
             try {
-                writeFileWhole(kept, JSON.stringify([...found]));
+                writeFileWhole(kept, JSON.stringify(found));
             }
             catch { }
         }
         return found;
     })();
+    const candidates = new Map();
+    let position = 0;
+    for (const file of authored) {
+        const size = lengths[position++];
+        if (typeof size !== "number")
+            continue;
+        const group = candidates.get(size);
+        if (group)
+            group.push(file);
+        else
+            candidates.set(size, [file]);
+    }
+    const byText = new Map();
     // The copy to run for `code`: itself when it is already instrumented.
     const copyOf = (code) => {
         if (typeof code !== "string")
             return undefined;
         if (code.includes("__SUPERCOV_DIRECT_RUNTIME__"))
             return code;
-        if (!lengths.has(Buffer.byteLength(code)))
+        const size = Buffer.byteLength(code);
+        const files = candidates.get(size);
+        if (!files)
             return undefined;
-        if (byText === undefined) {
-            byText = new Map();
-            for (const file of authored) {
+        if (files.length) {
+            // A tool can rewrite a file after the initial stat. Decoding
+            // malformed UTF-8 can also change the byte length. In either
+            // case keep the full search, in the same file order.
+            const all = exists(changedRoot) || code.includes("\ufffd");
+            for (const file of all ? authored : files) {
                 try {
-                    byText.set(String(Reflect.apply(readSync, fs, [authoredText(file), "utf8"])), resolve(roots[0], file));
+                    const text = String(Reflect.apply(readSync, fs, [authoredText(file), "utf8"]));
+                    byText.set(text, resolve(roots[0], file));
                 }
                 catch { }
+            }
+            if (all) {
+                for (const group of candidates.values())
+                    group.length = 0;
+            } else {
+                files.length = 0;
             }
         }
         const copy = byText.get(code);
