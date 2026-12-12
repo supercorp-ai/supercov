@@ -564,6 +564,47 @@ fn push_hit(insertions: &mut Vec<Insertion>, offset: usize, runtime_path: &str, 
     });
 }
 
+// Within one statement list, a single native word can tell several
+// statements that they already ran. A clear bit only takes the usual
+// recording path. In particular returning or unwinding before a later
+// statement never marks that statement as reached.
+fn guard_block_hits(
+    insertions: &mut [Insertion],
+    blocks: &BTreeMap<u32, usize>,
+    identifiers: &mut BTreeSet<String>,
+    runtime_path: &str,
+) {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (index, insertion) in insertions.iter().enumerate() {
+        if let InsertionKind::Direct(Some(hit)) = insertion.kind
+            && let Some(&block) = blocks.get(&hit)
+        {
+            groups
+                .entry((block, hit / 64))
+                .or_default()
+                .push((index, hit));
+        }
+    }
+    for ((_, word), group) in groups {
+        if group.len() < 3 {
+            continue;
+        }
+        let first = group[0].0;
+        let name = allocate_local(format!("__supercov_seen_{first}"), identifiers);
+        group.into_iter().for_each(|(index, hit)| {
+            let bit = 1u64 << (hit % 64);
+            let insertion = &mut insertions[index];
+            insertion.kind = InsertionKind::Direct(None);
+            insertion.text =
+                format!("if {name} & {bit}u64 == 0 {{ {runtime_path}::block_hit({hit}); }} ");
+        });
+        insertions[first].text.insert_str(
+            0,
+            &format!("let {name} = {runtime_path}::hit_word({word});"),
+        );
+    }
+}
+
 fn apply_insertions(
     source: &str,
     runtime_path: &str,
@@ -674,7 +715,10 @@ fn allocate_frame_name(
 ) -> String {
     let id = stable_id(file, "decision", condition.syntax().text_range(), kind);
     let suffix = id.rsplit(':').next().unwrap_or("decision");
-    let base = format!("__supercov_decision_{suffix}");
+    allocate_local(format!("__supercov_decision_{suffix}"), identifiers)
+}
+
+fn allocate_local(base: String, identifiers: &mut BTreeSet<String>) -> String {
     let mut candidate = base.clone();
     let mut attempt = 0_usize;
     while !identifiers.insert(candidate.clone()) {
@@ -2842,7 +2886,7 @@ fn numbered_file(
         .descendants_with_tokens()
         .filter_map(|element| element.into_token())
         .filter(|token| token.kind() == SyntaxKind::IDENT)
-        .map(|token| token.text().to_string())
+        .map(|token| token.text().trim_start_matches("r#").to_string())
         .collect::<BTreeSet<_>>();
 
     let mut skipped_attributed_statement = false;
@@ -2963,6 +3007,7 @@ fn numbered_file(
             ") }".into(),
         );
     };
+    let mut blocks = BTreeMap::new();
     for list in root.descendants().filter_map(ast::StmtList::cast) {
         for statement in list.statements() {
             // No statement closes its block: the grammar makes an expression
@@ -3010,6 +3055,12 @@ fn numbered_file(
                     format!("{runtime_path}::assertion({});", assertion_ordinal(&id)),
                 );
             }
+            if !has_attrs {
+                blocks.insert(
+                    hit_ordinal(&id),
+                    usize::from(list.syntax().text_range().start()),
+                );
+            }
             attributed_probe(
                 &mut insertions,
                 &mut skipped_attributed_statement,
@@ -3028,6 +3079,12 @@ fn numbered_file(
             let range = tail.syntax().text_range();
             let id = stable_id(file, "statement", range, "");
             let has_attrs = tail.attrs().next().is_some();
+            if !has_attrs {
+                blocks.insert(
+                    hit_ordinal(&id),
+                    usize::from(list.syntax().text_range().start()),
+                );
+            }
             attributed_probe(
                 &mut insertions,
                 &mut skipped_attributed_statement,
@@ -3572,6 +3629,7 @@ fn numbered_file(
             .retain(|site| marked.contains(&site.id));
     }
 
+    guard_block_hits(&mut insertions, &blocks, &mut identifiers, runtime_path);
     if skipped_attributed_statement && !test_file {
         add_manifest_limitation(
             &mut manifest,
@@ -3847,7 +3905,7 @@ mod tests {
         let runtime = "crate::__supercov_runtime_v1";
         let first = instrument_rust_file("src/lib.rs", source, runtime, false, None).unwrap();
         let names = generated_names(&first.code);
-        for kind in ["decision", "ARMS", "CHAIN", "loop", "broke"] {
+        for kind in ["decision", "ARMS", "CHAIN", "loop", "broke", "seen"] {
             assert!(
                 names.iter().any(|name| name
                     .to_ascii_lowercase()
@@ -3899,6 +3957,8 @@ mod __supercov_runtime_v1 {
     }
     pub fn hit(_: u32) {}
     pub fn hit_pair(_: u32, _: u32) {}
+    pub fn hit_word(_: usize) -> u64 { 0 }
+    pub fn block_hit(_: u32) {}
     pub fn arms(_: &[u32], _: usize) {}
     pub fn logical(left: bool, _: bool, _: u32, _: u32) -> bool { left }
     pub fn for_loop<I: IntoIterator>(iterable: I, _: u32, _: u32) -> I::IntoIter {

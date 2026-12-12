@@ -268,6 +268,35 @@ mod __SUPERCOV_MODULE__ {
         record_hit(ordinal);
     }
 
+    // A native process records each hit once. Only publish a bit after
+    // recording succeeded, including during allocator re-entry. WebAssembly
+    // clears its region between tests, so always consult the region there.
+    #[cfg(any(unix, windows))]
+    const EMPTY_WORD: AtomicU64 = AtomicU64::new(0);
+    #[cfg(any(unix, windows))]
+    static BLOCK_HITS: [AtomicU64; (HITS + 63) / 64] = [EMPTY_WORD; (HITS + 63) / 64];
+
+    #[inline(always)]
+    pub fn hit_word(word: usize) -> u64 {
+        #[cfg(any(unix, windows))]
+        if word < BLOCK_HITS.len() {
+            return BLOCK_HITS[word].load(Ordering::Relaxed);
+        }
+        0
+    }
+
+    #[inline(never)]
+    pub fn block_hit(ordinal: u32) {
+        hit(ordinal);
+        #[cfg(any(unix, windows))]
+        {
+            let index = ordinal as usize;
+            if index < HITS && SEEN[index].load(Ordering::Relaxed) != 0 {
+                BLOCK_HITS[index / 64].fetch_or(1u64 << (index % 64), Ordering::Relaxed);
+            }
+        }
+    }
+
     // Cache the exact predecessor of a hit only after both observations
     // reached the region. Sites sharing an ordinal can replace a pair,
     // but cannot suppress a different pair.

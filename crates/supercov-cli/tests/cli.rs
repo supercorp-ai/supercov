@@ -13193,6 +13193,55 @@ fn c_must_not_start() {
 }
 
 #[test]
+fn rust_repeated_blocks_credit_only_statements_reached_after_an_early_return() {
+    let project = Project::empty("rust-repeated-blocks");
+    small_crate(&project);
+    let mut source = String::from(
+        "pub fn pick(stop: bool) -> u32 {\n    let r#__supercov_seen_0 = 0; let mut n = r#__supercov_seen_0;\n",
+    );
+    for _ in 0..65 {
+        source.push_str("    n += 1;\n");
+    }
+    source.push_str(
+        r#"    if stop { return n; }
+    n += 1;
+    n += 2;
+    n
+}
+#[test]
+fn stops() {
+    for _ in 0..4 { assert_eq!(pick(true), 65); }
+}
+#[test]
+fn goes_on() {
+    assert_eq!(pick(true), 65);
+    for _ in 0..4 { assert_eq!(pick(false), 68); }
+}
+"#,
+    );
+    project.write("src/lib.rs", &source);
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    let line = |place: &str| {
+        project
+            .supercov(&["runs", "latest", "line", place])
+            .succeeds()
+    };
+    let prefix = line("src/lib.rs:67");
+    assert!(
+        prefix.contains("stops") && prefix.contains("goes_on"),
+        "{prefix}"
+    );
+    let later = line("src/lib.rs:70");
+    assert!(
+        !later.contains("stops") && later.contains("goes_on"),
+        "{later}"
+    );
+}
+
+#[test]
 fn rust_results_across_worker_batches_keep_their_own_hits() {
     let project = Project::empty("rust-results");
     small_crate(&project);
