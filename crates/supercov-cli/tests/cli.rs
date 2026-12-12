@@ -17913,6 +17913,42 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
     assert!(ran.stderr().contains("own stderr"));
     assert_eq!(record["kind"], "standalone");
     assert_eq!(record["name"], "src/lib.rs - a (line 1)");
+    // A dangling link is absent to the initial existence check but
+    // occupied to exclusive creation, just like a concurrent claim.
+    let claims = project.root.join("occupied/invocations");
+    std::fs::create_dir_all(&claims).unwrap();
+    let first = claims.join("00000000.claim");
+    std::os::unix::fs::symlink("missing", &first).unwrap();
+    let (ran, record) = runtool(
+        "occupied",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - c (line 3) ... ")],
+        "",
+    );
+    ran.exits(42);
+    assert!(record.is_null());
+    assert!(first.is_symlink());
+    let next: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(claims.join("00000001.json")).unwrap()).unwrap();
+    assert_eq!(next["name"], "src/lib.rs - c (line 3)");
+    let (ran, record) = runtool(
+        "unrecorded-batch",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - d (line 4) ... ")],
+        "fs.write#rust-owned-doctests.doctest-runtool-inner.write-batch-record",
+    );
+    let error = ran.exits(101);
+    assert!(
+        fired_at(
+            &error,
+            "rust-owned-doctests.doctest-runtool-inner.write-batch-record"
+        ),
+        "{error}"
+    );
+    assert!(!error.contains("own stderr"), "{error}");
+    assert!(record.is_null());
     let (ran, _) = runtool(
         "missing-binary",
         "batched",

@@ -1528,6 +1528,7 @@ fn doctest_runtool_inner(arguments: &[String]) -> Result<i32, RustTestRunnerErro
                 // the binary's output and status itself. In particular its
                 // text is the test's own, even if it says "running 0 tests".
                 let name = batch_name()?;
+                // fault-site: rust-owned-doctests.doctest-runtool-inner.write-batch-record
                 write_record(&record_path, &Invocation::Standalone { name, evidence })?;
                 #[cfg(unix)]
                 let error = std::os::unix::process::CommandExt::exec(&mut command);
