@@ -189,7 +189,7 @@ function measure(variant, round, kind) {
 const variants = ['plain', ...binaries.map(({ label }) => label)];
 // The cold runs fill each clone's caches (Cargo's target, Go's build cache,
 // Supercov's instrumented build) and are reported apart.
-for (const variant of variants) measure(variant, 0, 'cold');
+for (const variant of [...variants].reverse()) measure(variant, 0, 'cold');
 for (let round = 0; round < rounds; round += 1) {
   const order = round % 2 === 0 ? variants : [...variants].reverse();
   for (const variant of order) measure(variant, round, 'warm');
