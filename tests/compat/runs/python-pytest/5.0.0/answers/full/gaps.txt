@@ -4,4 +4,4 @@ src/shop/price.py
   uncovered: lines 4  statements 4  functions 1  branch outcomes 5  MC/DC conditions 3
 
 showing 1-1 of 1
-inspect file: npx supercov runs 'run_84fbdb91ed3f509e' file 'src/shop/price.py'
+inspect file: npx supercov runs 'run_6a8cf1eaa8d0f1b9' file 'src/shop/price.py'
