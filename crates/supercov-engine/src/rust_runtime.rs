@@ -1437,6 +1437,29 @@ fn main() {
                 *hits.entry(id.as_str()).or_default() += 1;
             }
         }
+        let step = transformed
+            .manifest
+            .points
+            .iter()
+            .find(|point| point.label.as_deref() == Some("step"))
+            .unwrap();
+        let body = transformed
+            .manifest
+            .points
+            .iter()
+            .find(|point| point.line == 2)
+            .unwrap();
+        let ordered = observations
+            .iter()
+            .filter_map(|entry| match &entry.observation {
+                RustProbeObservation::Hit { id } if id == &step.id || id == &body.id => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        // The statement probe moves before its line, to the same offset
+        // as the function probe. The instrumenter inserts statements
+        // first there, so their original order must survive pairing.
+        assert_eq!(ordered, [&body.id, &step.id]);
         assert!(!hits.is_empty(), "no hits recorded at all");
         assert!(
             hits.values().all(|count| *count == 1),
