@@ -5513,6 +5513,16 @@ mod tests {
         assert_ne!(events[1].vector, events[2].vector);
         expected.runtime[0].events.drain(..2);
         assert_eq!(javascript_view_result(&bytes).unwrap(), expected);
+        // A decision-only record has no independent hit list to use
+        // for the initial view. Keep even its unphased event.
+        let mut only_decisions = record.clone();
+        let snapshot = &mut only_decisions["runtime"][0];
+        snapshot["hits"] = serde_json::json!([]);
+        snapshot["eventRuns"]["data"] = serde_json::json!([10, -1, 1, -2]);
+        let bytes = serde_json::to_vec(&only_decisions).unwrap();
+        let view = javascript_view_result(&bytes).unwrap();
+        assert_eq!(view.runtime[0].events.len(), 1);
+        assert_eq!(view, serde_json::from_slice::<RawTestResult>(&bytes).unwrap());
         for bad in [
             vec![1],
             vec![0, 0, 0],
