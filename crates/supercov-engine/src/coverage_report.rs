@@ -2687,6 +2687,7 @@ pub fn create_coverage_view(
         &raw_results.iter().collect::<Vec<_>>(),
         generated_at,
         &javascript_coverage_model(),
+        SnapshotHits::Ids,
         &mut Interner::default(),
     )
 }
@@ -2798,6 +2799,7 @@ fn create_coverage_view_with_model(
     raw_results: &[&RawTestResult],
     generated_at: &str,
     coverage_model: &CoverageModelDeclaration,
+    hits: SnapshotHits,
     ids: &mut Interner,
 ) -> Result<CoverageView, ReportError> {
     let settled;
@@ -2830,6 +2832,13 @@ fn create_coverage_view_with_model(
     let mut vector_indexes = vec![FastMap::<McdcVector, usize>::default(); slots];
     let mut tests_by_decision = vec![Vec::<u32>::new(); slots];
     let mut tests_by_hit = References::default();
+    let places = match hits {
+        SnapshotHits::Ids => None,
+        SnapshotHits::Places => Some(ProbePlaces::new(&manifest.probe_tables)),
+    };
+    // A compact hit names a leader and all the probes it carries. Number
+    // this list once per view, in the same order as the expanded evidence.
+    let mut numbered = FastMap::<&str, smallvec::SmallVec<[usize; 2]>>::default();
     let mut hit_ids = HitIds::default();
     let mut tests_by_id = FastMap::<Id, MutableTest<'_>>::default();
     let mut test_order = Vec::<Id>::new();
@@ -2933,10 +2942,24 @@ fn create_coverage_view_with_model(
             }
             let test_hits = &mut test.hits;
             test_hits.reserve(snapshot.hits.len());
-            for hit in &snapshot.hits {
-                let hit = hit_ids.number(hit, ids);
+            let start = test_hits.len();
+            if let Some(places) = &places {
+                for hit in &snapshot.hits {
+                    let numbers = numbered.entry(hit).or_insert_with(|| {
+                        let (leader, followers) = places.point(hit);
+                        std::iter::once(leader.unwrap_or(hit).as_str())
+                            .chain(followers.iter().copied())
+                            .map(|name| hit_ids.number(name, ids))
+                            .collect()
+                    });
+                    test_hits.extend_from_slice(numbers);
+                }
+            } else {
+                test_hits.extend(snapshot.hits.iter().map(|hit| hit_ids.number(hit, ids)));
+            }
+            let snapshot_hits = &test_hits[start..];
+            for &hit in snapshot_hits {
                 tests_by_hit.add_number(hit, test_number);
-                test_hits.push(hit);
             }
             // Vitest's runtime snapshot comes from the test's own realm. Its
             // probes know the active assertion, including when there is none.
@@ -3011,7 +3034,7 @@ fn create_coverage_view_with_model(
             if let Some(phase_id) = snapshot.phase_id.as_deref()
                 && let Some(phase) = phases_by_id.get_mut(phase_id)
             {
-                let observed = snapshot.hits.len()
+                let observed = snapshot_hits.len()
                     + snapshot
                         .decisions
                         .iter()
@@ -3025,8 +3048,7 @@ fn create_coverage_view_with_model(
                     phase.explicit_server_events += observed;
                 }
                 phase.explicit_events += observed;
-                for hit in &snapshot.hits {
-                    let hit = hit_ids.number(hit, ids);
+                for &hit in snapshot_hits {
                     phase.hits.push(hit);
                     phases_by_hit.add(hit, phase_id, ids);
                     explicit_phases_by_hit.add(hit, phase_id, ids);
@@ -3926,6 +3948,7 @@ pub fn coverage_views(
             &results,
             &request.generated_at,
             &coverage_model,
+            SnapshotHits::Ids,
             &mut Interner::default(),
         )?;
         view.integrity.clone_from(&request.integrity);
@@ -3984,6 +4007,7 @@ pub fn analyze_coverage_view(
         &results,
         &request.generated_at,
         coverage_model,
+        SnapshotHits::Ids,
         &mut Interner::default(),
     )?;
     if let Some(integrity) = &request.integrity {
@@ -3994,6 +4018,19 @@ pub fn analyze_coverage_view(
 
 pub fn analyze_coverage_results(
     request: &CoverageReportRequest,
+) -> Result<CoverageReport, ReportError> {
+    analyze_results(request, SnapshotHits::Ids)
+}
+
+#[derive(Clone, Copy)]
+enum SnapshotHits {
+    Ids,
+    Places,
+}
+
+fn analyze_results(
+    request: &CoverageReportRequest,
+    hits: SnapshotHits,
 ) -> Result<CoverageReport, ReportError> {
     check_results(request)?;
     let default_model = javascript_coverage_model();
@@ -4011,6 +4048,7 @@ pub fn analyze_coverage_results(
             results,
             &request.generated_at,
             coverage_model,
+            hits,
             &mut Interner::default(),
         )
     };
@@ -4498,7 +4536,7 @@ pub fn analyze_coverage_archive(
     request: &ArchiveReportRequest,
 ) -> Result<CoverageReport, ReportError> {
     let (_, normalized, transport, _, mutation) = archive_request(request)?;
-    finish_archive_analysis(normalized, transport, mutation)
+    finish_archive_analysis(normalized, transport, mutation, SnapshotHits::Ids)
 }
 
 /// One view of a stored run's evidence (`analyze_coverage_view`), with what
@@ -4533,8 +4571,9 @@ fn finish_archive_analysis(
     normalized: CoverageReportRequest,
     transport: TransportStats,
     mutation: Option<crate::coverage_index::MutationResults>,
+    hits: SnapshotHits,
 ) -> Result<CoverageReport, ReportError> {
-    let report = analyze_coverage_results(&normalized).map(|mut report| {
+    let report = analyze_results(&normalized, hits).map(|mut report| {
         report.mutation = mutation;
         report.view.transport = Some(transport.clone());
         report.filters.passed.transport = Some(transport.clone());
@@ -4570,9 +4609,11 @@ pub fn archive_request(
             visit,
         )
     })
-    .map(|(frontend, normalized, transport, digest, mutation, _)| {
-        (frontend, normalized, transport, digest, mutation)
-    })
+    .map(
+        |(frontend, normalized, transport, digest, mutation, _, _)| {
+            (frontend, normalized, transport, digest, mutation)
+        },
+    )
 }
 
 /// A stored run's tests and the mutants it listed, for the strong pass to
@@ -4589,7 +4630,7 @@ pub(crate) fn archive_tests_and_mutants(
         duration_ms: u64,
     }
     let mut file_wall_ms = BTreeMap::<String, u64>::new();
-    let (_, normalized, _, _, _, listed) = archive_request_from(request, None, true, |visit| {
+    let (_, normalized, _, _, _, listed, _) = archive_request_from(request, None, true, |visit| {
         crate::evidence_archive::read_archive_each(
             Path::new(&request.archive_path),
             |_| true,
@@ -4674,14 +4715,11 @@ pub fn analyze_coverage_entries(
     entries: &[EvidenceArchiveEntry],
     parsed: Option<ParsedResults>,
 ) -> Result<CoverageReport, ReportError> {
-    let (_, normalized, transport, (), mutation) =
+    let (_, normalized, transport, (), mutation, _, hits) =
         archive_request_from(request, parsed, false, |mut visit| {
             entries.iter().cloned().try_for_each(&mut visit)
-        })
-        .map(|(frontend, normalized, transport, digest, mutation, _)| {
-            (frontend, normalized, transport, digest, mutation)
         })?;
-    finish_archive_analysis(normalized, transport, mutation)
+    finish_archive_analysis(normalized, transport, mutation, hits)
 }
 
 /// The results of a run's `mcdc.json` and `.mcdc.jsonl` entries, by path, as
@@ -4722,6 +4760,7 @@ fn archive_request_from<D>(
         D,
         Option<crate::coverage_index::MutationResults>,
         Option<crate::js_mutant_links::MutantsFile>,
+        SnapshotHits,
     ),
     ReportError,
 > {
@@ -4987,7 +5026,28 @@ fn archive_request_from<D>(
             frontend.language, coverage_model.language
         )));
     }
-    resolve_probe_places(&mut raw_results, &manifest.probe_tables);
+    // Each mutant's verdict, from the tests the view keeps. A run measured
+    // without its mutants has them listed beside its archive once
+    // `supercov mutants` asked for them.
+    let listed = entries
+        .iter()
+        .find(|entry| entry.path == "mutants.json")
+        .map(parse_entry::<crate::js_mutant_links::MutantsFile>)
+        .transpose()?;
+    let listed = match listed {
+        Some(listed) if listed.mutant_set.is_some() => Some(listed),
+        archived => listed_beside(&request.archive_path)
+            .filter(|beside| beside.mutant_set.is_some())
+            .or(archived),
+    };
+    // Only the initial view builder can consume compact hits. Public raw
+    // results, mutation analysis and plans still need fully expanded ids.
+    let hits = if parsed.is_some() && listed.is_none() && !manifest.probe_tables.is_empty() {
+        SnapshotHits::Places
+    } else {
+        SnapshotHits::Ids
+    };
+    resolve_probe_places(&mut raw_results, &manifest.probe_tables, hits);
     separate_repeated_executions(&mut raw_results);
     release_leaked_phases(&mut raw_results);
     // After server work was credited to its tests by time, so a picked test
@@ -5006,20 +5066,6 @@ fn archive_request_from<D>(
                 .any(|raw| raw.provenance.runner == declared.runner)
         });
     }
-    // Each mutant's verdict, from the tests the view keeps. A run measured
-    // without its mutants has them listed beside its archive once
-    // `supercov mutants` asked for them.
-    let listed = entries
-        .iter()
-        .find(|entry| entry.path == "mutants.json")
-        .map(parse_entry::<crate::js_mutant_links::MutantsFile>)
-        .transpose()?;
-    let listed = match listed {
-        Some(listed) if listed.mutant_set.is_some() => Some(listed),
-        archived => listed_beside(&request.archive_path)
-            .filter(|beside| beside.mutant_set.is_some())
-            .or(archived),
-    };
     // A caller that keeps the list plans from it, and reads no weak
     // verdict: for a large merged run, working them out for every mutant
     // was seconds of its plan.
@@ -5043,7 +5089,9 @@ fn archive_request_from<D>(
     drop(entries);
     crate::frontend_protocol::validate_frontend_report_request(&frontend, &normalized)
         .map_err(|error| ReportError::InvalidArchive(error.to_string()))?;
-    Ok((frontend, normalized, transport, digest, mutation, kept))
+    Ok((
+        frontend, normalized, transport, digest, mutation, kept, hits,
+    ))
 }
 
 /// Evidence that names a probe by its module's table and place -- a module
@@ -5054,30 +5102,12 @@ fn archive_request_from<D>(
 fn resolve_probe_places(
     raw_results: &mut [RawTestResult],
     tables: &BTreeMap<String, ProbeTableIds>,
+    hits: SnapshotHits,
 ) {
     if tables.is_empty() {
         return;
     }
-    let places = ProbePlaces {
-        tables: tables
-            .iter()
-            .map(|(key, table)| (key.as_str(), table))
-            .collect(),
-        followers: tables
-            .iter()
-            .filter(|(_, table)| !table.follows.is_empty())
-            .map(|(key, table)| {
-                let mut followers = rustc_hash::FxHashMap::<usize, Vec<&str>>::default();
-                // Kept for its follows, so it has one at least.
-                table.follows.iter().for_each(|[place, leader]| {
-                    if let Some(id) = table.points.get(*place) {
-                        followers.entry(*leader).or_default().push(id);
-                    }
-                });
-                (key.as_str(), followers)
-            })
-            .collect(),
-    };
+    let places = ProbePlaces::new(tables);
     // Each result is its own, and the tables are only read: on every core,
     // a chunk of results at a time, the next chunk to whichever is free.
     let threads = std::thread::available_parallelism()
@@ -5093,7 +5123,7 @@ fn resolve_probe_places(
                     else {
                         return;
                     };
-                    chunk.iter_mut().for_each(|raw| places.resolve(raw));
+                    chunk.iter_mut().for_each(|raw| places.resolve(raw, hits));
                 }
             });
         });
@@ -5109,20 +5139,43 @@ struct ProbePlaces<'a> {
 }
 
 impl<'a> ProbePlaces<'a> {
-    /// Every place `raw` names, named by its id.
-    fn resolve(&self, raw: &mut RawTestResult) {
+    fn new(tables: &'a BTreeMap<String, ProbeTableIds>) -> Self {
+        Self {
+            tables: tables
+                .iter()
+                .map(|(key, table)| (key.as_str(), table))
+                .collect(),
+            followers: tables
+                .iter()
+                .filter(|(_, table)| !table.follows.is_empty())
+                .map(|(key, table)| {
+                    let mut followers = rustc_hash::FxHashMap::<usize, Vec<&str>>::default();
+                    // Kept for its follows, so it has one at least.
+                    table.follows.iter().for_each(|[place, leader]| {
+                        if let Some(id) = table.points.get(*place) {
+                            followers.entry(*leader).or_default().push(id);
+                        }
+                    });
+                    (key.as_str(), followers)
+                })
+                .collect(),
+        }
+    }
+    fn resolve(&self, raw: &mut RawTestResult, hits: SnapshotHits) {
         let places = self;
         for snapshot in raw.runtime.iter_mut().chain(raw.browser.iter_mut()) {
-            // A dropped probe's hit comes right after its leader's, where
-            // the probe ran.
-            let hits = std::mem::take(&mut snapshot.hits);
-            snapshot.hits.reserve(hits.len());
-            for mut id in hits {
-                let followers = places.resolve_point(&mut id);
-                snapshot.hits.push(id);
-                snapshot
-                    .hits
-                    .extend(followers.iter().map(|follower| (*follower).to_owned()));
+            if matches!(hits, SnapshotHits::Ids) {
+                // A dropped probe's hit comes right after its leader's, where
+                // the probe ran.
+                let hits = std::mem::take(&mut snapshot.hits);
+                snapshot.hits.reserve(hits.len());
+                for mut id in hits {
+                    let followers = places.resolve_point(&mut id);
+                    snapshot.hits.push(id);
+                    snapshot
+                        .hits
+                        .extend(followers.iter().map(|follower| (*follower).to_owned()));
+                }
             }
             for decision in &mut snapshot.decisions {
                 places.decision(&mut decision.id);
@@ -5180,25 +5233,30 @@ impl<'a> ProbePlaces<'a> {
     /// with the ids whose probes were dropped beside it: the name read once
     /// for both, where each read it again.
     fn resolve_point(&self, name: &mut String) -> &[&'a str] {
+        let (resolved, followers) = self.point(name);
+        if let Some(id) = resolved {
+            name.clone_from(id);
+        }
+        followers
+    }
+
+    fn point(&self, name: &str) -> (Option<&'a String>, &[&'a str]) {
         let Some((key, place)) = name
             .strip_prefix("~p")
             .and_then(|rest| rest.split_once('.'))
             .and_then(|(key, place)| Some((key, place.parse::<usize>().ok()?)))
         else {
-            return &[];
+            return (None, &[]);
         };
         let Some(table) = self.tables.get(key) else {
-            return &[];
+            return (None, &[]);
         };
         let followers = self
             .followers
             .get(key)
             .and_then(|followers| followers.get(&place))
             .map_or(&[][..], Vec::as_slice);
-        if let Some(resolved) = table.points.get(place) {
-            name.clone_from(resolved);
-        }
-        followers
+        (table.points.get(place), followers)
     }
 
     /// The id `~<kind><key>.<place>` names, when it is one.
@@ -5933,7 +5991,7 @@ mod tests {
         ];
         let mut results = vec![result];
         fold_server_values(&mut results).unwrap();
-        resolve_probe_places(&mut results, &tables);
+        resolve_probe_places(&mut results, &tables, SnapshotHits::Ids);
         let values = results[0].runtime.last().unwrap();
         assert_eq!(
             values.logicals,
@@ -6036,7 +6094,7 @@ mod tests {
             record("served", "~pk.0"),
         ];
         let mut results = vec![result];
-        resolve_probe_places(&mut results, &tables);
+        resolve_probe_places(&mut results, &tables, SnapshotHits::Ids);
         let result = &results[0];
         for snapshot in result.runtime.iter().chain(&result.browser) {
             // A decision's name in a point's place is no point.
@@ -6137,7 +6195,7 @@ mod tests {
             outcome: None,
         }];
         let mut results = vec![result];
-        resolve_probe_places(&mut results, &tables);
+        resolve_probe_places(&mut results, &tables, SnapshotHits::Ids);
         let snapshot = &results[0].runtime[0];
         assert_eq!(snapshot.hits, ["~pk.x", "f"]);
         assert_eq!(
@@ -6193,7 +6251,7 @@ mod tests {
             outcome: None,
         }];
         let mut results = vec![result];
-        resolve_probe_places(&mut results, &tables);
+        resolve_probe_places(&mut results, &tables, SnapshotHits::Ids);
         let result = &results[0];
         assert_eq!(result.runtime[0].hits, ["f", "s1", "s2", "s3"]);
         assert_eq!(
@@ -7071,6 +7129,65 @@ mod tests {
         assert_eq!(phase_at(&instant, 200), Some("second"));
     }
 
+    #[test]
+    fn numbered_snapshot_hits_match_expanded_test_and_phase_evidence() {
+        let tables = BTreeMap::from([(
+            "k".into(),
+            ProbeTableIds {
+                points: vec!["a".into(), "b".into(), "c".into()],
+                decisions: vec![],
+                follows: vec![[1, 0], [2, 0]],
+            },
+        )]);
+        let mut first = raw("first", 0, "passed", &["~pk.0", "~pk.00", "unknown"]);
+        first.phases.push(CoveragePhase {
+            id: "p".into(),
+            kind: "action".into(),
+            operation: "get".into(),
+            source: None,
+            caused_by_phase_id: None,
+            started_at_ms: 0,
+            ended_at_ms: Some(5),
+            status: None,
+            error: None,
+        });
+        first.runtime[0].phase_id = Some("p".into());
+        first.browser.push(first.runtime[0].clone());
+        first
+            .runtime
+            .push(raw("extra", 0, "passed", &["~pk.1"]).runtime.remove(0));
+        let mut request = CoverageReportRequest {
+            run_id: "run".into(),
+            manifest: CoverageManifest {
+                metrics: None,
+                unmeasured: vec![],
+                decisions: vec![],
+                points: vec![point("a", 1), point("b", 2), point("c", 3)],
+                branches: vec![],
+                limitations: vec![],
+                scope: None,
+                assertion_sites: vec![],
+                probe_tables: tables,
+            },
+            raw_results: vec![
+                first,
+                raw("second", 0, "failed", &["~pk.0", "~pk.x", "~pk.8"]),
+            ],
+            generated_at: "time".into(),
+            coverage_model: None,
+            integrity: None,
+            test_exit_code: ExitCodeInput::Missing,
+        };
+        let compact = analyze_results(&request, SnapshotHits::Places).unwrap();
+        resolve_probe_places(
+            &mut request.raw_results,
+            &request.manifest.probe_tables,
+            SnapshotHits::Ids,
+        );
+        let expanded = analyze_coverage_results(&request).unwrap();
+        assert_eq!(compact, expanded);
+    }
+
     /// A run whose every result passed takes its passed view from the whole
     /// view rather than building it again, and it is what building it again
     /// gives: the passing results are all of them, in order.
@@ -7107,6 +7224,7 @@ mod tests {
             &passing,
             &request.generated_at,
             &javascript_coverage_model(),
+            SnapshotHits::Ids,
             &mut Interner::default(),
         )
         .unwrap();
