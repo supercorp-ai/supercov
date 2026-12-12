@@ -96,7 +96,7 @@ test("a snapshot read as columns is what the collector made of a compact one, an
   const columns = () => JSON.parse(globalThis.__SUPERCOV_COLUMNS_SNAPSHOT__());
   // What the collector stored before: the compact text expanded, then as columns.
   const before = () => columnarEvents(expandSnapshot(JSON.parse(globalThis.__SUPERCOV_COMPACT_SNAPSHOT__(globalThis.__SUPERCOV_COVERAGE_SNAPSHOT__()))));
-  runtime.enableRuntimeSnapshotEvidence();
+  runtime.enableRuntimeSnapshotEvidence(true);
   runtime.resetCoverage();
   // Nothing recorded: no columns, an empty list of events.
   assert.equal(JSON.stringify(columns()), JSON.stringify(before()));
@@ -166,7 +166,7 @@ test("a test's record written with its pages' kept texts is its JSON.stringify",
 test("Vitest decision references restore interleaved vectors and repeated phases in event order", async () => {
   const runtime = await import("../../runtime/javascript/runtime.mjs");
   const { eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
-  runtime.enableRuntimeSnapshotEvidence();
+  runtime.enableRuntimeSnapshotEvidence(true);
   runtime.resetCoverage("references");
   const file = runtime.registerProbeV2({
     file: "src/ref.js", key: "ref", points: 4, selectionPoints: [0, 1], pointAliases: [1, 0, 3, 2], decisionWidths: [2, 1, 30, 31], decisionAliases: [],
@@ -199,6 +199,68 @@ test("Vitest decision references restore interleaved vectors and repeated phases
     packed.eventRuns.data[2] = 0;
     assert.throws(() => eventsOfColumns(packed), /invalid event run/);
   } finally {
+    runtime.resetCoverage();
+  }
+});
+
+test("Vitest writes the same snapshots directly through repeated phases, aliases and expansion", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
+  const definition = { key: "tape", points: 6, pointAliases: [1, 0], decisionWidths: [1, 2, 1, 30, 31], decisionAliases: [2, 0], selectionPoints: [2, 1] };
+  const [a, b] = [runtime.registerProbeV2(definition), runtime.registerProbeV2(definition)];
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+  const now = Date.now;
+  const collect = (direct, fallback) => {
+    runtime.enableRuntimeSnapshotEvidence(direct);
+    runtime.resetCoverage("t");
+    let time = 103;
+    Date.now = () => time;
+    const take = () => runtime.coverageSnapshotColumns(true);
+    a.hit(0);
+    b.hit(1);
+    a.end(0, 2, 1);
+    a.end(1, 1);
+    const first = take();
+    const saved = JSON.stringify(first);
+    for (const phaseId of ["t-0:a", "t-0:b", "t-0:a"]) {
+      runtime.withCoverageCarrier({ scope, phaseId }, () => {
+        time = 97;
+        b.end(2, 2, 1);
+        a.end(0, 1);
+        a.end(3, 3 ** 30 - 1, 1);
+        for (let i = 0; i < 6; i++) b.hit(i);
+        time++;
+        b.end(1, 7, 1);
+        runtime.coverageHit("outside");
+      });
+    }
+    const second = take();
+    assert.equal(JSON.stringify(first), saved);
+    assert.ok(second.eventRuns);
+    if (fallback === "wide") a.end(4, 1);
+    if (fallback === "clock") {
+      time = 98.25;
+      runtime.coverageHit("fractional");
+    }
+    if (fallback === "frame") {
+      const frame = runtime.mcdcBegin("frame", 1);
+      runtime.mcdcCondition(frame, 0, true);
+      runtime.mcdcEnd(frame, true);
+    }
+    const last = take();
+    assert.deepEqual(eventsOfColumns(last), runtime.coverageSnapshot());
+    runtime.withCoverageCarrier({ scope, phaseId: "t-0:b" }, () => {
+      a.end(0, 1);
+      b.hit(1);
+    });
+    return [first, second, last, runtime.coverageSnapshot()];
+  };
+  try {
+    for (const fallback of ["none", "frame", "wide", "clock"])
+      assert.deepEqual(collect(true, fallback), collect(false, fallback), fallback);
+  } finally {
+    Date.now = now;
+    runtime.enableRuntimeSnapshotEvidence();
     runtime.resetCoverage();
   }
 });

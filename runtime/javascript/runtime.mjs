@@ -548,7 +548,136 @@ runtimeGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__ = (browserTestId, browserPhase
   state.probeV2Clock.fast = true;
   activateProbeV2Key(`browser\0${browserTestId}\0${browserPhaseId != null ? browserPhaseId : "unscoped"}`);
 };
+// Vitest asks for a grouped snapshot on every test boundary. Record that
+// representation directly. A point already knows its position in hits.
+// Vectors get a number as they arrive, then their final position when we
+// know how many vectors each earlier decision had. No per-event objects.
+function newJournal() {
+  return {
+    decisions: new Map(), logicals: new Map(), phases: new Map(),
+    data: [], count: 0, time: 0, phase: void 0, next: 0
+  };
+}
+function journalEvent(log, reference, time, phaseId) {
+  const phase = phaseId || void 0;
+  const data = log.data;
+  if (!log.count || time !== log.time || phase !== log.phase) {
+    let at = -1;
+    if (phase !== void 0) {
+      at = builtinMapGet.call(log.phases, phase);
+      if (at === void 0) {
+        at = log.phases.size;
+        builtinMapSet.call(log.phases, phase, at);
+      }
+    }
+    data[data.length] = time;
+    data[data.length] = at;
+    log.count = data.length;
+    data[log.count] = 0;
+    log.time = time;
+    log.phase = phase;
+  }
+  data[log.count]++;
+  data[data.length] = reference;
+}
+function journalDecision(log, id, key) {
+  let row = builtinMapGet.call(log.decisions, id);
+  if (!row) {
+    row = [];
+    builtinMapSet.call(log.decisions, id, row);
+  }
+  let index = 0;
+  while (index < row.length && row[index].key !== key)
+    ++index;
+  const time = Date.now();
+  const phase = currentPhaseId() || void 0;
+  let vector = row[index];
+  if (!vector) {
+    vector = { key, number: log.next++, phase: phase || "unscoped" };
+    row[index] = vector;
+  } else if ((phase || "unscoped") === vector.phase || eventSeen(state.eventKeys, "decision", id, void 0, phase, vector)) {
+    return;
+  }
+  journalEvent(log, -1 - vector.number, time, phase);
+}
+function packedJournal(log) {
+  const references = [];
+  const decisions = [];
+  let next = -1;
+  for (const [id, row] of log.decisions) {
+    const keys = [];
+    for (const vector of row) {
+      references[vector.number] = next--;
+      keys[keys.length] = vector.key;
+    }
+    decisions[decisions.length] = [id, keys];
+  }
+  const logicals = [];
+  for (const [id, keys] of log.logicals)
+    logicals[logicals.length] = [id, [...keys]];
+  const data = log.data.slice();
+  let time = 0;
+  for (let i = 0; i < data.length;) {
+    const stamp = data[i];
+    const delta = stamp - time;
+    if (!Number.isSafeInteger(delta))
+      return;
+    data[i] = delta;
+    time = stamp;
+    const end = i + 3 + data[i + 2];
+    for (i += 3; i < end; i++) {
+      if (data[i] < 0)
+        data[i] = references[-1 - data[i]];
+    }
+  }
+  return { data, phases: [...log.phases.keys()], decisions, logicals };
+}
+// An ordinary snapshot, a frame-based decision or a vector too wide to
+// encode needs the full representation. Restore it once for this test,
+// preserving the actual timestamps and the vector identity used by eventSeen.
+function expandJournal() {
+  const log = state.journal;
+  if (!log)
+    return;
+  state.journal = void 0;
+  const byNumber = [];
+  for (const [id, row] of log.decisions) {
+    const vectors = new Map();
+    for (const item of row) {
+      let width = 0;
+      while (item.key >= vectorOffsets[width + 1])
+        width++;
+      const vector = decodeProbeV2Vector(width, Math.floor((item.key - vectorOffsets[width]) / 2), Boolean(item.key % 2));
+      builtinMapSet.call(vectors, item.key, vector);
+      byNumber[item.number] = { id, vector };
+    }
+    builtinMapSet.call(state.decisions, id, { id, vectors });
+  }
+  for (const [id, keys] of log.logicals)
+    for (const key of keys)
+      recordLogicalOutcome(id, key);
+  const phases = [...log.phases.keys()];
+  const data = log.data;
+  for (let i = 0; i < data.length;) {
+    const stamp = data[i++];
+    const at = data[i++];
+    const phase = at < 0 ? void 0 : phases[at];
+    const count = data[i++];
+    const end = i + count;
+    while (i < end) {
+      const ref = data[i++];
+      if (ref >= 0) {
+        appendEvent(state.eventLog, "hit", ref, void 0, stamp, phase, "server");
+      } else {
+        const { id, vector } = byNumber[-1 - ref];
+        recordBrowserEvent("decision", id, vector, stamp, phase, "server", vector);
+      }
+    }
+  }
+}
+
 function decisionSnapshot() {
+  expandJournal();
   return [...state.decisions.values()].map((decision) => ({
     id: decision.id,
     vectors: [...decision.vectors.values()]
@@ -643,6 +772,14 @@ function coverageSnapshotColumns(groupEvents = false) {
   // The comparisons go with the columns as with the objects: a snapshot
   // without them reads as if no comparison ran.
   const comparisons = state.comparisons.size ? { comparisons: comparisonSnapshot() } : {};
+  if (state.journal) {
+    if (groupEvents && state.journal.count) {
+      const eventRuns = packedJournal(state.journal);
+      if (eventRuns)
+        return { hits, ...comparisons, eventRuns };
+    }
+    expandJournal();
+  }
   if (groupEvents && log.id.length) {
     const eventRuns = snapshotEventRuns(log);
     if (eventRuns)
@@ -691,6 +828,7 @@ function coverageSnapshotColumns(groupEvents = false) {
   };
 }
 function resetCoverage(testId2) {
+  state.journal = state.groupEvents ? newJournal() : void 0;
   state.decisions.clear();
   state.hits = [];
   state.reset = {};
@@ -1033,7 +1171,8 @@ function flushBufferedServerEvidence(scope) {
     return void 0;
   }
 }
-function enableRuntimeSnapshotEvidence() {
+function enableRuntimeSnapshotEvidence(groupEvents = false) {
+  state.groupEvents = groupEvents && !isBrowser;
   state.runtimeSnapshots = true;
 }
 function flushAllBufferedServerEvidence() {
@@ -2634,6 +2773,10 @@ function recordPoint(slot, epoch) {
       slot.phase = phase;
     else if (eventSeen(state.eventKeys, "hit", id, void 0, phase))
       return;
+    if (state.journal) {
+      journalEvent(state.journal, slot.position, timestampMs, phaseId);
+      return;
+    }
     appendEvent(state.eventLog, "hit", slot.position, void 0, timestampMs, phaseId, "server");
     workerEvidenceChanged();
   } else {
@@ -2878,12 +3021,19 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
         return value;
       builtinMapSet.call(seen, vectorIndex, epoch);
     }
+    const width = file.decisionWidths[decisionIndex];
+    if (state.journal) {
+      if (Number.isSafeInteger(width) && width >= 0 && width <= 30 && vectorIndex < vectorOffsets[width]) {
+        journalDecision(state.journal, id, vectorOffsets[width] + vectorIndex);
+        return value;
+      }
+      expandJournal();
+    }
     let decision = builtinMapGet.call(state.decisions, id);
     if (decision === void 0) {
       decision = { id, vectors: /* @__PURE__ */ new Map() };
       builtinMapSet.call(state.decisions, id, decision);
     }
-    const width = file.decisionWidths[decisionIndex];
     const vector = decodeProbeV2Vector(width, encoded, outcome);
     if (vector)
       recordDecision(decision, vector, width <= 30 ? vectorOffsets[width] + vectorIndex : void 0);
@@ -2944,6 +3094,18 @@ function recordSelectionOutcome(id, outcome) {
 // The outcomes of a selection by its branch id, or by the name of its point
 // that was hit, whose branch the report reads from the point's id.
 function recordLogicalOutcome(branchId, outcome) {
+  if (state.journal) {
+    const rows = state.journal.logicals;
+    let keys = builtinMapGet.call(rows, branchId);
+    if (!keys) {
+      keys = [];
+      builtinMapSet.call(rows, branchId, keys);
+    }
+    for (let i = 0; i < keys.length; i++)
+      if (keys[i] === outcome) return;
+    keys[keys.length] = outcome;
+    return;
+  }
   let vectors = builtinMapGet.call(state.logicals, branchId);
   if (!vectors) {
     vectors = /* @__PURE__ */ new Map();
@@ -3953,6 +4115,7 @@ function loopEnd(frame) {
   if (!frame.entered) coverageHit(frame.zeroId);
 }
 function mcdcBegin(id, width) {
+  expandJournal();
   if (!state.decisions.has(id)) {
     state.decisions.set(id, { id, vectors: /* @__PURE__ */ new Map() });
   }
@@ -3981,6 +4144,7 @@ function snapshotVectorKey(vector) {
   return encoded * 2 + (vector.outcome ? 1 : 0);
 }
 function mcdcEnd(frame, value) {
+  expandJournal();
   const decision = builtinMapGet.call(state.decisions, frame.id);
   if (decision)
     recordDecision(decision, { values: frame.values, outcome: Boolean(value) });

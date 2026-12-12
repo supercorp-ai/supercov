@@ -1843,7 +1843,7 @@ test("a test's spy on Map, Set or Array methods sees none of the runtime's calls
   const runtimeUrl = new URL("../../runtime/javascript/runtime.mjs", import.meta.url).href;
   const script = `
     const runtime = await import(${JSON.stringify(runtimeUrl)});
-    runtime.enableRuntimeSnapshotEvidence();
+    runtime.enableRuntimeSnapshotEvidence(true);
     const file = runtime.registerProbeV2({ key: "spied", points: 8, decisionWidths: [2], selectionPoints: [4, 1] });
     runtime.resetCoverage("spied");
     const counts = { mapSet: 0, mapGet: 0, mapHas: 0, setAdd: 0, setHas: 0, push: 0 };
@@ -1872,7 +1872,7 @@ test("a test's spy on Map, Set or Array methods sees none of the runtime's calls
 test("decision events distinguish width, outcome, phase and decision across both probe APIs", async () => {
   const runtime = await import("../../runtime/javascript/runtime.mjs");
   const { columnarEvents } = await import("../../runtime/javascript/snapshots.mjs");
-  runtime.enableRuntimeSnapshotEvidence();
+  runtime.enableRuntimeSnapshotEvidence(true);
   const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
   const widths = [1, 2, 30, 31, 32];
   const files = widths.map(width => runtime.registerProbeV2({ key: "vectors", points: 0, decisionWidths: [width, width] }));

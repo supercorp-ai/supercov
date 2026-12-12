@@ -27,7 +27,7 @@ const runtime = runtimeGlobal.__SUPERCOV_DIRECT_RUNTIME__ ?? {
 // Vitest persists one in-memory runtime snapshot per test. Writing the same
 // events through the server JSONL transport would be both redundant and
 // unattributed, and turns hot unit-test loops into synchronous filesystem IO.
-runtime.enableRuntimeSnapshotEvidence();
+runtime.enableRuntimeSnapshotEvidence(true);
 // Each worker compiles the instrumented modules from what the workers before
 // it compiled, and leaves what it compiled for the ones after.
 installCompileCache(process.env["SUPERCOV_COMPILE_CACHE"]);
