@@ -129,7 +129,15 @@ export function expandSnapshot(value) {
  */
 export function eventsOfColumns(snapshot) {
     if (snapshot?.eventRuns) {
-        const { eventRuns: { data, phases, decisions, logicals }, ...rest } = snapshot;
+        const { eventRuns: { data, phases, decisions, logicals, tables, hits }, ...rest } = snapshot;
+        rest.hits = [];
+        for (let i = 0; i < hits.length; i += 2) {
+            const key = tables[hits[i]];
+            const place = hits[i + 1];
+            if (typeof key !== "string" || place !== (place >>> 0))
+                throw new Error("invalid point reference");
+            rest.hits.push(`~p${key}.${place}`);
+        }
         rest.decisions = decisions.map(([id, keys]) => ({ id, vectors: keys.map(key => {
             const values = [];
             let digits = Math.floor(key / 2);

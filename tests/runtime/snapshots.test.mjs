@@ -199,3 +199,34 @@ test("Vitest decision references restore interleaved vectors and repeated phases
     runtime.resetCoverage();
   }
 });
+
+test("Vitest point tables preserve aliases, file order, resets and literal ids", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  runtime.resetCoverage("tables");
+  const register = key => runtime.registerProbeV2({ key, points: 3, decisionWidths: [], pointAliases: [1, 0] });
+  const a = register("first");
+  const b = register("second");
+  try {
+    a.hit(1);
+    b.hit(0);
+    a.hit(2);
+    register("first").hit(0);
+    const packed = runtime.coverageSnapshotColumns(true);
+    assert.deepEqual(packed.eventRuns.hits, [0, 0, 1, 0, 0, 2]);
+    assert.deepEqual(eventsOfColumns(packed), runtime.coverageSnapshot());
+    assert.deepEqual(eventsOfColumns(runtime.coverageSnapshotColumns(true)), runtime.coverageSnapshot());
+    runtime.resetCoverage("other");
+    b.hit(0);
+    a.hit(0);
+    assert.deepEqual(runtime.coverageSnapshotColumns(true).eventRuns.tables, ["second", "first"]);
+    assert.deepEqual(eventsOfColumns(packed).hits, ["~pfirst.0", "~psecond.0", "~pfirst.2"]);
+    runtime.coverageHit("plain");
+    assert.deepEqual(eventsOfColumns(runtime.coverageSnapshotColumns(true)), runtime.coverageSnapshot());
+    packed.eventRuns.hits.pop();
+    assert.throws(() => eventsOfColumns(packed), /invalid point reference/);
+  } finally {
+    runtime.resetCoverage();
+  }
+});

@@ -240,7 +240,7 @@ function emptyEventLog() {
 function pointSlot(into, id) {
   let slot = builtinMapGet.call(into.points, id);
   if (slot === void 0) {
-    slot = { id, epoch: 0, reset: void 0, position: -1, phase: void 0 };
+    slot = { id, epoch: 0, reset: void 0, position: -1, phase: void 0, table: void 0, place: 0 };
     builtinMapSet.call(into.points, id, slot);
   }
   return slot;
@@ -250,7 +250,7 @@ function includePoint(into, slot) {
     slot.reset = into.reset;
     slot.position = into.hits.length;
     slot.phase = void 0;
-    into.hits[slot.position] = slot.id;
+    into.hits[slot.position] = slot;
   }
 }
 // Snapshot hits already carry their position. A restored browser event
@@ -567,10 +567,11 @@ function comparisonSnapshot() {
   }));
 }
 function coverageSnapshot() {
+  const hits = state.hits.map((slot) => slot.id);
   const snapshot = {
     decisions: decisionSnapshot(),
-    hits: [...state.hits],
-    events: eventObjects(state.eventLog, state.hits),
+    hits,
+    events: eventObjects(state.eventLog, hits),
     logicals: logicalSnapshot()
   };
   if (state.comparisons.size)
@@ -581,6 +582,25 @@ function coverageSnapshot() {
 // the same millisecond and phase too. Write those once per run, retaining
 // the order and every individual hit and decision, including clock jumps.
 function snapshotEventRuns(log) {
+  // A file's key once, then its number and the place for each hit in
+  // observation order. An ordinary id keeps the snapshot in columns.
+  const tables = new Map();
+  const hits = [];
+  const generation = {};
+  for (const slot of state.hits) {
+    const table = slot.table;
+    if (table === void 0)
+      return;
+    if (table.generation !== generation) {
+      table.generation = generation;
+      table.index = builtinMapGet.call(tables, table.key);
+      if (table.index === void 0) {
+        table.index = tables.size;
+        builtinMapSet.call(tables, table.key, table.index);
+      }
+    }
+    hits.push(table.index, slot.place);
+  }
   const vectors = new Map();
   const decisions = [];
   for (const decision of state.decisions.values()) {
@@ -633,21 +653,21 @@ function snapshotEventRuns(log) {
     data[count] += 1;
     data.push(id);
   }
-  return { phases: [...phases.keys()], data, decisions, logicals };
+  return { phases: [...phases.keys()], data, decisions, logicals, tables: [...tables.keys()], hits };
 }
 // coverageSnapshot as snapshots.mjs's columnarEvents gives it, built from the
 // columns the events are kept in rather than from an object per event.
 function coverageSnapshotColumns(groupEvents = false) {
   const log = state.eventLog;
-  const hits = [...state.hits];
   // The comparisons go with the columns as with the objects: a snapshot
   // without them reads as if no comparison ran.
   const comparisons = state.comparisons.size ? { comparisons: comparisonSnapshot() } : {};
   if (groupEvents && log.id.length) {
     const eventRuns = snapshotEventRuns(log);
     if (eventRuns)
-      return { hits, ...comparisons, eventRuns };
+      return { ...comparisons, eventRuns };
   }
+  const hits = state.hits.map((slot) => slot.id);
   const decisions = decisionSnapshot();
   const logicals = logicalSnapshot();
   if (log.id.length === 0)
@@ -2673,6 +2693,7 @@ function registerProbeV2(definition) {
     pointCount,
     pointNames: [],
     pointSlots: [],
+    pointTable: { key: definition.key, generation: void 0, index: 0 },
     pointAliases: probeAliases(definition.pointAliases),
     decisionNames: [],
     decisionAliases: probeAliases(definition.decisionAliases),
@@ -2791,6 +2812,13 @@ function recordCoverageHitV2(file, index) {
     if (!id)
       return;
     slot = file.pointSlots[index] = pointSlot(state, id);
+    // Store the canonical place, including when the alias ran first.
+    // The slot outlives a test, so keep only the key and no file arrays.
+    const place = Number(id.slice(id.lastIndexOf(".") + 1));
+    if (typeof file.key === "string" && (place >>> 0) === place && id === `~p${file.key}.${place}`) {
+      slot.table = file.pointTable;
+      slot.place = place;
+    }
   }
   const fallbackEpoch = !file.clock.fast;
   const previousEpoch = file.clock.e;

@@ -269,6 +269,8 @@ type EventRuns, read = closed {
   data: [int]
   decisions: [(string, [uint])]
   logicals: [(string, [uint])]
+  tables: [string]
+  hits: [uint]
 }
 
 type Execution, written = closed {

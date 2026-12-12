@@ -282,6 +282,9 @@ struct EventRuns {
     data: Vec<i64>,
     decisions: Vec<(String, Vec<u64>)>,
     logicals: Vec<(String, Vec<u8>)>,
+    tables: Vec<String>,
+    /// Alternating file table numbers and canonical point places.
+    hits: Vec<u32>,
 }
 
 /// snapshotVectorKey uses the low bit for the outcome. Read conditions
@@ -536,6 +539,20 @@ impl RuntimeSnapshotWire {
             if !wire.decisions.is_empty() || !wire.logicals.is_empty() {
                 return Err("a snapshot mixing event runs with other vectors".into());
             }
+            let (places, tail) = runs.hits.as_chunks::<2>();
+            if !wire.hits.is_empty() || !tail.is_empty() {
+                return Err("invalid point list in event runs".into());
+            }
+            wire.hits = places
+                .iter()
+                .map(|&[table, place]| {
+                    let key = runs
+                        .tables
+                        .get(table as usize)
+                        .ok_or("an unknown event run table")?;
+                    Ok(format!("~p{key}.{place}"))
+                })
+                .collect::<Result<_, String>>()?;
             wire.decisions = std::mem::take(&mut runs.decisions)
                 .into_iter()
                 .map(|(id, keys)| {
@@ -5464,8 +5481,7 @@ mod tests {
     #[test]
     fn vitest_event_runs_restore_the_order_and_check_every_reference() {
         let snapshot = serde_json::json!({
-            "hits": ["a","b"],
-            "eventRuns":{"phases":["p"], "data":[10,-1,2,0,-2,-3,0,3,-1,1,-2],
+            "eventRuns":{"tables":["a","b"],"hits":[0,15,1,1],"phases":["p"], "data":[10,-1,2,0,-2,-3,0,3,-1,1,-2],
                 "decisions":[["d",[23,32]]], "logicals":[["a",[0,1,2,3]]]}
         });
         let mut record = serde_json::to_value(raw("a", 0, "passed", &[])).unwrap();
@@ -5480,10 +5496,10 @@ mod tests {
                 .map(|e| (e.id.as_str(), e.timestamp_ms, e.phase_id.as_deref()))
                 .collect::<Vec<_>>(),
             [
-                ("a", 10, None),
+                ("~pa.15", 10, None),
                 ("d", 10, None),
                 ("d", 7, Some("p")),
-                ("b", 7, Some("p")),
+                ("~pb.1", 7, Some("p")),
                 ("d", 7, Some("p"))
             ]
         );
@@ -5538,7 +5554,13 @@ mod tests {
             invalid["runtime"][0]["eventRuns"][field][0][1][0] = serde_json::json!(key);
             assert!(javascript_view_result(&serde_json::to_vec(&invalid).unwrap()).is_err());
         }
+        for hits in [vec![0], vec![2, 0]] {
+            let mut invalid = record.clone();
+            invalid["runtime"][0]["eventRuns"]["hits"] = serde_json::json!(hits);
+            assert!(javascript_view_result(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
         for extra in [
+            serde_json::json!({"hits":["a"]}),
             serde_json::json!({"decisions":[{"id":"d","vectors":[]}]}),
             serde_json::json!({"logicals":[{"id":"a","vectors":[]}]}),
             serde_json::json!({"events":[expected.runtime[0].events[0]]}),

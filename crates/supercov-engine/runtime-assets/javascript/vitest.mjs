@@ -63,7 +63,7 @@ function writeEvidence(payload) {
 const fileWork = new Map();
 function writeFileWork(file, testFile, title) {
     const snapshot = runtime.coverageSnapshotColumns(true);
-    if (!snapshot.hits.length && !(snapshot.eventRuns ?? snapshot).decisions.length)
+    if (!(snapshot.eventRuns ?? snapshot).hits.length && !(snapshot.eventRuns ?? snapshot).decisions.length)
         return;
     const nth = (fileWork.get(file.id) ?? 0) + 1;
     fileWork.set(file.id, nth);
@@ -118,7 +118,7 @@ beforeEach((context) => {
         emittedSetupFiles.add(testFile);
         // The snapshot as its evidence carries it, its events as columns.
         const setupSnapshot = runtime.coverageSnapshotColumns(true);
-        if (setupSnapshot.hits.length || (setupSnapshot.eventRuns ?? setupSnapshot).decisions.length) {
+        if ((setupSnapshot.eventRuns ?? setupSnapshot).hits.length || (setupSnapshot.eventRuns ?? setupSnapshot).decisions.length) {
             writeEvidence({
                 testId: `vitest:${task.file.id}:setup`,
                 test: `${testFile} > module setup`,
