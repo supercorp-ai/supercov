@@ -1191,6 +1191,13 @@ impl ArtifactLauncher {
         self.unmeasured_browser.as_deref()
     }
 
+    /// One native process gets exactly one test. libtest otherwise asks
+    /// the OS how many tests could run together in every such process.
+    /// Leave custom runners and the user's thread setting alone.
+    fn single_test_threads(&self, configured: bool) -> Option<&'static str> {
+        (self.runner.is_none() && !configured).then_some("--test-threads=1")
+    }
+
     /// The command that runs `executable`, writing its evidence to
     /// `evidence` when it is a test run.
     pub(crate) fn command(&self, executable: &Path, evidence: Option<&Path>) -> Command {
@@ -2527,6 +2534,8 @@ pub fn run_prepared_rust_tests(
             "[supercov] wasm tests run in {browser} are not measured: Supercov reads a browser's wasm through Chrome only (`wasm-pack test --chrome`)"
         );
     }
+    let single_test_threads =
+        launcher.single_test_threads(std::env::var_os("RUST_TEST_THREADS").is_some());
     let target_libdir = if artifacts.is_empty() {
         PathBuf::new()
     } else {
@@ -2614,6 +2623,7 @@ pub fn run_prepared_rust_tests(
                         // iteration, and --nocapture alone cost 6.9s of its
                         // 14.4s (baseline 8.0s streamed vs 1.0s captured).
                         .args(["--exact", &task.test])
+                        .args(single_test_threads)
                         .args(&ignored_mode)
                         .args(coloured_results.then_some("--color=always"))
                         .current_dir(&task.artifact.package_directory)
@@ -3370,6 +3380,7 @@ mod tests {
             ArtifactLauncher::for_invocation(&project, &invocation(&["cargo", "test"]), &root)
                 .unwrap();
         let command = launcher.command(Path::new("/target/debug/deps/fixture"), None);
+        assert_eq!(launcher.single_test_threads(false), None);
         assert_eq!(command.get_program(), "emulator");
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
@@ -3407,6 +3418,11 @@ mod tests {
         )
         .unwrap();
         let command = launcher.command(Path::new("/target/debug/deps/fixture"), None);
+        assert_eq!(
+            launcher.single_test_threads(false),
+            Some("--test-threads=1")
+        );
+        assert_eq!(launcher.single_test_threads(true), None);
         assert_eq!(command.get_program(), "/target/debug/deps/fixture");
         fs::remove_dir_all(root).unwrap();
     }

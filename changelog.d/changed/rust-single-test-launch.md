@@ -1,0 +1,1 @@
+- Rust runs spend less time starting native test processes in suites with many short tests.
