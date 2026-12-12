@@ -1,0 +1,124 @@
+name: KotlinPoet baseline comparison
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [independent, shared, warm]
+        required: true
+permissions:
+  contents: read
+env:
+  SUPERCOV_STRONG_JVMS: '4'
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
+jobs:
+  baseline:
+    if: inputs.mode == 'shared' || inputs.mode == 'warm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: kotlinpoet-1.14.2-gradle-mirror-v1
+      - run: npm install --global supercov@5.0.3 && supercov --version
+      - run: git clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet "$RUNNER_TEMP/kotlinpoet"
+      - name: Populate dependencies
+        if: inputs.mode == 'warm'
+        run: |
+          cd "$RUNNER_TEMP/kotlinpoet"
+          ./gradlew --no-daemon -q --init-script "$GITHUB_WORKSPACE/benchmarks/mutation-jvm/mirror-init.gradle" -x spotlessCheck -x apiCheck :kotlinpoet:test
+      - uses: actions/cache/save@v4
+        if: inputs.mode == 'warm'
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: kotlinpoet-1.14.2-gradle-mirror-v1
+      - name: Measure KotlinPoet
+        if: inputs.mode == 'shared'
+        run: |
+          cd "$RUNNER_TEMP/kotlinpoet"
+          SUPERCOV_MUTANTS=1 supercov -- ./gradlew --no-daemon -q --init-script "$GITHUB_WORKSPACE/benchmarks/mutation-jvm/mirror-init.gradle" -x spotlessCheck -x apiCheck :kotlinpoet:test
+          tar czf "$RUNNER_TEMP/baseline.tgz" .supercov/runs
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'shared'
+        with:
+          name: baseline
+          path: ${{ runner.temp }}/baseline.tgz
+          compression-level: 0
+  shard:
+    needs: baseline
+    if: "!cancelled() && inputs.mode != 'warm' && (needs.baseline.result == 'success' || needs.baseline.result == 'skipped')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1,2,3,4,5,6,7,8,9,10,11,12]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: kotlinpoet-1.14.2-gradle-mirror-v1
+      - run: npm install --global supercov@5.0.3 && supercov --version
+      - run: git clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet "$RUNNER_TEMP/kotlinpoet"
+      - if: inputs.mode == 'shared'
+        uses: actions/download-artifact@v4
+        with:
+          name: baseline
+          path: ${{ runner.temp }}
+      - name: Run shard
+        env:
+          MODE: ${{ inputs.mode }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          cd "$RUNNER_TEMP/kotlinpoet"
+          cmd=(./gradlew --no-daemon -q --init-script "$GITHUB_WORKSPACE/benchmarks/mutation-jvm/mirror-init.gradle" -x spotlessCheck -x apiCheck :kotlinpoet:test)
+          out="$RUNNER_TEMP/results"
+          mkdir "$out"
+          trap 'find .supercov/strong -name "build-*.log" -exec cp {} "$out/" \; 2>/dev/null || true' EXIT
+          if [[ $MODE == independent ]]; then
+            SUPERCOV_MUTANTS=1 supercov -- "${cmd[@]}"
+          else
+            tar xzf "$RUNNER_TEMP/baseline.tgz"
+          fi
+          python3 - "$SHARD" > "$out/files" <<'PYTHON'
+          from pathlib import Path
+          import sys
+          files = [p for p in Path("kotlinpoet").rglob("*") if "/src/main/" in str(p) and p.suffix in (".kt", ".java")]
+          shares = [[] for _ in range(12)]
+          sizes = [0] * 12
+          for p in sorted(files, key=lambda p: (-p.stat().st_size, p)):
+              i = sizes.index(min(sizes))
+              sizes[i] += p.stat().st_size
+              shares[i].append(p)
+          print(*sorted(shares[int(sys.argv[1])-1]), sep="\n")
+          PYTHON
+          options=()
+          while read -r f; do options+=(--file "$f"); done < "$out/files"
+          supercov runs latest mutants test "${options[@]}" --plan --json > "$out/plan.json"
+          supercov runs latest mutants test "${options[@]}" --json -- "${cmd[@]}" > "$out/result.json"
+          cp .supercov/runs/*/strong-mutation.json "$out/verdicts.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/results
