@@ -3703,6 +3703,12 @@ fn run_language(
         std::thread::sleep(SAVE_INTERVAL);
     }
     drop(progress);
+    // The JavaScript workspace leaves its sources in the trash on drop.
+    // Finish the sweep as a measured run does before the next test command
+    // can discover those copies as tests of its own.
+    if language == supercov_engine::mutant_list::JAVASCRIPT {
+        super::finish_trash_sweep(root);
+    }
     exit
 }
 

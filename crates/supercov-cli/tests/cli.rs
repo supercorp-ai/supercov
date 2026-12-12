@@ -27452,6 +27452,19 @@ fn mutants_test_kills_and_keeps_what_the_vitest_tests_can_and_cannot_tell() {
     let project = vitest_mutants_project("strong-vitest");
     project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
     let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+    // A plain Vitest run scans hidden directories too. A test file left in
+    // the trash would run again from there, without its imports beside it.
+    let plain = std::process::Command::new("node")
+        .args(["node_modules/vitest/vitest.mjs", "run"])
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    assert!(
+        plain.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&plain.stdout),
+        String::from_utf8_lossy(&plain.stderr)
+    );
     let said = ran.stderr();
     let reply = ran.json();
     let summary = &reply["summary"];
