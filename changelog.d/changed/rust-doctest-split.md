@@ -1,0 +1,1 @@
+- Rust coverage can share a package’s documentation tests across workers when the filters select each test exactly once.
