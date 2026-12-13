@@ -161,7 +161,8 @@ function readProbeRuns({ probeRuns: { keys, phases, data }, ...rest }) {
             const key = keys[Math.floor(index / 1048576)];
             if (!Number.isSafeInteger(ref) || typeof key !== "string" || (ref < 0 && i === end))
                 throw new Error("invalid probe reference");
-            const id = (ref < 0 ? "~d" : "~p") + key + "." + index % 1048576;
+            const place = index % 1048576;
+            const id = ref >= 0 && place === 1048575 ? key : (ref < 0 ? "~d" : "~p") + key + "." + place;
             let event;
             if (ref < 0) {
                 const code = data[i++];

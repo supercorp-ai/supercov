@@ -225,6 +225,8 @@ test("numbered Vitest probes retain the named recorder's observations across res
         runtime.withCoverageCarrier({ scope, phaseId }, () => {
           file.hit(0);
           other.hit(1);
+          runtime.coverageHit("switch:case:1");
+          runtime.coverageHit("switch:case:1");
           file.end(0, 2, true);
           same.end(1, 2, true);
           file.end(0, 1);
@@ -234,7 +236,7 @@ test("numbered Vitest probes retain the named recorder's observations across res
         });
       }
       const packed = runtime.coverageSnapshotColumns(true);
-      if (compact) assert.deepEqual(packed.probeRuns.keys, ["a", "b"]);
+      if (compact) assert.deepEqual(packed.probeRuns.keys, ["a", "b", "switch:case:1"]);
       const first = eventsOfColumns(JSON.parse(JSON.stringify(packed)));
       if (fallback) fallback();
       const last = runtime.coverageSnapshot();

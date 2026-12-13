@@ -555,7 +555,7 @@ runtimeGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__ = (browserTestId, browserPhase
 var probeStride = 1048576;
 function traceProbe(file, place, vector) {
   const trace = state.probeRuns;
-  if (place >= probeStride)
+  if (place >= probeStride - 1)
     return false;
   const aliases = vector === void 0 ? file.pointAliases : file.decisionAliases;
   if (aliases.size) {
@@ -573,6 +573,10 @@ function traceProbe(file, place, vector) {
     file.traceBase = base;
     file.traceReset = state.reset;
   }
+  appendProbe(trace, file.traceBase + place, vector);
+  return true;
+}
+function appendProbe(trace, ref, vector) {
   const time = Date.now();
   const phase = currentPhaseId() || void 0;
   const data = trace.data;
@@ -588,7 +592,6 @@ function traceProbe(file, place, vector) {
     trace.phase = phase;
     trace.time = time;
   }
-  const ref = file.traceBase + place;
   if (vector === void 0) {
     data.push(ref);
     data[trace.count]++;
@@ -596,9 +599,8 @@ function traceProbe(file, place, vector) {
     data.push(-1 - ref, vector);
     data[trace.count] += 2;
   }
-  return true;
 }
-// An object snapshot, a named probe or a wide decision needs the ordinary
+// An object snapshot or a wide decision needs the ordinary
 // recorder. Replay the prefix once, retaining its original phases and times.
 function expandProbes() {
   const trace = state.probeRuns;
@@ -615,9 +617,11 @@ function expandProbes() {
     while (i < end) {
       const ref = data[i++];
       const index = ref < 0 ? -1 - ref : ref;
-      const name = keys[Math.floor(index / probeStride)] + "." + index % probeStride;
+      const keyName = keys[Math.floor(index / probeStride)];
+      const place = index % probeStride;
+      const name = keyName + "." + place;
       if (ref >= 0) {
-        const slot = pointSlot(state, "~p" + name);
+        const slot = pointSlot(state, place === probeStride - 1 ? keyName : "~p" + name);
         includePoint(state, slot);
         snapshotPoint(slot, time, phase);
       } else {
@@ -2699,7 +2703,6 @@ function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment,
 // each built and serialized its record before the transport dropped it as a
 // repeat.
 function coverageHit(id) {
-  expandProbes();
   const slot = pointSlot(state, id);
   const clock = state.probeV2Clock;
   if (clock.fast && slot.epoch === clock.e)
@@ -2712,6 +2715,23 @@ function coverageHit(id) {
     clock.e = previousEpoch;
   } else if (epoch !== epoch) {
     epoch = resolveProbeV2Epoch();
+  }
+  const trace = state.probeRuns;
+  if (trace) {
+    // A switch arm has its own id. The last place in a block names
+    // the table entry itself, so no numbered file needs to be expanded.
+    if (typeof id === "string" && !id.startsWith("~p")) {
+      if (slot.epoch === epoch)
+        return;
+      slot.epoch = epoch;
+      if (slot.traceReset !== state.reset) {
+        slot.traceReset = state.reset;
+        slot.traceRef = trace.keys.push(id) * probeStride - 1;
+      }
+      appendProbe(trace, slot.traceRef, void 0);
+      return;
+    }
+    expandProbes();
   }
   recordPoint(slot, epoch);
 }

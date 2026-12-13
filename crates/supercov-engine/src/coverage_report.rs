@@ -408,7 +408,12 @@ impl ProbeRuns {
                     ("decision", &decision.id, Some(&decision.vectors[pos]))
                 } else {
                     let at = *points.entry(index).or_insert_with(|| {
-                        result.hits.push(format!("~p{key}.{place}"));
+                        // Switch arms carry an id in place of a file key.
+                        result.hits.push(if place == STRIDE - 1 {
+                            key.clone()
+                        } else {
+                            format!("~p{key}.{place}")
+                        });
                         result.hits.len() - 1
                     });
                     ("hit", &result.hits[at], None)
@@ -5593,12 +5598,12 @@ mod tests {
     #[test]
     fn vitest_probe_runs_restore_the_same_observations() {
         let old = serde_json::json!({
-            "hits": ["~pa.0","~pb.1"],
-            "eventRuns":{"phases":["p"], "data":[10,-1,2,0,-1,-3,0,3,-2,1,-1],
+            "hits": ["~pa.0","~pb.1","switch:case:1"],
+            "eventRuns":{"phases":["p"], "data":[10,-1,2,0,-1,-3,0,4,-2,1,-1,2],
                 "decisions":[["~da.1",[32,23]]], "logicals":[["~pa.0",[1]]]}
         });
         let mut new = serde_json::json!({
-            "probeRuns":{"keys":["a","b"],"phases":["p"],"data":[10,-1,4,0,-2,32,0,-3,0,5,-2,23,1048577,-2,32,1,0,3,-2,23,1048577]},
+            "probeRuns":{"keys":["a","b","switch:case:1"],"phases":["p"],"data":[10,-1,4,0,-2,32,0,-3,0,6,-2,23,1048577,-2,32,3145727,1,0,3,-2,23,1048577]},
             "logicals":[{"id":"~pa.0","vectors":[{"right":false,"truthy":true}]}]
         });
         for explicit in [false, true] {
@@ -5615,7 +5620,7 @@ mod tests {
         }
         for data in [
             vec![1, 0, 1, -1],
-            vec![1, 0, 1, 2097152],
+            vec![1, 0, 1, 3145728],
             vec![1, 0, 2, -1, 0],
             vec![1, 0, 2, -1, -1],
             vec![1, 1, 1, 0],
