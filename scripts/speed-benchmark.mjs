@@ -7,6 +7,7 @@
 // no binary always runs on a warmer machine. A Supercov run starts with no
 // `.supercov`, as on a fresh CI checkout, and ends with a merge of its two
 // runs, as a pipeline that measures suites apart does.
+import { cpSync as copyTree } from 'node:fs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
@@ -287,6 +288,20 @@ export default {
   },
   // Excalidraw, a large Vite app: its Vitest suite, and its Vite production
   // build alone, the build a measured end-to-end run serves its app from.
+  hono() {
+    const p = JSON.parse(readFileSync('benchmarks/mutation/corpus.json')).projects.find(x => x.name === 'hono');
+    const project = join(tmpdir(), 'hono');
+    mkdirSync(project);
+    run(project,'git',['init','-q'],'init');
+    run(project,'git',['fetch','-q','--depth','1',p.repo,p.commit],'fetch');
+    run(project,'git',['checkout','-q','FETCH_HEAD'],'checkout');
+    writeFileSync(join(project,p.vitestConfig),readFileSync('benchmarks/mutation/'+p.configFile));
+    run(project,'npx',['-y','pnpm@'+p.pnpm,'install','--frozen-lockfile'],'install');
+    const list = g => fsForHono.globSync(g, { cwd: project });
+    const skip = new Set(p.mutate.exclude.flatMap(list));
+    process.env.SUPERCOV_SOURCE_ROOTS = [...new Set(p.mutate.include.flatMap(list))].filter(f=>!skip.has(f)).sort().join(',');
+    return {project,description:'Hono main suite',suites:[{name:'unit',command:['node_modules/.bin/vitest','run','--config',p.vitestConfig]}],reset(){}};
+  },
   excalidraw() {
     const project = join(output, 'excalidraw');
     checkout(project, 'https://github.com/excalidraw/excalidraw.git', '701b901a0f1ba3d0b390d9cdf63d112e25abac4b');
@@ -420,6 +435,10 @@ async function suiteRun(round, variant, suite, binary) {
   rmSync(transformCache, { recursive: true, force: true });
   // Supercov's copy is kept, for the traces of the tests that failed in it.
   const env = { PLAYWRIGHT_JSON_OUTPUT_NAME: report, SUPERCOV_KEEP_WORKSPACE: '1', PWTEST_CACHE_DIR: transformCache };
+  if (variant !== 'plain' && variant !== 'new') {
+    console.log('Timing control only. No usable coverage:', variant);
+    env.SUPERCOV_DIAGNOSTIC_COST = variant;
+  }
   const [plainCommand, ...plainArgs] = binary
     ? [binary, '--', ...suite.command]
     : suite.command;
@@ -444,7 +463,7 @@ async function suiteRun(round, variant, suite, binary) {
       args,
       `${round}-${variant}-${suite.name}`,
       env,
-      suite.mayFail,
+      false,
     ));
   } finally {
     sampler?.kill();
@@ -454,7 +473,7 @@ async function suiteRun(round, variant, suite, binary) {
   if (count !== undefined) extra[perfStat.event === 'task-clock' ? 'cpuMs' : 'instructions'] = count;
   sample(round, variant, suite.name, seconds, extra);
   keepTraces(`${round}-${variant}-${suite.name}`);
-  if (!binary || suite.build) return;
+  if (!binary || suite.build || variant !== 'new') return;
   const latest = JSON.parse(
     run(project, binary, ['runs', 'latest', '--json'], `${round}-${variant}-${suite.name}-latest`)
       .stdout,
@@ -478,8 +497,8 @@ async function suiteRun(round, variant, suite, binary) {
   // The newest binary's first unit run, kept as it was published: its
   // evidence, published again by `publish_profile`, profiles Supercov's
   // post-run work on a real suite away from CI.
-  if (round === 1 && suite.name === 'unit' && variant === binaries.at(-1).name) {
-    const kept = join(output, 'evidence-unit');
+  if (round === 1 && suite.name === 'unit') {
+    const kept = join(output, variant === 'base' ? 'base-evidence-unit' : 'evidence-unit');
     mkdirSync(kept, { recursive: true });
     for (const name of ['run.json', 'evidence.raw.gz'])
       copyFileSync(join(project, '.supercov/runs', id, name), join(kept, name));
@@ -502,13 +521,16 @@ for (let round = 1; round <= rounds; round += 1) {
   const shift = (round - 1 + Number(process.env.SPEED_ORDER_OFFSET ?? 0)) % variants.length;
   let order = variants.map((_, index) => variants[(index + shift) % variants.length]);
   if (round % 2 === 0) order = order.reverse();
+  const stages=['plain','empty','epochs','new'];
+  order = (round % 2 ? stages : stages.reverse()).map(name => name==='plain' ? {name} : {name, path:binaries[0].path});
   for (const { name, path } of order) {
     rmSync(join(project, '.supercov'), { recursive: true, force: true });
     if (!path) {
-      for (const suite of suites) await suiteRun(round, 'plain', suite);
+      for (const suite of suites) await suiteRun(round, name, suite);
       continue;
     }
     for (const suite of suites) await suiteRun(round, name, suite, path);
+    if(name!=='new') continue;
     const { seconds } = run(project, path, ['merge'], `${round}-${name}-merge`);
     sample(round, name, 'merge', seconds);
   }
@@ -963,3 +985,5 @@ const table = `${application}: medians of ${rounds} rounds, ${description}; ${ma
 writeFileSync(join(output, 'summary.md'), table);
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, table);
 console.log(table);
+
+import fsForHono from 'node:fs';

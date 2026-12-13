@@ -2676,6 +2676,8 @@ function probePointName(file, place) {
 function probeDecisionName(file, place) {
   return probePlaceName(file.decisionNames, file.decisionAliases, file.decisionWidths.length, "d", file.key, place);
 }
+var costControl = !isBrowser && process.env.SUPERCOV_DIAGNOSTIC_COST;
+var costPrinted = false;
 function registerProbeV2(definition) {
   var _a8, _b;
   const pointCount = definition.points;
@@ -2754,6 +2756,20 @@ function registerProbeV2(definition) {
     // million-iteration loop ran 1,700 times slower than without Supercov.
     if (state.probeV2Clock.fast && Number.isNaN(state.probeV2Clock.e))
       activateProbeV2Context(currentRequestContext());
+  }
+  if (costControl === "empty" || costControl === "epochs") {
+    if (!costPrinted) {
+      costPrinted = true;
+      console.error("Timing control only. No usable coverage:",costControl);
+    }
+    file.hit = costControl === "empty" ? (() => {}) : ((index) => {
+      if (hitEpochs[index] !== clock.e) hitEpochs[index] = clock.e;
+    });
+    file.end = costControl === "empty" ? (() => {}) : ((index, encoded, outcome) => {
+      const row = decisionEpochs[index];
+      const n = encoded * 2 + (outcome ? 1 : 0);
+      if (row && row.size === void 0 && row[n] !== clock.e) row[n] = clock.e;
+    });
   }
   return file;
 }
