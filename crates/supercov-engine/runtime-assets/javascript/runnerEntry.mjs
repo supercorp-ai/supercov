@@ -29,6 +29,8 @@ function useGeneratedVitestConfig(entrypoint) {
     // Playwright's expect implementation in a Vitest worker: both runners use
     // the Jest matcher registry symbol and intentionally cannot coexist there.
     process.env.SUPERCOV_INSIDE_VITEST = "1";
+    if (process.env.SUPERCOV_MODULE_CACHE && process.env.VITEST_FS_MODULE_CACHE_PATH === undefined)
+        process.env.VITEST_FS_MODULE_CACHE_PATH = resolve(process.env.SUPERCOV_MODULE_CACHE, "vitest");
     let originalConfig;
     for (let index = 2; index < process.argv.length; index += 1) {
         const argument = process.argv[index];

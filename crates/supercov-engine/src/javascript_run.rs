@@ -931,6 +931,11 @@ fn run_javascript(
     let compile_cache = workspace
         .join(".supercov/evidence")
         .join(format!("compile-cache-{run_id}"));
+    // Give each frontend generation its own compiled code. The running
+    // process still owns authored-file metadata and all observation state.
+    let modules = crate::workspace::workspace_container(&root)
+        .join("caches/javascript")
+        .join(crate::source_manifest::digest(&frontend_cache_key));
     let mut overrides: BTreeMap<String, String> = BTreeMap::from([
         ("NODE_OPTIONS".into(), node_options(&frontend.preload_path)),
         (
@@ -965,6 +970,10 @@ fn run_javascript(
         (
             "SUPERCOV_COMPILE_CACHE".into(),
             compile_cache.display().to_string(),
+        ),
+        (
+            "SUPERCOV_MODULE_CACHE".into(),
+            modules.display().to_string(),
         ),
         (
             "SUPERCOV_DIAGNOSTIC_OWNER_FILE".into(),

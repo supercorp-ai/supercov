@@ -8412,6 +8412,45 @@ test('sign of {n}', () => assert.equal(sign({n}), {n}));
     assert_eq!(page("no"), page("yes"));
 }
 
+#[cfg(unix)]
+#[test]
+fn vitest_reexecutes_compiled_modules_with_fresh_observations() {
+    let source = "export function read(yes) {\n  if (yes) {\n    return 3;\n  }\n  return 4;\n}\n";
+    let project = linked_project(
+        "vitest-compiled-inputs",
+        &[
+            ("package.json", r#"{ "name": "inputs", "type": "module" }"#),
+            ("src/read.js", source),
+            (
+                "test/read.test.js",
+                r#"import { expect, it } from "vitest";
+import { read } from "../src/read.js";
+it("reads", () => expect(read(process.env.CHOOSE === "yes")).toBe(Number(process.env.VALUE)));
+"#,
+            ),
+        ],
+    );
+    let check = |choose: &str, value: &str, reached: &str, missed: &str| {
+        project
+            .supercov_with(
+                &["--", "npx", "vitest", "run"],
+                &[("CHOOSE", choose), ("VALUE", value)],
+            )
+            .succeeds();
+        for (place, count) in [(reached, 1), (missed, 0)] {
+            let page = project
+                .supercov(&["runs", "latest", "line", place, "--json"])
+                .json();
+            assert_eq!(page["data"]["totalTests"], count, "{page}");
+            assert_eq!(page["data"]["totalPhases"], count, "{page}");
+        }
+    };
+    check("yes", "3", "src/read.js:3", "src/read.js:5");
+    check("no", "4", "src/read.js:5", "src/read.js:3");
+    project.write("src/read.js", &source.replace("return 3", "return 8"));
+    check("yes", "8", "src/read.js:3", "src/read.js:5");
+}
+
 /// A hit before an assertion belongs only to its test even if the clock
 /// gives it the exact timestamp of a later assertion. A hit inside the
 /// assertion still has its recorded phase.

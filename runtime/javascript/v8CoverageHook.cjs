@@ -29,7 +29,7 @@ function enableNodeCompileCache(directory) {
     }
     Module.enableCompileCache(resolve(directory, "node"));
 }
-enableNodeCompileCache(process.env.SUPERCOV_COMPILE_CACHE);
+enableNodeCompileCache(process.env.SUPERCOV_MODULE_CACHE ?? process.env.SUPERCOV_COMPILE_CACHE);
 
 const PATCHED = Symbol.for("supercov.v8CoverageSpawn");
 // Every child starts through `ChildProcess.prototype.spawn`, Node's test

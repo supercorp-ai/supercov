@@ -30,7 +30,7 @@ const runtime = runtimeGlobal.__SUPERCOV_DIRECT_RUNTIME__ ?? {
 runtime.enableRuntimeSnapshotEvidence(true);
 // Each worker compiles the instrumented modules from what the workers before
 // it compiled, and leaves what it compiled for the ones after.
-installCompileCache(process.env["SUPERCOV_COMPILE_CACHE"]);
+installCompileCache(process.env.SUPERCOV_MODULE_CACHE ?? process.env.SUPERCOV_COMPILE_CACHE, true);
 afterAll(saveCompileCache);
 function attemptStatus(state) {
     if (state === "pass")
