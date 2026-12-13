@@ -1,4 +1,3 @@
-import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import * as runtime from '../../runtime/javascript/runtime.mjs';
@@ -68,7 +67,17 @@ function replay(snapshot, execution) {
   }
   return compact;
 }
-for await (const line of createInterface({input:process.stdin})) {
+// U+2028 and U+2029 inside JSON strings belong to a Hono test title.
+async function* lines() {
+  let tail = '';
+  for await (const chunk of process.stdin.setEncoding('utf8')) {
+    const rows = (tail + chunk).split('\n');
+    tail = rows.pop();
+    yield* rows;
+  }
+  if (tail) yield tail;
+}
+for await (const line of lines()) {
   if (!line) continue;
   const original = JSON.parse(line);
   if (!original.runtime?.length || original.provenance.runner !== 'vitest') continue;
