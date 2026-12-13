@@ -329,9 +329,9 @@ jobs:
           go-version: stable
           cache: false
       # The Java server gate compiles its server with `javac`.
-      - uses: actions/setup-java@v5
+      - uses: ./.github/actions/jvm-dependencies
         with:
-          distribution: temurin
+          step: restore
           java-version: "21"
       - uses: ./.github/actions/npm-ci
       # The scripts drive Chromium alone: only its system libraries, not
@@ -344,11 +344,6 @@ jobs:
           key: apt-chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
           prefix: apt-chromium-${{ runner.os }}-${{ runner.arch }}-
       - run: npx playwright install chromium
-      # What the Java scripts' Maven builds fetch, kept; Maven Central refused
-      # a plugin with HTTP 429 on 2026-11-23 and failed a group.
-      - uses: ./.github/actions/jvm-dependencies
-        with:
-          step: restore
       - run: node scripts/engine-integrations-group.mjs ${{ matrix.group }} ${{ matrix.groups }}
         env:
           # The affected scripts alone, where the plan picked some.
