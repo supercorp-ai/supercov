@@ -2788,6 +2788,7 @@ fn create_coverage_view_with_model(
     coverage_model: &CoverageModelDeclaration,
     ids: &mut Interner,
 ) -> Result<CoverageView, ReportError> {
+    let sc_stage = std::time::Instant::now();
     let settled;
     let manifest = match whole_files_unmeasured(manifest) {
         Some(applied) => {
@@ -3165,6 +3166,7 @@ fn create_coverage_view_with_model(
             .then(left.line.cmp(&right.line))
             .then(left.column.cmp(&right.column))
     });
+    eprintln!("[component] ingested {}", sc_stage.elapsed().as_micros());
     let tests_by_hit = tests_by_hit.into_relation();
     let phases_by_hit = phases_by_hit.into_relation();
     let explicit_phases_by_hit = explicit_phases_by_hit.into_relation();
@@ -3800,6 +3802,7 @@ fn create_coverage_view_with_model(
         summary.completeness_blocked = Some(true);
     }
 
+    eprintln!("[component] view-built {}", sc_stage.elapsed().as_micros());
     Ok(CoverageView {
         generated_at: generated_at.into(),
         variant: coverage_model.variant.clone(),

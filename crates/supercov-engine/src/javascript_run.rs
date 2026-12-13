@@ -1705,6 +1705,7 @@ fn run_javascript(
             unrun_build: project.unrun_build.clone(),
         })));
     }
+    let sc_stage = std::time::Instant::now();
     let archive_path = root
         .join(".supercov/work")
         .join(&run_id)
@@ -1728,8 +1729,10 @@ fn run_javascript(
         },
     ])
     .map_err(|error| error.to_string())?;
+    eprintln!("[component] sources {}", sc_stage.elapsed().as_micros());
     let (mut entries, parsed) =
         javascript_archive_entries(entries, &frontend.manifest, &run_id, execution.exit_code)?;
+    eprintln!("[component] parsed {}", sc_stage.elapsed().as_micros());
     // The relay, and so what it gave settings to, is Unix's alone.
     #[cfg(unix)]
     for warning in nothing_came_back(&in_containers, !servers.is_empty(), &entries) {
@@ -1781,6 +1784,10 @@ fn run_javascript(
         test_exit_code: crate::coverage_report::ExitCodeInput::Present(Some(execution.exit_code)),
         test_filter: None,
     };
+    eprintln!(
+        "[component] archive-ready {}",
+        sc_stage.elapsed().as_micros()
+    );
     let (raw, archived) =
         crate::lifecycle::archive_and_analyze(entries, manifest, parsed, &analysis_request)?;
     // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-3
