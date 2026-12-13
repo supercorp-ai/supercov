@@ -1,1 +1,0 @@
-- JavaScript coverage keeps hits and decisions in the right phase when a request or assertion starts before the first instrumented module loads.

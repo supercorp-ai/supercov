@@ -1,1 +1,0 @@
-- Rust coverage and mutation runs on Windows keep the recorder inside each crate when the shared library path would be too long for the linker.

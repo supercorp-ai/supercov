@@ -1,1 +1,0 @@
-- Large Vitest runs build coverage reports faster while keeping every event in the saved run.

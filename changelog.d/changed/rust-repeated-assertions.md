@@ -1,1 +1,0 @@
-- Rust tests with assertions in hot loops spend less time checking for previously recorded assertions.

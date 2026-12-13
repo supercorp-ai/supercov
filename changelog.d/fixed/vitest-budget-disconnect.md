@@ -1,1 +1,0 @@
-- Vitest mutation runs stop their workers cleanly if the time budget expires while a worker is reporting back.

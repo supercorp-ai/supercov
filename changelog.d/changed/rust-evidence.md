@@ -1,1 +1,0 @@
-- Rust coverage now builds its lookup tables once per test batch. Hits, assertion phases and decision vectors stay separate for each test.

@@ -1,1 +1,0 @@
-- When a test kind and a runner select exactly the same tests, Supercov calculates their coverage and gaps once and keeps both filters in the report.

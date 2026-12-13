@@ -1,5 +1,38 @@
 # Changelog
 
+## 5.1.1
+
+**Performance**
+
+- On Excalidraw, median time for the test suite, production build and coverage merge fell from 289.83 seconds in 5.1.0 to 271.96 seconds in three paired Linux runs. All 2,654 passing tests ran each time.
+- In four warm runs on Linux, median Rust coverage time fell from 10.37 to 5.38 seconds on Bytes, from 7.96 to 4.75 seconds on Serde JSON and from 1.18 to 0.69 seconds on Semver compared with 5.1.0.
+
+**Changed**
+
+- Vitest 3 fork workers reuse files Vite has already transformed during test collection. Each worker still evaluates the modules in isolation.
+- Vitest writes consecutive events together when they share a phase and millisecond. Large runs build reports faster and keep every hit and decision in order.
+- JavaScript test processes reuse compiled Supercov startup code within a run. Coverage records the first hit in each phase as tests run.
+- Native Cargo builds can share an optimized coverage recorder across crates. Rust spends less time on repeated hits, assertions, match arms and decisions in hot loops.
+- Rust runs independent groups of documentation tests in parallel and starts larger groups first. Projects that deny warnings can run doctests without relaxing their lint settings.
+- Rust checks cached executables in parallel, verifies every digest and prepares the first report while writing the archive.
+- File and decision gaps share MC/DC results. Test kinds and runners that select the same tests share the work of calculating coverage.
+- Mutation planning reuses test identities. Vitest reuses compiled modules in fresh workers and checks failures against the control sooner. Plain `node --test` keeps the coordinator running and starts each test file in a fresh process.
+
+**Fixed**
+
+- JavaScript coverage preserves statement boundaries before logical assignments. Hits stay in the right phase when a request or assertion starts before the first instrumented module loads.
+- Node workers save pending coverage before replying to a parent that may stop them immediately. Worker names no longer change the order of MC/DC witnesses.
+- Playwright workers that stay open across tests send the current test and phase with same-origin requests. Shared pages release worker listeners after each test.
+- JavaScript mutation runs handle JSX closing tags and remove copied tests before the next command.
+- Vitest handles mutation plans with more than 125,000 combinations of mutants and test files without overflowing the call stack. Supercov detects mutants that stall after tests finish and stops workers cleanly when the budget expires during a reply.
+- Rust preserves concurrent hits during recorder startup and simultaneous decision vectors when a test outgrows its initial storage.
+- Rust respects `--test-threads` and `RUST_TEST_THREADS`. Parallel tests have separate temporary directories. On Windows, long linker paths no longer prevent coverage or mutation runs.
+- Rust keeps doctest coverage when a test prints `running 0 tests`. Rust weak mutation reports consistently identify which operand relation explains a changed comparison.
+
+**Limitations**
+
+- On large Node suites, a single decision with many witness tests can exceed the 64 KiB JSON response limit. The new witness order can change which pages fit. Use the text view or narrow the query by test kind or runner.
+
 ## 5.1.0
 
 **Added**

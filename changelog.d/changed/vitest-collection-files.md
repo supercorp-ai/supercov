@@ -1,1 +1,0 @@
-- Vitest 3 fork workers reuse files Vite has already transformed during test collection. Each worker still runs the modules in isolation.

@@ -1,1 +1,0 @@
-- Rust coverage respects `--test-threads` and `RUST_TEST_THREADS` when scheduling test processes. Tests requested one at a time run in order.
