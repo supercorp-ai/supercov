@@ -876,6 +876,23 @@ pub fn prepare_rust_project_for(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     cfg: Option<&crate::rust_instrumenter::TargetCfg>,
 ) -> Result<PreparedRustProject, RustProjectError> {
+    prepare_with_compiler(workspace, roots, cfg, None)
+}
+
+impl PreparedRustProject {
+    pub(crate) fn collector_directory(&self) -> Option<PathBuf> {
+        self.source_files
+            .contains(&crate::rust_runtime::collector_file(&self.probes.token))
+            .then(|| self.workspace_root.join(crate::rust_runtime::COLLECTOR_DIR))
+    }
+}
+
+pub(crate) fn prepare_with_compiler(
+    workspace: &Path,
+    roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
+    cfg: Option<&crate::rust_instrumenter::TargetCfg>,
+    compiler: Option<std::process::Command>,
+) -> Result<PreparedRustProject, RustProjectError> {
     // Named apart from the crate roots below, which reuse `roots`.
     let source_roots = roots;
     let elapsed = |started: std::time::Instant| started.elapsed().as_secs_f64() * 1000.0;
@@ -1043,6 +1060,13 @@ pub fn prepare_rust_project_for(
 
     let token = manifest_token(&manifest);
     probes.token = token.clone();
+    let library = compiler
+        .map(|command| crate::rust_runtime::build_collector(command, &workspace, &token, &probes))
+        .transpose()
+        .map_err(|reason| RustProjectError::Instrument {
+            file: "Rust coverage recorder".into(),
+            reason,
+        })?;
     let mut crate_roots = Vec::new();
     let mut crate_files = Vec::new();
     // A workspace has a crate at least.
@@ -1066,8 +1090,11 @@ pub fn prepare_rust_project_for(
             if worker_roots.contains_key(&root) {
                 probes.workers.insert(key.clone());
             }
-            let runtime =
-                render_rust_region_runtime(&runtime_module, &token, &key, &probes, &crate_cfgs);
+            let runtime = if library.is_some() {
+                crate::rust_runtime::native_bindings(&runtime_module, &token, &probes, &crate_cfgs)
+            } else {
+                render_rust_region_runtime(&runtime_module, &token, &key, &probes, &crate_cfgs)
+            };
             crate_files.push((
                 key,
                 owners
@@ -1135,7 +1162,8 @@ pub fn prepare_rust_project_for(
     Ok(PreparedRustProject {
         workspace_root: workspace,
         target_directory,
-        source_files: sources.into_keys().collect(),
+        // These files authenticate the instrumented build on reuse.
+        source_files: sources.into_keys().chain(library).collect(),
         crate_roots,
         runtime_module,
         manifest,

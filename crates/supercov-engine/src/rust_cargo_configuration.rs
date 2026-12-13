@@ -815,6 +815,7 @@ fn runner_program(
 /// What a test command builds with: its resolved configuration, compiler
 /// command and targets.
 struct ResolvedTargets {
+    host: String,
     root: PathBuf,
     execution_root: PathBuf,
     model: CargoConfigValue,
@@ -829,6 +830,7 @@ fn resolve_with_inputs(
     model_inputs: CargoModelInputs,
 ) -> Result<RustCargoRunnerPlan, RustCargoConfigurationError> {
     let ResolvedTargets {
+        host: _,
         root,
         execution_root,
         model,
@@ -986,19 +988,33 @@ fn model_rustflags(
 /// The cfg values of the one target a test command builds for: what decides
 /// which `#[cfg(..)]` items the compiler leaves out. None when the command
 /// builds for several targets or they cannot be read, so nothing is assumed.
-pub(crate) fn active_target_cfg(root: &Path, invocation: &CargoTestInvocation) -> Option<Vec<Cfg>> {
+pub(crate) fn test_compilation(
+    root: &Path,
+    invocation: &CargoTestInvocation,
+) -> Option<(Vec<Cfg>, Option<Command>)> {
     let inputs = CargoModelInputs::ambient(root);
     let resolved = resolve_targets(root, root, invocation, &inputs).ok()?;
     let [target] = resolved.targets.as_slice() else {
         return None;
     };
-    target_cfg(
+    let cfg = target_cfg(
         &resolved.root,
         &resolved.execution_root,
         &resolved.compiler,
         target,
     )
-    .ok()
+    .ok()?;
+    // One library can be shared by all of the host's crates, including
+    // build dependencies. Cross builds need a recorder per target.
+    let native = target.cargo_argument == resolved.host
+        && resolved.compiler.rustc_wrapper.is_none()
+        && resolved.compiler.rustc_workspace_wrapper.is_none()
+        && std::env::var_os("CARGO_ENCODED_RUSTFLAGS").is_none()
+        && root
+            .to_str()
+            .is_some_and(|s| !s.contains(char::is_whitespace));
+    let compiler = native.then(|| resolved.compiler.command(root));
+    Some((cfg, compiler))
 }
 
 fn resolve_targets(
@@ -1037,6 +1053,7 @@ fn resolve_targets(
         .unwrap_or_else(|| compiler_host(&execution_root, &compiler))?;
     let targets = model_targets(&root, &model, command_targets, &host, model_inputs)?;
     Ok(ResolvedTargets {
+        host,
         root,
         execution_root,
         model,
@@ -2106,9 +2123,9 @@ mod tests {
     #[test]
     fn the_active_cfg_is_one_targets_and_two_targets_have_none() {
         let root = fixture();
-        assert!(active_target_cfg(&root, &invocation(&["test"])).is_some());
+        assert!(test_compilation(&root, &invocation(&["test"])).is_some());
         assert!(
-            active_target_cfg(
+            test_compilation(
                 &root,
                 &invocation(&[
                     "test",

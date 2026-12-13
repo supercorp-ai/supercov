@@ -1838,6 +1838,10 @@ pub(crate) fn capped_rustflags(
     } else {
         "--cap-lints=allow"
     });
+    if let Some(dir) = project.collector_directory() {
+        rustflags.push_str(" -L");
+        rustflags.push_str(&dir.to_string_lossy());
+    }
     rustflags
 }
 
