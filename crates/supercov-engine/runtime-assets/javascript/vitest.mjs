@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeEach } from "vitest";
 import { coverageSnapshot as localCoverageSnapshot, coverageSnapshotColumns as localCoverageSnapshotColumns, activateCoverageScope as localActivateCoverageScope, enableRuntimeSnapshotEvidence as localEnableRuntimeSnapshotEvidence, resetCoverage as localResetCoverage, takeNodeAssertionPhases as localTakeNodeAssertionPhases, } from "./runtime.mjs";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
 import { strongJob } from "./strongJob.mjs";
-import { appendEvidenceRecord, installCompileCache, saveCompileCache } from "./atomic.mjs";
+import { appendEvidenceRecord, installCompileCache, saveCompileCache, useViteFiles } from "./atomic.mjs";
 const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
 const emittedSetupFiles = new Set();
 const attempts = new Map();
@@ -32,6 +32,7 @@ runtime.enableRuntimeSnapshotEvidence();
 // it compiled, and leaves what it compiled for the ones after.
 installCompileCache(process.env["SUPERCOV_COMPILE_CACHE"]);
 afterAll(saveCompileCache);
+useViteFiles(globalThis.__vitest_worker__, process.env.SUPERCOV_VITE_TABLE, process.env.SUPERCOV_VERIFY_VITE_TABLE, afterAll);
 function attemptStatus(state) {
     if (state === "pass")
         return "passed";

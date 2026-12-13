@@ -1,9 +1,9 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
-import { appendEvidenceRecord } from "./atomic.mjs";
+import { appendEvidenceRecord, writeFileWhole } from "./atomic.mjs";
 function sourcePath(moduleId) {
     const absolute = moduleId.startsWith("file:")
         ? fileURLToPath(moduleId)
@@ -96,7 +96,11 @@ export default class SupercovVitestReporter {
     constructor(configureProjects) {
         this.configureProjects = configureProjects;
     }
+    onTestModuleEnd() {
+        this.publishViteFiles?.();
+    }
     onInit(vitest) {
+        this.publishViteFiles = shareViteFiles(vitest);
         this.configureProjects?.(vitest.projects);
         istanbulThroughCopies(vitest);
         v8ThroughCopies(vitest);
@@ -190,4 +194,64 @@ export default class SupercovVitestReporter {
         for (const file of files)
             visit(file, file);
     }
+}
+
+// Expose only completed transforms owned by this Vitest invocation. The
+// runner assigns the temporary file name to a fetch result after writing
+// the entire module, including its inline map.
+export function shareViteFiles(vitest) {
+    if (!vitest.version?.startsWith("3.") || vitest.config.watch || vitest.projects?.length !== 1)
+        return;
+    const project = vitest.projects[0];
+    const server = project.vitenode;
+    if (!project.tmpDir || !server?.fetchResult || !server.fetchCaches || vitest.config.pool !== "forks")
+        return;
+    const table = resolve(project.tmpDir, "supercov-vite-files.json");
+    const published = new Map(), pending = new Map();
+    const fetch = server.fetchResult;
+    let live = true;
+    const invalidate = () => {
+        if (!live)
+            return;
+        live = false;
+        rmSync(table, { force: true });
+    };
+    const graph = project.vite.moduleGraph;
+    const graphs = new Set([graph, ...Object.values(project.vite.environments ?? {}).map(e => e.moduleGraph)]);
+    for (const target of graphs) {
+        if (!target) continue;
+        for (const name of ["invalidateModule", "invalidateAll", "onFileChange", "onFileDelete"]) {
+            const original = target[name];
+            if (typeof original !== "function") continue;
+            target[name] = function (...args) {
+                invalidate();
+                return Reflect.apply(original, this, args);
+            };
+        }
+    }
+    server.fetchResult = async function (id, mode) {
+        const result = await Reflect.apply(fetch, this, arguments);
+        if (live && (mode === "web" || mode === "ssr") && typeof result.code === "string" && !result.externalize) {
+            const key = mode + ":" + id;
+            if (published.has(key) && published.get(key).result !== result)
+                invalidate();
+            else if (!published.has(key))
+                pending.set(key, { id, mode, result });
+        }
+        return result;
+    };
+    process.env.SUPERCOV_VITE_TABLE = table;
+    return function publish() {
+        if (!live || !pending.size) return;
+        const previous = published.size;
+        for (const [key, record] of pending) {
+            const { result, mode } = record;
+            if (typeof result.id !== "string" || !result.id.startsWith(resolve(project.tmpDir, mode) + sep))
+                continue;
+            published.set(key, record);
+            pending.delete(key);
+        }
+        if (published.size !== previous)
+            writeFileWhole(table, JSON.stringify({ pid:process.pid, files:[...published].map(([key, { result }]) => [key, result.id]) }));
+    };
 }

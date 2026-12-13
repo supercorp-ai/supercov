@@ -307,3 +307,50 @@ export function saveCompileCache() {
         // A cache that cannot be written is compiled again next time.
     }
 }
+
+// Use the same temporary file the Vitest server returns on a cache hit.
+// Vitest reads and evaluates the module normally, in this worker's realm.
+export function useViteFiles(state, table, verify, onDone) {
+    if (!table || !state?.rpc || state.ctx?.pool !== "forks")
+        return;
+    let files;
+    try {
+        const catalogue = JSON.parse(readFileSync(table, "utf8"));
+        if (catalogue.pid !== process.ppid) return;
+        files = new Map(catalogue.files);
+    } catch {
+        return;
+    }
+    let used = 0, checked = 0, collecting = true;
+    const rpc = state.rpc;
+    async function fetch(id, mode) {
+        const file = files.get(mode + ":" + id);
+        if (!collecting || !file || !existsSync(table) || !existsSync(file))
+            return rpc.fetch(id, mode);
+        used++;
+        if (verify) {
+            const answer = await rpc.fetch(id, mode);
+            if (answer.id !== file || answer.externalize || Object.keys(answer).length !== 1)
+                throw new Error("Vite changed a published module: " + id);
+            checked++;
+            return answer;
+        }
+        return { id: file };
+    }
+    state.rpc = new Proxy(rpc, {
+        get(target, name, receiver) {
+            // The test body may observe the event-loop turn a dynamic
+            // import takes. Restore the original RPC before running hooks.
+            if (name === "onCollected") {
+                collecting = false;
+                state.rpc = rpc;
+            }
+            return name === "fetch" ? fetch : Reflect.get(target, name, receiver);
+        },
+    });
+    onDone(() => {
+        state.rpc = rpc;
+        if (process.env.SUPERCOV_VITE_STATS)
+            appendFileSync(process.env.SUPERCOV_VITE_STATS, JSON.stringify({ used, checked, collecting }) + "\n");
+    });
+}
