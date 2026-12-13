@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.1.2
+
+**Changed**
+
+- Repeated JavaScript and TypeScript runs reuse modules compiled by Node.
+  Every test still runs and records fresh coverage. `supercov runs clean`
+  clears the cache.
+
+**Fixed**
+
+- Parallel Rust integration tests can share temporary build locks again when Supercov runs Wrangler. This prevents a second test from rebuilding a watched Worker and interrupting requests.
+
 ## 5.1.1
 
 **Performance**
