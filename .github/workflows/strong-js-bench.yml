@@ -1,4 +1,4 @@
-name: Observe a Rust Worker during a second worker-build
+name: Observe Durable Object requests across repeated Worker builds
 on: workflow_dispatch
 permissions:
   contents: read
@@ -42,6 +42,6 @@ jobs:
       - run: |
           supercov --version
           wrangler --version
-          for i in 1; do
-            python3 scripts/check-wrangler.py "$(command -v supercov)"
+          for mode in unchanged changed; do
+            BUILD_MODE="$mode" python3 scripts/check-wrangler.py "$(command -v supercov)"
           done
