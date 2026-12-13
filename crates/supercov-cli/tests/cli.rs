@@ -3318,6 +3318,111 @@ fn rust_recorder_setup_errors_fail_the_build_before_a_test_runs() {
     }
 }
 
+/// Hold the library's first probe inside the allocator while a second
+/// thread reaches a different function. Only recursive calls on the
+/// opening thread should be ignored.
+#[test]
+fn rust_recorder_keeps_the_first_hit_from_another_thread() {
+    let project = Project::empty("rlib-threads");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn first() -> usize {
+    11
+}
+pub fn second() -> usize {
+    22
+}
+pub fn path(bits: u8) -> usize {
+    if (bits & 1 != 0 || bits & 2 != 0) && (bits & 4 != 0 || bits & 8 != 0) && bits & 16 != 0 {
+        1
+    } else {
+        0
+    }
+}
+"#,
+    );
+    project.write(
+        "tests/first.rs",
+        r#"use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+thread_local! { static HOLD: Cell<bool> = const { Cell::new(false) }; }
+static STEP: AtomicU8 = AtomicU8::new(0);
+
+struct Allocator;
+#[global_allocator]
+static HEAP: Allocator = Allocator;
+
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if HOLD.with(|hold| hold.replace(false)) {
+            STEP.store(1, Ordering::Release);
+            let start = Instant::now();
+            while STEP.load(Ordering::Acquire) == 1 && start.elapsed() < Duration::from_secs(3) {
+                std::thread::yield_now();
+            }
+        }
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn together(one: fn() -> usize, other: fn() -> usize) -> (usize, usize) {
+    STEP.store(0, Ordering::Release);
+    let first = std::thread::spawn(move || {
+        HOLD.with(|hold| hold.set(true));
+        let answer = one();
+        HOLD.with(|hold| hold.set(false));
+        answer
+    });
+    while STEP.load(Ordering::Acquire) == 0 && !first.is_finished() {
+        std::thread::yield_now();
+    }
+    let answer = other();
+    STEP.store(2, Ordering::Release);
+    (first.join().unwrap(), answer)
+}
+
+#[test]
+fn both_threads() {
+    assert_eq!(together(w::first, w::second), (11, 22));
+    // Fill the eight mapped slots, then race two different combinations
+    // while the first overflow record opens the file.
+    for bits in [0, 1, 2, 5, 6, 9, 10, 21] {
+        w::path(bits);
+    }
+    assert_eq!(together(|| w::path(22), || w::path(25)), (1, 1));
+    assert_eq!(w::path(26), 1);
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--test", "first"])
+        .succeeds();
+    for at in ["src/lib.rs:2", "src/lib.rs:5"] {
+        let detail = project.supercov(&["runs", "latest", "line", at]).succeeds();
+        assert!(detail.contains("both_threads"), "{at}: {detail}");
+    }
+    let detail = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "decision",
+            "src/lib.rs:8",
+            "--limit",
+            "20",
+        ])
+        .succeeds();
+    assert_eq!(detail.matches("  tests=1 ").count(), 11, "{detail}");
+    contains_all(&detail, &["FTT-T -> T", "T-FTT -> T", "FTFTT -> T"]);
+}
+
 /// Without a target cfg the recorder stays in the source, so no additional
 /// compiler command or library search path is needed.
 #[test]

@@ -65,8 +65,8 @@ pub mod recorder {
     // NOTHING ON THE PROBE PATH MAY ALLOCATE. The crate under test may install
     // a `#[global_allocator]` whose body carries probes; an allocating probe
     // re-enters it. Opening the region is the one step that allocates (an
-    // environment lookup, a path), and while it runs every probe declines:
-    // a few observations at startup cost less than a recursion.
+    // environment lookup, a path). Only probes it re-enters on its own
+    // thread decline. Another thread can reach its first probe meanwhile.
     #[inline(always)]
     fn atomic_u32(base: *mut u8, offset: usize) -> &'static AtomicU32 {
         // SAFETY: offsets are 4-aligned within the page-aligned region, which
@@ -105,7 +105,9 @@ pub mod recorder {
             let mut byte = 0;
             while byte < TOKEN.len() && byte < 16 {
                 // SAFETY: inside the header.
-                unsafe { base.add(TOKEN_AT + byte).write_volatile(TOKEN[byte]) };
+                // Two crates can initialise the same file concurrently.
+                let cell = unsafe { &*base.add(TOKEN_AT + byte).cast::<AtomicU8>() };
+                cell.store(TOKEN[byte], Ordering::Relaxed);
                 byte += 1;
             }
             let _ = magic.compare_exchange(0, MAGIC, Ordering::AcqRel, Ordering::Acquire);
@@ -389,7 +391,7 @@ pub mod recorder {
             Some(directory.join(std::format!("{}-{}.{}", token, std::process::id(), extension)))
         }
 
-        pub fn open() -> Option<*mut u8> {
+        pub fn prepare() -> Option<std::fs::File> {
             let path = path("region")?;
             let file = OpenOptions::new().read(true).write(true).create(true).open(&path).ok()?;
             let metadata = file.metadata().ok()?;
@@ -400,7 +402,11 @@ pub mod recorder {
                 // A sparse file: pages no probe touches take no space.
                 file.set_len(REGION_BYTES as u64).ok()?;
             }
-            platform::map(&file, REGION_BYTES)
+            Some(file)
+        }
+
+        pub fn open(file: &std::fs::File) -> Option<*mut u8> {
+            platform::map(file, REGION_BYTES)
         }
 
         pub fn started(base: *mut u8) {
@@ -431,29 +437,31 @@ pub mod recorder {
         pub fn persist(_: *mut u8, _: usize) {}
 
         static OVERFLOW: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
-        static OPENING: AtomicU8 = AtomicU8::new(0);
+        std::thread_local! {
+            static OPENING_OVERFLOW: Cell<bool> = const { Cell::new(false) };
+        }
+
+        fn overflow_writer() -> Option<Mutex<std::fs::File>> {
+            let file = OpenOptions::new().create(true).append(true).open(path("overflow")?).ok()?;
+            let guarded = Mutex::new(file);
+            // Warm any platform mutex that allocates before publishing it.
+            std::mem::drop(guarded.lock());
+            Some(guarded)
+        }
 
         pub fn append_overflow(record: &[u8]) {
-            let writer = match OVERFLOW.get() {
-                Some(writer) => writer,
-                None => {
-                    // Opening allocates; a probe it re-enters declines.
-                    if OPENING.swap(1, Ordering::AcqRel) != 0 {
-                        return;
+            if OVERFLOW.get().is_none() {
+                // A distinct vector has already claimed its deduplication
+                // slot. It must not be lost if a different thread is also
+                // opening the file. Allocate independently, share one writer.
+                OPENING_OVERFLOW.with(|opening| {
+                    if !opening.replace(true) {
+                        let _ = OVERFLOW.set(overflow_writer());
+                        opening.set(false);
                     }
-                    let writer = OVERFLOW.get_or_init(|| {
-                        let file = OpenOptions::new().create(true).append(true).open(path("overflow")?).ok()?;
-                        let guarded = Mutex::new(file);
-                        // A std Mutex boxes its platform mutex on the first
-                        // lock; do that here, where re-entry is harmless.
-                        std::mem::drop(guarded.lock());
-                        Some(guarded)
-                    });
-                    OPENING.store(0, Ordering::Release);
-                    writer
-                }
-            };
-            if let Some(writer) = writer {
+                });
+            }
+            if let Some(Some(writer)) = OVERFLOW.get() {
                 if let Ok(mut file) = writer.lock() {
                     let _ = file.write_all(record);
                 }
@@ -750,7 +758,7 @@ pub mod recorder {
         overflow: [overflow::Slot; overflow::SLOTS],
         compiled: &'static [(usize, bool)],
         region: AtomicPtr<u8>,
-        state: AtomicU8,
+        startup: std::sync::Once,
         #[cfg(any(unix, windows))]
         seen: [AtomicU8; HITS],
         #[cfg(any(unix, windows))]
@@ -766,7 +774,7 @@ pub mod recorder {
                 compiled,
                 overflow: overflow::empty(),
                 region: AtomicPtr::new(std::ptr::null_mut()),
-                state: AtomicU8::new(0),
+                startup: std::sync::Once::new(),
                 #[cfg(any(unix, windows))]
                 seen: [const { AtomicU8::new(0) }; HITS],
                 #[cfg(any(unix, windows))]
@@ -788,26 +796,41 @@ pub mod recorder {
 
         #[inline(never)]
         fn open_region(&self) -> Option<*mut u8> {
-            if self.state
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                let pointer = self.region.load(Ordering::Acquire);
-                return if pointer.is_null() { None } else { Some(pointer) };
+            std::thread_local! {
+                static OPENING: Cell<bool> = const { Cell::new(false) };
             }
-            match channel::open() {
-                Some(pointer) if initialise(pointer) => {
-                    self.settle_cfgs(pointer);
-                    self.region.store(pointer, Ordering::Release);
-                    self.state.store(2, Ordering::Release);
-                    channel::started(pointer);
-                    Some(pointer)
-                }
-                _ => {
-                    self.state.store(3, Ordering::Release);
-                    None
-                }
+            if !self.startup.is_completed() {
+                OPENING.with(|opening| {
+                    if opening.replace(true) {
+                        return;
+                    }
+                    // Do allocating work before the once guard. The allocator
+                    // can run a probe recursively, or be waiting on another
+                    // thread whose first probe also needs this region.
+                    #[cfg(any(unix, windows))]
+                    let file = channel::prepare();
+                    let mut started = None;
+                    self.startup.call_once(|| {
+                        #[cfg(any(unix, windows))]
+                        let mapping = file.as_ref().and_then(channel::open);
+                        #[cfg(not(any(unix, windows)))]
+                        let mapping = channel::open();
+                        if let Some(pointer) = mapping {
+                            if initialise(pointer) {
+                                self.settle_cfgs(pointer);
+                                self.region.store(pointer, Ordering::Release);
+                                started = Some(pointer);
+                            }
+                        }
+                    });
+                    opening.set(false);
+                    if let Some(pointer) = started {
+                        channel::started(pointer);
+                    }
+                });
             }
+            let pointer = self.region.load(Ordering::Acquire);
+            if pointer.is_null() { None } else { Some(pointer) }
         }
 
         /// Record which of this crate's gated code the compiler built. Every
