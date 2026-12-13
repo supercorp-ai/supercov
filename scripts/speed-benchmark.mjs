@@ -287,6 +287,20 @@ export default {
   },
   // Excalidraw, a large Vite app: its Vitest suite, and its Vite production
   // build alone, the build a measured end-to-end run serves its app from.
+  hono() {
+    const p = JSON.parse(readFileSync('benchmarks/mutation/corpus.json')).projects.find(x => x.name === 'hono');
+    const project = join(tmpdir(), 'hono');
+    mkdirSync(project);
+    run(project,'git',['init','-q'],'init');
+    run(project,'git',['fetch','-q','--depth','1',p.repo,p.commit],'fetch');
+    run(project,'git',['checkout','-q','FETCH_HEAD'],'checkout');
+    writeFileSync(join(project,p.vitestConfig),readFileSync('benchmarks/mutation/'+p.configFile));
+    run(project,'npx',['-y','pnpm@'+p.pnpm,'install','--frozen-lockfile'],'install');
+    const list = g => fsForHono.globSync(g, { cwd: project });
+    const skip = new Set(p.mutate.exclude.flatMap(list));
+    process.env.SUPERCOV_SOURCE_ROOTS = [...new Set(p.mutate.include.flatMap(list))].filter(f=>!skip.has(f)).sort().join(',');
+    return {project,description:'Hono main suite',suites:[{name:'unit',command:['node_modules/.bin/vitest','run','--config',p.vitestConfig]}],reset(){}};
+  },
   excalidraw() {
     const project = join(output, 'excalidraw');
     checkout(project, 'https://github.com/excalidraw/excalidraw.git', '701b901a0f1ba3d0b390d9cdf63d112e25abac4b');
@@ -478,8 +492,8 @@ async function suiteRun(round, variant, suite, binary) {
   // The newest binary's first unit run, kept as it was published: its
   // evidence, published again by `publish_profile`, profiles Supercov's
   // post-run work on a real suite away from CI.
-  if (round === 1 && suite.name === 'unit' && variant === binaries.at(-1).name) {
-    const kept = join(output, 'evidence-unit');
+  if (round === 1 && suite.name === 'unit') {
+    const kept = join(output, variant === 'base' ? 'base-evidence-unit' : 'evidence-unit');
     mkdirSync(kept, { recursive: true });
     for (const name of ['run.json', 'evidence.raw.gz'])
       copyFileSync(join(project, '.supercov/runs', id, name), join(kept, name));
@@ -584,7 +598,7 @@ if (process.env.SPEED_DIAGNOSE === '1') {
       reset(`profile-${variant}-${suite.name}`);
       const directory = join(output, 'profiles', `${variant}-${suite.name}`);
       mkdirSync(directory, { recursive: true });
-      const options = `${process.env.NODE_OPTIONS ?? ''} --require=${exitOnSignal} --cpu-prof --cpu-prof-dir=${directory}`.trim();
+      const options = `${process.env.NODE_OPTIONS ?? ''} --require=${exitOnSignal} --require=${resolve('scripts/speed/allocation-profile.cjs')} --cpu-prof --cpu-prof-dir=${directory}`.trim();
       await suite.beforeRun?.();
       const [command, ...args] = binary ? [binary, '--', ...suite.command] : suite.command;
       // The browser's pages too, for a suite that drives one.
@@ -595,13 +609,26 @@ if (process.env.SPEED_DIAGNOSE === '1') {
       try {
         run(project, command, args, `profile-${variant}-${suite.name}`, {
           NODE_OPTIONS: options,
+          SPEED_HEAP_OUTPUT: directory,
           SUPERCOV_KEEP_WORKSPACE: '1',
           ...(pages ? { SPEED_DEVTOOLS_PORT: '9333' } : {}),
-        }, true);
+        });
       } finally {
         pageProfiler?.kill('SIGTERM');
       }
       if (pages) writeFileSync(join(output, `browser-profile-${variant}.txt`), browserProfileText(pages));
+      const maps=[new Map(),new Map(),new Map()];
+      const files=readdirSync(directory).filter(name=>name.endsWith('.alloc'));
+      assert.ok(files.length>0, 'No allocation profiles');
+      for(const file of files){
+        for(const [size,label,owner,parent] of JSON.parse(readFileSync(join(directory,file),'utf8'))){
+          for(const [index,key] of [label,owner,label+' <- '+parent].entries()){
+            const map=maps[index];
+            map.set(key,(map.get(key)||0)+size);
+          }
+        }
+      }
+      writeFileSync(join(output,'alloc-'+variant+'-'+suite.name+'.json'),JSON.stringify({count:files.length,sites:maps.map(m=>Object.fromEntries(m))}));
       const { totals, functions, processes, callers } = profileSelfTime(directory);
       // Each process that kept a CPU busy for a second or more: which one
       // the time went to, by whose code.
@@ -963,3 +990,5 @@ const table = `${application}: medians of ${rounds} rounds, ${description}; ${ma
 writeFileSync(join(output, 'summary.md'), table);
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, table);
 console.log(table);
+
+import fsForHono from 'node:fs';
