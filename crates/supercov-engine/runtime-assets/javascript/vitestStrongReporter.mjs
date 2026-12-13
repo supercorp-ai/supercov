@@ -239,7 +239,10 @@ function quietWhenGone(modulePath, child) {
 // The spawner also keeps `ahead` workers started ahead of Vitest's requests
 // for them (vitestStrongSpawner.mjs; SUPERCOV_STRONG_WORKERS_AHEAD=0 starts
 // each when Vitest asks).
-function forkThroughSpawner(ahead) {
+export function forkThroughSpawner(ahead, regular = false) {
+    if (regular) {
+        process.on("exit", () => console.error("Supercov regular worker launches", spawnedWorkers));
+    }
     const original = childProcess.fork;
     if (process.env["SUPERCOV_STRONG_DIRECT_FORK"] === "1") {
         childProcess.fork = function fork(modulePath) {
@@ -358,7 +361,7 @@ function forkThroughSpawner(ahead) {
                 this.stderr.write(record.stderr);
             else if ("message" in record) {
                 const message = record.message;
-                if (message?.supercovStrongFailure === true) {
+                if (!regular && message?.supercovStrongFailure === true) {
                     wakeOnFailure?.();
                     return;
                 }
@@ -384,7 +387,7 @@ function forkThroughSpawner(ahead) {
             // Between its file's end and Vitest's "stop" (a worker the pass
             // stopped once its mutant was decided), Vitest has nothing that
             // takes a worker's exit and fails: the exit waits for the "stop".
-            if (this.between && !this.stopping) {
+            if (!regular && this.between && !this.stopping) {
                 this.exitAfterStop = [code, signal];
                 return;
             }
@@ -451,7 +454,7 @@ function forkThroughSpawner(ahead) {
             // Vitest's first message to a worker names the environment it
             // runs in: workers started ahead load its package too.
             const environment = request === "start" ? message.context?.environment?.name : undefined;
-            if (environment && !environments.has(`${this.modulePath}\0${environment}`)) {
+            if (!regular && environment && !environments.has(`${this.modulePath}\0${environment}`)) {
                 environments.add(`${this.modulePath}\0${environment}`);
                 this.spawner.process.send({ environment, modulePath: this.modulePath });
             }
@@ -553,6 +556,8 @@ function forkThroughSpawner(ahead) {
     }
     childProcess.fork = function fork(modulePath, args, options) {
         const path = modulePath instanceof URL ? fileURLToPath(modulePath) : String(modulePath);
+        if (regular && !VITEST_WORKER.test(path))
+            return original.apply(this, arguments);
         if (!VITEST_WORKER.test(path))
             return quietWhenGone(path, original.apply(this, arguments));
         if (!Array.isArray(args)) {
@@ -566,6 +571,10 @@ function forkThroughSpawner(ahead) {
         spawner.live += 1;
         hold(spawner);
         standIns.set(worker.id, worker);
+        // Keep the worker's actual start and run messages, and start only
+        // processes Vitest requested with the supplied arguments and options.
+        if (regular)
+            worker.attach();
         return worker;
     };
     syncBuiltinESMExports();

@@ -1,3 +1,4 @@
+import { forkThroughSpawner } from "./vitestStrongReporter.mjs";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { relative, resolve, sep } from "node:path";
@@ -100,6 +101,8 @@ export default class SupercovVitestReporter {
         this.configureProjects?.(vitest.projects);
         istanbulThroughCopies(vitest);
         v8ThroughCopies(vitest);
+        if (Number(String(vitest.version ?? "0").split(".")[0]) >= 4)
+            forkThroughSpawner(0, true);
         // Failures print the project's paths and code: see register.mjs.
         process.__SUPERCOV_FAILURE_OUTPUT__?.("vitest");
     }
