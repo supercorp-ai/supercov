@@ -33375,7 +33375,7 @@ fn a_mutant_whose_work_keeps_rearming_after_the_tests_is_a_timeout() {
         "export function tick(done) {\n  let n = 0;\n  const step = () => {\n    n++;\n    if (n < 3) {\n      setImmediate(step);\n    } else {\n      done(n);\n    }\n  };\n  setImmediate(step);\n}\n",
     );
     // A worker can lose its time slice just as the test ends. Stall
-    // a few turns so the timer can fire before five ticks have run.
+    // three turns so the entire 300 ms window expires before five ticks.
     project.write(
         "test/ticker.test.js",
         r#"import { expect, it } from "vitest";
@@ -33390,7 +33390,7 @@ it("ticks", async () => {
   const word = new Int32Array(new SharedArrayBuffer(4));
   let left = 3;
   function stall() {
-    Atomics.wait(word, 0, 0, 40);
+    Atomics.wait(word, 0, 0, 115);
     if (--left) setImmediate(stall);
   }
   setImmediate(stall);
@@ -33413,6 +33413,15 @@ it("ticks", async () => {
             "0",
         ])
         .json();
+    // Forcing the condition false ends the ticker on its first turn.
+    // The same delay alone must not time this copy out.
+    let finite = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mutant| mutant["id"] == "src/ticker.js:5:9-5:14:ConditionalExpression:false")
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(finite["strong"]["status"], "survived", "{finite}");
     let endless = listed["data"]["mutants"]
         .as_array()
         .unwrap()

@@ -275,12 +275,12 @@ const realSetTimeout = globalThis.setTimeout;
 const pause = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms));
 const nextTurn = scheduleTurn;
 const monotonicNow = performance.now.bind(performance);
-// A worker descheduled during the short probe can wake up at the timer
-// before a re-arming immediate has had a chance to run. Give it one
-// turn per evaluation plus the turn on which it may first be queued.
-// The timer and those turns run together, inside the original window.
-async function probeTurns() {
-    for (let turn = 0; turn <= LEFT_RUNNING_PROBE_EVALUATIONS; turn++)
+// A worker can lose its time slice during either check. Even the
+// whole window can elapse by the time the short check has had six
+// turns. Let a re-arming immediate run once per evaluation we require,
+// plus a turn to queue it. Count the turns alongside the timer.
+async function probeTurns(required) {
+    for (let turn = 0; turn <= required; turn++)
         await new Promise((resolve) => nextTurn(resolve));
 }
 // No parameter is declared: Vitest 4 reads a suite hook's first one as the
@@ -296,11 +296,14 @@ afterAll(async function () {
     if (assignment.mutant && runtime.mutantHitCount) {
         const before = runtime.mutantHitCount();
         const started = monotonicNow();
-        await Promise.all([pause(LEFT_RUNNING_PROBE_MS), probeTurns()]);
-        if (runtime.mutantHitCount() - before >= LEFT_RUNNING_PROBE_EVALUATIONS) {
+        await Promise.all([pause(LEFT_RUNNING_PROBE_MS), probeTurns(LEFT_RUNNING_PROBE_EVALUATIONS)]);
+        const observed = runtime.mutantHitCount() - before;
+        if (observed >= LEFT_RUNNING_PROBE_EVALUATIONS) {
             const remaining = LEFT_RUNNING_WINDOW_MS - (monotonicNow() - started);
-            if (remaining > 0)
-                await pause(remaining);
+            await Promise.all([
+                remaining > 0 ? pause(remaining) : undefined,
+                probeTurns(LEFT_RUNNING_EVALUATIONS + 1 - observed),
+            ]);
         }
         const evaluations = runtime.mutantHitCount() - before;
         if (limitReached && !limitReported) {
@@ -311,7 +314,7 @@ afterAll(async function () {
             report({
                 outside: true,
                 timeout: true,
-                message: `the mutant was evaluated ${evaluations} times in ${LEFT_RUNNING_WINDOW_MS} ms after the tests ended`,
+                message: `the mutant was evaluated ${evaluations} times in ${Math.round(monotonicNow() - started)} ms after the tests ended`,
             });
     }
     // A worker process whose channel to Vitest closed (the mutant

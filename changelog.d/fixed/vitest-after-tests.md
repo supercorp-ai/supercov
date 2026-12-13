@@ -1,1 +1,1 @@
-- Vitest mutation testing now checks for work that keeps running after the tests even when the worker stalls during the initial check.
+- Vitest mutation testing now detects a mutant that keeps running after the tests even when the worker stalls through the entire observation window.
