@@ -800,6 +800,57 @@ fn harness_lines(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+// Diagnostic for the pinned Linux toolchain. Require a one-to-one
+// match between the compiler's executable in each case's captured output
+// and the path actually given to the runtool. Never use completion order.
+fn linked_cases(output: &mut Output) -> Result<BTreeMap<String, String>, RustTestRunnerError> {
+    let bad = || RustTestRunnerError::Context("ambiguous doctest compiler report".into());
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| bad())?;
+    let (progress, reports) = text.split_once("\nsuccesses:\n").ok_or_else(bad)?;
+    let mut executed = BTreeSet::new();
+    for row in progress
+        .lines()
+        .filter_map(|line| line.strip_prefix("test "))
+    {
+        let (name, result) = row.rsplit_once(" ... ").ok_or_else(bad)?;
+        if result == "ok"
+            && !name.ends_with(" - compile")
+            && !name.ends_with(" - compile fail")
+            && !executed.insert(without_test_mode(name))
+        {
+            return Err(bad());
+        }
+    }
+    let mut paths = BTreeMap::new();
+    let mut active = None;
+    for line in reports.lines() {
+        if let Some(name) = line
+            .strip_prefix("---- ")
+            .and_then(|s| s.strip_suffix(" stdout ----"))
+        {
+            active = Some(without_test_mode(name));
+        } else if let Some(value) = line
+            .trim_start()
+            .strip_prefix("INFO rustc_codegen_ssa::back::link preparing Executable to ")
+        {
+            let path: String = serde_json::from_str(value).map_err(|_| bad())?;
+            let name = active.take().ok_or_else(bad)?;
+            if !executed.remove(name) || paths.insert(path, name.to_owned()).is_some() {
+                return Err(bad());
+            }
+        }
+    }
+    if !executed.is_empty() || !output.status.success() {
+        return Err(bad());
+    }
+    let summary = reports
+        .lines()
+        .find(|line| line.starts_with("test result: ok."))
+        .ok_or_else(bad)?;
+    output.stdout = format!("{progress}\n{summary}\n\n").into_bytes();
+    Ok(paths)
+}
+
 /// What a quiet merged harness reported, named from what Supercov knows.
 ///
 /// `cargo test -q` makes libtest print a dot per case and no name, and a
@@ -1160,7 +1211,18 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
     let shared = (batching && selected_standalone.len() == all_names.len())
         .then(|| package_batches(&all_names, &harness.passthrough, parallelism))
         .flatten();
-    let (mut plans, singles) = if let Some(plans) = shared {
+    let linked = cfg!(target_os = "linux")
+        && merged_set.is_empty()
+        && harness_arguments.is_empty()
+        && all_names.len() > 1
+        && selected_standalone.len() == all_names.len()
+        && std::env::var_os("RUSTC_LOG").is_none();
+    let (mut plans, singles) = if linked {
+        (
+            vec![(all_names.clone(), vec!["--show-output".to_owned()])],
+            Vec::new(),
+        )
+    } else if let Some(plans) = shared {
         (plans, Vec::new())
     } else {
         let (batches, singles) = file_batches(&selected_standalone, &all_names, batching);
@@ -1211,7 +1273,13 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
                     let Some((names, arguments)) = plans.get(index) else {
                         break;
                     };
-                    let ran = if let [name] = names.as_slice() {
+                    let ran = if linked {
+                        rustdoc(
+                            arguments,
+                            "linked",
+                            &[("RUSTC_LOG", "rustc_codegen_ssa::back::link=info")],
+                        )
+                    } else if let [name] = names.as_slice() {
                         rustdoc(arguments, "named", &[(NAME_ENV, name)])
                     } else {
                         let path = package_dir.join(format!("batch-{index:08}.stdout"));
@@ -1235,13 +1303,38 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
     }
     let mut outputs = outputs.into_inner().expect("doctest outputs lock");
     outputs.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut links = if linked {
+        let [(names, output)] = outputs.as_mut_slice() else {
+            return fail_package(&package_dir, "expected one compiler report".into());
+        };
+        let report = linked_cases(output)?;
+        eprintln!(
+            "diagnostic verified {} paths among {} cases",
+            report.len(),
+            names.len()
+        );
+        report
+    } else {
+        BTreeMap::new()
+    };
     let mut standalone_evidence = BTreeMap::new();
     for (_, invocation) in read_invocations(&package_dir)? {
-        if let Invocation::Standalone { name, evidence, .. } = invocation
-            && standalone_evidence.insert(name.clone(), evidence).is_some()
-        {
-            return fail_package(&package_dir, format!("doctest {name} ran more than once"));
+        if let Invocation::Standalone { name, evidence, .. } = invocation {
+            let name = if linked {
+                let Some(identity) = links.remove(&name) else {
+                    return fail_package(&package_dir, "extra doctest invocation".into());
+                };
+                identity
+            } else {
+                name
+            };
+            if standalone_evidence.insert(name.clone(), evidence).is_some() {
+                return fail_package(&package_dir, format!("doctest {name} ran more than once"));
+            }
         }
+    }
+    if !links.is_empty() {
+        return fail_package(&package_dir, "missing doctest invocation".into());
     }
     for (names, output) in &outputs {
         let text = String::from_utf8_lossy(&output.stdout);
@@ -1523,7 +1616,7 @@ fn doctest_runtool_inner(arguments: &[String]) -> Result<i32, RustTestRunnerErro
             relay(&output);
             Ok(output.status.code().unwrap_or(1))
         }
-        "named" | "batched" => {
+        "named" | "batched" | "linked" => {
             // Read the name before the binary runs, while the harness
             // is waiting for this invocation.
             let evidence = directory.join("evidence");
@@ -1533,11 +1626,16 @@ fn doctest_runtool_inner(arguments: &[String]) -> Result<i32, RustTestRunnerErro
                 .stdin(std::process::Stdio::null())
                 .envs(instrumented_stack_environment())
                 .envs(evidence_environment(probe_token(), &evidence)?);
-            if mode == "batched" {
+            if mode == "batched" || mode == "linked" {
                 // A batch never includes a merged harness. Rustdoc captures
                 // the binary's output and status itself. In particular its
                 // text is the test's own, even if it says "running 0 tests".
-                let name = batch_name()?;
+                let name = if mode == "linked" {
+                    command.env_remove("RUSTC_LOG");
+                    binary.to_string_lossy().into_owned()
+                } else {
+                    batch_name()?
+                };
                 // fault-site: rust-owned-doctests.doctest-runtool-inner.write-batch-record
                 write_record(&record_path, &Invocation::Standalone { name, evidence })?;
                 #[cfg(unix)]
@@ -1697,6 +1795,49 @@ pub fn rustdoc_wrapper_root(arguments: &[String]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn compiler_output_names_the_executable_even_when_the_examples_finish_out_of_order() {
+        use std::os::unix::process::ExitStatusExt;
+        const REPORT: &str = r#"
+running 4 tests
+test b - should panic ... ok
+test c - compile ... ok
+test a ... ok
+test d ... ignored
+
+successes:
+
+---- a stdout ----
+ INFO rustc_codegen_ssa::back::link preparing Executable to "/tmp/A/rust_out"
+---- b stdout ----
+ INFO rustc_codegen_ssa::back::link preparing Executable to "/tmp/B/rust_out"
+successes:
+    a
+    b
+    c
+test result: ok. 3 passed; 0 failed; 1 ignored
+"#;
+        let output = |text: &str| Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: text.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        };
+        let mut sample = output(REPORT);
+        let cases = linked_cases(&mut sample).unwrap();
+        assert_eq!(cases["/tmp/A/rust_out"], "a");
+        assert_eq!(cases["/tmp/B/rust_out"], "b");
+        assert_eq!(cases.len(), 2);
+        assert!(!String::from_utf8(sample.stdout).unwrap().contains("/tmp"));
+        for bad in [
+            REPORT.replace("/tmp/A", "/tmp/B"),
+            REPORT.replace("---- b", "---- d"),
+            REPORT.replace("preparing Executable", "other format"),
+        ] {
+            assert!(linked_cases(&mut output(&bad)).is_err());
+        }
+    }
 
     #[test]
     fn splits_only_when_the_skips_select_every_name_once() {
