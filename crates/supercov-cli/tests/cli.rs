@@ -19075,6 +19075,15 @@ fn ctrl_c_during_a_go_python_ruby_or_jvm_run_exits_as_the_signal_and_publishes_n
         );
         project.write("w_test.go", "package w\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestWaits(t *testing.T) {\n\tif Double(2) != 4 {\n\t\tt.Fatal(\"double\")\n\t}\n\tfmt.Println(\"waiting now\")\n\ttime.Sleep(60 * time.Second)\n}\n");
         project.git(&["init", "-q"]);
+        // A fresh Go cache can take the entire terminal wait to build the
+        // standard library. Compile the fixture without running it before
+        // the wait begins. Supercov still builds and runs its measured copy.
+        let build = std::process::Command::new(go)
+            .current_dir(&project.root)
+            .args(["test", "-c", "-o", "/dev/null", "."])
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{build:?}");
         interrupt(&project, &["--", go, "test", "-v", "./..."], "waiting now");
     }
     let project = Project::empty("interrupt-python");
