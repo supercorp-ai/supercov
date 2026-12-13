@@ -260,10 +260,6 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: stable
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
       # What the Maven and Gradle tests resolve, kept: fetched each run, they
       # took nine minutes of one slice. Restored only: CI's check and
       # engine-integrations jobs run the same tests and scripts, and keep
@@ -272,6 +268,7 @@ jobs:
       - uses: ./.github/actions/jvm-dependencies
         with:
           step: restore
+          java-version: "21"
       # The Ant tests skip without it, and the Ant support then shows as
       # gaps the local measurement does not have. After the cache: a key
       # restored from before these jars still gets them.

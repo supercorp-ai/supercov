@@ -207,13 +207,10 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
       - uses: ./.github/actions/jvm-dependencies
         with:
           step: restore
+          java-version: "21"
       # As Compatibility's JDK jobs have them: the Kotlin compiler, the JUnit
       # Platform console runner, and Apache Ant with its jars.
       - name: Install the Kotlin compiler
