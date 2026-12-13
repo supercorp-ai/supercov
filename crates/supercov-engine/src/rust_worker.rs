@@ -3587,11 +3587,7 @@ mod tests {
                 script(&mut socket);
             });
             let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_millis(20)))
-                .unwrap();
-            let (mut socket, _) =
-                tungstenite::client::client(format!("ws://127.0.0.1:{port}/ws"), stream).unwrap();
+            let mut socket = inspector_client(stream, port);
             let seen = reach_session(&mut socket, "src/lib.rs#0", &stop);
             drop(socket);
             server.join().unwrap();
@@ -4050,6 +4046,18 @@ mod tests {
         assert!(!partial(&windows).exists());
     }
 
+    fn inspector_client(stream: TcpStream, port: u16) -> tungstenite::WebSocket<TcpStream> {
+        // The polling interval applies to session reads. The server thread
+        // may take longer than one interval to start the handshake.
+        let (socket, _) =
+            tungstenite::client::client(format!("ws://127.0.0.1:{port}/ws"), stream).unwrap();
+        socket
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        socket
+    }
+
     /// An inspector standing in for wrangler's: it plays `script` against
     /// one connection, each step receiving the message the session sent
     /// (or none) and answering with messages of its own. The script holds
@@ -4071,11 +4079,7 @@ mod tests {
             let mut socket = tungstenite::accept(stream).unwrap();
             script(&mut socket, &server_stop, &client);
         });
-        stream
-            .set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
-        let (mut socket, _) =
-            tungstenite::client::client(format!("ws://127.0.0.1:{port}/ws"), stream).unwrap();
+        let mut socket = inspector_client(stream, port);
         let path = std::env::temp_dir().join(format!(
             "supercov-inspector-{}-{}-{port}.windows",
             std::process::id(),
