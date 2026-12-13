@@ -12,6 +12,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statS
 import { join, resolve } from 'node:path';
 
 const projects = {
+  'rust-wide': {test:'cargo test'},
   'rust-semver': {
     repo: 'https://github.com/dtolnay/semver', ref: '1.0.23',
     test: 'cargo test',
@@ -19,7 +20,7 @@ const projects = {
   'rust-ripgrep': {
     repo: 'https://github.com/BurntSushi/ripgrep', ref: '14.1.1',
     test: 'cargo test --workspace',
-    rounds: 1,
+    rounds: 4,
   },
   'rust-bytes': {
     repo: 'https://github.com/tokio-rs/bytes', ref: 'v1.7.2',
@@ -107,6 +108,13 @@ function shell(cwd, command, label, mayFail = false) {
 // Each binary measures its own clone, so one's cache never serves another.
 function clone(label) {
   const dir = resolve(output, '..', `project-${label}`);
+  if (name === 'rust-wide') {
+    mkdirSync(join(dir,'src'),{recursive:true});
+    writeFileSync(join(dir,"Cargo.toml"),'[package]\nname="many"\nversion="0.1.0"\nedition="2021"\n');
+    writeFileSync(join(dir,'src/lib.rs'),Array.from({length:600},(_,i)=> `pub fn f${i}(n:i32)->i32 { if n > 1 && n < 100 { n+${i} } else { n-1 } }\n#[test] fn case_${i}() { assert_eq!(f${i}(2), ${i+2}); }\n`).join(''));
+    shell(dir,"git init -q && git add Cargo.toml src && git -c user.email=bench@example.invalid -c user.name=benchmark commit -qm fixture",`generate-${label}`);
+    return dir;
+  }
   if (!existsSync(dir)) {
     shell(resolve(output, '..'), `git clone -q --depth 1 --branch ${project.ref} ${project.repo} ${dir}`, `clone-${label}`);
     if (project.setup) shell(dir, project.setup, `setup-${label}`);
@@ -164,7 +172,9 @@ function measure(variant, round, kind) {
   const run = newestRun(dir);
   assert.ok(run, `${variant} did not produce a coverage run`);
   const timings = runTimings(dir, run);
-  record({ project: name, variant, round, kind, seconds, status, run, timings });
+  const bytes=statSync(join(dir,'.supercov/runs',run,'evidence.raw.gz')).size;
+  const first=shell(dir,`${binary.path} runs ${run} summary --json`,`${kind}-${round}-${variant}-query`).seconds;
+  record({ project: name, variant, round, kind, seconds, status, run, timings, bytes, first });
   if (kind === 'warm' && round <= (process.env.SPEED_FULL_ANSWERS === '1' ? 0 : 1)) {
     // Two of each binary: what differs between them is the suite's own
     // variation, against which the binaries are compared.
@@ -187,6 +197,10 @@ for (let round = 0; round < rounds; round += 1) {
   for (const variant of order) measure(variant, round, 'warm');
 }
 
+const candidate = binaries.find(b => b.label === 'new');
+const verified = shell(dirs.new, `SUPERCOV_VERIFY_WITNESSES=1 ${candidate.path} ${candidate.args} -- ${project.test}`, 'verify-new');
+assert.equal(verified.status,0);
+console.log("Witnesses round-tripped for " + name);
 // Diagnostics, apart from the timed rounds: where the measured run's time goes.
 const diagnose = process.env.SPEED_DIAGNOSE === '1' ? binaries[binaries.length - 1] : undefined;
 if (diagnose) {

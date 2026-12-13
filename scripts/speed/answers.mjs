@@ -81,9 +81,11 @@ function scrub(value, key) {
     return items.map((item) => [JSON.stringify(item), item]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, item]) => item);
   }
   if (value?.eventRuns) {
-    const { events, ...rest } = eventsOfColumns(value);
-    return scrub({ ...rest, events: events.map(({ id, type, phaseId, environment, vector }) =>
-      ({ id, type, phase: phaseId ?? null, environment, vector })) }, key);
+    const restored = eventsOfColumns(value);
+    // Compare with raw Rust events in the same form. In particular keep
+    // phaseId as phaseId. Rust omits the empty logicals field.
+    if (restored.logicals?.length === 0) delete restored.logicals;
+    return scrub(restored, key);
   }
   if (value && typeof value === 'object' && value.eventColumns && Array.isArray(value.eventColumns.id)) {
     // Columns as one row per event, so sorting keeps each event whole: a
