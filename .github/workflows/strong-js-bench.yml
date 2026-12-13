@@ -94,7 +94,7 @@ jobs:
           RUSTDOCFLAGS="--test-runtool $RUNNER_TEMP/inspect-example" cargo test "${args[@]}" > "$RUNNER_TEMP/speed/logs/linkage-before.log"
           mv "$RUNNER_TEMP/speed/linkage.txt" "$RUNNER_TEMP/speed/linkage-before.txt"
           sort "$RUNNER_TEMP/speed/linkage-before.txt" | uniq -c
-          RUSTDOCFLAGS="-Cprefer-dynamic --test-runtool $RUNNER_TEMP/inspect-example" cargo test "${args[@]}" > "$RUNNER_TEMP/speed/logs/linkage.log"
+          RUSTDOCFLAGS="-Cprefer-dynamic -Crpath --test-runtool $RUNNER_TEMP/inspect-example" cargo test "${args[@]}" > "$RUNNER_TEMP/speed/logs/linkage.log"
           sort "$RUNNER_TEMP/speed/linkage.txt" | uniq -c
           grep -q '^shared' "$RUNNER_TEMP/speed/linkage.txt"
       - if: always()
