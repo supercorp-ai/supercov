@@ -2661,7 +2661,12 @@ pub fn run_prepared_rust_tests(
                         // Each libtest process starts its own scratch-file counters at
                         // zero. Keep simultaneous native cases from deleting one
                         // another's files, including files used by their children.
-                        let _scratch = (workers > 1 && launcher.runner.is_none())
+                        // Integration tests can start the same Worker from different
+                        // packages. They must see the same locks before rebuilding
+                        // a bundle that another test's wrangler is watching.
+                        let worker_suite =
+                            rust_workers.is_some() && task.artifact.kind == "integration";
+                        let _scratch = (workers > 1 && launcher.runner.is_none() && !worker_suite)
                             .then(|| test_scratch_directory(command))
                             .transpose()?;
                         if uncaptured {
