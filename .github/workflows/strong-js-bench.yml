@@ -71,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [rust-wide, rust-semver, rust-bytes, rust-serde-json, rust-ripgrep]
+        project: [rust-ripgrep]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
