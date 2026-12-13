@@ -1113,6 +1113,7 @@ pub(crate) fn prepare_with_compiler(
             })?;
             source.push('\n');
             source.push_str(&runtime);
+            // fault-site: rust-project.write-runtime
             fs::write(&root, source).map_err(|error| RustProjectError::Io {
                 path: root,
                 reason: error.to_string(),

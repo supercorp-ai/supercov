@@ -1310,8 +1310,10 @@ impl CargoTestWorkers {
             std::env::current_exe,
         )
         .map_err(|error| error.to_string())?;
+        // fault-site: rust-worker.stand-in-tools
         fs::create_dir_all(tools).map_err(|error| format!("{}: {error}", tools.display()))?;
         write_stand_in(tools, &supercov)?;
+        // fault-site: rust-worker.inspector-hook
         let hook = write_hook(tools)?;
         let mut directories = vec![tools.to_owned()];
         directories.extend(std::env::split_paths(path));
@@ -1358,11 +1360,13 @@ fn write_stand_in(tools: &Path, supercov: &Path) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let quoted = supercov.to_string_lossy().replace('\'', r"'\''");
         let script = tools.join("wrangler");
+        // fault-site: rust-worker.stand-in-script
         fs::write(
             &script,
             format!("#!/bin/sh\nexec '{quoted}' {WRANGLER_COMMAND} \"$@\"\n"),
         )
         .map_err(|error| format!("{}: {error}", script.display()))?;
+        // fault-site: rust-worker.stand-in-mode
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
             .map_err(|error| format!("{}: {error}", script.display()))?;
     }

@@ -19215,7 +19215,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read_to_string@5",
             "fs.read_to_string@6",
             "fs.write@3",
-            "fs.write@4",
+            "fs.write#rust-project.write-runtime => rust-project.write-runtime",
             "fs.create_dir_all@8",
             "fs.create_dir_all@10",
             "fs.rename@3",
@@ -19289,7 +19289,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             small_crate,
             &["--", "cargo", "nextest", "run"],
             &[
-                "fs.write@5",
+                "fs.write#rust-owned-nextest.write-plan => rust-owned-nextest.write-plan",
                 // The attempts' directory, Supercov's own path, Cargo's
                 // runner configuration resolved, the attempts listed and
                 // read, an attempt's evidence listed.
@@ -19327,10 +19327,10 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
 #[test]
 fn a_rust_run_that_cannot_put_its_wrangler_in_place_says_so() {
     for fault in [
-        "fs.create_dir_all@11",
-        "fs.write@5",
-        "fs.set_permissions@1",
-        "fs.write@6",
+        "fs.create_dir_all#rust-worker.stand-in-tools",
+        "fs.write#rust-worker.stand-in-script",
+        "fs.set_permissions#rust-worker.stand-in-mode",
+        "fs.write#rust-worker.inspector-hook",
     ] {
         let project = Project::empty("worker-stand-in");
         small_crate(&project);
@@ -19369,7 +19369,7 @@ fn a_rust_run_that_cannot_put_its_wrangler_in_place_says_so() {
             .succeeds();
         // With no wrangler installed there is none to stand in for: a test
         // that looks for one finds none, as it would without Supercov.
-        if fault != "fs.write@6" {
+        if fault != "fs.write#rust-worker.inspector-hook" {
             continue;
         }
         let bare = std::env::split_paths(&std::env::var_os("PATH").unwrap())
