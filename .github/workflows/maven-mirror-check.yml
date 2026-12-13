@@ -24,6 +24,6 @@ jobs:
           cd "$RUNNER_TEMP"
           echo '<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId><artifactId>example</artifactId><version>1</version></project>' > pom.xml
           repo=$(mktemp -d)
-          mvn -B -Dmaven.repo.local="$repo" org.apache.maven.plugins:maven-resources-plugin:3.4.0:resources | tee transfer.log
+          MAVEN_ARGS="${MAVEN_ARGS//-ntp/}" mvn -B -Dmaven.repo.local="$repo" org.apache.maven.plugins:maven-resources-plugin:3.4.0:resources | tee transfer.log
           grep -F 'https://maven-central.storage-download.googleapis.com/maven2/org/apache/maven/plugins/maven-resources-plugin/3.4.0/maven-resources-plugin-3.4.0.pom' transfer.log
           if grep -F 'https://repo.maven.apache.org/maven2' transfer.log; then exit 1;fi
