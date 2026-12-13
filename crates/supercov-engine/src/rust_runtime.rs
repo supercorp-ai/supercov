@@ -124,31 +124,20 @@ pub fn render_rust_region_runtime(
     let template = include_str!("../runtime-assets/rust-probe-bindings.rs");
     let backend =
         format!("mod backend {{ {REGION_TEMPLATE} }}").replace("__SUPERCOV_INLINE__", "always");
+    // A test can build this same source again with its own Cargo command.
+    // Only the build given this recorder's search paths can link the library.
+    // A nested build keeps the same token, layout and crate-specific exports.
+    let backend = if layout.native_collector {
+        let name = format!("supercov_collector_{token}");
+        format!("#[cfg({name})] extern crate {name} as backend;\n    #[cfg(not({name}))] {backend}")
+    } else {
+        backend
+    };
     render(
         &template.replace("__SUPERCOV_BACKEND__", &backend),
         module_name,
         token,
         crate_key,
-        layout,
-        crate_cfgs,
-    )
-}
-
-pub(crate) fn native_bindings(
-    module_name: &str,
-    token: &str,
-    layout: &crate::rust_instrumenter::RustProbeLayout,
-    crate_cfgs: &[usize],
-) -> String {
-    let template = include_str!("../runtime-assets/rust-probe-bindings.rs");
-    render(
-        &template.replace(
-            "__SUPERCOV_BACKEND__",
-            &format!("extern crate supercov_collector_{token} as backend;"),
-        ),
-        module_name,
-        token,
-        "",
         layout,
         crate_cfgs,
     )
@@ -1521,15 +1510,23 @@ fn main() {
             &transformed.probes,
         )
         .unwrap();
-        let run = |runtime: String, name: &str| {
+        let mut layout = transformed.probes.clone();
+        layout.native_collector = true;
+        let runtime = region_runtime(&layout);
+        let run = |name: &str, native: bool| {
             let input = directory.join("main.rs");
             let binary = directory.join("program");
             let evidence = directory.join(name);
             fs::write(&input, format!("{}\n{runtime}", transformed.code)).unwrap();
-            let compile = Command::new("rustc")
-                .args(super::collector_flags(
-                    &directory.join(super::COLLECTOR_DIR),
-                ))
+            let mut compiler = Command::new("rustc");
+            if native {
+                compiler
+                    .arg(format!("--cfg=supercov_collector_{TOKEN}"))
+                    .args(super::collector_flags(
+                        &directory.join(super::COLLECTOR_DIR),
+                    ));
+            }
+            let compile = compiler
                 .arg("--edition=2024")
                 .arg(&input)
                 .arg("-o")
@@ -1553,11 +1550,8 @@ fn main() {
             assert!(entries.iter().all(|e| e.thread == entries[0].thread));
             entries
         };
-        let control = run(region_runtime(&transformed.probes), "control");
-        let observations = run(
-            super::native_bindings("__supercov_runtime_v1", TOKEN, &transformed.probes, &[]),
-            "native",
-        );
+        let control = run("control", false);
+        let observations = run("native", true);
         assert!(
             observations
                 .iter()

@@ -1094,11 +1094,8 @@ pub(crate) fn prepare_with_compiler(
             if worker_roots.contains_key(&root) {
                 probes.workers.insert(key.clone());
             }
-            let runtime = if probes.native_collector {
-                crate::rust_runtime::native_bindings(&runtime_module, &token, &probes, &crate_cfgs)
-            } else {
-                render_rust_region_runtime(&runtime_module, &token, &key, &probes, &crate_cfgs)
-            };
+            let runtime =
+                render_rust_region_runtime(&runtime_module, &token, &key, &probes, &crate_cfgs);
             crate_files.push((
                 key,
                 owners

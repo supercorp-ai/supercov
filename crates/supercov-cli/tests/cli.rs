@@ -3318,6 +3318,38 @@ fn rust_recorder_setup_errors_fail_the_build_before_a_test_runs() {
     }
 }
 
+/// A test can invoke Cargo again on the measured crate without inheriting
+/// the outer build's flags. Its program still writes into that test's region.
+#[test]
+fn rust_recorder_keeps_the_hits_of_a_nested_cargo_build() {
+    let project = Project::empty("rust-recorder-nested");
+    small_crate(&project);
+    project.write(
+        "src/main.rs",
+        "fn main() { assert_eq!(w::double(4), 8); }\n",
+    );
+    project.write(
+        "tests/nested.rs",
+        r#"#[test]
+fn builds_again() {
+    let status = std::process::Command::new(env!("CARGO"))
+        .args(["run", "--offline", "--quiet", "--target-dir", "target/nested"])
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .status().unwrap();
+    assert!(status.success());
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--test", "nested"])
+        .succeeds();
+    let line = project.supercov(&["runs", "latest", "line", "src/lib.rs:5"]);
+    line.succeeds();
+    assert!(line.stdout().contains("builds_again"), "{}", line.stdout());
+}
+
 /// The library is authenticated when a build is carried to another run.
 /// Replacing even its final byte makes the build unusable.
 #[test]
