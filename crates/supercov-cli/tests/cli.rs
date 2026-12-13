@@ -8412,6 +8412,129 @@ test('sign of {n}', () => assert.equal(sign({n}), {n}));
     assert_eq!(page("no"), page("yes"));
 }
 
+#[cfg(unix)]
+#[test]
+fn vitest_reexecutes_compiled_modules_with_fresh_observations() {
+    let source = "export function read(yes) {\n  if (yes) {\n    return 3;\n  }\n  return 4;\n}\n";
+    let project = linked_project(
+        "vitest-compiled-inputs",
+        &[
+            ("package.json", r#"{ "name": "inputs", "type": "module" }"#),
+            ("src/read.js", source),
+            (
+                "test/read.test.js",
+                r#"import { expect, it } from "vitest";
+import { read } from "../src/read.js";
+it("reads", () => expect(read(process.env.CHOOSE === "yes")).toBe(Number(process.env.VALUE)));
+"#,
+            ),
+        ],
+    );
+    let check = |choose: &str, value: &str, reached: &str, missed: &str| {
+        project
+            .supercov_with(
+                &["--", "npx", "vitest", "run"],
+                &[("CHOOSE", choose), ("VALUE", value)],
+            )
+            .succeeds();
+        for (place, count) in [(reached, 1), (missed, 0)] {
+            let page = project
+                .supercov(&["runs", "latest", "line", place, "--json"])
+                .json();
+            assert_eq!(page["data"]["totalTests"], count, "{page}");
+            assert_eq!(page["data"]["totalPhases"], count, "{page}");
+        }
+    };
+    check("yes", "3", "src/read.js:3", "src/read.js:5");
+    let cached = project.root.join(".supercov/workspaces/node-compile");
+    assert!(std::fs::read_dir(&cached).unwrap().next().is_some());
+    let marker = cached.join("retained");
+    std::fs::write(&marker, "compiled").unwrap();
+    check("no", "4", "src/read.js:5", "src/read.js:3");
+    project.write("src/read.js", &source.replace("return 3", "return 8"));
+    check("yes", "8", "src/read.js:3", "src/read.js:5");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "compiled");
+    project.supercov(&["runs", "clean"]).succeeds();
+    assert!(!cached.exists());
+}
+
+#[test]
+fn node_compile_cache_rechecks_source_and_imports() {
+    let project = Project::empty("node-compile-edit");
+    project.write("package.json", r#"{"type":"module"}"#);
+    let source =
+        "import choose from './choose.cjs';\nexport function read() { return choose() + 1; }\n";
+    project.write("src/read.js", source);
+    project.write("src/choose.cjs", "module.exports = () => 2;\n");
+    project.write(
+        "test/read.test.js",
+        r#"import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { read } from '../src/read.js';
+test('value', () => assert.equal(read(), Number(process.env.VALUE)));
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("inputs");
+    let check = |value| {
+        project
+            .supercov_with(&["--", "node", "--test"], &[("VALUE", value)])
+            .succeeds();
+    };
+    check("3");
+    project.write("src/choose.cjs", "module.exports = () => 7;\n");
+    check("8");
+    project.write("src/read.js", &source.replace("+ 1", "- 1"));
+    check("6");
+    project.write("src/switch.cjs", "module.exports = () => 4;\n");
+    project.write("src/read.js", &source.replace("choose.cjs", "switch.cjs"));
+    std::fs::remove_file(project.root.join("src/choose.cjs")).unwrap();
+    check("5");
+}
+
+#[cfg(unix)]
+#[test]
+fn node_compile_cache_is_disposable_and_private_to_the_first_copy() {
+    use std::fs;
+    use supercov_engine::lifecycle::ProjectLock;
+    let project = Project::cart("node-cache-bound");
+    let run = || project.supercov(&["--", "node", "--test"]).succeeds();
+    run();
+    let cache = project.root.join(".supercov/workspaces/node-compile");
+    let marker = cache.join("retained");
+    fs::write(&marker, "first").unwrap();
+    let mut lock = ProjectLock::acquire(&project.root, "run-busy", "2026-01-01T00:00:00Z").unwrap();
+    assert_eq!(lock.copy(), 1);
+    fs::File::create(cache.join("large"))
+        .unwrap()
+        .set_len(129 << 20)
+        .unwrap();
+    run();
+    assert!(marker.exists(), "a second copy touched the busy cache");
+    lock.release().unwrap();
+    run();
+    assert!(!marker.exists());
+    assert!(!cache.join("large").exists());
+    let outside = Project::empty("other-cache");
+    outside.write("keep", "outside");
+    std::os::unix::fs::symlink(&outside.root, cache.join("linked")).unwrap();
+    run();
+    assert!(!cache.join("linked").exists());
+    assert_eq!(outside.read("keep"), "outside");
+    for op in ["read_dir", "read_dir entry"] {
+        fs::write(&marker, "stale").unwrap();
+        let site = "javascript-run.node-cache-fits.read-dir";
+        let fault = format!("fs.{op}#{site}");
+        let ran = project.supercov_with(
+            &["--", "node", "--test"],
+            &[("SUPERCOV_TEST_FAULT", &fault)],
+        );
+        assert!(fired_at(&ran.stderr(), site), "{}", ran.stderr());
+        ran.succeeds();
+        assert!(!marker.exists());
+    }
+}
+
 /// A hit before an assertion belongs only to its test even if the clock
 /// gives it the exact timestamp of a later assertion. A hit inside the
 /// assertion still has its recorded phase.
@@ -19893,6 +20016,8 @@ fn v8_coverage_files_read_as_without_supercov() {
         .status()
         .unwrap();
     assert!(status.success());
+    // Warm Node first. V8 still needs the same function ranges as on a fresh run.
+    project.supercov(&["--", "node", "--test"]).succeeds();
     let measured = project.root.join("v8-measured");
     project
         .supercov_with(
@@ -20960,8 +21085,13 @@ fn a_workspace_whose_git_repository_cannot_be_made_runs_without_one() {
 #[test]
 fn a_run_that_cannot_bring_back_what_its_tests_wrote_says_so() {
     for (fault, said) in [
-        ("fs.read_dir@54", "workspaces"),
-        ("fs.read_dir@55", "/out"),
+        // The baseline visits the root, src and test. Target the second
+        // walk by name, independently of any cache reads in between.
+        (
+            "fs.read_dir#workspace.walk-output-files.read-dir@4",
+            "workspaces",
+        ),
+        ("fs.read_dir#workspace.walk-output-files.read-dir@5", "/out"),
         ("fs.read#workspace.naming-the-project.read", "workspaces"),
         ("fs.create_dir_all@19", "/out: injected fault at fs"),
         ("fs.write@6", "out/note.txt"),

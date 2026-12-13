@@ -511,6 +511,45 @@ pub fn playwright_transform_cache(root: &Path) -> PathBuf {
     crate::workspace::workspace_container(root).join("caches/playwright-transform")
 }
 
+// Node checks each entry against the module source and uses separate
+// directories for different runtimes. Charge at least one block per entry
+// so even empty files and old version directories consume the budget.
+// Inspect links themselves, never the trees they point to.
+fn node_cache_fits(path: &Path) -> bool {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let mut budget = 128 * 1024 * 1024_u64;
+    let mut directory = path.to_owned();
+    let mut pending = Vec::new();
+    loop {
+        // fault-site: javascript-run.node-cache-fits.read-dir
+        let Ok(entries) = crate::fault_fs::read_dir(directory) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok((entry, metadata)) =
+                entry.and_then(|e| e.metadata().map(|metadata| (e, metadata)))
+            else {
+                return false;
+            };
+            let Some(left) = budget.checked_sub(metadata.len().max(4096)) else {
+                return false;
+            };
+            budget = left;
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else if !metadata.is_file() {
+                return false;
+            }
+        }
+        match pending.pop() {
+            Some(next) => directory = next,
+            None => return true,
+        }
+    }
+}
+
 fn node_options(preload: &Path) -> String {
     // The register import must be ABSOLUTE: node resolves a relative
     // `--import` against each child process's OWN working directory, and
@@ -931,6 +970,20 @@ fn run_javascript(
     let compile_cache = workspace
         .join(".supercov/evidence")
         .join(format!("compile-cache-{run_id}"));
+    // Only the first copy's lock owns the retained cache. Take it into
+    // this run, leaving Vitest scripts and authored lengths run-local.
+    // Concurrent copies and mutation passes use their own scratch space.
+    let node_cache = compile_cache.join("node");
+    let retained = (cleanup.lock().copy() == 1 && request.strong.is_none())
+        .then(|| crate::workspace::workspace_container(&root).join("node-compile"));
+    if let Some(saved) = &retained {
+        if node_cache_fits(saved) {
+            let _ = std::fs::create_dir_all(&compile_cache);
+            let _ = std::fs::rename(saved, &node_cache);
+        } else {
+            let _ = crate::lifecycle::remove_scratch_tree_deferred(&root, saved);
+        }
+    }
     let mut overrides: BTreeMap<String, String> = BTreeMap::from([
         ("NODE_OPTIONS".into(), node_options(&frontend.preload_path)),
         (
@@ -1292,6 +1345,13 @@ fn run_javascript(
         }
         None => crate::docker_proxy::Journal::default(),
     };
+    // First stop containers and restore access to what they wrote in
+    // the copy. A cache moved out before then can remain owned by root.
+    if let Some(saved) = retained
+        && node_cache_fits(&node_cache)
+    {
+        let _ = std::fs::rename(node_cache, saved);
+    }
     let test_command_ms = execution
         .phases
         .iter()

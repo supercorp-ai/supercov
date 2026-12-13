@@ -15,6 +15,11 @@ function enableNodeCompileCache(directory) {
     if (!directory || process.platform === "win32" || process.env.NODE_COMPILE_CACHE !== undefined ||
         !require("node:worker_threads").isMainThread)
         return;
+    // V8 can omit function detail for deserialized bytecode. A command
+    // collecting native coverage must compile its own functions afresh.
+    if (process.env.NODE_V8_COVERAGE || process.execArgv.includes("--experimental-test-coverage") ||
+        process.env.NODE_OPTIONS?.split(/\s+/).includes("--experimental-test-coverage"))
+        return;
     const Module = require("node:module");
     if (typeof Module.enableCompileCache !== "function")
         return;
@@ -27,7 +32,9 @@ function enableNodeCompileCache(directory) {
     catch {
         // An eval or stdin script may have no entry file.
     }
-    Module.enableCompileCache(resolve(directory, "node"));
+    // A container can use a different user and module paths. Its code
+    // stays in this run's scratch space, separate from the host cache.
+    Module.enableCompileCache(resolve(directory, process.env.SUPERCOV_CONTAINER === "1" ? "container-node" : "node"));
 }
 enableNodeCompileCache(process.env.SUPERCOV_COMPILE_CACHE);
 
