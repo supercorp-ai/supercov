@@ -3318,6 +3318,32 @@ fn rust_recorder_setup_errors_fail_the_build_before_a_test_runs() {
     }
 }
 
+/// The workspace repeats the project name. Make the library path too
+/// long for link.exe while the crate's own files still fit.
+#[cfg(windows)]
+#[test]
+fn rust_recorder_keeps_measuring_beyond_the_windows_linker_path_limit() {
+    use std::os::windows::ffi::OsStrExt;
+    let parent = Project::empty("link");
+    // Reserve 32 units for the workspace directories and separators.
+    // Aim for a 216-unit workspace even under a very short TEMP.
+    let width = 184_usize.saturating_sub(parent.root.as_os_str().encode_wide().count());
+    let project = Project {
+        root: parent.root.join("w".repeat(width.div_ceil(2).max(1))),
+    };
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    let result = project.supercov(&["--", "cargo", "test", "--lib"]);
+    result.succeeds();
+    let log = result.stderr();
+    assert!(log.contains("Rust coverage: 1 test(s)"), "{log}");
+    let workspace = project
+        .root
+        .join(".supercov/workspaces/workspace")
+        .join(project.root.file_name().unwrap());
+    assert!(!workspace.join(".supercov/recorder").exists());
+}
+
 /// Without a target cfg the recorder stays in the source, so no additional
 /// compiler command or library search path is needed.
 #[test]
