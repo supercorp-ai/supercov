@@ -548,7 +548,96 @@ runtimeGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__ = (browserTestId, browserPhase
   state.probeV2Clock.fast = true;
   activateProbeV2Key(`browser\0${browserTestId}\0${browserPhaseId != null ? browserPhaseId : "unscoped"}`);
 };
+// One number names a place within a file for the duration of this test.
+// Negative references introduce a decision followed by its ternary key.
+// The reader folds duplicate observations from aliases and request epochs
+// into the first event in each phase, in the order they were observed.
+var probeStride = 1048576;
+function traceProbe(file, place, vector) {
+  const trace = state.probeRuns;
+  if (place >= probeStride)
+    return false;
+  const aliases = vector === void 0 ? file.pointAliases : file.decisionAliases;
+  if (aliases.size) {
+    let first;
+    while ((first = builtinMapGet.call(aliases, place)) !== void 0)
+      place = first;
+  }
+  if (file.traceReset !== state.reset) {
+    let base = builtinMapGet.call(trace.bases, file.key);
+    if (base === void 0) {
+      base = trace.keys.length * probeStride;
+      builtinMapSet.call(trace.bases, file.key, base);
+      trace.keys.push(file.key);
+    }
+    file.traceBase = base;
+    file.traceReset = state.reset;
+  }
+  const time = Date.now();
+  const phase = currentPhaseId() || void 0;
+  const data = trace.data;
+  if (!trace.count || time !== trace.time || phase !== trace.phase) {
+    let index = -1;
+    if (phase !== void 0) {
+      index = trace.phases.indexOf(phase);
+      if (index < 0)
+        index = trace.phases.push(phase) - 1;
+    }
+    data.push(time - trace.time, index, 0);
+    trace.count = data.length - 1;
+    trace.phase = phase;
+    trace.time = time;
+  }
+  const ref = file.traceBase + place;
+  if (vector === void 0) {
+    data.push(ref);
+    data[trace.count]++;
+  } else {
+    data.push(-1 - ref, vector);
+    data[trace.count] += 2;
+  }
+  return true;
+}
+// An object snapshot, a named probe or a wide decision needs the ordinary
+// recorder. Replay the prefix once, retaining its original phases and times.
+function expandProbes() {
+  const trace = state.probeRuns;
+  if (!trace)
+    return;
+  state.probeRuns = void 0;
+  const { keys, phases, data } = trace;
+  let time = 0;
+  for (let i = 0; i < data.length;) {
+    time += data[i++];
+    const phase = phases[data[i++]];
+    const count = data[i++];
+    const end = i + count;
+    while (i < end) {
+      const ref = data[i++];
+      const index = ref < 0 ? -1 - ref : ref;
+      const name = keys[Math.floor(index / probeStride)] + "." + index % probeStride;
+      if (ref >= 0) {
+        const slot = pointSlot(state, "~p" + name);
+        includePoint(state, slot);
+        snapshotPoint(slot, time, phase);
+      } else {
+        const decision = probeDecision("~d" + name);
+        const key = data[i++];
+        let vector = builtinMapGet.call(decision.vectors, key);
+        if (!vector) {
+          let width = 0;
+          while (key >= vectorOffsets[width + 1])
+            width++;
+          vector = decodeProbeV2Vector(width, Math.floor((key - vectorOffsets[width]) / 2), key % 2 === 1);
+          builtinMapSet.call(decision.vectors, key, vector);
+        }
+        recordBrowserEvent("decision", decision.id, vector, time, phase, "server", vector);
+      }
+    }
+  }
+}
 function decisionSnapshot() {
+  expandProbes();
   return [...state.decisions.values()].map((decision) => ({
     id: decision.id,
     vectors: [...decision.vectors.values()]
@@ -638,6 +727,14 @@ function snapshotEventRuns(log) {
 // coverageSnapshot as snapshots.mjs's columnarEvents gives it, built from the
 // columns the events are kept in rather than from an object per event.
 function coverageSnapshotColumns(groupEvents = false) {
+  if (state.probeRuns && groupEvents && state.probeRuns.data.length) {
+    const { keys, phases, data } = state.probeRuns;
+    const result = { probeRuns: { keys: keys.slice(), phases: phases.slice(), data: data.slice() }, logicals: logicalSnapshot() };
+    if (state.comparisons.size)
+      result.comparisons = comparisonSnapshot();
+    return result;
+  }
+  expandProbes();
   const log = state.eventLog;
   const hits = [...state.hits];
   // The comparisons go with the columns as with the objects: a snapshot
@@ -694,6 +791,9 @@ function resetCoverage(testId2) {
   state.decisions.clear();
   state.hits = [];
   state.reset = {};
+  state.probeRuns = state.useProbeRuns ? {
+    keys: [], phases: [], data: [], bases: new Map(), time: 0, phase: void 0, count: 0
+  } : void 0;
   state.eventLog = emptyEventLog();
   state.logicals.clear();
   state.comparisons.clear();
@@ -1033,7 +1133,8 @@ function flushBufferedServerEvidence(scope) {
     return void 0;
   }
 }
-function enableRuntimeSnapshotEvidence() {
+function enableRuntimeSnapshotEvidence(probeRuns = false) {
+  state.useProbeRuns = probeRuns && !isBrowser;
   state.runtimeSnapshots = true;
 }
 function flushAllBufferedServerEvidence() {
@@ -2598,6 +2699,7 @@ function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment,
 // each built and serialized its record before the transport dropped it as a
 // repeat.
 function coverageHit(id) {
+  expandProbes();
   const slot = pointSlot(state, id);
   const clock = state.probeV2Clock;
   if (clock.fast && slot.epoch === clock.e)
@@ -2625,20 +2727,24 @@ function recordPoint(slot, epoch) {
     if (recordBrowserEvent("hit", id, void 0, timestampMs, phaseId, "browser"))
       persistBrowser();
   } else if (state.runtimeSnapshots) {
-    // Most points are reached in just one phase of a test. Keep that phase
-    // on the point and use the per-phase sets only for additional phases.
-    const phase = phaseId || "unscoped";
-    if (slot.phase === phase)
-      return;
-    if (slot.phase === void 0)
-      slot.phase = phase;
-    else if (eventSeen(state.eventKeys, "hit", id, void 0, phase))
-      return;
-    appendEvent(state.eventLog, "hit", slot.position, void 0, timestampMs, phaseId, "server");
-    workerEvidenceChanged();
+    snapshotPoint(slot, timestampMs, phaseId);
   } else {
     appendServerHit(id, timestampMs, phaseId);
   }
+}
+function snapshotPoint(slot, timestampMs, phaseId) {
+  const id = slot.id;
+  // Most points are reached in just one phase of a test. Keep that phase
+  // on the point and use the per-phase sets only for additional phases.
+  const phase = phaseId || "unscoped";
+  if (slot.phase === phase)
+    return;
+  if (slot.phase === void 0)
+    slot.phase = phase;
+  else if (eventSeen(state.eventKeys, "hit", id, void 0, phase))
+    return;
+  appendEvent(state.eventLog, "hit", slot.position, void 0, timestampMs, phaseId, "server");
+  workerEvidenceChanged();
 }
 // A first hit's event, built as one literal in the order the spread helpers
 // gave its keys: they walked every key of three objects for each first hit
@@ -2796,13 +2902,8 @@ function coverageHitV2(file, index) {
 // hits as calls, 2 s of one worker's time.
 var recordCoverageHitV2Apart = typeof Proxy === "function" ? new Proxy(recordCoverageHitV2, {}) : recordCoverageHitV2;
 function recordCoverageHitV2(file, index) {
-  let slot = file.pointSlots[index];
-  if (slot === void 0) {
-    const id = probePointName(file, index);
-    if (!id)
-      return;
-    slot = file.pointSlots[index] = pointSlot(state, id);
-  }
+  if (!(index >= 0 && index < file.pointCount))
+    return;
   const fallbackEpoch = !file.clock.fast;
   const previousEpoch = file.clock.e;
   if (fallbackEpoch)
@@ -2814,10 +2915,16 @@ function recordCoverageHitV2(file, index) {
     if (file.hitEpochs[index] === epoch)
       return;
     file.hitEpochs[index] = epoch;
-    recordPoint(slot, epoch);
+    if (!state.probeRuns || !traceProbe(file, index, void 0)) {
+      expandProbes();
+      let slot = file.pointSlots[index];
+      if (slot === void 0)
+        slot = file.pointSlots[index] = pointSlot(state, probePointName(file, index));
+      recordPoint(slot, epoch);
+    }
     const selections = file.selectionPoints;
     if (selections !== void 0 && index >= selections[0] && index < selections[0] + 4 * selections[1])
-      recordLogicalOutcome(slot.id, index - selections[0] & 3);
+      recordLogicalOutcome(probePointName(file, index), index - selections[0] & 3);
   } finally {
     if (fallbackEpoch)
       file.clock.e = previousEpoch;
@@ -2851,8 +2958,7 @@ function mcdcEndV2(file, decisionIndex, encoded, value) {
 // Keep the recorder out of the hot probe's inlining budget, as for hits.
 var recordMcdcEndV2Apart = typeof Proxy === "function" ? new Proxy(recordMcdcEndV2, {}) : recordMcdcEndV2;
 function recordMcdcEndV2(file, decisionIndex, encoded, value) {
-  const id = probeDecisionName(file, decisionIndex);
-  if (!id || !Number.isSafeInteger(encoded) || encoded < 0)
+  if (!Number.isSafeInteger(encoded) || encoded < 0)
     return value;
   const outcome = Boolean(value);
   const vectorIndex = encoded * 2 + (outcome ? 1 : 0);
@@ -2878,12 +2984,11 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
         return value;
       builtinMapSet.call(seen, vectorIndex, epoch);
     }
-    let decision = builtinMapGet.call(state.decisions, id);
-    if (decision === void 0) {
-      decision = { id, vectors: /* @__PURE__ */ new Map() };
-      builtinMapSet.call(state.decisions, id, decision);
-    }
     const width = file.decisionWidths[decisionIndex];
+    if (state.probeRuns && vectorIndex < vectorOffsets[width] && traceProbe(file, decisionIndex, vectorOffsets[width] + vectorIndex))
+      return value;
+    expandProbes();
+    const decision = probeDecision(probeDecisionName(file, decisionIndex));
     const vector = decodeProbeV2Vector(width, encoded, outcome);
     if (vector)
       recordDecision(decision, vector, width <= 30 ? vectorOffsets[width] + vectorIndex : void 0);
@@ -2892,6 +2997,14 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
     if (fallbackEpoch)
       file.clock.e = previousEpoch;
   }
+}
+function probeDecision(id) {
+  let decision = builtinMapGet.call(state.decisions, id);
+  if (decision === void 0) {
+    decision = { id, vectors: new Map() };
+    builtinMapSet.call(state.decisions, id, decision);
+  }
+  return decision;
 }
 function selectionBegin(shortId, rightId) {
   return { shortId, rightId, rightEvaluated: false };
@@ -3953,6 +4066,7 @@ function loopEnd(frame) {
   if (!frame.entered) coverageHit(frame.zeroId);
 }
 function mcdcBegin(id, width) {
+  expandProbes();
   if (!state.decisions.has(id)) {
     state.decisions.set(id, { id, vectors: /* @__PURE__ */ new Map() });
   }
@@ -3981,6 +4095,7 @@ function snapshotVectorKey(vector) {
   return encoded * 2 + (vector.outcome ? 1 : 0);
 }
 function mcdcEnd(frame, value) {
+  expandProbes();
   const decision = builtinMapGet.call(state.decisions, frame.id);
   if (decision)
     recordDecision(decision, { values: frame.values, outcome: Boolean(value) });

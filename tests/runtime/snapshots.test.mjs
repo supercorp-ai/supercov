@@ -202,3 +202,53 @@ test("Vitest decision references restore interleaved vectors and repeated phases
     runtime.resetCoverage();
   }
 });
+
+test("numbered Vitest probes retain the named recorder's observations across resets and phases", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
+  const definition = { key: "a", points: 4, selectionPoints: [0, 1], pointAliases: [1, 0, 3, 2],
+    decisionWidths: [2, 2, 30, 31], decisionAliases: [1, 0] };
+  const file = runtime.registerProbeV2(definition);
+  const same = runtime.registerProbeV2(definition);
+  const other = runtime.registerProbeV2({ ...definition, key: "b" });
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "a", testKey: "a", retry: 0, attemptId: "a-0" };
+  const now = Date.now;
+  try {
+    function record(compact, fallback) {
+      runtime.enableRuntimeSnapshotEvidence(compact);
+      runtime.resetCoverage("a");
+      let clock = 1234567890123;
+      Date.now = () => clock;
+      file.hit(1);
+      file.end(0, 1);
+      for (const phaseId of ["a-0:before", "a-0:after", "a-0:before"]) {
+        runtime.withCoverageCarrier({ scope, phaseId }, () => {
+          file.hit(0);
+          other.hit(1);
+          file.end(0, 2, true);
+          same.end(1, 2, true);
+          file.end(0, 1);
+          file.end(2, 3 ** 30 - 1, true);
+          clock -= 5;
+          for (let i = 0; i < 4; i++) same.hit(i);
+        });
+      }
+      const packed = runtime.coverageSnapshotColumns(true);
+      if (compact) assert.deepEqual(packed.probeRuns.keys, ["a", "b"]);
+      const first = eventsOfColumns(JSON.parse(JSON.stringify(packed)));
+      if (fallback) fallback();
+      const last = runtime.coverageSnapshot();
+      assert.deepEqual(eventsOfColumns(packed), first);
+      if (!fallback) assert.deepEqual(first, last);
+      return { first, last };
+    }
+    for (const fallback of [undefined, () => file.end(3, 1), () => runtime.coverageHit("named")]) {
+      const expected = record(false, fallback);
+      assert.deepEqual(record(true, fallback), expected);
+    }
+  } finally {
+    Date.now = now;
+    runtime.enableRuntimeSnapshotEvidence();
+    runtime.resetCoverage();
+  }
+});

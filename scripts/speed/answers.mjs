@@ -80,7 +80,7 @@ function scrub(value, key) {
     const items = value.map((item) => scrub(item, key));
     return items.map((item) => [JSON.stringify(item), item]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, item]) => item);
   }
-  if (value?.eventRuns) {
+  if (value?.eventRuns || value?.probeRuns) {
     const { events, ...rest } = eventsOfColumns(value);
     return scrub({ ...rest, events: events.map(({ id, type, phaseId, environment, vector }) =>
       ({ id, type, phase: phaseId ?? null, environment, vector })) }, key);
