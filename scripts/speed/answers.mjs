@@ -78,6 +78,9 @@ function scrub(value, key) {
   }
   if (Array.isArray(value)) {
     const items = value.map((item) => scrub(item, key));
+    // A worker can change between runs. Its ordered observations and
+    // positions within a condition vector cannot be interchanged.
+    if (key === 'events' || key === 'values' || key === 'vector') return items;
     return items.map((item) => [JSON.stringify(item), item]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, item]) => item);
   }
   if (value?.eventRuns) {
