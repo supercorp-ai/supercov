@@ -1,3 +1,4 @@
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { relative, resolve, sep } from "node:path";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
@@ -25,6 +26,7 @@ export function setupVitest({ beforeEach, afterEach, afterAll }, runtime) {
     // it compiled, and leaves what it compiled for the ones after.
     installCompileCache(process.env["SUPERCOV_COMPILE_CACHE"]);
     afterAll(saveCompileCache);
+    useViteFiles(globalThis.__vitest_worker__, process.env.SUPERCOV_VITE_TABLE, process.env.SUPERCOV_VERIFY_VITE_TABLE, afterAll);
     function attemptStatus(state) {
         if (state === "pass")
             return "passed";
@@ -193,5 +195,44 @@ export function setupVitest({ beforeEach, afterEach, afterAll }, runtime) {
         runtime.activateCoverageScope();
         // What runs from here to the next test is the file's (writeFileWork).
         runtime.resetCoverage(`vitest:${task.file.id}:between`);
+    });
+}
+
+// Use the same temporary file the Vitest server returns on a cache hit.
+// Vitest reads and evaluates the module normally, in this worker's realm.
+export function useViteFiles(state, table, verify, onDone) {
+    if (!table || !state?.rpc || state.ctx?.pool !== "forks")
+        return;
+    let files;
+    try {
+        files = new Map(JSON.parse(readFileSync(table, "utf8")));
+    } catch {
+        return;
+    }
+    let used = 0, checked = 0;
+    const rpc = state.rpc;
+    async function fetch(id, mode) {
+        const file = files.get(mode + ":" + id);
+        if (!file || !existsSync(table) || !existsSync(file))
+            return rpc.fetch(id, mode);
+        used++;
+        if (verify) {
+            const answer = await rpc.fetch(id, mode);
+            if (answer.id !== file || answer.externalize || Object.keys(answer).length !== 1)
+                throw new Error("Vite changed a published module: " + id);
+            checked++;
+            return answer;
+        }
+        return { id: file };
+    }
+    state.rpc = new Proxy(rpc, {
+        get(target, name, receiver) {
+            return name === "fetch" ? fetch : Reflect.get(target, name, receiver);
+        },
+    });
+    onDone(() => {
+        state.rpc = rpc;
+        if (process.env.SUPERCOV_VITE_STATS)
+            appendFileSync(process.env.SUPERCOV_VITE_STATS, JSON.stringify({ used, checked }) + "\n");
     });
 }

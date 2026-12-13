@@ -58,3 +58,53 @@ test("preloaded Vitest setup needs no module requests from the runner", async (t
     assert.equal(recorder, runtime);
   }
 });
+
+test("workers consult the runner again after a Vite graph invalidation", async (t) => {
+  const { shareViteFiles } = await import("../../runtime/javascript/vitestReporter.mjs");
+  const { useViteFiles } = await import("../../runtime/javascript/vitestWorker.mjs");
+  const { mkdtempSync, writeFileSync, mkdirSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const tmpDir = mkdtempSync(resolve(tmpdir(), "supercov-delivery-"));
+  const old = process.env.SUPERCOV_VITE_TABLE;
+  t.after(() => {
+    rmSync(tmpDir, { recursive:true, force:true });
+    if (old === undefined) delete process.env.SUPERCOV_VITE_TABLE;
+    else process.env.SUPERCOV_VITE_TABLE = old;
+  });
+  const result = { code:"first" };
+  const id = resolve(tmpDir, "web", "one");
+  const rpc = { async fetch(name, mode) { return {id: name === "/app" && mode === "web" ? result.id : "miss"}; } };
+  const vitenode = { fetchCaches:{}, async fetchResult() { return result; } };
+  const moduleGraph = { invalidateModule() { result.id="changed"; } };
+  const project = { tmpDir, vitenode, vite:{ moduleGraph } };
+  const publish = shareViteFiles({ version:"3.0.6", config:{ pool:"forks" }, projects:[project] });
+  await vitenode.fetchResult("/app","web");
+  publish();
+  const state = {ctx:{pool:"forks"}, rpc};
+  useViteFiles(state,process.env.SUPERCOV_VITE_TABLE,false,assert.fail);
+  assert.equal(state.rpc,rpc);
+  mkdirSync(resolve(tmpDir,"web"),{recursive:true});
+  writeFileSync(id,result.code);
+  result.id=id;
+  publish();
+  let restore;
+  useViteFiles(state,process.env.SUPERCOV_VITE_TABLE,true,fn=>{restore=fn;});
+  assert.deepEqual(await state.rpc.fetch("/app","web"),{id});
+  result.id="wrong";
+  await assert.rejects(state.rpc.fetch("/app","web"),/Vite changed/);
+  result.id=id;
+  restore();
+  assert.equal(state.rpc,rpc);
+  useViteFiles(state,process.env.SUPERCOV_VITE_TABLE,false,fn=>{restore=fn;});
+  assert.notEqual(state.rpc,rpc);
+  assert.deepEqual(await state.rpc.fetch("/app","ssr"),{id:"miss"});
+  assert.deepEqual(await state.rpc.fetch("/other","web"),{id:"miss"});
+  const original=rpc.fetch;
+  rpc.fetch=assert.fail;
+  assert.deepEqual(await state.rpc.fetch("/app","web"),{id});
+  rpc.fetch=original;
+  moduleGraph.invalidateModule();
+  assert.deepEqual(await state.rpc.fetch("/app","web"),{id:"changed"});
+  restore();
+  assert.equal(state.rpc,rpc);
+});
