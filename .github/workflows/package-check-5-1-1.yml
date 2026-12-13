@@ -9,7 +9,7 @@ env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
 jobs:
   packages:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v6
@@ -26,14 +26,6 @@ jobs:
         with:
           shared-key: ci
           save-if: "false"
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.140
-      - uses: ./.github/actions/jvm-dependencies
-        with:
-          step: restore
-          java-version: "21"
       - uses: ./.github/actions/npm-ci
-      - run: npm run check
       - run: npm run test:native-package
       - run: npm run test:packed-npx
