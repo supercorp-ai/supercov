@@ -25168,6 +25168,86 @@ fn a_decision_names_a_condition_seen_both_ways_that_never_decided_alone() {
 }
 
 #[test]
+fn short_circuits_retain_the_path_and_outcome_of_each_test() {
+    let project = Project::empty("short-circuits");
+    project.write(
+        "package.json",
+        r#"{"name":"paths","type":"module","private":true}"#,
+    );
+    project.write(
+        "src/paths.js",
+        r#"export function choose(a, b, c, value) {
+  if (a || !(b && c)) return value;
+  return false;
+}
+export function pick(a, b, c, value) {
+  return (a || !(b && c)) && value;
+}
+export function take(a, b, c, value) {
+  return (a || (b && c)) && value;
+}
+export function loop(a, b, c) {
+  while (a && (b || c)) return true;
+  return false;
+}
+"#,
+    );
+    project.write(
+        "test/paths.test.js",
+        r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import { choose, pick, take, loop } from '../src/paths.js';
+for (let mask = 0; mask < 8; mask++) {
+  test('combination ' + mask, () => {
+    const a = !!(mask & 1), b = !!(mask & 2), c = !!(mask & 4);
+    const token = {};
+    assert.equal(choose(a, b, c, token), (a || !(b && c)) && token);
+    assert.equal(pick(a, b, c, token), (a || !(b && c)) && token);
+    assert.equal(take(a, b, c, token), (a || (b && c)) && token);
+    assert.equal(loop(a, b, c), a && (b || c));
+  });
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.measure(&[]);
+    let inverted = [
+        "T-- -> T  tests=4",
+        "FF- -> T  tests=2",
+        "FTF -> T  tests=1",
+        "FTT -> F  tests=1",
+    ];
+    for (selector, expected) in [
+        ("src/paths.js:2", inverted),
+        ("src/paths.js:6", inverted),
+        (
+            "src/paths.js:9",
+            [
+                "T-- -> T  tests=4",
+                "FF- -> F  tests=2",
+                "FTF -> F  tests=1",
+                "FTT -> T  tests=1",
+            ],
+        ),
+        (
+            "src/paths.js:12",
+            [
+                "F-- -> F  tests=4",
+                "TT- -> T  tests=2",
+                "TFT -> T  tests=1",
+                "TFF -> F  tests=1",
+            ],
+        ),
+    ] {
+        let detail = project
+            .supercov(&["runs", "latest", "decision", selector])
+            .succeeds();
+        contains_all(&detail, &expected);
+        assert_eq!(detail.matches("  tests=").count(), 4, "{detail}");
+    }
+}
+
+#[test]
 fn bun_native_callback_arity_is_preserved_inside_describe() {
     if !bun_is_available() {
         return;

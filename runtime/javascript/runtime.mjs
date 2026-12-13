@@ -417,7 +417,11 @@ function activateProbeV2Key(key, force = false) {
         if (file === void 0)
           continue;
         file.hitEpochs.fill(0);
+        if (file.pathEpochs)
+          file.pathEpochs.fill(0);
         for (const vectors of file.decisionEpochs) {
+          if (vectors === file.pathEpochs)
+            continue;
           if (vectors.size === void 0)
             vectors.fill(0);
           else
@@ -2679,6 +2683,34 @@ function probeDecisionName(file, place) {
 function registerProbeV2(definition) {
   var _a8, _b;
   const pointCount = definition.points;
+  const paths = definition.decisionPaths;
+  const pathCount = definition.pathCount;
+  const pathEpochs = paths && new Uint32Array(pathCount);
+  const owners = paths && new Uint32Array(pathCount);
+  const vectors = paths && new Float64Array(pathCount);
+  const decisionEpochs = definition.decisionWidths.map((width) => paths ? null : width <= 6 ? new Uint32Array(2 * 3 ** width) : new Map());
+  if (paths) {
+    // Slot zero means this expression did not run. Slot one is reserved
+    // because a pending true outcome can have a final adjustment of one.
+    let slot = 2;
+    for (const entry of paths) {
+      if (typeof entry === "number") {
+        owners[slot] = owners[slot + 1] = entry;
+        vectors[slot++] = 2;
+        vectors[slot++] = 5;
+      } else {
+        for (let i = 1; i < entry.length; i++) {
+          owners[slot] = entry[0];
+          vectors[slot++] = entry[i];
+        }
+      }
+    }
+    for (let i = 2; i < slot; i++)
+      decisionEpochs[owners[i]] = pathEpochs;
+    for (let i = 0; i < decisionEpochs.length; i++)
+      if (!decisionEpochs[i])
+        decisionEpochs[i] = new Map();
+  }
   const file = {
     key: definition.key,
     pointCount,
@@ -2694,7 +2726,8 @@ function registerProbeV2(definition) {
     // apart by `size`, which only the Map has: `instanceof Uint32Array` read
     // the global on every evaluation, and under Vitest's jsdom environment
     // each read is a getter call, most of a canvas app's measured unit time.
-    decisionEpochs: definition.decisionWidths.map((width) => width <= 6 ? new Uint32Array(2 * 3 ** width) : /* @__PURE__ */ new Map()),
+    decisionEpochs,
+    pathEpochs,
     pendingDefaults: new Uint32Array(definition.defaultCount || 0),
     // A selection's outcomes -- short falsy, short truthy, right falsy, right
     // truthy -- are four consecutive points per site from the first index.
@@ -2732,7 +2765,14 @@ function registerProbeV2(definition) {
   // its vector and the outcome, which a false one leaves out (`end(3, 1)`,
   // `end(3, 2, 1)`). It records what mcdcEndV2(file, ...) does, and makes the
   // same check first, so the call stays as small as the probe.
-  const decisionEpochs = file.decisionEpochs;
+  if (paths) {
+    file.path = (slot) => {
+      if (pathEpochs[slot] !== clock.e && slot !== 0) {
+        const vector = vectors[slot];
+        recordMcdcEndV2Apart(file, owners[slot], Math.floor(vector / 2), vector % 2, slot);
+      }
+    };
+  }
   file.end = (decisionIndex, encoded, outcome) => {
     if (encoded === 0)
       return;
@@ -2850,7 +2890,7 @@ function mcdcEndV2(file, decisionIndex, encoded, value) {
 }
 // Keep the recorder out of the hot probe's inlining budget, as for hits.
 var recordMcdcEndV2Apart = typeof Proxy === "function" ? new Proxy(recordMcdcEndV2, {}) : recordMcdcEndV2;
-function recordMcdcEndV2(file, decisionIndex, encoded, value) {
+function recordMcdcEndV2(file, decisionIndex, encoded, value, slot) {
   const id = probeDecisionName(file, decisionIndex);
   if (!id || !Number.isSafeInteger(encoded) || encoded < 0)
     return value;
@@ -2870,9 +2910,10 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
     if (!seen)
       return value;
     if (seen.size === void 0) {
-      if (seen[vectorIndex] === epoch)
+      const place = slot === void 0 ? vectorIndex : slot;
+      if (seen[place] === epoch)
         return value;
-      seen[vectorIndex] = epoch;
+      seen[place] = epoch;
     } else {
       if (builtinMapGet.call(seen, vectorIndex) === epoch)
         return value;
