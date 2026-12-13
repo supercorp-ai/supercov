@@ -688,6 +688,7 @@ fn target_cfg(
         .command(execution_root)
         .args(["--print", "cfg", "--target"])
         .arg(&target_argument)
+        // fault-site: rust-cargo-configuration.target-cfg
         .launch_output()
         .map_err(|error| io_error(&compiler.rustc.resolve(execution_root), error))?;
     if !output.status.success() {

@@ -3318,6 +3318,34 @@ fn rust_recorder_setup_errors_fail_the_build_before_a_test_runs() {
     }
 }
 
+/// Without a target cfg the recorder stays in the source, so no additional
+/// compiler command or library search path is needed.
+#[test]
+fn rust_recorder_stays_embedded_when_the_target_query_fails() {
+    let project = Project::empty("rust-recorder-no-cfg");
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    let result = project.supercov_with(
+        &["--", "cargo", "test", "--lib"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "spawn#rust-cargo-configuration.target-cfg",
+        )],
+    );
+    result.succeeds();
+    let log = result.stderr();
+    assert!(
+        fired_at(&log, "rust-cargo-configuration.target-cfg"),
+        "{log}"
+    );
+    assert!(log.contains("Rust coverage: 1 test(s)"), "{log}");
+    let workspace = project
+        .root
+        .join(".supercov/workspaces/workspace")
+        .join(project.root.file_name().unwrap());
+    assert!(!workspace.join(".supercov/recorder").exists());
+}
+
 /// A test can invoke Cargo again on the measured crate without inheriting
 /// the outer build's flags. Its program still writes into that test's region.
 #[test]
