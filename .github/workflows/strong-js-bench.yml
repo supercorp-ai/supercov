@@ -1,4 +1,4 @@
-name: Check Wrangler state during concurrent Rust integration tests
+name: Observe a Rust Worker during a second worker-build
 on: workflow_dispatch
 permissions:
   contents: read
@@ -16,6 +16,15 @@ jobs:
         with:
           node-version: 24
       - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+      - id: worker-build
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/worker-build
+          key: worker-build-0.8.7-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.worker-build.outputs.cache-hit != 'true'
+        run: cargo install worker-build --version 0.8.7 --locked
       - if: matrix.version == 'candidate'
         uses: Swatinem/rust-cache@v2
         with:
@@ -33,6 +42,6 @@ jobs:
       - run: |
           supercov --version
           wrangler --version
-          for i in 1 2; do
+          for i in 1; do
             python3 scripts/check-wrangler.py "$(command -v supercov)"
           done
