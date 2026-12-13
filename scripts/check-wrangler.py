@@ -55,13 +55,13 @@ def run(binary):
     Path('wrangler.toml').write_text('name = "test-watches"\nmain = "build/index.js"\n[build]\ncommand = "worker-build --release"\n')
     Path('source.js').write_text('''
 let state = 'empty';
-export default { async fetch(r, env, ctx) {
+export default class extends worker { async fetch(r) {
   if (new URL(r.url).pathname === '/wait') {
     state = 'active';
     await new Promise(resolve => setTimeout(resolve,15000));
     return new Response(null,{status:204});
   }
-  if (state === 'empty') return worker.fetch(r,env,ctx);
+  if (state === 'empty') return super.fetch(r);
   return new Response(state);
 }};
 ''')
@@ -88,7 +88,7 @@ fn serve() {
 }
 #[test]
 fn concurrent() {
-    for _ in 0..6000 {
+    for _ in 0..1500 {
         if Path::new("active").exists() { publish(); return; }
         thread::sleep(Duration::from_millis(100));
     }
