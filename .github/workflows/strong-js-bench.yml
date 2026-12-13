@@ -76,6 +76,11 @@ jobs:
             node: 24
             rounds: 3
             answers: 1
+          - app: rallly
+            label: rallly
+            node: 24
+            rounds: 3
+            suites: unit
     # Rallly's tests reach Postgres and Mailpit where its .env.test says.
     steps:
       - uses: actions/checkout@v6

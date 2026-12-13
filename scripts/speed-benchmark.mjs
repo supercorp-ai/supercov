@@ -454,6 +454,21 @@ async function suiteRun(round, variant, suite, binary) {
       const runtime = variant === 'supervisor' ? '' : "globalThis.__SUPERCOV_DIRECT_RUNTIME__=await import('./runtime.mjs');";
       writeFileSync(file('register'), maps + startup + runtime);
     }
+    if(variant==='maps') writeFileSync(file('register'), "import Module from 'node:module';Module.setSourceMapsSupport(true,{nodeModules:false,generatedCode:true});");
+    if(variant==='noWalk') {
+      const fileName=file('launchSupervisor');
+      const code=readFileSync(fileName,'utf8');
+      assert.ok(code.includes('inspectExports(exports);'));
+      writeFileSync(fileName,code.replace('inspectExports(exports);',''));
+    }
+    if(variant==='noLoader') {
+      const fileName=file('register');
+      const code=readFileSync(fileName,'utf8');
+      const start=code.indexOf('if (typeof Module.registerHooks ===');
+      const end=code.indexOf('if (process.env.SUPERCOV_DEBUG',start);
+      assert.ok(start>0 && end>start);
+      writeFileSync(fileName,code.slice(0,start)+code.slice(end));
+    }
     if (['config','limits','hooks','adapter'].includes(variant)) {
       if (variant !== 'adapter') {
         writeFileSync(file('vitest'), variant === 'hooks' ?
@@ -571,8 +586,8 @@ for (let round = 1; round <= rounds; round += 1) {
   const shift = (round - 1 + Number(process.env.SPEED_ORDER_OFFSET ?? 0)) % variants.length;
   let order = variants.map((_, index) => variants[(index + shift) % variants.length]);
   if (round % 2 === 0) order = order.reverse();
-  const stages=['plain','new','runtime','supervisor','both','preload','config','limits','hooks','adapter'];
-  const names = round===1 ? stages : round===2 ? stages.reverse() : ['limits','plain','both','hooks','preload','new','supervisor','adapter','runtime','config'];
+  const stages=['plain','new','runtime','supervisor','both','preload','noWalk','noLoader','maps'];
+  const names = round===1 ? stages : round===2 ? stages.reverse() : ['noWalk','plain','both','maps','preload','new','supervisor','noLoader','runtime'];
   order = names.map(name => name==='new' ? binaries[0] : {name});
   for (const { name, path } of order) {
     rmSync(join(project, '.supercov'), { recursive: true, force: true });
