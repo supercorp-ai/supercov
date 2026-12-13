@@ -24,7 +24,7 @@ use std::{
     time::Instant,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use supercov_contracts::{
     AttributionPrecision, ExecutionModel, FrontendAttribution, FrontendLimitation,
     FrontendLimitationScope, FrontendRunDeclaration, FrontendRunnerDeclaration,
@@ -71,6 +71,126 @@ pub(crate) fn archived_results(
         .collect()
 }
 
+// The same event runs the reader already accepts for Vitest. Rust uses a
+// sequence number as the timestamp. A later assertion can witness earlier
+// work on another thread, so keep its signed delta and exact position.
+#[derive(Serialize)]
+struct Witnesses<'a> {
+    phases: Vec<&'a str>,
+    data: Vec<i64>,
+    decisions: Vec<(&'a str, Vec<u64>)>,
+    logicals: [(); 0],
+}
+
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum ArchivedSnapshot<'a> {
+    Original(&'a RuntimeSnapshot),
+    Runs {
+        hits: &'a [String],
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        comparisons: &'a [crate::coverage_report::ComparisonSnapshot],
+        event_runs: Witnesses<'a>,
+    },
+}
+
+fn archive_snapshot(snapshot: &RuntimeSnapshot) -> ArchivedSnapshot<'_> {
+    if snapshot.events.is_empty() || snapshot.phase_id.is_some() || !snapshot.logicals.is_empty() {
+        return ArchivedSnapshot::Original(snapshot);
+    }
+    let mut witnesses = Witnesses {
+        phases: Vec::new(),
+        data: Vec::with_capacity(snapshot.events.len() * 4),
+        decisions: Vec::with_capacity(snapshot.decisions.len()),
+        logicals: [],
+    };
+    let hits = snapshot
+        .hits
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index as i64))
+        .collect::<FastMap<_, _>>();
+    let mut references = FastMap::default();
+    let mut reference = -1;
+    for decision in &snapshot.decisions {
+        let mut keys = Vec::with_capacity(decision.vectors.len());
+        for v in &decision.vectors {
+            if v.values.len() > 30 {
+                return ArchivedSnapshot::Original(snapshot);
+            }
+            let digits = v.values.iter().rev().fold(1_u64, |acc, value| {
+                3 * acc
+                    + match value {
+                        None => 0,
+                        Some(false) => 1,
+                        Some(true) => 2,
+                    }
+            });
+            keys.push(2 * digits + u64::from(v.outcome));
+            references.insert((decision.id.as_str(), v), reference);
+            reference -= 1;
+        }
+        witnesses.decisions.push((&decision.id, keys));
+    }
+    let mut previous = 0;
+    for event in &snapshot.events {
+        let index = match (event.event_type.as_str(), &event.vector) {
+            ("decision", Some(v)) => references.get(&(event.id.as_str(), v)),
+            ("hit", None) => hits.get(event.id.as_str()),
+            _ => None,
+        };
+        let (Some(index), Some(phase), "server") =
+            (index, event.phase_id.as_deref(), event.environment.as_str())
+        else {
+            return ArchivedSnapshot::Original(snapshot);
+        };
+        if witnesses.phases.last() != Some(&phase) {
+            witnesses.phases.push(phase);
+        }
+        witnesses.data.extend([
+            event.timestamp_ms - previous,
+            witnesses.phases.len() as i64 - 1,
+            1,
+            *index,
+        ]);
+        previous = event.timestamp_ms;
+    }
+    ArchivedSnapshot::Runs {
+        hits: &snapshot.hits,
+        comparisons: &snapshot.comparisons,
+        event_runs: witnesses,
+    }
+}
+
+fn encode_result(raw: &RawTestResult) -> Vec<u8> {
+    let record = crate::coverage_report::TestResultRecord {
+        runtime: raw.runtime.iter().map(archive_snapshot).collect(),
+        test_id: raw.test_id.clone(),
+        scope: raw.scope.clone(),
+        test: raw.test.clone(),
+        test_file: raw.test_file.clone(),
+        title: raw.title.clone(),
+        retry: raw.retry,
+        status: raw.status.clone(),
+        expected_status: raw.expected_status.clone(),
+        flaky: raw.flaky,
+        provenance: raw.provenance.clone(),
+        role: raw.role.clone(),
+        attribution: raw.attribution.clone(),
+        phases: raw.phases.clone(),
+        browser: raw.browser.clone(),
+        server: raw.server.clone(),
+        span: raw.span,
+        duration_ms: raw.duration_ms,
+    };
+    let bytes = serde_json::to_vec(&record).expect("plain data serializes");
+    if std::env::var_os("SUPERCOV_VERIFY_WITNESSES").is_some() {
+        let decoded = serde_json::from_slice::<RawTestResult>(&bytes).expect("read archived test");
+        assert_eq!(&decoded, raw);
+    }
+    bytes
+}
+
 impl RustFrontendRun {
     pub fn archive_entries(&self) -> Vec<EvidenceArchiveEntry> {
         let model = PersistedCoverageModel::from_declaration(
@@ -95,9 +215,7 @@ impl RustFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        let records = crate::threads::parallel_map(&self.request.raw_results, |result| {
-            serde_json::to_vec(result).expect("plain data serializes")
-        });
+        let records = crate::threads::parallel_map(&self.request.raw_results, encode_result);
         entries.extend(records.into_iter().enumerate().map(|(index, contents)| {
             EvidenceArchiveEntry {
                 path: result_path(index),
@@ -4949,6 +5067,31 @@ mod tests {
             ]
         );
 
+        let ordered = snapshot_regions(
+            &index,
+            [vec![
+                entry(1, O::Hit { id: "p".into() }),
+                entry(
+                    2,
+                    O::Decision {
+                        id: "d".into(),
+                        values: vec![None, Some(false)],
+                        outcome: false,
+                    },
+                ),
+                entry(2, O::Assertion { id: "p".into() }),
+                entry(1, O::Assertion { id: "p".into() }),
+            ]],
+            "ordered",
+        )
+        .unwrap()
+        .snapshot;
+        for snapshot in [&repeated.snapshot, &ordered] {
+            let bytes = serde_json::to_vec(&super::archive_snapshot(snapshot)).unwrap();
+            let decoded = serde_json::from_slice::<super::RuntimeSnapshot>(&bytes).unwrap();
+            assert_eq!(&decoded, snapshot);
+        }
+
         // The second test uses the same lookup tables and thread number,
         // but cannot witness the first test's pending decision.
         let second = snapshot_regions(
@@ -5551,6 +5694,12 @@ mod tests {
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
         let archive = root.join("evidence.raw.gz");
         let entries = crate::evidence_archive::canonicalize_entries(run.archive_entries()).unwrap();
+        for (index, raw) in run.request.raw_results.iter().enumerate() {
+            let path = super::result_path(index);
+            let record = entries.iter().find(|e| e.path == path).unwrap();
+            let decoded = serde_json::from_slice::<super::RawTestResult>(&record.contents).unwrap();
+            assert_eq!(&decoded, raw);
+        }
         write_archive(entries.clone(), &archive).unwrap();
         let request = ArchiveReportRequest {
             archive_path: archive,
