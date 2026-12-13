@@ -86,6 +86,8 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "v8Coverage.cjs",
     "v8CoverageHook.cjs",
     "vitest.mjs",
+    "vitestWorker.mjs",
+    "registerFull.mjs",
     "vitestBrowser.mjs",
     "vitestReporter.mjs",
     "vitestStrong.mjs",
@@ -2579,7 +2581,7 @@ mod tests {
             ("fs.read@2", "frontend-evidence/statement-exclusions.json:"),
             ("fs.read@3", "instrumentation-complete:"),
             ("fs.read@5", ".authored/src/example.mjs:"),
-            ("fs.read@40", "node_modules/strongJestHost.mjs:"),
+            ("fs.read@41", "node_modules/strongJestHost.mjs:"),
             // Read back to adapt: Playwright's runtime, the loader, a source.
             ("fs.read_to_string@1", "node_modules/playwright.mjs:"),
             ("fs.read_to_string@2", "node_modules/resolve-loader.mjs:"),

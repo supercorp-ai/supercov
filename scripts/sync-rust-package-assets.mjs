@@ -88,6 +88,8 @@ const mappings = [
     "v8Coverage.cjs",
     "v8CoverageHook.cjs",
     "vitest.mjs",
+    "vitestWorker.mjs",
+    "registerFull.mjs",
     "vitestBrowser.mjs",
     "jest.cjs",
     "jest.config.mjs",
