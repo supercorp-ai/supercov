@@ -1,0 +1,1 @@
+- Changing worker names no longer reorders the decision vectors and MC/DC witnesses shown for separate Node test files.
