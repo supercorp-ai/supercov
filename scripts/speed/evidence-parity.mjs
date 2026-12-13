@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 
 const projects = {
@@ -64,7 +64,7 @@ const directory = join(output, 'project');
 
 // Every file of the run's workspace that Supercov instrumented, by its path
 // in the project, with the hash of its bytes.
-function copies(workspaces) {
+function copies(workspace) {
   const found = {};
   const walk = (path) => {
     for (const entry of readdirSync(path, { withFileTypes: true })) {
@@ -72,11 +72,11 @@ function copies(workspaces) {
       if (entry.isDirectory() && entry.name !== '.supercov' && entry.name !== 'node_modules') walk(child);
       else if (entry.isFile()) {
         const bytes = readFileSync(child);
-        if (bytes.includes('__supercov')) found[relative(workspaces, child)] = createHash('sha256').update(bytes).digest('hex');
+        if (bytes.includes('__supercov')) found[relative(workspace, child)] = createHash('sha256').update(bytes).digest('hex');
       }
     }
   };
-  walk(workspaces);
+  walk(workspace);
   return found;
 }
 
@@ -102,8 +102,10 @@ for (const round of [1, 2]) {
     const file = join(output, `answers-${key}.json`);
     const answered = spawnSync('node', [answers, path, directory, run, file], { encoding: 'utf8', maxBuffer: 1 << 30 });
     assert.equal(answered.status, 0, `answers for ${key}: ${answered.stderr.slice(-2000)}`);
-    const workspaces = join(directory, '.supercov', 'workspaces');
-    runs[key] = { answers: views(file), copies: existsSync(workspaces) ? copies(workspaces) : {} };
+    // A fresh project runs in the first copy. Its siblings include Node
+    // bytecode, which can contain the same marker as instrumented source.
+    const workspace = join(directory, '.supercov', 'workspaces', 'workspace');
+    runs[key] = { answers: views(file), copies: copies(workspace) };
   }
 }
 rmSync(directory, { recursive: true, force: true });
