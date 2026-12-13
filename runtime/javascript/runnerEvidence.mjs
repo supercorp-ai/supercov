@@ -162,7 +162,14 @@ export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOv
     if (snapshot) {
         atomicWriteFileSync(resolve(process.cwd(), evidenceDirectory, `attempt-${scope.attemptId}`, "mcdc.json"), JSON.stringify(payload));
     } else {
-        appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), identity.runner.replace(/[^A-Za-z0-9_-]/g, "_"), payload);
+        // A node:test worker owns a test file. Journals are read in path
+        // order, and the first vectors read decide which witnesses a query
+        // shows. Order files independently of the workers' names, keeping
+        // the writer token and the observations in each file intact.
+        const prefix = identity.runner === "node:test" && testFile
+            ? "node_test-" + createHash("sha256").update(testFile).digest("hex").slice(0, 24)
+            : identity.runner.replace(/[^A-Za-z0-9_-]/g, "_");
+        appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), prefix, payload);
     }
 }
 

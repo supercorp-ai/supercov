@@ -8029,6 +8029,56 @@ fn a_second_run_restores_the_browser_runtime_the_bundled_modules_import() {
     assert!(file.contains("Lines not executed              0"), "{file}");
 }
 
+/// Which process writes its journal first must not decide which vector
+/// appears on page one or which tests witness the condition.
+#[test]
+fn node_test_decision_pages_are_independent_of_worker_names() {
+    let project = Project::empty("node-worker-order");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/value.js",
+        "export function sign(n) {\n  if (n > 0) return 1;\n  return 0;\n}\n",
+    );
+    for n in [0, 1] {
+        project.write(
+            &format!("test/{n}.test.js"),
+            &format!(
+                r#"import {{ test }} from 'node:test';
+import assert from 'node:assert/strict';
+import {{ sign }} from '../src/value.js';
+process.env.SUPERCOV_EXECUTION_LOG_SHARD = process.env.REVERSE === 'yes' ? '{n}' : '{other}';
+test('sign of {n}', () => assert.equal(sign({n}), {n}));
+"#,
+                other = 1 - n
+            ),
+        );
+    }
+    project.git(&["init", "-q"]);
+    let page = |reverse| {
+        project
+            .supercov_with(&["--", "node", "--test"], &[("REVERSE", reverse)])
+            .succeeds();
+        let reply = project
+            .supercov(&[
+                "runs",
+                "latest",
+                "decision",
+                "src/value.js:2",
+                "--limit",
+                "1",
+                "--json",
+            ])
+            .json();
+        let detail = &reply["data"]["decisions"][0];
+        let vectors = &detail["vectors"];
+        let tests = &detail["conditions"][0]["witnessTests"];
+        assert_eq!(vectors.as_array().map(Vec::len), Some(1), "{reply}");
+        assert_eq!(tests.as_array().map(Vec::len), Some(2), "{reply}");
+        (vectors.clone(), tests.clone())
+    };
+    assert_eq!(page("no"), page("yes"));
+}
+
 /// A hit before an assertion belongs only to its test even if the clock
 /// gives it the exact timestamp of a later assertion. A hit inside the
 /// assertion still has its recorded phase.
