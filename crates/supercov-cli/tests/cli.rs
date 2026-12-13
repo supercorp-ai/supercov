@@ -13583,6 +13583,96 @@ fn second() { claim(); }
 
 #[cfg(unix)]
 #[test]
+fn rust_parallel_tests_share_worker_build_locks_across_integration_tests() {
+    let scratch = Project::empty("worker-temp");
+    let project = Project::empty("worker-lock");
+    small_crate(&project);
+    project.edit(
+        "Cargo.toml",
+        "[workspace]",
+        "[workspace]\nmembers = [\"edge\"]",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub fn build_once() {
+    let ready = std::env::temp_dir().join(std::env::var("SUPERCOV_RUN_ID").unwrap());
+    let lock = std::fs::File::create(ready.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    if !ready.exists() {
+        let output = std::path::PathBuf::from(std::env::var_os("BUILD_DIR").unwrap());
+        std::fs::File::create_new(output.join("bundle")).expect("rebuilt a watched bundle");
+        std::fs::write(ready, "").unwrap();
+    }
+}
+
+#[test]
+fn ordinary() {
+    std::fs::create_dir(std::env::temp_dir().join("case-0")).unwrap();
+}
+
+#[test]
+fn another() { ordinary(); }
+"#,
+    );
+    project.write(
+        "edge/Cargo.toml",
+        "[package]\nname = \"edge\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nw = { path = \"..\" }\n",
+    );
+    project.write("edge/src/lib.rs", "pub fn edge() {}\n");
+    project.write(
+        "edge/wrangler.toml",
+        "name = \"edge\"\nmain = \"build/index.js\"\n[build]\ncommand = \"worker-build --release\"\n",
+    );
+    project.write_script("bin/wrangler", "#!/bin/sh\necho wrangler\n");
+    project.write(
+        "edge/tests/launch.rs",
+        "#[test] fn first() { w::build_once(); }\n",
+    );
+    project.write(
+        "tests/launch.rs",
+        "#[test] fn second() { w::build_once(); }\n",
+    );
+    project.git(&["init", "-q"]);
+    let path = format!(
+        "{}:{}",
+        project.root.join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    project
+        .supercov_with(
+            &[
+                "--",
+                "cargo",
+                "test",
+                "--workspace",
+                "--tests",
+                "--",
+                "--test-threads=2",
+            ],
+            &[
+                ("PATH", &path),
+                ("TMPDIR", scratch.root.to_str().unwrap()),
+                ("BUILD_DIR", scratch.root.to_str().unwrap()),
+            ],
+        )
+        .succeeds();
+    let line = |site: &str| {
+        project
+            .supercov(&["runs", "latest", "line", site])
+            .succeeds()
+    };
+    let locked = line("src/lib.rs:4");
+    assert!(
+        locked.contains("first") && locked.contains("second"),
+        "{locked}"
+    );
+    let built = line("src/lib.rs:7");
+    assert_ne!(built.contains("first"), built.contains("second"), "{built}");
+    assert!(!scratch.root.join("case-0").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn rust_parallel_tests_stop_when_the_temporary_parent_disappears() {
     let scratch = Project::empty("rust-temp-unavailable");
     let parent = scratch.root.join("parent");
