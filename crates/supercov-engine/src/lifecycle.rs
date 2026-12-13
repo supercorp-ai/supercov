@@ -1010,11 +1010,22 @@ pub(crate) fn archive_and_analyze(
     let entries = crate::evidence_archive::canonicalize_entries(entries)
         .map_err(|error| error.to_string())?;
     let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
+    let start = std::time::Instant::now();
+    let timing = std::env::var_os("SUPERCOV_DIAGNOSTIC_QUERY").is_some();
     let (raw, report) = std::thread::scope(|scope| {
         let analysis = scope.spawn(|| {
-            crate::coverage_report::analyze_coverage_entries(request, &entries, Some(parsed)).ok()
+            let result =
+                crate::coverage_report::analyze_coverage_entries(request, &entries, Some(parsed))
+                    .ok();
+            if timing {
+                eprintln!("diagnostic analysis {} us", start.elapsed().as_micros());
+            }
+            result
         });
         let raw = crate::evidence_archive::write_canonical_archive(&entries, &request.archive_path);
+        if timing {
+            eprintln!("diagnostic archive {} us", start.elapsed().as_micros());
+        }
         (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
     });
     std::thread::spawn(move || drop(entries));
@@ -1079,9 +1090,11 @@ pub(crate) fn publish_run_with_fault(
     // publishing a large run, and only its header needs that digest.
     let report = archived.report.map(std::sync::Arc::new);
     let parts = archived.parts;
+    let measurement = std::time::Instant::now();
+    let timing = std::env::var_os("SUPERCOV_DIAGNOSTIC_QUERY").is_some();
     let early_sections = report
         .as_ref()
-        .filter(|_| metadata.merged != Some(true))
+        .filter(|_| !timing && metadata.merged != Some(true))
         .map(|report| {
             let report = std::sync::Arc::clone(report);
             std::thread::spawn(move || crate::coverage_index::coverage_index_sections(&report))
@@ -1183,6 +1196,12 @@ pub(crate) fn publish_run_with_fault(
     // assessment input each read the analysis and write their own file, so
     // they are written side by side: one after another, the spans and the
     // assessment input waited on the index, the last step of a large run.
+    if timing {
+        eprintln!(
+            "diagnostic pre-publication {} us",
+            measurement.elapsed().as_micros()
+        );
+    }
     let prepared = std::thread::scope(|scope| {
         let index = analysed.as_deref().map(|report| {
             let derived = &derived;
@@ -1191,6 +1210,9 @@ pub(crate) fn publish_run_with_fault(
             // report analyses the evidence when a file is missing.
             [
                 scope.spawn(move || {
+                    if timing {
+                        return;
+                    }
                     let sections = early_sections.map_or_else(
                         || crate::coverage_index::coverage_index_sections(report),
                         |early| early.join().unwrap_or_else(crate::threads::rethrow),
@@ -1244,11 +1266,23 @@ pub(crate) fn publish_run_with_fault(
             analysed.as_deref(),
             archived_inputs,
         );
+        if timing {
+            eprintln!(
+                "diagnostic executions {} us",
+                measurement.elapsed().as_micros()
+            );
+        }
         for written in index.into_iter().flatten() {
             written.join().unwrap_or_else(crate::threads::rethrow);
         }
         prepared
     });
+    if timing {
+        eprintln!(
+            "diagnostic derived {} us",
+            measurement.elapsed().as_micros()
+        );
+    }
     // Everything publication derives from the analysis is written. It is
     // gigabytes of small allocations on a large run, and freeing them is
     // nobody's wait.
