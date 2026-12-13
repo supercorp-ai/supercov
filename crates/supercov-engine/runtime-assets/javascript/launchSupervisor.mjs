@@ -37,6 +37,9 @@ const exportedValues = new WeakSet();
 const capabilityProxies = new WeakMap();
 const importedCapabilityProxies = new WeakMap();
 const importedMemberProxies = new WeakMap();
+// Set as the preload installs each observer. Every CommonJS request goes
+// through one function, including cache hits in a dependency.
+const commonLoad = { before: undefined, after: undefined, jest: undefined, adopt: undefined };
 let installed = false;
 let remoteLaunchSequence = 0;
 
@@ -859,20 +862,31 @@ function patchChildProcesses() {
 }
 export function installLaunchSupervisor() {
     if (installed)
-        return;
+        return commonLoad;
     installed = true;
     patchChildProcesses();
     const moduleLoader = Module;
     const originalLoad = moduleLoader._load;
     moduleLoader._load = function supercovCapabilityLoad(request, parent, isMain) {
-        const exports = originalLoad.call(this, request, parent, isMain);
-        // A user's test command may itself be implemented by an installed
-        // package. That package can import a VM/container/process SDK without
-        // any project-owned module ever crossing the SDK boundary. Inspect all
-        // newly loaded export graphs (deduplicated by `exportedValues`) so
-        // capability discovery remains provider- and runner-neutral.
-        inspectExports(exports);
-        return exports;
+        commonLoad.before?.();
+        try {
+            const text = typeof request === "string";
+            if (commonLoad.jest && text && request.includes("jest") && commonLoad.jest.test(request)) {
+                commonLoad.jest = undefined;
+                process.__SUPERCOV_FAILURE_OUTPUT__("jest");
+            }
+            const exports = originalLoad.call(this, request, parent, isMain);
+            // Installed packages can load a VM, container or process SDK
+            // without any project module crossing the SDK boundary.
+            inspectExports(exports);
+            if (text && request.includes("source-map-support"))
+                commonLoad.adopt?.();
+            return exports;
+        }
+        finally {
+            // A failed require must restore import resolution too.
+            commonLoad.after?.();
+        }
     };
     record({
         event: "process",
@@ -880,4 +894,5 @@ export function installLaunchSupervisor() {
         command: commandSummary(process.argv),
         entrypoint: process.argv[1],
     });
+    return commonLoad;
 }

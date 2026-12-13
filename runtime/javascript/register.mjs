@@ -35,7 +35,7 @@ if (process.execArgv.includes("--check") || process.execArgv.includes("-c")) {
     else
         process.setSourceMapsEnabled?.(false);
 }
-installLaunchSupervisor();
+const commonLoad = installLaunchSupervisor();
 // Playwright's compile cache, written whole (atomic.mjs says why).
 writePlaywrightCacheWhole();
 // Instrumented sources import the browser-safe capability seam; bind the
@@ -789,15 +789,7 @@ process.__SUPERCOV_FAILURE_OUTPUT__ ??= function supercovFailureOutput(runner) {
     };
     if (globalThis[Symbol.for("source-map-support/sharedData")])
         adopt();
-    const load = Module._load;
-    // Every require comes through here: the three arguments Node's own takes,
-    // passed on as they came, with no list made of them.
-    Module._load = function supercovSourceMapSupportLoad(request, parent, isMain) {
-        const loaded = load.call(this, request, parent, isMain);
-        if (typeof request === "string" && request.includes("source-map-support"))
-            adopt();
-        return loaded;
-    };
+    commonLoad.adopt = adopt;
 }
 // Jest itself prints from here on. Any other process is Jest's from the
 // moment it loads Jest: a worker of its, or a tool that runs Jest in its own
@@ -811,16 +803,7 @@ if (isJestEntrypoint)
 else if (process.env.TAP_CHILD_ID || /\/node_modules\/(?:\.bin\/tap$|tap\/|@tapjs\/run\/)/.test(entrypoint))
     process.__SUPERCOV_FAILURE_OUTPUT__("tap");
 else {
-    const jest = /(?:^|[\\/])(?:jest|jest-cli|@jest[\\/]core|jest-runner)(?:[\\/]|$)/;
-    const load = Module._load;
-    let loaded = false;
-    Module._load = function supercovJestLoad(request, parent, isMain) {
-        if (!loaded && typeof request === "string" && request.includes("jest") && jest.test(request)) {
-            loaded = true;
-            process.__SUPERCOV_FAILURE_OUTPUT__("jest");
-        }
-        return load.call(this, request, parent, isMain);
-    };
+    commonLoad.jest = /(?:^|[\\/])(?:jest|jest-cli|@jest[\\/]core|jest-runner)(?:[\\/]|$)/;
 }
 // Next.js looks for lockfiles from its directory upwards, takes the outermost
 // as its workspace root, and warns when it finds more than one. The copy
@@ -1331,19 +1314,13 @@ if (typeof Module.registerHooks === "function") {
         resolveOffDuringRequire = false;
         return Reflect.apply(registerHooks, this, args);
     };
-    const loadRequired = Module._load;
-    Module._load = function supercovPlainResolve(request, parent, isMain) {
+    commonLoad.before = () => {
         if (resolveRegistered && resolveOffDuringRequire) {
             resolveHooks.deregister();
             resolveRegistered = false;
         }
-        try {
-            return loadRequired.call(this, request, parent, isMain);
-        }
-        finally {
-            resolveBack();
-        }
     };
+    commonLoad.after = resolveBack;
     const compileRequired = Module.prototype._compile;
     Module.prototype._compile = function _compile(...args) {
         resolveBack();
