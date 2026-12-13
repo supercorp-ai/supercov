@@ -738,6 +738,103 @@ fn package_batches(
     (expected == actual).then_some(plans)
 }
 
+// Diagnostic for the pinned Rust compiler and its default Linux linker.
+// A package's crate attributes add a constant line offset to every case.
+// Each case can add one extern declaration and one wrapper. Therefore two
+// openings at least three lines apart keep their order in compiler metadata.
+fn example_start(name: &str) -> Option<(&str, i64)> {
+    let (path, rest) = name.split_once(" - ")?;
+    let (_, line) = rest.rsplit_once("(line ")?;
+    Some((path, line.strip_suffix(')')?.parse().ok()?))
+}
+
+fn spaced_examples(names: &[String]) -> bool {
+    let mut keys = names
+        .iter()
+        .map(|name| example_start(name))
+        .collect::<Option<Vec<_>>>();
+    let Some(keys) = keys.as_mut() else {
+        return false;
+    };
+    keys.sort_unstable();
+    keys.windows(2)
+        .all(|pair| pair[0].0 != pair[1].0 || pair[1].1.saturating_sub(pair[0].1) >= 3)
+}
+
+fn linked_examples(
+    text: &str,
+    records: BTreeMap<String, PathBuf>,
+) -> Option<BTreeMap<String, PathBuf>> {
+    let mut cases = Vec::new();
+    for line in text.lines() {
+        let Some((name, result)) = line
+            .strip_prefix("test ")
+            .and_then(|s| s.rsplit_once(" ... "))
+        else {
+            continue;
+        };
+        if name.ends_with(" - compile")
+            || name.ends_with(" - compile fail")
+            || result.starts_with("ignored")
+        {
+            continue;
+        }
+        let name = without_test_mode(name);
+        cases.push((example_start(name)?, name));
+    }
+    let mut links = Vec::new();
+    for (metadata, path) in &records {
+        let (file, line) = metadata.trim_end().rsplit_once('\t')?;
+        links.push(((file, line.parse::<i64>().ok()?), path));
+    }
+    if cases.len() != links.len() {
+        return None;
+    }
+    cases.sort_unstable();
+    links.sort_unstable();
+    let mut names = BTreeMap::new();
+    let mut low = i64::MAX;
+    let mut high = i64::MIN;
+    for (((file, line), name), ((source, at), evidence)) in cases.into_iter().zip(links) {
+        let diff = line.checked_sub(at)?;
+        if file != source || diff < 1 {
+            return None;
+        }
+        low = low.min(diff);
+        high = high.max(diff);
+        if high - low > 2 {
+            return None;
+        }
+        names.insert(name.to_owned(), evidence.clone());
+    }
+    Some(names)
+}
+
+fn diagnostic_linker(directory: &Path) -> Result<PathBuf, RustTestRunnerError> {
+    let path = directory.join("cc");
+    fs::write(
+        &path,
+        r#"#!/bin/sh
+set -eu
+prev=
+for arg; do
+    if [ "$prev" = -o ]; then
+        printf '%s\t%s\n' "$UNSTABLE_RUSTDOC_TEST_PATH" "$UNSTABLE_RUSTDOC_TEST_LINE" > "$arg.info"
+    fi
+    prev=$arg
+done
+exec cc "$@"
+"#,
+    )
+    .map_err(io_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+    }
+    Ok(path)
+}
+
 /// The doctest a pass printed `test NAME ... ` for and no result yet: the
 /// one running, when one runs at a time.
 fn started_doctest(text: &str) -> Option<String> {
@@ -1160,7 +1257,22 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
     let shared = (batching && selected_standalone.len() == all_names.len())
         .then(|| package_batches(&all_names, &harness.passthrough, parallelism))
         .flatten();
-    let (mut plans, singles) = if let Some(plans) = shared {
+    let linked = cfg!(target_os = "linux")
+        && batching
+        && parallelism > 1
+        && all_names.len() > 1
+        && all_names.len() == selected_standalone.len()
+        && spaced_examples(&all_names)
+        && !parsed
+            .crate_arguments
+            .iter()
+            .any(|arg| arg.contains("linker="));
+    let (mut plans, singles) = if linked {
+        (
+            vec![(all_names.clone(), harness.passthrough.clone())],
+            Vec::new(),
+        )
+    } else if let Some(plans) = shared {
         (plans, Vec::new())
     } else {
         let (batches, singles) = file_batches(&selected_standalone, &all_names, batching);
@@ -1199,6 +1311,12 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
     } else {
         plans.sort_by_key(|(names, _)| std::cmp::Reverse(names.len()));
     }
+    let linker = linked
+        .then(|| diagnostic_linker(&package_dir))
+        .transpose()?;
+    if linked {
+        eprintln!("[component] parallel {} {:?}", package, all_names.len());
+    }
     let outputs = Mutex::new(Vec::<(Vec<String>, Output)>::new());
     let next = AtomicUsize::new(0);
     let workers = parallelism.min(plans.len().max(1));
@@ -1211,7 +1329,12 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
                     let Some((names, arguments)) = plans.get(index) else {
                         break;
                     };
-                    let ran = if let [name] = names.as_slice() {
+                    let ran = if let Some(path) = &linker {
+                        command_for(arguments, "linked", &[])
+                            .arg(format!("-Clinker={}", path.display()))
+                            .launch_output()
+                            .map_err(|error| RustTestRunnerError::Launch(error.to_string()))
+                    } else if let [name] = names.as_slice() {
                         rustdoc(arguments, "named", &[(NAME_ENV, name)])
                     } else {
                         let path = package_dir.join(format!("batch-{index:08}.stdout"));
@@ -1242,6 +1365,14 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         {
             return fail_package(&package_dir, format!("doctest {name} ran more than once"));
         }
+    }
+    if linked {
+        let text = String::from_utf8_lossy(&outputs[0].1.stdout);
+        let Some(by_name) = linked_examples(&text, standalone_evidence) else {
+            relay(&outputs[0].1);
+            return fail_package(&package_dir, format!("link identity mismatch in {package}"));
+        };
+        standalone_evidence = by_name;
     }
     for (names, output) in &outputs {
         let text = String::from_utf8_lossy(&output.stdout);
@@ -1523,7 +1654,7 @@ fn doctest_runtool_inner(arguments: &[String]) -> Result<i32, RustTestRunnerErro
             relay(&output);
             Ok(output.status.code().unwrap_or(1))
         }
-        "named" | "batched" => {
+        "named" | "batched" | "linked" => {
             // Read the name before the binary runs, while the harness
             // is waiting for this invocation.
             let evidence = directory.join("evidence");
@@ -1533,11 +1664,15 @@ fn doctest_runtool_inner(arguments: &[String]) -> Result<i32, RustTestRunnerErro
                 .stdin(std::process::Stdio::null())
                 .envs(instrumented_stack_environment())
                 .envs(evidence_environment(probe_token(), &evidence)?);
-            if mode == "batched" {
+            if mode == "batched" || mode == "linked" {
                 // A batch never includes a merged harness. Rustdoc captures
                 // the binary's output and status itself. In particular its
                 // text is the test's own, even if it says "running 0 tests".
-                let name = batch_name()?;
+                let name = if mode == "linked" {
+                    fs::read_to_string(binary.with_extension("info")).map_err(io_error)?
+                } else {
+                    batch_name()?
+                };
                 // fault-site: rust-owned-doctests.doctest-runtool-inner.write-batch-record
                 write_record(&record_path, &Invocation::Standalone { name, evidence })?;
                 #[cfg(unix)]
@@ -1730,6 +1865,41 @@ mod tests {
 
     /// A file's doctests run in one rustdoc when its name selects exactly
     /// them and it holds more than one; every other doctest runs alone.
+    #[test]
+    fn parallel_doctests_need_unambiguous_origins() {
+        let names = ["src/lib.rs - demo (line 4)", "src/lib.rs - demo (line 7)"];
+        let text = format!("test {} ... ok\ntest {} ... ok\n", names[1], names[0]);
+        assert!(spaced_examples(&names.map(String::from)));
+        assert!(!spaced_examples(&[
+            names[0].into(),
+            "src/lib.rs - next (line 6)".into()
+        ]));
+        let origin = |a: &str, b: &str| {
+            BTreeMap::from([
+                (a.to_owned(), PathBuf::from("a")),
+                (b.to_owned(), PathBuf::from("b")),
+            ])
+        };
+        let result = linked_examples(&text, origin("src/lib.rs\t2", "src/lib.rs\t3")).unwrap();
+        assert_eq!(result[names[0]], Path::new("a"));
+        assert_eq!(result[names[1]], Path::new("b"));
+        assert!(linked_examples(&text, origin("src/lib.rs\t3", "src/lib.rs\t2")).is_some());
+        // A three-line spread between offsets cannot come from adding
+        // one optional extern and one optional wrapper to the same header.
+        assert!(linked_examples(&text, origin("src/lib.rs\t0", "src/lib.rs\t6")).is_none());
+        assert!(linked_examples(&text, origin("src/lib.rs\t4", "src/lib.rs\t5")).is_none());
+        assert!(linked_examples(&text, origin("broken", "src/lib.rs\t5")).is_none());
+        let mixed = format!(
+            "{text}test src/lib.rs - (line 22) - compile fail ... ok\ntest src/lib.rs - (line 30) ... ignored\n"
+        );
+        assert_eq!(
+            linked_examples(&mixed, origin("src/lib.rs\t2", "src/lib.rs\t3")),
+            Some(result)
+        );
+        assert!(linked_examples(&text, origin("src/lib.rs\t2", "src/a.rs\t3")).is_none());
+        assert!(linked_examples(&text, BTreeMap::new()).is_none());
+    }
+
     #[test]
     fn doctests_are_batched_by_a_file_that_selects_exactly_them() {
         let names = |names: &[&str]| {
