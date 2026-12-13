@@ -1,5 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, TextInput, Pressable, Platform } from 'react-native';
+import * as Native from 'react-native';
+// React Native loads these components on first access. Load them with the
+// module so Jest's first interaction doesn't include their Babel transforms.
+const { View, Text, TextInput, Pressable, Platform } = Native;
 export const platformName = Platform.select({
   ios: 'Apple',
   android: 'Android',

@@ -292,7 +292,7 @@ class CoveragePhaseController {
     // Listeners installed on contexts that outlive this test, removed on
     // dispose so a worker-scoped context does not keep registering pages with
     // controllers of tests that already finished.
-    contextListeners = new Map();
+    ownerListeners = new Map();
     // Contexts that closed during the test: a phase sent to one failed, and
     // its cookies were then tried again host by host.
     closedContexts = new WeakSet();
@@ -578,6 +578,13 @@ class CoveragePhaseController {
         }
         return registration;
     }
+    // A shared page outlives its test. Keep its listeners only until
+    // disposal, or each new worker registers with every earlier test too.
+    listen(owner, listeners) {
+        for (const [event, listener] of listeners)
+            owner.on(event, listener);
+        this.ownerListeners.set(owner, listeners);
+    }
     async registerNewPage(page) {
         if (this.pages.has(page))
             return;
@@ -612,16 +619,15 @@ class CoveragePhaseController {
             await this.activatePage(page, phaseId);
         else if (phaseId)
             await this.activateFrames(phaseId, [page]);
-        page.on("worker", (worker) => {
-            void this.registerWorker(worker);
-        });
-        // A strong pass's page whose mutant ran past its hit limit says so.
+        const listeners = [["worker", (worker) => { void this.registerWorker(worker); }]];
+        // A strong attempt's page whose mutant ran past its hit limit says so.
         if (this.scope.mutant && this.scope.mutant !== "-") {
-            page.on("console", (message) => {
+            listeners.push(["console", (message) => {
                 if (message.text().includes(PAGE_TIMEOUT_MARKER))
                     this.mutantRanAway = true;
-            });
+            }]);
         }
+        this.listen(page, listeners);
         for (const worker of page.workers())
             void this.registerWorker(worker);
     }
@@ -723,9 +729,7 @@ class CoveragePhaseController {
             };
             listeners.push(["request", sent], ["requestfinished", answered], ["requestfailed", answered]);
         }
-        for (const [event, listener] of listeners)
-            context.on(event, listener);
-        this.contextListeners.set(context, listeners);
+        this.listen(context, listeners);
         for (const worker of context.serviceWorkers())
             void this.registerWorker(worker);
         for (const page of context.pages())
@@ -743,16 +747,21 @@ class CoveragePhaseController {
         const registration = await worker
             .evaluate(({ attemptId, scopeHeader, scopeValue, phaseHeader, phase }) => {
             globalThis.__SUPERCOV_MCDC_TEST_ID__ = attemptId;
-            if (phase)
-                globalThis.__SUPERCOV_PHASE_ID__ = phase;
+            globalThis.__SUPERCOV_ATTEMPT__ = { attemptId, scopeValue };
+            globalThis.__SUPERCOV_PHASE_ID__ = phase;
             globalThis.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__?.(attemptId, phase);
             const answer = {
                 token: globalThis.__SUPERCOV_WORKER_TOKEN__,
                 runtime: typeof globalThis.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__ === "function",
             };
+            // A worker can survive into the next test. Wrapping fetch
+            // again let the oldest wrapper overwrite every later scope.
+            if (globalThis.__SUPERCOV_BROWSER_FETCH_PATCHED__)
+                return answer;
             const originalFetch = globalThis.fetch?.bind(globalThis);
             if (!originalFetch)
                 return answer;
+            globalThis.__SUPERCOV_BROWSER_FETCH_PATCHED__ = true;
             globalThis.fetch = ((input, init) => {
                 // As in a page: another origin would be asked first, and may
                 // refuse a header it does not expect.
@@ -766,9 +775,10 @@ class CoveragePhaseController {
                 }
                 const headers = new Headers(init?.headers ??
                     (input instanceof Request ? input.headers : undefined));
-                headers.set(scopeHeader, scopeValue);
-                if (phase)
-                    headers.set(phaseHeader, phase);
+                headers.set(scopeHeader, globalThis.__SUPERCOV_ATTEMPT__?.scopeValue ?? scopeValue);
+                const current = globalThis.__SUPERCOV_PHASE_ID__;
+                if (current)
+                    headers.set(phaseHeader, current);
                 return originalFetch(input, { ...init, headers });
             });
             return answer;
@@ -932,11 +942,11 @@ class CoveragePhaseController {
     }
     async disposeNow() {
         await this.scriptUpdate;
-        for (const [context, listeners] of this.contextListeners) {
+        for (const [owner, listeners] of this.ownerListeners) {
             for (const [event, listener] of listeners)
-                context.off?.(event, listener);
+                owner.off?.(event, listener);
         }
-        this.contextListeners.clear();
+        this.ownerListeners.clear();
         for (const [page, cdp] of this.cdpSessions) {
             // A closed page took its session with it: detaching it failed for
             // every page a test closed, each failure a Playwright error with a

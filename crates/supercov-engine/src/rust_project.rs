@@ -1060,6 +1060,19 @@ pub(crate) fn prepare_with_compiler(
 
     let token = manifest_token(&manifest);
     probes.token = token.clone();
+    // MSVC's linker opens the rlib without the extended path prefix.
+    // Once its path and terminator would exceed MAX_PATH, keep recording
+    // inside each crate, even if rustc could write the library itself.
+    #[cfg(windows)]
+    let compiler = compiler.filter(|_| {
+        use std::os::windows::ffi::OsStrExt;
+        workspace
+            .join(crate::rust_runtime::collector_file(&token))
+            .as_os_str()
+            .encode_wide()
+            .count()
+            < 260
+    });
     // A Worker may build a second target from this workspace during
     // a test. Keep its runtime available to both compilers.
     probes.native_collector = compiler
