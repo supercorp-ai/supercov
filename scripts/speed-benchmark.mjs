@@ -4,18 +4,20 @@
 // production build, or the production build alone. Each
 // round runs the plain suites, then every binary named in
 // SUPERCOV_BINARIES (`name=path,...`) in an order that turns each round, so
-// no binary always runs on a warmer machine. A Supercov run starts with no
-// `.supercov`, as on a fresh CI checkout, and ends with a merge of its two
-// runs, as a pipeline that measures suites apart does.
+// no binary always runs on a warmer machine. The first round starts from
+// a clean checkout. Each variant keeps only its own caches between rounds.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
+  globSync,
+  statSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  renameSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -152,7 +154,7 @@ export default defineConfig({
 });
 `,
     );
-    run(project, 'npx', ['playwright', 'install', 'chromium'], 'browser');
+    if (process.env.SPEED_SUITES !== 'unit') run(project, 'npx', ['playwright', 'install', 'chromium'], 'browser');
     return {
       project,
       description: `the e2e flow repeated ${repeat} times`,
@@ -230,7 +232,7 @@ export default {
 };
 `,
     );
-    run(project, 'npx', ['playwright', 'install', 'chromium'], 'browser');
+    if (process.env.SPEED_SUITES !== 'unit') run(project, 'npx', ['playwright', 'install', 'chromium'], 'browser');
     return {
       project,
       description: 'the e2e suite once',
@@ -270,7 +272,7 @@ export default {
       run(project, 'git', ['add', '-A'], 'git-add');
       run(project, 'git', ['-c', 'user.name=speed', '-c', 'user.email=speed@example.com', 'commit', '-qm', 'generated'], 'git-commit');
     }
-    run(project, 'npx', ['playwright', 'install', 'chromium'], 'browser');
+    if (process.env.SPEED_SUITES !== 'unit') run(project, 'npx', ['playwright', 'install', 'chromium'], 'browser');
     return {
       project,
       browserProfile: true,
@@ -287,6 +289,20 @@ export default {
   },
   // Excalidraw, a large Vite app: its Vitest suite, and its Vite production
   // build alone, the build a measured end-to-end run serves its app from.
+  hono() {
+    const p = JSON.parse(readFileSync('benchmarks/mutation/corpus.json')).projects.find(x => x.name === 'hono');
+    const project = join(tmpdir(), 'hono');
+    mkdirSync(project);
+    run(project,'git',['init','-q'],'init');
+    run(project,'git',['fetch','-q','--depth','1',p.repo,p.commit],'fetch');
+    run(project,'git',['checkout','-q','FETCH_HEAD'],'checkout');
+    writeFileSync(join(project,p.vitestConfig),readFileSync('benchmarks/mutation/'+p.configFile));
+    run(project,'npx',['-y','pnpm@'+p.pnpm,'install','--frozen-lockfile'],'install');
+    const list = g => globSync(g, { cwd: project });
+    const skip = new Set(p.mutate.exclude.flatMap(list));
+    process.env.SUPERCOV_SOURCE_ROOTS = [...new Set(p.mutate.include.flatMap(list))].filter(f=>!skip.has(f)).sort().join(',');
+    return {project,description:'Hono main suite',suites:[{name:'unit',command:['node_modules/.bin/vitest','run','--config',p.vitestConfig]}],reset(){}};
+  },
   excalidraw() {
     const project = join(output, 'excalidraw');
     checkout(project, 'https://github.com/excalidraw/excalidraw.git', '701b901a0f1ba3d0b390d9cdf63d112e25abac4b');
@@ -419,7 +435,7 @@ async function suiteRun(round, variant, suite, binary) {
   const transformCache = join(output, 'transform-cache');
   rmSync(transformCache, { recursive: true, force: true });
   // Supercov's copy is kept, for the traces of the tests that failed in it.
-  const env = { PLAYWRIGHT_JSON_OUTPUT_NAME: report, SUPERCOV_KEEP_WORKSPACE: '1', PWTEST_CACHE_DIR: transformCache };
+  const env = { PLAYWRIGHT_JSON_OUTPUT_NAME: report, PWTEST_CACHE_DIR: transformCache };
   const [plainCommand, ...plainArgs] = binary
     ? [binary, '--', ...suite.command]
     : suite.command;
@@ -444,12 +460,16 @@ async function suiteRun(round, variant, suite, binary) {
       args,
       `${round}-${variant}-${suite.name}`,
       env,
-      suite.mayFail,
+      false,
     ));
   } finally {
     sampler?.kill();
   }
-  const extra = existsSync(report) ? flowTimes(report) : {};
+  const log = readFileSync(join(logs, round + '-' + variant + '-' + suite.name + '.log'), 'utf8').replace(/\x1b\[[0-9;]*m/g, '');
+  const expected = { hono: '5010 passed | 101 skipped (5111)', excalidraw: '2654 passed | 47 skipped | 1 todo (2702)', rallly: '1121 passed (1121)', bulletproof: '24 passed (24)' }[application];
+  if (!suite.build)
+    assert.equal(log.match(/^\s*Tests\s+([^\n]+)$/m)?.[1]?.trim(),expected, variant + ' round ' + round);
+  const extra = {};
   const count = perfStat ? retiredInstructions(counts, perfStat.event) : undefined;
   if (count !== undefined) extra[perfStat.event === 'task-clock' ? 'cpuMs' : 'instructions'] = count;
   sample(round, variant, suite.name, seconds, extra);
@@ -459,8 +479,6 @@ async function suiteRun(round, variant, suite, binary) {
     run(project, binary, ['runs', 'latest', '--json'], `${round}-${variant}-${suite.name}-latest`)
       .stdout,
   ).data;
-  // A run whose tests failed is published all the same, and not valid: the
-  // flakes the samples count are no reason to stop measuring.
   const id = latest.run ?? latest.id ?? latest.runId;
   assert.ok(id, `${variant} ${suite.name} published no run`);
   // Every answer the run gives, in its first two rounds: two runs of one
@@ -475,11 +493,11 @@ async function suiteRun(round, variant, suite, binary) {
       `${round}-${variant}-${suite.name}-answers`,
     );
   }
-  // The newest binary's first unit run, kept as it was published: its
+  // Each first repeat unit run, kept as it was published: its
   // evidence, published again by `publish_profile`, profiles Supercov's
   // post-run work on a real suite away from CI.
-  if (round === 1 && suite.name === 'unit' && variant === binaries.at(-1).name) {
-    const kept = join(output, 'evidence-unit');
+  if ((round === 2 || (round === 1 && variant === 'base')) && suite.name === 'unit') {
+    const kept = join(output, (round === 1 ? 'cold' : variant) + '-evidence-unit');
     mkdirSync(kept, { recursive: true });
     for (const name of ['run.json', 'evidence.raw.gz'])
       copyFileSync(join(project, '.supercov/runs', id, name), join(kept, name));
@@ -487,11 +505,41 @@ async function suiteRun(round, variant, suite, binary) {
   return id;
 }
 
+// Keep each variant's caches at the same path for each of its runs.
+// Publication and merge see only that round. The plain suite never sees
+// the workspace copies. Cache accounting is outside the timings.
+const holder = mkdtempSync(join(tmpdir(), 'coverage-repeat-'));
+const roots = new Set([project, join(output, application), join(output, 'bulletproof-react')]);
+const entries = [join(project, '.supercov', 'workspaces')];
+for (const root of roots) {
+  for (const dir of ['.vitest-cache', '.vite']) {
+    const source = join(root, 'node_modules', dir);
+    if (existsSync(source)) renameSync(source, join(holder, 'initial-' + entries.length));
+    entries.push(source);
+  }
+}
+function carry(name, round, saving) {
+  for (const [index, original] of entries.entries()) {
+    const stored = join(holder, name + index);
+    const [from, to] = saving ? [original, stored] : [stored, original];
+    if (!existsSync(from)) continue;
+    assert.ok(!existsSync(to), 'overlap: ' + to);
+    mkdirSync(join(to, '..'), {recursive:true});
+    renameSync(from, to);
+    if (!saving) continue;
+    const cache = index === 0 ? join(to, 'node-compile') : to;
+    const details = existsSync(cache) ? readdirSync(cache, {recursive:true}) : [];
+    appendFileSync(join(output,'cache.jsonl'),JSON.stringify({
+      name,round,index,entries:details.length,
+      bytes:details.reduce((n,path)=>n+Math.max(4096,statSync(join(cache,path)).size),0),
+    })+'\n');
+  }
+}
 for (let round = 1; round <= rounds; round += 1) {
   // A run leaves its copy of the repository in .supercov, and the app's
   // Vitest includes collect the copy's tests: plain starts from none.
   // Plain takes its turn with the binaries, in an order that turns each
-  // round and reverses every other (A B C, then C B A shifted), so no variant
+  // round, so no variant
   // always runs first or on a warmer machine. SPEED_ORDER_OFFSET shifts the
   // start, so jobs of one matrix start from different variants.
   // SPEED_PLAIN=0 leaves plain out, and `only` the binaries: for a job
@@ -500,17 +548,20 @@ for (let round = 1; round <= rounds; round += 1) {
     ? [{ name: 'plain' }]
     : [...(process.env.SPEED_PLAIN === '0' ? [] : [{ name: 'plain' }]), ...binaries];
   const shift = (round - 1 + Number(process.env.SPEED_ORDER_OFFSET ?? 0)) % variants.length;
-  let order = variants.map((_, index) => variants[(index + shift) % variants.length]);
-  if (round % 2 === 0) order = order.reverse();
+  const order = variants.map((_, index) => variants[(index + shift) % variants.length]);
+  // Three warm rotations give each arm every position once.
   for (const { name, path } of order) {
     rmSync(join(project, '.supercov'), { recursive: true, force: true });
+    carry(name, round, false);
     if (!path) {
       for (const suite of suites) await suiteRun(round, 'plain', suite);
+      carry(name, round, true);
       continue;
     }
     for (const suite of suites) await suiteRun(round, name, suite, path);
     const { seconds } = run(project, path, ['merge'], `${round}-${name}-merge`);
     sample(round, name, 'merge', seconds);
+    carry(name, round, true);
   }
 }
 
