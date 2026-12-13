@@ -667,6 +667,7 @@ fn run_direct_rust_timed(
             test_filter: None,
         };
         let (raw, archived) = crate::lifecycle::archive_and_analyze(
+            Default::default(),
             entries,
             source_inputs.manifest(),
             crate::rust_test_runner::archived_results(run.request.raw_results),

@@ -1000,6 +1000,7 @@ impl Default for Archived {
 /// `parsed` corresponds to one archive path. The archive remains the
 /// source for subsequent queries and for publication if analysis fails.
 pub(crate) fn archive_and_analyze(
+    prepared: crate::evidence_archive::PreparedPieces,
     entries: Vec<crate::evidence_archive::EvidenceArchiveEntry>,
     inputs: crate::source_manifest::InputManifest,
     parsed: crate::coverage_report::ParsedResults,
@@ -1013,7 +1014,11 @@ pub(crate) fn archive_and_analyze(
         let analysis = scope.spawn(|| {
             crate::coverage_report::analyze_coverage_entries(request, &entries, Some(parsed)).ok()
         });
-        let raw = crate::evidence_archive::write_canonical_archive(&entries, &request.archive_path);
+        let raw = crate::evidence_archive::write_canonical_archive(
+            &entries,
+            &request.archive_path,
+            prepared,
+        );
         (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
     });
     std::thread::spawn(move || drop(entries));

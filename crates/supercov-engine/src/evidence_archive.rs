@@ -453,6 +453,7 @@ pub(crate) fn write_archive_with_fault(
 pub(crate) fn write_canonical_archive(
     entries: &[EvidenceArchiveEntry],
     destination: &Path,
+    prepared: PreparedPieces,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
     let held = |path: &str| entries.iter().any(|entry| entry.path == path);
     if !held("frontend.json") {
@@ -471,6 +472,7 @@ pub(crate) fn write_canonical_archive(
         EVIDENCE_ARCHIVE_SCHEMA_VERSION,
         EVIDENCE_ARCHIVE_MAGIC,
         None,
+        prepared,
     )
 }
 
@@ -482,7 +484,14 @@ fn write_archive_version(
     fault: Option<EvidenceArchiveWriteFault>,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
     let entries = canonicalize_entries(entries)?;
-    write_entries(&entries, destination, schema_version, magic, fault)
+    write_entries(
+        &entries,
+        destination,
+        schema_version,
+        magic,
+        fault,
+        PreparedPieces::default(),
+    )
 }
 
 fn write_entries(
@@ -491,6 +500,7 @@ fn write_entries(
     schema_version: u32,
     magic: &str,
     fault: Option<EvidenceArchiveWriteFault>,
+    prepared: PreparedPieces,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
     let parent = destination
         .parent()
@@ -517,7 +527,8 @@ fn write_entries(
         // Compressed on every core, as one gzip member any reader reads: on
         // one core, compressing was most of a large run's evidence step.
         // See `ParallelGzip`.
-        let gzip = ParallelGzip::new(buffered);
+        let mut gzip = ParallelGzip::new(buffered);
+        gzip.prepared = prepared;
         let (gzip, uncompressed_bytes) = write_framed_with_magic(entries, gzip, magic)?;
         // Finishing flushed the buffer, so nothing is left in it.
         let (faulting, _) = gzip.finish()?.into_parts();
@@ -755,12 +766,60 @@ pub fn read_archive_schema_version(path: &Path) -> Result<u32, EvidenceArchiveEr
 /// `GzBuilder` wrote at the fastest level: no name, no time, unknown system.
 const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 255];
 
+/// A complete journal, deflated while the command was still running. The
+/// input stays with its compressed bytes until the final comparison.
+pub(crate) struct PreparedPiece {
+    original: std::sync::Arc<Vec<u8>>,
+    compressed: Vec<u8>,
+    crc: crc32fast::Hasher,
+}
+
+impl PreparedPiece {
+    pub(crate) fn new(original: std::sync::Arc<Vec<u8>>) -> Self {
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&original);
+        Self {
+            compressed: deflate_piece(&original, false),
+            original,
+            crc,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PreparedPieces(std::collections::BTreeMap<usize, Vec<PreparedPiece>>);
+
+impl FromIterator<PreparedPiece> for PreparedPieces {
+    fn from_iter<I: IntoIterator<Item = PreparedPiece>>(pieces: I) -> Self {
+        let mut result = Self::default();
+        for piece in pieces {
+            result
+                .0
+                .entry(piece.original.len())
+                .or_default()
+                .push(piece);
+        }
+        result
+    }
+}
+
+impl PreparedPieces {
+    fn take(&mut self, bytes: &[u8]) -> Option<PreparedPiece> {
+        let choices = self.0.get_mut(&bytes.len())?;
+        let i = choices
+            .iter()
+            .position(|p| p.original.as_slice() == bytes)?;
+        Some(choices.swap_remove(i))
+    }
+}
+
 /// The body of a gzip member made by compressing fixed-size pieces of the
 /// input side by side, as pigz does, written after a [`GZIP_HEADER`]. Each
 /// piece is raw deflate from a fresh compressor, ended by a sync flush and
 /// the last by the final block, so the pieces join into one deflate stream;
 /// their CRCs combine into the member's.
 struct ParallelGzip<W: Write> {
+    prepared: PreparedPieces,
     inner: W,
     pending: Vec<u8>,
     crc: crc32fast::Hasher,
@@ -788,6 +847,7 @@ impl<W: Write> ParallelGzip<W> {
         Self {
             inner,
             pending: Vec::new(),
+            prepared: PreparedPieces::default(),
             crc: crc32fast::Hasher::new(),
             total: 0,
             piece,
@@ -844,6 +904,20 @@ impl<W: Write> ParallelGzip<W> {
 
 impl<W: Write> Write for ParallelGzip<W> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if let Some(piece) = self.prepared.take(buffer) {
+            // Close the block containing this entry's header. A sync flush
+            // aligns its end so the prepared deflate stream can follow it,
+            // just like another piece of a parallel batch.
+            if !self.pending.is_empty() {
+                self.inner.write_all(&deflate_piece(&self.pending, false))?;
+                self.crc.update(&self.pending);
+                self.pending.clear();
+            }
+            self.inner.write_all(&piece.compressed)?;
+            self.crc.combine(&piece.crc);
+            self.total += buffer.len() as u64;
+            return Ok(buffer.len());
+        }
         let batch = self.piece * self.threads;
         let mut rest = buffer;
         // Hold one batch for the final block. Large entries can then be
@@ -2031,6 +2105,37 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn prepared_journals_share_one_stream_and_only_exact_bytes_are_reused() {
+        let bytes = |x| std::sync::Arc::new(vec![x; 131072]);
+        let mut prepared: PreparedPieces = [5, 7, 9]
+            .into_iter()
+            .map(|x| PreparedPiece::new(bytes(x)))
+            .collect();
+        assert!(prepared.take(&bytes(6)).is_none());
+        let mut gzip = ParallelGzip::new(GZIP_HEADER.to_vec());
+        gzip.prepared = prepared;
+        let mut original = Vec::new();
+        for part in [
+            vec![1, 2],
+            (*bytes(7)).clone(),
+            vec![3],
+            (*bytes(6)).clone(),
+            (*bytes(5)).clone(),
+            (*bytes(9)).clone(),
+        ] {
+            gzip.write_all(&part).unwrap();
+            original.extend(part);
+        }
+        assert!(gzip.prepared.0.values().all(Vec::is_empty));
+        let out = gzip.finish().unwrap();
+        let mut actual = Vec::new();
+        GzDecoder::new(out.as_slice())
+            .read_to_end(&mut actual)
+            .unwrap();
+        assert_eq!(actual, original);
+    }
+
     /// Canonical entries are written as they are, and only with the run's
     /// declaration and model; entries out of order are a caller's mistake.
     #[test]
@@ -2047,14 +2152,20 @@ mod tests {
                 .filter(|entry| entry.path != missing)
                 .cloned()
                 .collect::<Vec<_>>();
-            let error = write_canonical_archive(&held, &destination).unwrap_err();
+            let error = write_canonical_archive(&held, &destination, PreparedPieces::default())
+                .unwrap_err();
             assert!(format!("{error:?}").contains(expected), "{error:?}");
         }
-        write_canonical_archive(&entries, &destination).unwrap();
+        write_canonical_archive(&entries, &destination, PreparedPieces::default()).unwrap();
         assert_eq!(read_archive(&destination).unwrap(), entries);
         let reversed = entries.iter().rev().cloned().collect::<Vec<_>>();
         assert!(
-            std::panic::catch_unwind(|| write_canonical_archive(&reversed, &destination)).is_err()
+            std::panic::catch_unwind(|| write_canonical_archive(
+                &reversed,
+                &destination,
+                PreparedPieces::default()
+            ))
+            .is_err()
         );
         fs::remove_dir_all(root).unwrap();
     }

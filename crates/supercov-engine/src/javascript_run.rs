@@ -236,7 +236,8 @@ fn parse_records_in_order<R: Sync, T: Send>(
 // while other workers run. These reads are speculative: only collect_sources
 // decides which files exist and which bytes the run publishes.
 struct ParsedJournal {
-    bytes: Vec<u8>,
+    bytes: std::sync::Arc<Vec<u8>>,
+    compressed: Option<crate::evidence_archive::PreparedPiece>,
     results: Vec<RawTestResult>,
 }
 type Journals = BTreeMap<String, ParsedJournal>;
@@ -265,7 +266,16 @@ fn read_journals(directory: &Path, journals: &mut Journals) {
                 .map(crate::coverage_report::javascript_view_result)
                 .collect::<Result<Vec<_>, _>>()
         {
-            journals.insert(name, ParsedJournal { bytes, results });
+            let bytes = std::sync::Arc::new(bytes);
+            let compressed = Some(crate::evidence_archive::PreparedPiece::new(bytes.clone()));
+            journals.insert(
+                name,
+                ParsedJournal {
+                    bytes,
+                    results,
+                    compressed,
+                },
+            );
         }
     }
 }
@@ -317,7 +327,7 @@ fn javascript_archive_entries(
             // A journal can be replaced, extended, truncated or removed.
             // Compare every byte, including the final newline, before reuse.
             if let Some(journal) = journals.remove(&entry.path)
-                && journal.bytes == entry.contents
+                && journal.bytes.as_slice() == entry.contents
             {
                 parsed.insert(entry.path.clone(), journal.results);
                 continue;
@@ -1328,7 +1338,7 @@ fn run_javascript(
             },
         )
     };
-    let (execution, journals) = if request.strong.is_none() {
+    let (execution, mut journals) = if request.strong.is_none() {
         while_tests_run(&evidence_directory, execute)
     } else {
         (execute(), Journals::new())
@@ -1808,6 +1818,10 @@ fn run_javascript(
         },
     ])
     .map_err(|error| error.to_string())?;
+    let prepared = journals
+        .values_mut()
+        .filter_map(|j| j.compressed.take())
+        .collect();
     let (mut entries, parsed) = javascript_archive_entries(
         journals,
         entries,
@@ -1866,8 +1880,13 @@ fn run_javascript(
         test_exit_code: crate::coverage_report::ExitCodeInput::Present(Some(execution.exit_code)),
         test_filter: None,
     };
-    let (raw, archived) =
-        crate::lifecycle::archive_and_analyze(entries, manifest, parsed, &analysis_request)?;
+    let (raw, archived) = crate::lifecycle::archive_and_analyze(
+        prepared,
+        entries,
+        manifest,
+        parsed,
+        &analysis_request,
+    )?;
     // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-3
     remove_stored_tree_deferred(&root, &workspace.join(".supercov/evidence"))
         .map_err(|error| error.to_string())?;
