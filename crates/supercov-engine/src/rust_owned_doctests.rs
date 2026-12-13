@@ -1004,6 +1004,11 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         if let Some(dir) = std::env::var_os(RECORDER_ENV).filter(|dir| !dir.is_empty()) {
             command.args(crate::rust_runtime::collector_flags(Path::new(&dir)));
         }
+        // Measure the toolchain's shared standard library in rustdoc's
+        // short-lived example executables. Leave application builds alone.
+        if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            command.arg("-Cprefer-dynamic");
+        }
         for argument in harness_arguments {
             command.args(["--test-args", argument]);
         }
