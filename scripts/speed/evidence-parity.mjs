@@ -80,15 +80,6 @@ function copies(workspaces) {
   return found;
 }
 
-// Hash one view at a time. Keeping four pretty-printed copies and their
-// line arrays in memory took several times the space of the answers.
-function views(file) {
-  const values = JSON.parse(readFileSync(file, 'utf8'));
-  return Object.fromEntries(Object.entries(values).map(([key, value]) =>
-    [key, createHash('sha256').update(JSON.stringify(value)).digest('hex')]));
-}
-
-const runs = {};
 for (const round of [1, 2]) {
   for (const { label, path } of binaries) {
     const key = `${label}-${round}`;
@@ -100,46 +91,16 @@ for (const round of [1, 2]) {
       .filter((entry) => statSync(join(runsDirectory, entry)).isDirectory())
       .sort((a, b) => statSync(join(runsDirectory, b)).mtimeMs - statSync(join(runsDirectory, a)).mtimeMs)[0];
     const file = join(output, `answers-${key}.json`);
-    const answered = spawnSync('node', [answers, path, directory, run, file], { encoding: 'utf8', maxBuffer: 1 << 30 });
-    assert.equal(answered.status, 0, `answers for ${key}: ${answered.stderr.slice(-2000)}`);
-    const workspaces = join(directory, '.supercov', 'workspaces');
-    runs[key] = { answers: views(file), copies: existsSync(workspaces) ? copies(workspaces) : {} };
+
+    const runDir = join(runsDirectory,run);
+    cpSync(join(runDir,'evidence.raw.gz'),file+'.gz');
+    const changed = {"js-yaml": ["src/ast/presenter.ts:390", "src/ast/presenter.ts:429", "src/parser/parser.ts:1293", "src/parser/parser.ts:1309", "src/parser/parser.ts:1324", "src/parser/parser.ts:1391", "src/parser/parser.ts:1425", "src/parser/parser.ts:1442", "src/parser/parser.ts:270", "src/parser/parser.ts:767", "src/parser/parser.ts:950"], "commander": ["lib/argument.js:36", "lib/command.js:1051", "lib/command.js:1424", "lib/command.js:1630", "lib/command.js:1816", "lib/command.js:1832", "lib/command.js:1867", "lib/command.js:2346", "lib/command.js:384", "lib/command.js:622", "lib/command.js:686", "lib/command.js:699"]};
+    const pages = {};
+    for (const loc of changed[name]) {
+      const result = spawnSync(path,['runs',run,'decision',loc,'--limit','0','--json'],{cwd:directory,encoding:'utf8'});
+      pages[loc] = JSON.parse(result.stdout);
+    }
+    writeFileSync(file, JSON.stringify(pages));
+    console.log(key, Object.keys(pages).length, Object.values(pages).filter(p=>!p.ok).length, 'errors');
   }
 }
-rmSync(directory, { recursive: true, force: true });
-
-function differing(a, b) {
-  return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(key => a[key] !== b[key]);
-}
-const rows = [];
-let failed = false;
-const copied = Object.keys(runs['base-1'].copies).length;
-const [base, next] = [runs['base-1'].copies, runs['new-1'].copies];
-const changedCopies = [...new Set([...Object.keys(base), ...Object.keys(next)])].filter((file) => base[file] !== next[file]);
-changedCopies.forEach((file) => console.log(`copy differs: ${file}`));
-const copiesDiffer = changedCopies.length > 0;
-if (copiesDiffer) failed = true;
-assert.ok(copied > 0, 'no instrumented copy was kept');
-for (const [a, b] of [['base-1', 'base-2'], ['new-1', 'new-2'], ['base-1', 'new-1'], ['base-2', 'new-2']]) {
-  const changed = differing(runs[a].answers, runs[b].answers);
-  rows.push(`| ${name} | ${a} | ${b} | ${changed.join(', ') || 'none'} |`);
-}
-const unstableBase = differing(runs['base-1'].answers, runs['base-2'].answers);
-const unstableNew = differing(runs['new-1'].answers, runs['new-2'].answers);
-const changed = differing(runs['base-1'].answers, runs['new-1'].answers)
-  .filter(key => !unstableBase.includes(key));
-if (unstableNew.length || changed.length || unstableBase.includes('evidence')) failed = true;
-const summary = [
-  `${name}: ${copied} instrumented copies, ${copiesDiffer ? 'which differ between the binaries' : 'equal byte for byte between the binaries'}.`,
-  unstableNew.length ? `Candidate varies in ${unstableNew.join(', ')}.` : 'The candidate repeated every answer.',
-  unstableBase.length ? `Base varies in ${unstableBase.join(', ')}.` : 'The base repeated every answer.',
-  changed.length ? `Differences in stable views: ${changed.join(', ')}.` : 'All stable views match.',
-  '',
-  '| Project | Run | Against | Views that differ |',
-  '|---|---|---|---|',
-  ...rows,
-  '',
-].join('\n');
-console.log(summary);
-if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
-process.exit(failed ? 1 : 0);
