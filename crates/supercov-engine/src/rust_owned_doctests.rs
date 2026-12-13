@@ -277,6 +277,11 @@ pub(crate) fn run_doctests(
             .env(crate::rust_runtime::RUN_ID_ENV, run_id),
     )
     .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
+    for row in String::from_utf8_lossy(&output.stderr).lines() {
+        if row.starts_with("diagnostic verified ") {
+            eprintln!("{row}");
+        }
+    }
     let exit = output.status.code().unwrap_or(1);
 
     let mut packages = Vec::new();

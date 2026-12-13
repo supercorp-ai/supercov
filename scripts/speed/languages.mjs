@@ -12,6 +12,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statS
 import { join, resolve } from 'node:path';
 
 const projects = {
+  'rust-wide': {test:'cargo test'},
   'rust-semver': {
     repo: 'https://github.com/dtolnay/semver', ref: '1.0.23',
     test: 'cargo test',
@@ -19,7 +20,7 @@ const projects = {
   'rust-ripgrep': {
     repo: 'https://github.com/BurntSushi/ripgrep', ref: '14.1.1',
     test: 'cargo test --workspace',
-    rounds: 1,
+    rounds: 4,
   },
   'rust-bytes': {
     repo: 'https://github.com/tokio-rs/bytes', ref: 'v1.7.2',
@@ -107,6 +108,13 @@ function shell(cwd, command, label, mayFail = false) {
 // Each binary measures its own clone, so one's cache never serves another.
 function clone(label) {
   const dir = resolve(output, '..', `project-${label}`);
+  if (name === 'rust-wide') {
+    mkdirSync(join(dir,'src'),{recursive:true});
+    writeFileSync(join(dir,"Cargo.toml"),'[package]\nname="many"\nversion="0.1.0"\nedition="2021"\n');
+    writeFileSync(join(dir,'src/lib.rs'),Array.from({length:600},(_,i)=> `pub fn f${i}(n:i32)->i32 { if n > 1 && n < 100 { n+${i} } else { n-1 } }\n#[test] fn case_${i}() { assert_eq!(f${i}(2), ${i+2}); }\n`).join(''));
+    shell(dir,"git init -q && git add Cargo.toml src && git -c user.email=bench@example.invalid -c user.name=benchmark commit -qm fixture",`generate-${label}`);
+    return dir;
+  }
   if (!existsSync(dir)) {
     shell(resolve(output, '..'), `git clone -q --depth 1 --branch ${project.ref} ${project.repo} ${dir}`, `clone-${label}`);
     if (project.setup) shell(dir, project.setup, `setup-${label}`);
@@ -160,7 +168,12 @@ function measure(variant, round, kind) {
   }
   const binary = binaries.find(({ label }) => label === variant);
   const dir = dirs[variant];
-  const { seconds, status } = shell(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`);
+  const { seconds, status, text } = shell(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`);
+  if (variant === 'new') {
+    const linked = [...text.matchAll(/diagnostic verified (\d+) paths among (\d+) cases/g)];
+    console.log("Paths matched to tests:",linked.map(m=>m.slice(1)));
+    assert.ok(linked.length,text.slice(-2000));
+  }
   const run = newestRun(dir);
   assert.ok(run, `${variant} did not produce a coverage run`);
   const timings = runTimings(dir, run);
@@ -264,3 +277,31 @@ lines.push('', `Exit statuses: ${[...new Set(statuses)].join(', ')}`, '');
 writeFileSync(join(output, 'summary.md'), `${lines.join('\n')}\n`);
 console.log(lines.join('\n'));
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
+// Exercise every source position on a separate fixture after the paired runs.
+if (name === 'rust-semver') {
+  const probeRoot = resolve(output, '..', 'mixed-examples');
+  mkdirSync(join(probeRoot, 'src'), {recursive:true});
+  writeFileSync(join(probeRoot,'Cargo.toml'), "[package]\nname='examples_under_test'\nversion='0.1.0'\nedition='2021'\n[workspace]\n");
+  const lines=['#![doc(test(attr(allow(unused), allow(dead_code))))]'];
+  const expected=[];
+  for(let n=0;n<20;n++){
+    const start=lines.length+1;
+    const call='assert_eq!(examples_under_test::f'+n+'(), '+n+');';
+    const example=[call,'fn main() { '+call+' }','extern crate examples_under_test; '+call,'fn main() { extern crate examples_under_test; '+call+' }'][n%4];
+    lines.push('/// ~~~', '/// '+example, '/// ~~~', 'pub fn f'+n+'() -> u32 {','    '+n,'}', '');
+    expected.push([lines.length-2, 'src/lib.rs - f'+n+' (line '+start+')']);
+  }
+  lines.push('/// ~~~ignore','/// panic!();','/// ~~~','/// ~~~no_run','/// panic!();','/// ~~~','/// ~~~compile_fail','/// let n: i32 = "no";','/// ~~~','pub fn unused() {}');
+  writeFileSync(join(probeRoot,'src/lib.rs'),lines.join('\n')+'\n');
+  writeFileSync(join(probeRoot,'.gitignore'),'target/\n.supercov/\n');
+  shell(probeRoot, "git init -q && git add . && git -c user.email=bench@example.invalid -c user.name=benchmark commit -qm cases",'cases-init');
+  const exe=binaries.find(v=>v.label==='new').path;
+  const observed=shell(probeRoot,exe+' -- cargo test --doc','cases');
+  assert.match(observed.text,/Rust coverage: 23 test/);
+  assert.match(observed.text,/diagnostic verified 20 paths among 23 cases/);
+  for(const [number,heading] of expected){
+    const query=shell(probeRoot,exe+' runs latest line src/lib.rs:'+number,'line-'+number);
+    assert.ok(query.text.includes(heading)&&query.text.includes('(1 covering test)'),query.text);
+  }
+  console.log('Checked every example against its one source line.');
+}
