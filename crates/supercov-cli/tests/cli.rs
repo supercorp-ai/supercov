@@ -3483,6 +3483,16 @@ fn a_no_run_build_that_fails_says_so() {
         ),
         (
             vec!["--", "cargo", "test", "--no-run"],
+            "fs.open#rust-build-cache.open-artifact",
+            "rust-build-cache.open-artifact",
+        ),
+        (
+            vec!["--", "cargo", "test", "--no-run"],
+            "fs.read_from#rust-build-cache.read-artifact",
+            "rust-build-cache.read-artifact",
+        ),
+        (
+            vec!["--", "cargo", "test", "--no-run"],
             "fs.create_dir_all#rust-build-cache.write",
             "rust-build-cache.write",
         ),

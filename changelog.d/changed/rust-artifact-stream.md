@@ -1,0 +1,1 @@
+- Rust checks cached test executables in parallel, reading each in small chunks. Supercov still verifies the size and SHA-256 digest of every executable before reuse.
