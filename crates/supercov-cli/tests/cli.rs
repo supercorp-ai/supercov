@@ -3288,7 +3288,9 @@ fn file_times(
 
 #[test]
 fn rust_recorder_setup_errors_fail_the_build_before_a_test_runs() {
-    let project = Project::empty("rust-recorder-failures");
+    // A longer label plus a five-digit PID can put the library past
+    // MAX_PATH, selecting the embedded recorder before any fault fires.
+    let project = Project::empty("rlib-faults");
     small_crate(&project);
     project.git(&["init", "-q"]);
     if project.root.to_str().unwrap().contains(char::is_whitespace) {
@@ -3408,7 +3410,7 @@ fn builds_again() {
 /// Replacing even its final byte makes the build unusable.
 #[test]
 fn rust_recorder_is_a_checked_build_input_and_never_a_coverage_subject() {
-    let project = Project::empty("rust-recorder-cache");
+    let project = Project::empty("rlib-cache");
     small_crate(&project);
     project.git(&["init", "-q"]);
     let command = ["--", "cargo", "test", "--no-run"];
