@@ -881,8 +881,8 @@ pub fn prepare_rust_project_for(
 
 impl PreparedRustProject {
     pub(crate) fn collector_directory(&self) -> Option<PathBuf> {
-        self.source_files
-            .contains(&crate::rust_runtime::collector_file(&self.probes.token))
+        self.probes
+            .native_collector
             .then(|| self.workspace_root.join(crate::rust_runtime::COLLECTOR_DIR))
     }
 }
@@ -1060,13 +1060,17 @@ pub(crate) fn prepare_with_compiler(
 
     let token = manifest_token(&manifest);
     probes.token = token.clone();
-    let library = compiler
+    // A Worker may build a second target from this workspace during
+    // a test. Keep its runtime available to both compilers.
+    probes.native_collector = compiler
+        .filter(|_| worker_roots.is_empty())
         .map(|command| crate::rust_runtime::build_collector(command, &workspace, &token, &probes))
         .transpose()
         .map_err(|reason| RustProjectError::Instrument {
             file: "Rust coverage recorder".into(),
             reason,
-        })?;
+        })?
+        .is_some();
     let mut crate_roots = Vec::new();
     let mut crate_files = Vec::new();
     // A workspace has a crate at least.
@@ -1090,7 +1094,7 @@ pub(crate) fn prepare_with_compiler(
             if worker_roots.contains_key(&root) {
                 probes.workers.insert(key.clone());
             }
-            let runtime = if library.is_some() {
+            let runtime = if probes.native_collector {
                 crate::rust_runtime::native_bindings(&runtime_module, &token, &probes, &crate_cfgs)
             } else {
                 render_rust_region_runtime(&runtime_module, &token, &key, &probes, &crate_cfgs)
@@ -1163,7 +1167,7 @@ pub(crate) fn prepare_with_compiler(
         workspace_root: workspace,
         target_directory,
         // These files authenticate the instrumented build on reuse.
-        source_files: sources.into_keys().chain(library).collect(),
+        source_files: sources.into_keys().collect(),
         crate_roots,
         runtime_module,
         manifest,

@@ -61,6 +61,9 @@ pub struct RustProbeLayout {
     /// with another token is another instrumentation's.
     #[serde(default)]
     pub token: String,
+    /// Host crates link one recorder library. Its code is a build input,
+    /// while only the project's sources can be coverage subjects.
+    pub native_collector: bool,
     /// Statements, functions and branch alternatives: what `hit` records.
     pub hits: Vec<String>,
     /// Statements that assert, and assertion sites in test code.

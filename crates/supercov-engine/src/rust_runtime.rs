@@ -154,7 +154,7 @@ pub(crate) fn native_bindings(
     )
 }
 
-pub(crate) const COLLECTOR_DIR: &str = ".supercov-recorder";
+pub(crate) const COLLECTOR_DIR: &str = ".supercov/recorder";
 
 pub(crate) fn collector_file(token: &str) -> String {
     format!("{COLLECTOR_DIR}/libsupercov_collector_{token}.rlib")
@@ -167,12 +167,16 @@ pub(crate) fn build_collector(
     workspace: &Path,
     token: &str,
     layout: &crate::rust_instrumenter::RustProbeLayout,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let dir = workspace.join(COLLECTOR_DIR);
     let name = format!("supercov_collector_{token}");
     let code = render(REGION_TEMPLATE, "recorder", token, "native", layout, &[])
         .replace("__SUPERCOV_INLINE__", "never");
     let input = dir.join("collector.rs");
+    // Only a freshly prepared workspace gets a library. Create the
+    // reserved directory ourselves, rejecting a pre-existing link.
+    // fault-site: rust-runtime.recorder-parent
+    fs::create_dir(workspace.join(".supercov")).map_err(|e| e.to_string())?;
     // fault-site: rust-runtime.recorder-directory
     fs::create_dir(&dir).map_err(|e| e.to_string())?;
     // fault-site: rust-runtime.recorder-source
@@ -195,7 +199,7 @@ pub(crate) fn build_collector(
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).to_string());
     }
-    Ok(collector_file(token))
+    Ok(())
 }
 
 fn render(
@@ -539,6 +543,7 @@ pub fn read_rust_region_directory(
         if !name.starts_with(&format!("{token}-")) || !name.ends_with(".region") {
             continue;
         }
+        // fault-site: rust-runtime.region-file-type
         if !fs::file_type(&entry)
             .map_err(|error| RustProbeReadError::Io(error.to_string()))?
             .is_file()
@@ -1741,6 +1746,7 @@ fn main() {
     fn layout(hits: &[&str], decisions: &[&str]) -> RustProbeLayout {
         RustProbeLayout {
             token: TOKEN.into(),
+            native_collector: false,
             hits: hits.iter().map(|id| (*id).to_owned()).collect(),
             assertions: Vec::new(),
             decisions: decisions.iter().map(|id| (*id).to_owned()).collect(),

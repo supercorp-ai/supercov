@@ -19080,7 +19080,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.create_dir_all@10",
             "fs.rename@3",
             "fs.open@5",
-            "fs.file_type@9",
+            "fs.file_type#rust-runtime.region-file-type => rust-runtime.region-file-type",
             "fs.read@10",
             "fs.read@11",
             // The lock and recovery, the inputs captured and digested, the
