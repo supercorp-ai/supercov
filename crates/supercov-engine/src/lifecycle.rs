@@ -934,6 +934,7 @@ fn file_sha256(path: &Path) -> Result<[u8; 32], LifecycleError> {
     if !metadata.file_type().is_file() {
         return Err(LifecycleError::UnsafePath(path.into()));
     }
+    // fault-site: lifecycle.hash-evidence
     let mut file = fs::open(path).map_err(|source| io_error(path, source))?;
     let mut hash = Sha256::new();
     let mut buffer = [0_u8; 128 * 1024];

@@ -19079,7 +19079,9 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.create_dir_all@8",
             "fs.create_dir_all@10",
             "fs.rename@3",
-            "fs.open@5",
+            // The fifth open can be the optional archive directory sync on
+            // Windows. Name the binary and the completed archive separately.
+            "fs.open#rust-build-cache.open-artifact => rust-build-cache.open-artifact",
             "fs.file_type#rust-runtime.region-file-type => rust-runtime.region-file-type",
             "fs.read@10",
             "fs.read@11",
@@ -19127,6 +19129,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "spawn",
             // The store of copies made.
             "fs.create_dir_all#workspace.ensure-container => workspace.ensure-container",
+            "fs.open#lifecycle.hash-evidence => lifecycle.hash-evidence",
         ],
     );
     // A binary none of whose tests were asked for is listed again for how
