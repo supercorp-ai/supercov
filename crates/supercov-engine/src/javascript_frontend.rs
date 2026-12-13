@@ -86,6 +86,7 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "v8Coverage.cjs",
     "v8CoverageHook.cjs",
     "vitest.mjs",
+    "vitestWorker.mjs",
     "vitestBrowser.mjs",
     "vitestReporter.mjs",
     "vitestStrong.mjs",
@@ -3726,7 +3727,12 @@ for (const x of [1]) { break; }\n";
     fn copied_runtime_does_not_reference_unshipped_source_maps() {
         let generated = temporary("runtime-source-maps");
         copy_runtime(&generated, "collector-test").unwrap();
-        for name in ["vitest.mjs", "provenance.mjs", "atomic.mjs"] {
+        for name in [
+            "vitest.mjs",
+            "vitestWorker.mjs",
+            "provenance.mjs",
+            "atomic.mjs",
+        ] {
             let contents = fs::read_to_string(generated.join(name)).unwrap();
             assert!(
                 !contents.contains("sourceMappingURL"),

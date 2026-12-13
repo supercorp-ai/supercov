@@ -109,6 +109,10 @@ if (process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1" ||
     // They cannot import the collector without changing their module semantics,
     // and may evaluate before any ESM instrumented file imports it.
     globalThis.__supercovRuntime ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
+    globalThis.__SUPERCOV_VITEST_SETUP__ ??= async (hooks, runtime) => {
+        const { setupVitest } = await import("./vitestWorker.mjs");
+        setupVitest(hooks, runtime);
+    };
 }
 // Next.js runs a middleware and a route with `runtime = "edge"` in a VM
 // context of its own, the Edge Runtime's, and that context's global is not
