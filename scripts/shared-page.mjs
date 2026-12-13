@@ -22,7 +22,8 @@ const port = await freePort();
 
 const files = {
   'package.json': '{ "name": "shared-page", "private": true, "type": "module" }\n',
-  'server.mjs': `import { createServer } from 'node:http';\nimport { readFileSync } from 'node:fs';\n\ncreateServer((request, response) => {\n  const path = new URL(request.url, 'http://x').pathname;\n  const file = path === '/' ? 'index.html' : path.slice(1);\n  try {\n    const body = readFileSync(new URL(\`./public/\${file}\`, import.meta.url));\n    response.writeHead(200, { 'content-type': file.endsWith('.js') ? 'text/javascript' : 'text/html' });\n    response.end(body);\n  } catch {\n    response.writeHead(404);\n    response.end();\n  }\n}).listen(${port});\n`,
+  'server.mjs': `import { createServer } from 'node:http';\nimport { readFileSync } from 'node:fs';\n\ncreateServer((request, response) => {\n  const path = new URL(request.url, 'http://x').pathname;\n  if (path === '/echo') return response.end(JSON.stringify({ scope: request.headers['x-supercov-scope'], phase: request.headers['x-supercov-phase'] }));\n  const file = path === '/' ? 'index.html' : path.slice(1);\n  try {\n    const body = readFileSync(new URL(\`./public/\${file}\`, import.meta.url));\n    response.writeHead(200, { 'content-type': file.endsWith('.js') ? 'text/javascript' : 'text/html' });\n    response.end(body);\n  } catch {\n    response.writeHead(404);\n    response.end();\n  }\n}).listen(${port});\n`,
+  'public/worker.js': "self.onmessage = async () => self.postMessage(await (await fetch('/echo')).json());\n",
   'public/index.html': '<!doctype html><button id="setup">setup</button><button id="first">first</button><button id="second">second</button><p id="out"></p><script type="module" src="/app.js"></script>\n',
   'public/app.js': "export function setUp() {\n  document.getElementById('out').textContent = 'ready';\n}\n\nexport function first() {\n  document.getElementById('out').textContent = 'first';\n}\n\nexport function second() {\n  document.getElementById('out').textContent = 'second';\n}\n\ndocument.getElementById('setup').addEventListener('click', setUp);\ndocument.getElementById('first').addEventListener('click', first);\ndocument.getElementById('second').addEventListener('click', second);\n",
   'playwright.config.js': `export default {\n  testDir: 'tests',\n  workers: 1,\n  reporter: 'line',\n  use: { baseURL: 'http://127.0.0.1:${port}', browserName: 'chromium' },\n  webServer: { command: 'node server.mjs', url: 'http://127.0.0.1:${port}/', reuseExistingServer: false },\n};\n`,
@@ -30,9 +31,32 @@ const files = {
 
 test.describe.serial('one page', () => {
   let page;
+  let listeners;
+  let previous;
+  async function checkWorker(current) {
+    // An action on the test fixture updates the shared page and its worker.
+    await current.goto('about:blank');
+    const { expected, sent } = await page.evaluate(async () => {
+      const expected = { scope: globalThis.__SUPERCOV_ATTEMPT__.scopeValue, phase: globalThis.__SUPERCOV_PHASE_ID__ };
+      const sent = await new Promise((resolve) => {
+        globalThis.sharedWorker.onmessage = (event) => resolve(event.data);
+        globalThis.sharedWorker.postMessage('send');
+      });
+      return { expected, sent };
+    });
+    expect(expected.phase).toContain(':phase:');
+    expect(expected.scope).not.toBe(previous);
+    expect(sent).toEqual(expected);
+    previous = expected.scope;
+    listeners ??= page.listenerCount('worker');
+    expect(page.listenerCount('worker')).toBe(listeners);
+  }
   test.beforeAll(async ({ browser }) => {
     page = await browser.newPage({ baseURL: 'http://127.0.0.1:${port}' });
     await page.goto('/');
+    const ready = page.waitForEvent('worker');
+    await page.evaluate(() => { globalThis.sharedWorker = new Worker('/worker.js'); });
+    await ready;
     await page.click('#setup');
     await expect(page.locator('#out')).toHaveText('ready');
   });
@@ -40,12 +64,14 @@ test.describe.serial('one page', () => {
     await page.close();
   });
 
-  test('clicks first', async () => {
+  test('clicks first', async ({ page: current }) => {
+    await checkWorker(current);
     await page.click('#first');
     await expect(page.locator('#out')).toHaveText('first');
   });
 
-  test('clicks second', async () => {
+  test('clicks second', async ({ page: current }) => {
+    await checkWorker(current);
     await page.click('#second');
     await expect(page.locator('#out')).toHaveText('second');
   });
