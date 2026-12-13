@@ -1,6 +1,7 @@
 import { readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { relative, resolve, sep } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
 import { appendEvidenceRecord, writeFileWhole } from "./atomic.mjs";
@@ -97,10 +98,11 @@ export default class SupercovVitestReporter {
         this.configureProjects = configureProjects;
     }
     onTestModuleEnd() {
-        this.publishViteFiles?.();
+        this.viteFiles?.publish();
     }
     onInit(vitest) {
-        this.publishViteFiles = shareViteFiles(vitest);
+        this.viteFiles?.close();
+        this.viteFiles = shareViteFiles(vitest);
         this.configureProjects?.(vitest.projects);
         istanbulThroughCopies(vitest);
         v8ThroughCopies(vitest);
@@ -145,6 +147,7 @@ export default class SupercovVitestReporter {
     }
     /** Vitest 2 compatibility; Vitest 3+ uses onTestCaseResult above. */
     onFinished(files = []) {
+        this.viteFiles?.close();
         const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
         if (!evidenceDirectory)
             return;
@@ -196,62 +199,116 @@ export default class SupercovVitestReporter {
     }
 }
 
-// Expose only completed transforms owned by this Vitest invocation. The
-// runner assigns the temporary file name to a fetch result after writing
-// the entire module, including its inline map.
+// Vitest 3 fork workers fetch one module at a time. For a cache hit its
+// server returns only the name of a temporary file. Share those names once
+// the first file finishes. Workers still load and evaluate every module.
 export function shareViteFiles(vitest) {
-    if (!vitest.version?.startsWith("3.") || vitest.config.watch || vitest.projects?.length !== 1)
+    if (!vitest.version?.startsWith("3.") || vitest.config.watch || vitest.projects?.length !== 1 ||
+        vitest.config.pool !== "forks" || process.env.SUPERCOV_STRONG_JOB || process.env.SUPERCOV_STRONG_PLAN)
         return;
     const project = vitest.projects[0];
     const server = project.vitenode;
-    if (!project.tmpDir || !server?.fetchResult || !server.fetchCaches || vitest.config.pool !== "forks")
+    const graph = project.vite?.moduleGraph;
+    const contextKey = "__supercov_vite_files__";
+    if (!project.tmpDir || !graph || !server?.fetchCaches || !server.getChangedModule ||
+        !project.provide || !project.getProvidedContext || contextKey in project.getProvidedContext())
         return;
-    const table = resolve(project.tmpDir, "supercov-vite-files.json");
-    const published = new Map(), pending = new Map();
-    const fetch = server.fetchResult;
-    let live = true;
-    const invalidate = () => {
-        if (!live)
+    const table = resolve(project.tmpDir, "supercov-" + randomUUID() + ".json");
+    project.provide(contextKey, table);
+    let active = true;
+    const restore = [];
+    function close() {
+        if (!active)
             return;
-        live = false;
+        active = false;
         rmSync(table, { force: true });
-    };
-    const graph = project.vite.moduleGraph;
-    const graphs = new Set([graph, ...Object.values(project.vite.environments ?? {}).map(e => e.moduleGraph)]);
-    for (const target of graphs) {
-        if (!target) continue;
-        for (const name of ["invalidateModule", "invalidateAll", "onFileChange", "onFileDelete"]) {
-            const original = target[name];
-            if (typeof original !== "function") continue;
-            target[name] = function (...args) {
-                invalidate();
-                return Reflect.apply(original, this, args);
-            };
-        }
+        for (const undo of restore)
+            undo();
+        restore.length = 0;
     }
-    server.fetchResult = async function (id, mode) {
-        const result = await Reflect.apply(fetch, this, arguments);
-        if (live && (mode === "web" || mode === "ssr") && typeof result.code === "string" && !result.externalize) {
-            const key = mode + ":" + id;
-            if (published.has(key) && published.get(key).result !== result)
-                invalidate();
-            else if (!published.has(key))
-                pending.set(key, { id, mode, result });
+    function guard(target, name, changed) {
+        const original = target[name];
+        const own = Object.getOwnPropertyDescriptor(target, name);
+        function guarded(...args) {
+            if (changed(...args))
+                close();
+            return Reflect.apply(original, this, args);
         }
-        return result;
-    };
-    process.env.SUPERCOV_VITE_TABLE = table;
-    return function publish() {
-        if (!live || !pending.size) return;
-        const previous = published.size;
-        for (const [key, record] of pending) {
-            const { result, mode } = record;
-            if (typeof result.id !== "string" || !result.id.startsWith(resolve(project.tmpDir, mode) + sep))
+        target[name] = guarded;
+        restore.push(() => {
+            if (target[name] !== guarded)
+                return;
+            if (own)
+                Object.defineProperty(target, name, own);
+            else
+                delete target[name];
+        });
+    }
+    function publish() {
+        if (!active || restore.length)
+            return;
+        // Vite keys its cache by file path. Vitest names a completed file
+        // by hashing the original request, usually a root-relative URL.
+        // Match that exact spelling before sharing the reply.
+        const files = [];
+        const caches = new Map();
+        for (const mode of ["web", "ssr"]) {
+            const cache = server.fetchCaches[mode];
+            if (!(cache instanceof Map))
                 continue;
-            published.set(key, record);
-            pending.delete(key);
+            const shared = new Set();
+            for (const [file, entry] of cache) {
+                const { result, timestamp } = entry;
+                if (typeof file !== "string" || !isAbsolute(file) || /[?#]/.test(file) ||
+                    !result?.id || result.externalize || typeof result.code !== "string")
+                    continue;
+                const requests = [file];
+                const root = project.vite.config?.root;
+                if (root && file.startsWith(root + sep))
+                    requests.push("/" + relative(root, file).split(sep).join("/"));
+                const id = requests.find(request => result.id === resolve(project.tmpDir, mode,
+                    createHash("sha1").update(request).digest("hex")));
+                if (!id)
+                    continue;
+                const node = server.getChangedModule(id, file);
+                if (!node || !(timestamp >= Math.max(node.lastHMRTimestamp, node.lastInvalidationTimestamp)))
+                    continue;
+                shared.add(file);
+                files.push([mode + ":" + id, result.id]);
+            }
+            if (shared.size)
+                caches.set(cache, shared);
         }
-        if (published.size !== previous)
-            writeFileWhole(table, JSON.stringify({ pid:process.pid, files:[...published].map(([key, { result }]) => [key, result.id]) }));
+        if (!files.length)
+            return;
+        // A worker can already have read the list. Removing it before any
+        // invalidation tells that worker to use the original RPC from then
+        // on. Never republish a generation after its first invalidation.
+        const graphs = new Set([graph, ...Object.values(project.vite.environments ?? {}).map(e => e.moduleGraph)]);
+        for (const target of graphs) {
+            if (!target || typeof target.invalidateModule !== "function")
+                return close();
+            for (const name of ["invalidateModule", "invalidateAll", "onFileChange", "onFileDelete"]) {
+                if (typeof target[name] === "function")
+                    guard(target, name, () => true);
+            }
+        }
+        for (const [cache, shared] of caches) {
+            guard(cache, "clear", () => true);
+            for (const name of ["delete", "set"])
+                guard(cache, name, id => shared.has(id));
+        }
+        writeFileWhole(table, JSON.stringify({ pid: process.pid, files }));
+    }
+    return {
+        publish() {
+            try {
+                publish();
+            }
+            catch {
+                close();
+            }
+        },
+        close,
     };
 }

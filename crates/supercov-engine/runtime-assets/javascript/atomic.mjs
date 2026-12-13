@@ -308,49 +308,43 @@ export function saveCompileCache() {
     }
 }
 
-// Use the same temporary file the Vitest server returns on a cache hit.
-// Vitest reads and evaluates the module normally, in this worker's realm.
-export function useViteFiles(state, table, verify, onDone) {
-    if (!table || !state?.rpc || state.ctx?.pool !== "forks")
+// During collection only, answer repeated module requests with the exact
+// temporary file that this project's Vitest server has already returned.
+export function useViteFiles(state) {
+    const table = state?.providedContext?.__supercov_vite_files__;
+    if (typeof table !== "string" || !state.rpc || state.ctx?.pool !== "forks" || state.ctx.invalidates?.length)
         return;
     let files;
     try {
         const catalogue = JSON.parse(readFileSync(table, "utf8"));
-        if (catalogue.pid !== process.ppid) return;
+        if (catalogue.pid !== process.ppid)
+            return;
         files = new Map(catalogue.files);
-    } catch {
+    }
+    catch {
         return;
     }
-    let used = 0, checked = 0, collecting = true;
     const rpc = state.rpc;
-    async function fetch(id, mode) {
+    function fetch(id, mode) {
         const file = files.get(mode + ":" + id);
-        if (!collecting || !file || !existsSync(table) || !existsSync(file))
+        if (!file || !existsSync(table) || !existsSync(file))
             return rpc.fetch(id, mode);
-        used++;
-        if (verify) {
-            const answer = await rpc.fetch(id, mode);
-            if (answer.id !== file || answer.externalize || Object.keys(answer).length !== 1)
-                throw new Error("Vite changed a published module: " + id);
-            checked++;
-            return answer;
-        }
-        return { id: file };
+        return Promise.resolve({ id: file });
     }
-    state.rpc = new Proxy(rpc, {
+    const collecting = new Proxy(rpc, {
         get(target, name, receiver) {
-            // The test body may observe the event-loop turn a dynamic
-            // import takes. Restore the original RPC before running hooks.
-            if (name === "onCollected") {
-                collecting = false;
-                state.rpc = rpc;
-            }
+            // Hooks and tests may observe the event loop turn of a dynamic
+            // import. Restore the original RPC before running either.
+            if (name === "onCollected")
+                restore();
             return name === "fetch" ? fetch : Reflect.get(target, name, receiver);
         },
     });
-    onDone(() => {
-        state.rpc = rpc;
-        if (process.env.SUPERCOV_VITE_STATS)
-            appendFileSync(process.env.SUPERCOV_VITE_STATS, JSON.stringify({ used, checked, collecting }) + "\n");
-    });
+    function restore() {
+        files.clear();
+        if (state.rpc === collecting)
+            state.rpc = rpc;
+    }
+    state.rpc = collecting;
+    return restore;
 }

@@ -32,7 +32,9 @@ runtime.enableRuntimeSnapshotEvidence();
 // it compiled, and leaves what it compiled for the ones after.
 installCompileCache(process.env["SUPERCOV_COMPILE_CACHE"]);
 afterAll(saveCompileCache);
-useViteFiles(globalThis.__vitest_worker__, process.env.SUPERCOV_VITE_TABLE, process.env.SUPERCOV_VERIFY_VITE_TABLE, afterAll);
+const restoreFetch = useViteFiles(globalThis.__vitest_worker__);
+if (restoreFetch)
+    afterAll(restoreFetch);
 function attemptStatus(state) {
     if (state === "pass")
         return "passed";
