@@ -2690,6 +2690,7 @@ dependencies = [
  "siphasher",
  "supercov-contracts",
  "sysinfo",
+ "tempfile",
  "toml",
  "toml_edit",
  "tree-sitter",
