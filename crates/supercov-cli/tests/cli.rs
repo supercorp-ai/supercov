@@ -3286,6 +3286,206 @@ fn file_times(
     times
 }
 
+#[test]
+fn rust_recorder_setup_errors_fail_the_build_before_a_test_runs() {
+    let project = Project::empty("rust-recorder-failures");
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    if project.root.to_str().unwrap().contains(char::is_whitespace) {
+        // This project uses the embedded recorder.
+        project.supercov(&["--", "cargo", "test"]).succeeds();
+        return;
+    }
+    for (op, site) in [
+        ("fs.create_dir", "rust-runtime.recorder-parent"),
+        ("fs.create_dir", "rust-runtime.recorder-directory"),
+        ("fs.write", "rust-runtime.recorder-source"),
+        ("spawn", "rust-runtime.compile-recorder"),
+    ] {
+        let mut command = project.supercov_command(&["--", "cargo", "test"]);
+        command
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("SUPERCOV_TEST_FAULT", format!("{op}#{site}"));
+        let result = command.output().unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && fired_at(&log, site),
+            "{site}: {log}"
+        );
+        assert!(!project.root.join(".supercov/runs").exists());
+    }
+}
+
+/// Without a target cfg the recorder stays in the source, so no additional
+/// compiler command or library search path is needed.
+#[test]
+fn rust_recorder_stays_embedded_when_the_target_query_fails() {
+    let project = Project::empty("rust-recorder-no-cfg");
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    let result = project.supercov_with(
+        &["--", "cargo", "test", "--lib"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "spawn#rust-cargo-configuration.target-cfg",
+        )],
+    );
+    result.succeeds();
+    let log = result.stderr();
+    assert!(
+        fired_at(&log, "rust-cargo-configuration.target-cfg"),
+        "{log}"
+    );
+    assert!(log.contains("Rust coverage: 1 test(s)"), "{log}");
+    let workspace = project
+        .root
+        .join(".supercov/workspaces/workspace")
+        .join(project.root.file_name().unwrap());
+    assert!(!workspace.join(".supercov/recorder").exists());
+}
+
+/// A test can invoke Cargo again on the measured crate without inheriting
+/// the outer build's flags. Its program still writes into that test's region.
+#[test]
+fn rust_recorder_keeps_the_hits_of_a_nested_cargo_build() {
+    let project = Project::empty("rust-recorder-nested");
+    small_crate(&project);
+    project.write(
+        "src/main.rs",
+        "fn main() { assert_eq!(w::double(4), 8); }\n",
+    );
+    project.write(
+        "tests/nested.rs",
+        r#"#[test]
+fn builds_again() {
+    let status = std::process::Command::new(env!("CARGO"))
+        .args(["run", "--offline", "--quiet", "--target-dir", "target/nested"])
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .status().unwrap();
+    assert!(status.success());
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--test", "nested"])
+        .succeeds();
+    let line = project.supercov(&["runs", "latest", "line", "src/lib.rs:5"]);
+    line.succeeds();
+    assert!(line.stdout().contains("builds_again"), "{}", line.stdout());
+}
+
+/// The library is authenticated when a build is carried to another run.
+/// Replacing even its final byte makes the build unusable.
+#[test]
+fn rust_recorder_is_a_checked_build_input_and_never_a_coverage_subject() {
+    let project = Project::empty("rust-recorder-cache");
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    let command = ["--", "cargo", "test", "--no-run"];
+    let build = || {
+        let mut process = project.supercov_command(&command);
+        for variable in [
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_ENCODED_RUSTFLAGS",
+        ] {
+            process.env_remove(variable);
+        }
+        let output = process.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{log}");
+        assert!(!log.contains("libsupercov_collector_"), "{log}");
+        log
+    };
+    build();
+    let workspace = project
+        .root
+        .join(".supercov/workspaces/workspace")
+        .join(project.root.file_name().unwrap());
+    let directory = workspace.join(".supercov/recorder");
+    assert!(build().contains("already there: nothing to build"));
+    // A path with a space cannot be passed through Cargo's RUSTFLAGS.
+    if workspace.to_str().unwrap().contains(char::is_whitespace) {
+        assert!(!directory.exists());
+        return;
+    }
+    let file = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "rlib"))
+        .unwrap();
+    let mut bytes = std::fs::read(&file).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&file, &bytes).unwrap();
+    assert!(!build().contains("already there: nothing to build"));
+    assert_ne!(std::fs::read(&file).unwrap(), bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for original in [directory, workspace.join(".supercov")] {
+            let outside = Project::empty("rust-recorder-outside");
+            let moved = outside.root.join("moved");
+            std::fs::rename(&original, &moved).unwrap();
+            symlink(&moved, &original).unwrap();
+            assert!(!build().contains("already there: nothing to build"));
+            assert!(moved.is_dir());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_recorder_respects_the_compiler_and_cargo_flag_boundaries() {
+    for (variable, label) in [
+        ("RUSTC_WRAPPER", "wrapped"),
+        ("RUSTC_WORKSPACE_WRAPPER", "workspace-wrapper"),
+        ("CARGO_ENCODED_RUSTFLAGS", "encoded"),
+        ("RUSTFLAGS", "path with spaces"),
+    ] {
+        let project = Project::empty(label);
+        small_crate(&project);
+        project.write_script("wrapper", "#!/bin/sh\nexec \"$@\"\n");
+        project.git(&["init", "-q"]);
+        let wrapper = project.root.join("wrapper");
+        let value = if variable.ends_with("WRAPPER") {
+            wrapper.to_str().unwrap()
+        } else {
+            "-Cdebuginfo=0"
+        };
+        let result = project.supercov_with(&["--", "cargo", "test", "-q"], &[(variable, value)]);
+        result.succeeds();
+        let workspace = project
+            .root
+            .join(".supercov/workspaces/workspace")
+            .join(project.root.file_name().unwrap());
+        assert!(!workspace.join(".supercov/recorder").exists(), "{variable}");
+        assert!(
+            result.stderr().contains("Rust coverage: 2 test(s)"),
+            "{}",
+            result.stderr()
+        );
+    }
+    let project = Project::empty("refuse-recorder");
+    small_crate(&project);
+    project.write_script("compiler", "#!/bin/sh\ncase \" $* \" in *' --crate-name supercov_collector_'*) echo recorder-refused >&2; exit 1 ;; esac\nexec rustc \"$@\"\n");
+    project.git(&["init", "-q"]);
+    let compiler = project.root.join("compiler");
+    let result = project.supercov_with(
+        &["--", "cargo", "test"],
+        &[("RUSTC", compiler.to_str().unwrap())],
+    );
+    assert_ne!(result.code(), 0, "{}", result.stderr());
+    assert!(
+        result.stderr().contains("recorder-refused"),
+        "{}",
+        result.stderr()
+    );
+}
+
 /// `--no-run` builds the instrumented copy once and records no run; a run
 /// of the same command in a fresh checkout that carries the copy and the
 /// target reuses the build -- Cargo writes nothing -- and answers as a run
@@ -19075,14 +19275,14 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read_to_string@5",
             "fs.read_to_string@6",
             "fs.write@3",
-            "fs.write@4",
+            "fs.write#rust-project.write-runtime => rust-project.write-runtime",
             "fs.create_dir_all@8",
             "fs.create_dir_all@10",
             "fs.rename@3",
             // The fifth open can be the optional archive directory sync on
             // Windows. Name the binary and the completed archive separately.
             "fs.open#rust-build-cache.open-artifact => rust-build-cache.open-artifact",
-            "fs.file_type@9",
+            "fs.file_type#rust-runtime.region-file-type => rust-runtime.region-file-type",
             "fs.read@10",
             "fs.read@11",
             // The lock and recovery, the inputs captured and digested, the
@@ -19149,7 +19349,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             small_crate,
             &["--", "cargo", "nextest", "run"],
             &[
-                "fs.write@5",
+                "fs.write#rust-owned-nextest.write-plan => rust-owned-nextest.write-plan",
                 // The attempts' directory, Supercov's own path, Cargo's
                 // runner configuration resolved, the attempts listed and
                 // read, an attempt's evidence listed.
@@ -19187,10 +19387,10 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
 #[test]
 fn a_rust_run_that_cannot_put_its_wrangler_in_place_says_so() {
     for fault in [
-        "fs.create_dir_all@11",
-        "fs.write@5",
-        "fs.set_permissions@1",
-        "fs.write@6",
+        "fs.create_dir_all#rust-worker.stand-in-tools",
+        "fs.write#rust-worker.stand-in-script",
+        "fs.set_permissions#rust-worker.stand-in-mode",
+        "fs.write#rust-worker.inspector-hook",
     ] {
         let project = Project::empty("worker-stand-in");
         small_crate(&project);
@@ -19229,7 +19429,7 @@ fn a_rust_run_that_cannot_put_its_wrangler_in_place_says_so() {
             .succeeds();
         // With no wrangler installed there is none to stand in for: a test
         // that looks for one finds none, as it would without Supercov.
-        if fault != "fs.write@6" {
+        if fault != "fs.write#rust-worker.inspector-hook" {
             continue;
         }
         let bare = std::env::split_paths(&std::env::var_os("PATH").unwrap())

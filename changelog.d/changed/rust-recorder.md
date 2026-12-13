@@ -1,0 +1,1 @@
+- Native Cargo builds can compile Supercov’s Rust coverage recorder once and share its optimized code across crates. Each crate keeps its own probe state and configuration. The project keeps its original build profile.
