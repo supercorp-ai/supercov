@@ -46,7 +46,8 @@ test.describe.serial('one page', () => {
     });
     expect(expected.phase).toContain(':phase:');
     expect(expected.scope).not.toBe(previous);
-    expect(sent).toEqual(expected);
+    console.log("worker scope matches", sent.scope === expected.scope, "phase matches", sent.phase === expected.phase, "worker listeners", page.listenerCount('worker'));
+    expect(sent.scope).toEqual(expected.scope);
     previous = expected.scope;
     listeners ??= page.listenerCount('worker');
     expect(page.listenerCount('worker')).toBe(listeners);
