@@ -19498,7 +19498,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.canonicalize#12",
             "fs.canonicalize#13",
             "fs.canonicalize#14",
-            "fs.create_dir#2",
+            "fs.create_dir#rust-test-runner.test-evidence-directory => rust-test-runner.test-evidence-directory",
             "fs.read_dir#8",
             // The doctest runner: Supercov's own path resolved, the packages
             // it recorded listed and read, a doctest's evidence listed.
