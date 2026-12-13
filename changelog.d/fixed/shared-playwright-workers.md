@@ -1,0 +1,1 @@
+- Playwright workers that stay open across tests now send the current test and phase with same-origin requests. Shared pages also release their worker listeners when each test ends.
