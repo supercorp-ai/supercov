@@ -14,7 +14,8 @@ def observe():
     (cfg / 'entry.mjs').write_text('import worker from ' + json.dumps(str(bundle)) + ';\n' + (root/'source.js').read_text())
     def get(path):
         try:
-            with http.urlopen('http://127.0.0.1:8787/' + path, timeout=30) as r:
+            data = b'' if path in ('wait', 'start') else None
+            with http.urlopen('http://127.0.0.1:8787/' + path, data=data, timeout=40) as r:
                 return r.status, r.read().decode()
         except HTTPError as err:
             return err.code, str(err)
@@ -28,11 +29,12 @@ def observe():
             assert proc.poll() is None
             time.sleep(.25)
         else: raise TimeoutError('no startup')
+        assert get('start') == (200, 'active')
         pending = []
         t = threading.Thread(target=lambda:pending.append(get('wait')))
         t.start()
         for i in range(50):
-            if get('status') == (200,'active'): break
+            if get('pending') == (200,'yes'): break
             time.sleep(.1)
         else: raise TimeoutError('no active state')
         time.sleep(1)
@@ -56,6 +58,7 @@ def run(binary):
     Path('source.js').write_text('''
 import { DurableObject } from 'cloudflare:workers';
 const sessions = new Map();
+let holding = false;
 export default class extends worker {
   async fetch(r) {
     if (new URL(r.url).pathname === '/ready') return super.fetch(r);
@@ -63,8 +66,11 @@ export default class extends worker {
   }
 }
 export class Session extends DurableObject { async fetch(r) {
-  if (new URL(r.url).pathname === '/wait') {
-    sessions.set(this.ctx.id.toString(), 'active');
+  const path = new URL(r.url).pathname;
+  if (path === '/start') sessions.set(this.ctx.id.toString(), 'active');
+  if (path === '/pending') return new Response(holding ? 'yes' : 'no');
+  if (path === '/wait') {
+    holding = true;
     await new Promise(resolve => setTimeout(resolve,15000));
     return new Response(null,{status:204});
   }

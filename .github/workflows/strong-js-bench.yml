@@ -1,4 +1,4 @@
-name: Observe Durable Object requests across repeated Worker builds
+name: Observe a held POST and earlier Durable Object state across Worker builds
 on: workflow_dispatch
 permissions:
   contents: read
