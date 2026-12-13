@@ -20995,8 +20995,13 @@ fn a_workspace_whose_git_repository_cannot_be_made_runs_without_one() {
 #[test]
 fn a_run_that_cannot_bring_back_what_its_tests_wrote_says_so() {
     for (fault, said) in [
-        ("fs.read_dir@54", "workspaces"),
-        ("fs.read_dir@55", "/out"),
+        // The baseline visits the root, src and test. Target the second
+        // walk by name, independently of any cache reads in between.
+        (
+            "fs.read_dir#workspace.walk-output-files.read-dir@4",
+            "workspaces",
+        ),
+        ("fs.read_dir#workspace.walk-output-files.read-dir@5", "/out"),
         ("fs.read#workspace.naming-the-project.read", "workspaces"),
         ("fs.create_dir_all@19", "/out: injected fault at fs"),
         ("fs.write@6", "out/note.txt"),
