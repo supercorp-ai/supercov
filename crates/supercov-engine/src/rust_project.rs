@@ -1043,6 +1043,15 @@ pub fn prepare_rust_project_for(
 
     let token = manifest_token(&manifest);
     probes.token = token.clone();
+    let support = std::env::var_os("SUPERCOV_DIAGNOSTIC_COLLECTOR");
+    if let Some(dir) = &support {
+        crate::rust_runtime::build_collector(Path::new(dir), &token, &probes).map_err(
+            |reason| RustProjectError::Instrument {
+                file: "collector".into(),
+                reason,
+            },
+        )?;
+    }
     let mut crate_roots = Vec::new();
     let mut crate_files = Vec::new();
     // A workspace has a crate at least.
@@ -1066,8 +1075,11 @@ pub fn prepare_rust_project_for(
             if worker_roots.contains_key(&root) {
                 probes.workers.insert(key.clone());
             }
-            let runtime =
-                render_rust_region_runtime(&runtime_module, &token, &key, &probes, &crate_cfgs);
+            let runtime = if support.is_some() {
+                crate::rust_runtime::native_bindings(&runtime_module, &token, &probes, &crate_cfgs)
+            } else {
+                render_rust_region_runtime(&runtime_module, &token, &key, &probes, &crate_cfgs)
+            };
             crate_files.push((
                 key,
                 owners

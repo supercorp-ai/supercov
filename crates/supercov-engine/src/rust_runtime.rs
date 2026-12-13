@@ -120,12 +120,89 @@ pub fn render_rust_region_runtime(
     // Every name here is Supercov's own: the runtime module chosen to clash
     // with none of the crate's, the instrumentation's hex token and a crate
     // key of it, and gates the instrumenter read with `cfg!`'s parser.
+    render(
+        REGION_TEMPLATE,
+        module_name,
+        token,
+        crate_key,
+        layout,
+        crate_cfgs,
+    )
+}
+
+pub(crate) fn native_bindings(
+    module_name: &str,
+    token: &str,
+    layout: &crate::rust_instrumenter::RustProbeLayout,
+    crate_cfgs: &[usize],
+) -> String {
+    render(
+        include_str!("../runtime-assets/rust-native-bindings.rs"),
+        module_name,
+        token,
+        "",
+        layout,
+        crate_cfgs,
+    )
+}
+
+// A paired-run experiment. The workflow supplies an empty directory for the
+// cold run and keeps only that run's library for its subsequent warm rounds.
+pub(crate) fn build_collector(
+    dir: &Path,
+    token: &str,
+    layout: &crate::rust_instrumenter::RustProbeLayout,
+) -> Result<(), String> {
+    let code = render(
+        include_str!("../runtime-assets/rust-native-collector.rs"),
+        "",
+        token,
+        "",
+        layout,
+        &[],
+    );
+    let input = dir.join("collector.rs");
+    if input.is_file() {
+        if fs::read_to_string(&input).map_err(|e| e.to_string())? != code {
+            return Err("changed collector".to_string());
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    fs::write(&input, code).map_err(|e| e.to_string())?;
+    let result = std::process::Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-name",
+            "supercov_collector",
+            "--crate-type=rlib",
+            "-O",
+            "--out-dir",
+        ])
+        .arg(dir)
+        .arg(&input)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).to_string());
+    }
+    Ok(())
+}
+
+fn render(
+    template: &str,
+    module_name: &str,
+    token: &str,
+    crate_key: &str,
+    layout: &crate::rust_instrumenter::RustProbeLayout,
+    crate_cfgs: &[usize],
+) -> String {
     let mut table = String::new();
     for ordinal in crate_cfgs {
         let predicate = &layout.cfgs[*ordinal].predicate;
         table.push_str(&format!("({ordinal}, cfg!({predicate})), "));
     }
-    REGION_TEMPLATE
+    template
         .replace("__SUPERCOV_MODULE__", module_name)
         .replace("__SUPERCOV_HITS__", &layout.hits.len().to_string())
         .replace(
@@ -1415,32 +1492,50 @@ fn main() {
             "{}",
             transformed.code
         );
-        let runtime = region_runtime(&transformed.probes);
         let directory = temporary_directory("dedup");
-        let input = directory.join("main.rs");
-        let binary = directory.join("program");
-        let evidence = directory.join("evidence");
-        fs::write(&input, format!("{}\n{runtime}", transformed.code)).unwrap();
-        let compile = Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(&input)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
-        assert!(
-            compile.status.success(),
-            "{}",
-            String::from_utf8_lossy(&compile.stderr)
-        );
-        let output = Command::new(&binary)
-            .env("SUPERCOV_RUST_EVIDENCE_DIR", &evidence)
-            .output()
-            .unwrap();
-        assert_eq!(output.stdout, b"61\n");
-        let files = read_regions(&evidence, &transformed.probes);
-        let observations = files.values().next().unwrap();
+        super::build_collector(&directory, TOKEN, &transformed.probes).unwrap();
+        let run = |runtime: String, name: &str| {
+            let input = directory.join("main.rs");
+            let binary = directory.join("program");
+            let evidence = directory.join(name);
+            fs::write(&input, format!("{}\n{runtime}", transformed.code)).unwrap();
+            let compile = Command::new("rustc")
+                .arg("-L")
+                .arg(&directory)
+                .arg("--edition=2024")
+                .arg(&input)
+                .arg("-o")
+                .arg(&binary)
+                .output()
+                .unwrap();
+            assert!(
+                compile.status.success(),
+                "{}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+            let output = Command::new(&binary)
+                .env("SUPERCOV_RUST_EVIDENCE_DIR", &evidence)
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout, b"61\n");
+            let files = read_regions(&evidence, &transformed.probes);
 
+            assert_eq!(files.len(), 1);
+            let entries = files.into_values().next().unwrap();
+            assert!(entries.iter().all(|e| e.thread == entries[0].thread));
+            entries
+        };
+        let control = run(region_runtime(&transformed.probes), "control");
+        let observations = run(
+            super::native_bindings("__supercov_runtime_v1", TOKEN, &transformed.probes, &[]),
+            "native",
+        );
+        assert!(
+            observations
+                .iter()
+                .map(|e| &e.observation)
+                .eq(control.iter().map(|e| &e.observation))
+        );
         // The assertion ran on every iteration. Its first success
         // precedes the first decision, even after 63 more returns.
         let mut assertions = observations.iter().enumerate().filter(|(_, entry)| {
@@ -1463,7 +1558,7 @@ fn main() {
 
         // `doubled > 4` runs 64 times; its hit is recorded once.
         let mut hits = BTreeMap::<&str, usize>::new();
-        for entry in observations {
+        for entry in &observations {
             if let RustProbeObservation::Hit { id } = &entry.observation {
                 *hits.entry(id.as_str()).or_default() += 1;
             }
