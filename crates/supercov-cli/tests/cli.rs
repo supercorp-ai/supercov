@@ -8520,6 +8520,85 @@ it("reads", () => {
     );
 }
 
+/// Vitest initializes its environment before setup files run. Native imports
+/// and requires through the checkout must both reach the instrumented copy
+/// in time for the test file's setup to receive the hits.
+#[cfg(unix)]
+#[test]
+fn vitest_records_the_environment_before_setup_files_run() {
+    let project = linked_project(
+        "vitest-early-imports",
+        &[
+            (
+                "package.json",
+                r#"{ "name": "early-imports", "type": "module" }"#,
+            ),
+            (
+                "vitest.config.js",
+                "export default { test: { pool: 'forks', environment: './custom-env.js' } };\n",
+            ),
+            (
+                "custom-env.js",
+                r#"import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+export default {
+  name: "custom",
+  viteEnvironment: "ssr",
+  async setup(global) {
+    const src = process.env.FIXTURE_ROOT + "/src/";
+    const add = createRequire(import.meta.url)(src + "add.cjs");
+    // Run Node's import directly, outside Vite's module runner.
+    const load = Function("url", "return import(url)");
+    const { twice } = await load(pathToFileURL(src + "twice.js").href);
+    global.answer = twice(add(20));
+    return { teardown() { delete global.answer; } };
+  },
+};
+"#,
+            ),
+            (
+                "src/add.cjs",
+                "module.exports = function add(n) {\n  return n + 1;\n};\n",
+            ),
+            (
+                "src/twice.js",
+                "export function twice(n) {\n  if (n > 0) return 2 * n;\n  return 0;\n}\n",
+            ),
+            (
+                "test/env.test.js",
+                r#"import { expect, test } from "vitest";
+test("uses the environment", () => expect(globalThis.answer).toBe(42));
+"#,
+            ),
+        ],
+    );
+    let root = project.root.canonicalize().unwrap();
+    project
+        .supercov_with(
+            &["--", "node_modules/.bin/vitest", "run"],
+            &[("FIXTURE_ROOT", root.to_str().unwrap())],
+        )
+        .succeeds();
+    for place in ["src/add.cjs:2", "src/twice.js:2"] {
+        let line = project
+            .supercov(&["runs", "latest", "line", place, "--json"])
+            .json();
+        let tests = line["data"]["tests"].as_array().unwrap();
+        assert!(
+            tests
+                .iter()
+                .any(|test| test["name"] == "test/env.test.js > module setup"),
+            "{place}: {line}"
+        );
+        assert!(
+            !tests
+                .iter()
+                .any(|test| test["name"] == "uses the environment"),
+            "{place}: {line}"
+        );
+    }
+}
+
 /// Vitest reads `@vitest-environment` (and `@jest-environment`) anywhere in
 /// a test file; a rewritten file keeps each where the file had it, and each
 /// test runs where it asks to, the project's default a browser-like
