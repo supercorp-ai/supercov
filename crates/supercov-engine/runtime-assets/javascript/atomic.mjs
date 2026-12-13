@@ -307,3 +307,44 @@ export function saveCompileCache() {
         // A cache that cannot be written is compiled again next time.
     }
 }
+
+// During collection only, answer repeated module requests with the exact
+// temporary file that this project's Vitest server has already returned.
+export function useViteFiles(state) {
+    const table = state?.providedContext?.__supercov_vite_files__;
+    if (typeof table !== "string" || !state.rpc || state.ctx?.pool !== "forks" || state.ctx.invalidates?.length)
+        return;
+    let files;
+    try {
+        const catalogue = JSON.parse(readFileSync(table, "utf8"));
+        if (catalogue.pid !== process.ppid)
+            return;
+        files = new Map(catalogue.files);
+    }
+    catch {
+        return;
+    }
+    const rpc = state.rpc;
+    function fetch(id, mode) {
+        const file = files.get(mode + ":" + id);
+        if (!file || !existsSync(table) || !existsSync(file))
+            return rpc.fetch(id, mode);
+        return Promise.resolve({ id: file });
+    }
+    const collecting = new Proxy(rpc, {
+        get(target, name, receiver) {
+            // Hooks and tests may observe the event loop turn of a dynamic
+            // import. Restore the original RPC before running either.
+            if (name === "onCollected")
+                restore();
+            return name === "fetch" ? fetch : Reflect.get(target, name, receiver);
+        },
+    });
+    function restore() {
+        files.clear();
+        if (state.rpc === collecting)
+            state.rpc = rpc;
+    }
+    state.rpc = collecting;
+    return restore;
+}
