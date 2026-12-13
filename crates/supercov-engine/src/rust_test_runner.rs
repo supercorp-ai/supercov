@@ -2590,6 +2590,7 @@ pub fn run_prepared_rust_tests(
             "[supercov] wasm tests run in {browser} are not measured: Supercov reads a browser's wasm through Chrome only (`wasm-pack test --chrome`)"
         );
     }
+    let discovery = Instant::now();
     let target_libdir = if artifacts.is_empty() {
         PathBuf::new()
     } else {
@@ -2632,6 +2633,72 @@ pub fn run_prepared_rust_tests(
     }
     // Each child runs just one test. Apply libtest's concurrency setting
     // here, where the independent test processes are actually scheduled.
+    eprintln!(
+        "diagnostic_discovery_us={} tasks={} artifacts={}",
+        discovery.elapsed().as_micros(),
+        tasks.len(),
+        artifacts.len()
+    );
+    // Diagnostic branch only. Re-run each already instrumented public
+    // harness in isolation from the end-to-end trials. No result or
+    // coverage is ever published by this experiment.
+    if std::env::var_os("HARNESS_BUDGET_ONLY").is_some() {
+        assert!(launcher.runner.is_none() && !tasks.is_empty());
+        for sample in 0..4 {
+            let start = Instant::now();
+            let mut cases = 0;
+            let mut ignored = 0;
+            let mut runs = 0;
+            for (index, artifact) in artifacts.iter().enumerate() {
+                let folder = evidence_root.join(format!("diagnostic-{sample}-{index}"));
+                fs::create_dir(&folder).unwrap();
+                let mut cmd = launcher.command(&artifact.executable, Some(&folder));
+                cmd.arg("--format=pretty")
+                    .current_dir(&artifact.package_directory)
+                    .envs(instrumented_stack_environment())
+                    .env(crate::rust_runtime::RUN_ID_ENV, run_id)
+                    .envs(dynamic_library_environment(
+                        &target_libdir,
+                        &artifact.executable,
+                    ))
+                    .envs(crate::rust_runtime::evidence_environment(
+                        &project.probes.token,
+                        &folder,
+                    ));
+                let outcome = crate::child_signal_guard::output(&mut cmd).unwrap();
+                let stdout = String::from_utf8_lossy(&outcome.stdout);
+                assert!(
+                    outcome.status.success(),
+                    "{stdout} {}",
+                    String::from_utf8_lossy(&outcome.stderr)
+                );
+                let mut expected = tasks
+                    .iter()
+                    .filter(|t| t.artifact_index == index)
+                    .map(|t| t.test.as_str())
+                    .collect::<BTreeSet<_>>();
+                for row in stdout.lines().filter_map(|s| s.strip_prefix("test ")) {
+                    if let Some((name, result)) = row.rsplit_once(" ... ") {
+                        assert!(result == "ok" || result.starts_with("ignored"), "{row}");
+                        let name = name.strip_suffix(" - should panic").unwrap_or(name);
+                        assert!(expected.remove(name), "unexpected {name}");
+                        cases += 1;
+                        ignored += usize::from(result.starts_with("ignored"));
+                    }
+                }
+                assert!(expected.is_empty(), "{expected:?}");
+                runs += 1;
+            }
+            assert_eq!(cases, tasks.len());
+            eprintln!(
+                "diagnostic_native_us={} sample={sample} harnesses={runs} tasks={cases} ignored={ignored}",
+                start.elapsed().as_micros()
+            );
+        }
+        // Never allow this run to be mistaken for per-test coverage.
+        std::process::exit(42);
+    }
+    let started_isolated = Instant::now();
     let requested = libtest_selection.test_threads;
     let workers = libtest_parallelism(requested).min(tasks.len().max(1));
     let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
@@ -2725,6 +2792,11 @@ pub fn run_prepared_rust_tests(
             });
         });
     });
+    eprintln!(
+        "diagnostic_isolated_us={} tasks={}",
+        started_isolated.elapsed().as_micros(),
+        tasks.len()
+    );
     let mut outcomes = outcomes
         .into_inner()
         .expect("Rust test result lock poisoned")
