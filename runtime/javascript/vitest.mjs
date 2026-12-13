@@ -32,6 +32,8 @@ runtime.enableRuntimeSnapshotEvidence();
 // it compiled, and leaves what it compiled for the ones after.
 installCompileCache(process.env["SUPERCOV_COMPILE_CACHE"]);
 afterAll(saveCompileCache);
+if (process.env.SUPERCOV_REGION_CENSUS)
+    afterAll(() => runtime.flushCensus());
 function attemptStatus(state) {
     if (state === "pass")
         return "passed";

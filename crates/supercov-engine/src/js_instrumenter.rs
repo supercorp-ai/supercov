@@ -7539,7 +7539,7 @@ impl<'a> StatementProbeTransformer<'a> {
     /// The probe's text, as the code generator prints it.
     fn probe_text(&self, target: &PointTarget) -> String {
         let index = crate::js_edits::number(target.index);
-        if self.loop_depth > 0 {
+        if self.loop_depth > 0 && std::env::var_os("SUPERCOV_REGION_CENSUS").is_none() {
             format!(
                 "{}[{index}]==={}.e||{}({index});",
                 self.probe_hits_v2, self.probe_clock_v2, self.coverage_hit_v2
@@ -7550,7 +7550,7 @@ impl<'a> StatementProbeTransformer<'a> {
     }
 
     fn probe(&self, target: &PointTarget) -> Statement<'a> {
-        if self.loop_depth > 0 {
+        if self.loop_depth > 0 && std::env::var_os("SUPERCOV_REGION_CENSUS").is_none() {
             probe_v2_hit(
                 self.ast,
                 &self.coverage_hit_v2,

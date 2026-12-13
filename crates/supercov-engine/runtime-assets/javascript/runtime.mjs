@@ -2676,6 +2676,88 @@ function probePointName(file, place) {
 function probeDecisionName(file, place) {
   return probePlaceName(file.decisionNames, file.decisionAliases, file.decisionWidths.length, "d", file.key, place);
 }
+// Diagnostic run only. Count visits by function and sample the other slots
+// at a repeated probe. No observation is suppressed or created by the sampler.
+const censusFiles = [];
+function censusFile(file, directory) {
+  const fs = process.getBuiltinModule("node:fs");
+  const path = directory + "/" + file.key + ".json";
+  if (!fs.existsSync(path))
+    throw new Error("Missing table " + file.key);
+  const { groups, hits, decisions } = JSON.parse(fs.readFileSync(path, "utf8"));
+  const counts = groups.map(() => [0,0,0,0,0,0,0]);
+  const seen = new Uint32Array(groups.length);
+  const ticks = new Uint32Array(groups.length);
+  const hit = file.hit;
+  const end = file.end;
+  const clock = file.clock;
+  const scan = (g, epoch) => {
+    const row = counts[g];
+    row[4]++;
+    if (seen[g] === epoch) {
+      row[5]++;
+      row[6]++;
+      return;
+    }
+    const group = groups[g];
+    for (const i of group.p) {
+      if (file.hitEpochs[i] !== epoch) return;
+    }
+    row[5]++;
+    for (const [i, need] of group.d) {
+      const table = file.decisionEpochs[i];
+      if (!table || table.size !== void 0) return;
+      let found = 0;
+      for (let k=0;k<table.length;k++)
+        if (table[k] === epoch && ++found >= need) break;
+      if (found < need) return;
+    }
+    seen[g] = epoch;
+    row[6]++;
+  };
+  file.hit = index => {
+    const g = hits[index];
+    const row = counts[g];
+    row[0]++;
+    const epoch = clock.e;
+    if (file.hitEpochs[index] !== epoch) {
+      row[1]++;
+      hit(index);
+    } else {
+      if ((ticks[g]++ & 127) === 0) scan(g,epoch);
+    }
+  };
+  file.end = (index, encoded, outcome) => {
+    if (encoded === 0) return;
+    const g = decisions[index];
+    const row = counts[g];
+    row[2]++;
+    const epoch = clock.e;
+    const table = file.decisionEpochs[index];
+    if (clock.fast && table && table.size === void 0 && table[encoded * 2 + (outcome ? 1 : 0)] === epoch) {
+      if ((ticks[g]++ & 127) === 0) scan(g,epoch);
+      return;
+    }
+    row[3]++;
+    end(index,encoded,outcome);
+  };
+  // Other operations reference these tables too. Leave those operations
+  // intact. The census estimates the opportunity in the bound calls alone.
+  censusFiles.push(() => {
+    const rows = [];
+    for (let i=0; i<counts.length; i++) {
+      if (counts[i][0]+counts[i][2] > 0) {
+        rows.push([file.key,i,...counts[i].slice(0,7)]);
+        counts[i].fill(0);
+      }
+    }
+    if (rows.length)
+      fs.appendFileSync(directory + "/calls-" + process.pid + ".jsonl",JSON.stringify(rows)+"\n");
+  });
+}
+function flushCensus() {
+  for (const write of censusFiles) write();
+}
 function registerProbeV2(definition) {
   var _a8, _b;
   const pointCount = definition.points;
@@ -2755,6 +2837,8 @@ function registerProbeV2(definition) {
     if (state.probeV2Clock.fast && Number.isNaN(state.probeV2Clock.e))
       activateProbeV2Context(currentRequestContext());
   }
+  if (typeof process !== "undefined" && process.env && process.env.SUPERCOV_REGION_CENSUS)
+    censusFile(file, process.env.SUPERCOV_REGION_CENSUS);
   return file;
 }
 // Vitest evaluates a module again for every test file, and each evaluation
@@ -4006,6 +4090,7 @@ function recordDecision(decision, vector, encoded) {
   }
 }
 const directRuntimeApi = {
+  flushCensus,
   activateCoverageScope,
   beginBufferedServerEvidence,
   bindCoverageContext,
