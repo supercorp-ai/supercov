@@ -71,7 +71,33 @@ jobs:
       # The benchmark, likewise with the release build above, and held to the
       # last release built from its tag the same way: against the published
       # fat-LTO build, the profile alone read 1.05x.
-      - run: node scripts/rust-transform-benchmark.mjs
+      - name: Compare with the last release even if npm is unavailable
+        run: |
+          set -euo pipefail
+          node scripts/rust-transform-benchmark.mjs
+          mkdir -p "$RUNNER_TEMP/diagnostic"
+          export REAL_GIT=$(command -v git)
+          cat >"$RUNNER_TEMP/diagnostic/git" <<'GIT'
+          #!/bin/bash
+          if [[ $1 == ls-remote && ! -f $RUNNER_TEMP/first-lookup ]]; then
+            touch "$RUNNER_TEMP/first-lookup"
+            echo 'simulated failed first tag listing' >&2
+            exit 1
+          fi
+          exec "$REAL_GIT" "$@"
+          GIT
+          cat >"$RUNNER_TEMP/diagnostic/npm" <<'NPM'
+          #!/bin/bash
+          touch "$RUNNER_TEMP/registry-used"
+          exit 1
+          NPM
+          chmod +x "$RUNNER_TEMP/diagnostic/"*
+          export PATH="$RUNNER_TEMP/diagnostic:$PATH"
+          sed -i 's/"engineMedianMsMax": 50/"engineMedianMsMax": 0/' benchmarks/rust-transform-budget.json
+          node scripts/rust-transform-benchmark.mjs 2>&1 | tee "$RUNNER_TEMP/check"
+          grep -F 'beside 5.1.1 built the same way' "$RUNNER_TEMP/check"
+          test -e "$RUNNER_TEMP/first-lookup"
+          test ! -e "$RUNNER_TEMP/registry-used"
         env:
           SUPERCOV_RUST_BINARY: target/x86_64-unknown-linux-gnu/release/supercov
           SUPERCOV_BENCHMARK_REFERENCE_BUILD: cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28 -p supercov
