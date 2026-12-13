@@ -1,12 +1,13 @@
 //! The region runtime for owned Rust probes, and its strict reader.
 //!
-//! Each instrumented crate carries a copy of the runtime
-//! (`runtime-assets/rust-region-runtime.rs`); every copy in a process maps
-//! one region, a slot per probe holding its first sighting's sequence and
+//! Each instrumented crate owns its state. The recorder code is shared
+//! by native crates or embedded when the build needs its own compiler.
+//! All crates of a process map one region, holding each probe's sequence and
 //! thread. The runtime never computes coverage: the reader rebuilds the
 //! records in execution order and the evidence model takes them from there.
 
 use crate::fault_fs as fs;
+use crate::fault_process::Launch;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -120,12 +121,97 @@ pub fn render_rust_region_runtime(
     // Every name here is Supercov's own: the runtime module chosen to clash
     // with none of the crate's, the instrumentation's hex token and a crate
     // key of it, and gates the instrumenter read with `cfg!`'s parser.
+    let template = include_str!("../runtime-assets/rust-probe-bindings.rs");
+    let backend =
+        format!("mod backend {{ {REGION_TEMPLATE} }}").replace("__SUPERCOV_INLINE__", "always");
+    // A test can build this same source again with its own Cargo command.
+    // Only the build given this recorder's search paths can link the library.
+    // A nested build keeps the same token, layout and crate-specific exports.
+    let backend = if layout.native_collector {
+        let name = format!("supercov_collector_{token}");
+        format!("#[cfg({name})] extern crate {name} as backend;\n    #[cfg(not({name}))] {backend}")
+    } else {
+        backend
+    };
+    render(
+        &template.replace("__SUPERCOV_BACKEND__", &backend),
+        module_name,
+        token,
+        crate_key,
+        layout,
+        crate_cfgs,
+    )
+}
+
+pub(crate) const COLLECTOR_DIR: &str = ".supercov/recorder";
+
+pub(crate) fn collector_file(token: &str) -> String {
+    format!("{COLLECTOR_DIR}/libsupercov_collector_{token}.rlib")
+}
+
+/// Rustc needs the crate directly when building a measured module and
+/// as a dependency when linking that module into another executable.
+/// Keep this directory off the native linker and framework search paths.
+pub(crate) fn collector_flags(directory: &Path) -> [String; 2] {
+    ["crate", "dependency"].map(|kind| format!("-L{kind}={}", directory.display()))
+}
+
+/// The compiler selected for the command builds Supercov's own library
+/// with optimization. The application keeps its own profile.
+pub(crate) fn build_collector(
+    mut command: std::process::Command,
+    workspace: &Path,
+    token: &str,
+    layout: &crate::rust_instrumenter::RustProbeLayout,
+) -> Result<(), String> {
+    let dir = workspace.join(COLLECTOR_DIR);
+    let name = format!("supercov_collector_{token}");
+    let code = render(REGION_TEMPLATE, "recorder", token, "native", layout, &[])
+        .replace("__SUPERCOV_INLINE__", "never");
+    let input = dir.join("collector.rs");
+    // Only a freshly prepared workspace gets a library. Create the
+    // reserved directory ourselves, rejecting a pre-existing link.
+    // fault-site: rust-runtime.recorder-parent
+    fs::create_dir(workspace.join(".supercov")).map_err(|e| e.to_string())?;
+    // fault-site: rust-runtime.recorder-directory
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    // fault-site: rust-runtime.recorder-source
+    fs::write(&input, code).map_err(|e| e.to_string())?;
+    let result = command
+        .current_dir(workspace)
+        .args([
+            "--edition=2021",
+            "--crate-name",
+            &name,
+            "--crate-type=rlib",
+            "-O",
+            "--out-dir",
+        ])
+        .arg(&dir)
+        .arg(&input)
+        // fault-site: rust-runtime.compile-recorder
+        .launch_output()
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).to_string());
+    }
+    Ok(())
+}
+
+fn render(
+    template: &str,
+    module_name: &str,
+    token: &str,
+    crate_key: &str,
+    layout: &crate::rust_instrumenter::RustProbeLayout,
+    crate_cfgs: &[usize],
+) -> String {
     let mut table = String::new();
     for ordinal in crate_cfgs {
         let predicate = &layout.cfgs[*ordinal].predicate;
         table.push_str(&format!("({ordinal}, cfg!({predicate})), "));
     }
-    REGION_TEMPLATE
+    template
         .replace("__SUPERCOV_MODULE__", module_name)
         .replace("__SUPERCOV_HITS__", &layout.hits.len().to_string())
         .replace(
@@ -453,6 +539,7 @@ pub fn read_rust_region_directory(
         if !name.starts_with(&format!("{token}-")) || !name.ends_with(".region") {
             continue;
         }
+        // fault-site: rust-runtime.region-file-type
         if !fs::file_type(&entry)
             .map_err(|error| RustProbeReadError::Io(error.to_string()))?
             .is_file()
@@ -1415,32 +1502,62 @@ fn main() {
             "{}",
             transformed.code
         );
-        let runtime = region_runtime(&transformed.probes);
         let directory = temporary_directory("dedup");
-        let input = directory.join("main.rs");
-        let binary = directory.join("program");
-        let evidence = directory.join("evidence");
-        fs::write(&input, format!("{}\n{runtime}", transformed.code)).unwrap();
-        let compile = Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(&input)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
-        assert!(
-            compile.status.success(),
-            "{}",
-            String::from_utf8_lossy(&compile.stderr)
-        );
-        let output = Command::new(&binary)
-            .env("SUPERCOV_RUST_EVIDENCE_DIR", &evidence)
-            .output()
-            .unwrap();
-        assert_eq!(output.stdout, b"61\n");
-        let files = read_regions(&evidence, &transformed.probes);
-        let observations = files.values().next().unwrap();
+        super::build_collector(
+            Command::new("rustc"),
+            &directory,
+            TOKEN,
+            &transformed.probes,
+        )
+        .unwrap();
+        let mut layout = transformed.probes.clone();
+        layout.native_collector = true;
+        let runtime = region_runtime(&layout);
+        let run = |name: &str, native: bool| {
+            let input = directory.join("main.rs");
+            let binary = directory.join("program");
+            let evidence = directory.join(name);
+            fs::write(&input, format!("{}\n{runtime}", transformed.code)).unwrap();
+            let mut compiler = Command::new("rustc");
+            if native {
+                compiler
+                    .arg(format!("--cfg=supercov_collector_{TOKEN}"))
+                    .args(super::collector_flags(
+                        &directory.join(super::COLLECTOR_DIR),
+                    ));
+            }
+            let compile = compiler
+                .arg("--edition=2024")
+                .arg(&input)
+                .arg("-o")
+                .arg(&binary)
+                .output()
+                .unwrap();
+            assert!(
+                compile.status.success(),
+                "{}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+            let output = Command::new(&binary)
+                .env("SUPERCOV_RUST_EVIDENCE_DIR", &evidence)
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout, b"61\n");
+            let files = read_regions(&evidence, &transformed.probes);
 
+            assert_eq!(files.len(), 1);
+            let entries = files.into_values().next().unwrap();
+            assert!(entries.iter().all(|e| e.thread == entries[0].thread));
+            entries
+        };
+        let control = run("control", false);
+        let observations = run("native", true);
+        assert!(
+            observations
+                .iter()
+                .map(|e| &e.observation)
+                .eq(control.iter().map(|e| &e.observation))
+        );
         // The assertion ran on every iteration. Its first success
         // precedes the first decision, even after 63 more returns.
         let mut assertions = observations.iter().enumerate().filter(|(_, entry)| {
@@ -1463,7 +1580,7 @@ fn main() {
 
         // `doubled > 4` runs 64 times; its hit is recorded once.
         let mut hits = BTreeMap::<&str, usize>::new();
-        for entry in observations {
+        for entry in &observations {
             if let RustProbeObservation::Hit { id } = &entry.observation {
                 *hits.entry(id.as_str()).or_default() += 1;
             }
@@ -1631,6 +1748,7 @@ fn main() {
     fn layout(hits: &[&str], decisions: &[&str]) -> RustProbeLayout {
         RustProbeLayout {
             token: TOKEN.into(),
+            native_collector: false,
             hits: hits.iter().map(|id| (*id).to_owned()).collect(),
             assertions: Vec::new(),
             decisions: decisions.iter().map(|id| (*id).to_owned()).collect(),

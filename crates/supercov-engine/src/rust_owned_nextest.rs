@@ -175,6 +175,7 @@ pub(crate) fn run_nextest(
             })
             .collect(),
     };
+    // fault-site: rust-owned-nextest.write-plan
     fs::write(
         root.join(PLAN_FILE),
         serde_json::to_vec(&runner_plan).expect("plain data serializes"),

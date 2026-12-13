@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{coverage_report::CoverageManifest, lifecycle::atomic_write, run_store::RunIntegrity};
 
-pub const RUST_BUILD_CACHE_SCHEMA_VERSION: u32 = 5;
+pub const RUST_BUILD_CACHE_SCHEMA_VERSION: u32 = 6;
 const CACHE_FILE: &str = ".supercov/rust-build-cache.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +117,25 @@ fn safe_relative(value: &str) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
-fn digest_files(root: &Path, files: &[String]) -> Option<String> {
+fn digest_inputs(
+    root: &Path,
+    files: &[String],
+    probes: &crate::rust_instrumenter::RustProbeLayout,
+) -> Option<String> {
+    let recorder = if probes.native_collector {
+        if !regular_directory(&root.join(".supercov"))
+            || !regular_directory(&root.join(crate::rust_runtime::COLLECTOR_DIR))
+        {
+            return None;
+        }
+        Some(crate::rust_runtime::collector_file(&probes.token))
+    } else {
+        None
+    };
+    digest_files(root, files.iter().chain(recorder.iter()))
+}
+
+fn digest_files<'a>(root: &Path, files: impl IntoIterator<Item = &'a String>) -> Option<String> {
     let mut digest = Sha256::new();
     for relative in files {
         if !safe_relative(relative) {
@@ -242,7 +260,7 @@ pub fn read_rust_build_cache(
             .source_files
             .windows(2)
             .any(|pair| pair[0] >= pair[1])
-        || digest_files(workspace, &metadata.source_files).as_deref()
+        || digest_inputs(workspace, &metadata.source_files, &metadata.probes).as_deref()
             != Some(metadata.instrumented_source_sha256.as_str())
         || !artifacts_match(target_directory, &metadata.artifacts)
     {
@@ -267,7 +285,7 @@ pub fn write_rust_build_cache(
     let mut source_files = source_files.to_vec();
     source_files.sort();
     source_files.dedup();
-    let instrumented_source_sha256 = digest_files(workspace, &source_files)
+    let instrumented_source_sha256 = digest_inputs(workspace, &source_files, probes)
         .ok_or_else(|| "could not authenticate instrumented Rust sources".to_owned())?;
     let target_directory = rust_target_directory(project_root);
     let metadata = RustBuildCacheMetadata {

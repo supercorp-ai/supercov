@@ -67,6 +67,7 @@ use crate::{
 /// Set on `cargo test --doc` so this program, named as `RUSTDOC`, knows it is
 /// the wrapper and where the run collects results.
 pub const WRAPPER_ROOT_ENV: &str = "SUPERCOV_DOCTEST_WRAPPER_ROOT";
+const RECORDER_ENV: &str = "SUPERCOV_DOCTEST_RECORDER";
 /// The rustdoc the wrapper calls.
 pub const REAL_RUSTDOC_ENV: &str = "SUPERCOV_DOCTEST_REAL_RUSTDOC";
 /// The one doctest a per-name rustdoc invocation runs; the runtool inherits it.
@@ -268,6 +269,10 @@ pub(crate) fn run_doctests(
             .env("RUSTDOC", &program)
             .env(WRAPPER_ROOT_ENV, root)
             .env(REAL_RUSTDOC_ENV, &real_rustdoc)
+            .env(
+                RECORDER_ENV,
+                project.collector_directory().unwrap_or_default(),
+            )
             .env(crate::rust_runtime::PROBE_TOKEN_ENV, &project.probes.token)
             .env(crate::rust_runtime::RUN_ID_ENV, run_id),
     )
@@ -971,6 +976,7 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
             .args(arguments)
             .env_remove(WRAPPER_ROOT_ENV)
             .env_remove(REAL_RUSTDOC_ENV)
+            .env_remove(RECORDER_ENV)
             .launch_status()
             .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
         return Ok(status.code().unwrap_or(1));
@@ -993,7 +999,11 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         command
             .args(&parsed.crate_arguments)
             .env_remove(WRAPPER_ROOT_ENV)
-            .env_remove(REAL_RUSTDOC_ENV);
+            .env_remove(REAL_RUSTDOC_ENV)
+            .env_remove(RECORDER_ENV);
+        if let Some(dir) = std::env::var_os(RECORDER_ENV).filter(|dir| !dir.is_empty()) {
+            command.args(crate::rust_runtime::collector_flags(Path::new(&dir)));
+        }
         for argument in harness_arguments {
             command.args(["--test-args", argument]);
         }
