@@ -1839,6 +1839,7 @@ pub(crate) fn capped_rustflags(
         "--cap-lints=allow"
     });
     if let Some(dir) = project.collector_directory() {
+        eprintln!("[supercov] native collector");
         rustflags.push_str(" -L");
         rustflags.push_str(&dir.to_string_lossy());
     }
