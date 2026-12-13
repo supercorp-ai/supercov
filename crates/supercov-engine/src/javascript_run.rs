@@ -924,13 +924,15 @@ fn run_javascript(
     let missing_loads = workspace
         .join(".supercov")
         .join(format!("missing-loads-{run_id}.jsonl"));
-    // Where the tests' processes keep the code V8 compiled for instrumented
-    // modules, for the processes after them (`installCompileCache` in
-    // `atomic.mjs`): beside the run's evidence, never archived with it, and
-    // removed with the rest of that tree once the run is published.
+    // Authored lengths must be fresh for each run, even when the file
+    // names haven't changed. This tree is removed after publication.
     let compile_cache = workspace
         .join(".supercov/evidence")
         .join(format!("compile-cache-{run_id}"));
+    // Only compiled code may outlive this run. Node checks the source
+    // and V8 version. The VM wrapper hashes the complete script and its
+    // source location, so unchanged modules survive edits to other files.
+    let modules = crate::workspace::workspace_container(&root).join("caches/javascript");
     let mut overrides: BTreeMap<String, String> = BTreeMap::from([
         ("NODE_OPTIONS".into(), node_options(&frontend.preload_path)),
         (
@@ -965,6 +967,10 @@ fn run_javascript(
         (
             "SUPERCOV_COMPILE_CACHE".into(),
             compile_cache.display().to_string(),
+        ),
+        (
+            "SUPERCOV_MODULE_CACHE".into(),
+            modules.display().to_string(),
         ),
         (
             "SUPERCOV_DIAGNOSTIC_OWNER_FILE".into(),
