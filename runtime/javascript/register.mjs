@@ -103,16 +103,20 @@ if (process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1" ||
     // test through an opaque runner that bypasses the ordinary Playwright or
     // node:test import boundary. The remote-launch adapter marks that process;
     // initialize the runtime before its transformed module can evaluate.
+    // Keep the adapter off the application module graph. Vitest builds
+    // its warm dependency table on the first dependency fetch. If our setup
+    // triggers it, the test file and its imports are not present yet.
+    const adapter = process.env.SUPERCOV_INSIDE_VITEST === "1" &&
+        /[\\/](?:vitest[\\/]dist[\\/]workers[\\/](?:vmF|f)orks|tinypool[\\/]dist[\\/]entry[\\/]process)\.js$/.test(process.argv[1] ?? "")
+        ? import("./vitestWorker.mjs") : undefined;
     globalThis.__SUPERCOV_DIRECT_RUNTIME__ ??= await import("./runtime.mjs");
     process.__SUPERCOV_DIRECT_RUNTIME__ ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
     // Generic builds can contain script files with no import/export syntax.
     // They cannot import the collector without changing their module semantics,
     // and may evaluate before any ESM instrumented file imports it.
     globalThis.__supercovRuntime ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
-    globalThis.__SUPERCOV_VITEST_SETUP__ ??= async (hooks, runtime) => {
-        const { setupVitest } = await import("./vitestWorker.mjs");
-        setupVitest(hooks, runtime);
-    };
+    if (adapter)
+        globalThis.__SUPERCOV_VITEST_SETUP__ = (await adapter).setupVitest;
 }
 // Next.js runs a middleware and a route with `runtime = "edge"` in a VM
 // context of its own, the Edge Runtime's, and that context's global is not
@@ -1388,6 +1392,12 @@ if ((isJestEntrypoint || process.env.JEST_WORKER_ID) && process.env.SUPERCOV_EVI
     // each of its workers (JEST_WORKER_ID) therefore load the runtime first;
     // without this, a suite with more than one test file failed on every
     // instrumented module's first line inside the workers.
+    // Keep the adapter off the application module graph. Vitest builds
+    // its warm dependency table on the first dependency fetch. If our setup
+    // triggers it, the test file and its imports are not present yet.
+    const adapter = process.env.SUPERCOV_INSIDE_VITEST === "1" &&
+        /[\\/](?:vitest[\\/]dist[\\/]workers[\\/](?:vmF|f)orks|tinypool[\\/]dist[\\/]entry[\\/]process)\.js$/.test(process.argv[1] ?? "")
+        ? import("./vitestWorker.mjs") : undefined;
     globalThis.__SUPERCOV_DIRECT_RUNTIME__ ??= await import("./runtime.mjs");
     process.__SUPERCOV_DIRECT_RUNTIME__ ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
 }

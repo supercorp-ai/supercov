@@ -121,6 +121,74 @@ export function expandSnapshot(value) {
         snapshot[key] = key === "events" ? events : key === "hits" ? hits.map((index) => strings[index]) : rest[key];
     return snapshot;
 }
+function readDecisionKey(key) {
+    const values = [];
+    let digits = Math.floor(key / 2);
+    while (digits > 1) {
+        const digit = digits % 3;
+        values.push(digit === 0 ? null : digit === 2);
+        digits = Math.floor(digits / 3);
+    }
+    if (digits !== 1 || values.length > 30 || !Number.isSafeInteger(key))
+        throw new Error("invalid decision key");
+    return { values, outcome: key % 2 === 1 };
+}
+
+function readProbeRuns({ probeRuns: { keys, phases, data }, ...rest }) {
+    const hits = new Set();
+    const decisions = new Map();
+    const events = [];
+    const seen = new Map();
+    let timestampMs = 0;
+    for (let i = 0; i < data.length;) {
+        const delta = data[i++];
+        timestampMs += delta;
+        const phase = data[i++];
+        const count = data[i++];
+        if (!Number.isSafeInteger(delta) || !Number.isSafeInteger(timestampMs) ||
+            !Number.isSafeInteger(count) || count < 1 || count > data.length - i ||
+            !Number.isSafeInteger(phase) || phase < -1 || phase >= phases.length)
+            throw new Error("invalid probe run");
+        const phaseId = phase === -1 ? undefined : phases[phase];
+        const scope = phaseId || "unscoped";
+        if (!seen.has(scope))
+            seen.set(scope, new Set());
+        const known = seen.get(scope);
+        const end = i + count;
+        while (i < end) {
+            const ref = data[i++];
+            const index = ref < 0 ? -1 - ref : ref;
+            const key = keys[Math.floor(index / 1048576)];
+            if (!Number.isSafeInteger(ref) || typeof key !== "string" || (ref < 0 && i === end))
+                throw new Error("invalid probe reference");
+            const place = index % 1048576;
+            const id = ref >= 0 && place === 1048575 ? key : (ref < 0 ? "~d" : "~p") + key + "." + place;
+            let event;
+            if (ref < 0) {
+                const code = data[i++];
+                if (!decisions.has(id))
+                    decisions.set(id, new Map());
+                const vectors = decisions.get(id);
+                if (!vectors.has(code))
+                    vectors.set(code, readDecisionKey(code));
+                event = { type: "decision", id, vector: vectors.get(code) };
+            } else {
+                hits.add(id);
+                event = { type: "hit", id };
+            }
+            const identity = event.vector ?? id;
+            if (known.has(identity))
+                continue;
+            known.add(identity);
+            event.timestampMs = timestampMs;
+            if (phaseId)
+                event.phaseId = phaseId;
+            event.environment = "server";
+            events.push(event);
+        }
+    }
+    return { ...rest, hits: [...hits], events, decisions: [...decisions].map(([id, vectors]) => ({ id, vectors: [...vectors.values()] })) };
+}
 /**
  * A snapshot read as columns (runtime.mjs, coverageSnapshotColumns) with its
  * events as objects again, each as the runtime built it (hitEvent,
@@ -128,20 +196,11 @@ export function expandSnapshot(value) {
  * back. Anything else is returned as it is.
  */
 export function eventsOfColumns(snapshot) {
+    if (snapshot?.probeRuns)
+        return readProbeRuns(snapshot);
     if (snapshot?.eventRuns) {
         const { eventRuns: { data, phases, decisions, logicals }, ...rest } = snapshot;
-        rest.decisions = decisions.map(([id, keys]) => ({ id, vectors: keys.map(key => {
-            const values = [];
-            let digits = Math.floor(key / 2);
-            while (digits > 1) {
-                const digit = digits % 3;
-                values.push(digit === 0 ? null : digit === 2);
-                digits = Math.floor(digits / 3);
-            }
-            if (digits !== 1 || values.length > 30 || !Number.isSafeInteger(key))
-                throw new Error("invalid decision key");
-            return { values, outcome: key % 2 === 1 };
-        }) }));
+        rest.decisions = decisions.map(([id, keys]) => ({ id, vectors: keys.map(readDecisionKey) }));
         rest.logicals = logicals.map(([id, keys]) => ({ id, vectors: keys.map(key => {
             if (!Number.isInteger(key) || key < 0 || key > 3)
                 throw new Error("invalid logical outcome");

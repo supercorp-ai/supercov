@@ -263,6 +263,8 @@ struct RuntimeSnapshotWire {
     #[serde(default)]
     event_runs: Option<EventRuns>,
     #[serde(default)]
+    probe_runs: Option<ProbeRuns>,
+    #[serde(default)]
     logicals: Vec<LogicalSnapshot>,
     #[serde(default)]
     comparisons: Vec<ComparisonSnapshot>,
@@ -314,6 +316,128 @@ fn snapshot_logical(key: u8) -> Result<LogicalVector, String> {
     })
 }
 
+// Both compact forms group consecutive observations by clock and phase.
+fn visit_runs<'a>(
+    phases: &'a [String],
+    mut data: &[i64],
+    mut visit: impl FnMut(i64, Option<&'a String>, &[i64]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut timestamp = 0_i64;
+    while !data.is_empty() {
+        let [delta, phase, count, rest @ ..] = data else {
+            return Err("incomplete event run header".into());
+        };
+        timestamp = timestamp
+            .checked_add(*delta)
+            .ok_or("an event timestamp overflows")?;
+        let phase_id = match *phase {
+            -1 => None,
+            at => Some(
+                phases
+                    .get(usize::try_from(at).unwrap_or(usize::MAX))
+                    .ok_or("an event phase outside its table")?,
+            ),
+        };
+        let (references, tail) = usize::try_from(*count)
+            .ok()
+            .filter(|n| *n > 0)
+            .and_then(|n| rest.split_at_checked(n))
+            .ok_or("invalid event run length")?;
+        data = tail;
+
+        visit(timestamp, phase_id, references)?;
+    }
+    Ok(())
+}
+
+/// A Vitest worker numbers files as it observes them. Each reference names
+/// a place in a file. A decision uses the complement and one more word
+/// with its vector. Run lengths count words, including these vector keys.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct ProbeRuns {
+    keys: Vec<String>,
+    phases: Vec<String>,
+    data: Vec<i64>,
+}
+
+impl ProbeRuns {
+    fn decode(self, explicit_only: bool) -> Result<RuntimeSnapshot, String> {
+        const STRIDE: usize = 1 << 20;
+        let mut result = RuntimeSnapshot::default();
+        let mut points = FastMap::default();
+        let mut decisions = FastMap::default();
+        let mut vectors = FastMap::default();
+        let mut seen = FastMap::default();
+        visit_runs(&self.phases, &self.data, |timestamp_ms, phase_id, words| {
+            let mut words = words.iter();
+            while let Some(&reference) = words.next() {
+                let index = usize::try_from(if reference < 0 { !reference } else { reference })
+                    .map_err(|_| "invalid probe reference")?;
+                let key = self.keys.get(index / STRIDE).ok_or("missing probe file")?;
+                let place = index % STRIDE;
+                let code = if reference < 0 {
+                    u64::try_from(*words.next().ok_or("missing probe vector")?)
+                        .map_err(|_| "invalid probe vector")?
+                } else {
+                    0
+                };
+                // A request change can renew a probe in the same phase.
+                // Keep its first timestamp, just as the named recorder does.
+                let scope = phase_id.map_or("unscoped", String::as_str);
+                if seen.insert((reference, code, scope), ()).is_some() {
+                    continue;
+                }
+                let (event_type, id, vector) = if reference < 0 {
+                    let at = *decisions.entry(index).or_insert_with(|| {
+                        result.decisions.push(DecisionSnapshot {
+                            id: format!("~d{key}.{place}"),
+                            vectors: Vec::new(),
+                        });
+                        result.decisions.len() - 1
+                    });
+                    let decision = &mut result.decisions[at];
+                    let pos = match vectors.entry((index, code)) {
+                        std::collections::hash_map::Entry::Occupied(pos) => *pos.get(),
+                        std::collections::hash_map::Entry::Vacant(pos) => {
+                            decision.vectors.push(snapshot_vector(code)?);
+                            *pos.insert(decision.vectors.len() - 1)
+                        }
+                    };
+                    ("decision", &decision.id, Some(&decision.vectors[pos]))
+                } else {
+                    let at = *points.entry(index).or_insert_with(|| {
+                        // Switch arms carry an id in place of a file key.
+                        result.hits.push(if place == STRIDE - 1 {
+                            key.clone()
+                        } else {
+                            format!("~p{key}.{place}")
+                        });
+                        result.hits.len() - 1
+                    });
+                    ("hit", &result.hits[at], None)
+                };
+                if !explicit_only || phase_id.is_some() || result.hits.is_empty() {
+                    result.events.push(RuntimeEvent {
+                        event_type: event_type.to_owned(),
+                        id: id.clone(),
+                        vector: vector.cloned(),
+                        timestamp_ms,
+                        phase_id: phase_id.cloned(),
+                        environment: "server".into(),
+                    });
+                }
+            }
+            Ok(())
+        })?;
+        if explicit_only && !result.hits.is_empty() {
+            result.events.retain(|event| event.phase_id.is_some());
+        }
+        Ok(result)
+    }
+}
+
 impl EventRuns {
     fn decode(
         self,
@@ -326,56 +450,39 @@ impl EventRuns {
             .flat_map(|d| d.vectors.iter().map(|v| (&d.id, v)))
             .collect::<Vec<_>>();
         let mut events = Vec::new();
-        let mut data = self.data.as_slice();
-        let mut timestamp = 0_i64;
-        while !data.is_empty() {
-            let [delta, phase, count, rest @ ..] = data else {
-                return Err("incomplete event run header".into());
-            };
-            timestamp = timestamp
-                .checked_add(*delta)
-                .ok_or("an event timestamp overflows")?;
-            let phase_id = match *phase {
-                -1 => None,
-                at => Some(
-                    self.phases
-                        .get(usize::try_from(at).unwrap_or(usize::MAX))
-                        .ok_or("an event phase outside its table")?,
-                ),
-            };
-            let (references, tail) = usize::try_from(*count)
-                .ok()
-                .filter(|n| *n > 0)
-                .and_then(|n| rest.split_at_checked(n))
-                .ok_or("invalid event run length")?;
-            data = tail;
-            references
-                .iter()
-                .try_for_each(|&reference| -> Result<(), String> {
-                    let (event_type, id, vector) = if reference < 0 {
-                        let &(id, vector) = vectors
-                            .get(usize::try_from(!reference).unwrap_or(usize::MAX))
-                            .ok_or("an event naming a vector the snapshot does not have")?;
-                        ("decision", id, Some(vector))
-                    } else {
-                        let id = hits
-                            .get(usize::try_from(reference).unwrap_or(usize::MAX))
-                            .ok_or("an event naming a hit the snapshot does not have")?;
-                        ("hit", id, None)
-                    };
-                    if !phase_only || phase_id.is_some() {
-                        events.push(RuntimeEvent {
-                            event_type: event_type.to_owned(),
-                            id: id.clone(),
-                            vector: vector.cloned(),
-                            timestamp_ms: timestamp,
-                            phase_id: phase_id.cloned(),
-                            environment: "server".into(),
-                        });
-                    }
-                    Ok(())
-                })?;
-        }
+        visit_runs(
+            &self.phases,
+            &self.data,
+            |timestamp, phase_id, references| {
+                references
+                    .iter()
+                    .try_for_each(|&reference| -> Result<(), String> {
+                        let (event_type, id, vector) = if reference < 0 {
+                            let &(id, vector) = vectors
+                                .get(usize::try_from(!reference).unwrap_or(usize::MAX))
+                                .ok_or("an event naming a vector the snapshot does not have")?;
+                            ("decision", id, Some(vector))
+                        } else {
+                            let id = hits
+                                .get(usize::try_from(reference).unwrap_or(usize::MAX))
+                                .ok_or("an event naming a hit the snapshot does not have")?;
+                            ("hit", id, None)
+                        };
+                        if !phase_only || phase_id.is_some() {
+                            events.push(RuntimeEvent {
+                                event_type: event_type.to_owned(),
+                                id: id.clone(),
+                                vector: vector.cloned(),
+                                timestamp_ms: timestamp,
+                                phase_id: phase_id.cloned(),
+                                environment: "server".into(),
+                            });
+                        }
+                        Ok(())
+                    })?;
+                Ok(())
+            },
+        )?;
         Ok(events)
     }
 }
@@ -528,6 +635,21 @@ impl TryFrom<RuntimeSnapshotWire> for RuntimeSnapshot {
 impl RuntimeSnapshotWire {
     fn into_snapshot(self, explicit_only: bool) -> Result<RuntimeSnapshot, String> {
         let mut wire = self;
+        if let Some(runs) = wire.probe_runs {
+            if wire.event_runs.is_some()
+                || wire.event_columns.is_some()
+                || wire.phase_id.is_some()
+                || !wire.hits.is_empty()
+                || !wire.decisions.is_empty()
+                || !wire.events.is_empty()
+            {
+                return Err("a snapshot mixing probe runs with other observations".into());
+            }
+            let mut result = runs.decode(explicit_only)?;
+            result.logicals = wire.logicals;
+            result.comparisons = wire.comparisons;
+            return Ok(result);
+        }
         let mut events = wire.events;
         if let Some(mut runs) = wire.event_runs {
             if wire.event_columns.is_some() || !events.is_empty() {
@@ -5471,6 +5593,44 @@ mod tests {
         assert_eq!(again.comparisons, read.comparisons);
         let plain = serde_json::to_string(&RuntimeSnapshot::default()).unwrap();
         assert!(!plain.contains("comparisons"), "{plain}");
+    }
+
+    #[test]
+    fn vitest_probe_runs_restore_the_same_observations() {
+        let old = serde_json::json!({
+            "hits": ["~pa.0","~pb.1","switch:case:1"],
+            "eventRuns":{"phases":["p"], "data":[10,-1,2,0,-1,-3,0,4,-2,1,-1,2],
+                "decisions":[["~da.1",[32,23]]], "logicals":[["~pa.0",[1]]]}
+        });
+        let mut new = serde_json::json!({
+            "probeRuns":{"keys":["a","b","switch:case:1"],"phases":["p"],"data":[10,-1,4,0,-2,32,0,-3,0,6,-2,23,1048577,-2,32,3145727,1,0,3,-2,23,1048577]},
+            "logicals":[{"id":"~pa.0","vectors":[{"right":false,"truthy":true}]}]
+        });
+        for explicit in [false, true] {
+            let decode = |value| {
+                serde_json::to_value(
+                    serde_json::from_value::<RuntimeSnapshotWire>(value)
+                        .unwrap()
+                        .into_snapshot(explicit)
+                        .unwrap(),
+                )
+                .unwrap()
+            };
+            assert_eq!(decode(new.clone()), decode(old.clone()));
+        }
+        for data in [
+            vec![1, 0, 1, -1],
+            vec![1, 0, 1, 3145728],
+            vec![1, 0, 2, -1, 0],
+            vec![1, 0, 2, -1, -1],
+            vec![1, 1, 1, 0],
+        ] {
+            new["probeRuns"]["data"] = serde_json::json!(data);
+            assert!(serde_json::from_value::<RuntimeSnapshot>(new.clone()).is_err());
+        }
+        new["probeRuns"]["data"] = serde_json::json!([1, 0, 1, 0]);
+        new["hits"] = serde_json::json!(["~pa.1"]);
+        assert!(serde_json::from_value::<RuntimeSnapshot>(new).is_err());
     }
 
     #[test]

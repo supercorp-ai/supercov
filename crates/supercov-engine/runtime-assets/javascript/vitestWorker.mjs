@@ -20,7 +20,7 @@ export function setupVitest({ beforeEach, afterEach, afterAll }, runtime) {
     // Vitest persists one in-memory runtime snapshot per test. Writing the same
     // events through the server JSONL transport would be both redundant and
     // unattributed, and turns hot unit-test loops into synchronous filesystem IO.
-    runtime.enableRuntimeSnapshotEvidence();
+    runtime.enableRuntimeSnapshotEvidence(true);
     // Each worker compiles the instrumented modules from what the workers before
     // it compiled, and leaves what it compiled for the ones after.
     installCompileCache(process.env["SUPERCOV_COMPILE_CACHE"]);
@@ -56,7 +56,7 @@ export function setupVitest({ beforeEach, afterEach, afterAll }, runtime) {
     const fileWork = new Map();
     function writeFileWork(file, testFile, title) {
         const snapshot = runtime.coverageSnapshotColumns(true);
-        if (!snapshot.hits.length && !(snapshot.eventRuns ?? snapshot).decisions.length)
+        if (!snapshot.probeRuns && !snapshot.hits.length && !(snapshot.eventRuns ?? snapshot).decisions.length)
             return;
         const nth = (fileWork.get(file.id) ?? 0) + 1;
         fileWork.set(file.id, nth);
@@ -111,7 +111,7 @@ export function setupVitest({ beforeEach, afterEach, afterAll }, runtime) {
             emittedSetupFiles.add(testFile);
             // The snapshot as its evidence carries it, its events as columns.
             const setupSnapshot = runtime.coverageSnapshotColumns(true);
-            if (setupSnapshot.hits.length || (setupSnapshot.eventRuns ?? setupSnapshot).decisions.length) {
+            if (setupSnapshot.probeRuns || setupSnapshot.hits.length || (setupSnapshot.eventRuns ?? setupSnapshot).decisions.length) {
                 writeEvidence({
                     testId: `vitest:${task.file.id}:setup`,
                     test: `${testFile} > module setup`,
