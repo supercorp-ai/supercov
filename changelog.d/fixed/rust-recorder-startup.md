@@ -1,0 +1,1 @@
+- Rust coverage now keeps hits from other threads while the recorder starts. It also keeps simultaneous decision vectors when a test first exceeds the eight combinations stored in memory.
