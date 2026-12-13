@@ -520,8 +520,9 @@ fn node_cache_fits(path: &Path) -> bool {
         return false;
     }
     let mut budget = 128 * 1024 * 1024_u64;
-    let mut pending = vec![path.to_owned()];
-    while let Some(directory) = pending.pop() {
+    let mut directory = path.to_owned();
+    let mut pending = Vec::new();
+    loop {
         // fault-site: javascript-run.node-cache-fits.read-dir
         let Ok(entries) = crate::fault_fs::read_dir(directory) else {
             return false;
@@ -542,8 +543,11 @@ fn node_cache_fits(path: &Path) -> bool {
                 return false;
             }
         }
+        match pending.pop() {
+            Some(next) => directory = next,
+            None => return true,
+        }
     }
-    true
 }
 
 fn node_options(preload: &Path) -> String {
