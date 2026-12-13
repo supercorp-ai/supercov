@@ -2617,6 +2617,7 @@ pub fn run_prepared_rust_tests(
             .map_err(|error| RustTestRunnerError::Context(error.to_string()))?;
         for (test_index, test) in tests.into_iter().enumerate() {
             let directory = evidence_root.join(format!("{artifact_index:04}-{test_index:08}"));
+            // fault-site: rust-test-runner.test-evidence-directory
             fs::create_dir(&directory)
                 .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
             tasks.push(ProcessTask {
