@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { relative, resolve, sep } from "node:path";
 import { afterAll, afterEach, beforeEach } from "vitest";
-import { coverageSnapshot as localCoverageSnapshot, coverageSnapshotColumns as localCoverageSnapshotColumns, activateCoverageScope as localActivateCoverageScope, enableRuntimeSnapshotEvidence as localEnableRuntimeSnapshotEvidence, resetCoverage as localResetCoverage, takeNodeAssertionPhases as localTakeNodeAssertionPhases, } from "./runtime.mjs";
+import { flushCensus as localFlushCensus, coverageSnapshot as localCoverageSnapshot, coverageSnapshotColumns as localCoverageSnapshotColumns, activateCoverageScope as localActivateCoverageScope, enableRuntimeSnapshotEvidence as localEnableRuntimeSnapshotEvidence, resetCoverage as localResetCoverage, takeNodeAssertionPhases as localTakeNodeAssertionPhases, } from "./runtime.mjs";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
 import { strongJob } from "./strongJob.mjs";
 import { appendEvidenceRecord, installCompileCache, saveCompileCache } from "./atomic.mjs";
@@ -17,6 +17,7 @@ const startedAt = new Map();
 const realNow = performance.now.bind(performance);
 const runtimeGlobal = globalThis;
 const runtime = runtimeGlobal.__SUPERCOV_DIRECT_RUNTIME__ ?? {
+    flushCensus: localFlushCensus,
     activateCoverageScope: localActivateCoverageScope,
     coverageSnapshot: localCoverageSnapshot,
     coverageSnapshotColumns: localCoverageSnapshotColumns,

@@ -2679,8 +2679,12 @@ function probeDecisionName(file, place) {
 // Diagnostic run only. Count visits by function and sample the other slots
 // at a repeated probe. No observation is suppressed or created by the sampler.
 const censusFiles = [];
+// Capture at worker startup. A test can mask getBuiltinModule while
+// verifying the fallback of its own asynchronous context implementation.
+const censusDirectory = typeof process !== "undefined" && process.env && process.env.SUPERCOV_REGION_CENSUS;
+const censusFS = censusDirectory && typeof process.getBuiltinModule === "function" && process.getBuiltinModule("node:fs");
 function censusFile(file, directory) {
-  const fs = process.getBuiltinModule("node:fs");
+  const fs = censusFS;
   const path = directory + "/" + file.key + ".json";
   if (!fs.existsSync(path))
     throw new Error("Missing table " + file.key);
@@ -2837,8 +2841,8 @@ function registerProbeV2(definition) {
     if (state.probeV2Clock.fast && Number.isNaN(state.probeV2Clock.e))
       activateProbeV2Context(currentRequestContext());
   }
-  if (typeof process !== "undefined" && process.env && process.env.SUPERCOV_REGION_CENSUS)
-    censusFile(file, process.env.SUPERCOV_REGION_CENSUS);
+  if (censusDirectory)
+    censusFile(file, censusDirectory);
   return file;
 }
 // Vitest evaluates a module again for every test file, and each evaluation
@@ -4174,6 +4178,7 @@ if (globalThis.__SUPERCOV_DIRECT_RUNTIME__ == null)
 if (typeof process !== "undefined" && process.__SUPERCOV_DIRECT_RUNTIME__ == null)
   process.__SUPERCOV_DIRECT_RUNTIME__ = directRuntimeApi;
 export {
+  flushCensus,
   activateCoverageScope,
   beginBufferedServerEvidence,
   bindCoverageContext,
