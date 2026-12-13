@@ -157,56 +157,35 @@ function record(sample) {
   console.log(JSON.stringify(sample));
 }
 
-const plainDir = clone('plain');
-const dirs = Object.fromEntries(binaries.map(({ label }) => [label, clone(label)]));
-
-function measure(variant, round, kind) {
-  if (variant === 'plain') {
-    const { seconds, status } = shell(plainDir, project.test, `${kind}-${round}-plain`);
-    record({ project: name, variant, round, kind, seconds, status });
-    return;
-  }
-  const binary = binaries.find(({ label }) => label === variant);
-  const dir = dirs[variant];
-  const { seconds, status } = shell(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`);
-  const run = newestRun(dir);
-  assert.ok(run, `${variant} did not produce a coverage run`);
-  const timings = runTimings(dir, run);
-  record({ project: name, variant, round, kind, seconds, status, run, timings });
-}
-
-const variants = ['plain', ...binaries.map(({ label }) => label)];
-// The cold runs fill each clone's caches (Cargo's target, Go's build cache,
-// Supercov's instrumented build) and are reported apart.
-for (const variant of variants) measure(variant, 0, 'cold');
-for (let round = 0; round < rounds; round += 1) {
-  const order = round % 2 === 0 ? variants : [...variants].reverse();
-  for (const variant of order) measure(variant, round, 'warm');
-}
-
-
-// Profiles and executable identities are taken after the timed rounds.
-const measured=dirs.new;
-for (const mode of ['plain','new']) {
-  const cmd=mode==='plain'?project.test:binaries[0].path+' -- '+project.test;
-  const base=join(output,'samply-'+mode);
-  shell(mode==='plain'?plainDir:measured,process.env.SPEED_SAMPLY+' record --save-only --unstable-presymbolicate -o '+base+'.json.gz -- '+cmd,'sample-'+mode);
-}
+// Identity feasibility study. No observations from these runs.
+const projectDir = clone('plain');
 const names=join(output,'names');
 mkdirSync(names,{recursive:true});
-const tool=join(output,'check-name');
+const linker=join(output,'cc');
+const tool=join(output,'case');
+writeFileSync(linker,`#!/bin/bash
+set -eu
+dest=
+prev=
+for arg; do
+  if [[ "$prev" == -o ]]; then dest=$arg; fi
+  prev="$arg"
+done
+if [[ -n "$dest" ]]; then
+  printf '%s\\t%s\\n' "${'$'}{UNSTABLE_RUSTDOC_TEST_PATH-}" "${'$'}{UNSTABLE_RUSTDOC_TEST_LINE-}" > "$dest.info"
+fi
+exec cc "$@"
+`,{mode:0o755});
 writeFileSync(tool,`#!/bin/bash
 set -eu
 file=$(mktemp "${names}/case.XXXXXX")
-nm --defined-only "$1" | grep -E 'doctest_main|::main|rust_out4main|rust_out.*4main' > "$file" || true
+if [[ -f "$1.info" ]]; then cat "$1.info" > "$file"; else echo "no metadata" > "$file"; fi
+nm --defined-only "$1" | grep -E 'doctest_main' >> "$file" || true
 exec "$@"
 `,{mode:0o755});
-const copy=join(measured,'.supercov/workspaces/workspace/project-new');
-const recorder=join(copy,'.supercov/recorder');
-const rustdir=join(measured,'.supercov/cache/rust-target');
-const search='-Lcrate='+recorder+' -Ldependency='+recorder;
-const env="export CARGO_TARGET_DIR='"+rustdir+"' SUPERCOV_RUST_EVIDENCE_DIR='"+join(measured,'.supercov/control')+"' RUSTFLAGS='--cap-lints=allow "+search+"' RUSTDOCFLAGS='"+search+" --test-runtool "+tool+"'; ";
-const result=shell(copy,env+project.test+' --doc','names');
+const cmd=project.test+' --doc';
+shell(projectDir,cmd+' -- --list','list');
+const result=shell(projectDir,"RUSTDOCFLAGS='-C linker="+linker+" --test-runtool "+tool+"' "+cmd,'names');
 const files=readdirSync(names);
 const symbols=files.map(f=>readFileSync(join(names,f),'utf8'));
-console.log('executable count',files.length,'with id',symbols.filter(s=>s.includes('doctest_main')).length, symbols.slice(0,2));
+console.log('executable count',files.length,'with id',symbols.filter(s=>s.includes('doctest_main')).length, symbols.slice(0,4));
