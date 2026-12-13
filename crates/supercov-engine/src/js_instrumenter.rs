@@ -11721,6 +11721,26 @@ struct AppliedDecision {
     forced: [Option<u64>; 2],
 }
 
+/// If one outcome requires every condition, the other ends at the
+/// first condition that differs. Reaching condition i proves that the
+/// lower digits match the complete vector. Flip its ith digit (1 or 2)
+/// and leave every later digit zero. For a && b && c the complete
+/// vector is 222 in base three and the stops are 001, 012 and 122.
+/// Each fits in the frame that already marks an unsettled decision.
+fn stopped_vector(complete: u64, index: usize) -> u64 {
+    let weight = 3_u64.pow(index as u32);
+    complete % weight + (3 - complete / weight % 3) * weight
+}
+
+impl AppliedDecision {
+    fn stop_at(&self, index: usize) -> u64 {
+        let complete = self.forced[1]
+            .or(self.forced[0])
+            .expect("only a forced outcome needs no operand values");
+        stopped_vector(complete, index)
+    }
+}
+
 /// What a decision's caller reads of its temporaries besides the vectors.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecisionReads {
@@ -11928,14 +11948,13 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         let sequence = !slot && matches!(expression, Expression::SequenceExpression(_));
         self.record_condition(span, slot, sequence, applied, index);
         let mut steps = self.ast.vec();
-        // A decision whose every vector is known from its outcome keeps no
-        // values: its one condition sets the frame, if anything reads it, and
-        // stays as written, last, where it narrows.
+        // If a later condition runs, it overwrites the stop. The condition
+        // itself stays last, where TypeScript sees what it narrows.
         let Some(value) = applied.values.get(index) else {
             if applied.frame.is_empty() {
                 return expression;
             }
-            steps.push(self.assign(&applied.frame, self.number(1)));
+            steps.push(self.assign(&applied.frame, self.number(applied.stop_at(index))));
             steps.push(expression);
             return self.ast.expression_sequence(Span::default(), steps);
         };
@@ -12011,7 +12030,11 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
                 self.conditions.wrap(
                     span.start,
                     span.end,
-                    &format!("(({}=1),{left}", applied.frame),
+                    &format!(
+                        "(({}={}),{left}",
+                        applied.frame,
+                        crate::js_edits::number(applied.stop_at(index) as usize)
+                    ),
                     &format!("{right})"),
                     slot,
                 );
@@ -12593,10 +12616,11 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         // Numbered as `instrument_conditions` numbers them, on the same tree.
         let shape = value_shape(test, &mut 0);
         let forced = [shape.forced_vector(false), shape.forced_vector(true)];
-        // Both outcomes forced: one condition, whose value is the outcome.
-        // Nothing reads its value, and the frame only where the caller does.
-        let keeps_values = reads == DecisionReads::Values || forced.contains(&None);
-        let frame = if keeps_values || reads == DecisionReads::Frame {
+        // A control decision with one forced outcome needs just the
+        // frame for the other. A value expression also reads its operands
+        // to reconstruct its outcome without coercing the result.
+        let keeps_values = reads == DecisionReads::Values || forced == [None, None];
+        let frame = if reads != DecisionReads::Nothing || forced.contains(&None) {
             self.scratch_for("_scF", plan.inline_frame)
         } else {
             String::new()
@@ -18451,20 +18475,20 @@ export function shapes(n: number): unknown {
             "src/pick.ts",
         );
         for expected in [
-            // The bookkeeping rides inside the first condition, and every
-            // condition ends in the assignment of its own value.
+            // The first condition can stop with false, the next with
+            // true then false. A later stop replaces the earlier one.
             // The true outcome of `&&` alone has one vector, both conditions
             // true (2 + 3 * 2), and is recorded as that number.
-            "if ((t0 = 1, t2 = 0, t1 = client) && (t0 += 3, t2 = strict)) {\n\t\t\tEND(0, 8, 1);",
+            "if ((t0 = 1, client) && (t0 = 5, strict)) {\n\t\t\tEND(0, 8, 1);",
             // Without an `else` there is nowhere inside the statement for the
             // false outcome, and an `else` made for it would be a branch to
             // a coverage tool the tests run: it is recorded after the `if`.
             // A guard's consequent never runs to its end, so the statement
             // after it runs only when the test was false: no frame says so.
-            "\t\t}\n\t\t1 && END(0, t0 + +!!t1 + 3 * +!!t2);\n\t}",
+            "\t\t}\n\t\t1 && END(0, t0);\n\t}",
             // Any other `if`: when the frame says it has not been.
-            "if ((t3 = 1, t5 = 0, t4 = client) && (t3 += 3, t5 = strict)) {\n\t\t\tEND(1, 8, 1), t3 = 0;",
-            "\t\t}\n\t\tt3 && END(1, t3 + +!!t4 + 3 * +!!t5);\n\t}",
+            "if ((t1 = 1, client) && (t1 = 5, strict)) {\n\t\t\tEND(1, 8, 1), t1 = 0;",
+            "\t\t}\n\t\tt1 && END(1, t1);\n\t}",
             // A lone condition's value is the outcome: each branch records its
             // one vector, and the test is left as written.
             "if (!list) {\n\t\tEND(2, 2, 1);",
@@ -18607,6 +18631,12 @@ export function shapes(n: number): unknown {
                 }
                 let only = (reached.len() == 1).then(|| *reached.first().unwrap());
                 assert_eq!(shape.forced_vector(outcome), only, "{source} {outcome}");
+                if let Some(complete) = shape.forced_vector(!outcome) {
+                    let stops = (0..count)
+                        .map(|index| super::stopped_vector(complete, index))
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(stops, reached, "{source} {outcome}");
+                }
             }
         }
     }
@@ -18646,7 +18676,7 @@ export function shapes(n: number): unknown {
             // A parameter default has no body to declare in: the arrow holds
             // the whole conditional expression, so its branches still see
             // what the test narrowed.
-            "(() => {\n\tlet t1, t2, t3;\n\treturn (t1 = 1, t3 = 0, t2 = n > 5) && (t1 += 3, t3 = n < 9) ? (void END(1, 8, 1), \"high\") : (void END(1, t1 + +!!t2 + 3 * +!!t3), \"low\");\n})()",
+            "(() => {\n\tlet t1;\n\treturn (t1 = 1, n > 5) && (t1 = 5, n < 9) ? (void END(1, 8, 1), \"high\") : (void END(1, t1), \"low\");\n})()",
         ] {
             assert!(shaped.contains(expected), "{expected}\n{shaped}");
         }
