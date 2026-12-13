@@ -13,6 +13,7 @@
 // skipped: the mutant is killed.
 import { appendFileSync, readFileSync, existsSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
+import { setImmediate as scheduleTurn } from "node:timers";
 import { isMainThread } from "node:worker_threads";
 import { installCompileCache, saveCompileCache } from "./atomic.mjs";
 import { afterAll, afterEach, beforeAll, beforeEach, inject, vi } from "vitest";
@@ -272,6 +273,16 @@ const LEFT_RUNNING_PROBE_EVALUATIONS = Math.ceil(LEFT_RUNNING_EVALUATIONS * LEFT
 // clock (vi.useFakeTimers) and leaves it faked must not hold the look up.
 const realSetTimeout = globalThis.setTimeout;
 const pause = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms));
+const nextTurn = scheduleTurn;
+const monotonicNow = performance.now.bind(performance);
+// A worker descheduled during the short probe can wake up at the timer
+// before a re-arming immediate has had a chance to run. Give it one
+// turn per evaluation plus the turn on which it may first be queued.
+// The timer and those turns run together, inside the original window.
+async function probeTurns() {
+    for (let turn = 0; turn <= LEFT_RUNNING_PROBE_EVALUATIONS; turn++)
+        await new Promise((resolve) => nextTurn(resolve));
+}
 // No parameter is declared: Vitest 4 reads a suite hook's first one as the
 // fixtures it asks for, and passes the suite second (Vitest 1-3, first).
 afterAll(async function () {
@@ -284,9 +295,13 @@ afterAll(async function () {
         report({ hook: true, message: messageOf(hook), hits: hitsNow() });
     if (assignment.mutant && runtime.mutantHitCount) {
         const before = runtime.mutantHitCount();
-        await pause(LEFT_RUNNING_PROBE_MS);
-        if (runtime.mutantHitCount() - before >= LEFT_RUNNING_PROBE_EVALUATIONS)
-            await pause(LEFT_RUNNING_WINDOW_MS - LEFT_RUNNING_PROBE_MS);
+        const started = monotonicNow();
+        await Promise.all([pause(LEFT_RUNNING_PROBE_MS), probeTurns()]);
+        if (runtime.mutantHitCount() - before >= LEFT_RUNNING_PROBE_EVALUATIONS) {
+            const remaining = LEFT_RUNNING_WINDOW_MS - (monotonicNow() - started);
+            if (remaining > 0)
+                await pause(remaining);
+        }
         const evaluations = runtime.mutantHitCount() - before;
         if (limitReached && !limitReported) {
             limitReported = true;
