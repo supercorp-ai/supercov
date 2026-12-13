@@ -1,4 +1,4 @@
-name: Isolate Vitest collection reuse with the original coverage recorder
+name: Check Vitest collection against independent condition outcomes
 on: workflow_dispatch
 
 permissions:
