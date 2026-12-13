@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  appendFileSync,
+  appendFileSync, openSync, closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -287,6 +287,20 @@ export default {
   },
   // Excalidraw, a large Vite app: its Vitest suite, and its Vite production
   // build alone, the build a measured end-to-end run serves its app from.
+  hono() {
+    const p = JSON.parse(readFileSync('benchmarks/mutation/corpus.json')).projects.find(x => x.name === 'hono');
+    const project = join(tmpdir(), 'hono');
+    mkdirSync(project);
+    run(project,'git',['init','-q'],'init');
+    run(project,'git',['fetch','-q','--depth','1',p.repo,p.commit],'fetch');
+    run(project,'git',['checkout','-q','FETCH_HEAD'],'checkout');
+    writeFileSync(join(project,p.vitestConfig),readFileSync('benchmarks/mutation/'+p.configFile));
+    run(project,'npx',['-y','pnpm@'+p.pnpm,'install','--frozen-lockfile'],'install');
+    const list = g => fsForHono.globSync(g, { cwd: project });
+    const skip = new Set(p.mutate.exclude.flatMap(list));
+    process.env.SUPERCOV_SOURCE_ROOTS = [...new Set(p.mutate.include.flatMap(list))].filter(f=>!skip.has(f)).sort().join(',');
+    return {project,description:'Hono main suite',suites:[{name:'unit',command:['node_modules/.bin/vitest','run','--config',p.vitestConfig]}],reset(){}};
+  },
   excalidraw() {
     const project = join(output, 'excalidraw');
     checkout(project, 'https://github.com/excalidraw/excalidraw.git', '701b901a0f1ba3d0b390d9cdf63d112e25abac4b');
@@ -478,8 +492,8 @@ async function suiteRun(round, variant, suite, binary) {
   // The newest binary's first unit run, kept as it was published: its
   // evidence, published again by `publish_profile`, profiles Supercov's
   // post-run work on a real suite away from CI.
-  if (round === 1 && suite.name === 'unit' && variant === binaries.at(-1).name) {
-    const kept = join(output, 'evidence-unit');
+  if (round === 1 && suite.name === 'unit') {
+    const kept = join(output, variant === 'base' ? 'base-evidence-unit' : 'evidence-unit');
     mkdirSync(kept, { recursive: true });
     for (const name of ['run.json', 'evidence.raw.gz'])
       copyFileSync(join(project, '.supercov/runs', id, name), join(kept, name));
@@ -563,104 +577,25 @@ if (process.env.SPEED_DIAGNOSE === '1') {
       console.log(`[speed] no native profile of the merge: ${error.message}`);
     }
   }
-  // Then every Node process of one plain and one measured run of each suite,
-  // CPU-profiled: where the time Supercov adds is spent, by whose code.
-  // A pool that ends its workers with a signal leaves them no profile to
-  // write, and a plain Vitest run's workers wrote none: each process here
-  // exits on the signal instead, plain and measured alike.
-  const exitOnSignal = join(output, 'exit-on-signal.cjs');
-  writeFileSync(
-    exitOnSignal,
-    "for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => process.exit(0));\n",
-  );
-  const profiled = {};
-  // Every binary, so one binary's change shows against the other's.
-  // SPEED_PROFILE_VARIANTS (`plain,new`) names the ones profiled.
-  const profiledVariants = [['plain'], ...binaries.map((entry) => [entry.name, entry.path])]
-    .filter(([variant]) => !process.env.SPEED_PROFILE_VARIANTS || process.env.SPEED_PROFILE_VARIANTS.split(',').includes(variant));
-  for (const [variant, binary] of profiledVariants) {
+  // The trace is independent of every timed run. Write it through an
+  // open file descriptor so no pipe has to buffer an entire worker pool.
+  const hook=join(output,'trace.cjs');
+  writeFileSync(hook, "require('node:v8').setFlagsFromString('--trace-opt --trace-deopt --trace-file-names');");
+  for (const [variant,binary] of [['plain'], [name,path]]) {
     rmSync(join(project, '.supercov'), { recursive: true, force: true });
     for (const suite of suites) {
-      reset(`profile-${variant}-${suite.name}`);
-      const directory = join(output, 'profiles', `${variant}-${suite.name}`);
-      mkdirSync(directory, { recursive: true });
-      const options = `${process.env.NODE_OPTIONS ?? ''} --require=${exitOnSignal} --cpu-prof --cpu-prof-dir=${directory}`.trim();
+      reset('profile-'+variant+'-'+suite.name);
       await suite.beforeRun?.();
-      const [command, ...args] = binary ? [binary, '--', ...suite.command] : suite.command;
-      // The browser's pages too, for a suite that drives one.
-      const pages = browserProfile && suite.name === 'e2e' ? join(output, `browser-profile-${variant}.json`) : undefined;
-      const pageProfiler = pages
-        ? spawn(process.execPath, [new URL('./speed/renderer-profile.mjs', import.meta.url).pathname, '9333', pages, application === 'large' ? '2000' : '15000'], { stdio: 'inherit' })
-        : undefined;
+      const [cmd,...args]=binary?[binary,'--',...suite.command]:suite.command;
+      const fd=openSync(join(logs,'profile-'+variant+'-'+suite.name+'.log'),'w');
       try {
-        run(project, command, args, `profile-${variant}-${suite.name}`, {
-          NODE_OPTIONS: options,
-          SUPERCOV_KEEP_WORKSPACE: '1',
-          ...(pages ? { SPEED_DEVTOOLS_PORT: '9333' } : {}),
-        }, true);
-      } finally {
-        pageProfiler?.kill('SIGTERM');
-      }
-      if (pages) writeFileSync(join(output, `browser-profile-${variant}.txt`), browserProfileText(pages));
-      const { totals, functions, processes, callers } = profileSelfTime(directory);
-      // Each process that kept a CPU busy for a second or more: which one
-      // the time went to, by whose code.
-      writeFileSync(
-        join(output, `profile-processes-${variant}-${suite.name}.txt`),
-        processes
-          .filter(({ busy }) => busy >= 1)
-          .sort((a, b) => b.busy - a.busy)
-          .map(({ file, busy, kinds, functions, beneathTotal, beneath }) => [
-            `== ${file} busy ${busy.toFixed(2)}s`,
-            ...kinds,
-            '--',
-            ...functions,
-            `-- under Supercov's frames, inclusive: ${beneathTotal.toFixed(2)}s`,
-            ...beneath,
-          ].join('\n'))
-          .join('\n\n') + '\n',
-      );
-      profiled[`${variant} ${suite.name}`] = totals;
-      const heaviest = Object.entries(functions)
-        .sort(([, a], [, b]) => b - a)
-        .slice(0, 25)
-        .map(([what, seconds]) => `${seconds.toFixed(3)}s  ${what}`);
-      writeFileSync(join(output, `profile-top-${variant}-${suite.name}.txt`), `${heaviest.join('\n')}\n`);
-      // Every one of Supercov's own functions, by its self time over every
-      // process: the top 25 above show one or two of them, and the rest of
-      // what Supercov's runtime costs was not to be read anywhere.
-      writeFileSync(
-        join(output, `profile-supercov-${variant}-${suite.name}.txt`),
-        Object.entries(functions)
-          .filter(([what]) => what.startsWith('supercov runtime: '))
-          .sort(([, a], [, b]) => b - a)
-          .map(([what, seconds]) => `${seconds.toFixed(3)}s  ${what}`)
-          .join('\n') + '\n',
-      );
-      // Who called each of the heaviest: the two frames above it, by time.
-      writeFileSync(
-        join(output, `profile-callers-${variant}-${suite.name}.txt`),
-        Object.entries(functions)
-          .sort(([, a], [, b]) => b - a)
-          .slice(0, 15)
-          .map(([what]) => [
-            `== ${what}`,
-            ...Object.entries(callers[what] ?? {})
-              .sort(([, a], [, b]) => b - a)
-              .slice(0, 8)
-              .map(([chain, seconds]) => `${seconds.toFixed(3)}s  <- ${chain}`),
-          ].join('\n'))
-          .join('\n\n') + '\n',
-      );
+        const child=spawnSync(cmd,args,{cwd:project,stdio:['ignore',fd,fd],timeout:1800000,
+          env:{...process.env,CI:'true',NODE_OPTIONS:((process.env.NODE_OPTIONS??'')+' --require='+hook).trim(),SUPERCOV_KEEP_WORKSPACE:'1'}});
+        assert.ifError(child.error);
+        assert.equal(child.status,0,variant+' traced pass');
+      } finally { closeSync(fd); }
     }
   }
-  const kinds = [...new Set(Object.values(profiled).flatMap((totals) => Object.keys(totals)))].sort();
-  const table = [
-    `| CPU self-time, s | ${Object.keys(profiled).join(' | ')} |`,
-    `|---|${Object.keys(profiled).map(() => '---').join('|')}|`,
-    ...kinds.map((kind) => `| ${kind} | ${Object.values(profiled).map((totals) => (totals[kind] ?? 0).toFixed(2)).join(' | ')} |`),
-  ].join('\n');
-  writeFileSync(join(output, 'profile.md'), `${table}\n`);
   // What the browser loads: each build's client chunks, plain's in the
   // project and the measured one's in Supercov's kept copy.
   const bundles = run(
@@ -963,3 +898,5 @@ const table = `${application}: medians of ${rounds} rounds, ${description}; ${ma
 writeFileSync(join(output, 'summary.md'), table);
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, table);
 console.log(table);
+
+import fsForHono from 'node:fs';
