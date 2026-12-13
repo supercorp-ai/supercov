@@ -7,7 +7,9 @@ const isolated = process.env.SUPERCOV_DIRECT_INSTRUMENTATION === "1"
     && process.env.SUPERCOV_GENERATED_VITEST_CONFIG
     && !process.env.SUPERCOV_STRONG_PLAN
     && (entry.endsWith("/vitest/dist/workers/forks.js") || entry.endsWith("/tinypool/dist/entry/process.js"));
-if (!isolated) {
+if (isolated && process.env.SPEED_BOOT_STAGE !== "new")
+    globalThis.__scBootStage = process.env.SPEED_BOOT_STAGE;
+if (!isolated || process.env.SPEED_BOOT_STAGE !== "new") {
     await import("./registerFull.mjs");
 } else {
     if ((process.env.NODE_OPTIONS ?? "").split(/\s+/).filter((option) => option === "--enable-source-maps").length === 1 &&

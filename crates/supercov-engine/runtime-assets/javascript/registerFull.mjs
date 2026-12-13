@@ -110,6 +110,13 @@ if (process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1" ||
     // and may evaluate before any ESM instrumented file imports it.
     globalThis.__supercovRuntime ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
     globalThis.__SUPERCOV_VITEST_SETUP__ ??= async (hooks, runtime) => {
+        if (globalThis.__scBootStage) {
+            if (globalThis.__scBootStage === "loader" && !installed)
+                await installLoader();
+            if (!installed || runtime !== globalThis.__SUPERCOV_DIRECT_RUNTIME__)
+                throw new Error("Missing loader or changed runtime");
+            console.error("[worker diagnostic] setup reached", globalThis.__scBootStage);
+        }
         const { setupVitest } = await import("./vitestWorker.mjs");
         setupVitest(hooks, runtime);
     };
@@ -1296,6 +1303,11 @@ const loaderData = {
 // Node process started a thread of its own and compiled a module loader
 // there, and each import and require waited on a message to it: on a Next.js
 // app's Vitest suite on one worker, a third of the time a measured run added.
+let installed = false;
+if (globalThis.__scBootStage !== "loader")
+    await installLoader();
+async function installLoader() {
+installed = true;
 if (typeof Module.registerHooks === "function") {
     const hooks = await import("./resolve-loader.mjs");
     hooks.initialize(loaderData);
@@ -1317,7 +1329,7 @@ if (typeof Module.registerHooks === "function") {
     const registerHooks = Module.registerHooks;
     let resolveHooks = registerHooks({ resolve: hooks.resolveSync });
     let resolveRegistered = true;
-    let resolveOffDuringRequire = true;
+    let resolveOffDuringRequire = globalThis.__scBootStage !== "fixed";
     const resolveBack = () => {
         if (!resolveRegistered) {
             resolveHooks = registerHooks({ resolve: hooks.resolveSync });
@@ -1375,6 +1387,7 @@ if (typeof Module.registerHooks === "function") {
 }
 else {
     register(new URL("./resolve-loader.mjs", import.meta.url), { data: loaderData });
+}
 }
 if (process.env.SUPERCOV_DEBUG === "1") {
     console.error("[supercov] preload", { entrypoint });
