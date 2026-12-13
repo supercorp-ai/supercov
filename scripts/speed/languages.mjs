@@ -161,7 +161,7 @@ function record(sample) {
 // with CPU affinity set to one core, keeping the original test as written.
 const dirs = Object.fromEntries(binaries.map(({ label }) => [label, clone(label)]));
 const firstCpu=readFileSync('/proc/self/status','utf8').match(/^Cpus_allowed_list:\s*(\d+)/m)[1];
-const command='cargo test --workspace --test tests -- --exact misc::unrestricted3';
+const command='cargo test --test integration -- --exact misc::unrestricted3';
 const dest=join(output,'answers');
 mkdirSync(dest,{recursive:true});
 for (const mode of ['ordinary','one-cpu']) {
