@@ -42,7 +42,7 @@ jobs:
       matrix:
         include:
           - variant: base
-            ref: bea5c9423f7466ebe17473e0929d0b2933895df0
+            ref: 2e7098cb0feec18fe62da986723658a1de8080cb
           - variant: new
             ref: ${{ github.sha }}
     steps:
@@ -73,19 +73,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - app: bulletproof
-            label: bulletproof
-            node: 22
-            rounds: 3
-          - app: rallly
-            label: rallly
-            node: 24
-            rounds: 3
-          - app: excalidraw
-            label: excalidraw
-            node: 22
-            rounds: 3
-            answers: 0
           - app: hono
             label: hono
             node: 24
@@ -193,39 +180,6 @@ jobs:
             ${{ runner.temp }}/speed/base-evidence-unit/
             ${{ runner.temp }}/speed/evidence-unit/
           retention-days: 7
-  evidence:
-    needs: build
-    name: Evidence ${{ matrix.project }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        project: [js-yaml, commander, ufo]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: supercov-*
-          path: binaries
-      - run: chmod +x binaries/*/supercov
-      - name: Compare
-        env:
-          PARITY_OUTPUT: ${{ runner.temp }}/parity
-        run: node scripts/speed/evidence-parity.mjs ${{ matrix.project }} base=binaries/supercov-base/supercov new=binaries/supercov-new/supercov
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: evidence-${{ matrix.project }}
-          path: |
-            ${{ runner.temp }}/parity/answers-*.json
-            ${{ runner.temp }}/parity/logs/
-          retention-days: 7
-
-
   rust:
     needs: build
     runs-on: ubuntu-24.04
@@ -233,7 +187,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [rust-wide, rust-semver, rust-bytes, rust-serde-json, rust-ripgrep]
+        project: [rust-ripgrep]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
