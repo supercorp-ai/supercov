@@ -209,11 +209,11 @@ export function useViteFiles(state, table, verify, onDone) {
     } catch {
         return;
     }
-    let used = 0, checked = 0;
+    let used = 0, checked = 0, collecting = true;
     const rpc = state.rpc;
     async function fetch(id, mode) {
         const file = files.get(mode + ":" + id);
-        if (!file || !existsSync(table) || !existsSync(file))
+        if (!collecting || !file || !existsSync(table) || !existsSync(file))
             return rpc.fetch(id, mode);
         used++;
         if (verify) {
@@ -227,12 +227,18 @@ export function useViteFiles(state, table, verify, onDone) {
     }
     state.rpc = new Proxy(rpc, {
         get(target, name, receiver) {
+            // The test body may observe the event-loop turn a dynamic
+            // import takes. Restore the original RPC before running hooks.
+            if (name === "onCollected") {
+                collecting = false;
+                state.rpc = rpc;
+            }
             return name === "fetch" ? fetch : Reflect.get(target, name, receiver);
         },
     });
     onDone(() => {
         state.rpc = rpc;
         if (process.env.SUPERCOV_VITE_STATS)
-            appendFileSync(process.env.SUPERCOV_VITE_STATS, JSON.stringify({ used, checked }) + "\n");
+            appendFileSync(process.env.SUPERCOV_VITE_STATS, JSON.stringify({ used, checked, collecting }) + "\n");
     });
 }

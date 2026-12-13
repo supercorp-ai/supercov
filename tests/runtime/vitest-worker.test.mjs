@@ -103,6 +103,15 @@ test("workers consult the runner again after a Vite graph invalidation", async (
   rpc.fetch=assert.fail;
   assert.deepEqual(await state.rpc.fetch("/app","web"),{id});
   rpc.fetch=original;
+  const previous = state.rpc.fetch;
+  rpc.onCollected = () => "ready";
+  assert.equal(state.rpc.onCollected(), "ready");
+  assert.equal(state.rpc, rpc);
+  result.id = "changed";
+  assert.deepEqual(await previous("/app","web"),{id:"changed"});
+  restore();
+  result.id = id;
+  useViteFiles(state,process.env.SUPERCOV_VITE_TABLE,false,fn=>{restore=fn;});
   moduleGraph.invalidateModule();
   assert.deepEqual(await state.rpc.fetch("/app","web"),{id:"changed"});
   restore();
