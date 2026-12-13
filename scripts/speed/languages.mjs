@@ -12,6 +12,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statS
 import { join, resolve } from 'node:path';
 
 const projects = {
+  'rust-wide': {test:'cargo test'},
   'rust-semver': {
     repo: 'https://github.com/dtolnay/semver', ref: '1.0.23',
     test: 'cargo test',
@@ -19,7 +20,7 @@ const projects = {
   'rust-ripgrep': {
     repo: 'https://github.com/BurntSushi/ripgrep', ref: '14.1.1',
     test: 'cargo test --workspace',
-    rounds: 1,
+    rounds: 4,
   },
   'rust-bytes': {
     repo: 'https://github.com/tokio-rs/bytes', ref: 'v1.7.2',
@@ -107,6 +108,13 @@ function shell(cwd, command, label, mayFail = false) {
 // Each binary measures its own clone, so one's cache never serves another.
 function clone(label) {
   const dir = resolve(output, '..', `project-${label}`);
+  if (name === 'rust-wide') {
+    mkdirSync(join(dir,'src'),{recursive:true});
+    writeFileSync(join(dir,"Cargo.toml"),'[package]\nname="many"\nversion="0.1.0"\nedition="2021"\n');
+    writeFileSync(join(dir,'src/lib.rs'),Array.from({length:600},(_,i)=> `pub fn f${i}(n:i32)->i32 { if n > 1 && n < 100 { n+${i} } else { n-1 } }\n#[test] fn case_${i}() { assert_eq!(f${i}(2), ${i+2}); }\n`).join(''));
+    shell(dir,"git init -q && git add Cargo.toml src && git -c user.email=bench@example.invalid -c user.name=benchmark commit -qm fixture",`generate-${label}`);
+    return dir;
+  }
   if (!existsSync(dir)) {
     shell(resolve(output, '..'), `git clone -q --depth 1 --branch ${project.ref} ${project.repo} ${dir}`, `clone-${label}`);
     if (project.setup) shell(dir, project.setup, `setup-${label}`);
@@ -185,6 +193,31 @@ for (const variant of variants) measure(variant, 0, 'cold');
 for (let round = 0; round < rounds; round += 1) {
   const order = round % 2 === 0 ? variants : [...variants].reverse();
   for (const variant of order) measure(variant, round, 'warm');
+}
+
+// The exact public comparison has finished. Use the same binaries
+// below to estimate the wall time attributable to process isolation.
+// There is no per-test attribution in this control. No answers or other
+// coverage claims can be made from its observations.
+const checkout=dirs.new;
+const copy=join(checkout,'.supercov/workspaces/workspace/project-new');
+const recorder=join(copy,'.supercov/recorder');
+const rustdir=join(checkout,'.supercov/cache/rust-target');
+assert.ok(readdirSync(recorder).some(f=>f.endsWith('.rlib')));
+const search='-Lcrate='+recorder+' -Ldependency='+recorder;
+for (let round=0; round<3; round++) {
+  for (const flag of (round===1 ? ['doc','tests'] : ['tests','doc'])) {
+    for(const mode of (round===1 ? ['shared','plain'] : ['plain','shared'])) {
+      const prefix='component-'+round+'-'+flag+'-'+mode;
+      const regions=join(checkout,'.supercov/control',prefix);
+      const env=mode==='plain'?'':"export CARGO_TARGET_DIR='"+rustdir+"' SUPERCOV_RUST_EVIDENCE_DIR='"+regions+"' RUSTFLAGS='--cap-lints=allow "+search+"' RUSTDOCFLAGS='"+search+"'; ";
+      const cmd=project.test+' --'+flag;
+      const {seconds,status,text}=shell(mode==='plain'?plainDir:copy,env+cmd,prefix);
+      const written=existsSync(regions)?readdirSync(regions).filter(v=>v.endsWith('.region')).length:0;
+      const compiled=text.split('\n').filter(line=>line.trim().startsWith('Compiling ')).length;
+      record({project:name, variant:mode+'-'+flag, round, kind:'component', seconds,status,written,compiled});
+    }
+  }
 }
 
 // Diagnostics, apart from the timed rounds: where the measured run's time goes.
