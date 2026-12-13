@@ -17925,8 +17925,10 @@ fn doctests_of_one_large_file_keep_each_tests_own_lines() {
         "Cargo.toml",
         "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
     );
-    let source = (0..20).map(|n| format!(
-        "/// ```\n/// assert_eq!(w::f{n}(), {n});\n/// ```\npub fn f{n}() -> u32 {{\n    {n}\n}}\n\n"
+    // Every case ends in 1. Lines 101 and 201 must also be kept
+    // together since they have the same two-digit suffix.
+    let source = "\n".repeat(10) + &(0..20).map(|n| format!(
+        "/// ```\n/// assert_eq!(w::f{n}(), {n});\n/// ```\npub fn f{n}() -> u32 {{\n    {n}\n}}\n\n\n\n\n"
     )).collect::<String>();
     project.write("src/lib.rs", &source);
     project.write(".gitignore", "target/\n");
@@ -17940,12 +17942,12 @@ fn doctests_of_one_large_file_keep_each_tests_own_lines() {
         ran.stderr()
     );
     for n in 0..20 {
-        let query = format!("src/lib.rs:{}", 7 * n + 5);
+        let query = format!("src/lib.rs:{}", 10 * n + 15);
         let line = project
             .supercov(&["runs", "latest", "line", &query])
             .succeeds();
         assert!(
-            line.contains(&format!("src/lib.rs - f{n} (line {})", 7 * n + 1)),
+            line.contains(&format!("src/lib.rs - f{n} (line {})", 10 * n + 11)),
             "{line}"
         );
         assert!(line.contains("(1 covering test)"), "{line}");

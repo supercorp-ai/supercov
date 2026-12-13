@@ -668,9 +668,10 @@ fn file_batches(
 type DoctestPlan = (Vec<String>, Vec<String>);
 
 /// A rustdoc invocation reads the crate, even for one test. For a large
-/// unfiltered run, spread the listing across workers by the last digit of
-/// the line number. Each worker needs at most nine skips. Skips match
-/// anywhere in a name, so verify their actual selections before launch.
+/// unfiltered run, partition the line numbers by their last two digits.
+/// A one-digit line needs a shorter skip that also matches every longer
+/// line ending in the same digit. Keep all those cases on one worker.
+/// Verify every selection before launch since a skip matches anywhere.
 fn package_batches(
     names: &[String],
     passthrough: &[String],
@@ -680,13 +681,33 @@ fn package_batches(
     if parts < 2 {
         return None;
     }
-    let mut digits = (0..10)
-        .map(|digit| {
-            let skip = format!("{digit})");
-            let count = names.iter().filter(|name| name.contains(&skip)).count();
-            (skip, count)
-        })
-        .collect::<Vec<_>>();
+    let mut counts = [0_usize; 100];
+    let mut single = [false; 10];
+    for name in names {
+        let line = without_test_mode(name)
+            .rsplit_once("(line ")?
+            .1
+            .strip_suffix(')')?
+            .parse::<usize>()
+            .ok()?;
+        counts[line % 100] += 1;
+        if line < 10 {
+            single[line] = true;
+        }
+    }
+    let mut buckets = BTreeMap::<String, usize>::new();
+    for (suffix, count) in counts.into_iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let skip = if single[suffix % 10] {
+            format!("{})", suffix % 10)
+        } else {
+            format!("{suffix:02})")
+        };
+        *buckets.entry(skip).or_default() += count;
+    }
+    let mut digits = buckets.into_iter().collect::<Vec<_>>();
     digits.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     let mut sizes = vec![0; parts];
     let assignments = digits
@@ -1715,7 +1736,18 @@ mod tests {
         let same_digit = (1..=16)
             .map(|line| format!("lib.rs - f (line {line}1)"))
             .collect::<Vec<_>>();
-        assert!(package_batches(&same_digit, &[], 2).is_none());
+        let balanced = package_batches(&same_digit, &[], 2).unwrap();
+        assert_eq!(
+            balanced.iter().map(|plan| plan.0.len()).collect::<Vec<_>>(),
+            [8, 8]
+        );
+        let same_suffix = (1..=16)
+            .map(|line| format!("lib.rs - f (line {line}01)"))
+            .collect::<Vec<_>>();
+        assert!(package_batches(&same_suffix, &[], 2).is_none());
+        let mut with_short = same_digit;
+        with_short.push("lib.rs - f (line 1)".to_owned());
+        assert!(package_batches(&with_short, &[], 2).is_none());
     }
 
     /// A file's doctests run in one rustdoc when its name selects exactly
