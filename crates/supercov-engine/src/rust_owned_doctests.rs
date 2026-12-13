@@ -1007,7 +1007,7 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         // Measure the toolchain's shared standard library in rustdoc's
         // short-lived example executables. Leave application builds alone.
         if cfg!(all(target_os = "linux", target_env = "gnu")) {
-            command.arg("-Cprefer-dynamic");
+            command.args(["-Cprefer-dynamic", "-Crpath"]);
         }
         for argument in harness_arguments {
             command.args(["--test-args", argument]);
