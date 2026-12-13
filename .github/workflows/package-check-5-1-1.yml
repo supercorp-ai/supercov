@@ -26,6 +26,9 @@ jobs:
         with:
           shared-key: ci
           save-if: "false"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.140
       - uses: ./.github/actions/jvm-dependencies
         with:
           step: restore
