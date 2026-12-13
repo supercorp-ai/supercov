@@ -157,118 +157,45 @@ function record(sample) {
   console.log(JSON.stringify(sample));
 }
 
-const plainDir = clone('plain');
 const dirs = Object.fromEntries(binaries.map(({ label }) => [label, clone(label)]));
 
-function measure(variant, round, kind) {
-  if (variant === 'plain') {
-    const { seconds, status } = shell(plainDir, project.test, `${kind}-${round}-plain`);
-    record({ project: name, variant, round, kind, seconds, status });
-    return;
-  }
-  const binary = binaries.find(({ label }) => label === variant);
-  const dir = dirs[variant];
-  const { seconds, status } = shell(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`);
-  const run = newestRun(dir);
-  assert.ok(run, `${variant} did not produce a coverage run`);
-  const timings = runTimings(dir, run);
-  record({ project: name, variant, round, kind, seconds, status, run, timings });
-  if (kind === 'warm' && round <= (process.env.SPEED_FULL_ANSWERS === '1' ? 0 : 1)) {
-    // Two of each binary: what differs between them is the suite's own
-    // variation, against which the binaries are compared.
-    const out = join(output, 'answers', round === 0 ? `${variant}.json` : `${variant}-2.json`);
-    // Every file, line and decision where the evidence's records change
-    // shape between binaries (SPEED_FULL_ANSWERS=1): those answers are
-    // compared, the records are not.
-    const quick = process.env.SPEED_FULL_ANSWERS === '1' ? [] : ['--quick'];
-    const result = spawnSync('node', [answers, binary.path, dir, run, out, ...quick], { encoding: 'utf8', maxBuffer: 1 << 30 });
-    assert.equal(result.status, 0, `answers for ${variant} failed: ${result.stderr.slice(-2000)}`);
-  }
-}
-
-const variants = ['plain', ...binaries.map(({ label }) => label)];
-// The cold runs fill each clone's caches (Cargo's target, Go's build cache,
-// Supercov's instrumented build) and are reported apart.
-for (const variant of variants) measure(variant, 0, 'cold');
-for (let round = 0; round < rounds; round += 1) {
-  const order = round % 2 === 0 ? variants : [...variants].reverse();
-  for (const variant of order) measure(variant, round, 'warm');
-}
-
-// Diagnostics, apart from the timed rounds: where the measured run's time goes.
-const diagnose = process.env.SPEED_DIAGNOSE === '1' ? binaries[binaries.length - 1] : undefined;
-if (diagnose) {
-  const dir = dirs[diagnose.label];
-  const diag = join(output, 'diag');
-  mkdirSync(diag, { recursive: true });
-  const workspace = join(dir, '.supercov', 'workspaces', 'workspace', `project-${diagnose.label}`);
-  if (name.startsWith('go-')) {
-    // The instrumented copy run by plain go: build reuse and probe cost apart
-    // from Supercov's own phases.
-    for (const attempt of [1, 2]) {
-      const { seconds } = shell(workspace, project.test, `diag-go-workspace-${attempt}`, true);
-      record({ project: name, variant: 'diag-go-workspace', round: attempt, kind: 'diag', seconds });
+if (name === 'rust-ripgrep') {
+const firstCpu=readFileSync('/proc/self/status','utf8').match(/^Cpus_allowed_list:\s*(\d+)/m)[1];
+const command='cargo test --test integration -- --exact misc::file_types_all misc::files_without_match misc::ignore_git_parent_stop_file misc::no_ignore_hidden misc::unrestricted3 regression::r1838_nul_error_with_binary_detection';
+const dest=join(output,'answers');
+mkdirSync(dest,{recursive:true});
+for (const mode of ['ordinary','one-cpu']) {
+  for (let round=0;round<16;round++) {
+    for (const {label,path} of round%2===0 ? binaries : [...binaries].reverse()) {
+      const prefix=mode==='ordinary' ? '' : 'taskset -c '+firstCpu+' ';
+      const id=mode+'-'+label+'-'+round;
+      const root=dirs[label];
+      const result=shell(root,prefix+path+' -- '+command,id);
+      assert.match(result.text,/test misc::unrestricted3 \.\.\. ok/);
+      const run=newestRun(root);
+      assert.ok(run);
+      const archive=join(root,'.supercov/runs',run,'evidence.raw.gz');
+      const report=spawnSync('python3',['-c',`
+import gzip,sys,json
+with gzip.open(sys.argv[1]) as f:
+ assert f.readline()==b'SUPERCOV-EVIDENCE-3\\n'
+ count=0
+ while (length:=f.read(4)):
+  desc=json.loads(f.read(int.from_bytes(length,'big')))
+  data=f.read(desc['bytes'])
+  if 'mcdc' in desc['path']:
+   for line in data.splitlines():
+    r=json.loads(line)
+    assert r['status']=='passed',r['test']
+    print(json.dumps(r))
+    count+=1
+ assert count==6,count
+`,archive],{encoding:'utf8',maxBuffer:1<<25});
+      assert.equal(report.status,0,report.stderr);
+      writeFileSync(join(dest,id+'.json'),report.stdout);
+      console.log(id,run);
     }
-    const { seconds } = shell(dir, `${diagnose.path} -- ${project.test.replace('go test', 'go test -x')}`, 'diag-go-x', true);
-    record({ project: name, variant: 'diag-go-x', round: 0, kind: 'diag', seconds });
-  }
-  if (name.startsWith('ruby-')) {
-    process.env.SUPERCOV_STACKPROF = diag;
-    const { seconds } = shell(dir, `${diagnose.path} -- ${project.test}`, 'diag-ruby-stackprof', true);
-    delete process.env.SUPERCOV_STACKPROF;
-    record({ project: name, variant: 'diag-stackprof', round: 0, kind: 'diag', seconds });
-    shell(dir, `stackprof --text --limit 60 ${diag}/*.dump > ${diag}/stackprof.txt 2>&1; stackprof --text --limit 60 --method 'Supercov::Runtime#probe_decision' ${diag}/*.dump > ${diag}/stackprof-decision.txt 2>&1 || true`, 'diag-ruby-report', true);
-  }
-  if (process.env.SPEED_PERF && (name.startsWith('python-') || name.startsWith('ruby-') || name.startsWith('go-') || name.startsWith('rust-'))) {
-    // Supercov's own process: where its evidence and publication time goes.
-    const data = join(diag, 'perf.data');
-    process.env.SUPERCOV_VERBOSE = '1';
-    const { seconds } = shell(dir, `${process.env.SPEED_PERF} record -F 999 -g -o ${data} -- ${diagnose.path} -- ${project.test}`, 'diag-perf', true);
-    delete process.env.SUPERCOV_VERBOSE;
-    record({ project: name, variant: 'diag-perf', round: 0, kind: 'diag', seconds });
-    shell(dir, `${process.env.SPEED_PERF} report -i ${data} --stdio --no-children --comm supercov --sort symbol --percent-limit 0.3 -g none > ${diag}/perf-supercov.txt 2>&1; ${process.env.SPEED_PERF} report -i ${data} --stdio --children --comm supercov --sort symbol --percent-limit 2 -g none > ${diag}/perf-supercov-inclusive.txt 2>&1; ${process.env.SPEED_PERF} report -i ${data} --stdio --no-children --sort comm,dso --percent-limit 0.5 > ${diag}/perf-processes.txt 2>&1; rm -f ${data}`, 'diag-perf-report', true);
-  }
-  if (name.startsWith('python-') && process.env.SUPERCOV_PYSPY_BIN) {
-    process.env.SUPERCOV_PYSPY = diag;
-    const { seconds } = shell(dir, `${diagnose.path} -- ${project.test}`, 'diag-python-pyspy', true);
-    delete process.env.SUPERCOV_PYSPY;
-    record({ project: name, variant: 'diag-pyspy', round: 0, kind: 'diag', seconds });
-    shell(plainDir, `sudo -n ${process.env.SUPERCOV_PYSPY_BIN} record --rate 500 --format raw -o ${diag}/plain.txt -- ${project.test}`, 'diag-python-pyspy-plain', true);
-  }
-  if (name.startsWith('rust-')) {
-    const { seconds } = shell(dir, `${diagnose.path} -- ${project.test} 2>&1 | ts -s '%.s' || true`, 'diag-rust-ts', true);
-    record({ project: name, variant: 'diag-rust-ts', round: 0, kind: 'diag', seconds });
   }
 }
 
-// Summary: median warm seconds per variant, ratio against plain, and the
-// median of each Supercov phase.
-const all = readFileSync(samples, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((sample) => sample.project === name);
-const median = (values) => {
-  const sorted = [...values].sort((a, b) => a - b);
-  const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
-};
-const warm = (variant) => all.filter((sample) => sample.kind === 'warm' && sample.variant === variant);
-const cold = (variant) => all.find((sample) => sample.kind === 'cold' && sample.variant === variant);
-const plain = median(warm('plain').map((sample) => sample.seconds));
-const lines = [
-  `### ${name} (${project.repo} ${project.ref}: \`${project.test}\`)`,
-  '',
-  '| Variant | Cold s | Warm s (median) | Ratio | Init | Workspace | Adapter | Build | Test command | Publication |',
-  '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
-];
-for (const variant of variants) {
-  const runs = warm(variant);
-  const seconds = median(runs.map((sample) => sample.seconds));
-  const phase = (key) => {
-    const values = runs.map((sample) => sample.timings?.[key]).filter((value) => typeof value === 'number');
-    return values.length ? (median(values) / 1000).toFixed(2) : '';
-  };
-  lines.push(`| ${variant} | ${cold(variant)?.seconds.toFixed(2)} | ${seconds.toFixed(2)} | ${(seconds / plain).toFixed(3)} | ${phase('initializationMs')} | ${phase('workspacePreparationMs')} | ${phase('adapterSetupMs')} | ${phase('instrumentedBuildMs')} | ${phase('testCommandMs')} | ${phase('evidencePublicationMs')} |`);
 }
-const statuses = all.map((sample) => `${sample.variant}:${sample.status}`);
-lines.push('', `Exit statuses: ${[...new Set(statuses)].join(', ')}`, '');
-writeFileSync(join(output, 'summary.md'), `${lines.join('\n')}\n`);
-console.log(lines.join('\n'));
-if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
