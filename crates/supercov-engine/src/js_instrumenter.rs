@@ -11563,7 +11563,7 @@ struct ControlProbeV2Transformer<'a, 's> {
     value_decisions: &'s HashMap<SpanKey, SpanKey>,
     /// Decisions applied below a tree root and not yet recorded there, with
     /// the shape their outcome is read back from.
-    pending_values: HashMap<SpanKey, Vec<(AppliedDecision, ValueShape)>>,
+    pending_values: HashMap<SpanKey, Vec<AppliedDecision>>,
     mcdc_begin: String,
     mcdc_condition: String,
     mcdc_end: String,
@@ -11688,18 +11688,6 @@ fn operand_bounds(logical: &LogicalExpression<'_>, bound: u32) -> (u32, u32) {
     (left, right)
 }
 
-/// How the code generator parenthesizes a decision's outcome read back from
-/// its temporaries: `&` binds tighter than `^`, `^` than `|`, and an operand
-/// on the right of its own operator keeps its parentheses.
-fn shape_precedence(shape: &ValueShape) -> u8 {
-    match shape {
-        ValueShape::Condition(_) => 4,
-        ValueShape::And(..) => 3,
-        ValueShape::Not(_) => 2,
-        ValueShape::Or(..) => 1,
-    }
-}
-
 #[derive(Clone, Copy)]
 struct DecisionPlan {
     index: usize,
@@ -11726,15 +11714,21 @@ struct AppliedDecision {
 #[derive(Default)]
 struct DecisionPath {
     steps: Vec<i64>,
+    inverted: u32,
     adjustment: i64,
 }
 
 impl DecisionPath {
     fn new(shape: &ValueShape) -> Self {
-        let mut steps = Vec::new();
-        let (first, adjustment) = shape.path(&mut steps);
-        steps[0] = first;
-        Self { steps, adjustment }
+        let mut path = Self::default();
+        let (first, adjustment) = shape.path(&mut path, false);
+        path.steps[0] = first;
+        path.adjustment = adjustment;
+        path
+    }
+
+    fn inverted_at(&self, index: usize) -> u64 {
+        u64::from(self.inverted >> index & 1)
     }
 }
 
@@ -11940,20 +11934,8 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         )
     }
 
-    /// One condition of a decision, as `(_f += w, _v = C)`.
-    ///
-    /// The assignment comes last because TypeScript narrows through an
-    /// assignment's right side and through a comma's last operand, and through
-    /// nothing else here. The condition used to end in its temporary
-    /// (`(_v = C, _f += …, _v)`), which narrows nothing: `if (client) return
-    /// client` returned `Client | null`, and a file that Supercov never
-    /// touched failed to compile against the widened type.
-    ///
-    /// The first condition carries the decision's bookkeeping, since a comma
-    /// around the whole decision would hide its `&&` and `||` from the same
-    /// analysis: the frame starts at this condition's weight, and the other
-    /// conditions' temporaries are cleared, so one that is not evaluated adds
-    /// nothing when the outcome is recorded.
+    /// Keep the authored condition last so TypeScript can narrow through
+    /// the comma and (in value position) the assignment's right side.
     fn instrument_condition(
         &mut self,
         expression: Expression<'a>,
@@ -11966,46 +11948,30 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         self.record_condition(span, slot, sequence, applied, index);
         let mut steps = self.ast.vec();
         // The condition stays last, where TypeScript sees what it narrows.
-        let Some(value) = applied.values.get(index) else {
-            if applied.frame.is_empty() {
-                return expression;
-            }
-            let (op, step) = applied.step(index);
-            let mut amount = self.number(step.unsigned_abs());
-            if step < 0 {
-                amount = self.ast.expression_unary(
-                    Span::default(),
-                    UnaryOperator::UnaryNegation,
-                    amount,
-                );
-            }
-            steps.push(self.ast.expression_assignment(
-                Span::default(),
-                op,
-                self.assignment_target(&applied.frame),
-                amount,
-            ));
-            steps.push(expression);
-            return self.ast.expression_sequence(Span::default(), steps);
-        };
-        if index == 0 {
-            steps.push(self.assign(&applied.frame, self.number(1)));
-            // A decision that keeps its values has two conditions at least:
-            // a lone condition keeps none, and a value decision is compound.
-            steps.extend(
-                applied.values[1..]
-                    .iter()
-                    .map(|name| self.assign(name, self.number(0))),
-            );
-        } else {
-            steps.push(self.ast.expression_assignment(
-                Span::default(),
-                AssignmentOperator::Addition,
-                self.assignment_target(&applied.frame),
-                self.number(3_u64.pow(index as u32)),
-            ));
+
+        if applied.frame.is_empty() {
+            return expression;
         }
-        steps.push(self.assign(value, expression));
+        let (op, step) = applied.step(index);
+        let mut amount = self.number(step.unsigned_abs());
+        if step < 0 {
+            amount =
+                self.ast
+                    .expression_unary(Span::default(), UnaryOperator::UnaryNegation, amount);
+        }
+        steps.push(self.ast.expression_assignment(
+            Span::default(),
+            op,
+            self.assignment_target(&applied.frame),
+            amount,
+        ));
+        if let Some(parity) = applied.values.get(1) {
+            steps.push(self.assign(parity, self.number(applied.path.inverted_at(index))));
+        }
+        steps.push(match applied.values.first() {
+            Some(last) => self.assign(last, expression),
+            None => expression,
+        });
         self.ast.expression_sequence(Span::default(), steps)
     }
 
@@ -12055,85 +12021,32 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         // A comma expression is the one condition an operand of a comma or
         // an assignment's value keeps its parentheses around.
         let (left, right) = if sequence { ("(", ")") } else { ("", "") };
-        let Some(value) = applied.values.get(index) else {
-            if !applied.frame.is_empty() {
-                let (op, step) = applied.step(index);
-                let sign = if step < 0 { "-" } else { "" };
-                self.conditions.wrap(
-                    span.start,
-                    span.end,
-                    &format!(
-                        "(({}{}{sign}{}),{left}",
-                        applied.frame,
-                        op.as_str(),
-                        crate::js_edits::number(step.unsigned_abs() as usize)
-                    ),
-                    &format!("{right})"),
-                    slot,
-                );
-            }
+        if applied.frame.is_empty() {
             return;
-        };
-        let mut open = String::from("((");
-        if index == 0 {
-            open.push_str(&applied.frame);
-            open.push_str("=1),");
-            applied.values[1..].iter().for_each(|name| {
-                open.push('(');
-                open.push_str(name);
-                open.push_str("=0),");
-            });
-        } else {
-            open.push_str(&applied.frame);
-            open.push_str("+=");
-            open.push_str(&crate::js_edits::number(3_usize.pow(index as u32)));
-            open.push_str("),");
         }
-        open.push('(');
-        open.push_str(value);
-        open.push('=');
+        let (op, step) = applied.step(index);
+        let sign = if step < 0 { "-" } else { "" };
+        let mut open = format!(
+            "(({}{}{sign}{}),",
+            applied.frame,
+            op.as_str(),
+            crate::js_edits::number(step.unsigned_abs() as usize)
+        );
+        if let Some(parity) = applied.values.get(1) {
+            open.push_str(&format!("({parity}={}),", applied.path.inverted_at(index)));
+        }
+        if let Some(last) = applied.values.first() {
+            open.push_str(&format!("({last}="));
+        }
         open.push_str(left);
-        self.conditions
-            .wrap(span.start, span.end, &open, &format!("{right}))"), slot);
-    }
-
-    /// `encoded`, as the code generator prints it.
-    fn encoded_text(&self, applied: &AppliedDecision) -> String {
-        let mut text = applied.frame.clone();
-        applied.values.iter().enumerate().for_each(|(index, name)| {
-            if index == 0 {
-                text.push_str("+ +!!");
-            } else {
-                text.push('+');
-                text.push_str(&crate::js_edits::number(3_usize.pow(index as u32)));
-                text.push_str("*+!!");
-            }
-            text.push_str(name);
-        });
-        text
-    }
-
-    /// `shape_bits`, as the code generator prints it.
-    fn shape_text(&self, shape: &ValueShape, applied: &AppliedDecision) -> String {
-        let operand = |inner: &ValueShape, right: bool, outer: u8| {
-            let text = self.shape_text(inner, applied);
-            let precedence = shape_precedence(inner);
-            if precedence < outer || (right && precedence == outer) {
-                format!("({text})")
-            } else {
-                text
-            }
-        };
-        match shape {
-            ValueShape::Condition(index) => format!("+!!{}", applied.values[*index]),
-            ValueShape::And(left, right) => {
-                format!("{}&{}", operand(left, false, 3), operand(right, true, 3))
-            }
-            ValueShape::Or(left, right) => {
-                format!("{}|{}", operand(left, false, 1), operand(right, true, 1))
-            }
-            ValueShape::Not(inner) => format!("1^{}", operand(inner, true, 2)),
-        }
+        let close = if applied.values.is_empty() { ")" } else { "))" };
+        self.conditions.wrap(
+            span.start,
+            span.end,
+            &open,
+            &format!("{right}{close}"),
+            slot,
+        );
     }
 
     /// `outcome`, as the code generator prints it.
@@ -12218,67 +12131,22 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         self.wraps.close_statement_with(span.end, start, after);
     }
 
-    /// The decision's vector in base 3, from its temporaries: nothing for a
-    /// condition that was not evaluated, its weight for a false one, twice
-    /// that for a true one. `_f` holds the weights of the conditions that
-    /// were evaluated; `+!!_v` adds the second for each true one.
-    fn encoded(&self, applied: &AppliedDecision) -> Expression<'a> {
-        // A decision has a condition at least.
-        let frame = self.identifier(&applied.frame);
-        applied
-            .values
-            .iter()
-            .enumerate()
-            .fold(frame, |sum, (index, name)| {
-                let truth = self.ast.expression_unary(
-                    Span::default(),
-                    UnaryOperator::UnaryPlus,
-                    self.ast.expression_unary(
-                        Span::default(),
-                        UnaryOperator::LogicalNot,
-                        self.ast.expression_unary(
-                            Span::default(),
-                            UnaryOperator::LogicalNot,
-                            self.identifier(name),
-                        ),
-                    ),
-                );
-                let term = if index == 0 {
-                    truth
-                } else {
-                    self.ast.expression_binary(
-                        Span::default(),
-                        self.number(3_u64.pow(index as u32)),
-                        BinaryOperator::Multiplication,
-                        truth,
-                    )
-                };
-                self.ast
-                    .expression_binary(Span::default(), sum, BinaryOperator::Addition, term)
-            })
-    }
-
-    /// `mcdcEndV2(file, decision, vector, outcome)`, where the outcome is
-    /// known from where the call stands: the branch that was taken.
-    /// The decisions used as values in one `&&`/`||` tree, recorded once the
-    /// tree has been evaluated: `(_f = 0, _v0 = 0, .., _r = tree, end(..),
-    /// _r)`. The tree stays whole -- a coverage tool the tests run counts it
-    /// as one branch, and TypeScript narrows across it as written -- and the
-    /// assignment keeps its value and its type. Each outcome is read back
-    /// from the decision's own temporaries with `&`, `|` and `^`, which no
-    /// tool counts as a branch; a decision the evaluation did not reach was
-    /// reset to nothing, and the runtime records no vector for it.
+    /// A value decision leaves the last operand reached in its slot. Its
+    /// truth, inverted once for each surrounding !, is the decision's
+    /// outcome. Keep the tree intact for TypeScript and for other tools
+    /// measuring its branches. A skipped decision starts with zero in
+    /// every slot and therefore yields the unrecorded vector zero.
     fn record_value_outcomes(
         &mut self,
         expression: &mut Expression<'a>,
-        pending: Vec<(AppliedDecision, ValueShape)>,
+        pending: Vec<AppliedDecision>,
     ) {
-        let inline = pending.iter().any(|(applied, _)| applied.inline);
+        let inline = pending.iter().any(|applied| applied.inline);
         let result = self.scratch_for("_scR", inline);
         let (span, slot) = self.authored(expression);
         let mut open = String::from("((");
         let mut close = String::from(")");
-        pending.iter().for_each(|(applied, shape)| {
+        pending.iter().for_each(|applied| {
             open.push('(');
             open.push_str(&applied.frame);
             open.push_str("=0),");
@@ -12287,13 +12155,23 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
                 open.push_str(name);
                 open.push_str("=0),");
             });
-            close.push(',');
+            let truth = format!("+!!{}", applied.values[0]);
+            let (truth, factor) = match applied.values.get(1) {
+                Some(parity) => {
+                    let truth = format!("{truth}^{parity}");
+                    let factor = format!("({truth})");
+                    (truth, factor)
+                }
+                None => (truth.clone(), truth),
+            };
+            let delta = applied.path.adjustment;
+            let sign = if delta < 0 { "-" } else { "+" };
             close.push_str(&format!(
-                "{}({},{},{})",
+                ",{}({},{}{sign}{}*{factor},{truth})",
                 self.probe_end_v2,
                 crate::js_edits::number(applied.index),
-                self.encoded_text(applied),
-                self.shape_text(shape, applied)
+                applied.frame,
+                crate::js_edits::number(delta.unsigned_abs() as usize)
             ));
         });
         open.push('(');
@@ -12305,23 +12183,61 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         self.values.wrap(span.start, span.end, &open, &close, slot);
         // The decision that left the tree pending, at least, each with a
         // condition at least.
-        let mut steps = self
-            .ast
-            .vec_from_iter(pending.iter().flat_map(|(applied, _)| {
-                std::iter::once(self.assign(&applied.frame, self.number(0))).chain(
-                    applied
-                        .values
-                        .iter()
-                        .map(|name| self.assign(name, self.number(0))),
-                )
-            }));
+        let mut steps = self.ast.vec_from_iter(pending.iter().flat_map(|applied| {
+            std::iter::once(self.assign(&applied.frame, self.number(0))).chain(
+                applied
+                    .values
+                    .iter()
+                    .map(|name| self.assign(name, self.number(0))),
+            )
+        }));
         let value = expression.take_in(self.ast.allocator);
         steps.push(self.assign(&result, value));
         let mut names = Vec::new();
-        pending.iter().for_each(|(applied, shape)| {
-            // The outcome as 0 or 1, which the end reads as false or true.
-            let truth = self.shape_bits(shape, applied);
-            steps.push(self.end_call(applied.index, self.encoded(applied), Some(truth)));
+        pending.iter().for_each(|applied| {
+            let truth = || {
+                let bit = self.ast.expression_unary(
+                    Span::default(),
+                    UnaryOperator::UnaryPlus,
+                    self.ast.expression_unary(
+                        Span::default(),
+                        UnaryOperator::LogicalNot,
+                        self.ast.expression_unary(
+                            Span::default(),
+                            UnaryOperator::LogicalNot,
+                            self.identifier(&applied.values[0]),
+                        ),
+                    ),
+                );
+                match applied.values.get(1) {
+                    Some(parity) => self.ast.expression_binary(
+                        Span::default(),
+                        bit,
+                        BinaryOperator::BitwiseXOR,
+                        self.identifier(parity),
+                    ),
+                    None => bit,
+                }
+            };
+            let delta = applied.path.adjustment;
+            let op = if delta < 0 {
+                BinaryOperator::Subtraction
+            } else {
+                BinaryOperator::Addition
+            };
+            let term = self.ast.expression_binary(
+                Span::default(),
+                self.number(delta.unsigned_abs()),
+                BinaryOperator::Multiplication,
+                truth(),
+            );
+            let vector = self.ast.expression_binary(
+                Span::default(),
+                self.identifier(&applied.frame),
+                op,
+                term,
+            );
+            steps.push(self.end_call(applied.index, vector, Some(truth())));
             if applied.inline {
                 names.push(applied.frame.clone());
                 names.extend(applied.values.iter().cloned());
@@ -12339,48 +12255,6 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         } else {
             observed
         };
-    }
-
-    /// A decision's outcome from its temporaries, as 0 or 1: a condition that
-    /// was not evaluated reads 0, which is never what decided the outcome.
-    fn shape_bits(&self, shape: &ValueShape, applied: &AppliedDecision) -> Expression<'a> {
-        let binary = |left, operator, right| {
-            self.ast.expression_parenthesized(
-                Span::default(),
-                self.ast
-                    .expression_binary(Span::default(), left, operator, right),
-            )
-        };
-        match shape {
-            ValueShape::Condition(index) => self.ast.expression_unary(
-                Span::default(),
-                UnaryOperator::UnaryPlus,
-                self.ast.expression_unary(
-                    Span::default(),
-                    UnaryOperator::LogicalNot,
-                    self.ast.expression_unary(
-                        Span::default(),
-                        UnaryOperator::LogicalNot,
-                        self.identifier(&applied.values[*index]),
-                    ),
-                ),
-            ),
-            ValueShape::And(left, right) => binary(
-                self.shape_bits(left, applied),
-                BinaryOperator::BitwiseAnd,
-                self.shape_bits(right, applied),
-            ),
-            ValueShape::Or(left, right) => binary(
-                self.shape_bits(left, applied),
-                BinaryOperator::BitwiseOR,
-                self.shape_bits(right, applied),
-            ),
-            ValueShape::Not(inner) => binary(
-                self.number(1),
-                BinaryOperator::BitwiseXOR,
-                self.shape_bits(inner, applied),
-            ),
-        }
     }
 
     fn outcome(&self, applied: &AppliedDecision, outcome: bool) -> Expression<'a> {
@@ -12673,7 +12547,7 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
         let shape = value_shape(test, &mut 0);
         let forced = [shape.forced_vector(false), shape.forced_vector(true)];
         let keeps_values = reads == DecisionReads::Values;
-        let path = if !keeps_values && forced == [None, None] {
+        let path = if keeps_values || forced == [None, None] {
             DecisionPath::new(&shape)
         } else {
             DecisionPath::default()
@@ -12684,9 +12558,11 @@ impl<'a> ControlProbeV2Transformer<'a, '_> {
             String::new()
         };
         let values = if keeps_values {
-            (0..plan.condition_count)
-                .map(|_| self.scratch_for("_scV", plan.inline_frame))
-                .collect()
+            let mut values = vec![self.scratch_for("_scV", plan.inline_frame)];
+            if path.inverted != 0 {
+                values.push(self.scratch_for("_scV", plan.inline_frame));
+            }
+            values
         } else {
             Vec::new()
         };
@@ -12879,14 +12755,11 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
         let span = expression.span();
         let key = span_key(span);
-        let value = self.value_decisions.get(&key).copied().map(|root| {
-            let mut next = 0;
-            (
-                root,
-                self.reserve_decision(expression),
-                value_shape(expression, &mut next),
-            )
-        });
+        let value = self
+            .value_decisions
+            .get(&key)
+            .copied()
+            .map(|root| (root, self.reserve_decision(expression)));
         let is_root = self.value_decisions.values().any(|root| *root == key);
         walk_mut::walk_expression(self, expression);
         // Only `visit_conditional_expression` sets the names, at its end, and
@@ -12897,14 +12770,11 @@ impl<'a> VisitMut<'a> for ControlProbeV2Transformer<'a, '_> {
             *expression = self.wrap_inline_frame(conditional, &names);
         }
         // A value decision has at most 32 conditions, and so is applied.
-        if let Some((root, plan, shape)) = value {
+        if let Some((root, plan)) = value {
             let applied = self
                 .apply_decision(expression, plan, DecisionReads::Values)
                 .expect("a value decision fits the encoding");
-            self.pending_values
-                .entry(root)
-                .or_default()
-                .push((applied, shape));
+            self.pending_values.entry(root).or_default().push(applied);
         }
         if is_root {
             let pending = self.pending_values.remove(&key).expect(
@@ -14719,27 +14589,28 @@ impl ValueShape {
     /// The last leaf sets delta to +/- its weight, a multiple of three
     /// for a compound tree. Thus even before the adjustment the first
     /// digit is nonzero, keeping zero available for a loop's cleared frame.
-    fn path(&self, steps: &mut Vec<i64>) -> (i64, i64) {
+    fn path(&self, path: &mut DecisionPath, inverted: bool) -> (i64, i64) {
         match self {
             Self::Condition(index) => {
-                debug_assert_eq!(*index, steps.len());
-                steps.push(0);
+                debug_assert_eq!(*index, path.steps.len());
+                path.steps.push(0);
+                path.inverted |= u32::from(inverted) << index;
                 let weight = 3_i64.pow(*index as u32);
                 (weight, weight)
             }
             Self::Not(inner) => {
-                let (base, delta) = inner.path(steps);
+                let (base, delta) = inner.path(path, !inverted);
                 (base + delta, -delta)
             }
             Self::And(left, right) | Self::Or(left, right) => {
-                let (a, b) = left.path(steps);
-                let start = steps.len();
-                let (c, d) = right.path(steps);
+                let (a, b) = left.path(path, inverted);
+                let start = path.steps.len();
+                let (c, d) = right.path(path, inverted);
                 if matches!(self, Self::And(..)) {
-                    steps[start] = b + c;
+                    path.steps[start] = b + c;
                     (a, d)
                 } else {
-                    steps[start] = c - b + d;
+                    path.steps[start] = c - b + d;
                     (a + b - d, d)
                 }
             }
@@ -18734,6 +18605,15 @@ export function shapes(n: number): unknown {
                             .map(|(_, amount)| amount)
                             .sum::<i64>();
                         assert_ne!(frame, 0);
+                        let last = (0..count)
+                            .rev()
+                            .find(|i| !(vector / 3_u64.pow(*i as u32)).is_multiple_of(3))
+                            .unwrap();
+                        assert_eq!(
+                            values[last] ^ (path.inverted_at(last) == 1),
+                            outcome,
+                            "{source} {bits}"
+                        );
                         assert_eq!(
                             frame + i64::from(outcome) * path.adjustment,
                             vector as i64,
@@ -19630,12 +19510,12 @@ export function shapes(n: number): unknown {
             // the runtime looks that up, because a choice written out here
             // would be a branch of this line to that tool. The compound left
             // operand is a decision too: its conditions are recorded in the
-            // leaves and its outcome after the tree, from their values with
-            // `&`, so the tree stays one tree and narrows as written.
-            "(s1 = 0, _scF29 = 1, _scV31 = 0, _scV30 = total > 0) && (s1 = 1, _scF29 += 3, _scV31 = name !== \"x\") || (NEXT(0, s1, 2), s1 = 2, !!name), s1)",
+            // leaves and its outcome after the tree, from the last value with
+            // its path, so the tree stays one tree and narrows as written.
+            "(s1 = 0, _scF29 = 1, _scV30 = total > 0) && (s1 = 1, _scF29 += 4, _scV30 = name !== \"x\") || (NEXT(0, s1, 2), s1 = 2, !!name), s1)",
             // The outcome is passed as 0 or 1, which the file's end reads as
             // false or true.
-            "+!!_scV30 & +!!_scV31), _scR32;",
+            "_scF29 + 3 * +!!_scV30, +!!_scV30), _scR31;",
             "|| (NEXT(1, s2, 2), s2 = 2, force), s2)",
             // Only `b` can come before `c`: a first `??` that kept `a` ends
             // the second.
