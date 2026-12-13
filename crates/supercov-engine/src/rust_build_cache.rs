@@ -122,9 +122,16 @@ fn digest_inputs(
     files: &[String],
     probes: &crate::rust_instrumenter::RustProbeLayout,
 ) -> Option<String> {
-    let recorder = probes
-        .native_collector
-        .then(|| crate::rust_runtime::collector_file(&probes.token));
+    let recorder = if probes.native_collector {
+        if !regular_directory(&root.join(".supercov"))
+            || !regular_directory(&root.join(crate::rust_runtime::COLLECTOR_DIR))
+        {
+            return None;
+        }
+        Some(crate::rust_runtime::collector_file(&probes.token))
+    } else {
+        None
+    };
     digest_files(root, files.iter().chain(recorder.iter()))
 }
 

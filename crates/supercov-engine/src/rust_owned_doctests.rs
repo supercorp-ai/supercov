@@ -976,6 +976,7 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
             .args(arguments)
             .env_remove(WRAPPER_ROOT_ENV)
             .env_remove(REAL_RUSTDOC_ENV)
+            .env_remove(RECORDER_ENV)
             .launch_status()
             .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
         return Ok(status.code().unwrap_or(1));
@@ -1001,7 +1002,7 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
             .env_remove(REAL_RUSTDOC_ENV)
             .env_remove(RECORDER_ENV);
         if let Some(dir) = std::env::var_os(RECORDER_ENV).filter(|dir| !dir.is_empty()) {
-            command.arg("-L").arg(dir);
+            command.args(crate::rust_runtime::collector_flags(Path::new(&dir)));
         }
         for argument in harness_arguments {
             command.args(["--test-args", argument]);

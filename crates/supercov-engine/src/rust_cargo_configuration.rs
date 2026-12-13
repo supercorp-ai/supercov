@@ -369,6 +369,9 @@ enum ModelTargetKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ModelTarget {
+    // An explicit target, even the host triple, makes Cargo build host
+    // dependencies without the target's RUSTFLAGS.
+    implicit: bool,
     kind: ModelTargetKind,
     name: String,
     cargo_argument: String,
@@ -381,7 +384,7 @@ fn model_targets(
     host: &str,
     inputs: &CargoModelInputs,
 ) -> Result<Vec<ModelTarget>, RustCargoConfigurationError> {
-    let convert = |target: &str| {
+    let convert = |target: &str, implicit: bool| {
         let target = target.trim();
         if target.is_empty() {
             return Err(RustCargoConfigurationError::Invalid(
@@ -414,17 +417,20 @@ fn model_targets(
                 ))
             })?;
             return Ok(ModelTarget {
+                implicit,
                 kind: ModelTargetKind::Json,
                 name: name.to_owned(),
                 cargo_argument: cargo_argument.to_owned(),
             });
         }
         Ok(ModelTarget {
+            implicit,
             kind: ModelTargetKind::Tuple,
             name: target.to_owned(),
             cargo_argument: target.to_owned(),
         })
     };
+    let mut implicit = false;
     let targets = if !command_targets.is_empty() {
         command_targets
     } else if let Some(target) = inputs.environment("CARGO_BUILD_TARGET") {
@@ -444,11 +450,12 @@ fn model_targets(
             .map(str::to_owned)
             .collect()
     } else {
+        implicit = true;
         vec![host.to_owned()]
     };
     let targets = targets
         .iter()
-        .map(|target| convert(target))
+        .map(|target| convert(target, implicit))
         .collect::<Result<BTreeSet<_>, _>>()
         .map(BTreeSet::into_iter)
         .map(Iterator::collect::<Vec<_>>)?;
@@ -815,7 +822,6 @@ fn runner_program(
 /// What a test command builds with: its resolved configuration, compiler
 /// command and targets.
 struct ResolvedTargets {
-    host: String,
     root: PathBuf,
     execution_root: PathBuf,
     model: CargoConfigValue,
@@ -830,7 +836,6 @@ fn resolve_with_inputs(
     model_inputs: CargoModelInputs,
 ) -> Result<RustCargoRunnerPlan, RustCargoConfigurationError> {
     let ResolvedTargets {
-        host: _,
         root,
         execution_root,
         model,
@@ -1004,9 +1009,11 @@ pub(crate) fn test_compilation(
         target,
     )
     .ok()?;
-    // One library can be shared by all of the host's crates, including
-    // build dependencies. Cross builds need a recorder per target.
-    let native = target.cargo_argument == resolved.host
+    // A shared library needs the same compiler and search path in every
+    // crate, including the host dependencies. Wrappers can choose a
+    // compiler per crate. Encoded flags override our space-separated
+    // RUSTFLAGS, which in turn cannot carry a path containing whitespace.
+    let native = target.implicit
         && resolved.compiler.rustc_wrapper.is_none()
         && resolved.compiler.rustc_workspace_wrapper.is_none()
         && std::env::var_os("CARGO_ENCODED_RUSTFLAGS").is_none()
@@ -1053,7 +1060,6 @@ fn resolve_targets(
         .unwrap_or_else(|| compiler_host(&execution_root, &compiler))?;
     let targets = model_targets(&root, &model, command_targets, &host, model_inputs)?;
     Ok(ResolvedTargets {
-        host,
         root,
         execution_root,
         model,

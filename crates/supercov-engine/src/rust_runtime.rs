@@ -1,8 +1,8 @@
 //! The region runtime for owned Rust probes, and its strict reader.
 //!
-//! Each instrumented crate carries a copy of the runtime
-//! (`runtime-assets/rust-region-runtime.rs`); every copy in a process maps
-//! one region, a slot per probe holding its first sighting's sequence and
+//! Each instrumented crate owns its state. The recorder code is shared
+//! by native crates or embedded when the build needs its own compiler.
+//! All crates of a process map one region, holding each probe's sequence and
 //! thread. The runtime never computes coverage: the reader rebuilds the
 //! records in execution order and the evidence model takes them from there.
 
@@ -158,6 +158,13 @@ pub(crate) const COLLECTOR_DIR: &str = ".supercov/recorder";
 
 pub(crate) fn collector_file(token: &str) -> String {
     format!("{COLLECTOR_DIR}/libsupercov_collector_{token}.rlib")
+}
+
+/// Rustc needs the crate directly when building a measured module and
+/// as a dependency when linking that module into another executable.
+/// Keep this directory off the native linker and framework search paths.
+pub(crate) fn collector_flags(directory: &Path) -> [String; 2] {
+    ["crate", "dependency"].map(|kind| format!("-L{kind}={}", directory.display()))
 }
 
 /// The compiler selected for the command builds Supercov's own library
@@ -1520,8 +1527,9 @@ fn main() {
             let evidence = directory.join(name);
             fs::write(&input, format!("{}\n{runtime}", transformed.code)).unwrap();
             let compile = Command::new("rustc")
-                .arg("-L")
-                .arg(directory.join(super::COLLECTOR_DIR))
+                .args(super::collector_flags(
+                    &directory.join(super::COLLECTOR_DIR),
+                ))
                 .arg("--edition=2024")
                 .arg(&input)
                 .arg("-o")
