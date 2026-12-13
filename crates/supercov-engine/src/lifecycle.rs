@@ -1006,10 +1006,12 @@ pub(crate) fn archive_and_analyze(
     parsed: crate::coverage_report::ParsedResults,
     request: &crate::coverage_report::ArchiveReportRequest,
 ) -> Result<(crate::evidence_archive::EvidenceArchiveMetadata, Archived), String> {
+    let sc_stage = std::time::Instant::now();
     let entries = crate::source_capture::append_manifest(entries, &inputs);
     let entries = crate::evidence_archive::canonicalize_entries(entries)
         .map_err(|error| error.to_string())?;
     let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
+    eprintln!("[component] canonical {}", sc_stage.elapsed().as_micros());
     let (raw, report) = std::thread::scope(|scope| {
         let analysis = scope.spawn(|| {
             crate::coverage_report::analyze_coverage_entries(request, &entries, Some(parsed)).ok()
@@ -1019,8 +1021,10 @@ pub(crate) fn archive_and_analyze(
             &request.archive_path,
             prepared,
         );
+        eprintln!("[component] gzip {}", sc_stage.elapsed().as_micros());
         (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
     });
+    eprintln!("[component] analyzed {}", sc_stage.elapsed().as_micros());
     std::thread::spawn(move || drop(entries));
     Ok((
         raw.map_err(|error| error.to_string())?,
@@ -1081,6 +1085,7 @@ pub(crate) fn publish_run_with_fault(
     // from the analysis alone, so it is begun now, beside the copying and
     // hashing of the evidence below: it is the last and longest step of
     // publishing a large run, and only its header needs that digest.
+    let sc_stage = std::time::Instant::now();
     let report = archived.report.map(std::sync::Arc::new);
     let parts = archived.parts;
     let early_sections = report
@@ -1126,6 +1131,7 @@ pub(crate) fn publish_run_with_fault(
         clear_staging(root, &staging)?;
         return Err(LifecycleError::EvidenceChanged);
     }
+    eprintln!("[component] copied {}", sc_stage.elapsed().as_micros());
     let mut json = serde_json::to_vec_pretty(metadata).expect("plain data serializes");
     json.push(b'\n');
     atomic_write(root, &staging.join("run.json"), &json)?;
@@ -1195,10 +1201,12 @@ pub(crate) fn publish_run_with_fault(
             // report analyses the evidence when a file is missing.
             [
                 scope.spawn(move || {
+                    eprintln!("[component] index-start {}", sc_stage.elapsed().as_micros());
                     let sections = early_sections.map_or_else(
                         || crate::coverage_index::coverage_index_sections(report),
                         |early| early.join().unwrap_or_else(crate::threads::rethrow),
                     );
+                    eprintln!("[component] index-ready {}", sc_stage.elapsed().as_micros());
                     if crate::run_store::write_query_index_with(
                         derived,
                         sections,
@@ -1241,6 +1249,10 @@ pub(crate) fn publish_run_with_fault(
                 }),
             ]
         });
+        eprintln!(
+            "[component] derived-start {}",
+            sc_stage.elapsed().as_micros()
+        );
         let prepared = crate::source_manifest::prepare_publication_with(
             root,
             &staging,
