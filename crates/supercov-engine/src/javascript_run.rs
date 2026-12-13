@@ -1326,13 +1326,6 @@ fn run_javascript(
             return Err(message.into());
         }
     };
-    // A miss or a failed move costs only the
-    // next compilation. Scratch data goes away with the run's evidence.
-    if let Some(saved) = retained
-        && node_cache_fits(&node_cache)
-    {
-        let _ = std::fs::rename(node_cache, saved);
-    }
     rewrite_v8_coverage(&workspace);
     // A server left running writes its last window when stopped. What the
     // run's settings were given to is kept, to say so when nothing came back.
@@ -1348,6 +1341,13 @@ fn run_javascript(
         }
         None => crate::docker_proxy::Journal::default(),
     };
+    // First stop containers and restore access to what they wrote in
+    // the copy. A cache moved out before then can remain owned by root.
+    if let Some(saved) = retained
+        && node_cache_fits(&node_cache)
+    {
+        let _ = std::fs::rename(node_cache, saved);
+    }
     let test_command_ms = execution
         .phases
         .iter()

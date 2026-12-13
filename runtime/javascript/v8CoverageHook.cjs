@@ -32,7 +32,9 @@ function enableNodeCompileCache(directory) {
     catch {
         // An eval or stdin script may have no entry file.
     }
-    Module.enableCompileCache(resolve(directory, "node"));
+    // A container can use a different user and module paths. Its code
+    // stays in this run's scratch space, separate from the host cache.
+    Module.enableCompileCache(resolve(directory, process.env.SUPERCOV_CONTAINER === "1" ? "container-node" : "node"));
 }
 enableNodeCompileCache(process.env.SUPERCOV_COMPILE_CACHE);
 
