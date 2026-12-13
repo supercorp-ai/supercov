@@ -1,1 +1,0 @@
-- Rust coverage starts larger batches of documentation tests first to keep workers busy. Results are still reported in test name order.

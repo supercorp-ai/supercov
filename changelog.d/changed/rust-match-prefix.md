@@ -1,1 +1,0 @@
-- Native Rust coverage records which match arms were skipped the first time a test selects an arm. Repeating that choice takes one check.

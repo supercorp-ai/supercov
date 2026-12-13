@@ -1,1 +1,0 @@
-- Large Rust suites now read completed tests and write their records in parallel. Each test keeps its sorted hits and its own ordered assertion evidence.

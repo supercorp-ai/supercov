@@ -1,1 +1,0 @@
-- Rust coverage generates fewer parentheses so rustdoc spends less time reporting warnings from probes. A project that denies warnings can run its doctests without relaxing its lint settings.
