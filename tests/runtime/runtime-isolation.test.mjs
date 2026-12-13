@@ -296,3 +296,30 @@ test("an assertion started before registration keeps its own decisions after awa
     phases: [["a-0:assertion:1", "passed"]],
   });
 });
+
+test("a snapshot follows a promise through a second carrier, a reset and the original continuation", () => {
+  const result = run(`
+    runtime.activateCoverageScope(scope("a"));
+    const file = runtime.registerProbeV2({ key: "k", points: 1, decisionWidths: [1] });
+    const observe = () => { file.hit(0); file.end(0, 2, 1); };
+    const inside = (phase, callback) => runtime.withCoverageCarrier({ scope: scope("a"), phaseId: "a-0:phase:" + phase }, callback);
+    let release;
+    const hold = new Promise((resolve) => { release = resolve; });
+    const first = inside(1, async () => {
+      observe();
+      await hold;
+      observe();
+    });
+    runtime.resetCoverage("a");
+    await inside(2, async () => {
+      await Promise.resolve();
+      observe();
+      release();
+      await first;
+      observe();
+    });
+    observe();
+    console.log(JSON.stringify(runtime.coverageSnapshot().events.map(e => [e.type, e.phaseId])));
+  `);
+  assert.deepEqual(result, ["a-0:phase:2", "a-0:phase:1", null].flatMap(phase => [["hit", phase], ["decision", phase]]));
+});

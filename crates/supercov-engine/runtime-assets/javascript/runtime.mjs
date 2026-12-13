@@ -512,6 +512,37 @@ function withProbeV2Context(context, callback) {
     state.probeV2Clock.e = previous;
   }
 }
+// A snapshot runner has one active test at a time. Its explicit scope
+// and reset calls already advance the clock. A continuation can still
+// switch requests or assertions, including one created before registration.
+// Read the same async store the event will use, so a change of owner or
+// the end of a request forces the next probe to resolve its epoch. This
+// avoids notifying JS about every promise the runner and its plugins use.
+function snapshotProbeClock() {
+  const storage = serverPhaseStorage;
+  const owner = () => {
+    const stored = storage.getStore();
+    if (stored === void 0)
+      return environmentRequestContext() || emptyProbeV2Context;
+    return answered(stored) ? emptyProbeV2Context : stored;
+  };
+  let context;
+  let epoch = NaN;
+  Object.defineProperty(state.probeV2Clock, "e", {
+    __proto__: null,
+    configurable: true,
+    enumerable: true,
+    get() {
+      return context === owner() ? epoch : NaN;
+    },
+    set(value) {
+      context = owner();
+      epoch = value;
+    }
+  });
+  state.probeV2Clock.fast = true;
+  state.probeV2HookInstalled = true;
+}
 function installProbeV2AsyncHook() {
   var _a8;
   if (isBrowser || state.probeV2HookInstalled || typeof process === "undefined")
@@ -521,6 +552,10 @@ function installProbeV2AsyncHook() {
     const createHook = (_a8 = getBuiltinModule == null ? void 0 : getBuiltinModule("node:async_hooks")) == null ? void 0 : _a8.createHook;
     if (!createHook)
       return;
+    if (state.runtimeSnapshots && serverPhaseStorage && process.env["SUPERCOV_RUN_ID"]) {
+      snapshotProbeClock();
+      return;
+    }
     const epochs = [];
     createHook({
       // NaN, which no epoch equals: the callback's first probe works out
