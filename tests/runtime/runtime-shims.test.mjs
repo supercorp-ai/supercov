@@ -1757,6 +1757,8 @@ test("a process compiles into the run's cache unless the command named its own",
     const ours = run({ SUPERCOV_COMPILE_CACHE: directory });
     if (ours.supported)
       assert.ok(ours.dir.startsWith(resolve(directory, "node")), ours.dir);
+    const native = run({ SUPERCOV_COMPILE_CACHE: directory, NODE_V8_COVERAGE: resolve(directory, "v8") });
+    assert.equal(native.dir, null);
     const theirs = resolve(directory, "theirs");
     const kept = run({ SUPERCOV_COMPILE_CACHE: directory, NODE_COMPILE_CACHE: theirs });
     if (kept.supported)

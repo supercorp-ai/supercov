@@ -15,6 +15,11 @@ function enableNodeCompileCache(directory) {
     if (!directory || process.platform === "win32" || process.env.NODE_COMPILE_CACHE !== undefined ||
         !require("node:worker_threads").isMainThread)
         return;
+    // V8 can omit function detail for deserialized bytecode. A command
+    // collecting native coverage must compile its own functions afresh.
+    if (process.env.NODE_V8_COVERAGE || process.execArgv.includes("--experimental-test-coverage") ||
+        process.env.NODE_OPTIONS?.split(/\s+/).includes("--experimental-test-coverage"))
+        return;
     const Module = require("node:module");
     if (typeof Module.enableCompileCache !== "function")
         return;
