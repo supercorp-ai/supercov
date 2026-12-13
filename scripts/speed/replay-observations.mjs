@@ -15,6 +15,7 @@ function replay(snapshot, execution) {
   const defs = new Map(), places = new Map(), selections = new Map();
   for (const { id, vectors } of expected.logicals) selections.set(id, vectors);
   for (const {id, vector} of expected.events) {
+    if (!id.startsWith("~")) continue;
     const [, key, at] = /^~[pd](.+)\.(\d+)$/.exec(id);
     const i = Number(at);
     if (!defs.has(key)) defs.set(key,{ key, points: 0, decisionWidths: [], pointAliases: [] });
@@ -37,9 +38,15 @@ function replay(snapshot, execution) {
     for (const event of expected.events) {
       events++;
       if (event.phaseId) phased++;
-      const [{probe},i] = places.get(event.id);
+
       stamp = event.timestampMs;
       runtime.withCoverageCarrier({scope:execution ?? scope,phaseId:event.phaseId}, () => {
+        if (!event.id.startsWith("~")) {
+          assert.equal(event.type,"hit");
+          runtime.coverageHit(event.id);
+          return;
+        }
+        const [{probe},i] = places.get(event.id);
         if (event.type === 'hit') {
           const outcomes = selections.get(event.id);
           if (outcomes) {
