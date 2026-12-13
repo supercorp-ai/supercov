@@ -33324,9 +33324,28 @@ fn a_mutant_whose_work_keeps_rearming_after_the_tests_is_a_timeout() {
         "src/ticker.js",
         "export function tick(done) {\n  let n = 0;\n  const step = () => {\n    n++;\n    if (n < 3) {\n      setImmediate(step);\n    } else {\n      done(n);\n    }\n  };\n  setImmediate(step);\n}\n",
     );
+    // A worker can lose its time slice just as the test ends. Stall
+    // a few turns so the timer can fire before five ticks have run.
     project.write(
         "test/ticker.test.js",
-        "import { expect, it } from \"vitest\";\nimport { tick } from \"../src/ticker.js\";\nit(\"ticks\", async () => {\n  const seen = [];\n  tick((n) => seen.push(n));\n  for (let turn = 0; turn < 10; turn++) {\n    await new Promise((resolve) => setImmediate(resolve));\n  }\n  expect(seen.length).toBeLessThan(2);\n});\n",
+        r#"import { expect, it } from "vitest";
+import { tick } from "../src/ticker.js";
+it("ticks", async () => {
+  const seen = [];
+  tick((n) => seen.push(n));
+  for (let turn = 0; turn < 10; turn++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  expect(seen.length).toBeLessThan(2);
+  const word = new Int32Array(new SharedArrayBuffer(4));
+  let left = 3;
+  function stall() {
+    Atomics.wait(word, 0, 0, 40);
+    if (--left) setImmediate(stall);
+  }
+  setImmediate(stall);
+});
+"#,
     );
     project.commit("ticker");
     project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
