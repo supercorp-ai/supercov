@@ -1316,20 +1316,40 @@ if (typeof Module.registerHooks === "function") {
     // so the order of every hook is as registered.
     const registerHooks = Module.registerHooks;
     let resolveHooks = registerHooks({ resolve: hooks.resolveSync });
-    let resolveRegistered = true;
     let resolveOffDuringRequire = true;
-    const resolveBack = () => {
-        if (!resolveRegistered) {
-            resolveHooks = registerHooks({ resolve: hooks.resolveSync });
-            resolveRegistered = true;
-        }
-    };
-    registerHooks({
+    const loader = {
         load(url, context, nextLoad) {
             resolveBack();
             return hooks.loadSync(url, context, nextLoad);
         },
-    });
+    };
+    let loadHooks = registerHooks(loader);
+    const resolveBack = () => {
+        if (!resolveHooks)
+            resolveHooks = registerHooks({ resolve: hooks.resolveSync });
+        if (!loadHooks)
+            loadHooks = registerHooks(loader);
+    };
+    // A native CommonJS .js handler reads its own source. A synchronous
+    // loader hook sends every such read through the ESM machinery, only
+    // for loadSync to return the same source. Count the load here, restore
+    // both hooks before compilation and keep them whenever another loader
+    // has registered. Leave custom extensions and native addons alone.
+    const loadJavaScript = Module._extensions[".js"];
+    Module._extensions[".js"] = function (module, filename) {
+        if (resolveHooks || !loadHooks || !resolveOffDuringRequire ||
+            !filename.endsWith(".js") && !filename.endsWith(".cjs"))
+            return loadJavaScript.call(this, module, filename);
+        loadHooks.deregister();
+        loadHooks = undefined;
+        globalThis.__SUPERCOV_MODULE_LOADS__ = (globalThis.__SUPERCOV_MODULE_LOADS__ ?? 0) + 1;
+        try {
+            return loadJavaScript.call(this, module, filename);
+        }
+        finally {
+            resolveBack();
+        }
+    };
     Module.registerHooks = function (...args) {
         resolveBack();
         resolveOffDuringRequire = false;
@@ -1337,9 +1357,9 @@ if (typeof Module.registerHooks === "function") {
     };
     const loadRequired = Module._load;
     Module._load = function supercovPlainResolve(request, parent, isMain) {
-        if (resolveRegistered && resolveOffDuringRequire) {
+        if (resolveHooks && resolveOffDuringRequire) {
             resolveHooks.deregister();
-            resolveRegistered = false;
+            resolveHooks = undefined;
         }
         try {
             return loadRequired.call(this, request, parent, isMain);
