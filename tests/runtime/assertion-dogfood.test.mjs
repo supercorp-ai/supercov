@@ -67,6 +67,8 @@ test('async connection ownership, shared HTTP requests and teardown keep exact a
     const row = records.find(r => r.test === id);
     assert.equal(row.status, 'passed');
     assert.equal(row.phases.length, 4, 'includes t.after assertion');
+    assert.deepEqual(row.server[0].scope, row.scope);
+    assert.ok(row.server.some(event => event.scope === 'previous'));
     const hits = row.server.filter(r => r.type === 'hit').map(r => r.id).sort();
     assert.deepEqual(hits, ['message-' + id, 'request-' + id, 'teardown-' + id]);
     assert.ok(row.phases.every(p => p.id.startsWith(row.scope.attemptId + ':')));

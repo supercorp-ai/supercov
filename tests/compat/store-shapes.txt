@@ -444,6 +444,8 @@ type GitIntegrity, written and read = closed {
   dirty: boolean
 }
 
+type InlineScope, read = ExecutionScope | "previous"
+
 type InputManifest, written and read = closed {
   schemaVersion: uint
   language: string
@@ -671,7 +673,7 @@ type RawTestResult, read = closed {
   phases?: [CoveragePhase]
   runtime?: [RuntimeSnapshot]
   browser?: [RuntimeSnapshot]
-  server?: [ServerRecord]
+  server?: [ServerRecordWire]
   span?: [int; 2] | null
   durationMs?: uint | null
 }
@@ -825,6 +827,18 @@ type ServerRecord, read = closed {
   timestampMs?: int | null
   phaseId?: string | null
   scope?: ExecutionScope | null
+  request?: uint | null
+  outcome?: string | null
+}
+
+type ServerRecordWire, read = closed {
+  type: string
+  meta?: RecordedDecision | null
+  vector?: McdcVector | null
+  id?: string | null
+  timestampMs?: int | null
+  phaseId?: string | null
+  scope?: InlineScope | null
   request?: uint | null
   outcome?: string | null
 }

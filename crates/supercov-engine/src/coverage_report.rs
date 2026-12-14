@@ -824,6 +824,7 @@ pub struct TestResultRecord<S> {
     #[serde(default)]
     pub browser: Vec<RuntimeSnapshot>,
     #[serde(default, deserialize_with = "server_records")]
+    #[cfg_attr(test, schemars(schema_with = "inline_server_schema"))]
     pub server: Vec<ServerRecord>,
     /// When the attempt ran, on the runner's clock: its first and last
     /// moment, in milliseconds since the epoch. Server work that names no
@@ -836,6 +837,28 @@ pub struct TestResultRecord<S> {
     /// limits from it. Nothing else reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+}
+
+// The JavaScript writer can also refer to the preceding scope within
+// one result. A standalone server journal never accepts that reference.
+#[cfg(test)]
+fn inline_server_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    struct InlineScope;
+    impl schemars::JsonSchema for InlineScope {
+        fn schema_name() -> std::borrow::Cow<'static, str> {
+            "InlineScope".into()
+        }
+        fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            schemars::json_schema!({
+                "anyOf": [generator.subschema_for::<ExecutionScope>(), {"const": "previous"}]
+            })
+        }
+    }
+    if generator.contract().is_deserialize() {
+        generator.subschema_for::<Vec<ServerRecordWire<InlineScope>>>()
+    } else {
+        generator.subschema_for::<Vec<ServerRecord>>()
+    }
 }
 
 /// A test can repeat its entire scope on every hit. Share equal scopes
@@ -874,7 +897,23 @@ fn server_records<'de, D: serde::Deserializer<'de>>(
                 Ok(scope)
             };
             while let Some(wire) = seq.next_element::<ServerRecordWire<Scope>>()? {
-                let mut record = wire.finish(&mut read_scope, serde::de::Error::custom)?;
+                let mut record = wire.finish(
+                    |text| {
+                        if text.get() == r#""previous""# {
+                            previous
+                                .as_ref()
+                                .and_then(|last| last.scope.clone())
+                                .ok_or_else(|| {
+                                    <A::Error as serde::de::Error>::custom(
+                                        "server record refers to a missing previous scope",
+                                    )
+                                })
+                        } else {
+                            read_scope(text)
+                        }
+                    },
+                    serde::de::Error::custom,
+                )?;
                 if let Some(last) = &previous
                     && record.context == *last
                 {
@@ -9079,6 +9118,32 @@ mod tests {
         ));
         assert!(std::sync::Arc::ptr_eq(scope(2), scope(5)));
         assert_eq!(serde_json::to_value(read.server).unwrap(), records);
+        let repeated = serde_json::json!({"type":"hit","id":"s","scope":"previous"});
+        result["server"] =
+            serde_json::json!([scoped("a"), repeated, repeated, scoped("b"), repeated]);
+        let expanded: RawTestResult = serde_json::from_value(result.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(expanded.server).unwrap(),
+            serde_json::json!([
+                scoped("a"),
+                scoped("a"),
+                scoped("a"),
+                scoped("b"),
+                scoped("b")
+            ])
+        );
+        for records in [
+            serde_json::json!([repeated]),
+            serde_json::json!([scoped("a"),{"type":"hit","id":"s"},repeated]),
+        ] {
+            result["server"] = records;
+            assert!(
+                serde_json::from_value::<RawTestResult>(result.clone())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing previous scope")
+            );
+        }
         result["server"] = serde_json::json!([scoped("a"), {"type":"hit","scope":{}}]);
         let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
         assert!(error.to_string().contains("missing field `version`"));
