@@ -2484,6 +2484,7 @@ fn previous_times(root: &Path) -> Option<BTreeMap<(String, String), u64>> {
     if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
         return None;
     }
+    // fault-site: rust-test-runner.read-history
     let records: Times = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     Some(
         records

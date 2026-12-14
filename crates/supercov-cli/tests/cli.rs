@@ -3547,6 +3547,22 @@ fn rust_reuses_unchanged_files_only_at_their_original_probe_positions() {
     run(0, "1");
     run(0, "0");
     let file = ".supercov/cache/rust-files";
+    std::fs::remove_file(project.root.join(file)).unwrap();
+    project.edit("src/a.rs", "n = 5", "n = 4");
+    run(0, "0");
+    project.edit("src/a.rs", "n = 4", "n = 5");
+    let site = "rust-build-cache.read-transforms";
+    let out = project.supercov_with(
+        &["--", "cargo", "test", "--features", "count", "--tests"],
+        &[
+            ("SUPERCOV_TEST_FAULT", &format!("fs.read#{site}")),
+            ("SUPERCOV_PHASE_TIMING", "1"),
+            ("SUPERCOV_MUTANTS", "0"),
+        ],
+    );
+    assert_eq!(out.code(), 0, "{}", out.stderr());
+    assert!(fired_at(&out.stderr(), site), "{}", out.stderr());
+    assert!(out.stderr().contains("reused-files=0"), "{}", out.stderr());
     project.write(file, "short");
     project.edit("src/a.rs", "n = 5", "n = 6");
     run(0, "0");
@@ -14062,9 +14078,21 @@ fn short() {
         line.contains("::z") && !line.contains("::a") && !line.contains("::b"),
         "{line}"
     );
-    // Bad history is never a reason to lose a test. Neither a directory
-    // nor malformed JSON is a source of scheduling hints.
+    // Unavailable history is never a reason to lose a test.
     let history = || format!(".supercov/runs/{}/test-executions.json", project.latest());
+    for (operation, site) in [
+        ("read_dir", "run-store.discover-runs"),
+        ("read", "rust-test-runner.read-history"),
+    ] {
+        let fault = format!("fs.{operation}#{site}");
+        let ran = project.supercov_with(&command, &[("SUPERCOV_TEST_FAULT", &fault)]);
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        assert!(fired_at(&ran.stderr(), site), "{}", ran.stderr());
+        let published: serde_json::Value = serde_json::from_str(&project.read(&history())).unwrap();
+        assert_eq!(published["tests"].as_array().unwrap().len(), 3);
+    }
+    std::fs::remove_file(project.root.join(history())).unwrap();
+    project.supercov(&command).succeeds();
     let path = project.root.join(history());
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
@@ -19962,7 +19990,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // The attempts' directory, Supercov's own path, Cargo's
                 // runner configuration resolved, the attempts listed and
                 // read, an attempt's evidence listed.
-                "fs.create_dir_all#8",
+                "fs.create_dir_all#rust-owned-nextest.attempts => rust-owned-nextest.attempts",
                 "fs.canonicalize#12",
                 "fs.canonicalize#5@3",
                 "fs.read_dir#8",

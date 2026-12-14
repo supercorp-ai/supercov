@@ -252,6 +252,7 @@ pub(crate) fn read_transforms(root: &Path) -> Option<Transforms> {
     {
         return None;
     }
+    // fault-site: rust-build-cache.read-transforms
     let bytes = fs::read(path).ok()?;
     let (digest, data) = bytes.split_at_checked(32)?;
     if digest != &Sha256::digest(data)[..] {

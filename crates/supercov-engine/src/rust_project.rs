@@ -990,7 +990,9 @@ pub(crate) fn prepare_with_compiler(
         .unwrap_or_default();
     let mut next = crate::rust_build_cache::TransformWriter::new();
     let ordered = sources.iter().collect::<Vec<_>>();
-    for batch in ordered.chunks(16) {
+    // Source discovery rejects an empty selection. Each batch has at
+    // least one file and analysis returns one result per input.
+    ordered.chunks(16).try_for_each(|batch| {
         let analyses = crate::threads::parallel_map_up_to(batch, 4, |&(relative, source)| {
             let test_file = tests.contains(relative) || test_code_path(relative);
             // A file is compiled as each crate that holds it is built: a Worker's
@@ -1025,7 +1027,7 @@ pub(crate) fn prepare_with_compiler(
             });
             (key, test_file, file_cfg, fresh)
         });
-        for (&(relative, source), (key, test_file, file_cfg, fresh)) in batch.iter().zip(analyses) {
+        batch.iter().zip(analyses).try_for_each(|(&(relative, source), (key, test_file, file_cfg, fresh))| {
             let start = numbering.position();
             let transformed = if let Some(cached) = previous
                 .remove(&key)
@@ -1062,7 +1064,7 @@ pub(crate) fn prepare_with_compiler(
                         "blocking": false,
                         "reason": format!("Supercov hit {error} instrumenting this file, a bug to report; it compiles as written and nothing in it is measured"),
                     }));
-                    continue;
+                    return Ok(());
                 }
                 Err(error) => {
                     return Err(RustProjectError::Instrument {
@@ -1078,9 +1080,9 @@ pub(crate) fn prepare_with_compiler(
                     path: workspace.join(relative),
                     reason: error.to_string(),
                 }
-            })?;
-        }
-    }
+            })
+        })
+    })?;
     if let Some(root) = cache_root {
         next.finish(root);
     }
