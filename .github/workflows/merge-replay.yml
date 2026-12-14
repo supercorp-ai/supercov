@@ -84,23 +84,39 @@ jobs:
               cat /sys/fs/cgroup/memory.events
               exit "$code"
             '
+      - name: Verify mutation results and checkpoint
+        if: always()
+        run: |
           grep -F 'strong verdict(s) kept' replay/merge.log
           test "$(find replay/.supercov/runs -maxdepth 2 -name strong-mutation.json | wc -l)" = 9
           python3 - <<'PY'
           from pathlib import Path
           import json, collections
           held = {}
+          planned = {}
           for directory in Path('replay/.supercov/runs').glob('run_*'):
-              statuses = {k:v['status'] for k,v in json.loads((directory / 'strong-mutation.json').read_text())['mutants'].items()}
+              verdicts = json.loads((directory / 'strong-mutation.json').read_text())['mutants']
+              statuses = {k:v['status'] for k,v in verdicts.items()}
               if json.loads((directory / 'run.json').read_text()).get('merged'):
                   actual = statuses
+                  merged = verdicts
+                  merged_id = directory.name
               else:
                   held.update(statuses)
+                  planned.update({k:v['reason'] for k,v in verdicts.items() if v.get('reason') in ('replacement-same', 'operands-never-equal')})
           print("Input statuses", collections.Counter(held.values()))
           print("Merged statuses", collections.Counter(actual.values()))
           print("Missing", len(held.keys() - actual.keys()), "changed", sum(actual[k]!=held[k] for k in actual.keys() & held.keys()))
           assert len(held) == 2442
+          print("Differences",collections.Counter((status,actual.get(k)) for k,status in held.items() if actual.get(k)!=status))
+          print("Recomputed",[(reason, merged.get(k,{}).get('reason')) for k,reason in planned.items()])
           assert held.items() <= actual.items()
+          assert len(planned)==3 and all(merged[k].get('reason')==reason for k,reason in planned.items())
+          import tarfile
+          with tarfile.open('replay/merged.tgz','r:gz') as archive:
+              path = f'.supercov/runs/{merged_id}/strong-mutation.json'
+              assert json.load(archive.extractfile(path))['mutants']==merged
+          print("Verified packed verdicts",len(merged))
           PY
       - if: always()
         run: docker inspect --format '{{json .State}}' replay || true

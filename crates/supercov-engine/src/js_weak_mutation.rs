@@ -1420,9 +1420,9 @@ pub(crate) fn observations(raw_results: &[RawTestResult]) -> Observations {
         for record in &raw.server {
             match (record.record_type.as_str(), &record.id, &record.vector) {
                 ("hit", Some(id), _) => {
-                    observations.hits.insert(id.to_string());
+                    observations.hits.insert(id.clone());
                     if !valued {
-                        observations.server_hits.insert(id.to_string());
+                        observations.server_hits.insert(id.clone());
                     }
                 }
                 ("decision", Some(id), Some(each)) => vector(id, each),
@@ -1780,14 +1780,17 @@ mod tests {
         };
         let vector = |values: Vec<Option<bool>>, outcome: bool| McdcVector { values, outcome };
         let record = |kind: &str, id: &str, vector: Option<McdcVector>| ServerRecord {
-            record_type: kind.into(),
-            vector,
-            id: Some(id.into()),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: kind.into(),
+                vector,
+                id: Some(id.into()),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: None,
             phase_id: None,
             scope: None,
             request: None,
-            outcome: None,
         };
         let raw = |runtime: RuntimeSnapshot, browser: Vec<RuntimeSnapshot>, server| {
             let mut raw: RawTestResult = serde_json::from_value(serde_json::json!({
@@ -3124,14 +3127,17 @@ mod tests {
     fn a_verdict_from_a_server_process_that_records_values_stands() {
         use crate::coverage_report::{ComparisonSnapshot, RuntimeSnapshot, ServerRecord};
         let record = |kind: &str, id: &str| ServerRecord {
-            record_type: kind.into(),
-            vector: None,
-            id: Some(id.into()),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: kind.into(),
+                vector: None,
+                id: Some(id.into()),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: None,
             phase_id: None,
             scope: None,
             request: None,
-            outcome: None,
         };
         let served = |values: bool, outcomes: &[&str]| {
             let mut raw: RawTestResult = serde_json::from_value(serde_json::json!({

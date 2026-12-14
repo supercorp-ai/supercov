@@ -5734,14 +5734,17 @@ mod tests {
                     error: None,
                 });
                 admin.server.push(crate::coverage_report::ServerRecord {
-                    record_type: "hit".into(),
-                    vector: None,
-                    id: Some("handler".into()),
+                    probe: crate::coverage_report::ServerProbe {
+                        record_type: "hit".into(),
+                        vector: None,
+                        id: Some("handler".into()),
+                        outcome: None,
+                    }
+                    .into(),
                     timestamp_ms: Some(5),
                     phase_id: None,
                     scope: None,
                     request: None,
-                    outcome: None,
                 });
             }
             let mut report = report(vec![admin]);

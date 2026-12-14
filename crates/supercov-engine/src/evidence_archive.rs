@@ -439,7 +439,7 @@ pub fn write_archive(
     entries: Vec<EvidenceArchiveEntry>,
     destination: &Path,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
-    write_archive_resolving(entries, destination, original_contents)
+    write_archive_resolving(entries, destination, None, original_contents)
 }
 
 /// Resolve the payload only when its path is next in canonical order.
@@ -447,6 +447,7 @@ pub fn write_archive(
 pub(crate) fn write_archive_resolving(
     entries: Vec<EvidenceArchiveEntry>,
     destination: &Path,
+    fault: Option<EvidenceArchiveWriteFault>,
     contents: impl FnMut(&EvidenceArchiveEntry) -> std::borrow::Cow<'_, [u8]>,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
     let paths = entries
@@ -464,7 +465,7 @@ pub(crate) fn write_archive_resolving(
         destination,
         EVIDENCE_ARCHIVE_SCHEMA_VERSION,
         EVIDENCE_ARCHIVE_MAGIC,
-        None,
+        fault,
         contents,
     )
 }
@@ -475,23 +476,7 @@ pub(crate) fn write_archive_with_fault(
     destination: &Path,
     fault: EvidenceArchiveWriteFault,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
-    let paths = entries
-        .iter()
-        .map(|entry| entry.path.as_str())
-        .collect::<BTreeSet<_>>();
-    if !paths.contains("frontend.json") {
-        return Err(EvidenceArchiveError::MissingFrontend);
-    }
-    if !paths.contains("coverage-model.json") {
-        return Err(EvidenceArchiveError::MissingCoverageModel);
-    }
-    write_archive_version(
-        entries,
-        destination,
-        EVIDENCE_ARCHIVE_SCHEMA_VERSION,
-        EVIDENCE_ARCHIVE_MAGIC,
-        Some(fault),
-    )
+    write_archive_resolving(entries, destination, Some(fault), original_contents)
 }
 
 /// `write_archive` for entries `canonicalize_entries` already put in order,
@@ -517,25 +502,6 @@ pub(crate) fn write_canonical_archive(
         EVIDENCE_ARCHIVE_SCHEMA_VERSION,
         EVIDENCE_ARCHIVE_MAGIC,
         None,
-        original_contents,
-    )
-}
-
-#[cfg(test)]
-fn write_archive_version(
-    entries: Vec<EvidenceArchiveEntry>,
-    destination: &Path,
-    schema_version: u32,
-    magic: &str,
-    fault: Option<EvidenceArchiveWriteFault>,
-) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
-    let entries = canonicalize_entries(entries)?;
-    write_entries(
-        &entries,
-        destination,
-        schema_version,
-        magic,
-        fault,
         original_contents,
     )
 }

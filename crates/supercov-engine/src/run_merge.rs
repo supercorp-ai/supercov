@@ -116,8 +116,8 @@ fn rewrite_scope_run_ids(value: &mut Value, merged_run_id: &str) {
 
 /// The tests a run's archive holds a record of.
 ///
-/// Each entry is read on its own, on every core: a merge reads every run's,
-/// and a run of a whole browser suite holds hundreds of megabytes of them.
+/// Read just the identity. Entries arrive in archive order, so a test
+/// named twice keeps its last name, even across entries.
 fn measured_tests(archive: &[EvidenceArchiveEntry]) -> BTreeMap<String, String> {
     #[derive(serde::Deserialize)]
     struct Identity {
@@ -125,23 +125,21 @@ fn measured_tests(archive: &[EvidenceArchiveEntry]) -> BTreeMap<String, String> 
         id: String,
         test: String,
     }
-    let named = crate::threads::parallel_map(archive, |entry| {
-        let mut named = Vec::new();
+    let mut names = BTreeMap::new();
+    for entry in archive {
         let Ok(text) = std::str::from_utf8(&entry.contents) else {
-            return named;
+            continue;
         };
         for line in text.lines() {
             if !line.contains("\"testId\"") {
                 continue;
             }
             if let Ok(identity) = serde_json::from_str::<Identity>(line) {
-                named.push((identity.id, identity.test));
+                names.insert(identity.id, identity.test);
             }
         }
-        named
-    });
-    // In the archive's order, so a test named twice keeps its last name.
-    named.into_iter().flatten().collect()
+    }
+    names
 }
 
 /// An entry's records for the merge, without those of the tests measured
@@ -1479,14 +1477,16 @@ pub fn merge_runs(
             .collect::<Vec<_>>();
         drop(archives);
         let archive_path = work.join("evidence.raw.gz");
-        let raw =
-            crate::evidence_archive::write_archive_resolving(entries, &archive_path, |entry| {
-                match packed.remove(&entry.path) {
-                    Some(records) => std::borrow::Cow::Owned(records.contents()),
-                    None => std::borrow::Cow::Borrowed(&entry.contents),
-                }
-            })
-            .map_err(|error| format!("Could not write merged evidence: {error}"))?;
+        let raw = crate::evidence_archive::write_archive_resolving(
+            entries,
+            &archive_path,
+            None,
+            |entry| match packed.remove(&entry.path) {
+                Some(records) => std::borrow::Cow::Owned(records.contents()),
+                None => std::borrow::Cow::Borrowed(&entry.contents),
+            },
+        )
+        .map_err(|error| format!("Could not write merged evidence: {error}"))?;
         let metadata = RunMetadata {
             id: merged_run_id.into(),
             started_at: started_at.into(),

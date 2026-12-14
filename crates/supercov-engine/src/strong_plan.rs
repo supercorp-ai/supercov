@@ -297,11 +297,11 @@ pub fn plan_for_archive(
     request: &ArchiveReportRequest,
     root: &std::path::Path,
 ) -> Result<ArchivePlan, ReportError> {
-    let (raw_results, listed, points, file_wall_ms, server) =
+    let (raw_results, listed, points, file_wall_ms) =
         crate::coverage_report::archive_tests_and_mutants(request)?;
     let (listed, changed) = listed_or_list(request, root, listed, &points)?;
     Ok(ArchivePlan {
-        plan: listed.and_then(|listed| plan_with_server(&raw_results, listed, &server)),
+        plan: listed.and_then(|listed| plan(&raw_results, listed)),
         changed,
         file_wall_ms,
     })
@@ -337,7 +337,7 @@ pub fn list_run_mutants(
     if beside(request).exists() {
         return Ok(Vec::new());
     }
-    let (_, listed, points, _, _) = crate::coverage_report::archive_tests_and_mutants(request)?;
+    let (_, listed, points, _) = crate::coverage_report::archive_tests_and_mutants(request)?;
     Ok(listed_or_list(request, root, listed, &points)?.1)
 }
 
@@ -747,37 +747,12 @@ fn weak_name(status: Status) -> &'static str {
 
 /// The plan: every listed mutant, with what the run decides of it or the
 /// tests it must run against. `None` when the run listed no mutant set.
-#[cfg(test)]
 pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option<StrongPlan> {
-    plan_with_server(raw_results, listed, &[])
-}
-
-fn plan_with_server(
-    raw_results: &[RawTestResult],
-    listed: MutantsFile,
-    server: &[usize],
-) -> Option<StrongPlan> {
-    let hits = |index: usize| {
-        let count = server.get(index).copied().unwrap_or_default();
-        raw_results[index].runtime[..count]
-            .iter()
-            .flat_map(|snapshot| &snapshot.hits)
-    };
-    let unvalued = |index: usize| {
-        !raw_results[index]
-            .server
-            .iter()
-            .any(|r| r.record_type == crate::coverage_report::SERVER_VALUES_RECORD)
-    };
-
     let mutant_set = listed.mutant_set.clone()?;
     let without_values = listed.tests_without_values.iter().collect::<HashSet<_>>();
 
     // The run as a whole: the weak verdict every mutant has.
     let mut whole = observations(raw_results);
-    for index in (0..server.len()).filter(|index| unvalued(*index)) {
-        whole.server_hits.extend(hits(index).cloned());
-    }
     if !without_values.is_empty() {
         for raw in raw_results.iter().filter(|raw| {
             raw.test_id
@@ -893,14 +868,8 @@ fn plan_with_server(
     // the unshared copies need never all be resident together.
     let mut previous = vec![None; tests.len()];
     for chunk in raw_results.chunks(256) {
-        let start = seen.len();
-        let indexes = (start..start + chunk.len()).collect::<Vec<_>>();
-        let observed = crate::threads::parallel_map(&indexes, |&index| {
-            let raw = &raw_results[index];
+        let observed = crate::threads::parallel_map(chunk, |raw| {
             let mut own = own_observations(raw, &without_values);
-            if unvalued(index) {
-                own.server_hits.extend(hits(index).cloned());
-            }
             if role_of(raw) == "test"
                 && let Some(at_load) = raw.test_file.as_deref().and_then(|file| loaded.get(file))
             {
@@ -908,8 +877,7 @@ fn plan_with_server(
             }
             own
         });
-        for (record, own) in indexes.into_iter().zip(observed) {
-            let raw = &raw_results[record];
+        for (raw, own) in chunk.iter().zip(observed) {
             let at = seen.len();
             if role_of(raw) == "test" && !exact(raw) {
                 unbounded.push(at);
@@ -917,13 +885,9 @@ fn plan_with_server(
             for point in &own.hits {
                 by_point.entry(point.clone()).or_default().push(at);
             }
-            let mut runs = server_runs(raw);
-            for id in hits(record) {
-                runs.entry(id).or_default().0 = true;
-            }
             let test = (role_of(raw) == "test")
                 .then(|| test_index[raw.test_id.as_ref().unwrap_or(&raw.test)]);
-            let work = (own, runs);
+            let work = (own, server_runs(raw));
             let work = test
                 .and_then(|test| previous[test].replace(at))
                 .map(|prior: usize| &seen[prior].work)
@@ -932,7 +896,7 @@ fn plan_with_server(
                 .unwrap_or_else(|| std::sync::Arc::new(work));
             seen.push(Seen {
                 test,
-                record,
+                record: at,
                 work,
                 requests: (!matches!(role_of(raw), "test" | "setup")).then(|| request_times(raw)),
             });
@@ -1515,14 +1479,17 @@ mod tests {
 
     fn server_hit(id: &str, request: Option<u64>) -> ServerRecord {
         ServerRecord {
-            record_type: "hit".into(),
-            vector: None,
-            id: Some(id.into()),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: "hit".into(),
+                vector: None,
+                id: Some(id.into()),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: None,
             phase_id: None,
             scope: None,
             request,
-            outcome: None,
         }
     }
 
@@ -1698,7 +1665,13 @@ mod tests {
         let mut started = record("bg", "background", None, &[]);
         // A hit that names no point says nothing of any mutant.
         let unnamed = ServerRecord {
-            id: None,
+            probe: crate::coverage_report::ServerProbe {
+                id: None,
+                record_type: "hit".to_owned(),
+                vector: None,
+                outcome: None,
+            }
+            .into(),
             ..server_hit("s", None)
         };
         started.server = vec![server_hit("s", None), unnamed];
