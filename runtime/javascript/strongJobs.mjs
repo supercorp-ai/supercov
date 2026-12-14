@@ -388,13 +388,14 @@ export function packageIsCommonJs(root) {
 // Resident runners (strongJestHost.mjs, strongMochaHost.mjs), each running one
 // job at a time. A host whose job passes its limit is stopped, and the next
 // job starts another.
-function residentHosts({ script, args, root, environment, log, asCommand = false }) {
+function residentHosts({ script, args, root, environment, log, asCommand = false, execArgv }) {
     const idle = [];
     const all = new Set();
     const host = () => new Promise((resolveHost, rejectHost) => {
         const child = fork(fileURLToPath(new URL(`./${script}`, import.meta.url)), [], {
             cwd: root,
             env: environment,
+            execArgv,
             stdio: ["ignore", "pipe", "pipe", "ipc"],
             detached: process.platform !== "win32",
         });
@@ -651,14 +652,18 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     // (strongAvaHost.mjs).
     const avaArgs = residentAllowed ? avaArguments(withoutNpx(command, root)) : undefined;
     const avaHosts = residentHosts({ script: "strongAvaHost.mjs", args: avaArgs, root, environment: { ...environment, SUPERCOV_STRONG_PLAN: "" }, log: join(work, "ava-hosts.log"), asCommand: true });
-    // Only the bare command the driver itself runs under. A custom loader,
-    // a test runner flag or a wrapper can also affect the parent process.
+    // A native TypeScript flag applies both to the coordinator and to
+    // every isolated test child. Keep the original order of those flags.
+    // Loaders, test options, wrappers and rebuilds still need the command.
     const nodeArgs = nodeTestFile && nodeTestWords(command, nodeTestFile, root);
-    // Jobs that can rebuild WebAssembly must keep the build serialization below.
-    const nodeResident = residentAllowed && !environment.SUPERCOV_WASM_STRONG && nodeArgs?.length === 3 && nodeArgs[0] === "node" &&
+    const flags = nodeArgs?.slice(1, -1).filter(word => word !== "--test");
+    const nodeResident = residentAllowed && !environment.SUPERCOV_WASM_STRONG && nodeArgs?.[0] === "node" &&
+        flags.length === nodeArgs.length - 3 && flags.every(word =>
+            word === "--experimental-transform-types" || word === "--experimental-strip-types" ||
+            word === "--no-warnings" || word === "--enable-source-maps") &&
         !process.execArgv.length && !environment.NODE_TEST_CONTEXT && !environment.NODE_V8_COVERAGE &&
         (!environment.NODE_OPTIONS || environment.NODE_OPTIONS.startsWith("--enable-source-maps --import=" + new URL("./register.mjs", import.meta.url).href + " --require="));
-    const nodeHosts = residentHosts({ script: "strongNodeHost.mjs", root, environment, log: join(work, "node-test-hosts.log"), asCommand: true });
+    const nodeHosts = residentHosts({ script: "strongNodeHost.mjs", root, environment, execArgv: flags, log: join(work, "node-test-hosts.log"), asCommand: true });
     const commonJs = packageIsCommonJs(root);
     const broken = new Set();
     const residentFor = (file) => {

@@ -606,3 +606,54 @@ test("AVA's own timeout reaches the verdict even before the job deadline", async
         rmSync(root, { recursive: true, force: true });
     }
 });
+
+test("node:test runs native TypeScript jobs in fresh processes with the command's flags", {
+    skip: !process.allowedNodeEnvironmentFlags.has("--experimental-transform-types"),
+}, async () => {
+    const root = mkdtempSync(join(tmpdir(), "supercov-native-ts-"));
+    try {
+        mkdirSync(join(root, ".supercov/frontend-evidence"), { recursive: true });
+        writeFileSync(join(root, ".supercov/frontend-evidence/mutants.json"), JSON.stringify({
+            files: { "src/a.js": [{ id: "kill" }, { id: "live" }] },
+        }));
+        writeFileSync(join(root, "a.test.mts"), `
+            import test from "node:test";
+            import { appendFileSync, writeFileSync } from "node:fs";
+            import { join } from "node:path";
+            enum Value { First, Second }
+            test("a1", () => {
+                const status = process.env.SUPERCOV_ACTIVE_MUTANT === "src/a.js#" + Value.First ? "failed" : "passed";
+                appendFileSync("jobs.jsonl", JSON.stringify([process.pid, process.execArgv]) + "\\n");
+                writeFileSync(join(process.env.SUPERCOV_EVIDENCE_DIR, "a.mcdc.jsonl"), JSON.stringify({ testId: "a1", status }));
+                if (status === "failed") throw Error("changed");
+            });
+        `);
+        const environment = { ...process.env };
+        delete environment.NODE_TEST_CONTEXT;
+        delete environment.NODE_OPTIONS;
+        delete environment.NODE_V8_COVERAGE;
+        const resultsPath = join(root, "results.jsonl");
+        const flags = ["--no-warnings", "--experimental-transform-types"];
+        const plan = join(root, "plan.json");
+        writeFileSync(plan, JSON.stringify({
+            tests: [test_("a1", "a.test.mts")], mutants: [mutant("kill", ["a1"]), mutant("live", ["a1"])],
+        }));
+        const driver = resolve(import.meta.dirname, "../../runtime/javascript/strongJobs.mjs");
+        const result = spawnSync(process.execPath, [driver, "--", "node", ...flags, "--test", "a.test.mts"], {
+            cwd: root, encoding: "utf8", timeout: 30000,
+            env: { ...environment, SUPERCOV_STRONG_PLAN: plan, SUPERCOV_STRONG_RESULTS: resultsPath },
+        });
+        assert.equal(result.status, 0, result.stderr);
+        const lines = name => readFileSync(join(root, name), "utf8").trim().split("\n").map(line => JSON.parse(line));
+        const records = lines("results.jsonl");
+        const summary = records.find(record => record.summary);
+        assert.equal(summary.residentJobs, summary.jobs);
+        assert.equal(records.find(record => record.id === "kill")?.killedBy, "a.test.mts > a1");
+        assert.equal(records.find(record => record.id === "live")?.status, "survived");
+        const jobs = lines("jobs.jsonl");
+        assert.equal(new Set(jobs.map(([pid]) => pid)).size, summary.jobs);
+        for (const [, args] of jobs) assert.deepEqual(args.filter(arg => flags.includes(arg)).sort(), [...flags].sort());
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
