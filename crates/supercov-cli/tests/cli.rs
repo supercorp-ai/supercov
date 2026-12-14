@@ -3480,6 +3480,28 @@ fn rust_recorder_stays_embedded_when_the_target_query_fails() {
 }
 
 #[test]
+fn rust_runs_without_a_file_cache_when_the_write_fails() {
+    for operation in ["create_dir_all", "rename"] {
+        let project = Project::empty("rust-optional-cache");
+        small_crate(&project);
+        project.git(&["init", "-q"]);
+        let site = "rust-build-cache.write-transforms";
+        let fault = format!("fs.{operation}#{site}");
+        let ran = project.supercov_with(
+            &["--", "cargo", "test", "--lib"],
+            &[("SUPERCOV_TEST_FAULT", &fault)],
+        );
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        assert!(fired_at(&ran.stderr(), site), "{}", ran.stderr());
+        assert!(!project.root.join(".supercov/cache/rust-files").exists());
+        let line = project
+            .supercov(&["runs", "latest", "line", "src/lib.rs:5"])
+            .succeeds();
+        assert!(line.contains("::doubles"), "{line}");
+    }
+}
+
+#[test]
 fn rust_reuses_unchanged_files_only_at_their_original_probe_positions() {
     let project = Project::empty("rust-reuse-files");
     small_crate(&project);
@@ -19851,8 +19873,8 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.canonicalize@1",
             "fs.read_dir@2",
             "fs.file_type@1",
-            "fs.create_dir_all@9",
-            "fs.rename@6",
+            "fs.create_dir_all#rust-owned-doctests.packages => rust-owned-doctests.packages",
+            "fs.rename#lifecycle.publish-metadata => lifecycle.publish-metadata",
             "fs.open_with#evidence-archive.write-entries.open-with => evidence-archive.write-entries.open-with",
             "fs.canonicalize@9",
             "fs.canonicalize@10",
@@ -19863,9 +19885,9 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read_to_string@6",
             "fs.write@3",
             "fs.write#rust-project.write-runtime => rust-project.write-runtime",
-            "fs.create_dir_all@8",
-            "fs.create_dir_all@10",
-            "fs.rename@3",
+            "fs.create_dir_all#rust-test-runner.evidence-root => rust-test-runner.evidence-root",
+            "fs.create_dir_all#rust-build-cache.write => rust-build-cache.write",
+            "fs.rename#rust-build-cache.write => rust-build-cache.write",
             // The fifth open can be the optional archive directory sync on
             // Windows. Name the binary and the completed archive separately.
             "fs.open#rust-build-cache.open-artifact => rust-build-cache.open-artifact",
@@ -19884,12 +19906,12 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read@5",
             "fs.open@1",
             "fs.read_dir@5",
-            "fs.create_dir_all@7",
+            "fs.create_dir_all#rust-run.target => rust-run.target",
             "fs.read_dir@11",
             "fs.read_dir#7@3",
-            "fs.create_dir_all#10",
-            "fs.create_dir_all#11",
-            "fs.create_dir_all#17",
+            "fs.create_dir_all#evidence-archive.write-entries.create-dir-all => evidence-archive.write-entries.create-dir-all",
+            "fs.create_dir_all#rust-run.discard-evidence => rust-run.discard-evidence",
+            "fs.create_dir_all#rust-run.finalize => rust-run.finalize",
             "fs.canonicalize#12",
             "fs.canonicalize#13",
             "fs.canonicalize#14",

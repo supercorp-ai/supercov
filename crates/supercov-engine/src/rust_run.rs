@@ -481,6 +481,7 @@ fn run_direct_rust_timed(
             .map_err(|error| error.to_string())?
         };
         project.target_directory = target_directory;
+        // fault-site: rust-run.target
         fs::create_dir_all(&project.target_directory).map_err(|error| error.to_string())?;
         let workspace_preparation_ms = elapsed_ms(workspace_started);
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
@@ -684,6 +685,7 @@ fn run_direct_rust_timed(
             crate::rust_test_runner::archived_results(run.request.raw_results),
             &analysis_request,
         )?;
+        // fault-site: rust-run.discard-evidence
         remove_stored_tree_deferred(
             &root,
             &workspace
@@ -734,6 +736,7 @@ fn run_direct_rust_timed(
         };
         let run_directory = publish_archived_run(&root, &metadata, &archive_path, archived)
             .map_err(|error| error.to_string())?;
+        // fault-site: rust-run.finalize
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(RustRunOutcome::Run(Box::new(DirectRustRunResult {
             run_id: request.run_id.clone(),

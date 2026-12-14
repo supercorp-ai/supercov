@@ -1124,6 +1124,7 @@ pub(crate) fn publish_run_with_fault(
     }
     let mut json = serde_json::to_vec_pretty(metadata).expect("plain data serializes");
     json.push(b'\n');
+    // fault-site: lifecycle.publish-metadata
     atomic_write(root, &staging.join("run.json"), &json)?;
     // Everything publication derives from the evidence -- the record of what
     // each test ran and the query index -- comes from one analysis of it, made

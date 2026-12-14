@@ -2574,6 +2574,7 @@ pub(crate) fn run_project_tests(
         .workspace_root
         .join(".supercov/rust-evidence")
         .join(run_id);
+    // fault-site: rust-test-runner.evidence-root
     fs::create_dir_all(&evidence_root)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
     let mut results = Vec::new();
