@@ -1839,10 +1839,7 @@ pub(crate) fn capped_rustflags(
         "--cap-lints=allow"
     });
     if let Some(dir) = project.collector_directory() {
-        rustflags.push_str(&format!(
-            " --cfg=supercov_collector_{} ",
-            project.probes.token
-        ));
+        rustflags.push_str(&format!(" --cfg={} ", crate::rust_runtime::COLLECTOR_CFG));
         rustflags.push_str(&crate::rust_runtime::collector_flags(&dir).join(" "));
     }
     rustflags

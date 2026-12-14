@@ -61,6 +61,8 @@ jobs:
         include:
           - shape: skew
             probes: coverage
+          - shape: dependency
+            probes: coverage
     steps:
       - uses: actions/checkout@v6
         with:

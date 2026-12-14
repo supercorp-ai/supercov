@@ -131,7 +131,7 @@ pub fn render_rust_region_runtime(
         let name = format!("supercov_collector_{token}");
         // A Worker build can inherit the host flags, but its compiler
         // cannot link the host library.
-        let native = format!(r#"all({name}, not(target_family = "wasm"))"#);
+        let native = format!(r#"all({COLLECTOR_CFG}, not(target_family = "wasm"))"#);
         format!(
             "#[cfg({native})] extern crate {name} as backend;\n    #[cfg(not({native}))] {backend}"
         )
@@ -147,6 +147,11 @@ pub fn render_rust_region_runtime(
         crate_cfgs,
     )
 }
+
+// Cargo fingerprints RUSTFLAGS for every dependency. Only advertise
+// that this build can link a native recorder there. The instrumented
+// roots still name the exact library for their layout in extern crate.
+pub(crate) const COLLECTOR_CFG: &str = "__supercov_native_collector";
 
 pub(crate) const COLLECTOR_DIR: &str = ".supercov/recorder";
 
@@ -1526,7 +1531,7 @@ fn main() {
             let mut compiler = Command::new("rustc");
             if native {
                 compiler
-                    .arg(format!("--cfg=supercov_collector_{TOKEN}"))
+                    .arg(format!("--cfg={COLLECTOR_CFG}"))
                     .args(super::collector_flags(
                         &directory.join(super::COLLECTOR_DIR),
                     ));
