@@ -4361,39 +4361,55 @@ fn parse_entry<T: for<'de> Deserialize<'de>>(
     })
 }
 
-fn parse_json_lines<'a, T: for<'de> Deserialize<'de>>(
+/// A single worker journal can be larger than the entire parse batch.
+/// Split only between records, retaining file order and original line
+/// numbers. A malformed entry must still fail before any later entry.
+fn parse_json_lines<'a, T: Send + for<'de> Deserialize<'de>>(
     entries: impl Iterator<Item = &'a EvidenceArchiveEntry>,
 ) -> Result<Vec<T>, ReportError> {
-    let mut records = Vec::new();
+    let mut groups = Vec::new();
     for entry in entries {
-        let Some(contents) = entry.contents.strip_suffix(b"\n") else {
-            return Err(ReportError::InvalidJson {
-                path: entry.path.clone(),
-                reason: "recognized JSONL evidence must end with a newline".into(),
-            });
-        };
-        if contents.is_empty() {
-            return Err(ReportError::InvalidJson {
-                path: entry.path.clone(),
-                reason: "recognized JSONL evidence must contain at least one record".into(),
-            });
-        }
-        for (index, line) in contents.split(|byte| *byte == b'\n').enumerate() {
-            if line.is_empty() {
-                return Err(ReportError::InvalidJson {
-                    path: entry.path.clone(),
-                    reason: format!("blank JSONL record at line {}", index + 1),
-                });
+        let bytes = entry.contents.as_slice();
+        let mut start = 0;
+        let mut first = 0;
+        for (index, end) in memchr::memchr_iter(b'\n', bytes).enumerate() {
+            if end - start >= 512 * 1024 && end + 1 < bytes.len() {
+                groups.push((entry, first, &bytes[start..=end]));
+                start = end + 1;
+                first = index + 1;
             }
-            records.push(serde_json::from_slice(line).map_err(|error| {
-                ReportError::InvalidJson {
-                    path: entry.path.clone(),
-                    reason: format!("invalid JSONL record at line {}: {error}", index + 1),
-                }
-            })?);
         }
+        groups.push((entry, first, &bytes[start..]));
     }
-    Ok(records)
+    parse_in_parallel(&groups, |&(entry, first, bytes)| {
+        let invalid = |reason| ReportError::InvalidJson {
+            path: entry.path.clone(),
+            reason,
+        };
+        if !entry.contents.ends_with(b"\n") {
+            return Err(invalid(
+                "recognized JSONL evidence must end with a newline".into(),
+            ));
+        }
+        if entry.contents.len() == 1 {
+            return Err(invalid(
+                "recognized JSONL evidence must contain at least one record".into(),
+            ));
+        }
+        bytes[..bytes.len() - 1]
+            .split(|byte| *byte == b'\n')
+            .enumerate()
+            .map(|(index, line)| {
+                let number = first + index + 1;
+                if line.is_empty() {
+                    return Err(invalid(format!("blank JSONL record at line {number}")));
+                }
+                serde_json::from_slice(line).map_err(|error| {
+                    invalid(format!("invalid JSONL record at line {number}: {error}"))
+                })
+            })
+            .collect()
+    })
 }
 
 /// Server evidence is appended by application processes Supercov does not
@@ -4890,9 +4906,7 @@ fn archive_request_from<D>(
         })
         .and_then(|parsed| {
             append(parsed, &mut raw_results);
-            parse_in_parallel(&journals.iter().collect::<Vec<_>>(), |entry| {
-                parse_json_lines::<RawTestResult>(std::iter::once(*entry))
-            })
+            parse_json_lines::<RawTestResult>(journals.iter())
         });
         match parsed {
             Ok(parsed) => append(parsed, &mut journal_results),
@@ -8521,6 +8535,16 @@ mod tests {
             Err(error) => format!("{error:?}"),
         };
         assert_eq!(read("{}\n{}\n"), "2 records");
+        // A shared file can span many parse groups. Keep order, and
+        // report errors at their original line even at a group boundary.
+        let long = format!("\"{}\"\n", "a".repeat(512 * 1024)).repeat(9);
+        let journal = entry(&format!("{long}42\n"));
+        let parsed = parse_json_lines::<Value>([&journal].into_iter()).unwrap();
+        assert_eq!(parsed.len(), 10);
+        assert_eq!(parsed[9], 42);
+        assert!(read(&format!("{long}bad\n")).contains("invalid JSONL record at line 10"));
+        assert!(read(&format!("{long}\n")).contains("blank JSONL record at line 10"));
+        assert!(read(&format!("{long}bad")).contains("must end with a newline"));
         assert!(read("{}").contains("must end with a newline"));
         assert!(read("\n").contains("at least one record"));
         assert!(read("{}\n\n{}\n").contains("blank JSONL record at line 2"));
