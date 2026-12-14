@@ -1,11 +1,11 @@
-run run_248d0e8526c11344
+run run_484b76255ea3c97f
 command: npm test
 
 Coverage
   Lines      69.23% (9/13)
   Branches   50.00% (5/10)
   MC/DC      40.00% (2/5)
-Assertions   not assessed — npx supercov runs run_248d0e8526c11344 assertions assess
+Assertions   not assessed — npx supercov runs run_484b76255ea3c97f assertions assess
 
 By test kind
   unit            3 test(s)  lines  69.23%  branches  50.00%  MC/DC  40.00%
@@ -27,9 +27,9 @@ Remaining
   Files with measurement limits     0
 
 Commands
-  npx supercov runs 'run_248d0e8526c11344' files
-  npx supercov runs 'run_248d0e8526c11344' gaps
-  npx supercov runs 'run_248d0e8526c11344' kinds
-  npx supercov runs 'run_248d0e8526c11344' runners
-  npx supercov runs 'run_248d0e8526c11344' scope
-  npx supercov runs run_248d0e8526c11344 --help
+  npx supercov runs 'run_484b76255ea3c97f' files
+  npx supercov runs 'run_484b76255ea3c97f' gaps
+  npx supercov runs 'run_484b76255ea3c97f' kinds
+  npx supercov runs 'run_484b76255ea3c97f' runners
+  npx supercov runs 'run_484b76255ea3c97f' scope
+  npx supercov runs run_484b76255ea3c97f --help
