@@ -1,5 +1,28 @@
 # Changelog
 
+## 5.2.0
+
+**Changed**
+
+- `supercov merge` uses less memory and finishes sooner on large sharded runs.
+  In a replay of eight jobs with 10.96 GB of expanded evidence, merge time fell
+  from 143 to 76 seconds. Peak sampled process memory fell from 8.27 to 3.16 GiB.
+  The merge, first mutation report and checkpoint finished under a 4 GiB limit.
+  All 19,795 mutation rows and 2,456 verdicts matched 5.1.3.
+- Rust coverage avoids rebuilding unchanged dependencies when an edit moves
+  probes. In a workspace with 48 tests and a regular expression dependency,
+  coverage after an edit took 1.56–1.57 seconds, down from 5.00–5.15 seconds.
+- On Linux, Rust mutation testing can start the next job as soon as the test
+  process exits. Across two layouts of a 286-mutant suite, mutation time fell
+  from 1.52–1.78 seconds to 0.75–0.88 seconds. The same tests killed the same
+  mutants.
+- Node.js coverage stores repeated test information once per group of events.
+  In a 160-test suite with 300 branches, warm coverage time fell from 2.23 to
+  1.82 seconds. Every event keeps its test, attempt and phase.
+- `node --test` can reuse the test coordinator during mutation testing with
+  Node’s built-in TypeScript flags. Each job still runs its test file in a
+  fresh process.
+
 ## 5.1.3
 
 **Fixed**
