@@ -17,7 +17,7 @@ import { eventsOfColumns } from '../../runtime/javascript/snapshots.mjs';
 import assert from 'node:assert/strict';
 import { constants as bufferConstants } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { join } from 'node:path';
@@ -29,11 +29,37 @@ const runDir = join(project, '.supercov/runs', run);
 
 function query(args) {
   const result = spawnSync(binary, ['runs', run, ...args, '--json'], { cwd: project, encoding: 'utf8', maxBuffer: 1 << 30 });
+  return answer(args, result);
+}
+
+function answer(args, result) {
   try {
     return JSON.parse(result.stdout);
   } catch {
     return { failed: args.join(' '), status: result.status, stderr: result.stderr.slice(0, 500) };
   }
+}
+
+// Once the run and its mutant summary are stored, the individual
+// decision and test lookups are independent. Compare all of them, in
+// the same order, with up to four CLI processes reading the index.
+async function queryEach(view, keys) {
+  const values = {};
+  const work = keys.sort().values();
+  async function read() {
+    for (const key of work) {
+      const args = [view, key, '--limit', '0'];
+      values[key] = await new Promise((resolve, reject) => {
+        execFile(binary, ['runs', run, ...args, '--json'],
+          { cwd: project, encoding: 'utf8', maxBuffer: 1 << 30 }, (error, stdout, stderr) => {
+            if (error && typeof error.code !== 'number') return reject(error);
+            resolve(answer(args, { stdout, stderr, status: error?.code ?? 0 }));
+          });
+      });
+    }
+  }
+  await Promise.all(Array.from({ length: 4 }, read));
+  return values;
 }
 
 // Some node:test attempts exceed V8's maximum string length. Compare
@@ -127,15 +153,20 @@ for (const { path, text } of entries)
     if (!names.has(match[0])) names.set(match[0], `ATTEMPT(${match[1]}#${match[2]})`);
 const workspace = /\/\.supercov\/workspaces\/[^"\s]*/g;
 
+// Shared test and phase identifiers recur in millions of observations.
+// Normalize each spelling once after the name table is complete.
+const spellings = new Map();
 function scrub(value, key) {
   if (typeof value === 'string') {
     // Pool assignment can vary between identical runs. Keep each event's
     // test, attempt, phase and retry, independent of which worker wrote it.
     if (key === 'workerId') return 'WORKER';
+    if (spellings.has(value)) return spellings.get(value);
     let text = value.replace(workspace, 'WORKSPACE').split(project).join('PROJECT');
     for (const [from, to] of names) if (text.includes(from)) text = text.split(from).join(to);
     text = text.replace(/run_[0-9a-f]{16}/g, 'RUN').replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, 'TIME');
     text = text.replace(/pid-\d+-[0-9a-z]+/g, 'PID');
+    spellings.set(value, text);
     return text;
   }
   if (Array.isArray(value)) {
@@ -207,7 +238,7 @@ if (!quick) files.forEach((file, index) => {
       answers.line[`${answer.location.file}:${answer.location.line}`] = answer;
   }
 });
-if (!quick) for (const location of [...decisionLines].sort()) answers.decision[location] = query(['decision', location, '--limit', '0']);
+if (!quick) answers.decision = await queryEach('decision', [...decisionLines]);
 // Every test the run holds, by id.
 const tests = new Set();
 for (const answer of Object.values(answers.line))
@@ -218,7 +249,7 @@ answers.test = {};
 // A large suite's tests are each in the evidence and in its lines' answers:
 // asked one by one only where there are a few hundred.
 if (!quick || tests.size <= 300)
-  for (const test of [...tests].sort()) answers.test[test] = query(['test', test, '--limit', '0']);
+  answers.test = await queryEach('test', [...tests]);
 
 // The evidence, entry by entry: a JSON Lines entry as its set of records.
 answers.evidence = {};

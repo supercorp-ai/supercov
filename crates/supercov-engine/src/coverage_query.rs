@@ -1688,24 +1688,23 @@ pub fn coverage_decision_query(
     }
     let tests = index.test_summaries(options.view)?;
     let selected = selected_test_ids(&tests, options.kind, options.runner)?;
-    let decisions = index.decision_details(options.view)?;
-    let mut matches = decisions
-        .into_iter()
-        .filter(|decision| decision.meta.id == options.selector)
-        .collect::<Vec<_>>();
-    if matches.is_empty()
+    // An exact id takes precedence even if it looks like a location.
+    // Keep the decoded observations for the location lookup too.
+    let mut matches = index
+        // fault-site: coverage-query.coverage-decision-query
+        .decision_details(options.view)?;
+    if !matches
+        .iter()
+        .any(|decision| decision.meta.id == options.selector)
         && let Some((file, line, column)) = selector_location(options.selector)
     {
-        matches = index
-            // fault-site: coverage-query.coverage-decision-query
-            .decision_details(options.view)?
-            .into_iter()
-            .filter(|decision| {
-                decision.meta.file == file
-                    && decision.meta.line == line
-                    && column.is_none_or(|column| decision.meta.column == column)
-            })
-            .collect();
+        matches.retain(|decision| {
+            decision.meta.file == file
+                && decision.meta.line == line
+                && column.is_none_or(|column| decision.meta.column == column)
+        });
+    } else {
+        matches.retain(|decision| decision.meta.id == options.selector);
     }
     if matches.is_empty() {
         return Err(QueryError::DecisionNotFound(options.selector.into()));
