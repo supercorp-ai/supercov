@@ -31445,7 +31445,7 @@ fn a_playwright_attempt_ends_at_its_baseline_s_time_limit() {
 /// A Playwright mutant tries its cheap candidates before its slow one: a
 /// test that polls for seconds until the page says it is active is declared
 /// first in its file, beside three fast tests that each read one text. The
-/// mutants a fast test kills are decided by it, in under a second each, and
+/// mutants a fast test kills are decided by it, and
 /// the slow test never runs them; it runs only the mutants every fast test
 /// let live, and a survivor runs all four of its candidates. While it runs,
 /// the progress lines name the slow test as the costliest left and say the
@@ -31499,9 +31499,14 @@ fn a_playwright_mutant_tries_its_cheap_candidates_before_its_slow_one() {
     );
     // The slow test first: a pass that ran a file's tests in their order,
     // each test all its mutants, would run every mutant with it first.
+    // The three labels are already present when navigation finishes. Give
+    // their reads a Playwright deadline shorter than the minimum five-second
+    // mutant budget. With no deadline a delayed read on a quiet page can
+    // trigger stall detection before the assertion sees the empty label.
+    // Only the slow test deliberately waits past the mutant budget.
     project.write(
         "tests/app.spec.js",
-        "import { test, expect } from \"@playwright/test\";\ntest(\"waits until it is active\", async ({ page }) => {\n  await page.goto(\"/\");\n  await expect(page.locator(\"#state\")).toHaveText(\"Active\", { timeout: 60_000 });\n});\nfor (const [id, text] of [[\"first\", \"First\"], [\"second\", \"Second\"], [\"third\", \"Third\"]]) {\n  test(`shows the ${id}`, async ({ page }) => {\n    await page.goto(\"/\");\n    expect(await page.locator(`#${id}`).textContent()).toBe(text);\n  });\n}\n",
+        "import { test, expect } from \"@playwright/test\";\ntest(\"waits until it is active\", async ({ page }) => {\n  await page.goto(\"/\");\n  await expect(page.locator(\"#state\")).toHaveText(\"Active\", { timeout: 60_000 });\n});\nfor (const [id, text] of [[\"first\", \"First\"], [\"second\", \"Second\"], [\"third\", \"Third\"]]) {\n  test(`shows the ${id}`, async ({ page }) => {\n    await page.goto(\"/\");\n    expect(await page.locator(`#${id}`).textContent({ timeout: 4_000 })).toBe(text);\n  });\n}\n",
     );
     project.git(&["init", "-q"]);
     project.commit("strong playwright order");
