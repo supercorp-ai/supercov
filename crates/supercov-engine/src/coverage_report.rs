@@ -824,6 +824,7 @@ pub struct TestResultRecord<S> {
     #[serde(default)]
     pub browser: Vec<RuntimeSnapshot>,
     #[serde(default, deserialize_with = "server_records")]
+    #[cfg_attr(test, schemars(schema_with = "inline_server_schema"))]
     pub server: Vec<ServerRecord>,
     /// When the attempt ran, on the runner's clock: its first and last
     /// moment, in milliseconds since the epoch. Server work that names no
@@ -836,6 +837,28 @@ pub struct TestResultRecord<S> {
     /// limits from it. Nothing else reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+}
+
+// The JavaScript writer can also refer to the preceding scope within
+// one result. A standalone server journal never accepts that reference.
+#[cfg(test)]
+fn inline_server_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    struct InlineScope;
+    impl schemars::JsonSchema for InlineScope {
+        fn schema_name() -> std::borrow::Cow<'static, str> {
+            "InlineScope".into()
+        }
+        fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            schemars::json_schema!({
+                "anyOf": [generator.subschema_for::<ExecutionScope>(), {"const": "previous"}]
+            })
+        }
+    }
+    if generator.contract().is_deserialize() {
+        generator.subschema_for::<Vec<ServerRecordWire<InlineScope>>>()
+    } else {
+        generator.subschema_for::<Vec<ServerRecord>>()
+    }
 }
 
 /// A test can repeat its entire scope on every hit. Share equal scopes
