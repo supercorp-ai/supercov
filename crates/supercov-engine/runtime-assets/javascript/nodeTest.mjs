@@ -237,7 +237,7 @@ function wrappedRegistration(original, parentTestId, forcedStatus) {
                 if (emitted)
                     return;
                 emitted = true;
-                const flushedServerEvidence = flushBufferedServerEvidence(scope);
+                const flushedServerEvidence = flushBufferedServerEvidence(scope, true);
                 writeRunnerEvidence(identity, nextStatus, scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushedServerEvidence, false, performance.now() - begun);
             };
             const finishBody = () => {
@@ -322,7 +322,7 @@ function restoringHook(original, scope, hookName = "hook") {
                 if (scope || emitted) return;
                 emitted = true;
                 writeRunnerEvidence(identity, error ? "failed" : "passed", owner, evidenceDirectory,
-                    takeNodeAssertionPhases(owner), flushBufferedServerEvidence(owner));
+                    takeNodeAssertionPhases(owner), flushBufferedServerEvidence(owner, true));
             };
             try {
                 const result = withCoverageCarrier({ version: 1, scope: owner }, () =>

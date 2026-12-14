@@ -422,7 +422,12 @@ fn run_direct_rust_timed(
         }
         let target_directory = rust_target_directory(&root);
         let cache_started = Instant::now();
-        let cached = read_rust_build_cache(&workspace, &target_directory, &build_cache_key);
+        let cached = read_rust_build_cache(
+            &workspace,
+            &target_directory,
+            &build_cache_key,
+            build_only.is_none().then_some(command),
+        );
         let cache_read_ms = elapsed_ms(cache_started);
         let mut copy_ms = 0.0;
         let reused_build = cached.is_some();

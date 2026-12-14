@@ -116,3 +116,67 @@ test('isolated runtime copies retain their own WebSocket connection context', t 
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { encoding: 'utf8', timeout: 10000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
+
+test('node:test reuses only a complete first append and reads additional writers in order', async t => {
+  const directory = mkdtempSync(resolve(tmpdir(), 'supercov-node-journal-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const previous = process.env.SUPERCOV_SERVER_EVIDENCE_ROOT;
+  process.env.SUPERCOV_SERVER_EVIDENCE_ROOT = directory;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SUPERCOV_SERVER_EVIDENCE_ROOT;
+    else process.env.SUPERCOV_SERVER_EVIDENCE_ROOT = previous;
+  });
+  const runtime = await import('../../runtime/javascript/runtime.mjs');
+  const { readScopedServerEvidence, runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const scope = runnerExecutionScope({ runner: 'node:test', name: 'journal' });
+  const flush = id => {
+    runtime.beginBufferedServerEvidence(scope);
+    runtime.withCoverageCarrier({ version: 1, scope }, () => runtime.coverageHit(id));
+    return runtime.flushBufferedServerEvidence(scope, true);
+  };
+  const id = 'a "quoted" id}\nwith a newline';
+  const first = flush(id);
+  const local = readScopedServerEvidence(scope, first);
+  assert.deepEqual(local, readScopedServerEvidence(scope, first.path));
+  assert.equal(local[1].id, id);
+  assert.equal(local[1], first.records.values().next().value);
+
+  const other = { ...scope, workerId: 'peer' };
+  const peer = [{ type: 'values', scope: other }, { type: 'hit', id: 'peer' }];
+  writeFileSync(first.path, peer.map(r => JSON.stringify(r)).join('\n') + '\n', { flag: 'a' });
+  const shared = readScopedServerEvidence(scope, first);
+  assert.deepEqual(shared, [...local, peer[0], { ...peer[1], scope: other }]);
+  assert.equal(flush('later'), first.path);
+  assert.deepEqual(readScopedServerEvidence(scope, first.path).map(r => r.id),
+    [undefined, id, undefined, 'peer', 'later']);
+});
+
+test('ordinary Node events keep their arguments without loading the HTTP stacks', () => {
+  const runtime = new URL('../../runtime/javascript/runtime.mjs', import.meta.url);
+  const source = `
+    import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
+    const load = process.getBuiltinModule;
+    const requested = new Set();
+    process.getBuiltinModule = name => {
+      requested.add(name);
+      return load(name);
+    };
+    await import(${JSON.stringify(runtime.href)});
+    const target = new EventEmitter();
+    const key = Symbol('data');
+    target.once(key, function (...args) {
+      assert.equal(this, target);
+      assert.deepEqual(args, [1, undefined, 'three']);
+    });
+    assert.equal(target.emit(key, 1, undefined, 'three'), true);
+    assert.equal(target.emit(key), false);
+    assert.ok(!requested.has('node:http'));
+    assert.ok(!requested.has('node:https'));
+    const server = load('node:https').createServer();
+    assert.equal(server.emit('upgrade', { headers: {} }, new EventEmitter()), false);
+    assert.ok(requested.has('node:https'));
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});

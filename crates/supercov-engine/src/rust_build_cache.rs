@@ -217,7 +217,7 @@ fn fingerprint_artifacts(
 }
 
 fn artifacts_match(target_directory: &Path, expected: &[RustArtifactFingerprint]) -> bool {
-    if expected.is_empty() || expected.windows(2).any(|pair| pair[0].path >= pair[1].path) {
+    if expected.windows(2).any(|pair| pair[0].path >= pair[1].path) {
         return false;
     }
     crate::threads::parallel_map_up_to(expected, 4, |expected| {
@@ -291,6 +291,7 @@ pub fn read_rust_build_cache(
     workspace: &Path,
     target_directory: &Path,
     key: &str,
+    run: Option<&[String]>,
 ) -> Option<RustBuildCacheMetadata> {
     if !regular_directory(workspace) || !regular_directory(target_directory) {
         return None;
@@ -310,8 +311,22 @@ pub fn read_rust_build_cache(
             .any(|pair| pair[0] >= pair[1])
         || digest_inputs(workspace, &metadata.source_files, &metadata.probes).as_deref()
             != Some(metadata.instrumented_source_sha256.as_str())
-        || !artifacts_match(target_directory, &metadata.artifacts)
     {
+        return None;
+    }
+    // Only a doctest-only run can reuse the verified sources and recorder
+    // without a test binary. Cargo still builds and runs every example.
+    // Parse the selection so a harness filter called "--doc" cannot qualify.
+    // A build-only request has no run and must reach the --no-run checks.
+    if metadata.artifacts.is_empty() {
+        let selection =
+            crate::rust_test_runner::cargo_invocation(workspace, run?).and_then(|invocation| {
+                crate::rust_test_runner::rust_cargo_execution_selection(&invocation)
+            });
+        if !selection.is_ok_and(|selection| !selection.run_libtests) {
+            return None;
+        }
+    } else if !artifacts_match(target_directory, &metadata.artifacts) {
         return None;
     }
     Some(metadata)
@@ -494,7 +509,6 @@ mod tests {
             fingerprint_artifacts(&target, std::slice::from_ref(&target)),
             Err("unsafe cached Rust artifact: ".into())
         );
-        assert!(!artifacts_match(&target, &[]));
         let reversed = fingerprints.iter().rev().cloned().collect::<Vec<_>>();
         assert!(!artifacts_match(&target, &reversed));
         let mut wrong = fingerprints.clone();
@@ -563,21 +577,23 @@ mod tests {
             &[target.join("debug/test-bin")],
         )
         .unwrap();
+        let command = ["cargo".into(), "test".into(), "--".into(), "--doc".into()];
+        let run = Some(command.as_slice());
         assert_eq!(written.source_files, ["src/lib.rs", "tests/test.rs"]);
         assert_eq!(
-            read_rust_build_cache(&workspace, &target, "key"),
+            read_rust_build_cache(&workspace, &target, "key", run),
             Some(written.clone())
         );
-        assert!(read_rust_build_cache(&workspace, &target, "other").is_none());
+        assert!(read_rust_build_cache(&workspace, &target, "other", run).is_none());
         fs::write(workspace.join("src/lib.rs"), "fn changed() {}\n").unwrap();
-        assert!(read_rust_build_cache(&workspace, &target, "key").is_none());
+        assert!(read_rust_build_cache(&workspace, &target, "key", run).is_none());
         fs::write(workspace.join("src/lib.rs"), "fn work() {}\n").unwrap();
-        assert!(read_rust_build_cache(&workspace, &target, "key").is_some());
+        assert!(read_rust_build_cache(&workspace, &target, "key", run).is_some());
         // A record that cannot be read is no cache, and one whose artifacts
         // cannot be fingerprinted is not written.
         assert!(
             crate::fault::during("fs.read", || read_rust_build_cache(
-                &workspace, &target, "key"
+                &workspace, &target, "key", run
             ))
             .is_none()
         );
@@ -606,11 +622,12 @@ mod tests {
                 serde_json::to_vec(&metadata).unwrap(),
             )
             .unwrap();
-            read_rust_build_cache(&workspace, &target, "key")
+            read_rust_build_cache(&workspace, &target, "key", run)
         };
         assert!(tampered(&|metadata| metadata.schema_version += 1).is_none());
         assert!(tampered(&|metadata| metadata.source_files.clear()).is_none());
         assert!(tampered(&|metadata| metadata.manifest.points.clear()).is_none());
+        assert!(tampered(&|metadata| metadata.artifacts.clear()).is_none());
         assert!(tampered(&|metadata| metadata.source_files.reverse()).is_none());
         assert!(tampered(&|_| {}).is_some());
         // Nor is one whose built artifact has changed since.
@@ -620,7 +637,7 @@ mod tests {
         // A record that is no JSON is no cache, and a source that cannot be
         // read is not cached at all.
         fs::write(workspace.join(CACHE_FILE), "{").unwrap();
-        assert!(read_rust_build_cache(&workspace, &target, "key").is_none());
+        assert!(read_rust_build_cache(&workspace, &target, "key", run).is_none());
         assert_eq!(
             write_rust_build_cache(
                 &root,
@@ -635,9 +652,9 @@ mod tests {
             Err("could not authenticate instrumented Rust sources".into())
         );
         fs::write(target.join("debug/test-bin"), b"tamper").unwrap();
-        assert!(read_rust_build_cache(&workspace, &target, "key").is_none());
+        assert!(read_rust_build_cache(&workspace, &target, "key", run).is_none());
         fs::remove_dir_all(target).unwrap();
-        assert!(read_rust_build_cache(&workspace, &root.join("missing"), "key").is_none());
+        assert!(read_rust_build_cache(&workspace, &root.join("missing"), "key", run).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }
