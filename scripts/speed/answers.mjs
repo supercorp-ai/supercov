@@ -12,6 +12,7 @@
 // are replaced by stable names, and lists are sorted after that. A change meant
 // not to change what Supercov measures leaves two runs' files equal byte for
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
+import { allMutants } from './mutant-pages.mjs';
 import { eventsOfColumns } from '../../runtime/javascript/snapshots.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -114,7 +115,7 @@ function scrub(value, key) {
 const answers = {};
 // The mutants first: asking for them stores their summary, which the run's
 // summary then shows.
-answers.mutants = query(['mutants', '--limit', '0']);
+answers.mutants = allMutants(query);
 const summary = query([]);
 answers.summary = summary;
 for (const view of ['files', 'gaps', 'kinds', 'runners', 'scope']) answers[view] = query([view, '--limit', '0']);

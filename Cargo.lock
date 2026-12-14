@@ -2683,6 +2683,7 @@ dependencies = [
  "ruff_python_parser",
  "ruff_text_size",
  "rustc-hash 2.1.3",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
