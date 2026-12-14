@@ -1,1 +1,0 @@
-- Parallel Rust integration tests can share temporary build locks again when Supercov runs Wrangler. This prevents a second test from rebuilding a watched Worker and interrupting requests.
