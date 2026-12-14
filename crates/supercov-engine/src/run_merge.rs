@@ -245,6 +245,9 @@ fn rewritten_records(
             rewritten.left_out = true;
             continue;
         }
+        if !rewritten.records.is_empty() {
+            rewritten.text.push(b'\n');
+        }
         let start = rewritten.text.len();
         match record {
             Ok(entries) => {
@@ -268,6 +271,9 @@ fn rewritten_records(
             })
         });
         rewritten.records.push((test, start..rewritten.text.len()));
+    }
+    if rewritten.ended && !rewritten.records.is_empty() {
+        rewritten.text.push(b'\n');
     }
     Ok(rewritten)
 }
@@ -327,11 +333,17 @@ impl ShardRecords {
 }
 
 impl PackedRecords {
-    fn contents(mut self) -> Vec<u8> {
+    fn payload(mut self) -> crate::evidence_archive::PackedEntry {
+        if !self.layout.left_out {
+            return self.bytes;
+        }
         self.layout.text = self.bytes.unpack();
-        self.layout
-            .contents()
-            .expect("only entries with retained records are written")
+        crate::evidence_archive::PackedEntry::new(
+            &self
+                .layout
+                .contents()
+                .expect("only entries with retained records are written"),
+        )
     }
 }
 
@@ -1443,9 +1455,11 @@ pub fn merge_runs(
                 };
                 let layout = &mut records.layout;
                 if !layout.records.is_empty() {
+                    let original = layout.records.len();
                     layout
                         .records
                         .retain(|(id, _)| keep(id.map(|i| layout.tests[i].as_str())));
+                    layout.left_out = layout.records.len() != original;
                     if layout.records.is_empty() {
                         continue;
                     }
@@ -1476,10 +1490,7 @@ pub fn merge_runs(
             entries,
             &archive_path,
             None,
-            |entry| match packed.remove(&entry.path) {
-                Some(records) => std::borrow::Cow::Owned(records.contents()),
-                None => std::borrow::Cow::Borrowed(&entry.contents),
-            },
+            |entry| packed.remove(&entry.path).map(PackedRecords::payload),
         )
         .map_err(|error| format!("Could not write merged evidence: {error}"))?;
         let metadata = RunMetadata {
@@ -3537,7 +3548,9 @@ mod tests {
     /// full read of the merged archive would give it.
     #[test]
     fn independent_jobs_keep_their_attempts_and_the_full_mutation_plan() {
-        independent_jobs(2, 8, 8);
+        // Each inline entry crosses the splice threshold. The compact
+        // journals beside it still share a compression batch.
+        independent_jobs(2, 8, 8192);
     }
 
     // The Linux check runs this copy in its own memory cgroup. The test
@@ -3624,10 +3637,15 @@ mod tests {
         assert_eq!(attempts, expected_attempts);
         assert_eq!(full.raw_results.len(), attempts_per_job * jobs.len());
         for raw in &full.raw_results {
-            assert_eq!(
-                raw.server.iter().filter(|r| r.record_type == "hit").count(),
-                hits
-            );
+            let times = raw
+                .server
+                .iter()
+                .filter(|r| r.record_type == "hit")
+                .map(|r| {
+                    assert_eq!(r.context.scope.as_deref(), raw.scope.as_ref());
+                    r.context.timestamp_ms.unwrap()
+                });
+            assert!(times.eq(0..hits as i64));
         }
         let expected =
             crate::strong_plan::plan(&full.raw_results, merged_mutants_file(&root).1).unwrap();

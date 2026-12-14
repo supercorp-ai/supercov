@@ -293,7 +293,7 @@ fn require_exact_identities(
     }
     let mut known: Option<&str> = None;
     for record in &raw.server {
-        if let Some(phase) = &record.phase_id {
+        if let Some(phase) = &record.context.phase_id {
             if known == Some(phase.as_str()) {
                 continue;
             }

@@ -1787,10 +1787,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: None,
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: None,
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         let raw = |runtime: RuntimeSnapshot, browser: Vec<RuntimeSnapshot>, server| {
             let mut raw: RawTestResult = serde_json::from_value(serde_json::json!({
@@ -3134,10 +3137,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: None,
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: None,
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         let served = |values: bool, outcomes: &[&str]| {
             let mut raw: RawTestResult = serde_json::from_value(serde_json::json!({

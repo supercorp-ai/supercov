@@ -573,9 +573,9 @@ fn server_runs(raw: &RawTestResult) -> ServerRuns<'_> {
     {
         if let Some(id) = &record.id {
             let ran = runs.entry(id.as_str()).or_default();
-            ran.0 |= record.request.is_none();
-            ran.1 |= record.request.is_some();
-            ran.2 |= record.request == Some(crate::coverage_report::REQUEST_DURING_TESTS);
+            ran.0 |= record.context.request.is_none();
+            ran.1 |= record.context.request.is_some();
+            ran.2 |= record.context.request == Some(crate::coverage_report::REQUEST_DURING_TESTS);
         }
     }
     runs
@@ -598,8 +598,8 @@ fn request_times(raw: &RawTestResult) -> RequestTimes<'_> {
         .filter(|record| record.record_type == "hit")
     {
         if let Some(id) = &record.id {
-            let at = (record.request == Some(crate::coverage_report::REQUEST_DURING_TESTS))
-                .then_some(record.timestamp_ms)
+            let at = (record.context.request == Some(crate::coverage_report::REQUEST_DURING_TESTS))
+                .then_some(record.context.timestamp_ms)
                 .flatten();
             let seen = times.entry(id.as_str()).or_insert_with(|| Some(Vec::new()));
             match (seen.as_mut(), at) {
@@ -1486,10 +1486,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: None,
-            phase_id: None,
-            scope: None,
-            request,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: None,
+                phase_id: None,
+                scope: None,
+                request,
+            }
+            .into(),
         }
     }
 
@@ -1550,9 +1553,10 @@ mod tests {
             raw.span = Some(span);
             raw
         };
-        let at = |id: &str, request: Option<u64>, ms: Option<i64>| ServerRecord {
-            timestamp_ms: ms,
-            ..server_hit(id, request)
+        let at = |id: &str, request: Option<u64>, ms: Option<i64>| {
+            let mut hit = server_hit(id, request);
+            std::sync::Arc::make_mut(&mut hit.context).timestamp_ms = ms;
+            hit
         };
         let mut background = record("bg", "background", None, &["runner"]);
         let during = Some(crate::coverage_report::REQUEST_DURING_TESTS);

@@ -621,6 +621,17 @@ pub struct ServerProbe {
 pub struct ServerRecord {
     #[serde(flatten)]
     pub probe: std::sync::Arc<ServerProbe>,
+    #[serde(flatten)]
+    pub context: std::sync::Arc<ServerContext>,
+}
+
+/// A burst of server hits can name the same request, phase, scope and
+/// millisecond thousands of times. Share only identical contexts and
+/// retain a record per occurrence in its original position.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ServerContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -690,10 +701,13 @@ impl TryFrom<ServerRecordWire> for ServerRecord {
                 outcome: record.outcome,
             }
             .into(),
-            timestamp_ms: record.timestamp_ms,
-            phase_id: record.phase_id,
-            scope: record.scope.map(Into::into),
-            request: record.request,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: record.timestamp_ms,
+                phase_id: record.phase_id,
+                scope: record.scope.map(Into::into),
+                request: record.request,
+            }
+            .into(),
         })
     }
 }
@@ -829,13 +843,18 @@ fn server_records<'de, D: serde::Deserializer<'de>>(
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
             let mut records = Vec::new();
-            let mut previous = None;
+            let mut previous = None::<std::sync::Arc<ServerContext>>;
             while let Some(mut record) = seq.next_element::<ServerRecord>()? {
-                if record.scope == previous {
-                    record.scope.clone_from(&previous);
-                } else {
-                    previous.clone_from(&record.scope);
+                if let Some(last) = &previous {
+                    if record.context == *last {
+                        record.context = last.clone();
+                    } else if record.context.scope == last.scope {
+                        std::sync::Arc::make_mut(&mut record.context)
+                            .scope
+                            .clone_from(&last.scope);
+                    }
                 }
+                previous = Some(record.context.clone());
                 records.push(record);
             }
             records.shrink_to_fit();
@@ -1038,15 +1057,19 @@ fn credit_by_time(
             .into_iter()
             .filter(|record| record.record_type != "served")
         {
-            let owner = record.request.and(record.timestamp_ms).and_then(|at| {
-                let mut running = candidates
-                    .iter()
-                    .filter(|(_, start, end, _)| *start <= at && at <= *end);
-                let only = running.next()?;
-                running.next().is_none().then_some(only.0)
-            });
+            let owner = record
+                .context
+                .request
+                .and(record.context.timestamp_ms)
+                .and_then(|at| {
+                    let mut running = candidates
+                        .iter()
+                        .filter(|(_, start, end, _)| *start <= at && at <= *end);
+                    let only = running.next()?;
+                    running.next().is_none().then_some(only.0)
+                });
             owners.extend(owner);
-            let during = owner.is_none() && record.timestamp_ms.is_some_and(during_tests);
+            let during = owner.is_none() && record.context.timestamp_ms.is_some_and(during_tests);
             work.push((owner, record, during));
         }
         if let Some(values) = values {
@@ -1076,13 +1099,14 @@ fn credit_by_time(
                 // request a test may have sent without its name, only by
                 // starting the server with it.
                 let mut record = record;
-                record.request = record.request.map(|_| {
-                    if during {
-                        REQUEST_DURING_TESTS
-                    } else {
-                        REQUEST_OUTSIDE_TESTS
-                    }
-                });
+                std::sync::Arc::make_mut(&mut record.context).request =
+                    record.context.request.map(|_| {
+                        if during {
+                            REQUEST_DURING_TESTS
+                        } else {
+                            REQUEST_OUTSIDE_TESTS
+                        }
+                    });
                 if kept.insert(serde_json::to_vec(&record).unwrap_or_default()) {
                     unattributed.push(record);
                 }
@@ -3153,20 +3177,22 @@ fn create_coverage_view_with_model(
                 } else {
                     return Err(ReportError::InvalidServerRecord(record.record_type.clone()));
                 };
-            let Some(timestamp_ms) = record.timestamp_ms else {
+            let Some(timestamp_ms) = record.context.timestamp_ms else {
                 continue;
             };
             // node:test writes its own probes as server records. An absent
             // phase there means no assertion was active, even if the next
             // one starts in this millisecond. Keep time correlation for
             // background requests that carried no test context.
-            let fallback = if raw.provenance.runner == "node:test" && record.scope.is_some() {
+            let fallback = if raw.provenance.runner == "node:test" && record.context.scope.is_some()
+            {
                 &[][..]
             } else {
                 ordered_phases.as_slice()
             };
-            let explicit = record.phase_id.is_some();
+            let explicit = record.context.phase_id.is_some();
             let Some(phase_id) = record
+                .context
                 .phase_id
                 .as_deref()
                 .or_else(|| phase_at(fallback, timestamp_ms))
@@ -4419,9 +4445,9 @@ fn record_hash(record: &ServerRecord) -> u64 {
     record.record_type.hash(&mut hasher);
     record.vector.hash(&mut hasher);
     record.id.hash(&mut hasher);
-    record.timestamp_ms.hash(&mut hasher);
-    record.phase_id.hash(&mut hasher);
-    record.request.hash(&mut hasher);
+    record.context.timestamp_ms.hash(&mut hasher);
+    record.context.phase_id.hash(&mut hasher);
+    record.context.request.hash(&mut hasher);
     record.outcome.hash(&mut hasher);
     hasher.finish()
 }
@@ -4445,9 +4471,11 @@ fn parse_scoped_server_records(
             }
             match serde_json::from_slice::<ServerRecord>(line) {
                 Ok(mut record) => {
-                    match &record.scope {
+                    match &record.context.scope {
                         Some(scope) => current = Some(scope.clone()),
-                        None => record.scope.clone_from(&current),
+                        None => std::sync::Arc::make_mut(&mut record.context)
+                            .scope
+                            .clone_from(&current),
                     }
                     file.records.push(record);
                 }
@@ -4958,7 +4986,7 @@ fn archive_request_from<D>(
         scoped_corrupt_records += batch.corrupt_records;
         scoped_corrupt_files += batch.corrupt_files;
         for mut record in batch.records {
-            let Some(scope) = record.scope.as_deref() else {
+            let Some(scope) = record.context.scope.as_deref() else {
                 continue;
             };
             let index = match &last {
@@ -5402,6 +5430,24 @@ impl<'a> ProbePlaces<'a> {
     }
 }
 
+/// Rename or detach a phase once per burst. A context shared with a
+/// different execution must keep its original phase there.
+fn update_server_phases(records: &mut [ServerRecord], mut change: impl FnMut(&mut Option<String>)) {
+    for group in records.chunk_by_mut(|a, b| std::sync::Arc::ptr_eq(&a.context, &b.context)) {
+        let mut phase = group[0].context.phase_id.clone();
+        change(&mut phase);
+        if phase != group[0].context.phase_id {
+            let context = std::sync::Arc::new(ServerContext {
+                phase_id: phase,
+                ..(*group[0].context).clone()
+            });
+            group
+                .iter_mut()
+                .for_each(|record| record.context = context.clone());
+        }
+    }
+}
+
 /// Give a test that ran again under the same identity phases of its own.
 ///
 /// A runner's attempt counter lives in its process, so a command that runs the
@@ -5448,9 +5494,7 @@ fn separate_repeated_executions(raw_results: &mut [RawTestResult]) {
                 rename(&mut event.phase_id);
             }
         }
-        for record in &mut raw.server {
-            rename(&mut record.phase_id);
-        }
+        update_server_phases(&mut raw.server, rename);
         declared.extend(renamed.into_values());
     }
 }
@@ -5525,9 +5569,7 @@ fn release_record_leaked_phases(raw: &mut RawTestResult, declared: &BTreeSet<Str
             leaked(&mut event.phase_id);
         }
     }
-    for record in &mut raw.server {
-        leaked(&mut record.phase_id);
-    }
+    update_server_phases(&mut raw.server, leaked);
 }
 
 /// The analysis of a frontend run, from its request as an archive holds it:
@@ -6053,10 +6095,13 @@ mod tests {
                 outcome: outcome.map(str::to_owned),
             }
             .into(),
-            timestamp_ms: Some(1),
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(1),
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         let mut result = raw("a", 0, "passed", &[]);
         result.server = vec![
@@ -6162,10 +6207,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: Some(1),
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(1),
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         result.server = vec![
             record("hit", "~pk.0"),
@@ -6271,10 +6319,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: Some(1),
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(1),
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         }];
         let mut results = vec![result];
         resolve_probe_places(&mut results, &tables);
@@ -6330,10 +6381,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: Some(3),
-            phase_id: Some("p".into()),
-            scope: None,
-            request: Some(4),
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(3),
+                phase_id: Some("p".into()),
+                scope: None,
+                request: Some(4),
+            }
+            .into(),
         }];
         let mut results = vec![result];
         resolve_probe_places(&mut results, &tables);
@@ -6354,8 +6408,8 @@ mod tests {
                 .iter()
                 .map(|record| (
                     record.id.as_deref().unwrap(),
-                    record.timestamp_ms,
-                    record.request
+                    record.context.timestamp_ms,
+                    record.context.request
                 ))
                 .collect::<Vec<_>>(),
             [
@@ -6427,14 +6481,17 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: Some(timestamp),
-            phase_id: None,
-            scope: None,
-            request: Some(timestamp as u64),
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(timestamp),
+                phase_id: None,
+                scope: None,
+                request: Some(timestamp as u64),
+            }
+            .into(),
         };
         // Module loading in a test process: no request, never credited.
         let mut loading = at(170);
-        loading.request = None;
+        std::sync::Arc::make_mut(&mut loading.context).request = None;
         let mut first = raw("checkout", 0, "passed", &[]);
         first.phases = vec![phase(100, 150), phase(160, 200)];
         let mut second = raw("refund", 0, "passed", &[]);
@@ -6470,7 +6527,7 @@ mod tests {
         // came: while two ran at once, one of them may have sent it.
         assert_eq!(
             left.iter()
-                .map(|record| (record.timestamp_ms.unwrap(), record.request))
+                .map(|record| (record.context.timestamp_ms.unwrap(), record.context.request))
                 .collect::<Vec<_>>(),
             [
                 (50, Some(REQUEST_OUTSIDE_TESTS)),
@@ -6482,7 +6539,7 @@ mod tests {
         );
         let left = left
             .iter()
-            .filter_map(|record| record.timestamp_ms)
+            .filter_map(|record| record.context.timestamp_ms)
             .collect::<Vec<_>>();
         assert_eq!(left, [50, 170, 360, 500, 650]);
         // Still complete: the credit adds to the test's reach, never hides it.
@@ -6531,10 +6588,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: Some(at),
-            phase_id: None,
-            scope: None,
-            request,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(at),
+                phase_id: None,
+                scope: None,
+                request,
+            }
+            .into(),
         };
         // Two workers' tests overlap from 150 to 200; each has its own server.
         // A third test, from 400 to 500, sends only what names no test.
@@ -6563,7 +6623,7 @@ mod tests {
         assert!(results[1].server.is_empty());
         assert_eq!(
             left.iter()
-                .map(|r| (r.id.clone().unwrap(), r.request))
+                .map(|r| (r.id.clone().unwrap(), r.context.request))
                 .collect::<Vec<_>>(),
             [
                 ("late".to_owned(), Some(REQUEST_OUTSIDE_TESTS)),
@@ -6871,10 +6931,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: None,
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: None,
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         let read = |record: ServerRecord| {
             let mut attempt = raw("test", 0, "passed", &[]);
@@ -7373,10 +7436,13 @@ mod tests {
                         outcome: None,
                     }
                     .into(),
-                    timestamp_ms: None,
-                    phase_id: None,
-                    scope: None,
-                    request: None,
+                    context: crate::coverage_report::ServerContext {
+                        timestamp_ms: None,
+                        phase_id: None,
+                        scope: None,
+                        request: None,
+                    }
+                    .into(),
                 })
             },
         ] {
@@ -8310,7 +8376,7 @@ mod tests {
         // A server record of each execution follows its phase's new name.
         for raw in &results {
             assert_eq!(
-                raw.server[0].phase_id, raw.runtime[0].events[0].phase_id,
+                raw.server[0].context.phase_id, raw.runtime[0].events[0].phase_id,
                 "{raw:?}"
             );
         }
@@ -8611,10 +8677,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: None,
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: None,
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         }];
         assert!(matches!(
             create_coverage_view(&manifest, &[test], "time"),
@@ -8710,13 +8779,24 @@ mod tests {
                 "version":1,"runId":"run","workerId":"w","testId":"t","testKey":"t","retry":0,"attemptId":attempt
             }})
         };
-        let records =
-            serde_json::json!([scoped("a"), scoped("a"), scoped("b"), {"type":"hit","id":"s"}]);
+        let mut later = scoped("b");
+        later["timestampMs"] = 4.into();
+        let mut request = later.clone();
+        request["request"] = 7.into();
+        let mut phased = request.clone();
+        phased["phaseId"] = "assertion".into();
+        let records = serde_json::json!([scoped("a"), scoped("a"), scoped("b"),
+            later, request, phased, {"type":"hit","id":"s"}]);
         result["server"] = records.clone();
         let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
-        let scope = |i: usize| read.server[i].scope.as_ref().unwrap();
+        let scope = |i: usize| read.server[i].context.scope.as_ref().unwrap();
         assert!(std::sync::Arc::ptr_eq(scope(0), scope(1)));
         assert_ne!(scope(1), scope(2));
+        assert!(std::sync::Arc::ptr_eq(
+            &read.server[0].context,
+            &read.server[1].context
+        ));
+        assert!(std::sync::Arc::ptr_eq(scope(2), scope(5)));
         assert_eq!(serde_json::to_value(read.server).unwrap(), records);
         result["server"] = serde_json::json!([scoped("a"),{"id":"missing-kind"}]);
         let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
@@ -8778,10 +8858,13 @@ mod tests {
                 outcome: (kind == "comparison").then(|| "lt".into()),
             }
             .into(),
-            timestamp_ms: at,
-            phase_id: None,
-            scope: None,
-            request: at.map(|at| at as u64),
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: at,
+                phase_id: None,
+                scope: None,
+                request: at.map(|at| at as u64),
+            }
+            .into(),
         };
         let mut first = raw("first", 0, "passed", &[]);
         first.phases = vec![CoveragePhase {
@@ -8843,10 +8926,13 @@ mod tests {
                 outcome: outcome.map(str::to_owned),
             }
             .into(),
-            timestamp_ms: Some(1),
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(1),
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         let mut valued = raw("valued", 0, "passed", &[]);
         valued.server = vec![
@@ -9085,7 +9171,10 @@ mod tests {
         assert_eq!(picked[1].server.len(), 1);
         let record = &picked[1].server[0];
         assert_eq!(record.id.as_deref(), Some("picked"));
-        assert_eq!((record.request, record.timestamp_ms), (Some(3), Some(7)));
+        assert_eq!(
+            (record.context.request, record.context.timestamp_ms),
+            (Some(3), Some(7))
+        );
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
