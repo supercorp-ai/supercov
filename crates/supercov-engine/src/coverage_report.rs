@@ -4465,11 +4465,11 @@ fn parse_scoped_server_records(
         corrupt_records: 0,
         corrupt_files: 0,
     };
-    for file in files {
+    files.into_iter().for_each(|file| {
         parsed.records.extend(file.records);
         parsed.corrupt_records += file.corrupt_records;
         parsed.corrupt_files += file.corrupt_files;
-    }
+    });
     parsed
 }
 
@@ -8718,6 +8718,9 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(scope(0), scope(1)));
         assert_ne!(scope(1), scope(2));
         assert_eq!(serde_json::to_value(read.server).unwrap(), records);
+        result["server"] = serde_json::json!([scoped("a"),{"id":"missing-kind"}]);
+        let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
+        assert!(error.to_string().contains("missing field `type`"));
         result["server"] = serde_json::json!({});
         let error = serde_json::from_value::<RawTestResult>(result).unwrap_err();
         assert!(error.to_string().contains("an array of server records"));

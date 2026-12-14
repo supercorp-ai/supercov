@@ -1181,15 +1181,10 @@ pub fn merge_runs(
             .join()
             .unwrap_or_else(crate::threads::rethrow)
     });
-    let mut archives = Vec::new();
-    let mut names = Vec::new();
-    let mut shards = Vec::new();
-    for input in read {
-        let input = input?;
-        archives.push(input.metadata);
-        names.push(input.names);
-        shards.push(input.records);
-    }
+    let (archives, names, mut shards): (Vec<_>, Vec<_>, Vec<_>) = read
+        .into_iter()
+        .map(|input| input.map(|run| (run.metadata, run.names, run.records)))
+        .collect::<Result<_, _>>()?;
     let grown = judged_against_latest(
         root,
         &inputs,
@@ -1425,7 +1420,7 @@ pub fn merge_runs(
         let alike = copies_held_alike(&mut shards, grown.as_ref());
         let copies_left_out = alike.iter().map(HeldAlike::len).sum::<usize>();
         let mut packed = BTreeMap::new();
-        for (shard, run) in shards.into_iter().enumerate() {
+        shards.into_iter().enumerate().for_each(|(shard, run)| {
             let superseded = grown.as_ref().and_then(|g| g.superseded.get(&shard));
             let alike = &alike[shard];
             for (path, mut records) in run.entries {
@@ -1461,7 +1456,7 @@ pub fn merge_runs(
                     contents: Vec::new(),
                 });
             }
-        }
+        });
         // What each run answers with, all the merged run keeps of it as it
         // is (`keep_part`): taken now, so no run's archive is read again.
         let answered = inputs
@@ -2302,6 +2297,53 @@ mod tests {
             Err(error) if error.starts_with("Each merged run must be unique: run-a is named more than once.")
                 && error.contains("`supercov mutants --shard k/n -- <command>` measures one")
         ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The empty journal of a worker that wrote no records must stay
+    /// empty. A record without a scope cannot inherit one from a different
+    /// worker, even where that worker's file is in the previous batch.
+    #[test]
+    fn empty_journals_stay_empty_and_an_orphan_record_credits_no_test() {
+        let root = temporary();
+        for id in ["a", "b"] {
+            create_analyzable_test_run(&root, id);
+            rewrite_entry(&root, id, "server/empty.jsonl", Some(Vec::new()));
+        }
+        let directory = root.join(".supercov/runs/a");
+        let mut entries = read_archive(&directory.join("evidence.raw.gz")).unwrap();
+        for index in 0..32 {
+            entries.push(EvidenceArchiveEntry {
+                path: format!("server/empty-{index}.jsonl"),
+                contents: Vec::new(),
+            });
+        }
+        entries.push(EvidenceArchiveEntry {
+            path: "server/unscoped.jsonl".into(),
+            contents: b"{\"type\":\"hit\",\"id\":\"orphan\"}\n".to_vec(),
+        });
+        replace_archive(&root, "a", entries);
+        merge_noted(&root, &["a", "b"]);
+        let archive_path = root.join(".supercov/runs/merged/evidence.raw.gz");
+        let entries = read_archive(&archive_path).unwrap();
+        let empty = entries
+            .iter()
+            .filter(|entry| entry.path.starts_with("server/") && entry.contents.is_empty())
+            .count();
+        assert_eq!(empty, 34);
+        let (_, read, transport, _, _) = crate::coverage_report::archive_request(
+            &crate::coverage_report::ArchiveReportRequest {
+                archive_path,
+                run_id: "merged".into(),
+                generated_at: "time".into(),
+                integrity: None,
+                test_exit_code: crate::coverage_report::ExitCodeInput::Missing,
+                test_filter: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(transport.scoped_server_records, 1);
+        assert!(read.raw_results.iter().all(|raw| raw.server.is_empty()));
         fs::remove_dir_all(root).unwrap();
     }
 

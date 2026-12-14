@@ -877,7 +877,7 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
             }
             own
         });
-        for (raw, own) in chunk.iter().zip(observed) {
+        chunk.iter().zip(observed).for_each(|(raw, own)| {
             let at = seen.len();
             if role_of(raw) == "test" && !exact(raw) {
                 unbounded.push(at);
@@ -900,7 +900,7 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
                 work,
                 requests: (!matches!(role_of(raw), "test" | "setup")).then(|| request_times(raw)),
             });
-        }
+        });
     }
 
     // Each mutant is planned on its own, from what is read above, on every
