@@ -1420,9 +1420,9 @@ pub(crate) fn observations(raw_results: &[RawTestResult]) -> Observations {
         for record in &raw.server {
             match (record.record_type.as_str(), &record.id, &record.vector) {
                 ("hit", Some(id), _) => {
-                    observations.hits.insert(id.clone());
+                    observations.hits.insert(id.to_string());
                     if !valued {
-                        observations.server_hits.insert(id.clone());
+                        observations.server_hits.insert(id.to_string());
                     }
                 }
                 ("decision", Some(id), Some(each)) => vector(id, each),
