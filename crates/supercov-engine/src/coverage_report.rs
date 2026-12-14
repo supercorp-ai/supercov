@@ -2532,7 +2532,7 @@ fn phase_at<'a>(ordered_phases: &[&'a CoveragePhase], timestamp_ms: i64) -> Opti
         && ordered_phases[started - 2].started_at_ms < timestamp_ms;
     Some(
         if handed_over {
-            &ordered_phases[started - 2]
+            ordered_phases[started - 2]
         } else {
             last
         }
@@ -4065,6 +4065,39 @@ fn dimension_coverage(
             }
         })
         .collect()
+}
+
+/// After validation and weak mutation analysis, the index needs no
+/// comparison or logical values. For Node, scoped probes without a phase
+/// can only add to a test's set of hits and vectors (never a phase count).
+/// Keep the first occurrence of each within one test and retry. Both the
+/// passed and failed views include or exclude this whole group. Leave the
+/// records themselves in order, even when jobs interleave.
+pub(crate) fn prepare_for_index(results: &mut [RawTestResult]) {
+    let mut attempts = FastMap::<(String, Option<usize>), Vec<&mut Vec<ServerRecord>>>::default();
+    for raw in results {
+        for snapshot in raw.runtime.iter_mut().chain(&mut raw.browser) {
+            snapshot.logicals = Vec::new();
+            snapshot.comparisons = Vec::new();
+        }
+        if raw.provenance.runner == "node:test" && !raw.server.is_empty() {
+            attempts
+                .entry((raw_test_id(raw).to_owned(), raw.retry))
+                .or_default()
+                .push(&mut raw.server);
+        }
+    }
+    for records in attempts.into_values().filter(|group| group.len() > 1) {
+        let mut seen = crate::interned::FastSet::default();
+        for server in records {
+            server.retain(|record| {
+                record.context.phase_id.is_some()
+                    || record.context.scope.is_none()
+                    || seen.insert(std::sync::Arc::as_ptr(&record.probe))
+            });
+            server.shrink_to_fit();
+        }
+    }
 }
 
 pub(crate) struct IndexView<'r> {
@@ -8417,6 +8450,21 @@ mod tests {
         assert_eq!(phase.explicit_server_events, 1);
         assert_eq!(phase.inferred_server_events, 1);
         assert_eq!(phase.server_events, 2);
+        let mut repeated = request.clone();
+        let original = &mut repeated.raw_results[0];
+        original.retry = Some(0);
+        let mut again = original.clone();
+        again.phases.clear();
+        let mut retry = again.clone();
+        retry.retry = Some(1);
+        repeated.raw_results.extend([retry, again]);
+        let before = analyze_coverage_results(&repeated).unwrap();
+        prepare_for_index(&mut repeated.raw_results);
+        assert_eq!(repeated.raw_results[1].server.len(), 3);
+        assert_eq!(repeated.raw_results[2].server.len(), 2);
+        let after = analyze_coverage_results(&repeated).unwrap();
+        assert_eq!(before.view, after.view);
+        assert_eq!(before.filters, after.filters);
     }
 
     /// A server record naming a phase its test does not have counts for no
