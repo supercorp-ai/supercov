@@ -4,12 +4,12 @@
 import { allMutants } from './mutant-pages.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 const [shape, probes, binaries] = process.argv.slice(2);
-assert.ok(['dense', 'spread', 'skew'].includes(shape));
+assert.ok(['dense', 'spread', 'skew', 'dependency'].includes(shape));
 assert.ok(['coverage', 'mutations'].includes(probes));
 const root = mkdtempSync(join(tmpdir(), 'rust-workspace-'));
 const tests = 48;
@@ -33,6 +33,12 @@ function fixture(dir) {
   for (const name of ['rules', 'suite']) {
     write(name + '/Cargo.toml', '[package]\nname = "' + name + '"\nversion = "0.1.0"\nedition = "2021"\n' +
       (name === 'suite' ? '[dev-dependencies]\nrules = {path = "../rules"}\n' : ''));
+  }
+  if (shape === 'dependency') {
+    // Change the probe layout after a warm build. Only the workspace
+    // should recompile. The library it uses has no Supercov probes.
+    appendFileSync(join(dir, 'rules/Cargo.toml'), '[dependencies]\nregex = "=1.13.1"\n');
+    run(dir, 'cargo', ['fetch']);
   }
   const modules = [];
   const cases = [];
@@ -59,6 +65,10 @@ function fixture(dir) {
     if (shape === 'spread') write('suite/tests/groups/g' + i + '.rs', code);
     cases.push(shape !== 'spread' ? code : 'mod g' + i + ';');
   }
+  if (shape === 'dependency') {
+    modules.push('pub fn number() -> bool { regex::Regex::new("[0-9]").unwrap().is_match("3") }');
+    cases[0] = cases[0].replace('fn check_0() {', 'fn check_0() { assert!(rules::number());');
+  }
   write('rules/src/lib.rs', modules.join('\n') + '\n');
   write('suite/tests/groups.rs', shape !== 'spread' ? cases.join('\n') : 'mod groups {\n' + cases.join('\n') + '\n}\n');
   write('.gitignore', '/target/\n/.supercov/\n');
@@ -74,15 +84,28 @@ for (const [round, order] of [['A', ['base', 'candidate']], ['B', ['candidate', 
     const binary = resolve(binaries, variant, 'supercov');
     const dir = join(root, round, variant, 'project');
     fixture(dir);
+    let built;
     for (const kind of ['cold', 'warm', 'edit']) {
       if (kind === 'edit') {
         const path = join(dir, 'rules/src/rule0.rs');
-        writeFileSync(path, readFileSync(path, 'utf8').replace('v < 1', 'v <= 0'));
+        const before = readFileSync(path, 'utf8');
+        writeFileSync(path, shape === 'dependency'
+          ? before.replace('if v < 1', 'let value = v;\n    if value < 1')
+          : before.replace('v < 1', 'v <= 0'));
       }
       const measured = run(dir, binary, ['--', 'cargo', 'test', '--workspace', '--tests', '--offline'], {
         SUPERCOV_PHASE_TIMING: '1', RUST_TEST_THREADS: '4',
         ...(probes === 'mutations' ? { SUPERCOV_MUTANTS: '1' } : {}),
       });
+      if (shape === 'dependency') {
+        const deps = join(dir, '.supercov/cache/rust-target/debug/deps');
+        const libraries = readdirSync(deps).filter(f => /^libregex-.*\.rlib$/.test(f))
+          .sort().map(f => [f, statSync(join(deps, f)).mtimeMs]);
+        assert.ok(libraries.length > 0);
+        built ??= libraries;
+        console.log(round, variant, kind, 'unchanged regex build', JSON.stringify(libraries) === JSON.stringify(built));
+        if (variant === 'candidate') assert.deepEqual(libraries, built);
+      }
       const timing = measured.stderr.split('\n').filter(line => line.includes('timings'));
       console.log(round, variant, kind, measured.ms, 'ms', ...timing);
       assert.match(measured.stderr, new RegExp('Rust coverage: ' + tests + ' test'));
