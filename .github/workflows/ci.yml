@@ -214,7 +214,13 @@ jobs:
         with:
           shared-key: ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test -p supercov --test cli bun_
+      # The large fixture writes 4,400 files. Keep that I/O out of the
+      # smaller projects' five-second Bun test windows on a busy runner.
+      - name: Run the large Bun workspace separately
+        run: |
+          large=bun_bootstraps_a_large_project_even_with_a_browser_config_in_a_test_fixture
+          cargo test -p supercov --test cli bun_ -- --skip "$large"
+          cargo test -p supercov --test cli "$large" -- --exact
         env:
           SUPERCOV_REQUIRE_BUN: "1"
       - if: failure() && github.event_name == 'pull_request'
