@@ -53,6 +53,61 @@ impl<'de> serde::Deserialize<'de> for TopLevel<'de> {
     }
 }
 
+/// Node writes the complete test scope at the end of each server
+/// event. In a compact array with one identical scope, rewrite that
+/// object once. RawValue already checked JSON syntax. Without escapes,
+/// the quoted key cannot be hidden in a string. Every event must have
+/// exactly the same suffix and a shallow prefix, or we use the normal
+/// recursive rewrite for the entire array.
+fn repeated_scopes(
+    text: &str,
+    original: &str,
+    replacement: &[u8],
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let mut events = text.strip_prefix('[')?.strip_suffix(']')?;
+    if events.contains('\\') || original[1..].contains(['{', '[']) {
+        return None;
+    }
+    const KEY: &str = r#","scope":"#;
+    let suffix = format!("{original}}}");
+    let mut parts = Vec::new();
+    while !events.is_empty() {
+        let (prefix, tail) = events.split_once(KEY)?;
+        events = tail.strip_prefix(&suffix)?;
+        // RawValue accepts arbitrary nesting. Keep the recursive parser's
+        // depth limit for anything beyond a shallow event. No escaped
+        // quotes means every other segment is outside a string.
+        if prefix.contains(r#""scope""#) {
+            return None;
+        }
+        let mut depth = 0i32;
+        for byte in prefix.split('"').step_by(2).flat_map(str::bytes) {
+            match byte {
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                _ => continue,
+            }
+            if depth > 4 {
+                return None;
+            }
+        }
+        if depth != 1 {
+            return None;
+        }
+        parts.push(prefix);
+    }
+    out.push(b'[');
+    for prefix in parts {
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(KEY.as_bytes());
+        out.extend_from_slice(replacement);
+        out.push(b'}');
+    }
+    out.push(b']');
+    Some(())
+}
+
 /// A record with every scope's run id rewritten, as `rewrite_scope_run_ids`
 /// rewrites its parsed value; each top-level entry that holds no scope is
 /// written as it was.
@@ -67,6 +122,7 @@ fn rewritten_record(
     const WRITES: &str = "JSON writes to memory";
     let mut written =
         Vec::with_capacity(entries.0.iter().map(|(_, raw)| raw.get().len() + 16).sum());
+    let mut parent = None;
     written.push(b'{');
     for (index, (key, raw)) in entries.0.iter().enumerate() {
         if index > 0 {
@@ -78,8 +134,22 @@ fn rewritten_record(
         if key == "scope" && text.starts_with('{') {
             let mut scope = serde_json::from_str::<serde_json::Map<String, Value>>(text)?;
             scope.insert("runId".into(), Value::String(merged_run_id.into()));
+            let start = written.len();
             serde_json::to_writer(&mut written, &scope).expect(WRITES);
+            parent = Some((text, start..written.len()));
         } else if text.contains("\"scope\"") {
+            if key == "server"
+                && let Some((original, range)) = &parent
+                && repeated_scopes(
+                    text,
+                    original,
+                    &written[range.clone()].to_vec(),
+                    &mut written,
+                )
+                .is_some()
+            {
+                continue;
+            }
             let mut value = serde_json::from_str::<Value>(text)?;
             rewrite_scope_run_ids(&mut value, merged_run_id);
             serde_json::to_writer(&mut written, &value).expect(WRITES);
@@ -3030,6 +3100,28 @@ mod tests {
             .map(|runner| runner["runner"].as_str().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(runners, ["node:test", "vitest"]);
+    }
+
+    #[test]
+    fn inline_server_scopes_match_a_recursive_rewrite() {
+        for server in [
+            r#"[{"type":"values","scope":{}},{"id":"{","vector":{"values":[true]},"scope":{}}]"#,
+            r#"[{"id":"one","scope":{}},{"id":"two","scope":{"runId":"other"}}]"#,
+            r#"[{"id":"one","scope":{}},{"id":"two"}]"#,
+            r#"[{"id":"\"scope\"","scope":{}}]"#,
+            r#"[{"scope":{},"id":"one","scope":{}}]"#,
+            r#"[{"values":[[[[1]]]],"scope":{}}]"#,
+            r#"[{"inner":{"id":"a","scope":{}}}]"#,
+            r#"{"scope":{}}"#,
+        ] {
+            let input = format!(r#"{{"scope":{{}},"server":{server}}}"#);
+            let mut expected: Value = serde_json::from_str(&input).unwrap();
+            rewrite_scope_run_ids(&mut expected, "new");
+            let actual = rewritten_contents(input.as_bytes(), "new", None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&actual).unwrap(), expected);
+        }
     }
 
     #[test]

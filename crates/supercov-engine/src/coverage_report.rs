@@ -1069,7 +1069,13 @@ fn credit_by_time(
                     running.next().is_none().then_some(only.0)
                 });
             owners.extend(owner);
-            let during = owner.is_none() && record.context.timestamp_ms.is_some_and(during_tests);
+            // Only a request can have its timing classified below.
+            let during = owner.is_none()
+                && record
+                    .context
+                    .request
+                    .and(record.context.timestamp_ms)
+                    .is_some_and(during_tests);
             work.push((owner, record, during));
         }
         if let Some(values) = values {
@@ -1083,7 +1089,7 @@ fn credit_by_time(
     let mut unattributed = Vec::new();
     // A request's work appears once per request; what stays no test's is
     // counted once.
-    let mut kept = std::collections::HashSet::new();
+    let mut kept = crate::interned::FastSet::default();
     for (owner, record, during) in work {
         match owner {
             Some(index) => {
@@ -1107,7 +1113,7 @@ fn credit_by_time(
                             REQUEST_OUTSIDE_TESTS
                         }
                     });
-                if kept.insert(serde_json::to_vec(&record).unwrap_or_default()) {
+                if kept.insert(record.clone()) {
                     unattributed.push(record);
                 }
             }
@@ -1948,20 +1954,26 @@ impl From<AnalysisError> for ReportError {
 #[derive(Clone, Default)]
 struct OrderedVectors {
     values: Vec<McdcVector>,
-    /// Each vector's place in `values`, by the vector itself, not by a text
-    /// key made for each one.
-    indexes: FastMap<McdcVector, usize>,
+    // Most test/decision pairs have just one vector. Only wide
+    // decisions need a second copy for constant-time lookup.
+    many: Option<Box<crate::interned::FastSet<McdcVector>>>,
 }
 
 impl OrderedVectors {
-    fn insert(&mut self, vector: &McdcVector) -> usize {
-        if let Some(index) = self.indexes.get(vector) {
-            return *index;
+    fn insert(&mut self, vector: &McdcVector) {
+        let fresh = if self.values.len() < 8 {
+            !self.values.contains(vector)
+        } else {
+            self.many
+                .get_or_insert_with(|| Box::new(self.values.iter().cloned().collect()))
+                .insert(vector.clone())
+        };
+        if fresh {
+            if self.values.is_empty() {
+                self.values.reserve_exact(1);
+            }
+            self.values.push(vector.clone());
         }
-        let index = self.values.len();
-        self.values.push(vector.clone());
-        self.indexes.insert(vector.clone(), index);
-        index
     }
 }
 
@@ -4991,6 +5003,7 @@ fn archive_request_from<D>(
     // A file's records are together and share its scope: the result they
     // join is looked up when the scope changes.
     let mut last: Option<(ExecutionScope, usize)> = None;
+    let mut next_inline = 0;
     for chunk in scoped.chunks(32) {
         // Recreate a result's lookup from its retained records if a later
         // batch names it again. Earlier batches need no resident index.
@@ -5010,10 +5023,18 @@ fn archive_request_from<D>(
                         continue;
                     };
                     last = Some((scope.clone(), index));
+                    next_inline = 0;
                     index
                 }
             };
             let server = &mut raw_results[index].server;
+            // A runner can copy the journal into its test record before
+            // the server finishes. Compare that prefix in order. Only
+            // out-of-order work and later arrivals need a lookup table.
+            if server.get(next_inline) == Some(&record) {
+                next_inline += 1;
+                continue;
+            }
             let known = seen.entry(index).or_insert_with(|| {
                 let mut known = FastMap::<u64, Vec<usize>>::default();
                 for (position, existing) in server.iter().enumerate() {
@@ -8646,6 +8667,21 @@ mod tests {
         assert!(view.points[0].covered);
     }
 
+    #[test]
+    fn wide_decisions_keep_the_first_occurrence_of_each_vector() {
+        let vectors = (0..12)
+            .map(|bits| McdcVector {
+                values: (0..4).map(|bit| Some(bits & (1 << bit) != 0)).collect(),
+                outcome: bits > 0,
+            })
+            .collect::<Vec<_>>();
+        let mut ordered = OrderedVectors::default();
+        for vector in vectors.iter().cycle().take(24) {
+            ordered.insert(vector);
+        }
+        assert_eq!(ordered.values, vectors);
+    }
+
     /// A test's decisions are named by their own ids, in id order, with the
     /// vectors it saw of each, whatever the manifest's order and the order
     /// the view sorts its decisions in.
@@ -9161,6 +9197,11 @@ mod tests {
                 retry: 0,
                 attempt_id: name.into(),
             });
+            if name == "load" {
+                for id in ["first", "load"] {
+                    result.server.push(serde_json::from_value(serde_json::json!({"type":"hit","id":id,"timestampMs":7,"request":3,"scope":result.scope})).unwrap());
+                }
+            }
             entries.push(EvidenceArchiveEntry {
                 path: format!("{name}/mcdc.json"),
                 contents: serde_json::to_vec(&result).unwrap(),
@@ -9184,7 +9225,14 @@ mod tests {
         };
         let (all, ..) = archive_tests_and_mutants(&request).unwrap();
         let setup = all.iter().find(|raw| raw.role == "setup").unwrap();
-        assert_eq!(setup.server.len(), 1);
+        assert_eq!(
+            setup
+                .server
+                .iter()
+                .map(|record| record.id.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["first", "load"]
+        );
         request.test_filter = Some(TestFilter {
             titles: vec!["picked".into()],
             ..Default::default()
