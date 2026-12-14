@@ -129,7 +129,12 @@ pub fn render_rust_region_runtime(
     // A nested build keeps the same token, layout and crate-specific exports.
     let backend = if layout.native_collector {
         let name = format!("supercov_collector_{token}");
-        format!("#[cfg({name})] extern crate {name} as backend;\n    #[cfg(not({name}))] {backend}")
+        // A Worker build can inherit the host flags, but its compiler
+        // cannot link the host library.
+        let native = format!(r#"all({name}, not(target_family = "wasm"))"#);
+        format!(
+            "#[cfg({native})] extern crate {name} as backend;\n    #[cfg(not({native}))] {backend}"
+        )
     } else {
         backend
     };

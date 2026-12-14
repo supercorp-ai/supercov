@@ -3479,6 +3479,55 @@ fn rust_recorder_stays_embedded_when_the_target_query_fails() {
     assert!(!workspace.join(".supercov/recorder").exists());
 }
 
+#[test]
+fn rust_assertions_in_test_files_keep_their_own_calls_across_modules() {
+    let project = Project::empty("rust-markers");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        "pub mod other;\npub fn accepts(n: i32) -> bool {\n    n > 0 && n < 8\n}\n",
+    );
+    project.write(
+        "src/other.rs",
+        "pub fn choice() -> Option<i32> {\n    Some(7)\n}\n",
+    );
+    project.write(
+        "tests/check.rs",
+        r#"#[test]
+fn bounds() {
+    assert!(w::accepts(3), "valid");
+    assert!(!w::accepts(9));
+    #[cfg(any())]
+    assert!(w::accepts(0));
+}
+#[test]
+fn choice() {
+    if let Some(value) = w::other::choice() {
+        assert!(matches!(value, 6 | 7));
+    } else {
+        panic!();
+    }
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--tests"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    for (location, present, absent) in [
+        ("src/lib.rs:3", "bounds", "choice"),
+        ("src/other.rs:2", "choice", "bounds"),
+    ] {
+        let line = project
+            .supercov(&["runs", "latest", "line", location])
+            .succeeds();
+        assert!(line.contains(present) && !line.contains(absent), "{line}");
+    }
+}
+
 /// A test can invoke Cargo again on the measured crate without inheriting
 /// the outer build's flags. Its program still writes into that test's region.
 #[test]

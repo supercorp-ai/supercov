@@ -1,0 +1,74 @@
+name: Rust workspace speed
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/rust-workspace-speed.yml
+      - scripts/speed/rust-workspace.mjs
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Revision to compare with
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-workspace-speed-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - variant: base
+            ref: ${{ github.event.pull_request.base.sha || inputs.base }}
+          - variant: candidate
+            ref: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace-speed
+          save-if: ${{ matrix.variant == 'base' }}
+      - run: cargo build --locked --profile measure --bin supercov
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.variant }}
+          path: target/measure/supercov
+          retention-days: 2
+
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shape: [dense, spread]
+        probes: [coverage, mutations]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/binaries
+      - run: |
+          chmod +x "$RUNNER_TEMP"/binaries/*/supercov
+          node scripts/speed/rust-workspace.mjs "${{ matrix.shape }}" "${{ matrix.probes }}" "$RUNNER_TEMP/binaries"

@@ -187,12 +187,12 @@ fn decision_ordinal(id: &str) -> u32 {
 
 /// Hands this thread's numbering back when an instrumentation ends, however
 /// it ends.
-struct NumberingScope<'a> {
+pub(crate) struct NumberingScope<'a> {
     layout: &'a mut RustProbeLayout,
 }
 
 impl<'a> NumberingScope<'a> {
-    fn enter(layout: &'a mut RustProbeLayout) -> Self {
+    pub(crate) fn enter(layout: &'a mut RustProbeLayout) -> Self {
         let taken = std::mem::take(layout);
         NUMBERING.with(|numbering| *numbering.borrow_mut() = ProbeNumbering::from_layout(taken));
         Self { layout }
@@ -1721,23 +1721,25 @@ fn rewrite_expression_macros(
     changed.then(|| String::from_utf8(text).expect("rewriting ASCII keeps the source UTF-8"))
 }
 
+/// The view preserves offsets. Descend directly to the argument list or
+/// call, including any enclosing expression with exactly the same span.
+fn at_range<N: AstNode>(root: &ra_ap_syntax::SyntaxNode, range: TextRange) -> Option<N> {
+    root.covering_element(range)
+        .ancestors()
+        .take_while(|node| node.text_range() == range)
+        .find_map(N::cast)
+}
+
 /// How many arguments an `assert!`-like call has: one means the macro would
 /// build the panic message from the condition's own text.
 fn assertion_argument_count(root: &ra_ap_syntax::SyntaxNode, arguments: TextRange) -> usize {
-    root.descendants()
-        .find(|node| node.text_range() == arguments && ast::ArgList::can_cast(node.kind()))
-        .and_then(ast::ArgList::cast)
-        .map_or(0, |list| list.args().count())
+    at_range::<ast::ArgList>(root, arguments).map_or(0, |list| list.args().count())
 }
 
 /// The condition of an `assert!`-like call, found in the view by the range of
 /// the call's argument list: its first argument.
 fn assertion_condition(root: &ra_ap_syntax::SyntaxNode, arguments: TextRange) -> Option<ast::Expr> {
-    root.descendants()
-        .find(|node| node.text_range() == arguments && ast::ArgList::can_cast(node.kind()))
-        .and_then(ast::ArgList::cast)?
-        .args()
-        .next()
+    at_range::<ast::ArgList>(root, arguments)?.args().next()
 }
 
 /// Parse the source, then parse its expression view; the view is what the
@@ -1865,11 +1867,7 @@ fn standalone_matches(
     matches
         .iter()
         .filter(|range| !atoms.contains(range))
-        .filter_map(|range| {
-            root.descendants()
-                .find(|node| node.text_range() == *range && ast::CallExpr::can_cast(node.kind()))
-                .and_then(ast::Expr::cast)
-        })
+        .filter_map(|range| at_range::<ast::CallExpr>(root, *range).map(ast::Expr::CallExpr))
         .collect()
 }
 
@@ -2798,15 +2796,28 @@ pub fn instrument_rust_file_numbered(
     cfg: Option<&TargetCfg>,
     layout: &mut RustProbeLayout,
 ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
-    // One file's bug costs that file its measurement, not the run.
-    crate::contained::contained(|| {
-        crate::fault::or(
-            "instrument-panic",
-            || panic!("injected fault at instrument-panic"),
-            || numbered_file(file, source, runtime_path, test_file, cfg, layout),
-        )
-    })
-    .unwrap_or_else(|message| Err(RustInstrumenterError::Internal(message)))
+    NumberingScope::enter(layout).instrument(file, source, runtime_path, test_file, cfg)
+}
+
+impl NumberingScope<'_> {
+    pub(crate) fn instrument(
+        &mut self,
+        file: &str,
+        source: &str,
+        runtime_path: &str,
+        test_file: bool,
+        cfg: Option<&TargetCfg>,
+    ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
+        // One file's bug costs that file its measurement, not the run.
+        crate::contained::contained(|| {
+            crate::fault::or(
+                "instrument-panic",
+                || panic!("injected fault at instrument-panic"),
+                || numbered_file(file, source, runtime_path, test_file, cfg),
+            )
+        })
+        .unwrap_or_else(|message| Err(RustInstrumenterError::Internal(message)))
+    }
 }
 
 fn numbered_file(
@@ -2815,9 +2826,7 @@ fn numbered_file(
     runtime_path: &str,
     test_file: bool,
     cfg: Option<&TargetCfg>,
-    layout: &mut RustProbeLayout,
 ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
-    let _numbering = NumberingScope::enter(layout);
     if !valid_runtime_path(runtime_path) {
         return Err(RustInstrumenterError::InvalidRuntimePath);
     }
@@ -2857,22 +2866,195 @@ fn numbered_file(
             obligations,
         });
     }
+    let edition = parsed.edition;
+    let (mut insertions, skipped_attributed_statement) =
+        probe_insertions(file, source, runtime_path, test_file, parsed);
+
+    // Nothing survives in code the compiler leaves out; a probe there would
+    // name an obligation the manifest no longer has, if the item were built.
+    // A probe at either edge belongs to its neighbour: the next statement's
+    // probe goes right after a stripped statement's `;` (semver's
+    // `#[cfg(target_endian = "big")] let ..;` took the probe of the line
+    // after it). A wrapper goes or stays whole, by the span it encloses.
+    if !compiled_out.is_empty() {
+        let within = |start: usize, end: usize| {
+            compiled_out
+                .iter()
+                .any(|range| usize::from(range.start()) <= start && end <= usize::from(range.end()))
+        };
+        let strictly_inside = |offset: usize| {
+            compiled_out.iter().any(|range| {
+                usize::from(range.start()) < offset && offset < usize::from(range.end())
+            })
+        };
+        let mut kept = Vec::with_capacity(insertions.len());
+        let mut pending = insertions.into_iter();
+        while let Some(insertion) = pending.next() {
+            if matches!(insertion.kind, InsertionKind::Direct(_)) {
+                if !strictly_inside(insertion.offset) {
+                    kept.push(insertion);
+                }
+                continue;
+            }
+            // `push_wrapper` pushes a wrapper's two halves together, and
+            // nothing comes between them before here.
+            let end = pending.next().expect("a wrapper's end follows its start");
+            if !within(insertion.offset, end.offset) {
+                kept.push(insertion);
+                kept.push(end);
+            }
+        }
+        insertions = kept;
+    }
+    // Only the assertion markers survive in test code, and only the sites
+    // they name stay in the manifest.
+    if !tests.is_empty() {
+        let inside = |offset: usize| {
+            tests.iter().any(|test| {
+                usize::from(test.start()) <= offset && offset <= usize::from(test.end())
+            })
+        };
+        let markers = manifest
+            .assertion_sites
+            .iter()
+            .map(|site| {
+                (
+                    format!(
+                        "{runtime_path}::assertion({});",
+                        assertion_ordinal(&site.id)
+                    ),
+                    site.id.clone(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut marked = BTreeSet::new();
+        insertions.retain(|insertion| {
+            if !inside(insertion.offset) {
+                return true;
+            }
+            match markers.get(&insertion.text) {
+                Some(id) => {
+                    marked.insert(id.clone());
+                    true
+                }
+                None => false,
+            }
+        });
+        manifest
+            .assertion_sites
+            .retain(|site| marked.contains(&site.id));
+    }
+
+    if skipped_attributed_statement {
+        add_manifest_limitation(
+            &mut manifest,
+            file,
+            "rust-attributed-statement-probes-not-injected",
+            "A `let` without an initializer that carries outer attributes has no expression to hold a probe",
+        );
+    }
+    manifest.limitations.sort_by(|left, right| {
+        left.get("id")
+            .and_then(|value| value.as_str())
+            .cmp(&right.get("id").and_then(|value| value.as_str()))
+    });
+
+    if VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed) && !test_file {
+        let skip = |node: &ra_ap_syntax::SyntaxNode| {
+            let range = node.text_range();
+            in_test_code(&tests, range)
+                || in_test_code(&compiled_out, range)
+                || cannot_carry_probe(node)
+        };
+        let mut ordinal = |id: &str| hit_ordinal(id);
+        let mut edits =
+            crate::rust_value_probes::place(file, source, runtime_path, &skip, &mut ordinal);
+        // A returned value goes around what is placed inside it, its own
+        // operators' probes among them: placed last, it sees them all.
+        edits.sort_by_key(|edit| {
+            matches!(
+                edit,
+                crate::rust_value_probes::ValueEdit::Wrap { outer: true, .. }
+            )
+        });
+        edits.into_iter().for_each(|edit| match edit {
+            // An operator's probe goes inside every wrapper of its
+            // range, a returned value's around all of them.
+            crate::rust_value_probes::ValueEdit::Wrap {
+                range,
+                prefix,
+                suffix,
+                outer: false,
+            } => push_wrapper(&mut insertions, range, range, usize::MAX, prefix, suffix),
+            crate::rust_value_probes::ValueEdit::Wrap {
+                range,
+                prefix,
+                suffix,
+                outer: true,
+            } => {
+                let scope_len = outer_scope(&insertions, range);
+                let (start, end) = range_offsets(range);
+                insertions.push(Insertion {
+                    offset: start,
+                    kind: InsertionKind::Start,
+                    scope_len,
+                    rank: 0,
+                    text: prefix,
+                });
+                insertions.push(Insertion {
+                    offset: end,
+                    kind: InsertionKind::End,
+                    scope_len,
+                    rank: 0,
+                    text: suffix,
+                });
+            }
+            crate::rust_value_probes::ValueEdit::At { offset, text } => {
+                push_direct(&mut insertions, offset, text);
+            }
+        });
+    }
+
+    // Test faults stand in for insertions that overlap and for a transform
+    // that no longer parses, which a correct instrumenter never makes.
+    let code = crate::fault::or(
+        "rust-insertions",
+        || Err(RustInstrumenterError::InvalidRange),
+        || apply_insertions(source, runtime_path, insertions),
+    )?;
+    let code = if crate::fault::injected("rust-unparsable-transform") {
+        format!("{code} {{")
+    } else {
+        code
+    };
+    let code = still_parses(file, code, edition, || {
+        std::env::var_os(FAILED_TRANSFORM_DUMP_ENV)
+    })?;
+    Ok(RustInstrumentedSource {
+        code,
+        manifest,
+        probes: RustProbeLayout::default(),
+    })
+}
+
+fn probe_insertions(
+    file: &str,
+    source: &str,
+    runtime_path: &str,
+    test_file: bool,
+    parsed: ParsedSource,
+) -> (Vec<Insertion>, bool) {
     let ParsedSource {
         tree,
         assertions,
         assertion_calls,
         matches,
-        edition,
+        ..
     } = parsed;
     let root = tree.syntax();
     let mut insertions = Vec::new();
-    let mut identifiers = root
-        .descendants_with_tokens()
-        .filter_map(|element| element.into_token())
-        .filter(|token| token.kind() == SyntaxKind::IDENT)
-        .map(|token| token.text().to_string())
-        .collect::<BTreeSet<_>>();
-
+    let mut assertion_calls = assertion_calls;
+    assertion_calls.sort_unstable_by_key(|call| call.start());
     let mut skipped_attributed_statement = false;
     // A probe must never be PREPENDED to a statement that carries outer
     // attributes. `#[cfg]` selects among adjacent statements, and a bare
@@ -3029,14 +3211,17 @@ fn numbered_file(
             // tail, where a statement after it would change the value.
             if !has_attrs
                 && assertion_calls
-                    .iter()
-                    .any(|call| range.contains_range(*call))
+                    .get(assertion_calls.partition_point(|call| call.start() < range.start()))
+                    .is_some_and(|call| range.contains_range(*call))
             {
                 push_direct(
                     &mut insertions,
                     usize::from(range.end()),
                     format!("{runtime_path}::assertion({});", assertion_ordinal(&id)),
                 );
+            }
+            if test_file {
+                continue;
             }
             attributed_probe(
                 &mut insertions,
@@ -3048,6 +3233,9 @@ fn numbered_file(
                 range,
                 id,
             );
+        }
+        if test_file {
+            continue;
         }
         if let Some(tail) = list
             .tail_expr()
@@ -3068,6 +3256,18 @@ fn numbered_file(
             );
         }
     }
+
+    // A whole test file only needs the markers above. Avoid allocating
+    // slots and generating wrappers that the test filter would discard.
+    if test_file {
+        return (insertions, false);
+    }
+    let mut identifiers = root
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == SyntaxKind::IDENT)
+        .map(|token| token.text().to_string())
+        .collect::<BTreeSet<_>>();
 
     for function in root.descendants().filter_map(ast::Fn::cast) {
         // `cannot_carry_probe` covers `const fn` itself, since a node's own
@@ -3525,171 +3725,7 @@ fn numbered_file(
         );
     }
 
-    // Nothing survives in code the compiler leaves out; a probe there would
-    // name an obligation the manifest no longer has, if the item were built.
-    // A probe at either edge belongs to its neighbour: the next statement's
-    // probe goes right after a stripped statement's `;` (semver's
-    // `#[cfg(target_endian = "big")] let ..;` took the probe of the line
-    // after it). A wrapper goes or stays whole, by the span it encloses.
-    if !compiled_out.is_empty() {
-        let within = |start: usize, end: usize| {
-            compiled_out
-                .iter()
-                .any(|range| usize::from(range.start()) <= start && end <= usize::from(range.end()))
-        };
-        let strictly_inside = |offset: usize| {
-            compiled_out.iter().any(|range| {
-                usize::from(range.start()) < offset && offset < usize::from(range.end())
-            })
-        };
-        let mut kept = Vec::with_capacity(insertions.len());
-        let mut pending = insertions.into_iter();
-        while let Some(insertion) = pending.next() {
-            if matches!(insertion.kind, InsertionKind::Direct(_)) {
-                if !strictly_inside(insertion.offset) {
-                    kept.push(insertion);
-                }
-                continue;
-            }
-            // `push_wrapper` pushes a wrapper's two halves together, and
-            // nothing comes between them before here.
-            let end = pending.next().expect("a wrapper's end follows its start");
-            if !within(insertion.offset, end.offset) {
-                kept.push(insertion);
-                kept.push(end);
-            }
-        }
-        insertions = kept;
-    }
-    // Only the assertion markers survive in test code, and only the sites
-    // they name stay in the manifest.
-    if !tests.is_empty() {
-        let inside = |offset: usize| {
-            tests.iter().any(|test| {
-                usize::from(test.start()) <= offset && offset <= usize::from(test.end())
-            })
-        };
-        let markers = manifest
-            .assertion_sites
-            .iter()
-            .map(|site| {
-                (
-                    format!(
-                        "{runtime_path}::assertion({});",
-                        assertion_ordinal(&site.id)
-                    ),
-                    site.id.clone(),
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let mut marked = BTreeSet::new();
-        insertions.retain(|insertion| {
-            if !inside(insertion.offset) {
-                return true;
-            }
-            match markers.get(&insertion.text) {
-                Some(id) => {
-                    marked.insert(id.clone());
-                    true
-                }
-                None => false,
-            }
-        });
-        manifest
-            .assertion_sites
-            .retain(|site| marked.contains(&site.id));
-    }
-
-    if skipped_attributed_statement && !test_file {
-        add_manifest_limitation(
-            &mut manifest,
-            file,
-            "rust-attributed-statement-probes-not-injected",
-            "A `let` without an initializer that carries outer attributes has no expression to hold a probe",
-        );
-    }
-    manifest.limitations.sort_by(|left, right| {
-        left.get("id")
-            .and_then(|value| value.as_str())
-            .cmp(&right.get("id").and_then(|value| value.as_str()))
-    });
-
-    if VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed) && !test_file {
-        let skip = |node: &ra_ap_syntax::SyntaxNode| {
-            let range = node.text_range();
-            in_test_code(&tests, range)
-                || in_test_code(&compiled_out, range)
-                || cannot_carry_probe(node)
-        };
-        let mut ordinal = |id: &str| hit_ordinal(id);
-        let mut edits =
-            crate::rust_value_probes::place(file, source, runtime_path, &skip, &mut ordinal);
-        // A returned value goes around what is placed inside it, its own
-        // operators' probes among them: placed last, it sees them all.
-        edits.sort_by_key(|edit| {
-            matches!(
-                edit,
-                crate::rust_value_probes::ValueEdit::Wrap { outer: true, .. }
-            )
-        });
-        edits.into_iter().for_each(|edit| match edit {
-            // An operator's probe goes inside every wrapper of its
-            // range, a returned value's around all of them.
-            crate::rust_value_probes::ValueEdit::Wrap {
-                range,
-                prefix,
-                suffix,
-                outer: false,
-            } => push_wrapper(&mut insertions, range, range, usize::MAX, prefix, suffix),
-            crate::rust_value_probes::ValueEdit::Wrap {
-                range,
-                prefix,
-                suffix,
-                outer: true,
-            } => {
-                let scope_len = outer_scope(&insertions, range);
-                let (start, end) = range_offsets(range);
-                insertions.push(Insertion {
-                    offset: start,
-                    kind: InsertionKind::Start,
-                    scope_len,
-                    rank: 0,
-                    text: prefix,
-                });
-                insertions.push(Insertion {
-                    offset: end,
-                    kind: InsertionKind::End,
-                    scope_len,
-                    rank: 0,
-                    text: suffix,
-                });
-            }
-            crate::rust_value_probes::ValueEdit::At { offset, text } => {
-                push_direct(&mut insertions, offset, text);
-            }
-        });
-    }
-
-    // Test faults stand in for insertions that overlap and for a transform
-    // that no longer parses, which a correct instrumenter never makes.
-    let code = crate::fault::or(
-        "rust-insertions",
-        || Err(RustInstrumenterError::InvalidRange),
-        || apply_insertions(source, runtime_path, insertions),
-    )?;
-    let code = if crate::fault::injected("rust-unparsable-transform") {
-        format!("{code} {{")
-    } else {
-        code
-    };
-    let code = still_parses(file, code, edition, || {
-        std::env::var_os(FAILED_TRANSFORM_DUMP_ENV)
-    })?;
-    Ok(RustInstrumentedSource {
-        code,
-        manifest,
-        probes: RustProbeLayout::default(),
-    })
+    (insertions, skipped_attributed_statement)
 }
 
 /// The transformed text, if it parses as the original did. When it does not,

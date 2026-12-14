@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     coverage_report::CoverageManifest,
-    rust_instrumenter::{instrument_rust_file_numbered, test_code_path, test_item},
+    rust_instrumenter::{NumberingScope, test_code_path, test_item},
     rust_runtime::render_rust_region_runtime,
 };
 
@@ -796,33 +796,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn merge_manifest(
-    destination: &mut CoverageManifest,
-    mut source: CoverageManifest,
-) -> Result<(), RustProjectError> {
-    let mut ids = destination
-        .points
-        .iter()
-        .map(|point| point.id.as_str())
-        .chain(
-            destination
-                .decisions
-                .iter()
-                .map(|decision| decision.id.as_str()),
-        )
-        .chain(destination.branches.iter().map(|branch| branch.id.as_str()))
-        .collect::<BTreeSet<_>>();
-    for id in source
-        .points
-        .iter()
-        .map(|point| point.id.as_str())
-        .chain(source.decisions.iter().map(|decision| decision.id.as_str()))
-        .chain(source.branches.iter().map(|branch| branch.id.as_str()))
-    {
-        if !ids.insert(id) {
-            return Err(RustProjectError::DuplicateObligation(id.into()));
-        }
-    }
+fn merge_manifest(destination: &mut CoverageManifest, mut source: CoverageManifest) {
     destination.points.append(&mut source.points);
     destination
         .assertion_sites
@@ -832,6 +806,24 @@ fn merge_manifest(
     // Obligations the file declined -- a `const fn` body, a `GlobalAlloc`
     // implementation -- are declined for the project too.
     destination.unmeasured.append(&mut source.unmeasured);
+    destination.limitations.append(&mut source.limitations);
+}
+
+// Check the complete workspace once. Rebuilding the index on every file
+// revisited every obligation in all preceding files.
+fn finish_manifest(manifest: &mut CoverageManifest) -> Result<(), RustProjectError> {
+    let mut ids = std::collections::HashSet::new();
+    for id in manifest
+        .points
+        .iter()
+        .map(|point| &point.id)
+        .chain(manifest.decisions.iter().map(|decision| &decision.id))
+        .chain(manifest.branches.iter().map(|branch| &branch.id))
+    {
+        if !ids.insert(id) {
+            return Err(RustProjectError::DuplicateObligation(id.clone()));
+        }
+    }
     // A limitation is one site in one file. Deduping on the id alone kept a
     // single macro-expansion limitation for the whole project, charged to
     // whichever file merged first.
@@ -849,16 +841,10 @@ fn merge_manifest(
             value.get("column").and_then(serde_json::Value::as_u64),
         )
     };
-    for limitation in source.limitations {
-        let key = site(&limitation);
-        if !destination
-            .limitations
-            .iter()
-            .any(|existing| site(existing) == key)
-        {
-            destination.limitations.push(limitation);
-        }
-    }
+    let mut seen = BTreeSet::new();
+    manifest
+        .limitations
+        .retain(|limitation| seen.insert(site(limitation)));
     Ok(())
 }
 
@@ -995,6 +981,7 @@ pub(crate) fn prepare_with_compiler(
     // One numbering spans the workspace: a file may be compiled into several
     // crates, and every crate's runtime maps the same region.
     let mut probes = crate::rust_instrumenter::RustProbeLayout::default();
+    let mut numbering = NumberingScope::enter(&mut probes);
     // Never none: no source left by the roots was refused above.
     sources.iter().try_for_each(|(relative, source)| -> Result<(), RustProjectError> {
         let test_file = tests.contains(relative) || test_code_path(relative);
@@ -1012,13 +999,12 @@ pub(crate) fn prepare_with_compiler(
             .all(|other| other == first)
             .then_some(*first)
             .flatten();
-        let transformed = match instrument_rust_file_numbered(
+        let transformed = match numbering.instrument(
             relative,
             source,
             &runtime_path,
             test_file,
             file_cfg,
-            &mut probes,
         ) {
             Ok(transformed) => transformed,
             // A bug in Supercov, kept to this file: it compiles as written,
@@ -1043,8 +1029,7 @@ pub(crate) fn prepare_with_compiler(
                 });
             }
         };
-        merge_manifest(&mut manifest, transformed.manifest)
-            .expect("obligation ids carry their file, so files never share one");
+        merge_manifest(&mut manifest, transformed.manifest);
         fs::write(workspace.join(relative), transformed.code).map_err(|error| {
             RustProjectError::Io {
                 path: workspace.join(relative),
@@ -1054,6 +1039,9 @@ pub(crate) fn prepare_with_compiler(
         Ok(())
     })?;
 
+    drop(numbering);
+    finish_manifest(&mut manifest)
+        .expect("obligation ids carry their file, so files never share one");
     preparation.instrument_ms = elapsed(started);
     let started = std::time::Instant::now();
     decline_proc_macro_obligations(&workspace, &proc_macro_roots, &mut manifest);
@@ -1073,10 +1061,9 @@ pub(crate) fn prepare_with_compiler(
             .count()
             < 260
     });
-    // A Worker may build a second target from this workspace during
-    // a test. Keep its runtime available to both compilers.
+    // A native Cargo build can share its recorder even when an integration
+    // test later builds a Worker. The wasm build embeds its own recorder.
     probes.native_collector = compiler
-        .filter(|_| worker_roots.is_empty())
         .map(|command| crate::rust_runtime::build_collector(command, &workspace, &token, &probes))
         .transpose()
         .map_err(|reason| RustProjectError::Instrument {
@@ -2422,7 +2409,7 @@ fn integration_choice() {
     #[test]
     fn merging_refuses_a_repeated_obligation_and_keeps_one_limitation_per_site() {
         let instrumented = || {
-            instrument_rust_file_numbered(
+            crate::rust_instrumenter::instrument_rust_file_numbered(
                 "src/lib.rs",
                 "pub fn one(flag: bool) -> i32 { if flag { 1 } else { 0 } }\n",
                 "crate::__supercov_runtime_v1",
@@ -2444,7 +2431,8 @@ fn integration_choice() {
             ..instrumented()
         };
         source.limitations.push(limitation.clone());
-        merge_manifest(&mut destination, source).unwrap();
+        merge_manifest(&mut destination, source);
+        finish_manifest(&mut destination).unwrap();
         assert_eq!(
             destination
                 .limitations
@@ -2453,8 +2441,9 @@ fn integration_choice() {
                 .count(),
             1
         );
+        merge_manifest(&mut destination, instrumented());
         assert!(matches!(
-            merge_manifest(&mut destination, instrumented()),
+            finish_manifest(&mut destination),
             Err(RustProjectError::DuplicateObligation(_))
         ));
     }
