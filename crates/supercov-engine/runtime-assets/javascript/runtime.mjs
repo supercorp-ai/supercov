@@ -1032,16 +1032,24 @@ function flushBufferedServerEvidence(scope, retain = false) {
         lines.push(serverLine(record.scope ? record : { ...record, scope: buffered.scope }, buffered.path));
       else
         lines.push(JSON.stringify(record));
+      // A test with thousands of assertion phases can exceed V8's
+      // maximum string length. Keep one journal and write it in order.
+      if (lines.length === 16384) {
+        fs.appendFileSync(buffered.path, lines.join("\n") + "\n");
+        lines.length = 0;
+      }
     }
-    const text = lines.join("\n") + "\n";
-    fs.appendFileSync(buffered.path, text);
-    // Only a writer's first append starts with a scope. Keep its events
-    // until node:test checks whether the journal contains just that append.
-    if (retain && buffered.scope === scope && lines[0].includes("\n"))
-      return { path: buffered.path, text, records: buffered.records, scope };
+    if (lines.length) {
+      const text = lines.join("\n") + "\n";
+      fs.appendFileSync(buffered.path, text);
+      // Only a writer's first append starts with a scope. Keep its events
+      // until node:test checks whether the journal contains just that append.
+      if (retain && buffered.scope === scope && lines[0].includes("\n"))
+        return { path: buffered.path, text, records: buffered.records, scope };
+    }
     return buffered.path;
-  } catch (e) {
-    return void 0;
+  } catch (cause) {
+    throw serverTransportError(scope.runId, cause);
   }
 }
 function enableRuntimeSnapshotEvidence() {
