@@ -1066,12 +1066,17 @@ fn credit_by_time(
         // test, whatever the other workers ran meanwhile. A process that
         // served none -- one only an unmeasured mock calls -- is judged
         // against every test running.
-        let candidates = windows
-            .iter()
-            .filter(|(_, _, _, attempt)| {
-                served.is_empty() || attempt.as_ref().is_some_and(|id| served.contains(id))
-            })
-            .collect::<Vec<_>>();
+        // A writer with no timed requests needs no search over the
+        // suite. All its probes in one millisecond see the same windows.
+        let candidates = std::cell::LazyCell::new(|| {
+            windows
+                .iter()
+                .filter(|(_, _, _, attempt)| {
+                    served.is_empty() || attempt.as_ref().is_some_and(|id| served.contains(id))
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut moments = FastMap::default();
         // The process's note that it records values goes with its work to
         // each test given some, and stays with what is no test's.
         let values = records
@@ -1083,25 +1088,23 @@ fn credit_by_time(
             .into_iter()
             .filter(|record| record.record_type != "served")
         {
-            let owner = record
+            let (owner, during) = record
                 .context
                 .request
                 .and(record.context.timestamp_ms)
-                .and_then(|at| {
-                    let mut running = candidates
-                        .iter()
-                        .filter(|(_, start, end, _)| *start <= at && at <= *end);
-                    let only = running.next()?;
-                    running.next().is_none().then_some(only.0)
-                });
+                .map(|at| {
+                    *moments.entry(at).or_insert_with(|| {
+                        let mut running = candidates
+                            .iter()
+                            .filter(|(_, start, end, _)| *start <= at && at <= *end);
+                        let owner = running
+                            .next()
+                            .and_then(|only| running.next().is_none().then_some(only.0));
+                        (owner, owner.is_none() && during_tests(at))
+                    })
+                })
+                .unwrap_or_default();
             owners.extend(owner);
-            // Only a request can have its timing classified below.
-            let during = owner.is_none()
-                && record
-                    .context
-                    .request
-                    .and(record.context.timestamp_ms)
-                    .is_some_and(during_tests);
             work.push((owner, record, during));
         }
         if let Some(values) = values {
@@ -5022,12 +5025,10 @@ fn archive_request_from<D>(
     let mut results = Vec::new();
     let mut journals = Vec::new();
     let mut failure = None;
-    let mut flush = |results: &mut Vec<EvidenceArchiveEntry>,
-                     journals: &mut Vec<EvidenceArchiveEntry>,
+    let mut flush = |mut results: Vec<EvidenceArchiveEntry>,
+                     mut journals: Vec<EvidenceArchiveEntry>,
                      failure: &mut Option<ReportError>| {
         if failure.is_some() {
-            results.clear();
-            journals.clear();
             return;
         }
         if let Some(parsed) = parsed.as_mut() {
@@ -5055,32 +5056,47 @@ fn archive_request_from<D>(
             Ok(parsed) => append(parsed, &mut journal_results),
             Err(error) => *failure = Some(error),
         }
-        results.clear();
-        journals.clear();
     };
-    let digest = read(&mut |entry| {
-        if is_mcdc_result(&entry.path) {
-            pending += entry.contents.len();
-            results.push(entry);
-        } else if is_mcdc_journal(&entry.path) {
-            pending += entry.contents.len();
-            journals.push(entry);
-        } else if entry.path.starts_with("server/")
-            && !entry.path.starts_with("server/background/")
-            && entry.path.ends_with(".jsonl")
-        {
-            scoped.push(crate::evidence_archive::PackedEntry::new(&entry.contents));
-        } else {
-            entries.push(entry);
-        }
-        if results.len() + journals.len() >= BATCH || pending >= BATCH_BYTES {
-            pending = 0;
-            flush(&mut results, &mut journals, &mut failure);
-        }
-        Ok(())
-    })
-    .map_err(|error| ReportError::InvalidArchive(error.to_string()))?;
-    flush(&mut results, &mut journals, &mut failure);
+    // Let the archive reader inflate the next batch while the parser
+    // consumes this one. A rendezvous holds no queue of expanded data.
+    // The parser sees the batches in archive order, including failures.
+    let (digest, failure) = std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::sync_channel(0);
+        let parse = scope.spawn(move || {
+            for (results, journals) in receive {
+                flush(results, journals, &mut failure);
+            }
+            failure
+        });
+        let digest = read(&mut |entry| {
+            if is_mcdc_result(&entry.path) {
+                pending += entry.contents.len();
+                results.push(entry);
+            } else if is_mcdc_journal(&entry.path) {
+                pending += entry.contents.len();
+                journals.push(entry);
+            } else if entry.path.starts_with("server/")
+                && !entry.path.starts_with("server/background/")
+                && entry.path.ends_with(".jsonl")
+            {
+                scoped.push(crate::evidence_archive::PackedEntry::new(&entry.contents));
+            } else {
+                entries.push(entry);
+            }
+            if results.len() + journals.len() >= BATCH || pending >= BATCH_BYTES {
+                pending = 0;
+                send.send((std::mem::take(&mut results), std::mem::take(&mut journals)))
+                    .expect("parser reads every batch");
+            }
+            Ok(())
+        });
+        send.send((results, journals))
+            .expect("parser reads through the final batch");
+        drop(send);
+        let failure = parse.join().unwrap_or_else(crate::threads::rethrow);
+        let digest = digest.map_err(|error| ReportError::InvalidArchive(error.to_string()))?;
+        Ok::<_, ReportError>((digest, failure))
+    })?;
     if let Some(error) = failure {
         return Err(error);
     }
@@ -8458,6 +8474,12 @@ mod tests {
         let mut retry = again.clone();
         retry.retry = Some(1);
         repeated.raw_results.extend([retry, again]);
+        // Direct view requests can also redeclare a phase. The later
+        // declaration replaces its earlier state.
+        let mut same_phase = request.clone();
+        same_phase.raw_results.push(request.raw_results[0].clone());
+        let declared_twice = analyze_coverage_results(&same_phase).unwrap();
+        assert_eq!(declared_twice.view.phases, report.view.phases);
         let before = analyze_coverage_results(&repeated).unwrap();
         prepare_for_index(&mut repeated.raw_results);
         assert_eq!(repeated.raw_results[1].server.len(), 3);
@@ -9034,6 +9056,9 @@ mod tests {
         ));
         assert!(std::sync::Arc::ptr_eq(scope(2), scope(5)));
         assert_eq!(serde_json::to_value(read.server).unwrap(), records);
+        result["server"] = serde_json::json!([scoped("a"), {"type":"hit","scope":{}}]);
+        let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
+        assert!(error.to_string().contains("missing field `version`"));
         result["server"] = serde_json::json!([scoped("a"),{"id":"missing-kind"}]);
         let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
         assert!(error.to_string().contains("missing field `type`"));
