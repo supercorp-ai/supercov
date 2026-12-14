@@ -110,6 +110,7 @@ pub(crate) fn run_nextest(
     rust_workers: Option<&crate::rust_worker::CargoTestWorkers>,
     diagnostics: &mut dyn Write,
 ) -> Result<NextestOutcome, RustTestRunnerError> {
+    // fault-site: rust-owned-nextest.attempts
     fs::create_dir_all(root.join(ATTEMPTS_DIRECTORY)).map_err(io_error)?;
     let program = std::env::current_exe()
         .and_then(fs::canonicalize)

@@ -2460,6 +2460,64 @@ pub fn build_prepared_rust_tests(
     })
 }
 
+// The previous run is only a scheduling hint. A missing file, old schema
+// or unknown test must never change selection, reporting or time limits.
+fn previous_times(root: &Path) -> Option<BTreeMap<(String, String), u64>> {
+    let inventory = crate::run_store::discover_runs(root).ok()?;
+    let run = inventory
+        .runs
+        .iter()
+        .find(|run| run.metadata.test_exit_code == Some(0))?;
+    // Ignore the per-file coverage maps here. Only the libtest identity
+    // and its elapsed time are scheduling inputs.
+    #[derive(Deserialize)]
+    struct Times {
+        tests: Vec<Time>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Time {
+        test: crate::source_manifest::TestSelector,
+        duration_ms: Option<u64>,
+    }
+    let path = run.directory.join(crate::source_manifest::EXECUTIONS_FILE);
+    if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
+    }
+    // fault-site: rust-test-runner.read-history
+    let records: Times = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    Some(
+        records
+            .tests
+            .into_iter()
+            .filter_map(|record| {
+                let duration = record.duration_ms?;
+                Some(((record.test.file, record.test.name), duration))
+            })
+            .collect(),
+    )
+}
+
+// Longest first gives a late, expensive case a chance to overlap the
+// smaller cases. Stable ties and unknown tests keep their initial order.
+// The original ordinal still names the result, even after an interruption.
+fn schedule(tasks: &mut [ProcessTask], workers: usize, root: &Path) {
+    if workers > 1
+        && tasks.len() > workers
+        && let Some(times) = previous_times(root)
+    {
+        tasks.sort_by_cached_key(|task| {
+            let name = format!("{}::{}", task.artifact.source, task.test);
+            std::cmp::Reverse(
+                times
+                    .get(&(task.artifact.source.clone(), name))
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        });
+    }
+}
+
 /// `rust_workers`: the stand-in for `wrangler` the test processes find
 /// first, when the workspace has a Rust Worker a test may start.
 pub fn run_prepared_rust_tests(
@@ -2471,6 +2529,31 @@ pub fn run_prepared_rust_tests(
     runner_environment: &[(String, String)],
     diagnostics: &mut dyn Write,
 ) -> Result<RustFrontendRun, RustTestRunnerError> {
+    run_project_tests(
+        project,
+        command,
+        &crate::rust_run::DirectRustRunRequest {
+            root: project.workspace_root.clone(),
+            command: command.to_vec(),
+            run_id: run_id.to_owned(),
+            started_at: generated_at.to_owned(),
+        },
+        rust_workers,
+        runner_environment,
+        diagnostics,
+    )
+}
+
+pub(crate) fn run_project_tests(
+    project: &PreparedRustProject,
+    command: &[String],
+    request: &crate::rust_run::DirectRustRunRequest,
+    rust_workers: Option<&crate::rust_worker::CargoTestWorkers>,
+    runner_environment: &[(String, String)],
+    diagnostics: &mut dyn Write,
+) -> Result<RustFrontendRun, RustTestRunnerError> {
+    let run_id = request.run_id.as_str();
+    let generated_at = request.started_at.as_str();
     let invocation = cargo_invocation(&project.workspace_root, command)?;
     let selection = rust_cargo_execution_selection(&invocation)?;
     let build_started = Instant::now();
@@ -2492,6 +2575,7 @@ pub fn run_prepared_rust_tests(
         .workspace_root
         .join(".supercov/rust-evidence")
         .join(run_id);
+    // fault-site: rust-test-runner.evidence-root
     fs::create_dir_all(&evidence_root)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
     let mut results = Vec::new();
@@ -2635,6 +2719,7 @@ pub fn run_prepared_rust_tests(
     // here, where the independent test processes are actually scheduled.
     let requested = libtest_selection.test_threads;
     let workers = libtest_parallelism(requested).min(tasks.len().max(1));
+    schedule(&mut tasks, workers, &request.root);
     let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
     let next = AtomicUsize::new(0);
     let outcomes = Mutex::new(Vec::<Result<ProcessOutcome, String>>::with_capacity(

@@ -239,6 +239,54 @@ fn artifacts_match(target_directory: &Path, expected: &[RustArtifactFingerprint]
     .all(|matches| matches)
 }
 
+// Keep only the most recent workspace's files. This is separate from the
+// authenticated full build: a partial hit never bypasses Cargo or discovery.
+const TRANSFORMS: &str = ".supercov/cache/rust-files";
+pub(crate) type Transforms =
+    std::collections::BTreeMap<String, crate::rust_instrumenter::FileTransform>;
+
+pub(crate) fn read_transforms(root: &Path) -> Option<Transforms> {
+    let path = root.join(TRANSFORMS);
+    if !regular_directory(&root.join(".supercov/cache"))
+        || !fs::symlink_metadata(&path).ok()?.file_type().is_file()
+    {
+        return None;
+    }
+    // fault-site: rust-build-cache.read-transforms
+    let bytes = fs::read(path).ok()?;
+    let (digest, data) = bytes.split_at_checked(32)?;
+    if digest != &Sha256::digest(data)[..] {
+        return None;
+    }
+    serde_json::Deserializer::from_slice(data)
+        .into_iter::<(String, crate::rust_instrumenter::FileTransform)>()
+        .collect::<Result<_, _>>()
+        .ok()
+}
+
+// Encode one file at a time so the workspace never has to retain a second
+// copy of every manifest and every generated source string.
+pub(crate) struct TransformWriter(Vec<u8>);
+
+impl TransformWriter {
+    pub(crate) fn new() -> Self {
+        Self(vec![0; 32])
+    }
+
+    pub(crate) fn record(&mut self, key: &str, file: &crate::rust_instrumenter::FileTransform) {
+        serde_json::to_writer(&mut self.0, &(key, file)).expect("Rust file transforms serialize");
+        self.0.push(b'\n');
+    }
+
+    pub(crate) fn finish(mut self, root: &Path) {
+        let digest = Sha256::digest(&self.0[32..]);
+        self.0[..32].copy_from_slice(&digest);
+        // A failed cache write only costs another transform on the next edit.
+        // fault-site: rust-build-cache.write-transforms
+        let _ = atomic_write(root, &root.join(TRANSFORMS), &self.0);
+    }
+}
+
 pub fn read_rust_build_cache(
     workspace: &Path,
     target_directory: &Path,

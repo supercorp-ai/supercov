@@ -1,0 +1,128 @@
+name: Rust workspace speed
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/rust-workspace-speed.yml
+      - scripts/speed/rust-workspace.mjs
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Revision to compare with
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-workspace-speed-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - variant: base
+            ref: ${{ github.event.pull_request.base.sha || inputs.base }}
+          - variant: candidate
+            ref: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace-speed
+          save-if: ${{ matrix.variant == 'base' }}
+      - run: cargo build --locked --profile measure --bin supercov
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.variant }}
+          path: target/measure/supercov
+          retention-days: 2
+
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shape: [dense, spread]
+        probes: [coverage, mutations]
+        include:
+          - shape: skew
+            probes: coverage
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/binaries
+      - run: |
+          chmod +x "$RUNNER_TEMP"/binaries/*/supercov
+          node scripts/speed/rust-workspace.mjs "${{ matrix.shape }}" "${{ matrix.probes }}" "$RUNNER_TEMP/binaries"
+
+  public:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [rust-ripgrep, rust-serde-json]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/binaries
+      - name: Measure plain Cargo and both revisions
+        env:
+          SPEED_PROJECT: ${{ matrix.project }}
+          SPEED_OUTPUT: ${{ runner.temp }}/results
+          SUPERCOV_BINARIES: base=${{ runner.temp }}/binaries/base/supercov,candidate=${{ runner.temp }}/binaries/candidate/supercov
+        run: |
+          chmod +x "$RUNNER_TEMP"/binaries/*/supercov
+          node scripts/speed/languages.mjs
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const samples = readFileSync(process.env.SPEED_OUTPUT + '/samples.jsonl', 'utf8').trim().split('\n').map(line => JSON.parse(line));
+          let reference;
+          for (const { variant, status, run, kind } of samples) {
+            assert.equal(status, 0);
+            if (variant === 'plain') continue;
+            const path = process.env.RUNNER_TEMP + '/project-' + variant + '/.supercov/runs/' + run + '/test-executions.json';
+            const { tests } = JSON.parse(readFileSync(path));
+            const cases = tests.map(t => [t.test.file, t.test.name, t.passed, !!t.skipped, t.attribution]);
+            assert.ok(cases.length > 0);
+            console.log(variant, kind, cases.length, 'tests', tests.filter(t => t.passed).length, 'passed');
+            reference ??= cases;
+            assert.deepEqual(cases, reference);
+          }
+          JS
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.project }}-measurements
+          path: ${{ runner.temp }}/results
+          retention-days: 2

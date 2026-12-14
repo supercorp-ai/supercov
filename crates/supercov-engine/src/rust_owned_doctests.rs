@@ -255,6 +255,7 @@ pub(crate) fn run_doctests(
     diagnostics: &mut dyn Write,
     overall_exit: &mut i32,
 ) -> Result<Vec<RawTestResult>, RustTestRunnerError> {
+    // fault-site: rust-owned-doctests.packages
     fs::create_dir_all(root.join("packages")).map_err(io_error)?;
     let program = std::env::current_exe()
         .and_then(fs::canonicalize)

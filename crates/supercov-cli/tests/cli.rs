@@ -3479,6 +3479,157 @@ fn rust_recorder_stays_embedded_when_the_target_query_fails() {
     assert!(!workspace.join(".supercov/recorder").exists());
 }
 
+#[test]
+fn rust_runs_without_a_file_cache_when_the_write_fails() {
+    for operation in ["create_dir_all", "rename"] {
+        let project = Project::empty("rust-optional-cache");
+        small_crate(&project);
+        project.git(&["init", "-q"]);
+        let site = "rust-build-cache.write-transforms";
+        let fault = format!("fs.{operation}#{site}");
+        let ran = project.supercov_with(
+            &["--", "cargo", "test", "--lib"],
+            &[("SUPERCOV_TEST_FAULT", &fault)],
+        );
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        assert!(fired_at(&ran.stderr(), site), "{}", ran.stderr());
+        assert!(!project.root.join(".supercov/cache/rust-files").exists());
+        let line = project
+            .supercov(&["runs", "latest", "line", "src/lib.rs:5"])
+            .succeeds();
+        assert!(line.contains("::doubles"), "{line}");
+    }
+}
+
+#[test]
+fn rust_reuses_unchanged_files_only_at_their_original_probe_positions() {
+    let project = Project::empty("rust-reuse-files");
+    small_crate(&project);
+    project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+    project.write("src/a.rs", "pub fn number() -> u32 { 3 }\n");
+    project.write(
+        "src/b.rs",
+        "#[cfg(feature = \"count\")]\npub fn even(n: u32) -> bool {\n    n > 0 && n % 2 == 0\n}\n",
+    );
+    project.write(
+        "tests/it.rs",
+        "#[test] fn result() { assert!(w::b::even(2)); assert!(w::a::number() > 0); }\n",
+    );
+    project.edit(
+        "Cargo.toml",
+        "[workspace]",
+        "[features]\ncount = []\n[workspace]",
+    );
+    project.git(&["init", "-q"]);
+    let run = |expected: usize, mutants: &str| {
+        let out = project.supercov_with(
+            &["--", "cargo", "test", "--features", "count", "--tests"],
+            &[
+                ("SUPERCOV_PHASE_TIMING", "1"),
+                ("SUPERCOV_MUTANTS", mutants),
+            ],
+        );
+        assert_eq!(out.code(), 0, "{}", out.stderr());
+        assert!(
+            out.stderr().contains(&format!("reused-files={expected}")),
+            "{}",
+            out.stderr()
+        );
+        let line = project
+            .supercov(&["runs", "latest", "line", "src/b.rs:3"])
+            .succeeds();
+        assert!(line.contains("::result"), "{line}");
+    };
+    run(0, "1");
+    project.edit("src/a.rs", "{ 3 }", "{ 5 }");
+    run(3, "1");
+    project.edit("src/a.rs", "{ 5 }", "{ let n = 5; n }");
+    run(0, "1");
+    run(0, "0");
+    let file = ".supercov/cache/rust-files";
+    std::fs::remove_file(project.root.join(file)).unwrap();
+    project.edit("src/a.rs", "n = 5", "n = 4");
+    run(0, "0");
+    project.edit("src/a.rs", "n = 4", "n = 5");
+    let site = "rust-build-cache.read-transforms";
+    let out = project.supercov_with(
+        &["--", "cargo", "test", "--features", "count", "--tests"],
+        &[
+            ("SUPERCOV_TEST_FAULT", &format!("fs.read#{site}")),
+            ("SUPERCOV_PHASE_TIMING", "1"),
+            ("SUPERCOV_MUTANTS", "0"),
+        ],
+    );
+    assert_eq!(out.code(), 0, "{}", out.stderr());
+    assert!(fired_at(&out.stderr(), site), "{}", out.stderr());
+    assert!(out.stderr().contains("reused-files=0"), "{}", out.stderr());
+    project.write(file, "short");
+    project.edit("src/a.rs", "n = 5", "n = 6");
+    run(0, "0");
+    project.write(file, &"x".repeat(48));
+    project.edit("src/a.rs", "n = 6", "n = 7");
+    run(0, "0");
+    #[cfg(unix)]
+    {
+        let outside = Project::empty("rust-reuse-link");
+        outside.write("file", "untouched");
+        std::fs::remove_file(project.root.join(file)).unwrap();
+        std::os::unix::fs::symlink(outside.root.join("file"), project.root.join(file)).unwrap();
+        project.edit("src/a.rs", "n = 7", "n = 8");
+        run(0, "0");
+        assert_eq!(outside.read("file"), "untouched");
+    }
+}
+
+#[test]
+fn rust_assertions_in_test_files_keep_their_own_calls_across_modules() {
+    let project = Project::empty("rust-markers");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        "pub mod other;\npub fn accepts(n: i32) -> bool {\n    n > 0 && n < 8\n}\n",
+    );
+    project.write(
+        "src/other.rs",
+        "pub fn choice() -> Option<i32> {\n    Some(7)\n}\n",
+    );
+    project.write(
+        "tests/check.rs",
+        r#"#[test]
+fn bounds() {
+    assert!(w::accepts(3), "valid");
+    assert!(!w::accepts(9));
+    #[cfg(any())]
+    assert!(w::accepts(0));
+}
+#[test]
+fn choice() {
+    if let Some(value) = w::other::choice() {
+        assert!(matches!(value, 6 | 7));
+    } else {
+        panic!();
+    }
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--tests"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    for (location, present, absent) in [
+        ("src/lib.rs:3", "bounds", "choice"),
+        ("src/other.rs:2", "choice", "bounds"),
+    ] {
+        let line = project
+            .supercov(&["runs", "latest", "line", location])
+            .succeeds();
+        assert!(line.contains(present) && !line.contains(absent), "{line}");
+    }
+}
+
 /// A test can invoke Cargo again on the measured crate without inheriting
 /// the outer build's flags. Its program still writes into that test's region.
 #[test]
@@ -13869,6 +14020,87 @@ fn rust_results_across_worker_batches_keep_their_own_hits() {
     );
 }
 
+/// The latest successful run supplies durations. The long test and one
+/// other test must enter before either short test can finish. No sleep
+/// decides the order: each short test waits for the long one's signal.
+#[test]
+fn rust_parallel_tests_start_the_slowest_case_early_and_keep_each_result() {
+    let project = Project::empty("rust-duration-order");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn value() -> u32 { 42 }
+#[cfg(test)]
+fn short() {
+    if let Some(flag) = std::env::var_os("LONG_TEST_STARTED") {
+        let start = std::time::Instant::now();
+        while !std::path::Path::new(&flag).exists() {
+            assert!(start.elapsed().as_secs() < 15, "long case still queued");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+#[test] fn a() { short(); }
+#[test] fn b() { short(); }
+#[test] fn z() {
+    if let Some(flag) = std::env::var_os("LONG_TEST_STARTED") {
+        std::fs::write(flag, "").unwrap();
+    }
+    assert_eq!(value(), 42);
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    let command = ["--", "cargo", "test", "--lib", "--", "--test-threads=2"];
+    project.supercov(&command).succeeds();
+    let file = format!(".supercov/runs/{}/test-executions.json", project.latest());
+    let mut previous: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
+    let tests = previous["tests"].as_array_mut().unwrap();
+    assert_eq!(tests.len(), 3);
+    for record in tests {
+        let name = record["test"]["name"].as_str().unwrap();
+        record["durationMs"] = match name {
+            "src/lib.rs::z" => 10000.into(),
+            "src/lib.rs::a" => 1.into(),
+            _ => serde_json::Value::Null,
+        };
+    }
+    project.write(&file, &previous.to_string());
+    let signal = Project::empty("rust-duration-signal");
+    let flag = signal.root.join("started");
+    let ran = project.supercov_with(&command, &[("LONG_TEST_STARTED", flag.to_str().unwrap())]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(flag.is_file());
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:1"])
+        .succeeds();
+    assert!(
+        line.contains("::z") && !line.contains("::a") && !line.contains("::b"),
+        "{line}"
+    );
+    // Unavailable history is never a reason to lose a test.
+    let history = || format!(".supercov/runs/{}/test-executions.json", project.latest());
+    for (operation, site) in [
+        ("read_dir", "run-store.discover-runs"),
+        ("read", "rust-test-runner.read-history"),
+    ] {
+        let fault = format!("fs.{operation}#{site}");
+        let ran = project.supercov_with(&command, &[("SUPERCOV_TEST_FAULT", &fault)]);
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        assert!(fired_at(&ran.stderr(), site), "{}", ran.stderr());
+        let published: serde_json::Value = serde_json::from_str(&project.read(&history())).unwrap();
+        assert_eq!(published["tests"].as_array().unwrap().len(), 3);
+    }
+    std::fs::remove_file(project.root.join(history())).unwrap();
+    project.supercov(&command).succeeds();
+    let path = project.root.join(history());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    project.supercov(&command).succeeds();
+    project.write(&history(), "{");
+    project.supercov(&command).succeeds();
+}
+
 #[test]
 fn rust_serial_tests_finish_in_order_and_keep_distinct_evidence() {
     for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads=1"][..])] {
@@ -19669,8 +19901,8 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.canonicalize@1",
             "fs.read_dir@2",
             "fs.file_type@1",
-            "fs.create_dir_all@9",
-            "fs.rename@6",
+            "fs.create_dir_all#rust-owned-doctests.packages => rust-owned-doctests.packages",
+            "fs.rename#lifecycle.publish-metadata => lifecycle.publish-metadata",
             "fs.open_with#evidence-archive.write-entries.open-with => evidence-archive.write-entries.open-with",
             "fs.canonicalize@9",
             "fs.canonicalize@10",
@@ -19681,9 +19913,9 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read_to_string@6",
             "fs.write@3",
             "fs.write#rust-project.write-runtime => rust-project.write-runtime",
-            "fs.create_dir_all@8",
-            "fs.create_dir_all@10",
-            "fs.rename@3",
+            "fs.create_dir_all#rust-test-runner.evidence-root => rust-test-runner.evidence-root",
+            "fs.create_dir_all#rust-build-cache.write => rust-build-cache.write",
+            "fs.rename#rust-build-cache.write => rust-build-cache.write",
             // The fifth open can be the optional archive directory sync on
             // Windows. Name the binary and the completed archive separately.
             "fs.open#rust-build-cache.open-artifact => rust-build-cache.open-artifact",
@@ -19702,12 +19934,12 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read@5",
             "fs.open@1",
             "fs.read_dir@5",
-            "fs.create_dir_all@7",
+            "fs.create_dir_all#rust-run.target => rust-run.target",
             "fs.read_dir@11",
             "fs.read_dir#7@3",
-            "fs.create_dir_all#10",
-            "fs.create_dir_all#11",
-            "fs.create_dir_all#17",
+            "fs.create_dir_all#evidence-archive.write-entries.create-dir-all => evidence-archive.write-entries.create-dir-all",
+            "fs.create_dir_all#rust-run.discard-evidence => rust-run.discard-evidence",
+            "fs.create_dir_all#rust-run.finalize => rust-run.finalize",
             "fs.canonicalize#12",
             "fs.canonicalize#13",
             "fs.canonicalize#14",
@@ -19758,7 +19990,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // The attempts' directory, Supercov's own path, Cargo's
                 // runner configuration resolved, the attempts listed and
                 // read, an attempt's evidence listed.
-                "fs.create_dir_all#8",
+                "fs.create_dir_all#rust-owned-nextest.attempts => rust-owned-nextest.attempts",
                 "fs.canonicalize#12",
                 "fs.canonicalize#5@3",
                 "fs.read_dir#8",
