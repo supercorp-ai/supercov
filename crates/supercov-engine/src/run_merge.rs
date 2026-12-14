@@ -65,14 +65,16 @@ fn repeated_scopes(
     replacement: std::ops::Range<usize>,
     out: &mut Vec<u8>,
 ) -> Option<()> {
-    let mut events = text.strip_prefix('[')?.strip_suffix(']')?;
+    // The caller has parsed a JSON value containing a scope key.
+    // If it is an array, it is nonempty and ends with a closing bracket.
+    let mut events = text.strip_prefix('[')?;
     if events.contains('\\') || original[1..].contains(['{', '[']) {
         return None;
     }
     const KEY: &str = r#","scope":"#;
     let suffix = format!("{original}}}");
     let mut parts = Vec::new();
-    while !events.is_empty() {
+    loop {
         let (prefix, tail) = events.split_once(KEY)?;
         events = tail.strip_prefix(&suffix)?;
         // RawValue accepts arbitrary nesting. Keep the recursive parser's
@@ -81,29 +83,31 @@ fn repeated_scopes(
         if prefix.contains(r#""scope""#) {
             return None;
         }
-        let mut depth = 0i32;
-        for byte in prefix.split('"').step_by(2).flat_map(str::bytes) {
-            match byte {
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => depth -= 1,
-                _ => continue,
-            }
-            if depth > 4 {
-                return None;
-            }
-        }
+        let depth =
+            prefix
+                .split('"')
+                .step_by(2)
+                .flat_map(str::bytes)
+                .try_fold(0i32, |depth, byte| match byte {
+                    b'{' | b'[' => (depth < 4).then_some(depth + 1),
+                    b'}' | b']' => Some(depth - 1),
+                    _ => Some(depth),
+                })?;
         if depth != 1 {
             return None;
         }
         parts.push(prefix);
+        if events == "]" {
+            break;
+        }
     }
     out.push(b'[');
-    for prefix in parts {
+    parts.into_iter().for_each(|prefix| {
         out.extend_from_slice(prefix.as_bytes());
         out.extend_from_slice(KEY.as_bytes());
         out.extend_from_within(replacement.clone());
         out.push(b'}');
-    }
+    });
     out.push(b']');
     Some(())
 }
@@ -3098,6 +3102,14 @@ mod tests {
 
     #[test]
     fn inline_server_scopes_match_a_recursive_rewrite() {
+        let nested = br#"{"scope":{"meta":{}},"server":[{"id":"a","scope":{"meta":{}}}]}"#;
+        let mut expected = serde_json::from_slice::<Value>(nested).unwrap();
+        rewrite_scope_run_ids(&mut expected, "new");
+        let rewritten = rewritten_contents(nested, "new", None).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&rewritten).unwrap(),
+            expected
+        );
         for server in [
             r#"[{"type":"values","scope":{}},{"id":"{","vector":{"values":[true]},"scope":{}}]"#,
             r#"[{"id":"one","scope":{}},{"id":"two","scope":{"runId":"other"}}]"#,

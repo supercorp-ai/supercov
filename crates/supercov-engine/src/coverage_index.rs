@@ -198,8 +198,10 @@ fn get_usize(record: &[u8], offset: usize) -> usize {
 
 #[derive(Default)]
 struct StringTable {
-    ids: crate::interned::FastMap<String, u32>,
-    strings: Vec<String>,
+    // The lookup and the output order share the same allocation, even
+    // for the millions of phase names used just once per view.
+    ids: crate::interned::FastMap<Id, u32>,
+    strings: Vec<Id>,
     // Keep each allocation alive: its address can then identify repeated Id
     // references without hashing the same long test name for every line.
     shared_ids: crate::interned::FastMap<usize, (Id, u32)>,
@@ -274,23 +276,29 @@ impl StringTable {
         }
         // Different allocations of identical text still use the same string
         // table entry, including IDs built outside the report's interner.
-        let id = self.intern(value.as_str());
+        let id = self.intern_with(value, || value.clone());
         self.shared_ids.insert(allocation, (value.clone(), id));
         id
     }
 
     fn intern(&mut self, value: &str) -> u32 {
+        self.intern_with(value, || Id::from(value))
+    }
+
+    fn intern_with(&mut self, value: &str, own: impl FnOnce() -> Id) -> u32 {
         if let Some(id) = self.ids.get(value) {
             return *id;
         }
         let id = usize_u32(self.strings.len());
-        self.ids.insert(value.into(), id);
-        self.strings.push(value.into());
+        let name = own();
+        self.ids.insert(name.clone(), id);
+        self.strings.push(name);
         id
     }
 
     fn sections(self) -> [QueryIndexSection; 2] {
-        let mut blob = Vec::new();
+        drop((self.ids, self.shared_ids));
+        let mut blob = Vec::with_capacity(self.strings.iter().map(|name| name.len()).sum());
         let mut records = Vec::with_capacity(self.strings.len() * STRING_RECORD_SIZE);
         // Every index interns its views' names, so there are strings.
         self.strings.iter().for_each(|string| {
@@ -1280,9 +1288,7 @@ fn projection_record(
     for phase in phase_rows(view, rows)
         .filter(|phase| selected.is_none_or(|selected| selected.contains(phase.test.as_str())))
     {
-        for (sum, count) in attribution.iter_mut().zip(phase.events) {
-            *sum += count;
-        }
+        attribution = std::array::from_fn(|i| attribution[i] + phase.events[i]);
     }
     attribution
         .into_iter()
@@ -2079,7 +2085,7 @@ where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
-    sections_from(views, false, None, |_| &[])
+    coverage_index_sections_with_whole_passed(views, false)
 }
 
 /// [`coverage_index_sections_from`], told whether the passed view is the
