@@ -140,7 +140,6 @@ export function atomicRenameSync(source, destination) {
  */
 const journals = new Map();
 export function appendEvidenceRecord(directory, prefix, payload) {
-    const line = `${JSON.stringify(payload)}\n`;
     // One journal per directory and writer: a process may write into more
     // than one evidence directory over its life (a strong pass's resident
     // Jest, one per job).
@@ -166,6 +165,36 @@ export function appendEvidenceRecord(directory, prefix, payload) {
     const append = process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1"
         ? appendJsonLineDurableSync
         : appendJsonLineSync;
+    // A single test with thousands of assertion phases can exceed
+    // V8's maximum string length. Keep one JSON line in this writer's
+    // journal, with the terminating newline only after the last event.
+    const batch = 16384;
+    if (Array.isArray(payload.server) && payload.server.length > batch) {
+        const { server, ...rest } = payload;
+        makeDirectory(directory);
+        const descriptor = openSync(journal.path, "a", fileMode());
+        const write = text => {
+            writeFileSync(descriptor, text);
+            journal.size += Buffer.byteLength(text);
+        };
+        try {
+            const head = JSON.stringify(rest);
+            write(head.slice(0, -1) + (head === "{}" ? "" : ",") + '"server":[');
+            for (let at = 0; at < server.length; at += batch) {
+                const part = JSON.stringify(server.slice(at, at + batch));
+                write((at ? "," : "") + part.slice(1, -1));
+            }
+            write("]}\n");
+            fsyncSync(descriptor);
+        }
+        finally {
+            closeSync(descriptor);
+        }
+        openToAll(journal.path);
+        fsyncDirectory(directory);
+        return;
+    }
+    const line = `${JSON.stringify(payload)}\n`;
     append(journal.path, line);
     journal.size += Buffer.byteLength(line);
 }

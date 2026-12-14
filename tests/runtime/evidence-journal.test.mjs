@@ -88,3 +88,50 @@ test('completed journal records survive a killed writer', { skip: process.platfo
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('large event lists stay in one complete result between ordinary records', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-large-journal-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const { appendEvidenceRecord } = await import(atomic);
+  const server = Array.from({ length: 33001 }, (_, i) => ({
+    type: 'hit', id: `hit "\nλ${i}`, phaseId: String(i % 14), scope: 'previous',
+  }));
+  const expected = [{ test: 'before' }, { test: 'large', server }, { test: 'after' }];
+  for (const result of expected) appendEvidenceRecord(directory, 'node_test', result);
+  assert.equal(fs.readdirSync(directory).length, 1);
+  assert.deepEqual(records(directory), expected);
+});
+
+test('large buffered journals preserve order and report a failed write', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-buffered-journal-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const previous = process.env.SUPERCOV_SERVER_EVIDENCE_ROOT;
+  process.env.SUPERCOV_SERVER_EVIDENCE_ROOT = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SUPERCOV_SERVER_EVIDENCE_ROOT;
+    else process.env.SUPERCOV_SERVER_EVIDENCE_ROOT = previous;
+  });
+  const runtime = await import('../../runtime/javascript/runtime.mjs');
+  const { runnerExecutionScope, readScopedServerEvidence } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const { serverEvidencePath } = await import('../../runtime/javascript/transport.mjs');
+  const record = (name, count) => {
+    const scope = runnerExecutionScope({ runner: 'node:test', name });
+    runtime.beginBufferedServerEvidence(scope);
+    runtime.withCoverageCarrier({ version: 1, scope }, () => {
+      for (let i = 0; i < count; i++) runtime.coverageHit(name + i);
+    });
+    return scope;
+  };
+  const scope = record('large', 16385);
+  const journal = runtime.flushBufferedServerEvidence(scope);
+  const events = readScopedServerEvidence(scope, journal);
+  assert.equal(events.length, 16386);
+  assert.equal(events[0].type, 'values');
+  for (let i = 1; i < events.length; i++) {
+    assert.equal(events[i].id, 'large' + (i - 1));
+    assert.equal(events[i].scope, events[0].scope);
+  }
+  const blocked = record('blocked', 1);
+  fs.mkdirSync(serverEvidencePath(blocked), { recursive: true });
+  assert.throws(() => runtime.flushBufferedServerEvidence(blocked), { code: 'SUPERCOV_EVIDENCE_TRANSPORT_FAILED' });
+});
