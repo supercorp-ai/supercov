@@ -159,6 +159,20 @@ jobs:
         with:
           job: check (${{ matrix.node }}, ${{ matrix.part }})
           id: check-${{ matrix.node }}-${{ matrix.part }}
+      # A tiny functional fixture can't detect keeping all the original
+      # and rewritten archives resident at once. Limit the test process
+      # and its swap together, leaving the runner outside that cgroup.
+      - name: Merge eight independent runs within 512 MiB
+        if: matrix.part == 1 && matrix.node == 24 && runner.os == 'Linux'
+        run: |
+          engine=$(cargo test --locked -p supercov-engine --lib --no-run --message-format=json |
+            jq -r 'select(.executable != null) | .executable')
+          test -x "$engine"
+          docker run --rm --network=none --cap-drop=ALL --memory=512m --memory-swap=512m \
+            --user "$(id -u):$(id -g)" -v "$engine:/engine:ro" ubuntu:24.04 \
+            /engine --ignored --exact run_merge::tests::independent_jobs_under_a_memory_limit |
+            tee "$RUNNER_TEMP/merge-memory.log"
+          grep -F '1 passed' "$RUNNER_TEMP/merge-memory.log"
       # Doctests, which nextest does not run, and the tooling checks: with
       # the first part, which is dealt that much less of the tests.
       - if: matrix.part == 1

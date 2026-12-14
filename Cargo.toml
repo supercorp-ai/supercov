@@ -50,7 +50,7 @@ oxc_traverse = "0.133.0"
 rustc-hash = "2.1"
 schemars = { version = "1.2.2", default-features = false, features = ["derive", "std", "preserve_order"] }
 siphasher = "1.0"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["preserve_order", "raw_value"] }
 sha2 = "0.10"
 supercov-contracts = { version = "=5.1.2", path = "crates/supercov-contracts" }

@@ -2429,6 +2429,11 @@ mod tests {
                 contents,
             });
         }
+        replace_archive(root, id, entries);
+    }
+
+    fn replace_archive(root: &Path, id: &str, entries: Vec<EvidenceArchiveEntry>) {
+        let directory = root.join(".supercov/runs").join(id);
         let archive =
             crate::evidence_archive::write_archive(entries, &directory.join("evidence.raw.gz"))
                 .unwrap();
@@ -3177,7 +3182,11 @@ mod tests {
     /// The merged run's archive entries named `mutants.json`, at any depth,
     /// and the one at its top read.
     fn merged_mutants_file(root: &Path) -> (Vec<String>, crate::js_mutant_links::MutantsFile) {
-        let archive = read_archive(&root.join(".supercov/runs/merged/evidence.raw.gz")).unwrap();
+        let archive = crate::evidence_archive::read_archive_selected(
+            &root.join(".supercov/runs/merged/evidence.raw.gz"),
+            |path| path.ends_with("mutants.json"),
+        )
+        .unwrap();
         let named = archive
             .iter()
             .filter(|entry| entry.path.ends_with("mutants.json"))
@@ -3495,51 +3504,74 @@ mod tests {
     /// full read of the merged archive would give it.
     #[test]
     fn independent_jobs_keep_their_attempts_and_the_full_mutation_plan() {
+        independent_jobs(2, 8, 8);
+    }
+
+    // The Linux check runs this copy in its own memory cgroup. The test
+    // names alone account for 512 MiB of inline scopes across the jobs.
+    #[test]
+    #[ignore = "requires a separate 512 MiB container"]
+    fn independent_jobs_under_a_memory_limit() {
+        independent_jobs(16, 1024, 4096);
+    }
+
+    fn independent_jobs(attempts_per_job: usize, hits: usize, name_bytes: usize) {
         use crate::coverage_report::{ArchiveReportRequest, ExitCodeInput, archive_request};
         use crate::strong_plan::plan_for_archive;
         use serde_json::json;
         let root = temporary();
         let jobs = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let mut expected_attempts = BTreeSet::new();
         for (i, id) in jobs.iter().enumerate() {
             let directory = create_analyzable_test_run(&root, id);
             list_mutants(&root, id, Some(&["src/app.js"]), &[]);
             save_verdicts(&root, id, "stryker-js@10.1.1", &[(TRUE, "killed")]);
-            let entries = read_archive(&directory.join("evidence.raw.gz")).unwrap();
-            let entry = entries
+            let mut entries = read_archive(&directory.join("evidence.raw.gz")).unwrap();
+            let at = entries
                 .iter()
-                .find(|e| e.path == "worker/mcdc.json")
+                .position(|e| e.path == "worker/mcdc.json")
                 .unwrap();
+            let entry = entries.remove(at);
             let mut raw: serde_json::Value = serde_json::from_slice(&entry.contents).unwrap();
-            let scope = json!({"version":1,"runId":id,"workerId":"w","testId":"test",
-                               "testKey":"test","retry":0,"attemptId":id});
-            raw["scope"] = scope.clone();
-            raw["durationMs"] = json!(i + 1);
-            raw["runtime"] = json!([]);
-            let mut records = vec![
-                json!({"type":"hit","id":"statement","scope":scope}),
+            for attempt in 0..attempts_per_job {
+                let key = format!("{id}-{attempt}");
+                expected_attempts.insert(key.clone());
+                let scope = json!({"version":1,"runId":id,"workerId":"w","testId":"test",
+                               "testKey":"t".repeat(name_bytes),"retry":0,"attemptId":key});
+                raw["scope"] = scope.clone();
+                raw["durationMs"] = json!(i + 1);
+                raw["runtime"] = json!([]);
+                let mut records = (0..hits)
+                    .map(|time| json!({"type":"hit","id":"statement","timestampMs":time}))
+                    .collect::<Vec<_>>();
+                records[0]["scope"] = scope.clone();
+                records.extend([
                 json!({"type":"decision","id":"decision","vector":{"values":[true,i%2==0],"outcome":i%2==0}}),
                 json!({"type":"comparison","id":"comparison","outcome":"lt"}),
                 json!({"type":"logical","id":"logical","outcome":"RT"}),
-            ];
-            if i % 2 == 0 {
-                records.push(json!({"type":"values"}));
+            ]);
+                if i % 2 == 0 {
+                    records.push(json!({"type":"values"}));
+                }
+                let journal = records
+                    .iter()
+                    .map(|record| record.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for record in &mut records {
+                    record["scope"] = scope.clone();
+                }
+                raw["server"] = serde_json::Value::Array(records);
+                entries.push(EvidenceArchiveEntry {
+                    path: format!("worker-{attempt}.mcdc.jsonl"),
+                    contents: format!("{raw}\n").into_bytes(),
+                });
+                entries.push(EvidenceArchiveEntry {
+                    path: format!("server/worker-{attempt}.jsonl"),
+                    contents: format!("{journal}\n").into_bytes(),
+                });
             }
-            let journal = records
-                .iter()
-                .map(|record| record.to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            for record in &mut records {
-                record["scope"] = scope.clone();
-            }
-            raw["server"] = json!(records);
-            rewrite_entry(
-                &root,
-                id,
-                &entry.path,
-                Some(serde_json::to_vec(&raw).unwrap()),
-            );
-            rewrite_entry(&root, id, "server/worker.jsonl", Some(journal.into_bytes()));
+            replace_archive(&root, id, entries);
         }
         merge_noted(&root, &jobs);
         let request = ArchiveReportRequest {
@@ -3554,9 +3586,16 @@ mod tests {
         let attempts = full
             .raw_results
             .iter()
-            .map(|raw| raw.scope.as_ref().unwrap().attempt_id.as_str())
+            .map(|raw| raw.scope.as_ref().unwrap().attempt_id.clone())
             .collect::<BTreeSet<_>>();
-        assert_eq!(attempts, BTreeSet::from(jobs));
+        assert_eq!(attempts, expected_attempts);
+        assert_eq!(full.raw_results.len(), attempts_per_job * jobs.len());
+        for raw in &full.raw_results {
+            assert_eq!(
+                raw.server.iter().filter(|r| r.record_type == "hit").count(),
+                hits
+            );
+        }
         let expected =
             crate::strong_plan::plan(&full.raw_results, merged_mutants_file(&root).1).unwrap();
         let actual = plan_for_archive(&request, &root).unwrap().plan.unwrap();

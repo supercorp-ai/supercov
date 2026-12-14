@@ -46,7 +46,40 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: merge-replay
+          cache-on-failure: true
+      - name: Trace native resident memory by processing stage
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          for name, points in {
+            'coverage_report.rs': [('raw_results.extend(journal_results);','parsed'), ('drop(by_scope);','joined'), ('resolve_probe_places(&mut raw_results,','folded'), ('separate_repeated_executions(&mut raw_results);','resolved'), ('drop(entries);','validated')],
+            'strong_plan.rs':[('let mut whole = observations(raw_results);','planning'),('let mut seen = Vec::<Seen>::new();','whole'),('for (record, (raw, own)) in raw_results.iter().zip(observed)','observed'),('let test_stems = tests','by_point')],
+            'run_store.rs':[('let passed_is_whole = crate::coverage_report::passing_is_every_result','making index')],
+          }.items():
+              p=Path('crates/supercov-engine/src')/name
+              s=p.read_text()
+              for needle, label in points:
+                  pos=s.index(needle)
+                  s=s[:pos]+'eprintln!("stage '+label+' {:?}",std::fs::read_to_string("/proc/self/status").unwrap().lines().filter(|l| l.starts_with("VmRSS")||l.starts_with("VmHWM")).collect::<Vec<_>>());\n'+s[pos:]
+              p.write_text(s)
+          PY
       - run: cargo build --locked --profile measure --bin supercov
+      - name: Compare the published 5.1.2 native binary under the same limit
+        run: |
+          set -euo pipefail
+          mkdir control
+          cp -a replay/.supercov control/
+          tar -xzf "$(npm pack --silent --ignore-scripts @supercov/cli-linux-x64-gnu@5.1.2)" package/bin/supercov
+          docker run --rm --memory=10g --memory-swap=10g --network=none --pids-limit=160 \
+            --cap-drop=ALL --user "$(id -u):$(id -g)" -v "$PWD/package/bin/supercov:/usr/bin/supercov:ro" \
+            -v "$PWD/control:/w" -w /w ubuntu:24.04 bash -c '
+              runs=(.supercov/runs/run_*)
+              test "${#runs[@]}" = 8 || exit 1
+              supercov --version
+              supercov merge "${runs[@]##*/}"
+              echo "code=$? seconds=$SECONDS peak=$(cat /sys/fs/cgroup/memory.peak)"
+              cat /sys/fs/cgroup/memory.events
+            '
       - name: Merge in a private PID namespace with a hard memory cap
         run: |
           docker run --name replay --memory=10g --memory-swap=10g --network=none --pids-limit=160 \
@@ -55,7 +88,7 @@ jobs:
               runs=(.supercov/runs/run_*)
               test "${#runs[@]}" = 8 || exit 1
               set -o pipefail
-              supercov merge "${runs[@]##*/}" 2>&1 | tee /w/merge.log &
+              supercov merge "${runs[@]##*/}" > /w/merge.log 2>&1 &
               pid=$!
               while kill -0 "$pid" 2>/dev/null; do
                 echo "seconds=$SECONDS peak=$(cat /sys/fs/cgroup/memory.peak) runs=$(ls .supercov/runs | wc -l) work=$(du -sh .supercov/work 2>/dev/null || true)"
@@ -63,13 +96,14 @@ jobs:
               done
               wait "$pid"
               code=$?
-              if [ "$code" = 0 ]; then
-                merged=$(grep -o "merged run run_[0-9a-f]*" /w/merge.log | cut -d" " -f3)
+              cat /w/merge.log
+              merged=$(ls -t .supercov/runs | head -1)
+              if [ "$(ls .supercov/runs | wc -l)" = 9 ]; then
                 echo "Checking report for $merged"
                 supercov runs "$merged" mutants --format jsonl --output mutants.jsonl &&
                   test -s mutants.jsonl && wc -l mutants.jsonl &&
                   supercov runs pack "$merged" --for merge --output merged.tgz && test -s merged.tgz
-                code=$?
+                code=$((code + $?))
               fi
               echo "peak=$(cat /sys/fs/cgroup/memory.peak)"
               cat /sys/fs/cgroup/memory.events

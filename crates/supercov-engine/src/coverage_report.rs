@@ -611,7 +611,7 @@ pub struct ServerRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope: Option<ExecutionScope>,
+    pub scope: Option<std::sync::Arc<ExecutionScope>>,
     /// Made while the server handled a request that named no test -- a
     /// webhook a mock server sends -- numbered per request in its process.
     /// Only such work is credited by time: start-up and a test process's own
@@ -671,7 +671,7 @@ impl TryFrom<ServerRecordWire> for ServerRecord {
             id,
             timestamp_ms: record.timestamp_ms,
             phase_id: record.phase_id,
-            scope: record.scope,
+            scope: record.scope.map(Into::into),
             request: record.request,
             outcome: record.outcome,
         })
@@ -4386,7 +4386,7 @@ fn parse_scoped_server_records<'a>(
             corrupt_records: 0,
             corrupt_files: 0,
         };
-        let mut current: Option<ExecutionScope> = None;
+        let mut current = None;
         for line in entry.contents.split(|byte| *byte == b'\n') {
             if line.is_empty() {
                 continue;
@@ -4516,6 +4516,7 @@ fn fold_server_values(raw_results: &mut [RawTestResult]) -> Result<(), ReportErr
             };
             logicals.entry(id).or_default().insert((right, truthy));
         }
+        kept.shrink_to_fit();
         raw.server = kept;
         // A test whose server recorded no value keeps its snapshots as they
         // were.
@@ -4822,6 +4823,18 @@ fn archive_request_from<D>(
         for mut raw in parsed {
             if compact {
                 counts.push(pack_test_server(&mut raw)?);
+            } else {
+                // A server can repeat its whole scope on every single hit.
+                // Keep one allocation for each consecutive equal scope.
+                let mut previous = None;
+                for record in &mut raw.server {
+                    if record.scope == previous {
+                        record.scope.clone_from(&previous);
+                    } else {
+                        previous.clone_from(&record.scope);
+                    }
+                }
+                raw.server.shrink_to_fit();
             }
             into.push(raw);
         }
@@ -4952,15 +4965,19 @@ fn archive_request_from<D>(
     // A file's records are together and share its scope: the result they
     // join is looked up when the scope changes.
     let mut last: Option<(ExecutionScope, usize)> = None;
-    let mut seen = FastMap::<usize, FastMap<u64, Vec<usize>>>::default();
     for chunk in scoped.chunks(32) {
+        // Recreate a result's lookup from its retained records if a later
+        // batch names it again. Earlier batches need no resident index.
+        let mut seen = FastMap::<usize, FastMap<u64, Vec<usize>>>::default();
         let batch = parse_scoped_server_records(chunk.iter().copied());
         scoped_server_records += work(&batch.records);
         scoped_corrupt_records += batch.corrupt_records;
         scoped_corrupt_files += batch.corrupt_files;
         let mut packed = BTreeSet::new();
         for record in batch.records {
-            let Some(scope) = &record.scope else { continue };
+            let Some(scope) = record.scope.as_deref() else {
+                continue;
+            };
             let index = match &last {
                 Some((last_scope, index)) if last_scope == scope => *index,
                 _ => {
@@ -5002,7 +5019,6 @@ fn archive_request_from<D>(
             server[index] += pack_test_server(&mut raw_results[index])?;
         }
     }
-    drop(seen);
     drop(by_scope);
 
     // Background evidence by the process that wrote it: `<writer>-<n>.jsonl`.
@@ -5302,6 +5318,7 @@ impl<'a> ProbePlaces<'a> {
             raw.server.push(record);
             raw.server.extend(copies);
         }
+        raw.server.shrink_to_fit();
     }
 
     /// A point's id in place of the name `~p<key>.<place>` labels it by,
@@ -8928,6 +8945,63 @@ mod tests {
                 "server-process".into()
             )
         );
+    }
+
+    #[test]
+    fn planning_rejects_bad_values_in_inline_and_journal_server_work() {
+        let scope = ExecutionScope {
+            version: 1,
+            run_id: "run".into(),
+            worker_id: "w".into(),
+            test_id: "t".into(),
+            test_key: "t".into(),
+            retry: 0,
+            attempt_id: "a".into(),
+        };
+        let invalid =
+            serde_json::json!({"type":"logical","id":"bad","outcome":"unknown","scope":scope});
+        for source in ["worker/mcdc.json", "test.mcdc.jsonl", "server/test.jsonl"] {
+            let mut result = raw("t", 0, "passed", &[]);
+            result.scope = Some(scope.clone());
+            let mut entries = vec![EvidenceArchiveEntry {
+                path: "manifest.json".into(),
+                contents: serde_json::to_vec(
+                    &serde_json::json!({"points":[],"decisions":[],"branches":[],"limitations":[]}),
+                )
+                .unwrap(),
+            }];
+            let path = if source.starts_with("server/") {
+                entries.push(EvidenceArchiveEntry {
+                    path: source.into(),
+                    contents: serde_json::to_vec(&invalid).unwrap(),
+                });
+                "worker/mcdc.json"
+            } else {
+                result
+                    .server
+                    .push(serde_json::from_value(invalid.clone()).unwrap());
+                source
+            };
+            entries.push(EvidenceArchiveEntry {
+                path: path.into(),
+                contents: format!("{}\n", serde_json::to_string(&result).unwrap()).into_bytes(),
+            });
+            let archive_path = archive(entries);
+            let request = ArchiveReportRequest {
+                archive_path: archive_path.clone(),
+                run_id: "run".into(),
+                generated_at: "time".into(),
+                integrity: None,
+                test_exit_code: ExitCodeInput::Missing,
+                test_filter: None,
+            };
+            let error = archive_tests_and_mutants(&request).err();
+            fs::remove_dir_all(archive_path.parent().unwrap()).unwrap();
+            assert!(
+                matches!(&error,Some(ReportError::InvalidServerRecord(message)) if message.contains("unknown")),
+                "{source}: {error:?}"
+            );
+        }
     }
 
     /// A server's value record without its outcome, or a `mutants.json`
