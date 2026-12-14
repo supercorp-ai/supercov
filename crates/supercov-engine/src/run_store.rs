@@ -1235,8 +1235,8 @@ fn index_sections(
             CoverageViewId::Failed,
         ]
     };
-    let mut sections = crate::coverage_index::coverage_index_sections_with_whole_passed(
-        crate::coverage_report::coverage_views(&normalized, views, Some(transport))?
+    let mut sections = crate::coverage_index::sections_for_views(
+        crate::coverage_report::views_with_phases(&normalized, views, Some(transport), true)?
             .map(|view| view.map_err(RunIndexError::Report)),
         passed_is_whole,
     )?;

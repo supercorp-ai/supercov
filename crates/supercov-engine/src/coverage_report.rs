@@ -664,7 +664,8 @@ pub const SERVER_VALUES_RECORD: &str = "values";
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ServerRecordWire {
+#[serde(bound(deserialize = "S: Deserialize<'de>"))]
+struct ServerRecordWire<S = ExecutionScope> {
     #[serde(rename = "type")]
     record_type: String,
     #[serde(default)]
@@ -678,7 +679,7 @@ struct ServerRecordWire {
     #[serde(default)]
     phase_id: Option<String>,
     #[serde(default)]
-    scope: Option<ExecutionScope>,
+    scope: Option<S>,
     #[serde(default)]
     request: Option<u64>,
     #[serde(default)]
@@ -689,11 +690,22 @@ impl TryFrom<ServerRecordWire> for ServerRecord {
     type Error = &'static str;
 
     fn try_from(record: ServerRecordWire) -> Result<Self, Self::Error> {
+        record.finish(|scope| Ok(scope.into()), |error| error)
+    }
+}
+
+impl<S> ServerRecordWire<S> {
+    fn finish<E>(
+        self,
+        scope: impl FnOnce(S) -> Result<std::sync::Arc<ExecutionScope>, E>,
+        invalid: impl FnOnce(&'static str) -> E,
+    ) -> Result<ServerRecord, E> {
+        let record = self;
         let id = match (record.id, record.meta) {
-            (Some(_), Some(_)) => return Err("a record with both `id` and `meta`"),
+            (Some(_), Some(_)) => return Err(invalid("a record with both `id` and `meta`")),
             (id, meta) => id.or(meta.map(|meta| meta.id)),
         };
-        Ok(Self {
+        Ok(ServerRecord {
             probe: ServerProbe {
                 record_type: record.record_type,
                 vector: record.vector,
@@ -704,7 +716,7 @@ impl TryFrom<ServerRecordWire> for ServerRecord {
             context: crate::coverage_report::ServerContext {
                 timestamp_ms: record.timestamp_ms,
                 phase_id: record.phase_id,
-                scope: record.scope.map(Into::into),
+                scope: record.scope.map(scope).transpose()?,
                 request: record.request,
             }
             .into(),
@@ -844,15 +856,29 @@ fn server_records<'de, D: serde::Deserializer<'de>>(
         ) -> Result<Self::Value, A::Error> {
             let mut records = Vec::new();
             let mut previous = None::<std::sync::Arc<ServerContext>>;
-            while let Some(mut record) = seq.next_element::<ServerRecord>()? {
-                if let Some(last) = &previous {
-                    if record.context == *last {
-                        record.context = last.clone();
-                    } else if record.context.scope == last.scope {
-                        std::sync::Arc::make_mut(&mut record.context)
-                            .scope
-                            .clone_from(&last.scope);
-                    }
+            // The scope is often three quarters of an inline event. Parse
+            // and validate it once per distinct spelling, within this test.
+            type Scope = Box<serde_json::value::RawValue>;
+            let mut cached = None::<(Scope, std::sync::Arc<ExecutionScope>)>;
+            let mut read_scope = |text: Scope| {
+                if let Some((prior, scope)) = &cached
+                    && prior.get() == text.get()
+                {
+                    return Ok(scope.clone());
+                }
+                let scope = std::sync::Arc::new(
+                    serde_json::from_str::<ExecutionScope>(text.get())
+                        .map_err(serde::de::Error::custom)?,
+                );
+                cached = Some((text, scope.clone()));
+                Ok(scope)
+            };
+            while let Some(wire) = seq.next_element::<ServerRecordWire<Scope>>()? {
+                let mut record = wire.finish(&mut read_scope, serde::de::Error::custom)?;
+                if let Some(last) = &previous
+                    && record.context == *last
+                {
+                    record.context = last.clone();
                 }
                 previous = Some(record.context.clone());
                 records.push(record);
@@ -2012,8 +2038,17 @@ struct MutableTest {
 }
 
 #[derive(Clone)]
-struct MutablePhase {
-    phase: CoveragePhase,
+pub(crate) struct PhaseRow<'r> {
+    pub phase: &'r CoveragePhase,
+    pub test: Id,
+    pub lines: usize,
+    pub vectors: usize,
+    pub events: [usize; 4],
+}
+
+#[derive(Clone)]
+struct MutablePhase<'r> {
+    phase: &'r CoveragePhase,
     test: Id,
     hits: Vec<usize>,
     decisions: BTreeMap<String, OrderedVectors>,
@@ -2470,7 +2505,7 @@ fn tree_slot<'m, V: Default>(map: &'m mut BTreeMap<String, V>, key: &str) -> &'m
 /// The phase an event belongs to: its own, or the one it falls in by time.
 fn correlate_event<'a>(
     event: &'a RuntimeEvent,
-    ordered_phases: &'a [CoveragePhase],
+    ordered_phases: &'a [&CoveragePhase],
 ) -> Option<&'a str> {
     event
         .phase_id
@@ -2485,7 +2520,7 @@ fn correlate_event<'a>(
 /// went to the `expect`, and now and then all of it did. Work a phase waited
 /// for comes before the phase ends, so in that millisecond it is the ending
 /// phase's.
-fn phase_at(ordered_phases: &[CoveragePhase], timestamp_ms: i64) -> Option<&str> {
+fn phase_at<'a>(ordered_phases: &[&'a CoveragePhase], timestamp_ms: i64) -> Option<&'a str> {
     let started = ordered_phases
         .iter()
         .take_while(|phase| phase.started_at_ms <= timestamp_ms)
@@ -2877,6 +2912,27 @@ fn create_coverage_view_with_model(
     coverage_model: &CoverageModelDeclaration,
     ids: &mut Interner,
 ) -> Result<CoverageView, ReportError> {
+    build_view(
+        manifest,
+        raw_results,
+        generated_at,
+        coverage_model,
+        ids,
+        None,
+    )
+}
+
+/// For the index, borrow the phase declarations and retain only the
+/// counts it stores. All test, point, line and decision relations are
+/// computed by the same pass, including explicit and inferred events.
+fn build_view<'r>(
+    manifest: &CoverageManifest,
+    raw_results: &[&'r RawTestResult],
+    generated_at: &str,
+    coverage_model: &CoverageModelDeclaration,
+    ids: &mut Interner,
+    mut rows: Option<&mut Vec<PhaseRow<'r>>>,
+) -> Result<CoverageView, ReportError> {
     let settled;
     let manifest = match whole_files_unmeasured(manifest) {
         Some(applied) => {
@@ -2910,7 +2966,9 @@ fn create_coverage_view_with_model(
     let mut hit_ids = HitIds::default();
     let mut tests_by_id = FastMap::<Id, MutableTest>::default();
     let mut test_order = Vec::<Id>::new();
-    let mut phases_by_id = FastMap::<Id, MutablePhase>::default();
+    let phase_count = raw_results.iter().map(|raw| raw.phases.len()).sum();
+    let mut phases_by_id = FastMap::<&str, usize>::default();
+    let mut phases = Vec::with_capacity(phase_count);
     let mut phases_by_hit = References::default();
     let mut explicit_phases_by_hit = References::default();
 
@@ -2960,26 +3018,29 @@ fn create_coverage_view_with_model(
             *longest = (*longest).max(ms);
         }
 
-        let mut ordered_phases = raw.phases.clone();
+        let mut ordered_phases = raw.phases.iter().collect::<Vec<_>>();
         ordered_phases.sort_by_key(|phase| phase.started_at_ms);
         for phase in &ordered_phases {
-            phases_by_id.insert(
-                ids.id(&phase.id),
-                MutablePhase {
-                    phase: phase.clone(),
-                    test: id.clone(),
-                    hits: Vec::new(),
-                    decisions: BTreeMap::new(),
-                    browser_events: 0,
-                    server_events: 0,
-                    explicit_events: 0,
-                    inferred_events: 0,
-                    explicit_browser_events: 0,
-                    inferred_browser_events: 0,
-                    explicit_server_events: 0,
-                    inferred_server_events: 0,
-                },
-            );
+            let slot = *phases_by_id.entry(&phase.id).or_insert(phases.len());
+            let state = MutablePhase {
+                phase,
+                test: id.clone(),
+                hits: Vec::new(),
+                decisions: BTreeMap::new(),
+                browser_events: 0,
+                server_events: 0,
+                explicit_events: 0,
+                inferred_events: 0,
+                explicit_browser_events: 0,
+                inferred_browser_events: 0,
+                explicit_server_events: 0,
+                inferred_server_events: 0,
+            };
+            if slot == phases.len() {
+                phases.push(state);
+            } else {
+                phases[slot] = state;
+            }
         }
 
         let snapshots = raw
@@ -3034,7 +3095,7 @@ fn create_coverage_view_with_model(
                 let Some(phase_id) = correlate_event(event, fallback_phases) else {
                     continue;
                 };
-                let Some(phase) = phases_by_id.get_mut(phase_id) else {
+                let Some(phase) = phases_by_id.get(phase_id).map(|&slot| &mut phases[slot]) else {
                     continue;
                 };
                 if event.environment == "browser" {
@@ -3092,7 +3153,7 @@ fn create_coverage_view_with_model(
             // vector is an explicit event of it, counted and related exactly
             // as the event the frontend no longer writes would have been.
             if let Some(phase_id) = snapshot.phase_id.as_deref()
-                && let Some(phase) = phases_by_id.get_mut(phase_id)
+                && let Some(phase) = phases_by_id.get(phase_id).map(|&slot| &mut phases[slot])
             {
                 let observed = snapshot.hits.len()
                     + snapshot
@@ -3211,7 +3272,7 @@ fn create_coverage_view_with_model(
             else {
                 continue;
             };
-            let Some(phase) = phases_by_id.get_mut(phase_id) else {
+            let Some(phase) = phases_by_id.get(phase_id).map(|&slot| &mut phases[slot]) else {
                 continue;
             };
             phase.server_events += 1;
@@ -3299,19 +3360,12 @@ fn create_coverage_view_with_model(
         relation
             .names
             .iter()
-            .map(|name| phases_by_id[name].phase.kind.clone())
+            .map(|name| phases[phases_by_id[name.as_str()]].phase.kind.as_str())
             .collect::<Vec<_>>()
     };
-    let phase_kind_names = phase_kind(&phases_by_hit);
-    let explicit_kind_names = phase_kind(&explicit_phases_by_hit);
-    let phase_kinds = phase_kind_names
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let explicit_kinds = explicit_kind_names
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
+    let phase_kinds = phase_kind(&phases_by_hit);
+    let explicit_kinds = phase_kind(&explicit_phases_by_hit);
+    drop(phases_by_id);
     let confidence = |tests: &Reached, phases: &Reached, explicit: &Reached| {
         confidence_from(
             tests,
@@ -3739,21 +3793,39 @@ fn create_coverage_view_with_model(
 
         (tests, test_files)
     };
+    let set = crate::metric_selection::MetricSet::recorded(manifest.metrics.as_deref());
     let gather_phases = move || {
-        let mut phases = phases_by_id.into_values().collect::<Vec<_>>();
-        phases.sort_by(|left, right| {
+        phases.sort_unstable_by(|left, right| {
             left.phase
                 .started_at_ms
                 .cmp(&right.phase.started_at_ms)
                 .then(left.phase.id.cmp(&right.phase.id))
         });
-        phases
-            .into_iter()
-            .map(|phase| {
-                let hits = hit_ids.distinct_by(phase.hits, hit_ranks);
-                let lines = lines_of(&hits).into_iter().map(source_line).collect();
-                PhaseResult {
+        let mut details = Vec::new();
+        for phase in phases {
+            let hits = hit_ids.distinct_by(phase.hits, hit_ranks);
+            let located = lines_of(&hits);
+            if let Some(rows) = &mut rows {
+                rows.push(PhaseRow {
                     phase: phase.phase,
+                    test: phase.test,
+                    lines: located.len(),
+                    vectors: if set.mcdc {
+                        phase.decisions.values().map(|v| v.values.len()).sum()
+                    } else {
+                        0
+                    },
+                    events: [
+                        phase.explicit_browser_events,
+                        phase.inferred_browser_events,
+                        phase.explicit_server_events,
+                        phase.inferred_server_events,
+                    ],
+                });
+            } else {
+                let lines = located.into_iter().map(source_line).collect();
+                details.push(PhaseResult {
+                    phase: phase.phase.clone(),
                     test: phase.test,
                     hits: hit_ids.names_of(&hits),
                     decisions: phase
@@ -3773,9 +3845,10 @@ fn create_coverage_view_with_model(
                     inferred_browser_events: phase.inferred_browser_events,
                     explicit_server_events: phase.explicit_server_events,
                     inferred_server_events: phase.inferred_server_events,
-                }
-            })
-            .collect::<Vec<_>>()
+                });
+            }
+        }
+        details
     };
     let (decided, (points, branches), lines, (mut tests, test_files), mut phases) =
         std::thread::scope(|scope| {
@@ -3800,7 +3873,6 @@ fn create_coverage_view_with_model(
     // A kind the run did not measure (`--metric`) has no obligation here, so
     // no line, file or test reads as missing it. A run with branches but no
     // MC/DC keeps each decision's two outcomes, which are branches above.
-    let set = crate::metric_selection::MetricSet::recorded(manifest.metrics.as_deref());
     // Nor does a test or phase: a probe a narrowed run kept anyway -- one a
     // statement is proven by, or every probe of a run that lists mutants --
     // records outcomes and vectors no view reads.
@@ -3995,15 +4067,39 @@ fn dimension_coverage(
         .collect()
 }
 
-/// A run's views one at a time, each built when asked for: what the index
-/// and a reader of one view need without the three held at once, which was
-/// 1.7 GB of a 1,100-test run's re-index.
+pub(crate) struct IndexView<'r> {
+    pub view: CoverageView,
+    pub phases: Vec<PhaseRow<'r>>,
+}
+
+impl std::borrow::Borrow<CoverageView> for IndexView<'_> {
+    fn borrow(&self) -> &CoverageView {
+        &self.view
+    }
+}
+
 pub fn coverage_views(
     request: &CoverageReportRequest,
     views: &[crate::coverage_index::CoverageViewId],
     transport: Option<TransportStats>,
 ) -> Result<
     impl Iterator<Item = Result<(crate::coverage_index::CoverageViewId, CoverageView), ReportError>>,
+    ReportError,
+> {
+    Ok(views_with_phases(request, views, transport, false)?
+        .map(|item| item.map(|(id, built)| (id, built.view))))
+}
+
+/// A run's views one at a time, each built when asked for: what the index
+/// and a reader of one view need without the three held at once, which was
+/// 1.7 GB of a 1,100-test run's re-index.
+pub(crate) fn views_with_phases<'r>(
+    request: &'r CoverageReportRequest,
+    views: &[crate::coverage_index::CoverageViewId],
+    transport: Option<TransportStats>,
+    for_index: bool,
+) -> Result<
+    impl Iterator<Item = Result<(crate::coverage_index::CoverageViewId, IndexView<'r>), ReportError>>,
     ReportError,
 > {
     check_results(request)?;
@@ -4018,16 +4114,18 @@ pub fn coverage_views(
             CoverageViewId::Passed => passing_coverage_results(&request.raw_results),
             CoverageViewId::Failed => failed_coverage_results(&request.raw_results),
         };
-        let mut view = create_coverage_view_with_model(
+        let mut phases = Vec::new();
+        let mut view = build_view(
             &request.manifest,
             &results,
             &request.generated_at,
             &coverage_model,
             &mut Interner::default(),
+            for_index.then_some(&mut phases),
         )?;
         view.integrity.clone_from(&request.integrity);
         view.transport.clone_from(&transport);
-        Ok((id, view))
+        Ok((id, IndexView { view, phases }))
     }))
 }
 
@@ -7259,6 +7357,36 @@ mod tests {
             comparisons: Vec::new(),
             phase_id: Some("ghost".into()),
         });
+        // A stored run builds the index without retaining phase details.
+        // Compare every byte, including the phase lines and vectors, the
+        // per-runner attribution totals and every reverse lookup.
+        use crate::coverage_index::{CoverageIndexError, CoverageViewId, sections_for_views};
+        let views = [
+            CoverageViewId::All,
+            CoverageViewId::Passed,
+            CoverageViewId::Failed,
+        ];
+        let mut request = CoverageReportRequest {
+            run_id: "run".into(),
+            manifest: manifest.clone(),
+            raw_results: vec![attempt.clone(), raw("other", 0, "failed", &[])],
+            coverage_model: None,
+            integrity: None,
+            generated_at: "time".into(),
+            test_exit_code: ExitCodeInput::Missing,
+        };
+        for metrics in [None, Some(vec!["lines".into()])] {
+            request.manifest.metrics = metrics;
+            let build = |compact| {
+                let built = views_with_phases(&request, &views, None, compact).unwrap();
+                sections_for_views(
+                    built.map(|item| Ok::<_, CoverageIndexError>(item.unwrap())),
+                    false,
+                )
+                .unwrap()
+            };
+            assert_eq!(build(true), build(false));
+        }
         let view = create_coverage_view(&manifest, &[attempt.clone()], "time").unwrap();
         let counts = |id: &str| {
             let phase = view
@@ -7312,19 +7440,19 @@ mod tests {
         // and all of it was the `expect`'s: the action that loaded the page
         // read as having run nothing.
         let handed_over = [phase("goto", 100, 200), phase("expect", 200, 214)];
-        assert_eq!(phase_at(&handed_over, 199), Some("goto"));
-        assert_eq!(phase_at(&handed_over, 200), Some("goto"));
-        assert_eq!(phase_at(&handed_over, 201), Some("expect"));
-        assert_eq!(phase_at(&handed_over, 99), None);
+        assert_eq!(phase_at(&handed_over.each_ref(), 199), Some("goto"));
+        assert_eq!(phase_at(&handed_over.each_ref(), 200), Some("goto"));
+        assert_eq!(phase_at(&handed_over.each_ref(), 201), Some("expect"));
+        assert_eq!(phase_at(&handed_over.each_ref(), 99), None);
         // A phase that begins after a gap has its first millisecond to itself.
         let apart = [phase("goto", 100, 150), phase("click", 200, 214)];
-        assert_eq!(phase_at(&apart, 200), Some("click"));
+        assert_eq!(phase_at(&apart.each_ref(), 200), Some("click"));
         // One inside another, still running, keeps what happens as it begins.
         let inside = [phase("step", 100, 300), phase("expect", 200, 220)];
-        assert_eq!(phase_at(&inside, 200), Some("expect"));
+        assert_eq!(phase_at(&inside.each_ref(), 200), Some("expect"));
         // Two that both lie within the millisecond: the later, as before.
         let instant = [phase("first", 200, 200), phase("second", 200, 210)];
-        assert_eq!(phase_at(&instant, 200), Some("second"));
+        assert_eq!(phase_at(&instant.each_ref(), 200), Some("second"));
     }
 
     /// A run whose every result passed takes its passed view from the whole

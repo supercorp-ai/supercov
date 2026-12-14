@@ -62,7 +62,7 @@ impl<'de> serde::Deserialize<'de> for TopLevel<'de> {
 fn repeated_scopes(
     text: &str,
     original: &str,
-    replacement: &[u8],
+    replacement: std::ops::Range<usize>,
     out: &mut Vec<u8>,
 ) -> Option<()> {
     let mut events = text.strip_prefix('[')?.strip_suffix(']')?;
@@ -101,7 +101,7 @@ fn repeated_scopes(
     for prefix in parts {
         out.extend_from_slice(prefix.as_bytes());
         out.extend_from_slice(KEY.as_bytes());
-        out.extend_from_slice(replacement);
+        out.extend_from_within(replacement.clone());
         out.push(b'}');
     }
     out.push(b']');
@@ -140,13 +140,7 @@ fn rewritten_record(
         } else if text.contains("\"scope\"") {
             if key == "server"
                 && let Some((original, range)) = &parent
-                && repeated_scopes(
-                    text,
-                    original,
-                    &written[range.clone()].to_vec(),
-                    &mut written,
-                )
-                .is_some()
+                && repeated_scopes(text, original, range.clone(), &mut written).is_some()
             {
                 continue;
             }
