@@ -63,6 +63,15 @@ jobs:
               done
               wait "$pid"
               code=$?
+              if [ "$code" = 0 ]; then
+                merged=$(grep -o "merged run run_[0-9a-f]*" /w/merge.log | cut -d" " -f3)
+                echo "Checking report for $merged"
+                supercov runs "$merged" mutants --format jsonl --output mutants.jsonl &&
+                  test -s mutants.jsonl && wc -l mutants.jsonl &&
+                  supercov runs pack "$merged" --for merge --output merged.tgz && test -s merged.tgz
+                code=$?
+              fi
+              echo "peak=$(cat /sys/fs/cgroup/memory.peak)"
               cat /sys/fs/cgroup/memory.events
               exit "$code"
             '

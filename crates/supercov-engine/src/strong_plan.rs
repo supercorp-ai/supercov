@@ -297,11 +297,11 @@ pub fn plan_for_archive(
     request: &ArchiveReportRequest,
     root: &std::path::Path,
 ) -> Result<ArchivePlan, ReportError> {
-    let (raw_results, listed, points, file_wall_ms) =
+    let (raw_results, listed, points, file_wall_ms, server) =
         crate::coverage_report::archive_tests_and_mutants(request)?;
     let (listed, changed) = listed_or_list(request, root, listed, &points)?;
     Ok(ArchivePlan {
-        plan: listed.and_then(|listed| plan(&raw_results, listed)),
+        plan: listed.and_then(|listed| plan_with_server(&raw_results, listed, &server)),
         changed,
         file_wall_ms,
     })
@@ -337,7 +337,7 @@ pub fn list_run_mutants(
     if beside(request).exists() {
         return Ok(Vec::new());
     }
-    let (_, listed, points, _) = crate::coverage_report::archive_tests_and_mutants(request)?;
+    let (_, listed, points, _, _) = crate::coverage_report::archive_tests_and_mutants(request)?;
     Ok(listed_or_list(request, root, listed, &points)?.1)
 }
 
@@ -747,12 +747,37 @@ fn weak_name(status: Status) -> &'static str {
 
 /// The plan: every listed mutant, with what the run decides of it or the
 /// tests it must run against. `None` when the run listed no mutant set.
+#[cfg(test)]
 pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option<StrongPlan> {
+    plan_with_server(raw_results, listed, &[])
+}
+
+fn plan_with_server(
+    raw_results: &[RawTestResult],
+    listed: MutantsFile,
+    server: &[usize],
+) -> Option<StrongPlan> {
+    let hits = |index: usize| {
+        let count = server.get(index).copied().unwrap_or_default();
+        raw_results[index].runtime[..count]
+            .iter()
+            .flat_map(|snapshot| &snapshot.hits)
+    };
+    let unvalued = |index: usize| {
+        !raw_results[index]
+            .server
+            .iter()
+            .any(|r| r.record_type == crate::coverage_report::SERVER_VALUES_RECORD)
+    };
+
     let mutant_set = listed.mutant_set.clone()?;
     let without_values = listed.tests_without_values.iter().collect::<HashSet<_>>();
 
     // The run as a whole: the weak verdict every mutant has.
     let mut whole = observations(raw_results);
+    for index in (0..server.len()).filter(|index| unvalued(*index)) {
+        whole.server_hits.extend(hits(index).cloned());
+    }
     if !without_values.is_empty() {
         for raw in raw_results.iter().filter(|raw| {
             raw.test_id
@@ -863,15 +888,20 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
     }
     // Each record's on its own, on every core: a merged run of shards that
     // each measured the whole suite holds thousands of records.
-    let observed = crate::threads::parallel_map(raw_results, |raw| {
-        let mut own = own_observations(raw, &without_values);
-        if role_of(raw) == "test"
-            && let Some(at_load) = raw.test_file.as_deref().and_then(|file| loaded.get(file))
-        {
-            merge(&mut own, at_load);
-        }
-        own
-    });
+    let observed =
+        crate::threads::parallel_map(&(0..raw_results.len()).collect::<Vec<_>>(), |&index| {
+            let raw = &raw_results[index];
+            let mut own = own_observations(raw, &without_values);
+            if unvalued(index) {
+                own.server_hits.extend(hits(index).cloned());
+            }
+            if role_of(raw) == "test"
+                && let Some(at_load) = raw.test_file.as_deref().and_then(|file| loaded.get(file))
+            {
+                merge(&mut own, at_load);
+            }
+            own
+        });
     for (record, (raw, own)) in raw_results.iter().zip(observed).enumerate() {
         let at = seen.len();
         if role_of(raw) == "test" && !exact(raw) {
@@ -880,12 +910,16 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
         for point in &own.hits {
             by_point.entry(point.clone()).or_default().push(at);
         }
+        let mut runs = server_runs(raw);
+        for id in hits(record) {
+            runs.entry(id).or_default().0 = true;
+        }
         seen.push(Seen {
             test: (role_of(raw) == "test")
                 .then(|| test_index[raw.test_id.as_ref().unwrap_or(&raw.test)]),
             record,
             seen: own,
-            server: server_runs(raw),
+            server: runs,
             requests: (!matches!(role_of(raw), "test" | "setup")).then(|| request_times(raw)),
         });
     }

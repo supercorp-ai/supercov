@@ -151,7 +151,7 @@ pub(crate) fn rewritten_contents(
     merged_run_id: &str,
     superseded: Option<&BTreeSet<String>>,
 ) -> Result<Option<Vec<u8>>, String> {
-    Ok(rewritten_records(contents, merged_run_id, superseded)?.contents(|_| true))
+    Ok(rewritten_records(contents, merged_run_id, superseded)?.contents())
 }
 
 /// An entry's records rewritten for the merge, each with the test it is of:
@@ -170,17 +170,11 @@ struct Rewritten {
 }
 
 impl Rewritten {
-    /// The entry with the records `keep` keeps, given each one's test, or
-    /// None for a record of no test. None when nothing of the entry is left.
-    fn contents(&self, keep: impl Fn(Option<&str>) -> bool) -> Option<Vec<u8>> {
+    /// Reassemble the retained records, preserving the final newline.
+    fn contents(&self) -> Option<Vec<u8>> {
         let mut written = Vec::with_capacity(self.text.len());
         let mut kept = false;
-        let mut left_out = self.left_out;
-        for (test, bytes) in &self.records {
-            if !keep(test.map(|test| self.tests[test].as_str())) {
-                left_out = true;
-                continue;
-            }
+        for (_, bytes) in &self.records {
             if kept {
                 written.push(b'\n');
             }
@@ -190,7 +184,7 @@ impl Rewritten {
         if self.ended && kept {
             written.push(b'\n');
         }
-        (kept || !left_out).then_some(written)
+        (kept || !self.left_out).then_some(written)
     }
 }
 
@@ -347,7 +341,7 @@ impl PackedRecords {
             .read_to_end(&mut self.layout.text)
             .expect("the merge's own deflate stream");
         self.layout
-            .contents(|_| true)
+            .contents()
             .expect("only entries with retained records are written")
     }
 }
@@ -360,6 +354,10 @@ fn copies_held_alike(runs: &mut [ShardRecords], grown: Option<&Grown>) -> Vec<He
         .map(|(index, run)| {
             let superseded = grown.and_then(|g| g.superseded.get(&index));
             let mut alike = HeldAlike::default();
+            if grown.and_then(|g| g.files.as_ref()).is_some() {
+                run.hashes
+                    .remove(&(false, crate::source_capture::ARCHIVE_PATH.into()));
+            }
             for (key, digest) in std::mem::take(&mut run.hashes) {
                 if key.0 && superseded.is_some_and(|tests| tests.contains(&key.1)) {
                     continue;
@@ -3490,6 +3488,85 @@ mod tests {
 
     const TRUE: &str = "src/app.js:1:5-1:18:ConditionalExpression:true";
     const FALSE: &str = "src/app.js:1:5-1:18:ConditionalExpression:false";
+
+    /// Independently measured jobs can all have run the same test. Even
+    /// with the same server work inline and in a journal, each attempt
+    /// must keep its own scope, and the planner must see exactly what a
+    /// full read of the merged archive would give it.
+    #[test]
+    fn independent_jobs_keep_their_attempts_and_the_full_mutation_plan() {
+        use crate::coverage_report::{ArchiveReportRequest, ExitCodeInput, archive_request};
+        use crate::strong_plan::plan_for_archive;
+        use serde_json::json;
+        let root = temporary();
+        let jobs = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        for (i, id) in jobs.iter().enumerate() {
+            let directory = create_analyzable_test_run(&root, id);
+            list_mutants(&root, id, Some(&["src/app.js"]), &[]);
+            save_verdicts(&root, id, "stryker-js@10.1.1", &[(TRUE, "killed")]);
+            let entries = read_archive(&directory.join("evidence.raw.gz")).unwrap();
+            let entry = entries
+                .iter()
+                .find(|e| e.path == "worker/mcdc.json")
+                .unwrap();
+            let mut raw: serde_json::Value = serde_json::from_slice(&entry.contents).unwrap();
+            let scope = json!({"version":1,"runId":id,"workerId":"w","testId":"test",
+                               "testKey":"test","retry":0,"attemptId":id});
+            raw["scope"] = scope.clone();
+            raw["durationMs"] = json!(i + 1);
+            raw["runtime"] = json!([]);
+            let mut records = vec![
+                json!({"type":"hit","id":"statement","scope":scope}),
+                json!({"type":"decision","id":"decision","vector":{"values":[true,i%2==0],"outcome":i%2==0}}),
+                json!({"type":"comparison","id":"comparison","outcome":"lt"}),
+                json!({"type":"logical","id":"logical","outcome":"RT"}),
+            ];
+            if i % 2 == 0 {
+                records.push(json!({"type":"values"}));
+            }
+            let journal = records
+                .iter()
+                .map(|record| record.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for record in &mut records {
+                record["scope"] = scope.clone();
+            }
+            raw["server"] = json!(records);
+            rewrite_entry(
+                &root,
+                id,
+                &entry.path,
+                Some(serde_json::to_vec(&raw).unwrap()),
+            );
+            rewrite_entry(&root, id, "server/worker.jsonl", Some(journal.into_bytes()));
+        }
+        merge_noted(&root, &jobs);
+        let request = ArchiveReportRequest {
+            archive_path: root.join(".supercov/runs/merged/evidence.raw.gz"),
+            run_id: "merged".into(),
+            generated_at: "now".into(),
+            integrity: None,
+            test_exit_code: ExitCodeInput::Present(Some(0)),
+            test_filter: None,
+        };
+        let (_, full, _, _, _) = archive_request(&request).unwrap();
+        let attempts = full
+            .raw_results
+            .iter()
+            .map(|raw| raw.scope.as_ref().unwrap().attempt_id.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(attempts, BTreeSet::from(jobs));
+        let expected =
+            crate::strong_plan::plan(&full.raw_results, merged_mutants_file(&root).1).unwrap();
+        let actual = plan_for_archive(&request, &root).unwrap().plan.unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            kept_statuses(&root).unwrap(),
+            [(TRUE.to_owned(), "killed".to_owned())]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// The runs' strong verdicts are kept in the merged run, by mutant: a
     /// kill in one, a survival in the other where it measured every test

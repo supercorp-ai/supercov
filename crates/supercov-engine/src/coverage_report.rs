@@ -4421,6 +4421,60 @@ fn parse_scoped_server_records<'a>(
     parsed
 }
 
+/// The mutation planner reads sets of hits and vectors per attempt. A
+/// server can write the same work both in the result and in its journal.
+/// Represent that work as snapshots by phase as it arrives, before the
+/// next batch. Keep requests and background work as individual records:
+/// their timestamps decide which tests could have observed them.
+///
+/// The return value counts the snapshots prepended to this result. The
+/// planner uses their hits to distinguish server work from client work.
+/// Phase checks, probe resolution, and value folding use the same path as
+/// for all other snapshots. The archive and coverage views are unchanged.
+fn pack_test_server(raw: &mut RawTestResult) -> Result<usize, ReportError> {
+    if raw.role != "test" || raw.server.is_empty() {
+        return Ok(0);
+    }
+    let mut phases = BTreeMap::<Option<String>, RuntimeSnapshot>::new();
+    for record in std::mem::take(&mut raw.server) {
+        match (
+            record.record_type.as_str(),
+            record.request,
+            record.id.as_ref(),
+            record.vector.as_ref(),
+        ) {
+            ("hit", None, Some(_), _) => {
+                phases
+                    .entry(record.phase_id)
+                    .or_default()
+                    .hits
+                    .push(record.id.expect("a hit with an id"));
+            }
+            ("decision", None, Some(_), Some(_)) => {
+                phases
+                    .entry(record.phase_id)
+                    .or_default()
+                    .decisions
+                    .push(DecisionSnapshot {
+                        id: record.id.expect("a decision with an id"),
+                        vectors: vec![record.vector.expect("a decision with its vector")],
+                    });
+            }
+            _ => raw.server.push(record),
+        }
+    }
+    fold_server_values(std::slice::from_mut(raw))?;
+    let count = phases.len();
+    let snapshots = phases.into_iter().map(|(phase, mut snapshot)| {
+        snapshot.phase_id = phase;
+        snapshot.hits.sort_unstable();
+        snapshot.hits.dedup();
+        snapshot
+    });
+    raw.runtime.splice(..0, snapshots);
+    Ok(count)
+}
+
 /// The values each test's server records hold, as the snapshot of its
 /// values a test process writes: the `comparison` and `logical` records of a
 /// process that records values become one snapshot of `comparisons` and
@@ -4576,9 +4630,11 @@ pub fn archive_request(
             visit,
         )
     })
-    .map(|(frontend, normalized, transport, digest, mutation, _)| {
-        (frontend, normalized, transport, digest, mutation)
-    })
+    .map(
+        |(frontend, normalized, transport, digest, mutation, _, _)| {
+            (frontend, normalized, transport, digest, mutation)
+        },
+    )
 }
 
 /// A stored run's tests and the mutants it listed, for the strong pass to
@@ -4595,29 +4651,30 @@ pub(crate) fn archive_tests_and_mutants(
         duration_ms: u64,
     }
     let mut file_wall_ms = BTreeMap::<String, u64>::new();
-    let (_, normalized, _, _, _, listed) = archive_request_from(request, None, true, |visit| {
-        crate::evidence_archive::read_archive_each(
-            Path::new(&request.archive_path),
-            |_| true,
-            |entry| {
-                let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
-                if name
-                    .strip_suffix(".jsonl")
-                    .is_some_and(|stem| stem.starts_with("node-test-process-"))
-                {
-                    for line in entry.contents.split(|byte| *byte == b'\n') {
-                        if let Ok(timing) = serde_json::from_slice::<ProcessTime>(line) {
-                            let wall = file_wall_ms.entry(timing.file).or_default();
-                            *wall = (*wall).max(timing.duration_ms);
+    let (_, normalized, _, _, _, listed, server) =
+        archive_request_from(request, None, true, |visit| {
+            crate::evidence_archive::read_archive_each(
+                Path::new(&request.archive_path),
+                |_| true,
+                |entry| {
+                    let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+                    if name
+                        .strip_suffix(".jsonl")
+                        .is_some_and(|stem| stem.starts_with("node-test-process-"))
+                    {
+                        for line in entry.contents.split(|byte| *byte == b'\n') {
+                            if let Ok(timing) = serde_json::from_slice::<ProcessTime>(line) {
+                                let wall = file_wall_ms.entry(timing.file).or_default();
+                                *wall = (*wall).max(timing.duration_ms);
+                            }
                         }
+                        Ok(())
+                    } else {
+                        visit(entry)
                     }
-                    Ok(())
-                } else {
-                    visit(entry)
-                }
-            },
-        )
-    })?;
+                },
+            )
+        })?;
     // Each measured file's point ids: what its sources must give again for
     // mutants listed from them to be the run's.
     let mut points = BTreeMap::<String, BTreeSet<String>>::new();
@@ -4648,7 +4705,7 @@ pub(crate) fn archive_tests_and_mutants(
             );
         }
     }
-    Ok((normalized.raw_results, listed, points, file_wall_ms))
+    Ok((normalized.raw_results, listed, points, file_wall_ms, server))
 }
 
 /// A run's tests, its mutants where it listed them, and each measured file's
@@ -4658,6 +4715,7 @@ pub(crate) type ArchiveTestsAndMutants = (
     Option<crate::js_mutant_links::MutantsFile>,
     BTreeMap<String, BTreeSet<String>>,
     BTreeMap<String, u64>,
+    Vec<usize>,
 );
 
 /// The file beside a run's evidence archive that holds the mutants
@@ -4696,9 +4754,11 @@ pub fn analyze_coverage_entries(
                 }
             })
         })
-        .map(|(frontend, normalized, transport, digest, mutation, _)| {
-            (frontend, normalized, transport, digest, mutation)
-        })?;
+        .map(
+            |(frontend, normalized, transport, digest, mutation, _, _)| {
+                (frontend, normalized, transport, digest, mutation)
+            },
+        )?;
     finish_archive_analysis(normalized, transport, mutation)
 }
 
@@ -4740,6 +4800,7 @@ fn archive_request_from<D>(
         D,
         Option<crate::coverage_index::MutationResults>,
         Option<crate::js_mutant_links::MutantsFile>,
+        Vec<usize>,
     ),
     ReportError,
 > {
@@ -4747,6 +4808,25 @@ fn archive_request_from<D>(
     // bytes dropped: holding the decompressed archive whole beside what was
     // parsed from it was a gigabyte of a 1,100-test run's 3.6 GB.
     const BATCH: usize = 256;
+    // Journal sizes vary by orders of magnitude. An entry count alone
+    // can put gigabytes of parsed results in one batch.
+    const BATCH_BYTES: usize = 32 << 20;
+    let mut pending = 0;
+    let compact = keep_listed && request.test_filter.is_none();
+    let mut server = Vec::new();
+    let mut journal_server = Vec::new();
+    let append = |parsed: Vec<RawTestResult>,
+                  into: &mut Vec<RawTestResult>,
+                  counts: &mut Vec<usize>|
+     -> Result<(), ReportError> {
+        for mut raw in parsed {
+            if compact {
+                counts.push(pack_test_server(&mut raw)?);
+            }
+            into.push(raw);
+        }
+        Ok(())
+    };
     let mut entries = Vec::new();
     let mut raw_results = Vec::new();
     let mut journal_results = Vec::new();
@@ -4779,27 +4859,31 @@ fn archive_request_from<D>(
             Ok(vec![parse_entry::<RawTestResult>(entry)?])
         })
         .and_then(|parsed| {
-            raw_results.extend(parsed);
+            append(parsed, &mut raw_results, &mut server)?;
             parse_in_parallel(&journals.iter().collect::<Vec<_>>(), |entry| {
                 parse_json_lines::<RawTestResult>(std::iter::once(*entry))
             })
         });
-        match parsed {
-            Ok(parsed) => journal_results.extend(parsed),
-            Err(error) => *failure = Some(error),
+        if let Err(error) =
+            parsed.and_then(|parsed| append(parsed, &mut journal_results, &mut journal_server))
+        {
+            *failure = Some(error);
         }
         results.clear();
         journals.clear();
     };
     let digest = read(&mut |entry| {
         if is_mcdc_result(&entry.path) {
+            pending += entry.contents.len();
             results.push(entry);
         } else if is_mcdc_journal(&entry.path) {
+            pending += entry.contents.len();
             journals.push(entry);
         } else {
             entries.push(entry);
         }
-        if results.len() + journals.len() >= BATCH {
+        if results.len() + journals.len() >= BATCH || pending >= BATCH_BYTES {
+            pending = 0;
             flush(&mut results, &mut journals, &mut failure);
         }
         Ok(())
@@ -4810,6 +4894,7 @@ fn archive_request_from<D>(
         return Err(error);
     }
     raw_results.extend(journal_results);
+    server.extend(journal_server);
     file_background_under_its_own_kind(&mut raw_results);
     // A read archive holds its manifest, declaration and model, or it is
     // refused as it is read.
@@ -4829,12 +4914,14 @@ fn archive_request_from<D>(
         manifest.metrics = Some(parse_entry::<Vec<String>>(entry)?);
     }
 
-    let scoped = parse_scoped_server_records(entries.iter().filter(|entry| {
-        entry.path.starts_with("server/")
-            && !entry.path.starts_with("server/background/")
-            && entry.path.ends_with(".jsonl")
-    }));
-    let scoped_records = scoped.records;
+    let scoped = entries
+        .iter()
+        .filter(|entry| {
+            entry.path.starts_with("server/")
+                && !entry.path.starts_with("server/background/")
+                && entry.path.ends_with(".jsonl")
+        })
+        .collect::<Vec<_>>();
     // Each server record joins the first result with its scope, once. A
     // linear search per record and a linear duplicate check per result made
     // this quadratic: supergateway's e2e servers spent most of a 20 s report
@@ -4859,43 +4946,64 @@ fn archive_request_from<D>(
             .filter(|record| record.record_type != SERVER_VALUES_RECORD)
             .count()
     };
-    let scoped_server_records = work(&scoped_records);
+    let mut scoped_server_records = 0;
+    let mut scoped_corrupt_records = 0;
+    let mut scoped_corrupt_files = 0;
     // A file's records are together and share its scope: the result they
     // join is looked up when the scope changes.
     let mut last: Option<(ExecutionScope, usize)> = None;
     let mut seen = FastMap::<usize, FastMap<u64, Vec<usize>>>::default();
-    for record in scoped_records {
-        let Some(scope) = &record.scope else { continue };
-        let index = match &last {
-            Some((last_scope, index)) if last_scope == scope => *index,
-            _ => {
-                let Some(&index) = by_scope.get(scope) else {
-                    continue;
-                };
-                last = Some((scope.clone(), index));
-                index
+    for chunk in scoped.chunks(32) {
+        let batch = parse_scoped_server_records(chunk.iter().copied());
+        scoped_server_records += work(&batch.records);
+        scoped_corrupt_records += batch.corrupt_records;
+        scoped_corrupt_files += batch.corrupt_files;
+        let mut packed = BTreeSet::new();
+        for record in batch.records {
+            let Some(scope) = &record.scope else { continue };
+            let index = match &last {
+                Some((last_scope, index)) if last_scope == scope => *index,
+                _ => {
+                    let Some(&index) = by_scope.get(scope) else {
+                        continue;
+                    };
+                    last = Some((scope.clone(), index));
+                    index
+                }
+            };
+            // The plan uses sets, so a duplicate hit, vector, or value is
+            // immaterial. The full view below still compares every record.
+            if compact && raw_results[index].role == "test" {
+                raw_results[index].server.push(record);
+                packed.insert(index);
+                continue;
             }
-        };
-        let server = &mut raw_results[index].server;
-        let known = seen.entry(index).or_insert_with(|| {
-            let mut known = FastMap::<u64, Vec<usize>>::default();
-            for (position, existing) in server.iter().enumerate() {
+            let server = &mut raw_results[index].server;
+            let known = seen.entry(index).or_insert_with(|| {
+                let mut known = FastMap::<u64, Vec<usize>>::default();
+                for (position, existing) in server.iter().enumerate() {
+                    known
+                        .entry(record_hash(existing))
+                        .or_default()
+                        .push(position);
+                }
                 known
-                    .entry(record_hash(existing))
-                    .or_default()
-                    .push(position);
+            });
+            // The records of one hash are compared in full: the same hash is
+            // almost always the same record, and never taken for it.
+            let positions = known.entry(record_hash(&record)).or_default();
+            if positions.iter().any(|position| server[*position] == record) {
+                continue;
             }
-            known
-        });
-        // The records of one hash are compared in full: the same hash is
-        // almost always the same record, and never taken for it.
-        let positions = known.entry(record_hash(&record)).or_default();
-        if positions.iter().any(|position| server[*position] == record) {
-            continue;
+            positions.push(server.len());
+            server.push(record);
         }
-        positions.push(server.len());
-        server.push(record);
+        for index in packed {
+            server[index] += pack_test_server(&mut raw_results[index])?;
+        }
     }
+    drop(seen);
+    drop(by_scope);
 
     // Background evidence by the process that wrote it: `<writer>-<n>.jsonl`.
     let mut writers = BTreeMap::<&str, Vec<&EvidenceArchiveEntry>>::new();
@@ -4985,10 +5093,10 @@ fn archive_request_from<D>(
         guest_processes: count_event("guest-process"),
         scoped_server_records,
         background_server_records,
-        corrupt_records: scoped.corrupt_records
+        corrupt_records: scoped_corrupt_records
             + background_corrupt_records
             + execution.corrupt_records,
-        corrupt_files: scoped.corrupt_files + background_corrupt_files + execution.corrupt_files,
+        corrupt_files: scoped_corrupt_files + background_corrupt_files + execution.corrupt_files,
     };
     let mut frontend = parse_entry::<FrontendRunDeclaration>(held("frontend.json"))?;
     let persisted = parse_entry::<PersistedCoverageModel>(held("coverage-model.json"))?;
@@ -5061,7 +5169,9 @@ fn archive_request_from<D>(
     drop(entries);
     crate::frontend_protocol::validate_frontend_report_request(&frontend, &normalized)
         .map_err(|error| ReportError::InvalidArchive(error.to_string()))?;
-    Ok((frontend, normalized, transport, digest, mutation, kept))
+    Ok((
+        frontend, normalized, transport, digest, mutation, kept, server,
+    ))
 }
 
 /// Evidence that names a probe by its module's table and place -- a module
