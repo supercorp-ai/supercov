@@ -1,0 +1,50 @@
+{
+  "id": "run_dc0d661a4a731d57",
+  "startedAt": "2026-12-14T00:14:04.940Z",
+  "durationMs": 260,
+  "command": [
+    "npm",
+    "test"
+  ],
+  "testExitCode": 0,
+  "integrity": {
+    "schemaVersion": 2,
+    "instrumenterVersion": "javascript-v1",
+    "git": {
+      "revision": "ced12f58b1a3928b7bead0be92fedcc0656dda2e",
+      "branch": "main",
+      "dirty": false
+    },
+    "fingerprint": {
+      "algorithm": "sha256",
+      "source": "94e56422bf0263a415c0315898685707b66aa7821ad253e21e53c52f0eb50c58",
+      "tests": "9674ad7d760e0daac1159ad00f286b60c8e225bbe07177de1fcc8905d095c9c6",
+      "dependencies": "76b57ae0c76b662be6aefb60e701521be010a76c40be969e25796bbbecf07f4c",
+      "configuration": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "instrumenter": "b4dda20e407d3f90e49a66b40bac8b6a6268a1b6f3292ccf466b01b881091a68",
+      "execution": "3ceaa277ca2461fac225d55bf8ce9627e269e3e447678c3bf805b7ba994e6b46",
+      "combined": "9723cc10eb4ddc5a79d0d695a5d0ad189b48fc4505de3c8b0a2b67225ad123f6",
+      "sourceFiles": 1,
+      "testFiles": 2
+    }
+  },
+  "rawEvidence": {
+    "schemaVersion": 3,
+    "format": "framed+gzip",
+    "file": "evidence.raw.gz",
+    "files": 16,
+    "uncompressedBytes": 23449,
+    "compressedBytes": 5740
+  },
+  "isolatedBuild": true,
+  "timings": {
+    "initializationMs": 3.9,
+    "workspacePreparationMs": 15.5,
+    "adapterSetupMs": 11.7,
+    "instrumentedBuildMs": 0,
+    "testCommandMs": 225,
+    "evidencePublicationMs": 1.8
+  },
+  "copy": 1,
+  "recordedBy": "5.1.2"
+}
