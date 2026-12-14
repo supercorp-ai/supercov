@@ -1,6 +1,7 @@
 // Compare the same Rust integration suite with its assertions in one file
 // or many modules. Every pair starts cold, then reruns with its own cache.
 // node scripts/speed/rust-workspace.mjs dense coverage <directory containing {base,candidate}/supercov>
+import { allMutants } from './mutant-pages.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -94,7 +95,7 @@ for (const [round, order] of [['A', ['base', 'candidate']], ['B', ['candidate', 
       assert.equal(new Set(records.map(r => r.test.name)).size, tests);
       if (kind === 'edit' && probes === 'mutations') {
         const strong = run(dir, binary, ['runs', id, 'mutants', 'test', '--json']);
-        const listed = JSON.parse(run(dir, binary, ['runs', id, 'mutants', '--limit', '0', '--json']).stdout);
+        const listed = allMutants(args => JSON.parse(run(dir, binary, ['runs', id, ...args, '--json']).stdout));
         const verdicts = listed.data.mutants.map(m => [m.id, m.strong?.status, m.strong?.killedBy])
           .sort(([a], [b]) => a.localeCompare(b));
         assert.ok(verdicts.some(([, status]) => status === 'killed'));
