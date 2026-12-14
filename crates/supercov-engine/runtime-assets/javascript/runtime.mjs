@@ -1010,7 +1010,7 @@ function beginBufferedServerEvidence(scope) {
       records: /* @__PURE__ */ new Map()
     });
 }
-function flushBufferedServerEvidence(scope, retain = false) {
+function flushBufferedServerEvidence(scope, inline = false) {
   if (isBrowser)
     return void 0;
   switchWasmOwner(void 0);
@@ -1023,6 +1023,20 @@ function flushBufferedServerEvidence(scope, retain = false) {
   if (!fs || buffered.records.size === 0)
     return void 0;
   try {
+    // A completed node:test attempt can carry its own events in the
+    // result's single append. If another writer has already started a
+    // journal, preserve its order. A later writer will start with its own
+    // scope and the report joins it after the inline events.
+    if (inline && buffered.scope === scope && !buffered.shared && !scopedPathsWritten.has(buffered.path) &&
+        process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST !== "1" &&
+        !fs.existsSync(buffered.path)) {
+      const records = [{ type: "inline-values", scope }];
+      for (const record of buffered.records.values()) {
+        record.scope = scope;
+        records.push(record);
+      }
+      return records;
+    }
     makeEvidenceDirectory(fs, buffered.directory);
     // The writer declares its scope on the first line. The buffer
     // already holds it for the rest of the records.
@@ -1032,16 +1046,18 @@ function flushBufferedServerEvidence(scope, retain = false) {
         lines.push(serverLine(record.scope ? record : { ...record, scope: buffered.scope }, buffered.path));
       else
         lines.push(JSON.stringify(record));
+      // Shared attempts and exit flushes still use JSON Lines. Never
+      // join an entire large test into a single JavaScript string.
+      if (lines.length === 16384) {
+        fs.appendFileSync(buffered.path, lines.join("\n") + "\n");
+        lines.length = 0;
+      }
     }
-    const text = lines.join("\n") + "\n";
-    fs.appendFileSync(buffered.path, text);
-    // Only a writer's first append starts with a scope. Keep its events
-    // until node:test checks whether the journal contains just that append.
-    if (retain && buffered.scope === scope && lines[0].includes("\n"))
-      return { path: buffered.path, text, records: buffered.records, scope };
+    if (lines.length)
+      fs.appendFileSync(buffered.path, lines.join("\n") + "\n");
     return buffered.path;
-  } catch (e) {
-    return void 0;
+  } catch (cause) {
+    throw serverTransportError(scope.runId, cause);
   }
 }
 function enableRuntimeSnapshotEvidence() {
@@ -1772,6 +1788,7 @@ function appendServer(record) {
     if (scope && state.serverBuffers.size !== 0) {
       const buffer = state.serverBuffers.get(cachedAttemptKey(scope));
       if (buffer) {
+        if (scope !== buffer.scope) buffer.shared = true;
         buffer.records.set(serverRecordKey(record), scope === buffer.scope ? record : { ...record, scope });
         return;
       }

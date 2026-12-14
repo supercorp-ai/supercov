@@ -178,6 +178,19 @@ for (const { path, text } of entries) {
 for (const entries of Object.values(answers.evidence)) {
   for (const entry of entries) {
     if (!Array.isArray(entry?.server)) continue;
+    // A local attempt transports its events once. Expand the two views
+    // older writers kept so the comparison checks every record of both,
+    // including the scope boundary and any later journal appends.
+    if (entry.server[0]?.type === 'inline-values') {
+      const [header, ...events] = entry.server;
+      header.type = 'values';
+      const path = scrub(`server/attempts/${header.scope.attemptId}.jsonl`);
+      const batch = events.map(({ scope, ...event }) => {
+        if (scope !== 'previous') throw new Error('unexpected scope in a local attempt');
+        return event;
+      });
+      answers.evidence[path] = [header, ...batch, ...(answers.evidence[path] ?? [])];
+    }
     let previous;
     for (const record of entry.server) {
       if (record.scope === 'previous') {

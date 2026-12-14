@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
@@ -117,7 +117,7 @@ test('isolated runtime copies retain their own WebSocket connection context', t 
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
-test('node:test reuses only a complete first append and reads additional writers in order', async t => {
+test('node:test keeps a local attempt inline and reads a shared journal in order', async t => {
   const directory = mkdtempSync(resolve(tmpdir(), 'supercov-node-journal-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const previous = process.env.SUPERCOV_SERVER_EVIDENCE_ROOT;
@@ -135,20 +135,32 @@ test('node:test reuses only a complete first append and reads additional writers
     return runtime.flushBufferedServerEvidence(scope, true);
   };
   const id = 'a "quoted" id}\nwith a newline';
-  const first = flush(id);
-  const local = readScopedServerEvidence(scope, first);
-  assert.deepEqual(local, readScopedServerEvidence(scope, first.path));
+  const { serverEvidencePath } = await import('../../runtime/javascript/transport.mjs');
+  const path = serverEvidencePath(scope);
+  const local = flush(id);
+  assert.deepEqual(local.map(r => r.type), ['inline-values', 'hit']);
   assert.equal(local[1].id, id);
-  assert.equal(local[1], first.records.values().next().value);
+  assert.deepEqual(local[1].scope, scope);
+  assert.equal(existsSync(path), false);
 
   const other = { ...scope, workerId: 'peer' };
   const peer = [{ type: 'values', scope: other }, { type: 'hit', id: 'peer' }];
-  writeFileSync(first.path, peer.map(r => JSON.stringify(r)).join('\n') + '\n', { flag: 'a' });
-  const shared = readScopedServerEvidence(scope, first);
-  assert.deepEqual(shared, [...local, peer[0], { ...peer[1], scope: other }]);
-  assert.equal(flush('later'), first.path);
-  assert.deepEqual(readScopedServerEvidence(scope, first.path).map(r => r.id),
-    [undefined, id, undefined, 'peer', 'later']);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, peer.map(r => JSON.stringify(r)).join('\n') + '\n');
+  assert.equal(flush('later'), path);
+  const shared = readScopedServerEvidence(scope, path);
+  assert.deepEqual(shared.map(r => r.id), [undefined, 'peer', undefined, 'later']);
+  assert.deepEqual(shared[1].scope, other);
+  assert.deepEqual(shared[3].scope, scope);
+
+  // An inherited carrier can name the same attempt through a new
+  // scope object. It still goes through the journal writer.
+  const owner = runnerExecutionScope({ runner: 'node:test', name: 'inherited' });
+  runtime.beginBufferedServerEvidence(owner);
+  runtime.withCoverageCarrier({ version: 1, scope: { ...owner } }, () => runtime.coverageHit('inherited'));
+  const inherited = runtime.flushBufferedServerEvidence(owner, true);
+  assert.equal(inherited, serverEvidencePath(owner));
+  assert.equal(readScopedServerEvidence(owner, inherited)[1].id, 'inherited');
 });
 
 test('ordinary Node events keep their arguments without loading the HTTP stacks', () => {
