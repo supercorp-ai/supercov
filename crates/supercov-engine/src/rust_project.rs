@@ -76,6 +76,7 @@ pub struct RustPreparationTimings {
     pub metadata_ms: f64,
     pub discovery_ms: f64,
     pub instrument_ms: f64,
+    pub reused_files: usize,
     pub runtime_ms: f64,
 }
 
@@ -862,7 +863,7 @@ pub fn prepare_rust_project_for(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     cfg: Option<&crate::rust_instrumenter::TargetCfg>,
 ) -> Result<PreparedRustProject, RustProjectError> {
-    prepare_with_compiler(workspace, roots, cfg, None)
+    prepare_with_compiler(workspace, roots, cfg, None, None)
 }
 
 impl PreparedRustProject {
@@ -878,6 +879,7 @@ pub(crate) fn prepare_with_compiler(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     cfg: Option<&crate::rust_instrumenter::TargetCfg>,
     compiler: Option<std::process::Command>,
+    cache_root: Option<&Path>,
 ) -> Result<PreparedRustProject, RustProjectError> {
     // Named apart from the crate roots below, which reuse `roots`.
     let source_roots = roots;
@@ -982,63 +984,106 @@ pub(crate) fn prepare_with_compiler(
     // crates, and every crate's runtime maps the same region.
     let mut probes = crate::rust_instrumenter::RustProbeLayout::default();
     let mut numbering = NumberingScope::enter(&mut probes);
-    // Never none: no source left by the roots was refused above.
-    sources.iter().try_for_each(|(relative, source)| -> Result<(), RustProjectError> {
-        let test_file = tests.contains(relative) || test_code_path(relative);
-        // A file is compiled as each crate that holds it is built: a Worker's
-        // library by worker-build, the rest for the command's target. Items
-        // are left out only where every one of those builds leaves them out.
-        // A file the module tree reached has the crate it reached it from.
-        let builds = owners[relative]
-            .iter()
-            .map(|root| worker_roots.get(root).or(cfg))
-            .collect::<Vec<_>>();
-        let (first, rest) = builds.split_first().expect("a file has a crate");
-        let file_cfg = rest
-            .iter()
-            .all(|other| other == first)
-            .then_some(*first)
-            .flatten();
-        let transformed = match numbering.instrument(
-            relative,
-            source,
-            &runtime_path,
-            test_file,
-            file_cfg,
-        ) {
-            Ok(transformed) => transformed,
-            // A bug in Supercov, kept to this file: it compiles as written,
-            // and the run says nothing in it is measured.
-            Err(error @ crate::rust_instrumenter::RustInstrumenterError::Internal(_)) => {
-                manifest.limitations.push(serde_json::json!({
-                    "id": format!("rust-file-not-instrumented#{relative}"),
-                    "kind": "source-scope",
-                    "file": relative,
-                    "line": 1,
-                    "column": 0,
-                    "source": "",
-                    "blocking": false,
-                    "reason": format!("Supercov hit {error} instrumenting this file, a bug to report; it compiles as written and nothing in it is measured"),
-                }));
-                return Ok(());
-            }
-            Err(error) => {
-                return Err(RustProjectError::Instrument {
-                    file: relative.clone(),
+    // Limit live syntax trees and return each batch in input order.
+    let mut previous = cache_root
+        .and_then(crate::rust_build_cache::read_transforms)
+        .unwrap_or_default();
+    let mut next = crate::rust_build_cache::TransformWriter::new();
+    let ordered = sources.iter().collect::<Vec<_>>();
+    for batch in ordered.chunks(16) {
+        let analyses = crate::threads::parallel_map_up_to(batch, 4, |&(relative, source)| {
+            let test_file = tests.contains(relative) || test_code_path(relative);
+            // A file is compiled as each crate that holds it is built: a Worker's
+            // library by worker-build, the rest for the command's target. Items
+            // are left out only where every one of those builds leaves them out.
+            // A file the module tree reached has the crate it reached it from.
+            let builds = owners[relative]
+                .iter()
+                .map(|root| worker_roots.get(root).or(cfg))
+                .collect::<Vec<_>>();
+            let (first, rest) = builds.split_first().expect("a file has a crate");
+            let file_cfg = rest
+                .iter()
+                .all(|other| other == first)
+                .then_some(*first)
+                .flatten();
+            let key = crate::rust_instrumenter::file_key(
+                relative,
+                source,
+                &runtime_path,
+                test_file,
+                file_cfg,
+            );
+            let fresh = (!previous.contains_key(&key)).then(|| {
+                crate::rust_instrumenter::analyze_file(
+                    relative,
+                    source,
+                    &runtime_path,
+                    test_file,
+                    file_cfg,
+                )
+            });
+            (key, test_file, file_cfg, fresh)
+        });
+        for (&(relative, source), (key, test_file, file_cfg, fresh)) in batch.iter().zip(analyses) {
+            let start = numbering.position();
+            let transformed = if let Some(cached) = previous
+                .remove(&key)
+                .and_then(|file| numbering.restore(file))
+            {
+                preparation.reused_files += 1;
+                Ok(cached)
+            } else {
+                fresh
+                    .unwrap_or_else(|| {
+                        crate::rust_instrumenter::analyze_file(
+                            relative,
+                            source,
+                            &runtime_path,
+                            test_file,
+                            file_cfg,
+                        )
+                    })
+                    .and_then(|ready| numbering.instrument(relative, source, &runtime_path, ready))
+                    .map(|output| numbering.save(start, output))
+            };
+            let transformed = match transformed {
+                Ok(transformed) => transformed,
+                // A bug in Supercov, kept to this file: it compiles as written,
+                // and the run says nothing in it is measured.
+                Err(error @ crate::rust_instrumenter::RustInstrumenterError::Internal(_)) => {
+                    manifest.limitations.push(serde_json::json!({
+                        "id": format!("rust-file-not-instrumented#{relative}"),
+                        "kind": "source-scope",
+                        "file": relative,
+                        "line": 1,
+                        "column": 0,
+                        "source": "",
+                        "blocking": false,
+                        "reason": format!("Supercov hit {error} instrumenting this file, a bug to report; it compiles as written and nothing in it is measured"),
+                    }));
+                    continue;
+                }
+                Err(error) => {
+                    return Err(RustProjectError::Instrument {
+                        file: relative.clone(),
+                        reason: error.to_string(),
+                    });
+                }
+            };
+            next.record(&key, &transformed);
+            merge_manifest(&mut manifest, transformed.output.manifest);
+            fs::write(workspace.join(relative), &transformed.output.code).map_err(|error| {
+                RustProjectError::Io {
+                    path: workspace.join(relative),
                     reason: error.to_string(),
-                });
-            }
-        };
-        merge_manifest(&mut manifest, transformed.manifest);
-        fs::write(workspace.join(relative), transformed.code).map_err(|error| {
-            RustProjectError::Io {
-                path: workspace.join(relative),
-                reason: error.to_string(),
-            }
-        })?;
-        Ok(())
-    })?;
-
+                }
+            })?;
+        }
+    }
+    if let Some(root) = cache_root {
+        next.finish(root);
+    }
     drop(numbering);
     finish_manifest(&mut manifest)
         .expect("obligation ids carry their file, so files never share one");

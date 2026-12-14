@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ra_ap_syntax::{
-    AstNode, Edition, SourceFile, SyntaxKind, TextRange,
+    AstNode, Edition, Parse, SourceFile, SyntaxKind, TextRange,
     ast::{self, BinaryOp, HasAttrs, HasLoopBody, HasName, LogicOp},
 };
 use serde_json::json;
@@ -43,7 +43,7 @@ impl std::fmt::Display for RustInstrumenterError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RustInstrumentedSource {
     pub code: String,
     pub manifest: CoverageManifest,
@@ -629,18 +629,18 @@ fn apply_insertions(
         }
     }
 
-    let mut output = source.to_owned();
-    let mut index = insertions.len();
-    while index > 0 {
-        let offset = insertions[index - 1].offset;
-        let start = insertions[..index].partition_point(|insertion| insertion.offset < offset);
-        let text = insertions[start..index]
-            .iter()
-            .map(|insertion| insertion.text.as_str())
-            .collect::<String>();
-        output.insert_str(offset, &text);
-        index = start;
+    // Edits are already in output order. Copy each source span once,
+    // including the empty spans between edits at the same offset.
+    let mut output = String::with_capacity(
+        source.len() + insertions.iter().map(|edit| edit.text.len()).sum::<usize>(),
+    );
+    let mut copied = 0;
+    for edit in insertions {
+        output.push_str(&source[copied..edit.offset]);
+        output.push_str(&edit.text);
+        copied = edit.offset;
     }
+    output.push_str(&source[copied..]);
     Ok(output)
 }
 
@@ -1522,7 +1522,7 @@ const ASSERTION_STATEMENT_MACROS: &[&str] = &[
 /// so its arguments parse as expressions, offsets intact. `assertions` holds
 /// the argument-list ranges of `assert!`-like calls.
 struct ExpressionView {
-    text: String,
+    parse: Parse<SourceFile>,
     assertions: Vec<TextRange>,
     /// The whole `assert!`-like calls, as opposed to their arguments: a
     /// statement containing one is a statement that asserts.
@@ -1543,13 +1543,13 @@ const EDITIONS: [Edition; 4] = [
     Edition::Edition2015,
 ];
 
-fn parse_any_edition(source: &str) -> Result<(SourceFile, Edition), Vec<String>> {
+fn parse_any_edition(source: &str) -> Result<(Parse<SourceFile>, Edition), Vec<String>> {
     let mut newest_errors = None;
     for edition in EDITIONS {
         let parsed = SourceFile::parse(source, edition);
         let errors = parsed.errors();
         if errors.is_empty() {
-            return Ok((parsed.tree(), edition));
+            return Ok((parsed, edition));
         }
         newest_errors.get_or_insert_with(|| {
             errors
@@ -1573,10 +1573,12 @@ pub fn set_value_probes(on: bool) {
 /// The file as written, parsed with the newest edition it parses under: no
 /// macro is read as code. `None` where no edition parses it.
 pub(crate) fn parse_source(source: &str) -> Option<(SourceFile, Edition)> {
-    parse_any_edition(source).ok()
+    parse_any_edition(source)
+        .ok()
+        .map(|(parsed, edition)| (parsed.tree(), edition))
 }
 
-fn expression_view(source: &str, edition: Edition) -> ExpressionView {
+fn expression_view(source: &str, mut tree: Parse<SourceFile>, edition: Edition) -> ExpressionView {
     let mut text = source.to_owned();
     let mut assertions = Vec::new();
     let mut assertion_calls = Vec::new();
@@ -1584,10 +1586,9 @@ fn expression_view(source: &str, edition: Edition) -> ExpressionView {
     // A macro inside another macro's arguments is tokens until the outer one
     // reads as a call, so rewrite, re-parse, and repeat until nothing changes.
     for _ in 0..16 {
-        let tree = SourceFile::parse(&text, edition).tree();
         let Some(next) = rewrite_expression_macros(
             &text,
-            &tree,
+            &tree.tree(),
             edition,
             &mut assertions,
             &mut assertion_calls,
@@ -1596,9 +1597,10 @@ fn expression_view(source: &str, edition: Edition) -> ExpressionView {
             break;
         };
         text = next;
+        tree = SourceFile::parse(&text, edition);
     }
     ExpressionView {
-        text,
+        parse: tree,
         assertions,
         assertion_calls,
         matches,
@@ -1747,7 +1749,7 @@ fn assertion_condition(root: &ra_ap_syntax::SyntaxNode, arguments: TextRange) ->
 /// argument list that stands alone but not in place -- the original tree is
 /// used and every macro stays declared.
 struct ParsedSource {
-    tree: SourceFile,
+    parse: Parse<SourceFile>,
     assertions: Vec<TextRange>,
     assertion_calls: Vec<TextRange>,
     matches: Vec<TextRange>,
@@ -1764,11 +1766,10 @@ fn fits_offsets(length: usize) -> Result<(), RustInstrumenterError> {
 fn parse_for_instrumentation(source: &str) -> Result<ParsedSource, RustInstrumenterError> {
     let (tree, edition) = fits_offsets(source.len())
         .and_then(|()| parse_any_edition(source).map_err(RustInstrumenterError::Parse))?;
-    let view = expression_view(source, edition);
-    let parsed_view = SourceFile::parse(&view.text, edition);
-    if parsed_view.errors().is_empty() {
+    let view = expression_view(source, tree.clone(), edition);
+    if view.parse.errors().is_empty() {
         Ok(ParsedSource {
-            tree: parsed_view.tree(),
+            parse: view.parse,
             assertions: view.assertions,
             assertion_calls: view.assertion_calls,
             matches: view.matches,
@@ -1776,7 +1777,7 @@ fn parse_for_instrumentation(source: &str) -> Result<ParsedSource, RustInstrumen
         })
     } else {
         Ok(ParsedSource {
-            tree,
+            parse: tree,
             assertions: Vec::new(),
             assertion_calls: Vec::new(),
             matches: Vec::new(),
@@ -1876,7 +1877,7 @@ fn standalone_matches(
 /// custom `--cfg` -- is unknown. An item is left out only when its predicate
 /// is decidedly false: the compiler never builds it, so no test can reach it,
 /// and the usual Rust coverage tools do not count it either.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct TargetCfg {
     names: BTreeSet<String>,
     pairs: BTreeSet<(String, String)>,
@@ -2125,10 +2126,11 @@ pub fn build_rust_manifest(
     source: &str,
 ) -> Result<CoverageManifest, RustInstrumenterError> {
     let parsed = parse_for_instrumentation(source)?;
-    let tests = test_code_ranges(parsed.tree.syntax(), test_code_path(file));
+    let tree = parsed.parse.tree();
+    let tests = test_code_ranges(tree.syntax(), test_code_path(file));
     RustObligationCollector::new(file, source)
         .leaving_out(tests, Vec::new())
-        .collect(&parsed.tree, &parsed.assertions, &parsed.matches)
+        .collect(&tree, &parsed.assertions, &parsed.matches)
 }
 
 /// Where the probe of a statement that starts at `offset` goes.
@@ -2796,27 +2798,180 @@ pub fn instrument_rust_file_numbered(
     cfg: Option<&TargetCfg>,
     layout: &mut RustProbeLayout,
 ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
-    NumberingScope::enter(layout).instrument(file, source, runtime_path, test_file, cfg)
+    let analysis = analyze_file(file, source, runtime_path, test_file, cfg)?;
+    NumberingScope::enter(layout).instrument(file, source, runtime_path, analysis)
+}
+
+// The immutable parse and manifest can travel between threads. Numbering
+// starts only after they return, in the workspace's stable path order.
+pub(crate) struct FileAnalysis {
+    parsed: ParsedSource,
+    tests: Vec<TextRange>,
+    compiled_out: Vec<TextRange>,
+    gates: Vec<RustCfgGate>,
+    manifest: CoverageManifest,
+    test_file: bool,
+}
+
+fn contain<T>(
+    work: impl FnOnce() -> Result<T, RustInstrumenterError>,
+) -> Result<T, RustInstrumenterError> {
+    crate::contained::contained(work)
+        .unwrap_or_else(|message| Err(RustInstrumenterError::Internal(message)))
+}
+
+pub(crate) fn analyze_file(
+    file: &str,
+    source: &str,
+    runtime_path: &str,
+    test_file: bool,
+    cfg: Option<&TargetCfg>,
+) -> Result<FileAnalysis, RustInstrumenterError> {
+    contain(|| {
+        if !valid_runtime_path(runtime_path) {
+            return Err(RustInstrumenterError::InvalidRuntimePath);
+        }
+        let parsed = parse_for_instrumentation(source)?;
+        let tree = parsed.parse.tree();
+        let tests = test_code_ranges(tree.syntax(), test_file);
+        let compiled_out = compiled_out_ranges(tree.syntax(), cfg);
+        // Code behind a predicate only the build can settle: its obligations are
+        // counted unless every build that ran leaves it out (`RustCfgGate`).
+        let gates = unsettled_cfg_gates(tree.syntax(), cfg)
+            .into_iter()
+            .filter(|(range, _)| {
+                !in_test_code(&tests, *range) && !in_test_code(&compiled_out, *range)
+            })
+            .collect::<Vec<_>>();
+        let (manifest, gated) = RustObligationCollector::new(file, source)
+            .leaving_out(tests.clone(), compiled_out.clone())
+            .gating(gates.iter().map(|(range, _)| *range).collect())
+            .collect_gated(&tree, &parsed.assertions, &parsed.matches)
+            // The tree is of this source, or of its expression view, which keeps
+            // every offset: no range of it falls outside the text.
+            .expect("the parsed tree's ranges are in its source");
+        let mut active = Vec::new();
+        for ((range, predicate), obligations) in gates.iter().zip(gated) {
+            if obligations.is_empty() {
+                continue;
+            }
+            let line_of = |offset: ra_ap_syntax::TextSize| {
+                source[..usize::from(offset)].matches('\n').count() + 1
+            };
+            active.push(RustCfgGate {
+                file: file.to_owned(),
+                predicate: predicate.to_string(),
+                line: line_of(range.start()),
+                end_line: line_of(range.end()),
+                obligations,
+            });
+        }
+        Ok(FileAnalysis {
+            parsed,
+            tests,
+            compiled_out,
+            gates: active,
+            manifest,
+            test_file,
+        })
+    })
+}
+
+// Code embeds ordinals, so an unchanged file can reuse its transform
+// only at the same starting slots. No previous test results are cached.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileTransform {
+    start: [usize; 4],
+    pub(crate) output: RustInstrumentedSource,
+}
+
+pub(crate) fn file_key(
+    file: &str,
+    source: &str,
+    runtime_path: &str,
+    test_file: bool,
+    cfg: Option<&TargetCfg>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(
+        serde_json::to_vec(&(
+            env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
+            file,
+            runtime_path,
+            test_file,
+            cfg,
+            crate::metric_selection::selected().names(),
+            VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed),
+        ))
+        .expect("file instrumentation inputs serialize"),
+    );
+    digest.update(source.as_bytes());
+    format!("{:x}", digest.finalize())
 }
 
 impl NumberingScope<'_> {
+    pub(crate) fn position(&self) -> [usize; 4] {
+        NUMBERING.with(|current| {
+            let layout = &current.borrow().layout;
+            [
+                layout.hits.len(),
+                layout.assertions.len(),
+                layout.decisions.len(),
+                layout.cfgs.len(),
+            ]
+        })
+    }
+
+    pub(crate) fn save(
+        &self,
+        start: [usize; 4],
+        mut output: RustInstrumentedSource,
+    ) -> FileTransform {
+        NUMBERING.with(|current| {
+            let layout = &current.borrow().layout;
+            output.probes.hits = layout.hits[start[0]..].to_vec();
+            output.probes.assertions = layout.assertions[start[1]..].to_vec();
+            output.probes.decisions = layout.decisions[start[2]..].to_vec();
+            output.probes.cfgs = layout.cfgs[start[3]..].to_vec();
+        });
+        FileTransform { start, output }
+    }
+
+    pub(crate) fn restore(&mut self, cached: FileTransform) -> Option<FileTransform> {
+        if self.position() != cached.start {
+            return None;
+        }
+        let probes = &cached.output.probes;
+        for id in &probes.hits {
+            hit_ordinal(id);
+        }
+        for id in &probes.assertions {
+            assertion_ordinal(id);
+        }
+        for id in &probes.decisions {
+            decision_ordinal(id);
+        }
+        for gate in &probes.cfgs {
+            cfg_gate_ordinal(gate.clone());
+        }
+        Some(cached)
+    }
+
     pub(crate) fn instrument(
         &mut self,
         file: &str,
         source: &str,
         runtime_path: &str,
-        test_file: bool,
-        cfg: Option<&TargetCfg>,
+        analysis: FileAnalysis,
     ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
-        // One file's bug costs that file its measurement, not the run.
-        crate::contained::contained(|| {
+        contain(|| {
             crate::fault::or(
                 "instrument-panic",
                 || panic!("injected fault at instrument-panic"),
-                || numbered_file(file, source, runtime_path, test_file, cfg),
+                || numbered_file(file, source, runtime_path, analysis),
             )
         })
-        .unwrap_or_else(|message| Err(RustInstrumenterError::Internal(message)))
     }
 }
 
@@ -2824,47 +2979,18 @@ fn numbered_file(
     file: &str,
     source: &str,
     runtime_path: &str,
-    test_file: bool,
-    cfg: Option<&TargetCfg>,
+    analysis: FileAnalysis,
 ) -> Result<RustInstrumentedSource, RustInstrumenterError> {
-    if !valid_runtime_path(runtime_path) {
-        return Err(RustInstrumenterError::InvalidRuntimePath);
-    }
-    // Parsing is the whole cost of preparing a workspace -- 33s of regex's
-    // 34s, 18s of tokio's 19s -- and every file was parsed twice: once to
-    // build the manifest and once to place the probes. Each parse tries the
-    // editions in turn and then rewrites the expression view to a fixpoint,
-    // re-parsing each round.
-    let parsed = parse_for_instrumentation(source)?;
-    let tests = test_code_ranges(parsed.tree.syntax(), test_file);
-    let compiled_out = compiled_out_ranges(parsed.tree.syntax(), cfg);
-    // Code behind a predicate only the build can settle: its obligations are
-    // counted unless every build that ran leaves it out (`RustCfgGate`).
-    let gates = unsettled_cfg_gates(parsed.tree.syntax(), cfg)
-        .into_iter()
-        .filter(|(range, _)| !in_test_code(&tests, *range) && !in_test_code(&compiled_out, *range))
-        .collect::<Vec<_>>();
-    let (mut manifest, gated) = RustObligationCollector::new(file, source)
-        .leaving_out(tests.clone(), compiled_out.clone())
-        .gating(gates.iter().map(|(range, _)| *range).collect())
-        .collect_gated(&parsed.tree, &parsed.assertions, &parsed.matches)
-        // The tree is of this source, or of its expression view, which keeps
-        // every offset: no range of it falls outside the text.
-        .expect("the parsed tree's ranges are in its source");
-    for ((range, predicate), obligations) in gates.iter().zip(gated) {
-        if obligations.is_empty() {
-            continue;
-        }
-        let line_of = |offset: ra_ap_syntax::TextSize| {
-            source[..usize::from(offset)].matches('\n').count() + 1
-        };
-        cfg_gate_ordinal(RustCfgGate {
-            file: file.to_owned(),
-            predicate: predicate.to_string(),
-            line: line_of(range.start()),
-            end_line: line_of(range.end()),
-            obligations,
-        });
+    let FileAnalysis {
+        parsed,
+        tests,
+        compiled_out,
+        gates,
+        mut manifest,
+        test_file,
+    } = analysis;
+    for gate in gates {
+        cfg_gate_ordinal(gate);
     }
     let edition = parsed.edition;
     let (mut insertions, skipped_attributed_statement) =
@@ -3045,12 +3171,13 @@ fn probe_insertions(
     parsed: ParsedSource,
 ) -> (Vec<Insertion>, bool) {
     let ParsedSource {
-        tree,
+        parse,
         assertions,
         assertion_calls,
         matches,
         ..
     } = parsed;
+    let tree = parse.tree();
     let root = tree.syntax();
     let mut insertions = Vec::new();
     let mut assertion_calls = assertion_calls;
@@ -4399,6 +4526,30 @@ mod tests {
         ] {
             assert!(!test_code_path(file), "{file}");
         }
+    }
+
+    #[test]
+    fn numbering_a_file_again_preserves_existing_probe_ordinals() {
+        let source = "pub fn f(v: bool) -> bool { if v { true } else { false } }\n#[test] fn checks() { assert!(f(true)); }\n";
+        let instrument = |layout: &mut RustProbeLayout| {
+            instrument_rust_file_numbered(
+                "src/lib.rs",
+                source,
+                "crate::__supercov_runtime_v1",
+                false,
+                None,
+                layout,
+            )
+            .unwrap()
+        };
+        let mut layout = RustProbeLayout::default();
+        let first = instrument(&mut layout);
+        assert!(!layout.hits.is_empty());
+        assert!(!layout.decisions.is_empty());
+        assert!(!layout.assertions.is_empty());
+        let original = layout.clone();
+        assert_eq!(instrument(&mut layout), first);
+        assert_eq!(layout, original);
     }
 
     #[test]
@@ -6706,7 +6857,14 @@ pub fn documented(value: i32) -> i32 {
     /// statement; and what it rewrites in place, line breaks kept.
     #[test]
     fn the_expression_view_keeps_every_line_where_it_was() {
-        let view = |source: &str| expression_view(source, Edition::Edition2024).text;
+        let view = |source: &str| {
+            let edition = Edition::Edition2024;
+            expression_view(source, SourceFile::parse(source, edition), edition)
+                .parse
+                .tree()
+                .syntax()
+                .to_string()
+        };
         for kept in [
             "fn f() -> Vec<u8> { let v = vec!(0; 3); v }\n",
             "fn f() -> Vec<u8> { let v = vec![1 => 2]; v }\n",
@@ -6738,7 +6896,7 @@ pub fn documented(value: i32) -> i32 {
     fn a_view_that_does_not_parse_leaves_the_original_tree() {
         let source = "vec![1; 2];\nfn f() { assert!(true); }\n";
         let parsed = parse_for_instrumentation(source).unwrap();
-        assert_eq!(parsed.tree.syntax().to_string(), source);
+        assert_eq!(parsed.parse.tree().syntax().to_string(), source);
         assert!(parsed.assertions.is_empty());
     }
 

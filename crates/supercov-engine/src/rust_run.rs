@@ -21,7 +21,7 @@ use crate::{
         read_rust_build_cache, rust_build_cache_key, rust_target_directory, write_rust_build_cache,
     },
     rust_project::{PreparedRustProject, prepare_with_compiler},
-    rust_test_runner::run_prepared_rust_tests,
+    rust_test_runner::run_project_tests,
     workspace::{cached_workspace_path, prepare_cached_workspace, recover_cached_workspace},
 };
 
@@ -471,8 +471,14 @@ fn run_direct_rust_timed(
                     )
                 })
                 .unwrap_or_default();
-            prepare_with_compiler(&workspace, roots.as_ref(), cfg.as_ref(), compiler)
-                .map_err(|error| error.to_string())?
+            prepare_with_compiler(
+                &workspace,
+                roots.as_ref(),
+                cfg.as_ref(),
+                compiler,
+                Some(&root),
+            )
+            .map_err(|error| error.to_string())?
         };
         project.target_directory = target_directory;
         fs::create_dir_all(&project.target_directory).map_err(|error| error.to_string())?;
@@ -482,11 +488,12 @@ fn run_direct_rust_timed(
             let preparation = &project.preparation;
             let _ = writeln!(
                 diagnostics,
-                "[supercov] workspace timings cache-check={cache_read_ms:.1}ms copy={copy_ms:.1}ms metadata={:.1}ms discovery={:.1}ms instrument={:.1}ms runtime={:.1}ms",
+                "[supercov] workspace timings cache-check={cache_read_ms:.1}ms copy={copy_ms:.1}ms metadata={:.1}ms discovery={:.1}ms instrument={:.1}ms runtime={:.1}ms reused-files={}",
                 preparation.metadata_ms,
                 preparation.discovery_ms,
                 preparation.instrument_ms,
                 preparation.runtime_ms,
+                preparation.reused_files,
             );
         }
 
@@ -568,11 +575,10 @@ fn run_direct_rust_timed(
             supervision.timeout,
             supervision.termination_grace,
         );
-        let run = run_prepared_rust_tests(
+        let run = run_project_tests(
             &project,
             command,
-            &request.run_id,
-            &request.started_at,
+            request,
             rust_workers.as_ref(),
             &runner_environment,
             diagnostics,

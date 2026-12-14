@@ -3480,6 +3480,70 @@ fn rust_recorder_stays_embedded_when_the_target_query_fails() {
 }
 
 #[test]
+fn rust_reuses_unchanged_files_only_at_their_original_probe_positions() {
+    let project = Project::empty("rust-reuse-files");
+    small_crate(&project);
+    project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+    project.write("src/a.rs", "pub fn number() -> u32 { 3 }\n");
+    project.write(
+        "src/b.rs",
+        "#[cfg(feature = \"count\")]\npub fn even(n: u32) -> bool {\n    n > 0 && n % 2 == 0\n}\n",
+    );
+    project.write(
+        "tests/it.rs",
+        "#[test] fn result() { assert!(w::b::even(2)); assert!(w::a::number() > 0); }\n",
+    );
+    project.edit(
+        "Cargo.toml",
+        "[workspace]",
+        "[features]\ncount = []\n[workspace]",
+    );
+    project.git(&["init", "-q"]);
+    let run = |expected: usize, mutants: &str| {
+        let out = project.supercov_with(
+            &["--", "cargo", "test", "--features", "count", "--tests"],
+            &[
+                ("SUPERCOV_PHASE_TIMING", "1"),
+                ("SUPERCOV_MUTANTS", mutants),
+            ],
+        );
+        assert_eq!(out.code(), 0, "{}", out.stderr());
+        assert!(
+            out.stderr().contains(&format!("reused-files={expected}")),
+            "{}",
+            out.stderr()
+        );
+        let line = project
+            .supercov(&["runs", "latest", "line", "src/b.rs:3"])
+            .succeeds();
+        assert!(line.contains("::result"), "{line}");
+    };
+    run(0, "1");
+    project.edit("src/a.rs", "{ 3 }", "{ 5 }");
+    run(3, "1");
+    project.edit("src/a.rs", "{ 5 }", "{ let n = 5; n }");
+    run(0, "1");
+    run(0, "0");
+    let file = ".supercov/cache/rust-files";
+    project.write(file, "short");
+    project.edit("src/a.rs", "n = 5", "n = 6");
+    run(0, "0");
+    project.write(file, &"x".repeat(48));
+    project.edit("src/a.rs", "n = 6", "n = 7");
+    run(0, "0");
+    #[cfg(unix)]
+    {
+        let outside = Project::empty("rust-reuse-link");
+        outside.write("file", "untouched");
+        std::fs::remove_file(project.root.join(file)).unwrap();
+        std::os::unix::fs::symlink(outside.root.join("file"), project.root.join(file)).unwrap();
+        project.edit("src/a.rs", "n = 7", "n = 8");
+        run(0, "0");
+        assert_eq!(outside.read("file"), "untouched");
+    }
+}
+
+#[test]
 fn rust_assertions_in_test_files_keep_their_own_calls_across_modules() {
     let project = Project::empty("rust-markers");
     small_crate(&project);
@@ -13916,6 +13980,75 @@ fn rust_results_across_worker_batches_keep_their_own_hits() {
         hit.contains("case_64") && !hit.contains("case_63") && !hit.contains("case_65"),
         "{hit}"
     );
+}
+
+/// The latest successful run supplies durations. The long test and one
+/// other test must enter before either short test can finish. No sleep
+/// decides the order: each short test waits for the long one's signal.
+#[test]
+fn rust_parallel_tests_start_the_slowest_case_early_and_keep_each_result() {
+    let project = Project::empty("rust-duration-order");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn value() -> u32 { 42 }
+#[cfg(test)]
+fn short() {
+    if let Some(flag) = std::env::var_os("LONG_TEST_STARTED") {
+        let start = std::time::Instant::now();
+        while !std::path::Path::new(&flag).exists() {
+            assert!(start.elapsed().as_secs() < 15, "long case still queued");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+#[test] fn a() { short(); }
+#[test] fn b() { short(); }
+#[test] fn z() {
+    if let Some(flag) = std::env::var_os("LONG_TEST_STARTED") {
+        std::fs::write(flag, "").unwrap();
+    }
+    assert_eq!(value(), 42);
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    let command = ["--", "cargo", "test", "--lib", "--", "--test-threads=2"];
+    project.supercov(&command).succeeds();
+    let file = format!(".supercov/runs/{}/test-executions.json", project.latest());
+    let mut previous: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
+    let tests = previous["tests"].as_array_mut().unwrap();
+    assert_eq!(tests.len(), 3);
+    for record in tests {
+        let name = record["test"]["name"].as_str().unwrap();
+        record["durationMs"] = match name {
+            "src/lib.rs::z" => 10000.into(),
+            "src/lib.rs::a" => 1.into(),
+            _ => serde_json::Value::Null,
+        };
+    }
+    project.write(&file, &previous.to_string());
+    let signal = Project::empty("rust-duration-signal");
+    let flag = signal.root.join("started");
+    let ran = project.supercov_with(&command, &[("LONG_TEST_STARTED", flag.to_str().unwrap())]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(flag.is_file());
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:1"])
+        .succeeds();
+    assert!(
+        line.contains("::z") && !line.contains("::a") && !line.contains("::b"),
+        "{line}"
+    );
+    // Bad history is never a reason to lose a test. Neither a directory
+    // nor malformed JSON is a source of scheduling hints.
+    let history = || format!(".supercov/runs/{}/test-executions.json", project.latest());
+    let path = project.root.join(history());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    project.supercov(&command).succeeds();
+    project.write(&history(), "{");
+    project.supercov(&command).succeeds();
 }
 
 #[test]
