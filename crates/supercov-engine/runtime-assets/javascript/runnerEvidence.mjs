@@ -159,6 +159,18 @@ export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOv
             ? readScopedServerEvidence(scope, serverEvidenceSource)
             : readScopedServerEvidence(scope),
     };
+    // Each attempt journal carries its own scope at every change of
+    // writer. Keep those boundaries when copying the events into the test.
+    // Only successive uses of the same object can refer back to it.
+    if (identity.runner === "node:test") {
+        let previous;
+        for (const record of payload.server) {
+            if (previous && record.scope === previous)
+                record.scope = "previous";
+            else
+                previous = record.scope;
+        }
+    }
     if (snapshot) {
         atomicWriteFileSync(resolve(process.cwd(), evidenceDirectory, `attempt-${scope.attemptId}`, "mcdc.json"), JSON.stringify(payload));
     } else {

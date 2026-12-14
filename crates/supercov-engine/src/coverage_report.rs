@@ -874,7 +874,23 @@ fn server_records<'de, D: serde::Deserializer<'de>>(
                 Ok(scope)
             };
             while let Some(wire) = seq.next_element::<ServerRecordWire<Scope>>()? {
-                let mut record = wire.finish(&mut read_scope, serde::de::Error::custom)?;
+                let mut record = wire.finish(
+                    |text| {
+                        if text.get() == r#""previous""# {
+                            previous
+                                .as_ref()
+                                .and_then(|last| last.scope.clone())
+                                .ok_or_else(|| {
+                                    <A::Error as serde::de::Error>::custom(
+                                        "server record refers to a missing previous scope",
+                                    )
+                                })
+                        } else {
+                            read_scope(text)
+                        }
+                    },
+                    serde::de::Error::custom,
+                )?;
                 if let Some(last) = &previous
                     && record.context == *last
                 {
@@ -9034,6 +9050,32 @@ mod tests {
         ));
         assert!(std::sync::Arc::ptr_eq(scope(2), scope(5)));
         assert_eq!(serde_json::to_value(read.server).unwrap(), records);
+        let repeated = serde_json::json!({"type":"hit","id":"s","scope":"previous"});
+        result["server"] =
+            serde_json::json!([scoped("a"), repeated, repeated, scoped("b"), repeated]);
+        let expanded: RawTestResult = serde_json::from_value(result.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(expanded.server).unwrap(),
+            serde_json::json!([
+                scoped("a"),
+                scoped("a"),
+                scoped("a"),
+                scoped("b"),
+                scoped("b")
+            ])
+        );
+        for records in [
+            serde_json::json!([repeated]),
+            serde_json::json!([scoped("a"),{"type":"hit","id":"s"},repeated]),
+        ] {
+            result["server"] = records;
+            assert!(
+                serde_json::from_value::<RawTestResult>(result.clone())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing previous scope")
+            );
+        }
         result["server"] = serde_json::json!([scoped("a"),{"id":"missing-kind"}]);
         let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
         assert!(error.to_string().contains("missing field `type`"));
