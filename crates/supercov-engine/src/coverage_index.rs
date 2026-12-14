@@ -1288,9 +1288,7 @@ fn projection_record(
     for phase in phase_rows(view, rows)
         .filter(|phase| selected.is_none_or(|selected| selected.contains(phase.test.as_str())))
     {
-        for (sum, count) in attribution.iter_mut().zip(phase.events) {
-            *sum += count;
-        }
+        attribution = std::array::from_fn(|i| attribution[i] + phase.events[i]);
     }
     attribution
         .into_iter()
@@ -2087,7 +2085,7 @@ where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
-    sections_from(views, false, None, |_| &[])
+    coverage_index_sections_with_whole_passed(views, false)
 }
 
 /// [`coverage_index_sections_from`], told whether the passed view is the

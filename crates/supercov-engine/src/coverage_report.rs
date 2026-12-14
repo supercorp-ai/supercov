@@ -4092,14 +4092,14 @@ pub(crate) fn prepare_for_index(results: &mut [RawTestResult]) {
     }
     for records in attempts.into_values().filter(|group| group.len() > 1) {
         let mut seen = crate::interned::FastSet::default();
-        for server in records {
+        records.into_iter().for_each(|server| {
             server.retain(|record| {
                 record.context.phase_id.is_some()
                     || record.context.scope.is_none()
                     || seen.insert(std::sync::Arc::as_ptr(&record.probe))
             });
             server.shrink_to_fit();
-        }
+        });
     }
 }
 
@@ -5090,8 +5090,10 @@ fn archive_request_from<D>(
             }
             Ok(())
         });
-        send.send((results, journals))
-            .expect("parser reads through the final batch");
+        if results.len() + journals.len() != 0 {
+            send.send((results, journals))
+                .expect("parser reads through the final batch");
+        }
         drop(send);
         let failure = parse.join().unwrap_or_else(crate::threads::rethrow);
         let digest = digest.map_err(|error| ReportError::InvalidArchive(error.to_string()))?;
@@ -6785,8 +6787,12 @@ mod tests {
             scoped("second", 150, 300),
             scoped("curl", 400, 500),
         ];
+        results[0].span = Some([100, 220]);
         let first_server = vec![
             record("served", "attempt-first", 101, None),
+            // After its last phase and before teardown ended. This can
+            // be its request, but cannot be credited to a phase.
+            record("hit", "teardown", 215, Some(4)),
             // During the overlap: the first worker's server, so its test.
             record("hit", "webhook", 170, Some(1)),
             // While only the second worker's test runs: not this server's,
@@ -6808,6 +6814,7 @@ mod tests {
                 .map(|r| (r.id.clone().unwrap(), r.context.request))
                 .collect::<Vec<_>>(),
             [
+                ("teardown".to_owned(), Some(REQUEST_DURING_TESTS)),
                 ("late".to_owned(), Some(REQUEST_OUTSIDE_TESTS)),
                 ("curl".to_owned(), Some(REQUEST_DURING_TESTS)),
             ],
@@ -7436,6 +7443,22 @@ mod tests {
             };
             assert_eq!(build(true), build(false));
         }
+        request.raw_results.clear();
+        assert!(matches!(
+            coverage_views(&request, &views, None),
+            Err(ReportError::NoEvidence(_))
+        ));
+        // The last declaration of a phase wins without moving its slot.
+        let mut redeclared = attempt.clone();
+        redeclared.phases.push(phase("a", 300));
+        let replaced = create_coverage_view(&manifest, &[redeclared], "time").unwrap();
+        assert_eq!(replaced.phases.len(), 2);
+        let last = replaced
+            .phases
+            .iter()
+            .find(|row| row.phase.id == "a")
+            .unwrap();
+        assert_eq!(last.phase.started_at_ms, 300);
         let view = create_coverage_view(&manifest, &[attempt.clone()], "time").unwrap();
         let counts = |id: &str| {
             let phase = view

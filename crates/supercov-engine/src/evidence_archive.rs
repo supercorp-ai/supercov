@@ -2032,6 +2032,29 @@ mod tests {
             )
         };
         let filled = |error: io::Error| assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        // A packed entry flushes the header and then writes its own
+        // deflate blocks. Neither write may hide a full disk.
+        for left in [0, 1] {
+            let gzip = ParallelGzip::new(Failing {
+                input: b"",
+                left,
+                failed: false,
+            });
+            let entry = EvidenceArchiveEntry {
+                path: "test.jsonl".into(),
+                contents: Vec::new(),
+            };
+            let error = write_framed_resolving(
+                &[entry],
+                gzip,
+                "header",
+                |_| Some(PackedEntry::new(&vec![0; 65536])),
+                ParallelGzip::splice,
+            )
+            .err()
+            .unwrap();
+            assert!(matches!(error, EvidenceArchiveError::Io(_)));
+        }
         // More than a batch written: the batch is compressed then, and fails.
         let mut gzip = ParallelGzip::with_pieces(full(0), 16, 2);
         filled(gzip.write_all(&noise(40, 3)).unwrap_err());
