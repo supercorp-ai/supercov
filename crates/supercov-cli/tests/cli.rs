@@ -21748,8 +21748,20 @@ fn a_javascript_run_whose_record_step_fails_says_so() {
         let project = Project::cart("js-records");
         project.write(".gitignore", "out/\nnode_modules/\n");
         project.commit("ignore");
-        let ran =
-            project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
+        // A local attempt can finish without a server directory. Use
+        // a durable journal when injecting the failure that removes it.
+        let durable = if fault.ends_with("remove-stored-tree-deferred-4") {
+            "1"
+        } else {
+            "0"
+        };
+        let ran = project.supercov_with(
+            &["--", "node", "--test"],
+            &[
+                ("SUPERCOV_TEST_FAULT", fault),
+                ("SUPERCOV_DURABLE_EVIDENCE_EACH_TEST", durable),
+            ],
+        );
         let stderr = ran.stderr();
         assert_eq!(ran.code(), 1, "{fault}: {stderr}");
         assert!(
