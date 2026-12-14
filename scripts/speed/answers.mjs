@@ -14,6 +14,9 @@
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
 import { allMutants } from './mutant-pages.mjs';
 import { eventsOfColumns } from '../../runtime/javascript/snapshots.mjs';
+import assert from 'node:assert/strict';
+import { constants as bufferConstants } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
@@ -33,6 +36,62 @@ function query(args) {
   }
 }
 
+// Some node:test attempts exceed V8's maximum string length. Compare
+// every observation in order without ever turning the whole file into
+// a string. Each event starts with its type, including the scope header.
+function largeAttempt(bytes, inline) {
+  const hash = createHash('sha256');
+  let header;
+  let count = 0;
+  let start = 0;
+  while (start < bytes.length) {
+    const boundary = bytes.indexOf(inline ? '},{"type":' : '\n', start + 1024 * 1024);
+    const end = boundary < 0 ? bytes.length : boundary + 1;
+    const text = bytes.subarray(start, end).toString();
+    const events = inline ? JSON.parse('[' + text + ']') : text.trimEnd().split('\n').map(line => JSON.parse(line));
+    for (const event of events) {
+      if (!header) {
+        assert.equal(event.type, inline ? 'inline-values' : 'values');
+        header = { ...event, type: 'values' };
+        continue;
+      }
+      assert.equal(event.scope, inline ? 'previous' : undefined);
+      const { scope, timestampMs, ...record } = event;
+      hash.update(JSON.stringify(record).replaceAll(header.scope.attemptId, 'ATTEMPT') + '\n');
+      count++;
+    }
+    start = end + Number(inline);
+  }
+  return { header, count, digest: hash.digest('hex') };
+}
+
+function largeEntry(entries, path, bytes) {
+  if (path.startsWith('server/attempts/')) {
+    entries.push({ path, text: JSON.stringify(largeAttempt(bytes, false)) });
+    return;
+  }
+  assert.ok(path.endsWith('.mcdc.jsonl'));
+  let start = 0;
+  while (start < bytes.length) {
+    const end = bytes.indexOf(10, start);
+    assert.ok(end > start);
+    const line = bytes.subarray(start, end);
+    if (line.length <= bufferConstants.MAX_STRING_LENGTH) {
+      entries.push({ path, text: line.toString() });
+    } else {
+      const field = ',"server":[';
+      const at = line.indexOf(field);
+      assert.ok(at > 0 && line.subarray(-2).toString() === ']}');
+      const result = JSON.parse(line.subarray(0, at).toString() + ',"server":[]}');
+      const attempt = largeAttempt(line.subarray(at + field.length, -2), true);
+      assert.deepEqual(result.scope, attempt.header.scope);
+      entries.push({ path, text: JSON.stringify(result) });
+      entries.push({ path: `server/attempts/${result.scope.attemptId}.jsonl`, text: JSON.stringify(attempt) });
+    }
+    start = end + 1;
+  }
+}
+
 // Evidence archive: SUPERCOV-EVIDENCE-3, then entries of a 4-byte length, a
 // JSON header naming `path` and `bytes`, and the bytes.
 function archive() {
@@ -44,7 +103,9 @@ function archive() {
     at += 4;
     const header = JSON.parse(data.subarray(at, at + length).toString());
     at += length;
-    entries.push({ path: header.path, text: data.subarray(at, at + header.bytes).toString() });
+    const bytes = data.subarray(at, at + header.bytes);
+    if (bytes.length > bufferConstants.MAX_STRING_LENGTH) largeEntry(entries, header.path, bytes);
+    else entries.push({ path: header.path, text: bytes.toString() });
     at += header.bytes;
   }
   return entries;
