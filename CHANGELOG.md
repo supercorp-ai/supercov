@@ -1,5 +1,27 @@
 # Changelog
 
+## 5.1.3
+
+**Fixed**
+
+- `supercov merge` could run out of memory when several jobs measured the
+  same suite independently. In a replay of eight jobs with 10.96 GB of
+  expanded evidence, the merge, mutation report and checkpoint completed
+  under a 10 GiB memory limit. All 2,442 input verdicts kept their status.
+
+**Changed**
+
+- Rust coverage prepares large test files with fewer syntax tree searches.
+  In two cold runs of a Linux benchmark with 1,920 assertions in one file,
+  coverage time fell from 18.75–18.76 seconds to 1.12–1.16 seconds.
+  All 48 tests passed with exact attribution in each run.
+- Rust coverage analyzes files in parallel and reuses unchanged instrumentation
+  after edits when probe positions still match. Every selected test runs again.
+- Native Rust crates can share a coverage recorder when the workspace also
+  builds a WebAssembly Worker.
+- Parallel Cargo tests start longer cases first when a previous successful
+  run recorded their durations. Serial tests keep their original order.
+
 ## 5.1.2
 
 **Changed**
