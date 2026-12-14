@@ -198,8 +198,10 @@ fn get_usize(record: &[u8], offset: usize) -> usize {
 
 #[derive(Default)]
 struct StringTable {
-    ids: crate::interned::FastMap<String, u32>,
-    strings: Vec<String>,
+    // The lookup and the output order share the same allocation, even
+    // for the millions of phase names used just once per view.
+    ids: crate::interned::FastMap<Id, u32>,
+    strings: Vec<Id>,
     // Keep each allocation alive: its address can then identify repeated Id
     // references without hashing the same long test name for every line.
     shared_ids: crate::interned::FastMap<usize, (Id, u32)>,
@@ -274,23 +276,29 @@ impl StringTable {
         }
         // Different allocations of identical text still use the same string
         // table entry, including IDs built outside the report's interner.
-        let id = self.intern(value.as_str());
+        let id = self.intern_with(value, || value.clone());
         self.shared_ids.insert(allocation, (value.clone(), id));
         id
     }
 
     fn intern(&mut self, value: &str) -> u32 {
+        self.intern_with(value, || Id::from(value))
+    }
+
+    fn intern_with(&mut self, value: &str, own: impl FnOnce() -> Id) -> u32 {
         if let Some(id) = self.ids.get(value) {
             return *id;
         }
         let id = usize_u32(self.strings.len());
-        self.ids.insert(value.into(), id);
-        self.strings.push(value.into());
+        let name = own();
+        self.ids.insert(name.clone(), id);
+        self.strings.push(name);
         id
     }
 
     fn sections(self) -> [QueryIndexSection; 2] {
-        let mut blob = Vec::new();
+        drop((self.ids, self.shared_ids));
+        let mut blob = Vec::with_capacity(self.strings.iter().map(|name| name.len()).sum());
         let mut records = Vec::with_capacity(self.strings.len() * STRING_RECORD_SIZE);
         // Every index interns its views' names, so there are strings.
         self.strings.iter().for_each(|string| {
@@ -1160,7 +1168,34 @@ fn projected_all<'a>(
     })
 }
 
+use crate::coverage_report::PhaseRow;
+
+fn phase_rows<'a>(
+    view: &'a CoverageView,
+    rows: &'a [PhaseRow<'a>],
+) -> impl Iterator<Item = PhaseRow<'a>> {
+    rows.iter().cloned().chain(view.phases.iter().map(|phase| {
+        PhaseRow {
+            phase: &phase.phase,
+            test: phase.test.clone(),
+            lines: phase.lines.len(),
+            vectors: phase
+                .decisions
+                .iter()
+                .map(|decision| decision.vectors.len())
+                .sum(),
+            events: [
+                phase.explicit_browser_events,
+                phase.inferred_browser_events,
+                phase.explicit_server_events,
+                phase.inferred_server_events,
+            ],
+        }
+    }))
+}
+
 fn projection_record(
+    rows: &[PhaseRow<'_>],
     (view_id, view, scope): (CoverageViewId, &CoverageView, &Option<ScopeProjection<'_>>),
     (selected, projected): (Option<&Selected>, &Projected),
     kind: Option<&str>,
@@ -1249,16 +1284,11 @@ fn projection_record(
         put_u64(&mut record, offset, usize_u64(value));
     }
 
-    let phases = view
-        .phases
-        .iter()
-        .filter(|phase| selected.is_none_or(|selected| selected.contains(phase.test.as_str())));
     let mut attribution = [0_usize; 4];
-    for phase in phases {
-        attribution[0] += phase.explicit_browser_events;
-        attribution[1] += phase.inferred_browser_events;
-        attribution[2] += phase.explicit_server_events;
-        attribution[3] += phase.inferred_server_events;
+    for phase in phase_rows(view, rows)
+        .filter(|phase| selected.is_none_or(|selected| selected.contains(phase.test.as_str())))
+    {
+        attribution = std::array::from_fn(|i| attribution[i] + phase.events[i]);
     }
     attribution
         .into_iter()
@@ -1396,6 +1426,7 @@ fn projection_record(
         .phases
         .iter()
         .map(|phase| phase.test.as_str())
+        .chain(rows.iter().map(|phase| phase.test.as_str()))
         .collect::<BTreeSet<_>>();
     let empty_tests = selected_tests
         .iter()
@@ -1658,7 +1689,7 @@ fn test_summary_record(
 
 fn phase_summary_record(
     view_id: CoverageViewId,
-    phase: &crate::coverage_report::PhaseResult,
+    phase: &PhaseRow<'_>,
     strings: &mut StringTable,
 ) -> [u8; PHASE_SUMMARY_RECORD_SIZE] {
     let mut record = [0_u8; PHASE_SUMMARY_RECORD_SIZE];
@@ -1682,18 +1713,8 @@ fn phase_summary_record(
         28,
         optional_string_id(phase.phase.caused_by_phase_id.as_deref(), strings),
     );
-    put_u64(&mut record, 32, usize_u64(phase.lines.len()));
-    put_u64(
-        &mut record,
-        40,
-        usize_u64(
-            phase
-                .decisions
-                .iter()
-                .map(|decision| decision.vectors.len())
-                .sum(),
-        ),
-    );
+    put_u64(&mut record, 32, usize_u64(phase.lines));
+    put_u64(&mut record, 40, usize_u64(phase.vectors));
     record
 }
 
@@ -2048,6 +2069,7 @@ pub fn coverage_index_sections(
         .map(Ok::<_, CoverageIndexError>),
         report.passed_is_whole,
         Some(&report.view),
+        |_| &[],
     )?;
     sections.extend(mutation_sections(report.mutation.as_ref())?);
     Ok(sections)
@@ -2063,7 +2085,7 @@ where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
-    sections_from(views, false, None)
+    coverage_index_sections_with_whole_passed(views, false)
 }
 
 /// [`coverage_index_sections_from`], told whether the passed view is the
@@ -2083,7 +2105,7 @@ where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
-    sections_from(views, passed_is_whole, None)
+    sections_from(views, passed_is_whole, None, |_| &[])
 }
 
 /// Where the whole view's own records lie in each section, as (start, end)
@@ -2189,10 +2211,18 @@ fn same_records(records: &[u8], (start, end): (usize, usize), at: usize, size: u
             .all(|(whole, passed)| whole[1..] == passed[1..])
 }
 
-fn sections_from<V, E>(
+pub(crate) fn sections_for_views<'r, E: From<CoverageIndexError>>(
+    views: impl IntoIterator<Item = Result<(CoverageViewId, crate::coverage_report::IndexView<'r>), E>>,
+    passed_is_whole: bool,
+) -> Result<Vec<QueryIndexSection>, E> {
+    sections_from(views, passed_is_whole, None, |built| &built.phases)
+}
+
+fn sections_from<'r, V, E>(
     views: impl IntoIterator<Item = Result<(CoverageViewId, V), E>>,
     passed_is_whole: bool,
     whole_view: Option<&crate::coverage_report::CoverageView>,
+    compact: impl Fn(&V) -> &[PhaseRow<'r>],
 ) -> Result<Vec<QueryIndexSection>, E>
 where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
@@ -2295,6 +2325,7 @@ where
             test_decisions.len(),
         ]);
         let view = owned.borrow();
+        let rows = compact(&owned);
         let copied = blocks.as_ref().filter(|_| {
             id == CoverageViewId::Passed
                 && whole_view.is_some_and(|whole| copies_whole(whole, view))
@@ -2324,6 +2355,7 @@ where
         .into_iter();
         let whole = projected.next().expect("the whole view is projected");
         projection_records.extend_from_slice(&projection_record(
+            rows,
             (id, view, &scope),
             (None, &whole),
             None,
@@ -2488,8 +2520,8 @@ where
                 PHASE_SUMMARY_RECORD_SIZE,
             );
         } else {
-            for phase in &view.phases {
-                phase_summaries.extend_from_slice(&phase_summary_record(id, phase, &mut strings));
+            for phase in phase_rows(view, rows) {
+                phase_summaries.extend_from_slice(&phase_summary_record(id, &phase, &mut strings));
             }
         }
         recorded.phases = (at, phase_summaries.len());
@@ -2756,6 +2788,7 @@ where
         for (kind, runner, selected) in &selections {
             let projected = projected.next().expect("each selection is projected");
             projection_records.extend_from_slice(&projection_record(
+                rows,
                 (id, view, &scope),
                 (Some(selected), &projected),
                 kind.as_deref(),
@@ -6930,6 +6963,7 @@ mod tests {
                 .map(Ok),
                 false,
                 None,
+                |_| &[],
             )
             .unwrap();
             built.extend(mutation_sections(whole.mutation.as_ref()).unwrap());
@@ -6976,6 +7010,7 @@ mod tests {
                 .map(Ok),
                 false,
                 None,
+                |_| &[],
             )
             .unwrap();
             built.extend(mutation_sections(run.mutation.as_ref()).unwrap());
@@ -7018,6 +7053,7 @@ mod tests {
                 .map(Ok),
                 false,
                 None,
+                |_| &[],
             )
             .unwrap();
             sections.extend(mutation_sections(run.mutation.as_ref()).unwrap());
@@ -7168,6 +7204,7 @@ mod tests {
             .map(Ok),
             false,
             None,
+            |_| &[],
         )
         .unwrap();
         built.extend(mutation_sections(run.mutation.as_ref()).unwrap());

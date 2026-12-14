@@ -5741,10 +5741,13 @@ mod tests {
                         outcome: None,
                     }
                     .into(),
-                    timestamp_ms: Some(5),
-                    phase_id: None,
-                    scope: None,
-                    request: None,
+                    context: crate::coverage_report::ServerContext {
+                        timestamp_ms: Some(5),
+                        phase_id: None,
+                        scope: None,
+                        request: None,
+                    }
+                    .into(),
                 });
             }
             let mut report = report(vec![admin]);

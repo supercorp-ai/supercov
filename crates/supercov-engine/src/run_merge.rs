@@ -53,6 +53,65 @@ impl<'de> serde::Deserialize<'de> for TopLevel<'de> {
     }
 }
 
+/// Node writes the complete test scope at the end of each server
+/// event. In a compact array with one identical scope, rewrite that
+/// object once. RawValue already checked JSON syntax. Without escapes,
+/// the quoted key cannot be hidden in a string. Every event must have
+/// exactly the same suffix and a shallow prefix, or we use the normal
+/// recursive rewrite for the entire array.
+fn repeated_scopes(
+    text: &str,
+    original: &str,
+    replacement: std::ops::Range<usize>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    // The caller has parsed a JSON value containing a scope key.
+    // If it is an array, it is nonempty and ends with a closing bracket.
+    let mut events = text.strip_prefix('[')?;
+    if events.contains('\\') || original[1..].contains(['{', '[']) {
+        return None;
+    }
+    const KEY: &str = r#","scope":"#;
+    let suffix = format!("{original}}}");
+    let mut parts = Vec::new();
+    loop {
+        let (prefix, tail) = events.split_once(KEY)?;
+        events = tail.strip_prefix(&suffix)?;
+        // RawValue accepts arbitrary nesting. Keep the recursive parser's
+        // depth limit for anything beyond a shallow event. No escaped
+        // quotes means every other segment is outside a string.
+        if prefix.contains(r#""scope""#) {
+            return None;
+        }
+        let depth =
+            prefix
+                .split('"')
+                .step_by(2)
+                .flat_map(str::bytes)
+                .try_fold(0i32, |depth, byte| match byte {
+                    b'{' | b'[' => (depth < 4).then_some(depth + 1),
+                    b'}' | b']' => Some(depth - 1),
+                    _ => Some(depth),
+                })?;
+        if depth != 1 {
+            return None;
+        }
+        parts.push(prefix);
+        if events == "]" {
+            break;
+        }
+    }
+    out.push(b'[');
+    parts.into_iter().for_each(|prefix| {
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(KEY.as_bytes());
+        out.extend_from_within(replacement.clone());
+        out.push(b'}');
+    });
+    out.push(b']');
+    Some(())
+}
+
 /// A record with every scope's run id rewritten, as `rewrite_scope_run_ids`
 /// rewrites its parsed value; each top-level entry that holds no scope is
 /// written as it was.
@@ -67,6 +126,7 @@ fn rewritten_record(
     const WRITES: &str = "JSON writes to memory";
     let mut written =
         Vec::with_capacity(entries.0.iter().map(|(_, raw)| raw.get().len() + 16).sum());
+    let mut parent = None;
     written.push(b'{');
     for (index, (key, raw)) in entries.0.iter().enumerate() {
         if index > 0 {
@@ -78,8 +138,16 @@ fn rewritten_record(
         if key == "scope" && text.starts_with('{') {
             let mut scope = serde_json::from_str::<serde_json::Map<String, Value>>(text)?;
             scope.insert("runId".into(), Value::String(merged_run_id.into()));
+            let start = written.len();
             serde_json::to_writer(&mut written, &scope).expect(WRITES);
+            parent = Some((text, start..written.len()));
         } else if text.contains("\"scope\"") {
+            if key == "server"
+                && let Some((original, range)) = &parent
+                && repeated_scopes(text, original, range.clone(), &mut written).is_some()
+            {
+                continue;
+            }
             let mut value = serde_json::from_str::<Value>(text)?;
             rewrite_scope_run_ids(&mut value, merged_run_id);
             serde_json::to_writer(&mut written, &value).expect(WRITES);
@@ -245,6 +313,9 @@ fn rewritten_records(
             rewritten.left_out = true;
             continue;
         }
+        if !rewritten.records.is_empty() {
+            rewritten.text.push(b'\n');
+        }
         let start = rewritten.text.len();
         match record {
             Ok(entries) => {
@@ -268,6 +339,9 @@ fn rewritten_records(
             })
         });
         rewritten.records.push((test, start..rewritten.text.len()));
+    }
+    if rewritten.ended && !rewritten.records.is_empty() {
+        rewritten.text.push(b'\n');
     }
     Ok(rewritten)
 }
@@ -327,11 +401,17 @@ impl ShardRecords {
 }
 
 impl PackedRecords {
-    fn contents(mut self) -> Vec<u8> {
+    fn payload(mut self) -> crate::evidence_archive::PackedEntry {
+        if !self.layout.left_out {
+            return self.bytes;
+        }
         self.layout.text = self.bytes.unpack();
-        self.layout
-            .contents()
-            .expect("only entries with retained records are written")
+        crate::evidence_archive::PackedEntry::new(
+            &self
+                .layout
+                .contents()
+                .expect("only entries with retained records are written"),
+        )
     }
 }
 
@@ -1443,9 +1523,11 @@ pub fn merge_runs(
                 };
                 let layout = &mut records.layout;
                 if !layout.records.is_empty() {
+                    let original = layout.records.len();
                     layout
                         .records
                         .retain(|(id, _)| keep(id.map(|i| layout.tests[i].as_str())));
+                    layout.left_out = layout.records.len() != original;
                     if layout.records.is_empty() {
                         continue;
                     }
@@ -1476,10 +1558,7 @@ pub fn merge_runs(
             entries,
             &archive_path,
             None,
-            |entry| match packed.remove(&entry.path) {
-                Some(records) => std::borrow::Cow::Owned(records.contents()),
-                None => std::borrow::Cow::Borrowed(&entry.contents),
-            },
+            |entry| packed.remove(&entry.path).map(PackedRecords::payload),
         )
         .map_err(|error| format!("Could not write merged evidence: {error}"))?;
         let metadata = RunMetadata {
@@ -3022,6 +3101,36 @@ mod tests {
     }
 
     #[test]
+    fn inline_server_scopes_match_a_recursive_rewrite() {
+        let nested = br#"{"scope":{"meta":{}},"server":[{"id":"a","scope":{"meta":{}}}]}"#;
+        let mut expected = serde_json::from_slice::<Value>(nested).unwrap();
+        rewrite_scope_run_ids(&mut expected, "new");
+        let rewritten = rewritten_contents(nested, "new", None).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&rewritten).unwrap(),
+            expected
+        );
+        for server in [
+            r#"[{"type":"values","scope":{}},{"id":"{","vector":{"values":[true]},"scope":{}}]"#,
+            r#"[{"id":"one","scope":{}},{"id":"two","scope":{"runId":"other"}}]"#,
+            r#"[{"id":"one","scope":{}},{"id":"two"}]"#,
+            r#"[{"id":"\"scope\"","scope":{}}]"#,
+            r#"[{"scope":{},"id":"one","scope":{}}]"#,
+            r#"[{"values":[[[[1]]]],"scope":{}}]"#,
+            r#"[{"inner":{"id":"a","scope":{}}}]"#,
+            r#"{"scope":{}}"#,
+        ] {
+            let input = format!(r#"{{"scope":{{}},"server":{server}}}"#);
+            let mut expected: Value = serde_json::from_str(&input).unwrap();
+            rewrite_scope_run_ids(&mut expected, "new");
+            let actual = rewritten_contents(input.as_bytes(), "new", None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&actual).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn rewrites_nested_scope_run_ids_and_rejects_non_json_records() {
         let rewritten = rewritten_contents(
             b"{\"scope\":{\"runId\":\"old\",\"testId\":\"test\"},\"nested\":[{\"scope\":{\"runId\":\"old\"}}]}\n",
@@ -3537,7 +3646,9 @@ mod tests {
     /// full read of the merged archive would give it.
     #[test]
     fn independent_jobs_keep_their_attempts_and_the_full_mutation_plan() {
-        independent_jobs(2, 8, 8);
+        // Each inline entry crosses the splice threshold. The compact
+        // journals beside it still share a compression batch.
+        independent_jobs(2, 8, 8192);
     }
 
     // The Linux check runs this copy in its own memory cgroup. The test
@@ -3624,10 +3735,15 @@ mod tests {
         assert_eq!(attempts, expected_attempts);
         assert_eq!(full.raw_results.len(), attempts_per_job * jobs.len());
         for raw in &full.raw_results {
-            assert_eq!(
-                raw.server.iter().filter(|r| r.record_type == "hit").count(),
-                hits
-            );
+            let times = raw
+                .server
+                .iter()
+                .filter(|r| r.record_type == "hit")
+                .map(|r| {
+                    assert_eq!(r.context.scope.as_deref(), raw.scope.as_ref());
+                    r.context.timestamp_ms.unwrap()
+                });
+            assert!(times.eq(0..hits as i64));
         }
         let expected =
             crate::strong_plan::plan(&full.raw_results, merged_mutants_file(&root).1).unwrap();

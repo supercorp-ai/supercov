@@ -7,15 +7,18 @@ pub(crate) fn rethrow<T>(panic: Box<dyn std::any::Any + Send>) -> T {
 }
 
 /// `items.iter().map(work)`, spread over the machine's cores, in order.
-pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn parallel_map<'a, T: Sync, R: Send>(
+    items: &'a [T],
+    work: impl Fn(&'a T) -> R + Sync,
+) -> Vec<R> {
     parallel_map_up_to(items, items.len().div_ceil(64), work)
 }
 
 /// Use fewer workers when each item needs its own buffer or file.
-pub(crate) fn parallel_map_up_to<T: Sync, R: Send>(
-    items: &[T],
+pub(crate) fn parallel_map_up_to<'a, T: Sync, R: Send>(
+    items: &'a [T],
     limit: usize,
-    work: impl Fn(&T) -> R + Sync,
+    work: impl Fn(&'a T) -> R + Sync,
 ) -> Vec<R> {
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)

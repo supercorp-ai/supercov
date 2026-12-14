@@ -621,6 +621,17 @@ pub struct ServerProbe {
 pub struct ServerRecord {
     #[serde(flatten)]
     pub probe: std::sync::Arc<ServerProbe>,
+    #[serde(flatten)]
+    pub context: std::sync::Arc<ServerContext>,
+}
+
+/// A burst of server hits can name the same request, phase, scope and
+/// millisecond thousands of times. Share only identical contexts and
+/// retain a record per occurrence in its original position.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ServerContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -653,7 +664,8 @@ pub const SERVER_VALUES_RECORD: &str = "values";
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ServerRecordWire {
+#[serde(bound(deserialize = "S: Deserialize<'de>"))]
+struct ServerRecordWire<S = ExecutionScope> {
     #[serde(rename = "type")]
     record_type: String,
     #[serde(default)]
@@ -667,7 +679,7 @@ struct ServerRecordWire {
     #[serde(default)]
     phase_id: Option<String>,
     #[serde(default)]
-    scope: Option<ExecutionScope>,
+    scope: Option<S>,
     #[serde(default)]
     request: Option<u64>,
     #[serde(default)]
@@ -678,11 +690,22 @@ impl TryFrom<ServerRecordWire> for ServerRecord {
     type Error = &'static str;
 
     fn try_from(record: ServerRecordWire) -> Result<Self, Self::Error> {
+        record.finish(|scope| Ok(scope.into()), |error| error)
+    }
+}
+
+impl<S> ServerRecordWire<S> {
+    fn finish<E>(
+        self,
+        scope: impl FnOnce(S) -> Result<std::sync::Arc<ExecutionScope>, E>,
+        invalid: impl FnOnce(&'static str) -> E,
+    ) -> Result<ServerRecord, E> {
+        let record = self;
         let id = match (record.id, record.meta) {
-            (Some(_), Some(_)) => return Err("a record with both `id` and `meta`"),
+            (Some(_), Some(_)) => return Err(invalid("a record with both `id` and `meta`")),
             (id, meta) => id.or(meta.map(|meta| meta.id)),
         };
-        Ok(Self {
+        Ok(ServerRecord {
             probe: ServerProbe {
                 record_type: record.record_type,
                 vector: record.vector,
@@ -690,10 +713,13 @@ impl TryFrom<ServerRecordWire> for ServerRecord {
                 outcome: record.outcome,
             }
             .into(),
-            timestamp_ms: record.timestamp_ms,
-            phase_id: record.phase_id,
-            scope: record.scope.map(Into::into),
-            request: record.request,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: record.timestamp_ms,
+                phase_id: record.phase_id,
+                scope: record.scope.map(scope).transpose()?,
+                request: record.request,
+            }
+            .into(),
         })
     }
 }
@@ -829,13 +855,32 @@ fn server_records<'de, D: serde::Deserializer<'de>>(
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
             let mut records = Vec::new();
-            let mut previous = None;
-            while let Some(mut record) = seq.next_element::<ServerRecord>()? {
-                if record.scope == previous {
-                    record.scope.clone_from(&previous);
-                } else {
-                    previous.clone_from(&record.scope);
+            let mut previous = None::<std::sync::Arc<ServerContext>>;
+            // The scope is often three quarters of an inline event. Parse
+            // and validate it once per distinct spelling, within this test.
+            type Scope = Box<serde_json::value::RawValue>;
+            let mut cached = None::<(Scope, std::sync::Arc<ExecutionScope>)>;
+            let mut read_scope = |text: Scope| {
+                if let Some((prior, scope)) = &cached
+                    && prior.get() == text.get()
+                {
+                    return Ok(scope.clone());
                 }
+                let scope = std::sync::Arc::new(
+                    serde_json::from_str::<ExecutionScope>(text.get())
+                        .map_err(serde::de::Error::custom)?,
+                );
+                cached = Some((text, scope.clone()));
+                Ok(scope)
+            };
+            while let Some(wire) = seq.next_element::<ServerRecordWire<Scope>>()? {
+                let mut record = wire.finish(&mut read_scope, serde::de::Error::custom)?;
+                if let Some(last) = &previous
+                    && record.context == *last
+                {
+                    record.context = last.clone();
+                }
+                previous = Some(record.context.clone());
                 records.push(record);
             }
             records.shrink_to_fit();
@@ -1021,12 +1066,17 @@ fn credit_by_time(
         // test, whatever the other workers ran meanwhile. A process that
         // served none -- one only an unmeasured mock calls -- is judged
         // against every test running.
-        let candidates = windows
-            .iter()
-            .filter(|(_, _, _, attempt)| {
-                served.is_empty() || attempt.as_ref().is_some_and(|id| served.contains(id))
-            })
-            .collect::<Vec<_>>();
+        // A writer with no timed requests needs no search over the
+        // suite. All its probes in one millisecond see the same windows.
+        let candidates = std::cell::LazyCell::new(|| {
+            windows
+                .iter()
+                .filter(|(_, _, _, attempt)| {
+                    served.is_empty() || attempt.as_ref().is_some_and(|id| served.contains(id))
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut moments = FastMap::default();
         // The process's note that it records values goes with its work to
         // each test given some, and stays with what is no test's.
         let values = records
@@ -1038,15 +1088,23 @@ fn credit_by_time(
             .into_iter()
             .filter(|record| record.record_type != "served")
         {
-            let owner = record.request.and(record.timestamp_ms).and_then(|at| {
-                let mut running = candidates
-                    .iter()
-                    .filter(|(_, start, end, _)| *start <= at && at <= *end);
-                let only = running.next()?;
-                running.next().is_none().then_some(only.0)
-            });
+            let (owner, during) = record
+                .context
+                .request
+                .and(record.context.timestamp_ms)
+                .map(|at| {
+                    *moments.entry(at).or_insert_with(|| {
+                        let mut running = candidates
+                            .iter()
+                            .filter(|(_, start, end, _)| *start <= at && at <= *end);
+                        let owner = running
+                            .next()
+                            .and_then(|only| running.next().is_none().then_some(only.0));
+                        (owner, owner.is_none() && during_tests(at))
+                    })
+                })
+                .unwrap_or_default();
             owners.extend(owner);
-            let during = owner.is_none() && record.timestamp_ms.is_some_and(during_tests);
             work.push((owner, record, during));
         }
         if let Some(values) = values {
@@ -1060,7 +1118,7 @@ fn credit_by_time(
     let mut unattributed = Vec::new();
     // A request's work appears once per request; what stays no test's is
     // counted once.
-    let mut kept = std::collections::HashSet::new();
+    let mut kept = crate::interned::FastSet::default();
     for (owner, record, during) in work {
         match owner {
             Some(index) => {
@@ -1076,14 +1134,15 @@ fn credit_by_time(
                 // request a test may have sent without its name, only by
                 // starting the server with it.
                 let mut record = record;
-                record.request = record.request.map(|_| {
-                    if during {
-                        REQUEST_DURING_TESTS
-                    } else {
-                        REQUEST_OUTSIDE_TESTS
-                    }
-                });
-                if kept.insert(serde_json::to_vec(&record).unwrap_or_default()) {
+                std::sync::Arc::make_mut(&mut record.context).request =
+                    record.context.request.map(|_| {
+                        if during {
+                            REQUEST_DURING_TESTS
+                        } else {
+                            REQUEST_OUTSIDE_TESTS
+                        }
+                    });
+                if kept.insert(record.clone()) {
                     unattributed.push(record);
                 }
             }
@@ -1924,20 +1983,26 @@ impl From<AnalysisError> for ReportError {
 #[derive(Clone, Default)]
 struct OrderedVectors {
     values: Vec<McdcVector>,
-    /// Each vector's place in `values`, by the vector itself, not by a text
-    /// key made for each one.
-    indexes: FastMap<McdcVector, usize>,
+    // Most test/decision pairs have just one vector. Only wide
+    // decisions need a second copy for constant-time lookup.
+    many: Option<Box<crate::interned::FastSet<McdcVector>>>,
 }
 
 impl OrderedVectors {
-    fn insert(&mut self, vector: &McdcVector) -> usize {
-        if let Some(index) = self.indexes.get(vector) {
-            return *index;
+    fn insert(&mut self, vector: &McdcVector) {
+        let fresh = if self.values.len() < 8 {
+            !self.values.contains(vector)
+        } else {
+            self.many
+                .get_or_insert_with(|| Box::new(self.values.iter().cloned().collect()))
+                .insert(vector.clone())
+        };
+        if fresh {
+            if self.values.is_empty() {
+                self.values.reserve_exact(1);
+            }
+            self.values.push(vector.clone());
         }
-        let index = self.values.len();
-        self.values.push(vector.clone());
-        self.indexes.insert(vector.clone(), index);
-        index
     }
 }
 
@@ -1976,8 +2041,17 @@ struct MutableTest {
 }
 
 #[derive(Clone)]
-struct MutablePhase {
-    phase: CoveragePhase,
+pub(crate) struct PhaseRow<'r> {
+    pub phase: &'r CoveragePhase,
+    pub test: Id,
+    pub lines: usize,
+    pub vectors: usize,
+    pub events: [usize; 4],
+}
+
+#[derive(Clone)]
+struct MutablePhase<'r> {
+    phase: &'r CoveragePhase,
     test: Id,
     hits: Vec<usize>,
     decisions: BTreeMap<String, OrderedVectors>,
@@ -2434,7 +2508,7 @@ fn tree_slot<'m, V: Default>(map: &'m mut BTreeMap<String, V>, key: &str) -> &'m
 /// The phase an event belongs to: its own, or the one it falls in by time.
 fn correlate_event<'a>(
     event: &'a RuntimeEvent,
-    ordered_phases: &'a [CoveragePhase],
+    ordered_phases: &'a [&CoveragePhase],
 ) -> Option<&'a str> {
     event
         .phase_id
@@ -2449,7 +2523,7 @@ fn correlate_event<'a>(
 /// went to the `expect`, and now and then all of it did. Work a phase waited
 /// for comes before the phase ends, so in that millisecond it is the ending
 /// phase's.
-fn phase_at(ordered_phases: &[CoveragePhase], timestamp_ms: i64) -> Option<&str> {
+fn phase_at<'a>(ordered_phases: &[&'a CoveragePhase], timestamp_ms: i64) -> Option<&'a str> {
     let started = ordered_phases
         .iter()
         .take_while(|phase| phase.started_at_ms <= timestamp_ms)
@@ -2461,7 +2535,7 @@ fn phase_at(ordered_phases: &[CoveragePhase], timestamp_ms: i64) -> Option<&str>
         && ordered_phases[started - 2].started_at_ms < timestamp_ms;
     Some(
         if handed_over {
-            &ordered_phases[started - 2]
+            ordered_phases[started - 2]
         } else {
             last
         }
@@ -2841,6 +2915,27 @@ fn create_coverage_view_with_model(
     coverage_model: &CoverageModelDeclaration,
     ids: &mut Interner,
 ) -> Result<CoverageView, ReportError> {
+    build_view(
+        manifest,
+        raw_results,
+        generated_at,
+        coverage_model,
+        ids,
+        None,
+    )
+}
+
+/// For the index, borrow the phase declarations and retain only the
+/// counts it stores. All test, point, line and decision relations are
+/// computed by the same pass, including explicit and inferred events.
+fn build_view<'r>(
+    manifest: &CoverageManifest,
+    raw_results: &[&'r RawTestResult],
+    generated_at: &str,
+    coverage_model: &CoverageModelDeclaration,
+    ids: &mut Interner,
+    mut rows: Option<&mut Vec<PhaseRow<'r>>>,
+) -> Result<CoverageView, ReportError> {
     let settled;
     let manifest = match whole_files_unmeasured(manifest) {
         Some(applied) => {
@@ -2874,7 +2969,9 @@ fn create_coverage_view_with_model(
     let mut hit_ids = HitIds::default();
     let mut tests_by_id = FastMap::<Id, MutableTest>::default();
     let mut test_order = Vec::<Id>::new();
-    let mut phases_by_id = FastMap::<Id, MutablePhase>::default();
+    let phase_count = raw_results.iter().map(|raw| raw.phases.len()).sum();
+    let mut phases_by_id = FastMap::<&str, usize>::default();
+    let mut phases = Vec::with_capacity(phase_count);
     let mut phases_by_hit = References::default();
     let mut explicit_phases_by_hit = References::default();
 
@@ -2924,26 +3021,29 @@ fn create_coverage_view_with_model(
             *longest = (*longest).max(ms);
         }
 
-        let mut ordered_phases = raw.phases.clone();
+        let mut ordered_phases = raw.phases.iter().collect::<Vec<_>>();
         ordered_phases.sort_by_key(|phase| phase.started_at_ms);
         for phase in &ordered_phases {
-            phases_by_id.insert(
-                ids.id(&phase.id),
-                MutablePhase {
-                    phase: phase.clone(),
-                    test: id.clone(),
-                    hits: Vec::new(),
-                    decisions: BTreeMap::new(),
-                    browser_events: 0,
-                    server_events: 0,
-                    explicit_events: 0,
-                    inferred_events: 0,
-                    explicit_browser_events: 0,
-                    inferred_browser_events: 0,
-                    explicit_server_events: 0,
-                    inferred_server_events: 0,
-                },
-            );
+            let slot = *phases_by_id.entry(&phase.id).or_insert(phases.len());
+            let state = MutablePhase {
+                phase,
+                test: id.clone(),
+                hits: Vec::new(),
+                decisions: BTreeMap::new(),
+                browser_events: 0,
+                server_events: 0,
+                explicit_events: 0,
+                inferred_events: 0,
+                explicit_browser_events: 0,
+                inferred_browser_events: 0,
+                explicit_server_events: 0,
+                inferred_server_events: 0,
+            };
+            if slot == phases.len() {
+                phases.push(state);
+            } else {
+                phases[slot] = state;
+            }
         }
 
         let snapshots = raw
@@ -2998,7 +3098,7 @@ fn create_coverage_view_with_model(
                 let Some(phase_id) = correlate_event(event, fallback_phases) else {
                     continue;
                 };
-                let Some(phase) = phases_by_id.get_mut(phase_id) else {
+                let Some(phase) = phases_by_id.get(phase_id).map(|&slot| &mut phases[slot]) else {
                     continue;
                 };
                 if event.environment == "browser" {
@@ -3056,7 +3156,7 @@ fn create_coverage_view_with_model(
             // vector is an explicit event of it, counted and related exactly
             // as the event the frontend no longer writes would have been.
             if let Some(phase_id) = snapshot.phase_id.as_deref()
-                && let Some(phase) = phases_by_id.get_mut(phase_id)
+                && let Some(phase) = phases_by_id.get(phase_id).map(|&slot| &mut phases[slot])
             {
                 let observed = snapshot.hits.len()
                     + snapshot
@@ -3153,27 +3253,29 @@ fn create_coverage_view_with_model(
                 } else {
                     return Err(ReportError::InvalidServerRecord(record.record_type.clone()));
                 };
-            let Some(timestamp_ms) = record.timestamp_ms else {
+            let Some(timestamp_ms) = record.context.timestamp_ms else {
                 continue;
             };
             // node:test writes its own probes as server records. An absent
             // phase there means no assertion was active, even if the next
             // one starts in this millisecond. Keep time correlation for
             // background requests that carried no test context.
-            let fallback = if raw.provenance.runner == "node:test" && record.scope.is_some() {
+            let fallback = if raw.provenance.runner == "node:test" && record.context.scope.is_some()
+            {
                 &[][..]
             } else {
                 ordered_phases.as_slice()
             };
-            let explicit = record.phase_id.is_some();
+            let explicit = record.context.phase_id.is_some();
             let Some(phase_id) = record
+                .context
                 .phase_id
                 .as_deref()
                 .or_else(|| phase_at(fallback, timestamp_ms))
             else {
                 continue;
             };
-            let Some(phase) = phases_by_id.get_mut(phase_id) else {
+            let Some(phase) = phases_by_id.get(phase_id).map(|&slot| &mut phases[slot]) else {
                 continue;
             };
             phase.server_events += 1;
@@ -3261,19 +3363,12 @@ fn create_coverage_view_with_model(
         relation
             .names
             .iter()
-            .map(|name| phases_by_id[name].phase.kind.clone())
+            .map(|name| phases[phases_by_id[name.as_str()]].phase.kind.as_str())
             .collect::<Vec<_>>()
     };
-    let phase_kind_names = phase_kind(&phases_by_hit);
-    let explicit_kind_names = phase_kind(&explicit_phases_by_hit);
-    let phase_kinds = phase_kind_names
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let explicit_kinds = explicit_kind_names
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
+    let phase_kinds = phase_kind(&phases_by_hit);
+    let explicit_kinds = phase_kind(&explicit_phases_by_hit);
+    drop(phases_by_id);
     let confidence = |tests: &Reached, phases: &Reached, explicit: &Reached| {
         confidence_from(
             tests,
@@ -3701,21 +3796,39 @@ fn create_coverage_view_with_model(
 
         (tests, test_files)
     };
+    let set = crate::metric_selection::MetricSet::recorded(manifest.metrics.as_deref());
     let gather_phases = move || {
-        let mut phases = phases_by_id.into_values().collect::<Vec<_>>();
-        phases.sort_by(|left, right| {
+        phases.sort_unstable_by(|left, right| {
             left.phase
                 .started_at_ms
                 .cmp(&right.phase.started_at_ms)
                 .then(left.phase.id.cmp(&right.phase.id))
         });
-        phases
-            .into_iter()
-            .map(|phase| {
-                let hits = hit_ids.distinct_by(phase.hits, hit_ranks);
-                let lines = lines_of(&hits).into_iter().map(source_line).collect();
-                PhaseResult {
+        let mut details = Vec::new();
+        for phase in phases {
+            let hits = hit_ids.distinct_by(phase.hits, hit_ranks);
+            let located = lines_of(&hits);
+            if let Some(rows) = &mut rows {
+                rows.push(PhaseRow {
                     phase: phase.phase,
+                    test: phase.test,
+                    lines: located.len(),
+                    vectors: if set.mcdc {
+                        phase.decisions.values().map(|v| v.values.len()).sum()
+                    } else {
+                        0
+                    },
+                    events: [
+                        phase.explicit_browser_events,
+                        phase.inferred_browser_events,
+                        phase.explicit_server_events,
+                        phase.inferred_server_events,
+                    ],
+                });
+            } else {
+                let lines = located.into_iter().map(source_line).collect();
+                details.push(PhaseResult {
+                    phase: phase.phase.clone(),
                     test: phase.test,
                     hits: hit_ids.names_of(&hits),
                     decisions: phase
@@ -3735,9 +3848,10 @@ fn create_coverage_view_with_model(
                     inferred_browser_events: phase.inferred_browser_events,
                     explicit_server_events: phase.explicit_server_events,
                     inferred_server_events: phase.inferred_server_events,
-                }
-            })
-            .collect::<Vec<_>>()
+                });
+            }
+        }
+        details
     };
     let (decided, (points, branches), lines, (mut tests, test_files), mut phases) =
         std::thread::scope(|scope| {
@@ -3762,7 +3876,6 @@ fn create_coverage_view_with_model(
     // A kind the run did not measure (`--metric`) has no obligation here, so
     // no line, file or test reads as missing it. A run with branches but no
     // MC/DC keeps each decision's two outcomes, which are branches above.
-    let set = crate::metric_selection::MetricSet::recorded(manifest.metrics.as_deref());
     // Nor does a test or phase: a probe a narrowed run kept anyway -- one a
     // statement is proven by, or every probe of a run that lists mutants --
     // records outcomes and vectors no view reads.
@@ -3957,15 +4070,72 @@ fn dimension_coverage(
         .collect()
 }
 
-/// A run's views one at a time, each built when asked for: what the index
-/// and a reader of one view need without the three held at once, which was
-/// 1.7 GB of a 1,100-test run's re-index.
+/// After validation and weak mutation analysis, the index needs no
+/// comparison or logical values. For Node, scoped probes without a phase
+/// can only add to a test's set of hits and vectors (never a phase count).
+/// Keep the first occurrence of each within one test and retry. Both the
+/// passed and failed views include or exclude this whole group. Leave the
+/// records themselves in order, even when jobs interleave.
+pub(crate) fn prepare_for_index(results: &mut [RawTestResult]) {
+    let mut attempts = FastMap::<(String, Option<usize>), Vec<&mut Vec<ServerRecord>>>::default();
+    for raw in results {
+        for snapshot in raw.runtime.iter_mut().chain(&mut raw.browser) {
+            snapshot.logicals = Vec::new();
+            snapshot.comparisons = Vec::new();
+        }
+        if raw.provenance.runner == "node:test" && !raw.server.is_empty() {
+            attempts
+                .entry((raw_test_id(raw).to_owned(), raw.retry))
+                .or_default()
+                .push(&mut raw.server);
+        }
+    }
+    for records in attempts.into_values().filter(|group| group.len() > 1) {
+        let mut seen = crate::interned::FastSet::default();
+        records.into_iter().for_each(|server| {
+            server.retain(|record| {
+                record.context.phase_id.is_some()
+                    || record.context.scope.is_none()
+                    || seen.insert(std::sync::Arc::as_ptr(&record.probe))
+            });
+            server.shrink_to_fit();
+        });
+    }
+}
+
+pub(crate) struct IndexView<'r> {
+    pub view: CoverageView,
+    pub phases: Vec<PhaseRow<'r>>,
+}
+
+impl std::borrow::Borrow<CoverageView> for IndexView<'_> {
+    fn borrow(&self) -> &CoverageView {
+        &self.view
+    }
+}
+
 pub fn coverage_views(
     request: &CoverageReportRequest,
     views: &[crate::coverage_index::CoverageViewId],
     transport: Option<TransportStats>,
 ) -> Result<
     impl Iterator<Item = Result<(crate::coverage_index::CoverageViewId, CoverageView), ReportError>>,
+    ReportError,
+> {
+    Ok(views_with_phases(request, views, transport, false)?
+        .map(|item| item.map(|(id, built)| (id, built.view))))
+}
+
+/// A run's views one at a time, each built when asked for: what the index
+/// and a reader of one view need without the three held at once, which was
+/// 1.7 GB of a 1,100-test run's re-index.
+pub(crate) fn views_with_phases<'r>(
+    request: &'r CoverageReportRequest,
+    views: &[crate::coverage_index::CoverageViewId],
+    transport: Option<TransportStats>,
+    for_index: bool,
+) -> Result<
+    impl Iterator<Item = Result<(crate::coverage_index::CoverageViewId, IndexView<'r>), ReportError>>,
     ReportError,
 > {
     check_results(request)?;
@@ -3980,16 +4150,18 @@ pub fn coverage_views(
             CoverageViewId::Passed => passing_coverage_results(&request.raw_results),
             CoverageViewId::Failed => failed_coverage_results(&request.raw_results),
         };
-        let mut view = create_coverage_view_with_model(
+        let mut phases = Vec::new();
+        let mut view = build_view(
             &request.manifest,
             &results,
             &request.generated_at,
             &coverage_model,
             &mut Interner::default(),
+            for_index.then_some(&mut phases),
         )?;
         view.integrity.clone_from(&request.integrity);
         view.transport.clone_from(&transport);
-        Ok((id, view))
+        Ok((id, IndexView { view, phases }))
     }))
 }
 
@@ -4335,39 +4507,55 @@ fn parse_entry<T: for<'de> Deserialize<'de>>(
     })
 }
 
-fn parse_json_lines<'a, T: for<'de> Deserialize<'de>>(
+/// A single worker journal can be larger than the entire parse batch.
+/// Split only between records, retaining file order and original line
+/// numbers. A malformed entry must still fail before any later entry.
+fn parse_json_lines<'a, T: Send + for<'de> Deserialize<'de>>(
     entries: impl Iterator<Item = &'a EvidenceArchiveEntry>,
 ) -> Result<Vec<T>, ReportError> {
-    let mut records = Vec::new();
+    let mut groups = Vec::new();
     for entry in entries {
-        let Some(contents) = entry.contents.strip_suffix(b"\n") else {
-            return Err(ReportError::InvalidJson {
-                path: entry.path.clone(),
-                reason: "recognized JSONL evidence must end with a newline".into(),
-            });
-        };
-        if contents.is_empty() {
-            return Err(ReportError::InvalidJson {
-                path: entry.path.clone(),
-                reason: "recognized JSONL evidence must contain at least one record".into(),
-            });
-        }
-        for (index, line) in contents.split(|byte| *byte == b'\n').enumerate() {
-            if line.is_empty() {
-                return Err(ReportError::InvalidJson {
-                    path: entry.path.clone(),
-                    reason: format!("blank JSONL record at line {}", index + 1),
-                });
+        let bytes = entry.contents.as_slice();
+        let mut start = 0;
+        let mut first = 0;
+        for (index, end) in memchr::memchr_iter(b'\n', bytes).enumerate() {
+            if end - start >= 512 * 1024 && end + 1 < bytes.len() {
+                groups.push((entry, first, &bytes[start..=end]));
+                start = end + 1;
+                first = index + 1;
             }
-            records.push(serde_json::from_slice(line).map_err(|error| {
-                ReportError::InvalidJson {
-                    path: entry.path.clone(),
-                    reason: format!("invalid JSONL record at line {}: {error}", index + 1),
-                }
-            })?);
         }
+        groups.push((entry, first, &bytes[start..]));
     }
-    Ok(records)
+    parse_in_parallel(&groups, |&(entry, first, bytes)| {
+        let invalid = |reason| ReportError::InvalidJson {
+            path: entry.path.clone(),
+            reason,
+        };
+        if !entry.contents.ends_with(b"\n") {
+            return Err(invalid(
+                "recognized JSONL evidence must end with a newline".into(),
+            ));
+        }
+        if entry.contents.len() == 1 {
+            return Err(invalid(
+                "recognized JSONL evidence must contain at least one record".into(),
+            ));
+        }
+        bytes[..bytes.len() - 1]
+            .split(|byte| *byte == b'\n')
+            .enumerate()
+            .map(|(index, line)| {
+                let number = first + index + 1;
+                if line.is_empty() {
+                    return Err(invalid(format!("blank JSONL record at line {number}")));
+                }
+                serde_json::from_slice(line).map_err(|error| {
+                    invalid(format!("invalid JSONL record at line {number}: {error}"))
+                })
+            })
+            .collect()
+    })
 }
 
 /// Server evidence is appended by application processes Supercov does not
@@ -4419,9 +4607,9 @@ fn record_hash(record: &ServerRecord) -> u64 {
     record.record_type.hash(&mut hasher);
     record.vector.hash(&mut hasher);
     record.id.hash(&mut hasher);
-    record.timestamp_ms.hash(&mut hasher);
-    record.phase_id.hash(&mut hasher);
-    record.request.hash(&mut hasher);
+    record.context.timestamp_ms.hash(&mut hasher);
+    record.context.phase_id.hash(&mut hasher);
+    record.context.request.hash(&mut hasher);
     record.outcome.hash(&mut hasher);
     hasher.finish()
 }
@@ -4445,9 +4633,11 @@ fn parse_scoped_server_records(
             }
             match serde_json::from_slice::<ServerRecord>(line) {
                 Ok(mut record) => {
-                    match &record.scope {
+                    match &record.context.scope {
                         Some(scope) => current = Some(scope.clone()),
-                        None => record.scope.clone_from(&current),
+                        None => std::sync::Arc::make_mut(&mut record.context)
+                            .scope
+                            .clone_from(&current),
                     }
                     file.records.push(record);
                 }
@@ -4835,12 +5025,10 @@ fn archive_request_from<D>(
     let mut results = Vec::new();
     let mut journals = Vec::new();
     let mut failure = None;
-    let mut flush = |results: &mut Vec<EvidenceArchiveEntry>,
-                     journals: &mut Vec<EvidenceArchiveEntry>,
+    let mut flush = |mut results: Vec<EvidenceArchiveEntry>,
+                     mut journals: Vec<EvidenceArchiveEntry>,
                      failure: &mut Option<ReportError>| {
         if failure.is_some() {
-            results.clear();
-            journals.clear();
             return;
         }
         if let Some(parsed) = parsed.as_mut() {
@@ -4862,40 +5050,55 @@ fn archive_request_from<D>(
         })
         .and_then(|parsed| {
             append(parsed, &mut raw_results);
-            parse_in_parallel(&journals.iter().collect::<Vec<_>>(), |entry| {
-                parse_json_lines::<RawTestResult>(std::iter::once(*entry))
-            })
+            parse_json_lines::<RawTestResult>(journals.iter())
         });
         match parsed {
             Ok(parsed) => append(parsed, &mut journal_results),
             Err(error) => *failure = Some(error),
         }
-        results.clear();
-        journals.clear();
     };
-    let digest = read(&mut |entry| {
-        if is_mcdc_result(&entry.path) {
-            pending += entry.contents.len();
-            results.push(entry);
-        } else if is_mcdc_journal(&entry.path) {
-            pending += entry.contents.len();
-            journals.push(entry);
-        } else if entry.path.starts_with("server/")
-            && !entry.path.starts_with("server/background/")
-            && entry.path.ends_with(".jsonl")
-        {
-            scoped.push(crate::evidence_archive::PackedEntry::new(&entry.contents));
-        } else {
-            entries.push(entry);
+    // Let the archive reader inflate the next batch while the parser
+    // consumes this one. A rendezvous holds no queue of expanded data.
+    // The parser sees the batches in archive order, including failures.
+    let (digest, failure) = std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::sync_channel(0);
+        let parse = scope.spawn(move || {
+            for (results, journals) in receive {
+                flush(results, journals, &mut failure);
+            }
+            failure
+        });
+        let digest = read(&mut |entry| {
+            if is_mcdc_result(&entry.path) {
+                pending += entry.contents.len();
+                results.push(entry);
+            } else if is_mcdc_journal(&entry.path) {
+                pending += entry.contents.len();
+                journals.push(entry);
+            } else if entry.path.starts_with("server/")
+                && !entry.path.starts_with("server/background/")
+                && entry.path.ends_with(".jsonl")
+            {
+                scoped.push(crate::evidence_archive::PackedEntry::new(&entry.contents));
+            } else {
+                entries.push(entry);
+            }
+            if results.len() + journals.len() >= BATCH || pending >= BATCH_BYTES {
+                pending = 0;
+                send.send((std::mem::take(&mut results), std::mem::take(&mut journals)))
+                    .expect("parser reads every batch");
+            }
+            Ok(())
+        });
+        if results.len() + journals.len() != 0 {
+            send.send((results, journals))
+                .expect("parser reads through the final batch");
         }
-        if results.len() + journals.len() >= BATCH || pending >= BATCH_BYTES {
-            pending = 0;
-            flush(&mut results, &mut journals, &mut failure);
-        }
-        Ok(())
-    })
-    .map_err(|error| ReportError::InvalidArchive(error.to_string()))?;
-    flush(&mut results, &mut journals, &mut failure);
+        drop(send);
+        let failure = parse.join().unwrap_or_else(crate::threads::rethrow);
+        let digest = digest.map_err(|error| ReportError::InvalidArchive(error.to_string()))?;
+        Ok::<_, ReportError>((digest, failure))
+    })?;
     if let Some(error) = failure {
         return Err(error);
     }
@@ -4949,6 +5152,7 @@ fn archive_request_from<D>(
     // A file's records are together and share its scope: the result they
     // join is looked up when the scope changes.
     let mut last: Option<(ExecutionScope, usize)> = None;
+    let mut next_inline = 0;
     for chunk in scoped.chunks(32) {
         // Recreate a result's lookup from its retained records if a later
         // batch names it again. Earlier batches need no resident index.
@@ -4958,7 +5162,7 @@ fn archive_request_from<D>(
         scoped_corrupt_records += batch.corrupt_records;
         scoped_corrupt_files += batch.corrupt_files;
         for mut record in batch.records {
-            let Some(scope) = record.scope.as_deref() else {
+            let Some(scope) = record.context.scope.as_deref() else {
                 continue;
             };
             let index = match &last {
@@ -4968,10 +5172,18 @@ fn archive_request_from<D>(
                         continue;
                     };
                     last = Some((scope.clone(), index));
+                    next_inline = 0;
                     index
                 }
             };
             let server = &mut raw_results[index].server;
+            // A runner can copy the journal into its test record before
+            // the server finishes. Compare that prefix in order. Only
+            // out-of-order work and later arrivals need a lookup table.
+            if server.get(next_inline) == Some(&record) {
+                next_inline += 1;
+                continue;
+            }
             let known = seen.entry(index).or_insert_with(|| {
                 let mut known = FastMap::<u64, Vec<usize>>::default();
                 for (position, existing) in server.iter().enumerate() {
@@ -5402,6 +5614,24 @@ impl<'a> ProbePlaces<'a> {
     }
 }
 
+/// Rename or detach a phase once per burst. A context shared with a
+/// different execution must keep its original phase there.
+fn update_server_phases(records: &mut [ServerRecord], mut change: impl FnMut(&mut Option<String>)) {
+    for group in records.chunk_by_mut(|a, b| std::sync::Arc::ptr_eq(&a.context, &b.context)) {
+        let mut phase = group[0].context.phase_id.clone();
+        change(&mut phase);
+        if phase != group[0].context.phase_id {
+            let context = std::sync::Arc::new(ServerContext {
+                phase_id: phase,
+                ..(*group[0].context).clone()
+            });
+            group
+                .iter_mut()
+                .for_each(|record| record.context = context.clone());
+        }
+    }
+}
+
 /// Give a test that ran again under the same identity phases of its own.
 ///
 /// A runner's attempt counter lives in its process, so a command that runs the
@@ -5448,9 +5678,7 @@ fn separate_repeated_executions(raw_results: &mut [RawTestResult]) {
                 rename(&mut event.phase_id);
             }
         }
-        for record in &mut raw.server {
-            rename(&mut record.phase_id);
-        }
+        update_server_phases(&mut raw.server, rename);
         declared.extend(renamed.into_values());
     }
 }
@@ -5525,9 +5753,7 @@ fn release_record_leaked_phases(raw: &mut RawTestResult, declared: &BTreeSet<Str
             leaked(&mut event.phase_id);
         }
     }
-    for record in &mut raw.server {
-        leaked(&mut record.phase_id);
-    }
+    update_server_phases(&mut raw.server, leaked);
 }
 
 /// The analysis of a frontend run, from its request as an archive holds it:
@@ -6053,10 +6279,13 @@ mod tests {
                 outcome: outcome.map(str::to_owned),
             }
             .into(),
-            timestamp_ms: Some(1),
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(1),
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         let mut result = raw("a", 0, "passed", &[]);
         result.server = vec![
@@ -6162,10 +6391,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: Some(1),
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(1),
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         result.server = vec![
             record("hit", "~pk.0"),
@@ -6271,10 +6503,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: Some(1),
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(1),
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         }];
         let mut results = vec![result];
         resolve_probe_places(&mut results, &tables);
@@ -6330,10 +6565,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: Some(3),
-            phase_id: Some("p".into()),
-            scope: None,
-            request: Some(4),
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(3),
+                phase_id: Some("p".into()),
+                scope: None,
+                request: Some(4),
+            }
+            .into(),
         }];
         let mut results = vec![result];
         resolve_probe_places(&mut results, &tables);
@@ -6354,8 +6592,8 @@ mod tests {
                 .iter()
                 .map(|record| (
                     record.id.as_deref().unwrap(),
-                    record.timestamp_ms,
-                    record.request
+                    record.context.timestamp_ms,
+                    record.context.request
                 ))
                 .collect::<Vec<_>>(),
             [
@@ -6427,14 +6665,17 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: Some(timestamp),
-            phase_id: None,
-            scope: None,
-            request: Some(timestamp as u64),
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(timestamp),
+                phase_id: None,
+                scope: None,
+                request: Some(timestamp as u64),
+            }
+            .into(),
         };
         // Module loading in a test process: no request, never credited.
         let mut loading = at(170);
-        loading.request = None;
+        std::sync::Arc::make_mut(&mut loading.context).request = None;
         let mut first = raw("checkout", 0, "passed", &[]);
         first.phases = vec![phase(100, 150), phase(160, 200)];
         let mut second = raw("refund", 0, "passed", &[]);
@@ -6470,7 +6711,7 @@ mod tests {
         // came: while two ran at once, one of them may have sent it.
         assert_eq!(
             left.iter()
-                .map(|record| (record.timestamp_ms.unwrap(), record.request))
+                .map(|record| (record.context.timestamp_ms.unwrap(), record.context.request))
                 .collect::<Vec<_>>(),
             [
                 (50, Some(REQUEST_OUTSIDE_TESTS)),
@@ -6482,7 +6723,7 @@ mod tests {
         );
         let left = left
             .iter()
-            .filter_map(|record| record.timestamp_ms)
+            .filter_map(|record| record.context.timestamp_ms)
             .collect::<Vec<_>>();
         assert_eq!(left, [50, 170, 360, 500, 650]);
         // Still complete: the credit adds to the test's reach, never hides it.
@@ -6531,10 +6772,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: Some(at),
-            phase_id: None,
-            scope: None,
-            request,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(at),
+                phase_id: None,
+                scope: None,
+                request,
+            }
+            .into(),
         };
         // Two workers' tests overlap from 150 to 200; each has its own server.
         // A third test, from 400 to 500, sends only what names no test.
@@ -6543,8 +6787,12 @@ mod tests {
             scoped("second", 150, 300),
             scoped("curl", 400, 500),
         ];
+        results[0].span = Some([100, 220]);
         let first_server = vec![
             record("served", "attempt-first", 101, None),
+            // After its last phase and before teardown ended. This can
+            // be its request, but cannot be credited to a phase.
+            record("hit", "teardown", 215, Some(4)),
             // During the overlap: the first worker's server, so its test.
             record("hit", "webhook", 170, Some(1)),
             // While only the second worker's test runs: not this server's,
@@ -6563,9 +6811,10 @@ mod tests {
         assert!(results[1].server.is_empty());
         assert_eq!(
             left.iter()
-                .map(|r| (r.id.clone().unwrap(), r.request))
+                .map(|r| (r.id.clone().unwrap(), r.context.request))
                 .collect::<Vec<_>>(),
             [
+                ("teardown".to_owned(), Some(REQUEST_DURING_TESTS)),
                 ("late".to_owned(), Some(REQUEST_OUTSIDE_TESTS)),
                 ("curl".to_owned(), Some(REQUEST_DURING_TESTS)),
             ],
@@ -6871,10 +7120,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: None,
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: None,
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         let read = |record: ServerRecord| {
             let mut attempt = raw("test", 0, "passed", &[]);
@@ -7161,6 +7413,52 @@ mod tests {
             comparisons: Vec::new(),
             phase_id: Some("ghost".into()),
         });
+        // A stored run builds the index without retaining phase details.
+        // Compare every byte, including the phase lines and vectors, the
+        // per-runner attribution totals and every reverse lookup.
+        use crate::coverage_index::{CoverageIndexError, CoverageViewId, sections_for_views};
+        let views = [
+            CoverageViewId::All,
+            CoverageViewId::Passed,
+            CoverageViewId::Failed,
+        ];
+        let mut request = CoverageReportRequest {
+            run_id: "run".into(),
+            manifest: manifest.clone(),
+            raw_results: vec![attempt.clone(), raw("other", 0, "failed", &[])],
+            coverage_model: None,
+            integrity: None,
+            generated_at: "time".into(),
+            test_exit_code: ExitCodeInput::Missing,
+        };
+        for metrics in [None, Some(vec!["lines".into()])] {
+            request.manifest.metrics = metrics;
+            let build = |compact| {
+                let built = views_with_phases(&request, &views, None, compact).unwrap();
+                sections_for_views(
+                    built.map(|item| Ok::<_, CoverageIndexError>(item.unwrap())),
+                    false,
+                )
+                .unwrap()
+            };
+            assert_eq!(build(true), build(false));
+        }
+        request.raw_results.clear();
+        assert!(matches!(
+            coverage_views(&request, &views, None),
+            Err(ReportError::NoEvidence(_))
+        ));
+        // The last declaration of a phase wins without moving its slot.
+        let mut redeclared = attempt.clone();
+        redeclared.phases.push(phase("a", 300));
+        let replaced = create_coverage_view(&manifest, &[redeclared], "time").unwrap();
+        assert_eq!(replaced.phases.len(), 2);
+        let last = replaced
+            .phases
+            .iter()
+            .find(|row| row.phase.id == "a")
+            .unwrap();
+        assert_eq!(last.phase.started_at_ms, 300);
         let view = create_coverage_view(&manifest, &[attempt.clone()], "time").unwrap();
         let counts = |id: &str| {
             let phase = view
@@ -7214,19 +7512,19 @@ mod tests {
         // and all of it was the `expect`'s: the action that loaded the page
         // read as having run nothing.
         let handed_over = [phase("goto", 100, 200), phase("expect", 200, 214)];
-        assert_eq!(phase_at(&handed_over, 199), Some("goto"));
-        assert_eq!(phase_at(&handed_over, 200), Some("goto"));
-        assert_eq!(phase_at(&handed_over, 201), Some("expect"));
-        assert_eq!(phase_at(&handed_over, 99), None);
+        assert_eq!(phase_at(&handed_over.each_ref(), 199), Some("goto"));
+        assert_eq!(phase_at(&handed_over.each_ref(), 200), Some("goto"));
+        assert_eq!(phase_at(&handed_over.each_ref(), 201), Some("expect"));
+        assert_eq!(phase_at(&handed_over.each_ref(), 99), None);
         // A phase that begins after a gap has its first millisecond to itself.
         let apart = [phase("goto", 100, 150), phase("click", 200, 214)];
-        assert_eq!(phase_at(&apart, 200), Some("click"));
+        assert_eq!(phase_at(&apart.each_ref(), 200), Some("click"));
         // One inside another, still running, keeps what happens as it begins.
         let inside = [phase("step", 100, 300), phase("expect", 200, 220)];
-        assert_eq!(phase_at(&inside, 200), Some("expect"));
+        assert_eq!(phase_at(&inside.each_ref(), 200), Some("expect"));
         // Two that both lie within the millisecond: the later, as before.
         let instant = [phase("first", 200, 200), phase("second", 200, 210)];
-        assert_eq!(phase_at(&instant, 200), Some("second"));
+        assert_eq!(phase_at(&instant.each_ref(), 200), Some("second"));
     }
 
     /// A run whose every result passed takes its passed view from the whole
@@ -7373,10 +7671,13 @@ mod tests {
                         outcome: None,
                     }
                     .into(),
-                    timestamp_ms: None,
-                    phase_id: None,
-                    scope: None,
-                    request: None,
+                    context: crate::coverage_report::ServerContext {
+                        timestamp_ms: None,
+                        phase_id: None,
+                        scope: None,
+                        request: None,
+                    }
+                    .into(),
                 })
             },
         ] {
@@ -8188,6 +8489,27 @@ mod tests {
         assert_eq!(phase.explicit_server_events, 1);
         assert_eq!(phase.inferred_server_events, 1);
         assert_eq!(phase.server_events, 2);
+        let mut repeated = request.clone();
+        let original = &mut repeated.raw_results[0];
+        original.retry = Some(0);
+        let mut again = original.clone();
+        again.phases.clear();
+        let mut retry = again.clone();
+        retry.retry = Some(1);
+        repeated.raw_results.extend([retry, again]);
+        // Direct view requests can also redeclare a phase. The later
+        // declaration replaces its earlier state.
+        let mut same_phase = request.clone();
+        same_phase.raw_results.push(request.raw_results[0].clone());
+        let declared_twice = analyze_coverage_results(&same_phase).unwrap();
+        assert_eq!(declared_twice.view.phases, report.view.phases);
+        let before = analyze_coverage_results(&repeated).unwrap();
+        prepare_for_index(&mut repeated.raw_results);
+        assert_eq!(repeated.raw_results[1].server.len(), 3);
+        assert_eq!(repeated.raw_results[2].server.len(), 2);
+        let after = analyze_coverage_results(&repeated).unwrap();
+        assert_eq!(before.view, after.view);
+        assert_eq!(before.filters, after.filters);
     }
 
     /// A server record naming a phase its test does not have counts for no
@@ -8310,7 +8632,7 @@ mod tests {
         // A server record of each execution follows its phase's new name.
         for raw in &results {
             assert_eq!(
-                raw.server[0].phase_id, raw.runtime[0].events[0].phase_id,
+                raw.server[0].context.phase_id, raw.runtime[0].events[0].phase_id,
                 "{raw:?}"
             );
         }
@@ -8455,6 +8777,16 @@ mod tests {
             Err(error) => format!("{error:?}"),
         };
         assert_eq!(read("{}\n{}\n"), "2 records");
+        // A shared file can span many parse groups. Keep order, and
+        // report errors at their original line even at a group boundary.
+        let long = format!("\"{}\"\n", "a".repeat(512 * 1024)).repeat(9);
+        let journal = entry(&format!("{long}42\n"));
+        let parsed = parse_json_lines::<Value>([&journal].into_iter()).unwrap();
+        assert_eq!(parsed.len(), 10);
+        assert_eq!(parsed[9], 42);
+        assert!(read(&format!("{long}bad\n")).contains("invalid JSONL record at line 10"));
+        assert!(read(&format!("{long}\n")).contains("blank JSONL record at line 10"));
+        assert!(read(&format!("{long}bad")).contains("must end with a newline"));
         assert!(read("{}").contains("must end with a newline"));
         assert!(read("\n").contains("at least one record"));
         assert!(read("{}\n\n{}\n").contains("blank JSONL record at line 2"));
@@ -8556,6 +8888,21 @@ mod tests {
         assert!(view.points[0].covered);
     }
 
+    #[test]
+    fn wide_decisions_keep_the_first_occurrence_of_each_vector() {
+        let vectors = (0..12)
+            .map(|bits| McdcVector {
+                values: (0..4).map(|bit| Some(bits & (1 << bit) != 0)).collect(),
+                outcome: bits > 0,
+            })
+            .collect::<Vec<_>>();
+        let mut ordered = OrderedVectors::default();
+        for vector in vectors.iter().cycle().take(24) {
+            ordered.insert(vector);
+        }
+        assert_eq!(ordered.values, vectors);
+    }
+
     /// A test's decisions are named by their own ids, in id order, with the
     /// vectors it saw of each, whatever the manifest's order and the order
     /// the view sorts its decisions in.
@@ -8611,10 +8958,13 @@ mod tests {
                 outcome: None,
             }
             .into(),
-            timestamp_ms: None,
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: None,
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         }];
         assert!(matches!(
             create_coverage_view(&manifest, &[test], "time"),
@@ -8710,14 +9060,28 @@ mod tests {
                 "version":1,"runId":"run","workerId":"w","testId":"t","testKey":"t","retry":0,"attemptId":attempt
             }})
         };
-        let records =
-            serde_json::json!([scoped("a"), scoped("a"), scoped("b"), {"type":"hit","id":"s"}]);
+        let mut later = scoped("b");
+        later["timestampMs"] = 4.into();
+        let mut request = later.clone();
+        request["request"] = 7.into();
+        let mut phased = request.clone();
+        phased["phaseId"] = "assertion".into();
+        let records = serde_json::json!([scoped("a"), scoped("a"), scoped("b"),
+            later, request, phased, {"type":"hit","id":"s"}]);
         result["server"] = records.clone();
         let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
-        let scope = |i: usize| read.server[i].scope.as_ref().unwrap();
+        let scope = |i: usize| read.server[i].context.scope.as_ref().unwrap();
         assert!(std::sync::Arc::ptr_eq(scope(0), scope(1)));
         assert_ne!(scope(1), scope(2));
+        assert!(std::sync::Arc::ptr_eq(
+            &read.server[0].context,
+            &read.server[1].context
+        ));
+        assert!(std::sync::Arc::ptr_eq(scope(2), scope(5)));
         assert_eq!(serde_json::to_value(read.server).unwrap(), records);
+        result["server"] = serde_json::json!([scoped("a"), {"type":"hit","scope":{}}]);
+        let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
+        assert!(error.to_string().contains("missing field `version`"));
         result["server"] = serde_json::json!([scoped("a"),{"id":"missing-kind"}]);
         let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
         assert!(error.to_string().contains("missing field `type`"));
@@ -8778,10 +9142,13 @@ mod tests {
                 outcome: (kind == "comparison").then(|| "lt".into()),
             }
             .into(),
-            timestamp_ms: at,
-            phase_id: None,
-            scope: None,
-            request: at.map(|at| at as u64),
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: at,
+                phase_id: None,
+                scope: None,
+                request: at.map(|at| at as u64),
+            }
+            .into(),
         };
         let mut first = raw("first", 0, "passed", &[]);
         first.phases = vec![CoveragePhase {
@@ -8843,10 +9210,13 @@ mod tests {
                 outcome: outcome.map(str::to_owned),
             }
             .into(),
-            timestamp_ms: Some(1),
-            phase_id: None,
-            scope: None,
-            request: None,
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: Some(1),
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         let mut valued = raw("valued", 0, "passed", &[]);
         valued.server = vec![
@@ -9051,6 +9421,11 @@ mod tests {
                 retry: 0,
                 attempt_id: name.into(),
             });
+            if name == "load" {
+                for id in ["first", "load"] {
+                    result.server.push(serde_json::from_value(serde_json::json!({"type":"hit","id":id,"timestampMs":7,"request":3,"scope":result.scope})).unwrap());
+                }
+            }
             entries.push(EvidenceArchiveEntry {
                 path: format!("{name}/mcdc.json"),
                 contents: serde_json::to_vec(&result).unwrap(),
@@ -9074,7 +9449,14 @@ mod tests {
         };
         let (all, ..) = archive_tests_and_mutants(&request).unwrap();
         let setup = all.iter().find(|raw| raw.role == "setup").unwrap();
-        assert_eq!(setup.server.len(), 1);
+        assert_eq!(
+            setup
+                .server
+                .iter()
+                .map(|record| record.id.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["first", "load"]
+        );
         request.test_filter = Some(TestFilter {
             titles: vec!["picked".into()],
             ..Default::default()
@@ -9085,7 +9467,10 @@ mod tests {
         assert_eq!(picked[1].server.len(), 1);
         let record = &picked[1].server[0];
         assert_eq!(record.id.as_deref(), Some("picked"));
-        assert_eq!((record.request, record.timestamp_ms), (Some(3), Some(7)));
+        assert_eq!(
+            (record.context.request, record.context.timestamp_ms),
+            (Some(3), Some(7))
+        );
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
