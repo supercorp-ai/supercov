@@ -305,14 +305,13 @@ struct ShardRecords {
 // records have been seen. The payload stays compressed until its turn in
 // the canonical output order. Only the current entry needs to be expanded.
 struct PackedRecords {
-    bytes: Vec<u8>,
+    bytes: crate::evidence_archive::PackedEntry,
     layout: Rewritten,
 }
 
 impl ShardRecords {
     fn push(&mut self, path: String, mut layout: Rewritten) {
         use sha2::Digest;
-        use std::io::Write;
         for (test, bytes) in &layout.records {
             let key = match test {
                 Some(test) => (true, layout.tests[*test].clone()),
@@ -324,22 +323,14 @@ impl ShardRecords {
                 copy.update(part);
             }
         }
-        let mut encoder =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder
-            .write_all(&std::mem::take(&mut layout.text))
-            .expect("deflate into memory");
-        let bytes = encoder.finish().expect("deflate into memory");
+        let bytes = crate::evidence_archive::PackedEntry::new(&std::mem::take(&mut layout.text));
         self.entries.push((path, PackedRecords { bytes, layout }));
     }
 }
 
 impl PackedRecords {
     fn contents(mut self) -> Vec<u8> {
-        use std::io::Read;
-        flate2::read::DeflateDecoder::new(&self.bytes[..])
-            .read_to_end(&mut self.layout.text)
-            .expect("the merge's own deflate stream");
+        self.layout.text = self.bytes.unpack();
         self.layout
             .contents()
             .expect("only entries with retained records are written")

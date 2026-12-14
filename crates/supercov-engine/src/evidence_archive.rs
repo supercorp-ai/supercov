@@ -17,6 +17,26 @@ use flate2::{Compress, Compression, FlushCompress, Status, bufread::GzDecoder};
 use serde::{Deserialize, Serialize};
 use supercov_contracts::{EVIDENCE_ARCHIVE_MAGIC, EVIDENCE_ARCHIVE_SCHEMA_VERSION};
 
+/// An entry held between reading and its turn to be processed. These
+/// bytes are private to the reader and never a second archive format.
+pub(crate) struct PackedEntry(Vec<u8>);
+
+impl PackedEntry {
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(bytes).expect("deflate into memory");
+        Self(encoder.finish().expect("deflate into memory"))
+    }
+
+    pub(crate) fn unpack(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        flate2::read::DeflateDecoder::new(&self.0[..])
+            .read_to_end(&mut bytes)
+            .expect("our own deflate stream");
+        bytes
+    }
+}
+
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const MAX_ENTRY_HEADER_BYTES: usize = 64 * 1024;
 

@@ -4221,9 +4221,9 @@ fn view_without(view: &CoverageView, left_out: &BTreeSet<&str>) -> CoverageView 
 /// when it is done with one: entries run from bytes to tens of megabytes, and
 /// an equal share of them each left one worker parsing long after the rest.
 /// What fails is the first entry, in order, that fails.
-fn parse_in_parallel<T: Send>(
-    entries: &[&EvidenceArchiveEntry],
-    parse: impl Fn(&&EvidenceArchiveEntry) -> Result<Vec<T>, ReportError> + Sync,
+fn parse_in_parallel<T: Send, E: Sync>(
+    entries: &[E],
+    parse: impl Fn(&E) -> Result<Vec<T>, ReportError> + Sync,
 ) -> Result<Vec<T>, ReportError> {
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
@@ -4373,21 +4373,20 @@ fn record_hash(record: &ServerRecord) -> u64 {
     hasher.finish()
 }
 
-fn parse_scoped_server_records<'a>(
-    entries: impl Iterator<Item = &'a EvidenceArchiveEntry>,
+fn parse_scoped_server_records(
+    entries: &[crate::evidence_archive::PackedEntry],
 ) -> TolerantJsonLines<ServerRecord> {
     // A file's records are parsed on their own: a record without a scope has
     // its file's, so a file is never split. The files are many, a test's
     // attempt each, and parsed side by side, in order.
-    let entries = entries.collect::<Vec<_>>();
-    let files = parse_in_parallel(&entries, |entry| {
+    let files = parse_in_parallel(entries, |entry| {
         let mut file = TolerantJsonLines {
             records: Vec::new(),
             corrupt_records: 0,
             corrupt_files: 0,
         };
         let mut current = None;
-        for line in entry.contents.split(|byte| *byte == b'\n') {
+        for line in entry.unpack().split(|byte| *byte == b'\n') {
             if line.is_empty() {
                 continue;
             }
@@ -4431,11 +4430,15 @@ fn parse_scoped_server_records<'a>(
 /// planner uses their hits to distinguish server work from client work.
 /// Phase checks, probe resolution, and value folding use the same path as
 /// for all other snapshots. The archive and coverage views are unchanged.
-fn pack_test_server(raw: &mut RawTestResult) -> Result<usize, ReportError> {
+fn pack_test_server(raw: &mut RawTestResult, previous: usize) -> Result<usize, ReportError> {
     if raw.role != "test" || raw.server.is_empty() {
-        return Ok(0);
+        return Ok(previous);
     }
-    let mut phases = BTreeMap::<Option<String>, RuntimeSnapshot>::new();
+    let mut phases = raw
+        .runtime
+        .drain(..previous)
+        .map(|mut snapshot| (snapshot.phase_id.take(), snapshot))
+        .collect::<BTreeMap<_, _>>();
     for record in std::mem::take(&mut raw.server) {
         match (
             record.record_type.as_str(),
@@ -4469,6 +4472,15 @@ fn pack_test_server(raw: &mut RawTestResult) -> Result<usize, ReportError> {
         snapshot.phase_id = phase;
         snapshot.hits.sort_unstable();
         snapshot.hits.dedup();
+        snapshot.hits.shrink_to_fit();
+        // One vector per server decision here. Equal records in the test
+        // and its journal need only one copy in the plan.
+        snapshot.decisions.sort_unstable_by(|a, b| {
+            let (left, right) = (&a.vectors[0], &b.vectors[0]);
+            (&a.id, &left.values, left.outcome).cmp(&(&b.id, &right.values, right.outcome))
+        });
+        snapshot.decisions.dedup();
+        snapshot.decisions.shrink_to_fit();
         snapshot
     });
     raw.runtime.splice(..0, snapshots);
@@ -4822,7 +4834,7 @@ fn archive_request_from<D>(
      -> Result<(), ReportError> {
         for mut raw in parsed {
             if compact {
-                counts.push(pack_test_server(&mut raw)?);
+                counts.push(pack_test_server(&mut raw, 0)?);
             } else {
                 // A server can repeat its whole scope on every single hit.
                 // Keep one allocation for each consecutive equal scope.
@@ -4840,6 +4852,9 @@ fn archive_request_from<D>(
         }
         Ok(())
     };
+    // A journal can precede its test in path order. Keep it compressed
+    // until the results have established which attempt owns its scope.
+    let mut scoped = Vec::new();
     let mut entries = Vec::new();
     let mut raw_results = Vec::new();
     let mut journal_results = Vec::new();
@@ -4892,6 +4907,11 @@ fn archive_request_from<D>(
         } else if is_mcdc_journal(&entry.path) {
             pending += entry.contents.len();
             journals.push(entry);
+        } else if entry.path.starts_with("server/")
+            && !entry.path.starts_with("server/background/")
+            && entry.path.ends_with(".jsonl")
+        {
+            scoped.push(crate::evidence_archive::PackedEntry::new(&entry.contents));
         } else {
             entries.push(entry);
         }
@@ -4927,14 +4947,6 @@ fn archive_request_from<D>(
         manifest.metrics = Some(parse_entry::<Vec<String>>(entry)?);
     }
 
-    let scoped = entries
-        .iter()
-        .filter(|entry| {
-            entry.path.starts_with("server/")
-                && !entry.path.starts_with("server/background/")
-                && entry.path.ends_with(".jsonl")
-        })
-        .collect::<Vec<_>>();
     // Each server record joins the first result with its scope, once. A
     // linear search per record and a linear duplicate check per result made
     // this quadratic: supergateway's e2e servers spent most of a 20 s report
@@ -4969,7 +4981,7 @@ fn archive_request_from<D>(
         // Recreate a result's lookup from its retained records if a later
         // batch names it again. Earlier batches need no resident index.
         let mut seen = FastMap::<usize, FastMap<u64, Vec<usize>>>::default();
-        let batch = parse_scoped_server_records(chunk.iter().copied());
+        let batch = parse_scoped_server_records(chunk);
         scoped_server_records += work(&batch.records);
         scoped_corrupt_records += batch.corrupt_records;
         scoped_corrupt_files += batch.corrupt_files;
@@ -5016,10 +5028,11 @@ fn archive_request_from<D>(
             server.push(record);
         }
         for index in packed {
-            server[index] += pack_test_server(&mut raw_results[index])?;
+            server[index] = pack_test_server(&mut raw_results[index], server[index])?;
         }
     }
     drop(by_scope);
+    drop(scoped);
 
     // Background evidence by the process that wrote it: `<writer>-<n>.jsonl`.
     let mut writers = BTreeMap::<&str, Vec<&EvidenceArchiveEntry>>::new();

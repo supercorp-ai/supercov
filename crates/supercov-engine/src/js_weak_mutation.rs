@@ -57,7 +57,7 @@ pub(crate) struct Reason {
 pub(crate) type Vector = (Vec<Option<bool>>, bool);
 
 /// What one run observed, as plain data.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Observations {
     /// Every point hit, branch outcomes (`id:short`, `id:continued`) among
     /// them.

@@ -886,10 +886,16 @@ fn plan_with_server(
             merge(loaded.entry(file.as_str()).or_default(), &own);
         }
     }
-    // Each record's on its own, on every core: a merged run of shards that
-    // each measured the whole suite holds thousands of records.
-    let observed =
-        crate::threads::parallel_map(&(0..raw_results.len()).collect::<Vec<_>>(), |&index| {
+    // Independently measured jobs often repeat all of a test's
+    // observations. Share those only after comparing them in full. Keep
+    // a separate record for every attempt, including its timing, outcome,
+    // attribution and place in the index. Build one batch at a time so
+    // the unshared copies need never all be resident together.
+    let mut previous = vec![None; tests.len()];
+    for chunk in raw_results.chunks(256) {
+        let start = seen.len();
+        let indexes = (start..start + chunk.len()).collect::<Vec<_>>();
+        let observed = crate::threads::parallel_map(&indexes, |&index| {
             let raw = &raw_results[index];
             let mut own = own_observations(raw, &without_values);
             if unvalued(index) {
@@ -902,26 +908,35 @@ fn plan_with_server(
             }
             own
         });
-    for (record, (raw, own)) in raw_results.iter().zip(observed).enumerate() {
-        let at = seen.len();
-        if role_of(raw) == "test" && !exact(raw) {
-            unbounded.push(at);
+        for (record, own) in indexes.into_iter().zip(observed) {
+            let raw = &raw_results[record];
+            let at = seen.len();
+            if role_of(raw) == "test" && !exact(raw) {
+                unbounded.push(at);
+            }
+            for point in &own.hits {
+                by_point.entry(point.clone()).or_default().push(at);
+            }
+            let mut runs = server_runs(raw);
+            for id in hits(record) {
+                runs.entry(id).or_default().0 = true;
+            }
+            let test = (role_of(raw) == "test")
+                .then(|| test_index[raw.test_id.as_ref().unwrap_or(&raw.test)]);
+            let work = (own, runs);
+            let work = test
+                .and_then(|test| previous[test].replace(at))
+                .map(|prior: usize| &seen[prior].work)
+                .filter(|shared| shared.as_ref() == &work)
+                .cloned()
+                .unwrap_or_else(|| std::sync::Arc::new(work));
+            seen.push(Seen {
+                test,
+                record,
+                work,
+                requests: (!matches!(role_of(raw), "test" | "setup")).then(|| request_times(raw)),
+            });
         }
-        for point in &own.hits {
-            by_point.entry(point.clone()).or_default().push(at);
-        }
-        let mut runs = server_runs(raw);
-        for id in hits(record) {
-            runs.entry(id).or_default().0 = true;
-        }
-        seen.push(Seen {
-            test: (role_of(raw) == "test")
-                .then(|| test_index[raw.test_id.as_ref().unwrap_or(&raw.test)]),
-            record,
-            seen: own,
-            server: runs,
-            requests: (!matches!(role_of(raw), "test" | "setup")).then(|| request_times(raw)),
-        });
     }
 
     // Each mutant is planned on its own, from what is read above, on every
@@ -1106,8 +1121,7 @@ fn plan_with_server(
 struct Seen<'r> {
     test: Option<usize>,
     record: usize,
-    seen: Observations,
-    server: ServerRuns<'r>,
+    work: std::sync::Arc<(Observations, ServerRuns<'r>)>,
     /// For a record no test was credited with, when requests that named no
     /// test ran each point (`request_times`).
     requests: Option<RequestTimes<'r>>,
@@ -1216,10 +1230,10 @@ impl Selecting<'_> {
             let Seen {
                 test,
                 record,
-                seen: own,
-                server,
+                work,
                 requests,
             } = &self.seen[at];
+            let (own, server) = work.as_ref();
             let raw = &self.raw_results[*record];
             let role = role_of(raw);
             let test = *test;
