@@ -38,7 +38,6 @@ function fixture(dir) {
     // Change the probe layout after a warm build. Only the workspace
     // should recompile. The library it uses has no Supercov probes.
     appendFileSync(join(dir, 'rules/Cargo.toml'), '[dependencies]\nregex = "=1.13.1"\n');
-    run(dir, 'cargo', ['fetch']);
   }
   const modules = [];
   const cases = [];
@@ -72,6 +71,7 @@ function fixture(dir) {
   write('rules/src/lib.rs', modules.join('\n') + '\n');
   write('suite/tests/groups.rs', shape !== 'spread' ? cases.join('\n') : 'mod groups {\n' + cases.join('\n') + '\n}\n');
   write('.gitignore', '/target/\n/.supercov/\n');
+  if (shape === 'dependency') run(dir, 'cargo', ['fetch']);
   run(dir, 'cargo', ['generate-lockfile', '--offline']);
   run(dir, 'git', ['init', '-q']);
   run(dir, 'git', ['add', '.']);
