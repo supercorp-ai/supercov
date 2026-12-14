@@ -11441,6 +11441,26 @@ fn a_module_added_since_the_last_run_is_measured() {
         scope(&project)
     );
 
+    let first = scope(&project);
+    let again = project.supercov(&["--", "cargo", "test", "--doc"]);
+    again.succeeds();
+    assert!(
+        again
+            .stderr()
+            .contains("reusing authenticated instrumented workspace"),
+        "{}",
+        again.stderr()
+    );
+    assert!(again.stdout().contains("1 passed"), "{}", again.stdout());
+    assert_eq!(scope(&project), first);
+    let refused = project.supercov(&["--", "cargo", "test", "--doc", "--no-run"]);
+    assert_eq!(refused.code(), 1);
+    assert!(
+        refused
+            .stderr()
+            .contains("rustdoc builds each doctest when it runs")
+    );
+
     let grow = |module: &str, value: u32| {
         let lib = std::fs::read_to_string(project.root.join("src/lib.rs")).unwrap();
         project.write(

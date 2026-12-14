@@ -1010,7 +1010,7 @@ function beginBufferedServerEvidence(scope) {
       records: /* @__PURE__ */ new Map()
     });
 }
-function flushBufferedServerEvidence(scope) {
+function flushBufferedServerEvidence(scope, retain = false) {
   if (isBrowser)
     return void 0;
   switchWasmOwner(void 0);
@@ -1033,7 +1033,12 @@ function flushBufferedServerEvidence(scope) {
       else
         lines.push(JSON.stringify(record));
     }
-    fs.appendFileSync(buffered.path, lines.join("\n") + "\n");
+    const text = lines.join("\n") + "\n";
+    fs.appendFileSync(buffered.path, text);
+    // Only a writer's first append starts with a scope. Keep its events
+    // until node:test checks whether the journal contains just that append.
+    if (retain && buffered.scope === scope && lines[0].includes("\n"))
+      return { path: buffered.path, text, records: buffered.records, scope };
     return buffered.path;
   } catch (e) {
     return void 0;
@@ -1696,10 +1701,11 @@ function scopedRecordTarget(phaseId) {
   if (!phaseId || state.runtimeSnapshots)
     return void 0;
   const scope = currentRequestContext().scope;
-  if (scope === void 0 || !scope.runId || !getFs())
+  if (scope === void 0 || !scope.runId)
     return void 0;
   if (state.serverBuffers.size !== 0 && state.serverBuffers.has(cachedAttemptKey(scope)))
     return void 0;
+  if (!getFs()) return void 0;
   const location = scopedEvidenceLocation(scope);
   return scopedPathsWritten.has(location.path) ? { scope, location } : void 0;
 }
@@ -1754,9 +1760,6 @@ function appendServer(record) {
       recordBrowserEvent("hit", record.id, void 0, timestampMs, record.phaseId, "server");
     return;
   }
-  const fs = getFs();
-  if (!fs)
-    return;
   const context = currentRequestContext();
   const scope = context.scope;
   const runId = (_b = scope == null ? void 0 : scope.runId) != null ? _b : typeof process !== "undefined" ? process.env["SUPERCOV_RUN_ID"] : void 0;
@@ -1773,6 +1776,8 @@ function appendServer(record) {
         return;
       }
     }
+    const fs = getFs();
+    if (!fs) return;
     const location = scope ? scopedEvidenceLocation(scope) : void 0;
     const directory = location == null ? void 0 : location.directory;
     const path = location == null ? void 0 : location.path;
@@ -2433,13 +2438,25 @@ function noteSupport(scope) {
 }
 function installNodeRequestPropagation() {
   if (isBrowser || patchedEmitterInstances.has(runtimeInstance) || typeof process === "undefined") return;
-  const builtin = (name) => typeof process.getBuiltinModule === "function" ? process.getBuiltinModule(name) : void 0;
-  const events = builtin("node:events");
-  const http = builtin("node:http");
-  const https = builtin("node:https");
+  const getBuiltin = process.getBuiltinModule;
+  if (typeof getBuiltin !== "function") return;
+  const events = getBuiltin("node:events");
   const EventEmitter = events && events.EventEmitter;
-  const Server = http && http.Server;
-  const SecureServer = https && https.Server;
+  // Install both hooks before application code loads, but only initialize
+  // the HTTP and TLS stacks in workers that actually emit requests.
+  let Server, SecureServer;
+  const isServer = (emitter) => {
+    if (!Server) {
+      const module = getBuiltin("node:http");
+      Server = module && module.Server;
+    }
+    if (Server && emitter instanceof Server) return true;
+    if (!SecureServer) {
+      const module = getBuiltin("node:https");
+      SecureServer = module && module.Server;
+    }
+    return SecureServer && emitter instanceof SecureServer;
+  };
   if (!EventEmitter) return;
   const original = EventEmitter.prototype.emit;
   // The test a request is for, worked out once, from whichever sees it first.
@@ -2481,25 +2498,25 @@ function installNodeRequestPropagation() {
   // the request's events -- a page rendered as the response went out --
   // was credited to no test. Nothing hides this channel.
   try {
-    const channels = builtin("node:diagnostics_channel");
+    const channels = getBuiltin("node:diagnostics_channel");
     if (channels && typeof channels.subscribe === "function")
       channels.subscribe("http.server.request.start", (message) => {
         if (message && message.request)
           owningRequest(message.server, message.request, message.response);
       });
   } catch {}
-  EventEmitter.prototype.emit = function(event, ...args) {
+  EventEmitter.prototype.emit = function(event) {
     let context = emitterCoverageContexts.get(this);
-    if ((event === "request" || event === "upgrade") &&
-        ((Server && this instanceof Server) || (SecureServer && this instanceof SecureServer))) {
-      const owner = owningRequest(this, args[0], args[1]);
+    if ((event === "request" || event === "upgrade") && isServer(this)) {
+      const owner = owningRequest(this, arguments[1], arguments[2]);
       if (owner) context = owner;
     }
-    const invoke = () => Reflect.apply(original, this, [event, ...args]);
     try {
-      if (context && context.request && !context.scope)
+      if (!context) return Reflect.apply(original, this, arguments);
+      const invoke = () => Reflect.apply(original, this, arguments);
+      if (context.request && !context.scope)
         return serverPhaseStorage.run(context, () => withProbeV2Context(context, invoke));
-      return context ? withCoverageCarrier({ version: 1, ...context }, invoke) : invoke();
+      return withCoverageCarrier({ version: 1, ...context }, invoke);
     } finally {
       if (event === "close") emitterCoverageContexts.delete(this);
     }

@@ -121,7 +121,23 @@ function inheritingScope() {
 }
 export function readScopedServerEvidence(scope, evidencePath = serverEvidencePath(scope)) {
     try {
-        return readFileSync(evidencePath, "utf8")
+        const buffered = evidencePath?.records;
+        const text = readFileSync(buffered ? evidencePath.path : evidencePath, "utf8");
+        // Another process can write to the same attempt, even before the
+        // test itself flushes. Only reuse the buffer on an exact match.
+        // Keep the header and the order, as in the journal reader below.
+        if (buffered && evidencePath.scope === scope && evidencePath.text === text &&
+            text.startsWith(JSON.stringify({ type: "values", scope }) + "\n")) {
+            const records = [{ type: "values", scope }];
+            // The buffer has already been detached from the runtime. These
+            // are its own event objects, in the order it wrote them.
+            for (const event of buffered.values()) {
+                event.scope = scope;
+                records.push(event);
+            }
+            return records;
+        }
+        return text
             .split("\n")
             .filter(Boolean)
             .map(inheritingScope())
