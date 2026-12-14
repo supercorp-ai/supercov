@@ -291,7 +291,6 @@ function createState() {
     // The events already recorded, by phase: a hit by its id, anything else
     // by its type and what tells it apart (eventSeen).
     eventKeys: /* @__PURE__ */ new Map(),
-    bufferedAttempts: /* @__PURE__ */ new Set(),
     serverBuffers: /* @__PURE__ */ new Map(),
     // The records written for each attempt, by attempt (attemptKey): a hit's
     // by its phase and then its id, any other by its serverRecordKey. One key
@@ -1003,7 +1002,6 @@ function beginBufferedServerEvidence(scope) {
     return;
   switchWasmOwner(scope);
   const key = attemptKey(scope);
-  state.bufferedAttempts.add(key);
   if (!state.serverBuffers.has(key))
     state.serverBuffers.set(key, {
       scope,
@@ -1017,7 +1015,6 @@ function flushBufferedServerEvidence(scope) {
     return void 0;
   switchWasmOwner(void 0);
   const key = attemptKey(scope);
-  state.bufferedAttempts.delete(key);
   const buffered = state.serverBuffers.get(key);
   if (!buffered)
     return void 0;
@@ -1027,7 +1024,16 @@ function flushBufferedServerEvidence(scope) {
     return void 0;
   try {
     makeEvidenceDirectory(fs, buffered.directory);
-    fs.appendFileSync(buffered.path, [...buffered.records.values()].map((record) => serverLine(record, buffered.path)).join("\n") + "\n");
+    // The writer declares its scope on the first line. The buffer
+    // already holds it for the rest of the records.
+    const lines = [];
+    for (const record of buffered.records.values()) {
+      if (record.scope || !scopedPathsWritten.has(buffered.path))
+        lines.push(serverLine(record.scope ? record : { ...record, scope: buffered.scope }, buffered.path));
+      else
+        lines.push(JSON.stringify(record));
+    }
+    fs.appendFileSync(buffered.path, lines.join("\n") + "\n");
     return buffered.path;
   } catch (e) {
     return void 0;
@@ -1692,7 +1698,7 @@ function scopedRecordTarget(phaseId) {
   const scope = currentRequestContext().scope;
   if (scope === void 0 || !scope.runId || !getFs())
     return void 0;
-  if (state.bufferedAttempts.size !== 0 && state.bufferedAttempts.has(cachedAttemptKey(scope)))
+  if (state.serverBuffers.size !== 0 && state.serverBuffers.has(cachedAttemptKey(scope)))
     return void 0;
   const location = scopedEvidenceLocation(scope);
   return scopedPathsWritten.has(location.path) ? { scope, location } : void 0;
@@ -1736,7 +1742,7 @@ function appendServerDecision(record) {
   builtinSetAdd.call(other, key);
 }
 function appendServer(record) {
-  var _a8, _b, _c, _d;
+  var _a8, _b;
   if (state.runtimeSnapshots) {
     // A snapshot holds its values itself.
     if (record.type !== "hit" && record.type !== "decision")
@@ -1757,6 +1763,16 @@ function appendServer(record) {
   if (!runId)
     return;
   try {
+    // A buffered test already owns the destination and the scope.
+    // Keep the original event, including its timestamp and phase, at
+    // the same insertion position if its key is seen again.
+    if (scope && state.serverBuffers.size !== 0) {
+      const buffer = state.serverBuffers.get(cachedAttemptKey(scope));
+      if (buffer) {
+        buffer.records.set(serverRecordKey(record), scope === buffer.scope ? record : { ...record, scope });
+        return;
+      }
+    }
     const location = scope ? scopedEvidenceLocation(scope) : void 0;
     const directory = location == null ? void 0 : location.directory;
     const path = location == null ? void 0 : location.path;
@@ -1765,18 +1781,6 @@ function appendServer(record) {
     const stored = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore();
     const unscopedRequest = !scope && stored && stored.request && !answered(stored) ? { request: stored.request } : {};
     const serialized = __spreadValues(__spreadValues(__spreadValues({}, record), scope ? { scope } : {}), unscopedRequest);
-    if (scope && state.bufferedAttempts.has(attemptKey(scope))) {
-      const key = attemptKey(scope);
-      const buffered = (_c = state.serverBuffers.get(key)) != null ? _c : {
-        scope,
-        directory,
-        path,
-        records: /* @__PURE__ */ new Map()
-      };
-      buffered.records.set(serverRecordKey(serialized), serialized);
-      state.serverBuffers.set(key, buffered);
-      return;
-    }
     const persisted = scope && serialized.phaseId ? persistedRecordsOf(scope, serialized) : void 0;
     const recordKey = persisted !== void 0 ? persistedKey(serialized) : void 0;
     if (persisted !== void 0 && builtinSetHas.call(persisted, recordKey))
