@@ -861,32 +861,45 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
             merge(loaded.entry(file.as_str()).or_default(), &own);
         }
     }
-    // Each record's on its own, on every core: a merged run of shards that
-    // each measured the whole suite holds thousands of records.
-    let observed = crate::threads::parallel_map(raw_results, |raw| {
-        let mut own = own_observations(raw, &without_values);
-        if role_of(raw) == "test"
-            && let Some(at_load) = raw.test_file.as_deref().and_then(|file| loaded.get(file))
-        {
-            merge(&mut own, at_load);
-        }
-        own
-    });
-    for (record, (raw, own)) in raw_results.iter().zip(observed).enumerate() {
-        let at = seen.len();
-        if role_of(raw) == "test" && !exact(raw) {
-            unbounded.push(at);
-        }
-        for point in &own.hits {
-            by_point.entry(point.clone()).or_default().push(at);
-        }
-        seen.push(Seen {
-            test: (role_of(raw) == "test")
-                .then(|| test_index[raw.test_id.as_ref().unwrap_or(&raw.test)]),
-            record,
-            seen: own,
-            server: server_runs(raw),
-            requests: (!matches!(role_of(raw), "test" | "setup")).then(|| request_times(raw)),
+    // Independently measured jobs often repeat all of a test's
+    // observations. Share those only after comparing them in full. Keep
+    // a separate record for every attempt, including its timing, outcome,
+    // attribution and place in the index. Build one batch at a time so
+    // the unshared copies need never all be resident together.
+    let mut previous = vec![None; tests.len()];
+    for chunk in raw_results.chunks(256) {
+        let observed = crate::threads::parallel_map(chunk, |raw| {
+            let mut own = own_observations(raw, &without_values);
+            if role_of(raw) == "test"
+                && let Some(at_load) = raw.test_file.as_deref().and_then(|file| loaded.get(file))
+            {
+                merge(&mut own, at_load);
+            }
+            own
+        });
+        chunk.iter().zip(observed).for_each(|(raw, own)| {
+            let at = seen.len();
+            if role_of(raw) == "test" && !exact(raw) {
+                unbounded.push(at);
+            }
+            for point in &own.hits {
+                by_point.entry(point.clone()).or_default().push(at);
+            }
+            let test = (role_of(raw) == "test")
+                .then(|| test_index[raw.test_id.as_ref().unwrap_or(&raw.test)]);
+            let work = (own, server_runs(raw));
+            let work = test
+                .and_then(|test| previous[test].replace(at))
+                .map(|prior: usize| &seen[prior].work)
+                .filter(|shared| shared.as_ref() == &work)
+                .cloned()
+                .unwrap_or_else(|| std::sync::Arc::new(work));
+            seen.push(Seen {
+                test,
+                record: at,
+                work,
+                requests: (!matches!(role_of(raw), "test" | "setup")).then(|| request_times(raw)),
+            });
         });
     }
 
@@ -1072,8 +1085,7 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
 struct Seen<'r> {
     test: Option<usize>,
     record: usize,
-    seen: Observations,
-    server: ServerRuns<'r>,
+    work: std::sync::Arc<(Observations, ServerRuns<'r>)>,
     /// For a record no test was credited with, when requests that named no
     /// test ran each point (`request_times`).
     requests: Option<RequestTimes<'r>>,
@@ -1182,10 +1194,10 @@ impl Selecting<'_> {
             let Seen {
                 test,
                 record,
-                seen: own,
-                server,
+                work,
                 requests,
             } = &self.seen[at];
+            let (own, server) = work.as_ref();
             let raw = &self.raw_results[*record];
             let role = role_of(raw);
             let test = *test;
@@ -1467,14 +1479,17 @@ mod tests {
 
     fn server_hit(id: &str, request: Option<u64>) -> ServerRecord {
         ServerRecord {
-            record_type: "hit".into(),
-            vector: None,
-            id: Some(id.into()),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: "hit".into(),
+                vector: None,
+                id: Some(id.into()),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: None,
             phase_id: None,
             scope: None,
             request,
-            outcome: None,
         }
     }
 
@@ -1650,7 +1665,13 @@ mod tests {
         let mut started = record("bg", "background", None, &[]);
         // A hit that names no point says nothing of any mutant.
         let unnamed = ServerRecord {
-            id: None,
+            probe: crate::coverage_report::ServerProbe {
+                id: None,
+                record_type: "hit".to_owned(),
+                vector: None,
+                outcome: None,
+            }
+            .into(),
             ..server_hit("s", None)
         };
         started.server = vec![server_hit("s", None), unnamed];

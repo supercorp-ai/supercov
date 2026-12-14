@@ -116,28 +116,30 @@ fn rewrite_scope_run_ids(value: &mut Value, merged_run_id: &str) {
 
 /// The tests a run's archive holds a record of.
 ///
-/// Each entry is read on its own, on every core: a merge reads every run's,
-/// and a run of a whole browser suite holds hundreds of megabytes of them.
+/// Read just the identity. Entries arrive in archive order, so a test
+/// named twice keeps its last name, even across entries.
 fn measured_tests(archive: &[EvidenceArchiveEntry]) -> BTreeMap<String, String> {
-    let named = crate::threads::parallel_map(archive, |entry| {
-        let mut named = Vec::new();
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        #[serde(rename = "testId")]
+        id: String,
+        test: String,
+    }
+    let mut names = BTreeMap::new();
+    for entry in archive {
         let Ok(text) = std::str::from_utf8(&entry.contents) else {
-            return named;
+            continue;
         };
         for line in text.lines() {
             if !line.contains("\"testId\"") {
                 continue;
             }
-            if let Ok(value) = serde_json::from_str::<Value>(line)
-                && let (Some(id), Some(name)) = (value["testId"].as_str(), value["test"].as_str())
-            {
-                named.push((id.to_owned(), name.to_owned()));
+            if let Ok(identity) = serde_json::from_str::<Identity>(line) {
+                names.insert(identity.id, identity.test);
             }
         }
-        named
-    });
-    // In the archive's order, so a test named twice keeps its last name.
-    named.into_iter().flatten().collect()
+    }
+    names
 }
 
 /// An entry's records for the merge, without those of the tests measured
@@ -147,7 +149,7 @@ pub(crate) fn rewritten_contents(
     merged_run_id: &str,
     superseded: Option<&BTreeSet<String>>,
 ) -> Result<Option<Vec<u8>>, String> {
-    Ok(rewritten_records(contents, merged_run_id, superseded)?.contents(|_| true))
+    Ok(rewritten_records(contents, merged_run_id, superseded)?.contents())
 }
 
 /// An entry's records rewritten for the merge, each with the test it is of:
@@ -166,17 +168,11 @@ struct Rewritten {
 }
 
 impl Rewritten {
-    /// The entry with the records `keep` keeps, given each one's test, or
-    /// None for a record of no test. None when nothing of the entry is left.
-    fn contents(&self, keep: impl Fn(Option<&str>) -> bool) -> Option<Vec<u8>> {
+    /// Reassemble the retained records, preserving the final newline.
+    fn contents(&self) -> Option<Vec<u8>> {
         let mut written = Vec::with_capacity(self.text.len());
         let mut kept = false;
-        let mut left_out = self.left_out;
-        for (test, bytes) in &self.records {
-            if !keep(test.map(|test| self.tests[test].as_str())) {
-                left_out = true;
-                continue;
-            }
+        for (_, bytes) in &self.records {
             if kept {
                 written.push(b'\n');
             }
@@ -186,7 +182,7 @@ impl Rewritten {
         if self.ended && kept {
             written.push(b'\n');
         }
-        (kept || !left_out).then_some(written)
+        (kept || !self.left_out).then_some(written)
     }
 }
 
@@ -291,65 +287,131 @@ impl HeldAlike {
     }
 }
 
-/// Of each run, the records another run, earlier in the merge, holds byte
-/// for byte (`jobs` and `rewritten` in the merge's order, each entry's
-/// records as the merge writes them): a run made from another without
-/// measuring, or a test measured alike twice. That copy is left out, and
-/// every copy that differs in anything is kept: a test whose path depends on
-/// the time keeps each path it took. A run's copy of a test is its records
-/// in its entries' order, with the entry each is in; the records of no test
-/// (a server's background) are a copy of their entry's.
-fn copies_held_alike(
-    jobs: &[(usize, &EvidenceArchiveEntry)],
-    rewritten: &[Option<&Rewritten>],
-    runs: usize,
-) -> Vec<HeldAlike> {
-    use sha2::Digest;
-    // Of a test (`true`) or of an entry's records of no test.
-    type Key<'a> = (bool, &'a str);
-    // Each run's copies, hashed on every core, a run at a time.
-    let hashed = crate::threads::parallel_map(&(0..runs).collect::<Vec<_>>(), |run| {
-        let mut copies = BTreeMap::<Key<'_>, sha2::Sha256>::new();
-        for ((shard, entry), rewritten) in jobs.iter().zip(rewritten) {
-            let Some(rewritten) = rewritten.filter(|_| shard == run) else {
-                continue;
+// A test's records can be spread across entries. Keep the sequence of
+// paths and records in the digest so two different executions cannot be
+// mistaken for one another. Untested records are compared by entry path.
+type RecordKey = (bool, String);
+type Digests = BTreeMap<RecordKey, sha2::Sha256>;
+
+#[derive(Default)]
+struct ShardRecords {
+    hashes: Digests,
+    entries: Vec<(String, PackedRecords)>,
+}
+
+// The record boundaries let us discard copies after all of a test's
+// records have been seen. The payload stays compressed until its turn in
+// the canonical output order. Only the current entry needs to be expanded.
+struct PackedRecords {
+    bytes: crate::evidence_archive::PackedEntry,
+    layout: Rewritten,
+}
+
+impl ShardRecords {
+    fn push(&mut self, path: String, mut layout: Rewritten) {
+        use sha2::Digest;
+        for (test, bytes) in &layout.records {
+            let key = match test {
+                Some(test) => (true, layout.tests[*test].clone()),
+                None => (false, path.clone()),
             };
-            for (test, bytes) in &rewritten.records {
-                let key = match test {
-                    Some(test) => (true, rewritten.tests[*test].as_str()),
-                    None => (false, entry.path.as_str()),
-                };
-                let copy = copies.entry(key).or_default();
-                // Lengths first, so no two different sequences of paths and
-                // records hash alike.
-                for part in [entry.path.as_bytes(), &rewritten.text[bytes.clone()]] {
-                    copy.update((part.len() as u64).to_le_bytes());
-                    copy.update(part);
-                }
+            let copy = self.hashes.entry(key).or_default();
+            for part in [path.as_bytes(), &layout.text[bytes.clone()]] {
+                copy.update((part.len() as u64).to_le_bytes());
+                copy.update(part);
             }
         }
-        copies
-            .into_iter()
-            .map(|(key, copy)| (key, <[u8; 32]>::from(copy.finalize())))
-            .collect::<Vec<_>>()
-    });
-    let mut held = BTreeMap::<Key<'_>, BTreeSet<[u8; 32]>>::new();
-    hashed
-        .into_iter()
-        .map(|copies| {
+        let bytes = crate::evidence_archive::PackedEntry::new(&std::mem::take(&mut layout.text));
+        self.entries.push((path, PackedRecords { bytes, layout }));
+    }
+}
+
+impl PackedRecords {
+    fn contents(mut self) -> Vec<u8> {
+        self.layout.text = self.bytes.unpack();
+        self.layout
+            .contents()
+            .expect("only entries with retained records are written")
+    }
+}
+
+fn copies_held_alike(runs: &mut [ShardRecords], grown: Option<&Grown>) -> Vec<HeldAlike> {
+    use sha2::Digest;
+    let mut held = BTreeMap::<RecordKey, BTreeSet<[u8; 32]>>::new();
+    runs.iter_mut()
+        .enumerate()
+        .map(|(index, run)| {
+            let superseded = grown.and_then(|g| g.superseded.get(&index));
             let mut alike = HeldAlike::default();
-            for (key, copy) in copies {
-                if held.entry(key).or_default().insert(copy) {
+            if grown.and_then(|g| g.files.as_ref()).is_some() {
+                run.hashes
+                    .remove(&(false, crate::source_capture::ARCHIVE_PATH.into()));
+            }
+            for (key, digest) in std::mem::take(&mut run.hashes) {
+                if key.0 && superseded.is_some_and(|tests| tests.contains(&key.1)) {
                     continue;
                 }
-                match key {
-                    (true, test) => alike.tests.insert(test.to_owned()),
-                    (false, path) => alike.untested.insert(path.to_owned()),
-                };
+                if held
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(digest.finalize().into())
+                {
+                    continue;
+                }
+                if key.0 {
+                    alike.tests.insert(key.1);
+                } else {
+                    alike.untested.insert(key.1);
+                }
             }
             alike
         })
         .collect()
+}
+
+type TestNames = BTreeMap<String, String>;
+
+#[derive(Default)]
+struct MergeInput {
+    metadata: Vec<EvidenceArchiveEntry>,
+    names: TestNames,
+    records: ShardRecords,
+}
+
+fn read_merge_input(input: &StoredRun, merged_run_id: &str) -> Result<MergeInput, String> {
+    let mut read = MergeInput::default();
+    let mut failed = None;
+    crate::evidence_archive::read_archive_each(
+        &input.evidence_path,
+        |_| true,
+        |entry| {
+            read.names
+                .extend(measured_tests(std::slice::from_ref(&entry)));
+            let header = matches!(
+                entry.path.as_str(),
+                "coverage-model.json"
+                    | "frontend.json"
+                    | "manifest.json"
+                    | "mutants.json"
+                    | crate::evidence_archive::METRICS_ENTRY
+            );
+            if !header {
+                match rewritten_records(&entry.contents, merged_run_id, None) {
+                    Ok(records) => read.records.push(entry.path.clone(), records),
+                    Err(message) => failed = Some(message),
+                }
+            }
+            if header || answers_with(input, &entry.path) {
+                read.metadata.push(entry);
+            }
+            Ok(())
+        },
+    )
+    .map_err(|error| format!("Cannot merge coverage run {}: {error}", input.id))?;
+    if let Some(message) = failed {
+        return Err(message);
+    }
+    Ok(read)
 }
 
 fn merged_path(path: &str, shard: usize) -> String {
@@ -448,6 +510,7 @@ type Owners = BTreeMap<String, usize>;
 fn merged_mutants(
     inputs: &[&StoredRun],
     archives: &[Vec<EvidenceArchiveEntry>],
+    names: &[TestNames],
     hashes: &[BTreeMap<String, String>],
     base: usize,
 ) -> Result<(Option<Vec<u8>>, Owners), String> {
@@ -548,7 +611,7 @@ fn merged_mutants(
         }
     }
     for index in unlisted {
-        without_values.extend(measured_tests(&archives[index]).into_keys());
+        without_values.extend(names[index].keys().cloned());
     }
     // Each language's files under its set; one run listed, so one set at
     // least.
@@ -604,6 +667,7 @@ fn judged_against_latest(
     root: &Path,
     inputs: &[&StoredRun],
     archives: &[Vec<EvidenceArchiveEntry>],
+    names: &[TestNames],
     known: &[StoredRun],
     allow_changed: bool,
 ) -> Result<Option<Grown>, String> {
@@ -716,12 +780,12 @@ fn judged_against_latest(
                 .flatten()
                 .cloned()
                 .collect::<BTreeSet<_>>();
-            let own = measured_tests(&archives[index]);
-            let again = archives
+            let own = &names[index];
+            let again = names
                 .iter()
                 .enumerate()
                 .filter(|(other, _)| *other != index)
-                .flat_map(|(_, archive)| measured_tests(archive).into_keys())
+                .flat_map(|(_, tests)| tests.keys().cloned())
                 .collect::<BTreeSet<_>>();
             let files = judgment.reached.keys().cloned().collect::<Vec<_>>();
             let missing = reached
@@ -1104,23 +1168,31 @@ pub fn merge_runs(
                 .expect("a copy's original is read")
         })
         .collect::<Vec<_>>();
-    // Each run's archive is decompressed on a core of its own: one after
-    // another, a merge of many shards waited on one core for every one.
-    let archives = std::thread::scope(|scope| {
-        inputs
-            .iter()
-            .map(|input| {
-                scope.spawn(|| {
-                    read_archive(&input.evidence_path)
-                        .map_err(|error| format!("Cannot merge coverage run {}: {error}", input.id))
+    // Bound the number of open decoders, even with hundreds of inputs.
+    // The archives are read off the publishing thread. Keep only the
+    // metadata for compatibility checks and the packed rewritten records.
+    let read = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                crate::threads::parallel_map_up_to(&inputs, 4, |input| {
+                    read_merge_input(input, merged_run_id)
                 })
             })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|reading| reading.join().unwrap_or_else(crate::threads::rethrow))
-            .collect::<Result<Vec<_>, _>>()
-    })?;
-    let grown = judged_against_latest(root, &inputs, &archives, &inventory.runs, allow_changed)?;
+            .join()
+            .unwrap_or_else(crate::threads::rethrow)
+    });
+    let (archives, names, mut shards): (Vec<_>, Vec<_>, Vec<_>) = read
+        .into_iter()
+        .map(|input| input.map(|run| (run.metadata, run.names, run.records)))
+        .collect::<Result<_, _>>()?;
+    let grown = judged_against_latest(
+        root,
+        &inputs,
+        &archives,
+        &names,
+        &inventory.runs,
+        allow_changed,
+    )?;
     // Runs that measured different coverage kinds (`--metric`) merge kind by
     // kind: the merged run measures every kind one of them did, and says
     // which runs left each out.
@@ -1274,6 +1346,7 @@ pub fn merge_runs(
     let (mutants, owners) = merged_mutants(
         &inputs,
         &archives,
+        &names,
         &hashes,
         grown.as_ref().map_or(0, |grown| grown.latest),
     )?;
@@ -1305,9 +1378,7 @@ pub fn merge_runs(
         .map(|(index, id, document)| {
             let tests = tests_by_archive
                 .entry(index)
-                .or_insert_with(|| {
-                    std::rc::Rc::new(measured_tests(&archives[index]).into_keys().collect())
-                })
+                .or_insert_with(|| std::rc::Rc::new(names[index].keys().cloned().collect()))
                 .clone();
             Lender {
                 index,
@@ -1346,105 +1417,46 @@ pub fn merge_runs(
             path: crate::evidence_archive::METRICS_ENTRY.into(),
             contents: serde_json::to_vec(&names).expect("names serialize"),
         }));
-        // Two runs at least, each with evidence besides its files of the
-        // whole run. Each entry is rewritten on its own, side by side,
-        // and they are kept in order: one after another, parsing and writing
-        // every record again was most of merging a large run.
-        let jobs = archives
-            .iter()
-            .enumerate()
-            .flat_map(|(shard, archive)| {
-                archive
-                    .iter()
-                    .filter(|entry| {
-                        !matches!(
-                            entry.path.as_str(),
-                            "coverage-model.json"
-                                | "frontend.json"
-                                | "manifest.json"
-                                | "mutants.json"
-                                | crate::evidence_archive::METRICS_ENTRY
-                        )
-                    })
-                    .map(move |entry| (shard, entry))
-            })
-            .collect::<Vec<_>>();
-        let rewrite = |(shard, entry): &(usize, &EvidenceArchiveEntry)| {
-            // One record of the files for the whole merge: the latest
-            // run's, which holds every file the others were recorded with.
-            let superseded = grown.as_ref().and_then(|grown| grown.superseded.get(shard));
-            match grown.as_ref().and_then(|grown| grown.files.as_ref()) {
-                Some(files) if entry.path == crate::source_capture::ARCHIVE_PATH => {
-                    Ok(Err(files.clone()))
-                }
-                _ => rewritten_records(&entry.contents, merged_run_id, superseded).map(Ok),
-            }
-        };
-        let threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(jobs.len().max(1));
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let mut rewritten = std::thread::scope(|scope| {
-            let workers = (0..threads)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut done = Vec::new();
-                        loop {
-                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(job) = jobs.get(index) else {
-                                break done;
-                            };
-                            done.push((index, rewrite(job)));
-                        }
-                    })
-                })
-                .collect::<Vec<_>>();
-            workers
-                .into_iter()
-                .flat_map(|worker| worker.join().unwrap_or_else(crate::threads::rethrow))
-                .collect::<Vec<_>>()
-        });
-        rewritten.sort_unstable_by_key(|(index, _)| *index);
-        // Each entry's records, or the merge's one record of the files.
-        let rewritten = rewritten
-            .into_iter()
-            .map(|(_, rewritten)| rewritten)
-            .collect::<Result<Vec<_>, _>>()?;
-        let records = rewritten
-            .iter()
-            .map(|rewritten| rewritten.as_ref().ok())
-            .collect::<Vec<_>>();
-        // A test two runs hold alike is kept once. Runs of one checkout that
-        // each measured the suite (the jobs of a sharded pass) hold it once
-        // each, and a run made from another without measuring holds it as
-        // that one does.
-        let alike = copies_held_alike(&jobs, &records, archives.len());
+        let alike = copies_held_alike(&mut shards, grown.as_ref());
         let copies_left_out = alike.iter().map(HeldAlike::len).sum::<usize>();
-        // An entry with nothing left had only records of tests measured
-        // again elsewhere, or held alike by another run.
-        for ((shard, entry), rewritten) in jobs.iter().zip(rewritten) {
-            let contents = match rewritten {
-                Err(files) => Some(files),
-                Ok(rewritten) => {
-                    let alike = &alike[*shard];
-                    let untested = alike.untested.contains(&entry.path);
-                    rewritten.contents(|test| match test {
-                        Some(test) => !alike.tests.contains(test),
-                        None => !untested,
-                    })
+        let mut packed = BTreeMap::new();
+        shards.into_iter().enumerate().for_each(|(shard, run)| {
+            let superseded = grown.as_ref().and_then(|g| g.superseded.get(&shard));
+            let alike = &alike[shard];
+            for (path, mut records) in run.entries {
+                let destination = merged_path(&path, shard);
+                if let Some(files) = grown.as_ref().and_then(|g| g.files.as_ref())
+                    && path == crate::source_capture::ARCHIVE_PATH
+                {
+                    entries.push(EvidenceArchiveEntry {
+                        path: destination,
+                        contents: files.clone(),
+                    });
+                    continue;
                 }
-            };
-            if let Some(contents) = contents {
+                let keep = |test: Option<&str>| match test {
+                    Some(test) => {
+                        !alike.tests.contains(test)
+                            && !superseded.is_some_and(|tests| tests.contains(test))
+                    }
+                    None => !alike.untested.contains(&path),
+                };
+                let layout = &mut records.layout;
+                if !layout.records.is_empty() {
+                    layout
+                        .records
+                        .retain(|(id, _)| keep(id.map(|i| layout.tests[i].as_str())));
+                    if layout.records.is_empty() {
+                        continue;
+                    }
+                }
+                packed.insert(destination.clone(), records);
                 entries.push(EvidenceArchiveEntry {
-                    path: merged_path(&entry.path, *shard),
-                    contents,
+                    path: destination,
+                    contents: Vec::new(),
                 });
             }
-        }
-        // The runs' evidence is all in the merged run's now: let it go
-        // before the merged run is read back to plan its mutants, which
-        // holds every record parsed.
-        drop(jobs);
+        });
         // What each run answers with, all the merged run keeps of it as it
         // is (`keep_part`): taken now, so no run's archive is read again.
         let answered = inputs
@@ -1460,8 +1472,16 @@ pub fn merge_runs(
             .collect::<Vec<_>>();
         drop(archives);
         let archive_path = work.join("evidence.raw.gz");
-        let raw = write_archive(entries, &archive_path)
-            .map_err(|error| format!("Could not write merged evidence: {error}"))?;
+        let raw = crate::evidence_archive::write_archive_resolving(
+            entries,
+            &archive_path,
+            None,
+            |entry| match packed.remove(&entry.path) {
+                Some(records) => std::borrow::Cow::Owned(records.contents()),
+                None => std::borrow::Cow::Borrowed(&entry.contents),
+            },
+        )
+        .map_err(|error| format!("Could not write merged evidence: {error}"))?;
         let metadata = RunMetadata {
             id: merged_run_id.into(),
             started_at: started_at.into(),
@@ -2280,6 +2300,53 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// The empty journal of a worker that wrote no records must stay
+    /// empty. A record without a scope cannot inherit one from a different
+    /// worker, even where that worker's file is in the previous batch.
+    #[test]
+    fn empty_journals_stay_empty_and_an_orphan_record_credits_no_test() {
+        let root = temporary();
+        for id in ["a", "b"] {
+            create_analyzable_test_run(&root, id);
+            rewrite_entry(&root, id, "server/empty.jsonl", Some(Vec::new()));
+        }
+        let directory = root.join(".supercov/runs/a");
+        let mut entries = read_archive(&directory.join("evidence.raw.gz")).unwrap();
+        for index in 0..32 {
+            entries.push(EvidenceArchiveEntry {
+                path: format!("server/empty-{index}.jsonl"),
+                contents: Vec::new(),
+            });
+        }
+        entries.push(EvidenceArchiveEntry {
+            path: "server/unscoped.jsonl".into(),
+            contents: b"{\"type\":\"hit\",\"id\":\"orphan\"}\n".to_vec(),
+        });
+        replace_archive(&root, "a", entries);
+        merge_noted(&root, &["a", "b"]);
+        let archive_path = root.join(".supercov/runs/merged/evidence.raw.gz");
+        let entries = read_archive(&archive_path).unwrap();
+        let empty = entries
+            .iter()
+            .filter(|entry| entry.path.starts_with("server/") && entry.contents.is_empty())
+            .count();
+        assert_eq!(empty, 34);
+        let (_, read, transport, _, _) = crate::coverage_report::archive_request(
+            &crate::coverage_report::ArchiveReportRequest {
+                archive_path,
+                run_id: "merged".into(),
+                generated_at: "time".into(),
+                integrity: None,
+                test_exit_code: crate::coverage_report::ExitCodeInput::Missing,
+                test_filter: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(transport.scoped_server_records, 1);
+        assert!(read.raw_results.iter().all(|raw| raw.server.is_empty()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// Runs whose archives hold only the files of the whole run, no record
     /// of any test, merge into a run that holds the same.
     #[test]
@@ -2395,6 +2462,11 @@ mod tests {
                 contents,
             });
         }
+        replace_archive(root, id, entries);
+    }
+
+    fn replace_archive(root: &Path, id: &str, entries: Vec<EvidenceArchiveEntry>) {
+        let directory = root.join(".supercov/runs").join(id);
         let archive =
             crate::evidence_archive::write_archive(entries, &directory.join("evidence.raw.gz"))
                 .unwrap();
@@ -3143,7 +3215,11 @@ mod tests {
     /// The merged run's archive entries named `mutants.json`, at any depth,
     /// and the one at its top read.
     fn merged_mutants_file(root: &Path) -> (Vec<String>, crate::js_mutant_links::MutantsFile) {
-        let archive = read_archive(&root.join(".supercov/runs/merged/evidence.raw.gz")).unwrap();
+        let archive = crate::evidence_archive::read_archive_selected(
+            &root.join(".supercov/runs/merged/evidence.raw.gz"),
+            |path| path.ends_with("mutants.json"),
+        )
+        .unwrap();
         let named = archive
             .iter()
             .filter(|entry| entry.path.ends_with("mutants.json"))
@@ -3454,6 +3530,115 @@ mod tests {
 
     const TRUE: &str = "src/app.js:1:5-1:18:ConditionalExpression:true";
     const FALSE: &str = "src/app.js:1:5-1:18:ConditionalExpression:false";
+
+    /// Independently measured jobs can all have run the same test. Even
+    /// with the same server work inline and in a journal, each attempt
+    /// must keep its own scope, and the planner must see exactly what a
+    /// full read of the merged archive would give it.
+    #[test]
+    fn independent_jobs_keep_their_attempts_and_the_full_mutation_plan() {
+        independent_jobs(2, 8, 8);
+    }
+
+    // The Linux check runs this copy in its own memory cgroup. The test
+    // names alone account for 512 MiB of inline scopes across the jobs.
+    #[test]
+    #[ignore = "requires a separate 512 MiB container"]
+    fn independent_jobs_under_a_memory_limit() {
+        independent_jobs(16, 1024, 4096);
+    }
+
+    fn independent_jobs(attempts_per_job: usize, hits: usize, name_bytes: usize) {
+        use crate::coverage_report::{ArchiveReportRequest, ExitCodeInput, archive_request};
+        use crate::strong_plan::plan_for_archive;
+        use serde_json::json;
+        let root = temporary();
+        let jobs = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let mut expected_attempts = BTreeSet::new();
+        for (i, id) in jobs.iter().enumerate() {
+            let directory = create_analyzable_test_run(&root, id);
+            list_mutants(&root, id, Some(&["src/app.js"]), &[]);
+            save_verdicts(&root, id, "stryker-js@10.1.1", &[(TRUE, "killed")]);
+            let mut entries = read_archive(&directory.join("evidence.raw.gz")).unwrap();
+            let at = entries
+                .iter()
+                .position(|e| e.path == "worker/mcdc.json")
+                .unwrap();
+            let entry = entries.remove(at);
+            let mut raw: serde_json::Value = serde_json::from_slice(&entry.contents).unwrap();
+            for attempt in 0..attempts_per_job {
+                let key = format!("{id}-{attempt}");
+                expected_attempts.insert(key.clone());
+                let scope = json!({"version":1,"runId":id,"workerId":"w","testId":"test",
+                               "testKey":"t".repeat(name_bytes),"retry":0,"attemptId":key});
+                raw["scope"] = scope.clone();
+                raw["durationMs"] = json!(i + 1);
+                raw["runtime"] = json!([]);
+                let mut records = (0..hits)
+                    .map(|time| json!({"type":"hit","id":"statement","timestampMs":time}))
+                    .collect::<Vec<_>>();
+                records[0]["scope"] = scope.clone();
+                records.extend([
+                json!({"type":"decision","id":"decision","vector":{"values":[true,i%2==0],"outcome":i%2==0}}),
+                json!({"type":"comparison","id":"comparison","outcome":"lt"}),
+                json!({"type":"logical","id":"logical","outcome":"RT"}),
+            ]);
+                if i % 2 == 0 {
+                    records.push(json!({"type":"values"}));
+                }
+                let journal = records
+                    .iter()
+                    .map(|record| record.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for record in &mut records {
+                    record["scope"] = scope.clone();
+                }
+                raw["server"] = serde_json::Value::Array(records);
+                entries.push(EvidenceArchiveEntry {
+                    path: format!("worker-{attempt}.mcdc.jsonl"),
+                    contents: format!("{raw}\n").into_bytes(),
+                });
+                entries.push(EvidenceArchiveEntry {
+                    path: format!("server/worker-{attempt}.jsonl"),
+                    contents: format!("{journal}\n").into_bytes(),
+                });
+            }
+            replace_archive(&root, id, entries);
+        }
+        merge_noted(&root, &jobs);
+        let request = ArchiveReportRequest {
+            archive_path: root.join(".supercov/runs/merged/evidence.raw.gz"),
+            run_id: "merged".into(),
+            generated_at: "now".into(),
+            integrity: None,
+            test_exit_code: ExitCodeInput::Present(Some(0)),
+            test_filter: None,
+        };
+        let (_, full, _, _, _) = archive_request(&request).unwrap();
+        let attempts = full
+            .raw_results
+            .iter()
+            .map(|raw| raw.scope.as_ref().unwrap().attempt_id.clone())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(attempts, expected_attempts);
+        assert_eq!(full.raw_results.len(), attempts_per_job * jobs.len());
+        for raw in &full.raw_results {
+            assert_eq!(
+                raw.server.iter().filter(|r| r.record_type == "hit").count(),
+                hits
+            );
+        }
+        let expected =
+            crate::strong_plan::plan(&full.raw_results, merged_mutants_file(&root).1).unwrap();
+        let actual = plan_for_archive(&request, &root).unwrap().plan.unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            kept_statuses(&root).unwrap(),
+            [(TRUE.to_owned(), "killed".to_owned())]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// The runs' strong verdicts are kept in the merged run, by mutant: a
     /// kill in one, a survival in the other where it measured every test

@@ -17,6 +17,26 @@ use flate2::{Compress, Compression, FlushCompress, Status, bufread::GzDecoder};
 use serde::{Deserialize, Serialize};
 use supercov_contracts::{EVIDENCE_ARCHIVE_MAGIC, EVIDENCE_ARCHIVE_SCHEMA_VERSION};
 
+/// An entry held between reading and its turn to be processed. These
+/// bytes are private to the reader and never a second archive format.
+pub(crate) struct PackedEntry(Vec<u8>);
+
+impl PackedEntry {
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(bytes).expect("deflate into memory");
+        Self(encoder.finish().expect("deflate into memory"))
+    }
+
+    pub(crate) fn unpack(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        flate2::read::DeflateDecoder::new(&self.0[..])
+            .read_to_end(&mut bytes)
+            .expect("our own deflate stream");
+        bytes
+    }
+}
+
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const MAX_ENTRY_HEADER_BYTES: usize = 64 * 1024;
 
@@ -360,18 +380,33 @@ pub(crate) fn canonicalize_entries(
     Ok(entries)
 }
 
+#[cfg(test)]
 fn write_framed_with_magic<W: Write>(
     entries: &[EvidenceArchiveEntry],
     output: W,
     magic: &str,
 ) -> Result<(W, u64), EvidenceArchiveError> {
+    write_framed_resolving(entries, output, magic, original_contents)
+}
+
+fn original_contents(entry: &EvidenceArchiveEntry) -> std::borrow::Cow<'_, [u8]> {
+    std::borrow::Cow::Borrowed(&entry.contents)
+}
+
+fn write_framed_resolving<W: Write>(
+    entries: &[EvidenceArchiveEntry],
+    output: W,
+    magic: &str,
+    mut contents: impl FnMut(&EvidenceArchiveEntry) -> std::borrow::Cow<'_, [u8]>,
+) -> Result<(W, u64), EvidenceArchiveError> {
     let mut writer = CountingWriter::new(output);
     writer.write_all(magic.as_bytes())?;
     for entry in entries {
+        let payload = contents(entry);
         let header = EntryHeader {
             path: entry.path.clone(),
             // Lossless: `usize` is 64 bits on every target Supercov builds for.
-            bytes: entry.contents.len() as u64,
+            bytes: payload.len() as u64,
         };
         let mut encoded = serde_json::to_vec(&header).expect("plain data serializes");
         encoded.push(b'\n');
@@ -379,7 +414,7 @@ fn write_framed_with_magic<W: Write>(
             .expect("an entry header, a path and a size, is shorter than 4 GiB");
         writer.write_all(&header_size.to_be_bytes())?;
         writer.write_all(&encoded)?;
-        writer.write_all(&entry.contents)?;
+        writer.write_all(&payload)?;
     }
     // Flushing is the caller's: an archive's compressor flushes as it
     // finishes, and a flush here as well only wrote a sync marker first.
@@ -404,30 +439,16 @@ pub fn write_archive(
     entries: Vec<EvidenceArchiveEntry>,
     destination: &Path,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
-    let paths = entries
-        .iter()
-        .map(|entry| entry.path.as_str())
-        .collect::<BTreeSet<_>>();
-    if !paths.contains("frontend.json") {
-        return Err(EvidenceArchiveError::MissingFrontend);
-    }
-    if !paths.contains("coverage-model.json") {
-        return Err(EvidenceArchiveError::MissingCoverageModel);
-    }
-    write_archive_version(
-        entries,
-        destination,
-        EVIDENCE_ARCHIVE_SCHEMA_VERSION,
-        EVIDENCE_ARCHIVE_MAGIC,
-        None,
-    )
+    write_archive_resolving(entries, destination, None, original_contents)
 }
 
-#[cfg(test)]
-pub(crate) fn write_archive_with_fault(
+/// Resolve the payload only when its path is next in canonical order.
+/// A merge can keep large entries compressed up to this point.
+pub(crate) fn write_archive_resolving(
     entries: Vec<EvidenceArchiveEntry>,
     destination: &Path,
-    fault: EvidenceArchiveWriteFault,
+    fault: Option<EvidenceArchiveWriteFault>,
+    contents: impl FnMut(&EvidenceArchiveEntry) -> std::borrow::Cow<'_, [u8]>,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
     let paths = entries
         .iter()
@@ -439,13 +460,23 @@ pub(crate) fn write_archive_with_fault(
     if !paths.contains("coverage-model.json") {
         return Err(EvidenceArchiveError::MissingCoverageModel);
     }
-    write_archive_version(
-        entries,
+    write_entries(
+        &canonicalize_entries(entries)?,
         destination,
         EVIDENCE_ARCHIVE_SCHEMA_VERSION,
         EVIDENCE_ARCHIVE_MAGIC,
-        Some(fault),
+        fault,
+        contents,
     )
+}
+
+#[cfg(test)]
+pub(crate) fn write_archive_with_fault(
+    entries: Vec<EvidenceArchiveEntry>,
+    destination: &Path,
+    fault: EvidenceArchiveWriteFault,
+) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
+    write_archive_resolving(entries, destination, Some(fault), original_contents)
 }
 
 /// `write_archive` for entries `canonicalize_entries` already put in order,
@@ -471,18 +502,8 @@ pub(crate) fn write_canonical_archive(
         EVIDENCE_ARCHIVE_SCHEMA_VERSION,
         EVIDENCE_ARCHIVE_MAGIC,
         None,
+        original_contents,
     )
-}
-
-fn write_archive_version(
-    entries: Vec<EvidenceArchiveEntry>,
-    destination: &Path,
-    schema_version: u32,
-    magic: &str,
-    fault: Option<EvidenceArchiveWriteFault>,
-) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
-    let entries = canonicalize_entries(entries)?;
-    write_entries(&entries, destination, schema_version, magic, fault)
 }
 
 fn write_entries(
@@ -491,6 +512,7 @@ fn write_entries(
     schema_version: u32,
     magic: &str,
     fault: Option<EvidenceArchiveWriteFault>,
+    contents: impl FnMut(&EvidenceArchiveEntry) -> std::borrow::Cow<'_, [u8]>,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
     let parent = destination
         .parent()
@@ -518,7 +540,7 @@ fn write_entries(
         // one core, compressing was most of a large run's evidence step.
         // See `ParallelGzip`.
         let gzip = ParallelGzip::new(buffered);
-        let (gzip, uncompressed_bytes) = write_framed_with_magic(entries, gzip, magic)?;
+        let (gzip, uncompressed_bytes) = write_framed_resolving(entries, gzip, magic, contents)?;
         // Finishing flushed the buffer, so nothing is left in it.
         let (faulting, _) = gzip.finish()?.into_parts();
         let file = faulting.inner;

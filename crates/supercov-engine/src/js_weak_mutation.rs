@@ -57,7 +57,7 @@ pub(crate) struct Reason {
 pub(crate) type Vector = (Vec<Option<bool>>, bool);
 
 /// What one run observed, as plain data.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Observations {
     /// Every point hit, branch outcomes (`id:short`, `id:continued`) among
     /// them.
@@ -1780,14 +1780,17 @@ mod tests {
         };
         let vector = |values: Vec<Option<bool>>, outcome: bool| McdcVector { values, outcome };
         let record = |kind: &str, id: &str, vector: Option<McdcVector>| ServerRecord {
-            record_type: kind.into(),
-            vector,
-            id: Some(id.into()),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: kind.into(),
+                vector,
+                id: Some(id.into()),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: None,
             phase_id: None,
             scope: None,
             request: None,
-            outcome: None,
         };
         let raw = |runtime: RuntimeSnapshot, browser: Vec<RuntimeSnapshot>, server| {
             let mut raw: RawTestResult = serde_json::from_value(serde_json::json!({
@@ -3124,14 +3127,17 @@ mod tests {
     fn a_verdict_from_a_server_process_that_records_values_stands() {
         use crate::coverage_report::{ComparisonSnapshot, RuntimeSnapshot, ServerRecord};
         let record = |kind: &str, id: &str| ServerRecord {
-            record_type: kind.into(),
-            vector: None,
-            id: Some(id.into()),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: kind.into(),
+                vector: None,
+                id: Some(id.into()),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: None,
             phase_id: None,
             scope: None,
             request: None,
-            outcome: None,
         };
         let served = |values: bool, outcomes: &[&str]| {
             let mut raw: RawTestResult = serde_json::from_value(serde_json::json!({

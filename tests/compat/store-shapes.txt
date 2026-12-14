@@ -810,11 +810,11 @@ type ServerRecord, written = closed {
   type: string
   vector?: McdcVector | null
   id?: string | null
+  outcome?: string | null
   timestampMs?: int | null
   phaseId?: string | null
   scope?: ExecutionScope | null
   request?: uint | null
-  outcome?: string | null
 }
 
 type ServerRecord, read = closed {

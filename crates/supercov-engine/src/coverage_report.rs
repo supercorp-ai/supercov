@@ -592,6 +592,25 @@ pub struct ExecutionScope {
     pub attempt_id: String,
 }
 
+/// A server can report the same probe and value millions of times.
+/// Share only this immutable part. Every occurrence has its own clock,
+/// request, phase and scope and still serializes as a full record.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ServerProbe {
+    #[serde(rename = "type")]
+    pub record_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<McdcVector>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// What a `comparison` record's site saw (`lt`, `same`, ...), or which
+    /// way a `logical` record's selection went (`SF`, `ST`, `RF`, `RT`: the
+    /// short or right side, falsy or truthy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(
@@ -600,29 +619,27 @@ pub struct ExecutionScope {
     try_from = "ServerRecordWire"
 )]
 pub struct ServerRecord {
-    #[serde(rename = "type")]
-    pub record_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub vector: Option<McdcVector>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
+    #[serde(flatten)]
+    pub probe: std::sync::Arc<ServerProbe>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope: Option<ExecutionScope>,
+    pub scope: Option<std::sync::Arc<ExecutionScope>>,
     /// Made while the server handled a request that named no test -- a
     /// webhook a mock server sends -- numbered per request in its process.
     /// Only such work is credited by time: start-up and a test process's own
     /// module loading are not a request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<u64>,
-    /// What a `comparison` record's site saw (`lt`, `same`, ...), or which
-    /// way a `logical` record's selection went (`SF`, `ST`, `RF`, `RT`: the
-    /// short or right side, falsy or truthy).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<String>,
+}
+
+impl std::ops::Deref for ServerRecord {
+    type Target = ServerProbe;
+    fn deref(&self) -> &ServerProbe {
+        &self.probe
+    }
 }
 
 /// A server record's note, first in what each writer wrote, that the writer
@@ -666,14 +683,17 @@ impl TryFrom<ServerRecordWire> for ServerRecord {
             (id, meta) => id.or(meta.map(|meta| meta.id)),
         };
         Ok(Self {
-            record_type: record.record_type,
-            vector: record.vector,
-            id,
+            probe: ServerProbe {
+                record_type: record.record_type,
+                vector: record.vector,
+                id,
+                outcome: record.outcome,
+            }
+            .into(),
             timestamp_ms: record.timestamp_ms,
             phase_id: record.phase_id,
-            scope: record.scope,
+            scope: record.scope.map(Into::into),
             request: record.request,
-            outcome: record.outcome,
         })
     }
 }
@@ -777,7 +797,7 @@ pub struct TestResultRecord<S> {
     pub runtime: Vec<S>,
     #[serde(default)]
     pub browser: Vec<RuntimeSnapshot>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "server_records")]
     pub server: Vec<ServerRecord>,
     /// When the attempt ran, on the runner's clock: its first and last
     /// moment, in milliseconds since the epoch. Server work that names no
@@ -790,6 +810,39 @@ pub struct TestResultRecord<S> {
     /// limits from it. Nothing else reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+}
+
+/// A test can repeat its entire scope on every hit. Share equal scopes
+/// as the records arrive. Replacing them after the whole test is parsed
+/// leaves the tiny, long-lived hit ids between millions of freed strings.
+fn server_records<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ServerRecord>, D::Error> {
+    struct Records;
+    impl<'de> serde::de::Visitor<'de> for Records {
+        type Value = Vec<ServerRecord>;
+        fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+            out.write_str("an array of server records")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut records = Vec::new();
+            let mut previous = None;
+            while let Some(mut record) = seq.next_element::<ServerRecord>()? {
+                if record.scope == previous {
+                    record.scope.clone_from(&previous);
+                } else {
+                    previous.clone_from(&record.scope);
+                }
+                records.push(record);
+            }
+            records.shrink_to_fit();
+            Ok(records)
+        }
+    }
+    deserializer.deserialize_seq(Records)
 }
 
 /// Parse only for the initial JavaScript coverage view. The archive keeps
@@ -4221,9 +4274,9 @@ fn view_without(view: &CoverageView, left_out: &BTreeSet<&str>) -> CoverageView 
 /// when it is done with one: entries run from bytes to tens of megabytes, and
 /// an equal share of them each left one worker parsing long after the rest.
 /// What fails is the first entry, in order, that fails.
-fn parse_in_parallel<T: Send>(
-    entries: &[&EvidenceArchiveEntry],
-    parse: impl Fn(&&EvidenceArchiveEntry) -> Result<Vec<T>, ReportError> + Sync,
+fn parse_in_parallel<T: Send, E: Sync>(
+    entries: &[E],
+    parse: impl Fn(&E) -> Result<Vec<T>, ReportError> + Sync,
 ) -> Result<Vec<T>, ReportError> {
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
@@ -4373,21 +4426,20 @@ fn record_hash(record: &ServerRecord) -> u64 {
     hasher.finish()
 }
 
-fn parse_scoped_server_records<'a>(
-    entries: impl Iterator<Item = &'a EvidenceArchiveEntry>,
+fn parse_scoped_server_records(
+    entries: &[crate::evidence_archive::PackedEntry],
 ) -> TolerantJsonLines<ServerRecord> {
     // A file's records are parsed on their own: a record without a scope has
     // its file's, so a file is never split. The files are many, a test's
     // attempt each, and parsed side by side, in order.
-    let entries = entries.collect::<Vec<_>>();
-    let files = parse_in_parallel(&entries, |entry| {
+    let files = parse_in_parallel(entries, |entry| {
         let mut file = TolerantJsonLines {
             records: Vec::new(),
             corrupt_records: 0,
             corrupt_files: 0,
         };
-        let mut current: Option<ExecutionScope> = None;
-        for line in entry.contents.split(|byte| *byte == b'\n') {
+        let mut current = None;
+        for line in entry.unpack().split(|byte| *byte == b'\n') {
             if line.is_empty() {
                 continue;
             }
@@ -4413,11 +4465,11 @@ fn parse_scoped_server_records<'a>(
         corrupt_records: 0,
         corrupt_files: 0,
     };
-    for file in files {
+    files.into_iter().for_each(|file| {
         parsed.records.extend(file.records);
         parsed.corrupt_records += file.corrupt_records;
         parsed.corrupt_files += file.corrupt_files;
-    }
+    });
     parsed
 }
 
@@ -4445,23 +4497,32 @@ fn fold_server_values(raw_results: &mut [RawTestResult]) -> Result<(), ReportErr
                 continue;
             }
             folded = true;
-            let (Some(id), Some(outcome)) = (record.id, record.outcome) else {
+            let (Some(id), Some(outcome)) = (&record.id, &record.outcome) else {
                 return Err(ReportError::InvalidServerRecord(format!(
                     "{kind} without its id or outcome"
                 )));
             };
             if kind == "comparison" {
-                comparisons.entry(id).or_default().insert(outcome);
+                comparisons
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(outcome.clone());
                 continue;
             }
-            let Some(&(_, right, truthy)) = SELECTIONS.iter().find(|(name, _, _)| *name == outcome)
+            let Some(&(_, right, truthy)) = SELECTIONS
+                .iter()
+                .find(|(name, _, _)| *name == outcome.as_str())
             else {
                 return Err(ReportError::InvalidServerRecord(format!(
                     "logical outcome {outcome}"
                 )));
             };
-            logicals.entry(id).or_default().insert((right, truthy));
+            logicals
+                .entry(id.clone())
+                .or_default()
+                .insert((right, truthy));
         }
+        kept.shrink_to_fit();
         raw.server = kept;
         // A test whose server recorded no value keeps its snapshots as they
         // were.
@@ -4747,6 +4808,27 @@ fn archive_request_from<D>(
     // bytes dropped: holding the decompressed archive whole beside what was
     // parsed from it was a gigabyte of a 1,100-test run's 3.6 GB.
     const BATCH: usize = 256;
+    // Journal sizes vary by orders of magnitude. An entry count alone
+    // can put gigabytes of parsed results in one batch.
+    const BATCH_BYTES: usize = 32 << 20;
+    let mut pending = 0;
+    let mut probes = crate::interned::FastSet::<std::sync::Arc<ServerProbe>>::default();
+    let mut share = |record: &mut ServerRecord| {
+        if let Some(shared) = probes.get(&record.probe) {
+            record.probe = shared.clone();
+        } else {
+            probes.insert(record.probe.clone());
+        }
+    };
+    let mut append = |parsed: Vec<RawTestResult>, into: &mut Vec<RawTestResult>| {
+        for mut raw in parsed {
+            raw.server.iter_mut().for_each(&mut share);
+            into.push(raw);
+        }
+    };
+    // A journal can precede its test in path order. Keep it compressed
+    // until the results have established which attempt owns its scope.
+    let mut scoped = Vec::new();
     let mut entries = Vec::new();
     let mut raw_results = Vec::new();
     let mut journal_results = Vec::new();
@@ -4779,13 +4861,13 @@ fn archive_request_from<D>(
             Ok(vec![parse_entry::<RawTestResult>(entry)?])
         })
         .and_then(|parsed| {
-            raw_results.extend(parsed);
+            append(parsed, &mut raw_results);
             parse_in_parallel(&journals.iter().collect::<Vec<_>>(), |entry| {
                 parse_json_lines::<RawTestResult>(std::iter::once(*entry))
             })
         });
         match parsed {
-            Ok(parsed) => journal_results.extend(parsed),
+            Ok(parsed) => append(parsed, &mut journal_results),
             Err(error) => *failure = Some(error),
         }
         results.clear();
@@ -4793,13 +4875,21 @@ fn archive_request_from<D>(
     };
     let digest = read(&mut |entry| {
         if is_mcdc_result(&entry.path) {
+            pending += entry.contents.len();
             results.push(entry);
         } else if is_mcdc_journal(&entry.path) {
+            pending += entry.contents.len();
             journals.push(entry);
+        } else if entry.path.starts_with("server/")
+            && !entry.path.starts_with("server/background/")
+            && entry.path.ends_with(".jsonl")
+        {
+            scoped.push(crate::evidence_archive::PackedEntry::new(&entry.contents));
         } else {
             entries.push(entry);
         }
-        if results.len() + journals.len() >= BATCH {
+        if results.len() + journals.len() >= BATCH || pending >= BATCH_BYTES {
+            pending = 0;
             flush(&mut results, &mut journals, &mut failure);
         }
         Ok(())
@@ -4829,12 +4919,6 @@ fn archive_request_from<D>(
         manifest.metrics = Some(parse_entry::<Vec<String>>(entry)?);
     }
 
-    let scoped = parse_scoped_server_records(entries.iter().filter(|entry| {
-        entry.path.starts_with("server/")
-            && !entry.path.starts_with("server/background/")
-            && entry.path.ends_with(".jsonl")
-    }));
-    let scoped_records = scoped.records;
     // Each server record joins the first result with its scope, once. A
     // linear search per record and a linear duplicate check per result made
     // this quadratic: supergateway's e2e servers spent most of a 20 s report
@@ -4859,43 +4943,59 @@ fn archive_request_from<D>(
             .filter(|record| record.record_type != SERVER_VALUES_RECORD)
             .count()
     };
-    let scoped_server_records = work(&scoped_records);
+    let mut scoped_server_records = 0;
+    let mut scoped_corrupt_records = 0;
+    let mut scoped_corrupt_files = 0;
     // A file's records are together and share its scope: the result they
     // join is looked up when the scope changes.
     let mut last: Option<(ExecutionScope, usize)> = None;
-    let mut seen = FastMap::<usize, FastMap<u64, Vec<usize>>>::default();
-    for record in scoped_records {
-        let Some(scope) = &record.scope else { continue };
-        let index = match &last {
-            Some((last_scope, index)) if last_scope == scope => *index,
-            _ => {
-                let Some(&index) = by_scope.get(scope) else {
-                    continue;
-                };
-                last = Some((scope.clone(), index));
-                index
-            }
-        };
-        let server = &mut raw_results[index].server;
-        let known = seen.entry(index).or_insert_with(|| {
-            let mut known = FastMap::<u64, Vec<usize>>::default();
-            for (position, existing) in server.iter().enumerate() {
+    for chunk in scoped.chunks(32) {
+        // Recreate a result's lookup from its retained records if a later
+        // batch names it again. Earlier batches need no resident index.
+        let mut seen = FastMap::<usize, FastMap<u64, Vec<usize>>>::default();
+        let batch = parse_scoped_server_records(chunk);
+        scoped_server_records += work(&batch.records);
+        scoped_corrupt_records += batch.corrupt_records;
+        scoped_corrupt_files += batch.corrupt_files;
+        for mut record in batch.records {
+            let Some(scope) = record.scope.as_deref() else {
+                continue;
+            };
+            let index = match &last {
+                Some((last_scope, index)) if last_scope == scope => *index,
+                _ => {
+                    let Some(&index) = by_scope.get(scope) else {
+                        continue;
+                    };
+                    last = Some((scope.clone(), index));
+                    index
+                }
+            };
+            let server = &mut raw_results[index].server;
+            let known = seen.entry(index).or_insert_with(|| {
+                let mut known = FastMap::<u64, Vec<usize>>::default();
+                for (position, existing) in server.iter().enumerate() {
+                    known
+                        .entry(record_hash(existing))
+                        .or_default()
+                        .push(position);
+                }
                 known
-                    .entry(record_hash(existing))
-                    .or_default()
-                    .push(position);
+            });
+            // The records of one hash are compared in full: the same hash is
+            // almost always the same record, and never taken for it.
+            let positions = known.entry(record_hash(&record)).or_default();
+            if positions.iter().any(|position| server[*position] == record) {
+                continue;
             }
-            known
-        });
-        // The records of one hash are compared in full: the same hash is
-        // almost always the same record, and never taken for it.
-        let positions = known.entry(record_hash(&record)).or_default();
-        if positions.iter().any(|position| server[*position] == record) {
-            continue;
+            positions.push(server.len());
+            share(&mut record);
+            server.push(record);
         }
-        positions.push(server.len());
-        server.push(record);
     }
+    drop(by_scope);
+    drop(scoped);
+    drop(probes);
 
     // Background evidence by the process that wrote it: `<writer>-<n>.jsonl`.
     let mut writers = BTreeMap::<&str, Vec<&EvidenceArchiveEntry>>::new();
@@ -4985,10 +5085,10 @@ fn archive_request_from<D>(
         guest_processes: count_event("guest-process"),
         scoped_server_records,
         background_server_records,
-        corrupt_records: scoped.corrupt_records
+        corrupt_records: scoped_corrupt_records
             + background_corrupt_records
             + execution.corrupt_records,
-        corrupt_files: scoped.corrupt_files + background_corrupt_files + execution.corrupt_files,
+        corrupt_files: scoped_corrupt_files + background_corrupt_files + execution.corrupt_files,
     };
     let mut frontend = parse_entry::<FrontendRunDeclaration>(held("frontend.json"))?;
     let persisted = parse_entry::<PersistedCoverageModel>(held("coverage-model.json"))?;
@@ -5106,17 +5206,22 @@ fn resolve_probe_places(
     std::thread::scope(|scope| {
         (0..threads).for_each(|_| {
             scope.spawn(|| {
+                let mut probes = ResolvedProbes::default();
                 loop {
                     let Some(chunk) = chunks.lock().expect("no worker panics holding it").next()
                     else {
                         return;
                     };
-                    chunk.iter_mut().for_each(|raw| places.resolve(raw));
+                    chunk
+                        .iter_mut()
+                        .for_each(|raw| places.resolve(raw, &mut probes));
                 }
             });
         });
     });
 }
+
+type ResolvedProbes = FastMap<std::sync::Arc<ServerProbe>, Vec<std::sync::Arc<ServerProbe>>>;
 
 // Keyed by a table's 16-hex key and a place: a hasher made for short keys,
 // as every hit, event and server record of a run is looked up here.
@@ -5128,7 +5233,7 @@ struct ProbePlaces<'a> {
 
 impl<'a> ProbePlaces<'a> {
     /// Every place `raw` names, named by its id.
-    fn resolve(&self, raw: &mut RawTestResult) {
+    fn resolve(&self, raw: &mut RawTestResult, probes: &mut ResolvedProbes) {
         let places = self;
         for snapshot in raw.runtime.iter_mut().chain(raw.browser.iter_mut()) {
             // A dropped probe's hit comes right after its leader's, where
@@ -5174,24 +5279,32 @@ impl<'a> ProbePlaces<'a> {
         }
         let records = std::mem::take(&mut raw.server);
         raw.server.reserve(records.len());
-        for mut record in records {
-            let mut copies = Vec::new();
-            if let Some(id) = record.id.as_mut() {
-                match record.record_type.as_str() {
-                    "hit" => {
-                        let followers = places.resolve_point(id);
-                        copies.extend(followers.iter().map(|follower| ServerRecord {
-                            id: Some((*follower).to_owned()),
-                            ..record.clone()
-                        }));
+        for record in records {
+            let probes = probes.entry(record.probe.clone()).or_insert_with(|| {
+                let mut probe = (*record.probe).clone();
+                let mut followers = &[][..];
+                if let Some(id) = probe.id.as_mut() {
+                    match probe.record_type.as_str() {
+                        "hit" => followers = places.resolve_point(id),
+                        "decision" => places.decision(id),
+                        _ => {}
                     }
-                    "decision" => places.decision(id),
-                    _ => {}
                 }
-            }
-            raw.server.push(record);
-            raw.server.extend(copies);
+                std::iter::once(std::sync::Arc::new(probe))
+                    .chain(followers.iter().map(|id| {
+                        std::sync::Arc::new(ServerProbe {
+                            id: Some((*id).to_owned()),
+                            ..(*record.probe).clone()
+                        })
+                    }))
+                    .collect()
+            });
+            raw.server.extend(probes.iter().map(|probe| ServerRecord {
+                probe: probe.clone(),
+                ..record.clone()
+            }));
         }
+        raw.server.shrink_to_fit();
     }
 
     /// A point's id in place of the name `~p<key>.<place>` labels it by,
@@ -5933,14 +6046,17 @@ mod tests {
             },
         )]);
         let record = |kind: &str, id: Option<&str>, outcome: Option<&str>| ServerRecord {
-            record_type: kind.into(),
-            vector: None,
-            id: id.map(str::to_owned),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: kind.into(),
+                vector: None,
+                id: id.map(str::to_owned),
+                outcome: outcome.map(str::to_owned),
+            }
+            .into(),
             timestamp_ms: Some(1),
             phase_id: None,
             scope: None,
             request: None,
-            outcome: outcome.map(str::to_owned),
         };
         let mut result = raw("a", 0, "passed", &[]);
         result.server = vec![
@@ -6039,14 +6155,17 @@ mod tests {
         ];
         result.browser = result.runtime.clone();
         let record = |record_type: &str, id: &str| ServerRecord {
-            record_type: record_type.into(),
-            vector: None,
-            id: Some(id.into()),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: record_type.into(),
+                vector: None,
+                id: Some(id.into()),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: Some(1),
             phase_id: None,
             scope: None,
             request: None,
-            outcome: None,
         };
         result.server = vec![
             record("hit", "~pk.0"),
@@ -6145,14 +6264,17 @@ mod tests {
             },
         ];
         result.server = vec![ServerRecord {
-            record_type: "hit".into(),
-            vector: None,
-            id: None,
+            probe: crate::coverage_report::ServerProbe {
+                record_type: "hit".into(),
+                vector: None,
+                id: None,
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: Some(1),
             phase_id: None,
             scope: None,
             request: None,
-            outcome: None,
         }];
         let mut results = vec![result];
         resolve_probe_places(&mut results, &tables);
@@ -6201,14 +6323,17 @@ mod tests {
         };
         result.runtime[0].events = vec![event("~pk.3", 1), event("~pk.0", 2)];
         result.server = vec![ServerRecord {
-            record_type: "hit".into(),
-            vector: None,
-            id: Some("~pk.0".into()),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: "hit".into(),
+                vector: None,
+                id: Some("~pk.0".into()),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: Some(3),
             phase_id: Some("p".into()),
             scope: None,
             request: Some(4),
-            outcome: None,
         }];
         let mut results = vec![result];
         resolve_probe_places(&mut results, &tables);
@@ -6295,14 +6420,17 @@ mod tests {
             error: None,
         };
         let at = |timestamp: i64| ServerRecord {
-            record_type: "hit".into(),
-            vector: None,
-            id: Some(format!("hit-{timestamp}")),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: "hit".into(),
+                vector: None,
+                id: Some(format!("hit-{timestamp}")),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: Some(timestamp),
             phase_id: None,
             scope: None,
             request: Some(timestamp as u64),
-            outcome: None,
         };
         // Module loading in a test process: no request, never credited.
         let mut loading = at(170);
@@ -6396,14 +6524,17 @@ mod tests {
             result
         };
         let record = |kind: &str, id: &str, at: i64, request: Option<u64>| ServerRecord {
-            record_type: kind.into(),
-            vector: None,
-            id: Some(id.into()),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: kind.into(),
+                vector: None,
+                id: Some(id.into()),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: Some(at),
             phase_id: None,
             scope: None,
             request,
-            outcome: None,
         };
         // Two workers' tests overlap from 150 to 200; each has its own server.
         // A third test, from 400 to 500, sends only what names no test.
@@ -6733,14 +6864,17 @@ mod tests {
             outcome: true,
         };
         let record = |id: Option<&str>, vector: Option<McdcVector>| ServerRecord {
-            record_type: "decision".into(),
-            vector,
-            id: id.map(str::to_owned),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: "decision".into(),
+                vector,
+                id: id.map(str::to_owned),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: None,
             phase_id: None,
             scope: None,
             request: None,
-            outcome: None,
         };
         let read = |record: ServerRecord| {
             let mut attempt = raw("test", 0, "passed", &[]);
@@ -6763,7 +6897,13 @@ mod tests {
         );
         assert_eq!(
             read(ServerRecord {
-                record_type: "hit".into(),
+                probe: crate::coverage_report::ServerProbe {
+                    record_type: "hit".into(),
+                    vector: None,
+                    id: None,
+                    outcome: None,
+                }
+                .into(),
                 ..record(None, None)
             }),
             "missing hit id"
@@ -7226,14 +7366,17 @@ mod tests {
             |result: &mut RawTestResult| result.browser = raw("x", 0, "skipped", &[]).runtime,
             |result: &mut RawTestResult| {
                 result.server.push(ServerRecord {
-                    record_type: "hit".into(),
-                    vector: None,
-                    id: Some("a".into()),
+                    probe: crate::coverage_report::ServerProbe {
+                        record_type: "hit".into(),
+                        vector: None,
+                        id: Some("a".into()),
+                        outcome: None,
+                    }
+                    .into(),
                     timestamp_ms: None,
                     phase_id: None,
                     scope: None,
                     request: None,
-                    outcome: None,
                 })
             },
         ] {
@@ -8461,14 +8604,17 @@ mod tests {
         let manifest = manifest_of(Vec::new(), Vec::new());
         let mut test = raw("test", 0, "passed", &[]);
         test.server = vec![ServerRecord {
-            record_type: "trace".into(),
-            vector: None,
-            id: Some("work".into()),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: "trace".into(),
+                vector: None,
+                id: Some("work".into()),
+                outcome: None,
+            }
+            .into(),
             timestamp_ms: None,
             phase_id: None,
             scope: None,
             request: None,
-            outcome: None,
         }];
         assert!(matches!(
             create_coverage_view(&manifest, &[test], "time"),
@@ -8530,6 +8676,56 @@ mod tests {
         assert_eq!(results[1].phases[0].id, "p~3");
     }
 
+    /// A large invalid journal is read and refused before the next
+    /// result, even though a batch normally parses results first.
+    #[test]
+    fn one_large_journal_ends_a_batch_on_its_own() {
+        let request = ArchiveReportRequest {
+            archive_path: PathBuf::new(),
+            run_id: "run".into(),
+            generated_at: "time".into(),
+            integrity: None,
+            test_exit_code: ExitCodeInput::Missing,
+            test_filter: None,
+        };
+        let entries = [
+            EvidenceArchiveEntry {
+                path: "a.mcdc.jsonl".into(),
+                contents: vec![0; 32 << 20],
+            },
+            EvidenceArchiveEntry {
+                path: "b/mcdc.json".into(),
+                contents: b"{".to_vec(),
+            },
+        ];
+        let error = analyze_coverage_entries(&request, &entries, None).err();
+        assert!(matches!(error,Some(ReportError::InvalidJson{path,..}) if path == "a.mcdc.jsonl"));
+    }
+
+    #[test]
+    fn server_records_share_equal_scopes_but_keep_changes_and_omissions() {
+        let mut result = serde_json::to_value(raw("t", 0, "passed", &[])).unwrap();
+        let scoped = |attempt: &str| {
+            serde_json::json!({"type":"hit","id":"s","scope":{
+                "version":1,"runId":"run","workerId":"w","testId":"t","testKey":"t","retry":0,"attemptId":attempt
+            }})
+        };
+        let records =
+            serde_json::json!([scoped("a"), scoped("a"), scoped("b"), {"type":"hit","id":"s"}]);
+        result["server"] = records.clone();
+        let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
+        let scope = |i: usize| read.server[i].scope.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(scope(0), scope(1)));
+        assert_ne!(scope(1), scope(2));
+        assert_eq!(serde_json::to_value(read.server).unwrap(), records);
+        result["server"] = serde_json::json!([scoped("a"),{"id":"missing-kind"}]);
+        let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
+        assert!(error.to_string().contains("missing field `type`"));
+        result["server"] = serde_json::json!({});
+        let error = serde_json::from_value::<RawTestResult>(result).unwrap_err();
+        assert!(error.to_string().contains("an array of server records"));
+    }
+
     /// A result that does not parse fails the archive, and the batches read
     /// after it are not parsed at all.
     #[test]
@@ -8575,14 +8771,17 @@ mod tests {
     #[test]
     fn a_process_s_note_that_it_records_values_goes_with_its_work() {
         let record = |kind: &str, id: Option<&str>, at: Option<i64>| ServerRecord {
-            record_type: kind.into(),
-            vector: None,
-            id: id.map(str::to_owned),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: kind.into(),
+                vector: None,
+                id: id.map(str::to_owned),
+                outcome: (kind == "comparison").then(|| "lt".into()),
+            }
+            .into(),
             timestamp_ms: at,
             phase_id: None,
             scope: None,
             request: at.map(|at| at as u64),
-            outcome: (kind == "comparison").then(|| "lt".into()),
         };
         let mut first = raw("first", 0, "passed", &[]);
         first.phases = vec![CoveragePhase {
@@ -8637,14 +8836,17 @@ mod tests {
     #[test]
     fn a_test_s_value_records_become_a_snapshot_of_its_values() {
         let record = |kind: &str, id: Option<&str>, outcome: Option<&str>| ServerRecord {
-            record_type: kind.into(),
-            vector: None,
-            id: id.map(str::to_owned),
+            probe: crate::coverage_report::ServerProbe {
+                record_type: kind.into(),
+                vector: None,
+                id: id.map(str::to_owned),
+                outcome: outcome.map(str::to_owned),
+            }
+            .into(),
             timestamp_ms: Some(1),
             phase_id: None,
             scope: None,
             request: None,
-            outcome: outcome.map(str::to_owned),
         };
         let mut valued = raw("valued", 0, "passed", &[]);
         valued.server = vec![
@@ -8818,6 +9020,130 @@ mod tests {
                 "server-process".into()
             )
         );
+    }
+
+    /// Filtering can remove a result before the selected test, but its
+    /// setup stays. A journal split across batches still joins that setup
+    /// once, and a request keeps its time and request number.
+    #[test]
+    fn a_plan_keeps_setup_and_requests_when_journals_span_batches() {
+        let mut entries = vec![
+            EvidenceArchiveEntry {
+                path: "manifest.json".into(),
+                contents: serde_json::to_vec(&manifest_of(Vec::new(), Vec::new())).unwrap(),
+            },
+            EvidenceArchiveEntry {
+                path: "server/writer.txt".into(),
+                contents: b"no records".to_vec(),
+            },
+        ];
+        for name in ["another", "load", "picked"] {
+            let mut result = raw(name, 0, "passed", &[]);
+            if name == "load" {
+                result.role = "setup".into();
+            }
+            result.scope = Some(ExecutionScope {
+                version: 1,
+                run_id: "run".into(),
+                worker_id: "worker".into(),
+                test_id: name.into(),
+                test_key: name.into(),
+                retry: 0,
+                attempt_id: name.into(),
+            });
+            entries.push(EvidenceArchiveEntry {
+                path: format!("{name}/mcdc.json"),
+                contents: serde_json::to_vec(&result).unwrap(),
+            });
+            let work = serde_json::json!({"type":"hit","id":name,"timestampMs":7,"request":3,"scope":result.scope});
+            for file in 0..33 {
+                entries.push(EvidenceArchiveEntry {
+                    path: format!("server/{name}-{file}.jsonl"),
+                    contents: format!("{work}\n").into_bytes(),
+                });
+            }
+        }
+        let path = archive(entries);
+        let mut request = ArchiveReportRequest {
+            archive_path: path.clone(),
+            run_id: "run".into(),
+            generated_at: "time".into(),
+            integrity: None,
+            test_exit_code: ExitCodeInput::Missing,
+            test_filter: None,
+        };
+        let (all, ..) = archive_tests_and_mutants(&request).unwrap();
+        let setup = all.iter().find(|raw| raw.role == "setup").unwrap();
+        assert_eq!(setup.server.len(), 1);
+        request.test_filter = Some(TestFilter {
+            titles: vec!["picked".into()],
+            ..Default::default()
+        });
+        let (picked, ..) = archive_tests_and_mutants(&request).unwrap();
+        assert_eq!(picked.len(), 2);
+        assert_eq!(&picked[0], setup);
+        assert_eq!(picked[1].server.len(), 1);
+        let record = &picked[1].server[0];
+        assert_eq!(record.id.as_deref(), Some("picked"));
+        assert_eq!((record.request, record.timestamp_ms), (Some(3), Some(7)));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn planning_rejects_bad_values_in_inline_and_journal_server_work() {
+        let scope = ExecutionScope {
+            version: 1,
+            run_id: "run".into(),
+            worker_id: "w".into(),
+            test_id: "t".into(),
+            test_key: "t".into(),
+            retry: 0,
+            attempt_id: "a".into(),
+        };
+        let invalid =
+            serde_json::json!({"type":"logical","id":"bad","outcome":"unknown","scope":scope});
+        for source in ["worker/mcdc.json", "test.mcdc.jsonl", "server/test.jsonl"] {
+            let mut result = raw("t", 0, "passed", &[]);
+            result.scope = Some(scope.clone());
+            let mut entries = vec![EvidenceArchiveEntry {
+                path: "manifest.json".into(),
+                contents: serde_json::to_vec(
+                    &serde_json::json!({"points":[],"decisions":[],"branches":[],"limitations":[]}),
+                )
+                .unwrap(),
+            }];
+            let path = if source.starts_with("server/") {
+                entries.push(EvidenceArchiveEntry {
+                    path: source.into(),
+                    contents: serde_json::to_vec(&invalid).unwrap(),
+                });
+                "worker/mcdc.json"
+            } else {
+                result
+                    .server
+                    .push(serde_json::from_value(invalid.clone()).unwrap());
+                source
+            };
+            entries.push(EvidenceArchiveEntry {
+                path: path.into(),
+                contents: format!("{}\n", serde_json::to_string(&result).unwrap()).into_bytes(),
+            });
+            let archive_path = archive(entries);
+            let request = ArchiveReportRequest {
+                archive_path: archive_path.clone(),
+                run_id: "run".into(),
+                generated_at: "time".into(),
+                integrity: None,
+                test_exit_code: ExitCodeInput::Missing,
+                test_filter: None,
+            };
+            let error = archive_tests_and_mutants(&request).err();
+            fs::remove_dir_all(archive_path.parent().unwrap()).unwrap();
+            assert!(
+                matches!(&error,Some(ReportError::InvalidServerRecord(message)) if message.contains("unknown")),
+                "{source}: {error:?}"
+            );
+        }
     }
 
     /// A server's value record without its outcome, or a `mutants.json`
