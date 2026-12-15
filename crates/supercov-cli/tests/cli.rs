@@ -19083,6 +19083,76 @@ pub fn between(n: u32) -> bool {
     assert!(!line.contains("line 5)"), "{line}");
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_doctest_batches_only_assign_examples_that_run() {
+    let project = Project::empty("shared-doctest-batches");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    );
+    let mut source = String::new();
+    for n in 0..20 {
+        let mode = ["", "ignore", "no_run", "should_panic", "compile_fail"][n % 5];
+        let tail = match mode {
+            "should_panic" => "panic!(\"expected\");",
+            "compile_fail" => "w::missing();",
+            _ => "",
+        };
+        source += &format!(
+            "/// ```{mode}\n/// w::f{n}(); {tail}\n/// ```\npub fn f{n}() -> u32 {{\n    {n}\n}}\n\n"
+        );
+    }
+    project.write("src/lib.rs", &source);
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let args = ["--", "cargo", "test", "--doc", "-q"];
+    let ran = project.supercov_with(&args, &[("RUST_TEST_THREADS", "2")]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 20 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+    for n in 0..20 {
+        let query = format!("src/lib.rs:{}", 7 * n + 5);
+        let line = project
+            .supercov(&["runs", "latest", "line", &query])
+            .succeeds();
+        let own = format!("src/lib.rs - f{n} (line {})", 7 * n + 1);
+        if matches!(n % 5, 0 | 3) {
+            assert!(
+                line.contains(&own) && line.contains("(1 covering test)"),
+                "{line}"
+            );
+        } else {
+            assert!(!line.contains("src/lib.rs - f"), "{line}");
+        }
+    }
+
+    let wrapper = "env:SUPERCOV_DOCTEST_WRAPPER_ROOT/";
+    for (process, op, site) in [
+        (wrapper, "open_with", "launcher-open"),
+        (wrapper, "write_all", "launcher-write"),
+        (wrapper, "read", "batch-name.read"),
+        (wrapper, "read_dir", "list-invocations"),
+        (wrapper, "read_dir entry", "list-invocations"),
+        ("", "read_dir", "list-packages"),
+        ("", "read_dir entry", "list-packages"),
+    ] {
+        let site = format!("rust-owned-doctests.{site}");
+        let fault = format!("{process}fs.{op}#{site}");
+        let ran = project.supercov_with(
+            &args,
+            &[("RUST_TEST_THREADS", "2"), ("SUPERCOV_TEST_FAULT", &fault)],
+        );
+        let said = format!("{}{}", ran.stdout(), ran.stderr());
+        assert_ne!(ran.code(), 0, "{fault}: {said}");
+        assert!(fired_at(&said, &site), "{fault}: {said}");
+    }
+}
+
 #[test]
 fn doctests_of_one_large_file_keep_each_tests_own_lines() {
     let project = Project::empty("large-doctest-file");
@@ -19358,8 +19428,8 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
             .contains("test fault at fs (rust-owned-doctests.doctest-runtool-inner.write-record-2"),
         "{output}"
     );
-    // A merged harness whose children's records went missing reports its
-    // cases without evidence.
+    // Losing the records must not turn a successful example into one
+    // that passed without ever running its instrumented code.
     let order = r#"["src/lib.rs - a (line 1)"]"#;
     let (ran, record) = runtool(
         "children-gone",
@@ -19367,16 +19437,28 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
         "bin/harness",
         &[
             ("merged-order.json", order),
-            ("merged.sh", "rm -rf \"$SUPERCOV_DOCTEST_CHILD_DIR\"\n"),
+            ("merged.sh", "rmdir \"$SUPERCOV_DOCTEST_CHILD_DIR\"\n"),
             ("merged.out", "test src/lib.rs - a (line 1) ... ok\n"),
         ],
         "",
     );
-    ran.succeeds();
-    assert_eq!(
-        record,
-        serde_json::json!({"kind": "merged", "cases": [{"name": "src/lib.rs - a (line 1)", "status": "passed", "evidence": null}]})
-    );
+    ran.exits(101);
+    assert!(record.is_null());
+    // A quiet harness needs the wrapper's selection and source directory
+    // to tell ignored examples from compiled examples.
+    for (name, extra) in [
+        ("no-selection", None),
+        ("bad-selection", Some("not json")),
+        ("no-manifest", Some(order)),
+    ] {
+        let mut files = vec![("merged-order.json", order), ("merged.out", "")];
+        if let Some(selected) = extra {
+            files.push(("merged-selected.json", selected));
+        }
+        let (ran, record) = runtool(name, "merged", "bin/harness", &files, "");
+        ran.exits(101);
+        assert!(record.is_null());
+    }
     // A child ran for a case the harness never reported.
     let (ran, _) = runtool(
         "stray-child",
@@ -25845,6 +25927,21 @@ fn a_doctest_stand_ins_rustdoc_or_a_package_record_that_fails_is_named() {
             format!("{stand_in}fs.read#rust-owned-doctests.read-invocations@1"),
             "rust-owned-doctests.read-invocations",
         ),
+        (
+            "2024",
+            format!("{stand_in}fs.create_dir_all#rust-owned-doctests.create-listing"),
+            "rust-owned-doctests.create-listing",
+        ),
+        (
+            "2024",
+            format!("{stand_in}fs.read_dir#rust-owned-doctests.list-harnesses"),
+            "rust-owned-doctests.list-harnesses",
+        ),
+        (
+            "2024",
+            format!("{stand_in}fs.read_dir entry#rust-owned-doctests.list-harnesses"),
+            "rust-owned-doctests.list-harnesses",
+        ),
         // The stand-in's own path, and the merged harness runner's: each
         // resolves itself first.
         (
@@ -25856,6 +25953,16 @@ fn a_doctest_stand_ins_rustdoc_or_a_package_record_that_fails_is_named() {
             "2024",
             "__doctest-runner/fs.canonicalize@1".to_owned(),
             "canonicalize",
+        ),
+        (
+            "2024",
+            "__doctest-runner/fs.read_dir#rust-owned-doctests.list-children".to_owned(),
+            "rust-owned-doctests.list-children",
+        ),
+        (
+            "2024",
+            "__doctest-runner/fs.read_dir entry#rust-owned-doctests.list-children".to_owned(),
+            "rust-owned-doctests.list-children",
         ),
         // The merged harness's order, and a child's record, read back.
         (

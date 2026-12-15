@@ -924,14 +924,13 @@ class CoveragePhaseController {
         };
     }
     /**
-     * The calls the test waits on now run past `limitAt` to their own
-     * timeouts (`watchStall`), and the test's own outcome decides. Where
-     * they have all ended before the limit, it holds again (`restore`).
+     * When every wait finishes before both the last wait's deadline and
+     * the mutant limit, the attempt no longer needs time to report a timeout.
      */
-    extendPast(limitAt, restore) {
+    extendPast(restoreBefore, restore) {
         const waits = [...this.waits];
         Promise.allSettled(waits.map((wait) => wait.pending)).then(() => {
-            if (Date.now() < limitAt)
+            if (Date.now() < restoreBefore)
                 restore();
         });
     }
@@ -2172,7 +2171,7 @@ const instrumentedFixtures = {
             // state in it: the next test gets a new worker.
             let restartWorker = false;
             // A mutant attempt that stalls ends there, a timeout.
-            const stall = watchStall(testInfo, strong, (limitAt, testTimeoutAt) => controller.stall(limitAt, testTimeoutAt), (limitAt) => controller.pageWork(limitAt), (limitAt, restore) => controller.extendPast(limitAt, restore));
+            const stall = watchStall(testInfo, strong, (limitAt, testTimeoutAt) => controller.stall(limitAt, testTimeoutAt), (limitAt) => controller.pageWork(limitAt), (restoreBefore, restore) => controller.extendPast(restoreBefore, restore));
             try {
                 await use();
             }

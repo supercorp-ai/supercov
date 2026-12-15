@@ -131,6 +131,35 @@ fn name_fault_sites(crate_root: &Path) {
     fs::write(out.join("fault_sites.rs"), table).expect("failed to write fault_sites.rs");
 }
 
+// Use the same target and linker as the CLI, including the release
+// linker for the oldest supported glibc. The launcher uses only std.
+fn build_doctest_launcher(source: &Path) {
+    if std::env::var_os("CARGO_CFG_UNIX").is_none() {
+        return;
+    }
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("doctest-launcher");
+    let mut command = std::process::Command::new(std::env::var_os("RUSTC").unwrap());
+    if let Some(linker) = std::env::var_os("RUSTC_LINKER") {
+        let mut flag = std::ffi::OsString::from("linker=");
+        flag.push(linker);
+        command.arg("-C").arg(flag);
+    }
+    let status = command
+        .args([
+            "--edition=2021",
+            "-Copt-level=s",
+            "-Cstrip=symbols",
+            "--target",
+        ])
+        .arg(std::env::var_os("TARGET").unwrap())
+        .arg(source)
+        .arg("-o")
+        .arg(output)
+        .status()
+        .expect("compile doctest launcher");
+    assert!(status.success(), "could not build the doctest launcher");
+}
+
 fn main() {
     // Everything digested lives inside the crate: the runtime shims are
     // synchronised copies under runtime-assets/, so the tarball cargo packages
@@ -145,7 +174,9 @@ fn main() {
     let jvm_runtime_root = crate_root.join("runtime-assets/jvm");
     compile_kotlin_grammar(&crate_root);
     name_fault_sites(&crate_root);
-    let mut files = Vec::new();
+    let launcher = crate_root.join("runtime-assets/rust-doctest-launcher.rs");
+    build_doctest_launcher(&launcher);
+    let mut files = vec![launcher];
     collect_files(&crate_root.join("src"), &mut files);
     collect_files(&runtime_root, &mut files);
     collect_files(&python_runtime_root, &mut files);
