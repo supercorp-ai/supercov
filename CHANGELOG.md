@@ -1,5 +1,49 @@
 # Changelog
 
+## 5.2.1
+
+**Changed**
+
+- Node.js coverage runs faster on tests with many assertions. On js-yaml,
+  a warm run took 6.50 seconds, down from 15.24 seconds in 5.2.0. The run
+  now captures 3,858,514 observations that the previous version missed.
+- Large Node.js tests use less memory and reopen faster. Supercov stores
+  repeated probe descriptions once per block. Each observation keeps its
+  time, order and assertion, even when a callback resumes an earlier assertion.
+- On Node 22, test workers can share TypeScript translations for ES modules.
+  Each worker checks the source before using a translation and runs tests
+  in its own process. On mock-xmlhttprequest, warm coverage runs took 23%
+  less time than in 5.2.0.
+- Node.js workers load HTTP support on demand. The built-in test runner
+  stores local observations once in the test result. Late events and events
+  from other processes keep their original test attribution.
+- JavaScript and Rust runs use less memory to build the coverage index.
+  Looking up a decision by file and line reads the decision details once.
+  An exact decision ID still takes precedence.
+- Rust documentation tests distribute examples more evenly across workers.
+  Warm coverage runs took 13% less time on both Bytes and Serde JSON
+  than in 5.2.0. Each example keeps its own coverage record.
+- Repeated `cargo test --doc` runs reuse the instrumented workspace when
+  its inputs match. Cargo still builds and runs the examples each time.
+
+**Fixed**
+
+- A Node.js test could pass with no recorded coverage when its events
+  exceeded JavaScript's string limit. Supercov now writes the events in
+  batches and reports journal write failures.
+- Playwright mutation runs give a failed assertion time to report its
+  result when its timeout falls just before the mutant's time limit.
+  This prevents a killed mutant from being reported as a timeout.
+- Rust coverage stops if Supercov cannot read the list of examples or
+  child process records in a merged documentation test harness.
+  Previously a run could succeed with missing evidence.
+- Rust coverage works when a reused build switches from unit tests to
+  integration tests that reach code behind `#[cfg(not(test))]`. Previously
+  the second run could fail with an unknown obligation.
+- On Windows, launching a test in a Unix guest keeps the guest's absolute
+  paths and file URLs. A host drive letter could prevent Node.js from
+  loading the coverage runtime inside the guest.
+
 ## 5.2.0
 
 **Changed**
