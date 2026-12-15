@@ -282,11 +282,13 @@ pub(crate) fn run_doctests(
 
     let mut packages = Vec::new();
     let mut errors = Vec::new();
+    // Losing an entry here can hide a whole package or a launch failure.
+    // fault-site: rust-owned-doctests.list-packages
     let mut entries = fs::read_dir(root.join("packages"))
         .map_err(io_error)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect::<Vec<_>>();
+        .map(|entry| entry.map(|file| file.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io_error)?;
     entries.sort();
     for path in entries {
         match path.extension().and_then(|extension| extension.to_str()) {
@@ -689,10 +691,8 @@ fn package_batches(
     let mut digits = Vec::new();
     for last in 0..10 {
         let short = format!("{last})");
-        if names
-            .iter()
-            .any(|name| name.ends_with(&format!(" {short}")))
-        {
+        let single = format!(" {short}");
+        if names.iter().any(|name| name.ends_with(&single)) {
             digits.push(short);
         } else {
             digits.extend((0..10).map(|tens| format!("{tens}{short}")));
@@ -780,13 +780,28 @@ fn run_batched(command: &mut Command, path: &Path) -> Result<Output, RustTestRun
     Ok(output)
 }
 
-fn batch_name() -> Result<String, RustTestRunnerError> {
-    let path = std::env::var_os(BATCH_OUTPUT_ENV).unwrap_or_default();
+fn batch_name(path: &Path) -> Result<String, RustTestRunnerError> {
     // fault-site: rust-owned-doctests.batch-name.read
     let bytes = fs::read(path).map_err(io_error)?;
     started_doctest(&String::from_utf8_lossy(&bytes)).ok_or_else(|| {
         RustTestRunnerError::Context("the serial harness did not name the active doctest".into())
     })
+}
+
+/// A package with several batches launches one process per runnable
+/// example. Write the small standalone runtool once for all its workers.
+#[cfg(unix)]
+fn batch_launcher(package: &Path) -> Result<PathBuf, RustTestRunnerError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = package.join("doctest-launcher");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o700);
+    // fault-site: rust-owned-doctests.launcher-open
+    let mut file = fs::open_with(&options, &path).map_err(io_error)?;
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/doctest-launcher"));
+    // fault-site: rust-owned-doctests.launcher-write
+    fs::write_all(&mut file, bytes).map_err(io_error)?;
+    Ok(path)
 }
 
 /// The lines libtest prints for each test, as `(name, status)`.
@@ -1007,31 +1022,33 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
     let package_dir = root.join("packages").join(format!("{sequence:08}"));
     fs::create_dir_all(package_dir.join("invocations")).map_err(io_error)?;
 
-    let command_for = |harness_arguments: &[String], mode: &str, environment: &[(&str, &str)]| {
-        let mut command = Command::new(&real);
-        command
-            .args(&parsed.crate_arguments)
-            .env_remove(WRAPPER_ROOT_ENV)
-            .env_remove(REAL_RUSTDOC_ENV)
-            .env_remove(RECORDER_ENV);
-        if let Some(dir) = std::env::var_os(RECORDER_ENV).filter(|dir| !dir.is_empty()) {
-            command.args(crate::rust_runtime::collector_flags(Path::new(&dir)));
-        }
-        for argument in harness_arguments {
-            command.args(["--test-args", argument]);
-        }
-        command
-            .args(["--test-runtool", &program.to_string_lossy()])
-            .args(["--test-runtool-arg", RUNTOOL_MODE_ARGUMENT])
-            .args(["--test-runtool-arg", &package_dir.to_string_lossy()])
-            .args(["--test-runtool-arg", mode]);
-        for (key, value) in environment {
-            command.env(key, value);
-        }
-        command
-    };
+    let command_for =
+        |tool: &Path, harness_arguments: &[String], mode: &str, environment: &[(&str, &str)]| {
+            let mut command = Command::new(&real);
+            command
+                .args(&parsed.crate_arguments)
+                .env_remove(WRAPPER_ROOT_ENV)
+                .env_remove(REAL_RUSTDOC_ENV)
+                .env_remove(RECORDER_ENV);
+            if let Some(dir) = std::env::var_os(RECORDER_ENV).filter(|dir| !dir.is_empty()) {
+                command.args(crate::rust_runtime::collector_flags(Path::new(&dir)));
+            }
+            for argument in harness_arguments {
+                command.args(["--test-args", argument]);
+            }
+            command
+                .arg("--test-runtool")
+                .arg(tool)
+                .args(["--test-runtool-arg", RUNTOOL_MODE_ARGUMENT])
+                .args(["--test-runtool-arg", &package_dir.to_string_lossy()])
+                .args(["--test-runtool-arg", mode]);
+            for (key, value) in environment {
+                command.env(key, value);
+            }
+            command
+        };
     let rustdoc = |harness_arguments: &[String], mode: &str, environment: &[(&str, &str)]| {
-        command_for(harness_arguments, mode, environment)
+        command_for(&program, harness_arguments, mode, environment)
             // fault-site: rust-owned-doctests.rustdoc-wrapper-inner.launch-output
             .launch_output()
             .map_err(|error| RustTestRunnerError::Launch(error.to_string()))
@@ -1173,6 +1190,13 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
     let shared = (batching && selected_standalone.len() == all_names.len())
         .then(|| package_batches(&all_names, &harness.passthrough, parallelism))
         .flatten();
+    #[cfg(unix)]
+    let launcher = match &shared {
+        Some(_) => batch_launcher(&package_dir)?,
+        None => program.clone(),
+    };
+    #[cfg(not(unix))]
+    let launcher = program.clone();
     let (mut plans, singles) = if let Some(plans) = shared {
         (plans, Vec::new())
     } else {
@@ -1228,7 +1252,10 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
                         rustdoc(arguments, "named", &[(NAME_ENV, name)])
                     } else {
                         let path = package_dir.join(format!("batch-{index:08}.stdout"));
-                        run_batched(&mut command_for(arguments, "batched", &[]), &path)
+                        run_batched(
+                            &mut command_for(&launcher, arguments, "batched", &[]),
+                            &path,
+                        )
                     };
                     match ran {
                         Ok(output) => outputs
@@ -1365,11 +1392,19 @@ fn fail_package(package_dir: &Path, reason: String) -> Result<i32, RustTestRunne
 fn read_invocations(package_dir: &Path) -> Result<Vec<(usize, Invocation)>, RustTestRunnerError> {
     let directory = package_dir.join("invocations");
     let mut records = Vec::new();
-    let Ok(entries) = fs::read_dir(&directory) else {
-        return Ok(records);
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
+    // The wrapper creates this directory before any pass. A missing or
+    // unreadable record must never look like an example that did not run.
+    // fault-site: rust-owned-doctests.list-invocations
+    let entries = fs::read_dir(&directory).map_err(io_error)?;
+    for entry in entries {
+        let path = entry.map_err(io_error)?.path();
+        #[cfg(unix)]
+        if path.extension().is_some_and(|ext| ext == "batch") {
+            let name = batch_name(&path.join("start"))?;
+            let evidence = path.join("evidence");
+            records.push((records.len(), Invocation::Standalone { name, evidence }));
+            continue;
+        }
         if path
             .extension()
             .is_some_and(|extension| extension == "json")
@@ -1550,7 +1585,8 @@ fn doctest_runtool_inner(arguments: &[String]) -> Result<i32, RustTestRunnerErro
                 // A batch never includes a merged harness. Rustdoc captures
                 // the binary's output and status itself. In particular its
                 // text is the test's own, even if it says "running 0 tests".
-                let name = batch_name()?;
+                let output = std::env::var_os(BATCH_OUTPUT_ENV).unwrap_or_default();
+                let name = batch_name(Path::new(&output))?;
                 // fault-site: rust-owned-doctests.doctest-runtool-inner.write-batch-record
                 write_record(&record_path, &Invocation::Standalone { name, evidence })?;
                 #[cfg(unix)]
@@ -1710,6 +1746,46 @@ pub fn rustdoc_wrapper_root(arguments: &[String]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A missing binary exits unsuccessfully, just like the panic the
+    /// example expected. Rustdoc cannot distinguish those two outcomes.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_batch_binary_fails_even_when_a_panic_was_expected() {
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("00000000");
+        fs::create_dir_all(package.join("invocations")).unwrap();
+        let launcher = batch_launcher(&package).unwrap();
+        for (index, line, expected) in [
+            (
+                0,
+                "test f (line 1) ... ok\n",
+                "did not name the active doctest",
+            ),
+            (
+                1,
+                "test f (line 2) - should panic ... ",
+                "could not launch doctest",
+            ),
+        ] {
+            let path = package.join(format!("batch-{index:08}.stdout"));
+            fs::write(&path, line).unwrap();
+            let output = Command::new(&launcher)
+                .arg(RUNTOOL_MODE_ARGUMENT)
+                .arg(&package)
+                .arg("batched")
+                .arg(package.join("missing"))
+                .env(BATCH_OUTPUT_ENV, &path)
+                .env(crate::rust_runtime::PROBE_TOKEN_ENV, "abc")
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let error = package.with_extension("error");
+            let reason = fs::read_to_string(&error).unwrap();
+            assert!(reason.contains(expected), "{reason}");
+            fs::remove_file(error).unwrap();
+        }
+    }
 
     #[test]
     fn splits_only_when_the_skips_select_every_name_once() {
@@ -2001,7 +2077,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        assert!(read_invocations(&package).unwrap().is_empty());
+        assert!(read_invocations(&package).is_err());
         assert!(read_listed_names(&package).unwrap().is_empty());
         fs::create_dir_all(package.join("invocations")).unwrap();
         fs::create_dir_all(package.join("listed")).unwrap();

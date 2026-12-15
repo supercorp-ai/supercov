@@ -19050,6 +19050,76 @@ pub fn between(n: u32) -> bool {
     assert!(!line.contains("line 5)"), "{line}");
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_doctest_batches_only_assign_examples_that_run() {
+    let project = Project::empty("shared-doctest-batches");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    );
+    let mut source = String::new();
+    for n in 0..20 {
+        let mode = ["", "ignore", "no_run", "should_panic", "compile_fail"][n % 5];
+        let tail = match mode {
+            "should_panic" => "panic!(\"expected\");",
+            "compile_fail" => "w::missing();",
+            _ => "",
+        };
+        source += &format!(
+            "/// ```{mode}\n/// w::f{n}(); {tail}\n/// ```\npub fn f{n}() -> u32 {{\n    {n}\n}}\n\n"
+        );
+    }
+    project.write("src/lib.rs", &source);
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let args = ["--", "cargo", "test", "--doc", "-q"];
+    let ran = project.supercov_with(&args, &[("RUST_TEST_THREADS", "2")]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 20 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+    for n in 0..20 {
+        let query = format!("src/lib.rs:{}", 7 * n + 5);
+        let line = project
+            .supercov(&["runs", "latest", "line", &query])
+            .succeeds();
+        let own = format!("src/lib.rs - f{n} (line {})", 7 * n + 1);
+        if matches!(n % 5, 0 | 3) {
+            assert!(
+                line.contains(&own) && line.contains("(1 covering test)"),
+                "{line}"
+            );
+        } else {
+            assert!(!line.contains("src/lib.rs - f"), "{line}");
+        }
+    }
+
+    let wrapper = "env:SUPERCOV_DOCTEST_WRAPPER_ROOT/";
+    for (process, op, site) in [
+        (wrapper, "open_with", "launcher-open"),
+        (wrapper, "write_all", "launcher-write"),
+        (wrapper, "read", "batch-name.read"),
+        (wrapper, "read_dir", "list-invocations"),
+        (wrapper, "read_dir entry", "list-invocations"),
+        ("", "read_dir", "list-packages"),
+        ("", "read_dir entry", "list-packages"),
+    ] {
+        let site = format!("rust-owned-doctests.{site}");
+        let fault = format!("{process}fs.{op}#{site}");
+        let ran = project.supercov_with(
+            &args,
+            &[("RUST_TEST_THREADS", "2"), ("SUPERCOV_TEST_FAULT", &fault)],
+        );
+        let said = format!("{}{}", ran.stdout(), ran.stderr());
+        assert_ne!(ran.code(), 0, "{fault}: {said}");
+        assert!(fired_at(&said, &site), "{fault}: {said}");
+    }
+}
+
 #[test]
 fn doctests_of_one_large_file_keep_each_tests_own_lines() {
     let project = Project::empty("large-doctest-file");
