@@ -8607,7 +8607,7 @@ fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
     let work = "  n++;\n".repeat(150);
     project.write(
         "src/value.js",
-        &format!("export function add(n) {{\n{work}  return n;\n}}\n"),
+        &format!("export function add(n) {{\n{work}  if (n % 2 === 0 && n < 214) {{\n    return n + 1;\n  }}\n  return n || 0;\n}}\n"),
     );
     project.write(
         "test/add.test.js",
@@ -8615,7 +8615,10 @@ fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
 import assert from 'node:assert/strict';
 import { add } from '../src/value.js';
 test('adds', () => {
-  for (let i = 0; i < 128; i++) assert.equal(add(i), i + 150);
+  for (let i = 0; i < 128; i++) {
+    const expected = i + 150 + Number(i % 2 === 0 && i < 64);
+    assert.equal(add(i), expected);
+  }
 });
 "#,
     );
@@ -8650,12 +8653,24 @@ test('adds', () => {
         .sum();
     let summary = project.supercov(&["runs", id, "--json"]).json();
     assert_eq!(summary["data"]["transport"]["scopedServerRecords"], events);
-    for place in ["src/value.js:2", "src/value.js:151"] {
+    // The branch is taken in 32 of the first 64 phases. No later
+    // occurrence of those probes may stand in for the other 96 phases.
+    let reply = project
+        .supercov(&["runs", id, "decision", "src/value.js:152", "--json"])
+        .json();
+    let vectors = &reply["data"]["decisions"][0]["vectors"];
+    assert_eq!(vectors.as_array().map(Vec::len), Some(3), "{reply}");
+    for (place, count) in [
+        ("src/value.js:2", 128),
+        ("src/value.js:151", 128),
+        ("src/value.js:153", 32),
+        ("src/value.js:155", 96),
+    ] {
         let line = project
             .supercov(&["runs", id, "line", place, "--json"])
             .json();
         assert_eq!(line["data"]["totalTests"], 1, "{line}");
-        assert_eq!(line["data"]["totalPhases"], 128, "{line}");
+        assert_eq!(line["data"]["totalPhases"], count, "{line}");
     }
 }
 
