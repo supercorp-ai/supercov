@@ -155,14 +155,14 @@ export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOv
         ...(phases.length > 0 ? { phases } : {}),
         runtime: [],
         browser: [],
-        server: Array.isArray(serverEvidenceSource)
+        server: Array.isArray(serverEvidenceSource) || serverEvidenceSource?.probes
             ? serverEvidenceSource
             : readScopedServerEvidence(scope, serverEvidenceSource),
     };
     // Each attempt journal carries its own scope at every change of
     // writer. Keep those boundaries when copying the events into the test.
     // Only successive uses of the same object can refer back to it.
-    if (identity.runner === "node:test") {
+    if (identity.runner === "node:test" && Array.isArray(payload.server)) {
         let previous;
         for (const record of payload.server) {
             if (previous && record.scope === previous)

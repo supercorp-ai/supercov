@@ -118,9 +118,10 @@ test('a large local attempt preserves every timestamp, phase and vector across b
     ...probes[i % probes.length], timestampMs: 100 + (Math.floor(i / 10) % 7),
     ...(i % 30 < 20 ? { phaseId: 'phase ' + (Math.floor(i / 5) % 5) } : {}), scope: 'previous',
   }));
-  const server = [{ type: 'inline-values', scope }, ...events];
+  const server = { scope, probes: events.map((_, i) => probes[i % probes.length]),
+    times: events.map(e => e.timestampMs), phaseIds: events.map(e => e.phaseId) };
   appendEvidenceRecord(directory, 'node_test', { server });
-  const shared = server.slice();
+  const shared = [{ type: 'inline-values', scope }, ...events];
   shared[17000] = { ...shared[17000], scope: { attemptId: 'peer' }, request: 3 };
   appendEvidenceRecord(directory, 'node_test', { server: shared });
   const [local, other] = records(directory);
@@ -132,6 +133,56 @@ test('a large local attempt preserves every timestamp, phase and vector across b
     rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => ({
       ...probes[probe], timestampMs, ...(phases[phase] === null ? {} : { phaseId: phases[phase] }), scope: 'previous',
     })))), events);
+});
+
+test('large Node attempts match durable journals when an earlier assertion resumes', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-probe-table-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = process.env;
+  process.env = { ...env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' };
+  t.after(() => { process.env = env; });
+  const runtime = await import('../../runtime/javascript/runtime.mjs');
+  const { runnerExecutionScope, readScopedServerEvidence, writeRunnerEvidence } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const identity = { runner: 'node:test', name: 'many assertions' };
+  const scope = runnerExecutionScope(identity);
+  const observe = inline => {
+    runtime.beginBufferedServerEvidence(scope);
+    let time;
+    const original = Date.now;
+    try {
+      Date.now = () => time;
+      const visit = (phaseId, value) => runtime.withCoverageCarrier({ version: 1, scope, phaseId }, () => {
+        for (let j = 0; j < 80; j++) runtime.coverageHit('p' + j);
+        const frame = runtime.mcdcBegin('choice', 2);
+        runtime.mcdcCondition(frame, 0, value);
+        runtime.mcdcEnd(frame, value);
+      });
+      for (let i = 0; i < 250; i++) {
+        time = 100 + i % 7;
+        visit('phase' + i, true);
+      }
+      time = 93;
+      visit('phase0', true);
+      time = 92;
+      visit('phase0', false);
+      visit('phase1', true);
+    } finally { Date.now = original; }
+    return runtime.flushBufferedServerEvidence(scope, inline);
+  };
+  const result = path.join(root, 'results');
+  writeRunnerEvidence(identity, 'passed', scope, result, [], observe(true));
+  const [record] = records(result);
+  assert.equal(record.server.blocks.length, 2);
+  const local = record.server.blocks.flatMap(({ probes, phases, rows }) =>
+    rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => ({
+      ...probes[probe], timestampMs, phaseId: phases[phase], scope,
+    }))));
+  assert.equal(local.length, 250 * 81 + 1);
+  // The next hit in the same phase is already recorded.
+  assert.equal(local[0].timestampMs, 93);
+  assert.equal(local[80].timestampMs, 93);
+  assert.equal(local.at(-1).vector.outcome, false);
+  assert.deepEqual(local, readScopedServerEvidence(scope, observe(false)).slice(1));
 });
 
 test('large buffered journals preserve order and report a failed write', async t => {

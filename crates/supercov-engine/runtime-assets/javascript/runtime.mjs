@@ -1010,30 +1010,53 @@ function beginBufferedServerEvidence(scope) {
       scope,
       directory: serverEvidenceDirectory(scope),
       path: serverEvidencePath(scope),
-      records: [{ type: "inline-values", scope }],
-      phases: new Map()
+      hits: new Map(),
+      other: new Map(),
+      phases: new Map(),
+      probes: [],
+      times: [],
+      phaseIds: []
     });
 }
-// A large test can visit the same thousand probes in thousands of
-// assertion phases. Index each phase separately so the phase string
-// isn't copied into every key. An update stays at its original position
-// even when callbacks return to an earlier phase.
+// A probe can be reached in thousands of assertions. Keep one description
+// per attempt, with a separate time and phase at each insertion position.
+// Returning to a previous assertion updates its original position.
 function bufferServerRecord(buffer, record, scope) {
   let phase = buffer.phases.get(record.phaseId);
   if (!phase) {
-    phase = { hits: new Map(), other: new Map() };
+    phase = new Map();
     buffer.phases.set(record.phaseId, phase);
   }
   const hit = record.type === "hit";
-  const index = hit ? phase.hits : phase.other;
+  const table = hit ? buffer.hits : buffer.other;
   const key = hit ? record.id : serverProbeKey(record);
-  let position = index.get(key);
-  if (position === void 0) {
-    position = buffer.records.length;
-    index.set(key, position);
+  let probe = table.get(key);
+  if (probe === void 0) {
+    probe = hit ? { type: "hit", id: key } : record.type === "decision"
+      ? { type: record.type, id: record.id, vector: record.vector }
+      : { type: record.type, id: record.id, outcome: record.outcome };
+    table.set(key, probe);
   }
-  if (scope !== buffer.scope) buffer.shared = true;
-  buffer.records[position] = scope === buffer.scope ? record : { ...record, scope };
+  let position = phase.get(probe);
+  if (position === void 0) {
+    position = buffer.probes.length;
+    phase.set(probe, position);
+    buffer.probes.push(probe);
+    buffer.phaseIds.push(record.phaseId);
+  }
+  buffer.times[position] = record.timestampMs;
+  if (scope !== buffer.scope && !buffer.scopes)
+    buffer.scopes = [];
+  if (buffer.scopes)
+    buffer.scopes[position] = scope === buffer.scope ? void 0 : scope;
+}
+function bufferedRecord(buffer, position) {
+  const probe = buffer.probes[position];
+  const phaseId = buffer.phaseIds[position];
+  const record = { ...probe, timestampMs: buffer.times[position] };
+  if (phaseId !== void 0) record.phaseId = phaseId;
+  if (buffer.scopes && buffer.scopes[position]) record.scope = buffer.scopes[position];
+  return record;
 }
 function flushBufferedServerEvidence(scope, inline = false) {
   if (isBrowser)
@@ -1045,26 +1068,33 @@ function flushBufferedServerEvidence(scope, inline = false) {
     return void 0;
   state.serverBuffers.delete(key);
   const fs = getFs();
-  if (!fs || buffered.records.length === 1)
+  if (!fs || buffered.probes.length === 0)
     return void 0;
   try {
     // A completed node:test attempt can carry its own events in the
     // result's single append. If another writer has already started a
     // journal, preserve its order. A later writer will start with its own
     // scope and the report joins it after the inline events.
-    if (inline && buffered.scope === scope && !buffered.shared && !scopedPathsWritten.has(buffered.path) &&
+    if (inline && buffered.scope === scope && !buffered.scopes && !scopedPathsWritten.has(buffered.path) &&
         process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST !== "1" &&
         !fs.existsSync(buffered.path)) {
-      for (let i = 1; i < buffered.records.length; ++i)
-        buffered.records[i].scope = scope;
-      return buffered.records;
+      const { probes, times, phaseIds } = buffered;
+      if (probes.length >= 16384 && times.every(Number.isSafeInteger))
+        return { scope, probes, times, phaseIds };
+      const records = [{ type: "inline-values", scope }];
+      for (let i = 0; i < probes.length; ++i) {
+        const record = bufferedRecord(buffered, i);
+        record.scope = scope;
+        records.push(record);
+      }
+      return records;
     }
     makeEvidenceDirectory(fs, buffered.directory);
     // The writer declares its scope on the first line. The buffer
     // already holds it for the rest of the records.
     const lines = [];
-    for (let i = 1; i < buffered.records.length; ++i) {
-      const record = buffered.records[i];
+    for (let i = 0; i < buffered.probes.length; ++i) {
+      const record = bufferedRecord(buffered, i);
       if (record.scope || !scopedPathsWritten.has(buffered.path))
         lines.push(serverLine(record.scope ? record : { ...record, scope: buffered.scope }, buffered.path));
       else

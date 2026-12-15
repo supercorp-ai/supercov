@@ -129,31 +129,25 @@ export function atomicRenameSync(source, destination) {
 // own tables to bound both temporary strings and the lookup maps.
 function serverBlock(events, start, end) {
     const probes = [], phases = [], rows = [];
-    const hits = new Map(), other = new Map(), phaseIds = new Map();
+    const indexes = new Map(), phaseIds = new Map();
     let row, previousPhase;
     for (let i = start; i < end; i++) {
-        const event = events[i];
-        const hit = event.type === "hit";
-        const table = hit ? hits : other;
-        const probe = hit ? undefined : event.type === "decision"
-            ? { type: event.type, id: event.id, vector: event.vector }
-            : { type: event.type, id: event.id, outcome: event.outcome };
-        const key = hit ? event.id : JSON.stringify(probe);
-        let id = table.get(key);
+        const probe = events.probes[i];
+        let id = indexes.get(probe);
         if (id === undefined) {
             id = probes.length;
-            table.set(key, id);
-            probes.push(hit ? { type: "hit", id: key } : probe);
+            indexes.set(probe, id);
+            probes.push(probe);
         }
-        if (!row || event.phaseId !== previousPhase || event.timestampMs !== row[1]) {
-            previousPhase = event.phaseId;
+        if (!row || events.phaseIds[i] !== previousPhase || events.times[i] !== row[1]) {
+            previousPhase = events.phaseIds[i];
             let phase = phaseIds.get(previousPhase);
             if (phase === undefined) {
                 phase = phases.length;
                 phaseIds.set(previousPhase, phase);
                 phases.push(previousPhase);
             }
-            row = [phase, event.timestampMs, []];
+            row = [phase, events.times[i], []];
             rows.push(row);
         }
         row[2].push(id);
@@ -208,7 +202,7 @@ export function appendEvidenceRecord(directory, prefix, payload) {
     // V8's maximum string length. Keep one JSON line in this writer's
     // journal, with the terminating newline only after the last event.
     const batch = 16384;
-    if (Array.isArray(payload.server) && payload.server.length > batch) {
+    if (payload.server?.probes || (Array.isArray(payload.server) && payload.server.length > batch)) {
         const { server, ...rest } = payload;
         makeDirectory(directory);
         const descriptor = openSync(journal.path, "a", fileMode());
@@ -219,13 +213,11 @@ export function appendEvidenceRecord(directory, prefix, payload) {
         try {
             const head = JSON.stringify(rest);
             write(head.slice(0, -1) + (head === "{}" ? "" : ",") + '"server":');
-            if (server[0].type === "inline-values" && server.every((event, i) =>
-                i === 0 || (event.scope === "previous" && event.request === undefined &&
-                    Number.isSafeInteger(event.timestampMs)))) {
-                write('{"scope":' + JSON.stringify(server[0].scope) + ',"blocks":[');
-                for (let at = 1; at < server.length; at += batch) {
-                    const block = serverBlock(server, at, Math.min(at + batch, server.length));
-                    write((at === 1 ? "" : ",") + JSON.stringify(block));
+            if (server.probes) {
+                write('{"scope":' + JSON.stringify(server.scope) + ',"blocks":[');
+                for (let at = 0; at < server.probes.length; at += batch) {
+                    const block = serverBlock(server, at, Math.min(at + batch, server.probes.length));
+                    write((at ? "," : "") + JSON.stringify(block));
                 }
                 write("]}}\n");
             } else {
