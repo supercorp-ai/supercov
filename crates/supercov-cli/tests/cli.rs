@@ -25882,6 +25882,16 @@ fn a_doctest_stand_ins_rustdoc_or_a_package_record_that_fails_is_named() {
             format!("{stand_in}fs.read#rust-owned-doctests.read-invocations@1"),
             "rust-owned-doctests.read-invocations",
         ),
+        (
+            "2024",
+            format!("{stand_in}fs.read_dir#rust-owned-doctests.list-harnesses"),
+            "rust-owned-doctests.list-harnesses",
+        ),
+        (
+            "2024",
+            format!("{stand_in}fs.read_dir entry#rust-owned-doctests.list-harnesses"),
+            "rust-owned-doctests.list-harnesses",
+        ),
         // The stand-in's own path, and the merged harness runner's: each
         // resolves itself first.
         (

@@ -1022,6 +1022,10 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
     let package_dir = root.join("packages").join(format!("{sequence:08}"));
     fs::create_dir_all(package_dir.join("invocations")).map_err(io_error)?;
 
+    // Even a package without a merged harness has an empty listing
+    // directory. A failed read must never classify its examples as standalone.
+    fs::create_dir_all(package_dir.join("listed")).map_err(io_error)?;
+
     let command_for =
         |tool: &Path, harness_arguments: &[String], mode: &str, environment: &[(&str, &str)]| {
             let mut command = Command::new(&real);
@@ -1427,10 +1431,10 @@ fn read_invocations(package_dir: &Path) -> Result<Vec<(usize, Invocation)>, Rust
 fn read_listed_names(package_dir: &Path) -> Result<Vec<String>, RustTestRunnerError> {
     let directory = package_dir.join("listed");
     let mut names = Vec::new();
-    let Ok(entries) = fs::read_dir(&directory) else {
-        return Ok(names);
-    };
-    for entry in entries.filter_map(Result::ok) {
+    // fault-site: rust-owned-doctests.list-harnesses
+    let entries = fs::read_dir(&directory).map_err(io_error)?;
+    for entry in entries {
+        let entry = entry.map_err(io_error)?;
         names.extend(listed_names(
             &fs::read_to_string(entry.path()).map_err(io_error)?,
         ));
@@ -2078,7 +2082,7 @@ mod tests {
                 .as_nanos()
         ));
         assert!(read_invocations(&package).is_err());
-        assert!(read_listed_names(&package).unwrap().is_empty());
+        assert!(read_listed_names(&package).is_err());
         fs::create_dir_all(package.join("invocations")).unwrap();
         fs::create_dir_all(package.join("listed")).unwrap();
         assert!(read_listed_names(&package).unwrap().is_empty());
