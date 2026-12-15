@@ -348,14 +348,14 @@ test("remote launch mapping is provider-neutral and scopes reusable snapshots", 
   const mapping = discoverWorkspaceMapping(
     {
       arbitrary: {
-        hostPath: "/host/project",
+        hostPath: resolve("/host/project"),
         guestPath: "/guest/workspace",
       },
     },
-    "/host/project",
+    resolve("/host/project"),
   );
   assert.deepEqual(mapping, {
-    hostRoot: "/host/project",
+    hostRoot: resolve("/host/project"),
     guestRoot: "/guest/workspace",
   });
   const scoped = scopeCapabilityCache(
@@ -366,14 +366,28 @@ test("remote launch mapping is provider-neutral and scopes reusable snapshots", 
   assert.equal(scoped.value.unrelated, "unchanged");
   const environment = guestCoverageEnvironment(mapping, {
     SUPERCOV_RUN_ID: "run",
-    SUPERCOV_PROJECT_ROOT: "/host/project",
+    SUPERCOV_PROJECT_ROOT: resolve("/host/project"),
   });
   assert.equal(environment.SUPERCOV_PROJECT_ROOT, "/guest/workspace");
   assert.equal(environment.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST, "1");
-  assert.match(
-    environment.NODE_OPTIONS,
-    /\/guest\/workspace\/\.supercov\/node_modules\/register\.mjs/,
+  assert.ok(environment.NODE_OPTIONS.includes("--import=file:///guest/workspace/.supercov/node_modules/register.mjs"));
+  const nested = discoverWorkspaceMapping(
+    { hostPath: resolve("/host"), guestPath: "/guest mount" },
+    resolve("/host/project/src"),
   );
+  assert.equal(nested.guestRoot, "/guest mount/project/src");
+  const guest = guestCoverageEnvironment(nested, {
+    SUPERCOV_FILE: resolve(nested.hostRoot, "index.js"),
+    SUPERCOV_URL: pathToFileURL(resolve(nested.hostRoot, "index.js")).href,
+  });
+  assert.equal(guest.SUPERCOV_FILE, "/guest mount/project/src/index.js");
+  assert.equal(guest.SUPERCOV_URL, "file:///guest%20mount/project/src/index.js");
+  assert.ok(guest.NODE_OPTIONS.includes("--import=file:///guest%20mount/project/src/.supercov/node_modules/register.mjs"));
+  const samePlatform = discoverWorkspaceMapping(
+    { hostPath: resolve("/host"), guestPath: resolve("/native") },
+    resolve("/host/project"),
+  );
+  assert.equal(samePlatform.guestRoot, resolve("/native/project"));
 });
 
 test("capability proxies preserve frozen constructor and export properties", () => {
@@ -1755,10 +1769,14 @@ test("a process compiles into the run's cache unless the command named its own",
   };
   try {
     const ours = run({ SUPERCOV_COMPILE_CACHE: directory });
-    if (ours.supported)
+    if (process.platform === "win32")
+      assert.equal(ours.dir, null);
+    else if (ours.supported)
       assert.ok(ours.dir.startsWith(resolve(directory, "node")), ours.dir);
     const container = run({ SUPERCOV_COMPILE_CACHE: directory, SUPERCOV_CONTAINER: "1" });
-    if (container.supported)
+    if (process.platform === "win32")
+      assert.equal(container.dir, null);
+    else if (container.supported)
       assert.ok(container.dir.startsWith(resolve(directory, "container-node")), container.dir);
     const native = run({ SUPERCOV_COMPILE_CACHE: directory, NODE_V8_COVERAGE: resolve(directory, "v8") });
     assert.equal(native.dir, null);
