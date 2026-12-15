@@ -18,6 +18,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
+import { babelCore, installFixture } from './install-fixture.mjs';
 import { freePort } from './free-ports.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
@@ -105,7 +106,7 @@ const suites = [
     suite: 'Jest',
     files: {
       ...crate,
-      'package.json': `{ "name": "grades-jest", "private": true, "scripts": { "test": "sh build.sh && jest" }, "devDependencies": { "jest": "${JEST}" } }\n`,
+      'package.json': `{ "name": "grades-jest", "overrides": { "@babel/core": "${babelCore}" }, "private": true, "scripts": { "test": "sh build.sh && jest" }, "devDependencies": { "jest": "${JEST}" } }\n`,
       'build.sh': build('nodejs', '../pkg'),
       'test/grades.test.js': 'const { grade } = require("../pkg/grades.js");\n\ntest("a curved score is an A", () => {\n  expect(grade(87, true)).toBe("A");\n});\n\ntest("a low score fails", () => {\n  expect(grade(10, false)).toBe("fail");\n});\n',
     },
@@ -161,8 +162,7 @@ try {
       writeFileSync(resolve(cwd, file), text);
     }
     if (entry.files['package.json'].includes('devDependencies')) {
-      const installed = run(cwd, 'npm', ['install', '--no-audit', '--no-fund', '--loglevel', 'error']);
-      assert.equal(installed.status, 0, installed.stderr);
+      installFixture(cwd, []);
     }
     assert.equal(run(resolve(cwd, 'rust'), 'cargo', ['generate-lockfile', '-q']).status, 0);
     assert.equal(run(cwd, 'git', ['init', '-q']).status, 0);

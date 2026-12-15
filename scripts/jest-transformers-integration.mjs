@@ -24,6 +24,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { babelCore, installFixture } from './install-fixture.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const windows = process.platform === 'win32';
@@ -213,13 +214,11 @@ function jest(root, name, underSupercov, cacheDirectory) {
 
 try {
   write(dependencies, 'package.json', JSON.stringify({ name: 'jest-transformers-dependencies', private: true }));
-  const install = spawnSync(windows ? 'npm.cmd' : 'npm', [
-    'install', '--no-audit', '--no-fund', '--silent',
+  installFixture(dependencies, [
     // Exact versions: the differences pinned below are counts.
-    'jest@29.7.0', 'babel-jest@29.7.0', '@babel/core@7.29.17', '@babel/plugin-transform-modules-commonjs@7.29.17',
+    'jest@29.7.0', 'babel-jest@29.7.0', `@babel/core@${babelCore}`, '@babel/plugin-transform-modules-commonjs@7.29.17',
     'ts-jest@29.4.15', 'typescript@5.9.3', '@swc/jest@0.2.39', '@swc/core@1.16.30',
-  ], { cwd: dependencies, encoding: 'utf8', shell: windows });
-  assert.equal(install.status, 0, `installing Jest and its transformers: ${install.stdout}\n${install.stderr}`);
+  ]);
 
   for (const [name, setup] of Object.entries(setups)) {
     const root = resolve(temporary, name);

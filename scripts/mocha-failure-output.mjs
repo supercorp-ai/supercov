@@ -16,10 +16,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { installFixture } from './install-fixture.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`);
-const windows = process.platform === 'win32';
 const temporary = mkdtempSync(resolve(tmpdir(), 'supercov-mocha-output-'));
 const project = resolve(temporary, 'project');
 
@@ -83,10 +83,7 @@ try {
   writeFileSync(resolve(project, 'src/sealed.ts'), source(true));
   writeFileSync(resolve(project, 'test/sealed.test.ts'),
     tests('import assert from "node:assert/strict";\nimport { seal } from "../src/sealed";'));
-  const install = spawnSync(windows ? 'npm.cmd' : 'npm',
-    ['install', '--no-audit', '--no-fund', '--silent', 'mocha@11', 'ts-node@10', 'typescript@5', '@types/mocha@10', '@types/node@22'],
-    { cwd: project, encoding: 'utf8', shell: windows });
-  assert.equal(install.status, 0, `installing mocha: ${install.stdout}\n${install.stderr}`);
+  installFixture(project, ['mocha@11', 'ts-node@10', 'typescript@5', '@types/mocha@10', '@types/node@22']);
   spawnSync('git', ['init', '-q'], { cwd: project });
 
   // What a failure prints: its messages, its diff and its frames. Not the
