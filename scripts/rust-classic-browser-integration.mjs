@@ -223,6 +223,13 @@ try {
     "const { test, expect } = require('@playwright/test');",
     "test('a worker squares a number, and the test closes its page', async ({ page }) => {",
     "  await page.goto('/');",
+    // The blob has no runtime to push a snapshot. Let it answer registration
+    // before blocking it. Otherwise a fast click can block its first evaluation
+    // and the collector must report a lower bound for an unknown worker.
+    "  await expect.poll(async () => {",
+    "    const blob = page.workers().find(worker => worker.url().startsWith('blob:'));",
+    "    return blob && await blob.evaluate(() => Boolean(globalThis.__SUPERCOV_MCDC_TEST_ID__));",
+    "  }).toBe(true);",
     "  await page.click('#square');",
     "  await expect(page.locator('#out')).toHaveText('49');",
     '  await page.close();',

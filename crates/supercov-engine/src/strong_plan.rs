@@ -286,6 +286,8 @@ pub struct ArchivePlan {
     /// Files changed since the run: their mutants are left out until the
     /// run is measured again.
     pub changed: Vec<String>,
+    /// Measured test-file process time, including teardown, where recorded.
+    pub file_wall_ms: BTreeMap<String, u64>,
 }
 
 /// The plan for a stored run's archive. A run measured without its mutants
@@ -295,11 +297,13 @@ pub fn plan_for_archive(
     request: &ArchiveReportRequest,
     root: &std::path::Path,
 ) -> Result<ArchivePlan, ReportError> {
-    let (raw_results, listed, points) = crate::coverage_report::archive_tests_and_mutants(request)?;
+    let (raw_results, listed, points, file_wall_ms) =
+        crate::coverage_report::archive_tests_and_mutants(request)?;
     let (listed, changed) = listed_or_list(request, root, listed, &points)?;
     Ok(ArchivePlan {
         plan: listed.and_then(|listed| plan(&raw_results, listed)),
         changed,
+        file_wall_ms,
     })
 }
 
@@ -333,7 +337,7 @@ pub fn list_run_mutants(
     if beside(request).exists() {
         return Ok(Vec::new());
     }
-    let (_, listed, points) = crate::coverage_report::archive_tests_and_mutants(request)?;
+    let (_, listed, points, _) = crate::coverage_report::archive_tests_and_mutants(request)?;
     Ok(listed_or_list(request, root, listed, &points)?.1)
 }
 
@@ -569,9 +573,9 @@ fn server_runs(raw: &RawTestResult) -> ServerRuns<'_> {
     {
         if let Some(id) = &record.id {
             let ran = runs.entry(id.as_str()).or_default();
-            ran.0 |= record.request.is_none();
-            ran.1 |= record.request.is_some();
-            ran.2 |= record.request == Some(crate::coverage_report::REQUEST_DURING_TESTS);
+            ran.0 |= record.context.request.is_none();
+            ran.1 |= record.context.request.is_some();
+            ran.2 |= record.context.request == Some(crate::coverage_report::REQUEST_DURING_TESTS);
         }
     }
     runs
@@ -594,8 +598,8 @@ fn request_times(raw: &RawTestResult) -> RequestTimes<'_> {
         .filter(|record| record.record_type == "hit")
     {
         if let Some(id) = &record.id {
-            let at = (record.request == Some(crate::coverage_report::REQUEST_DURING_TESTS))
-                .then_some(record.timestamp_ms)
+            let at = (record.context.request == Some(crate::coverage_report::REQUEST_DURING_TESTS))
+                .then_some(record.context.timestamp_ms)
                 .flatten();
             let seen = times.entry(id.as_str()).or_insert_with(|| Some(Vec::new()));
             match (seen.as_mut(), at) {
@@ -857,35 +861,65 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
             merge(loaded.entry(file.as_str()).or_default(), &own);
         }
     }
-    // Each record's on its own, on every core: a merged run of shards that
-    // each measured the whole suite holds thousands of records.
-    let observed = crate::threads::parallel_map(raw_results, |raw| {
-        let mut own = own_observations(raw, &without_values);
-        if role_of(raw) == "test"
-            && let Some(at_load) = raw.test_file.as_deref().and_then(|file| loaded.get(file))
-        {
-            merge(&mut own, at_load);
-        }
-        own
-    });
-    for (record, (raw, own)) in raw_results.iter().zip(observed).enumerate() {
-        let at = seen.len();
-        if role_of(raw) == "test" && !exact(raw) {
-            unbounded.push(at);
-        }
-        for point in &own.hits {
-            by_point.entry(point.clone()).or_default().push(at);
-        }
-        seen.push(Seen {
-            record,
-            seen: own,
-            server: server_runs(raw),
-            requests: (!matches!(role_of(raw), "test" | "setup")).then(|| request_times(raw)),
+    // Attempts already contributed their outcome, duration and time
+    // windows above. When the same test from another job presents exactly
+    // the same inputs to candidate selection, evaluate them once. Count
+    // every occurrence for function_hit_by. Setup and background records
+    // remain distinct, including the times of unattributed requests.
+    let mut previous = vec![None; tests.len()];
+    for chunk in raw_results.chunks(256) {
+        let observed = crate::threads::parallel_map(chunk, |raw| {
+            let mut own = own_observations(raw, &without_values);
+            if role_of(raw) == "test"
+                && let Some(at_load) = raw.test_file.as_deref().and_then(|file| loaded.get(file))
+            {
+                merge(&mut own, at_load);
+            }
+            // The set of vectors is read from a hash table. Iteration
+            // order is arbitrary and has no bearing on the weak verdict.
+            for vectors in own.decisions.values_mut() {
+                vectors.sort_unstable();
+            }
+            (own, server_runs(raw))
+        });
+        chunk.iter().zip(observed).for_each(|(raw, work)| {
+            let test = (role_of(raw) == "test")
+                .then(|| test_index[raw.test_id.as_ref().unwrap_or(&raw.test)]);
+            let at = seen.len();
+            if let Some(test) = test {
+                if let Some(prior) = previous[test].map(|i: usize| &mut seen[i])
+                    && prior.raw.test_file == raw.test_file
+                    && exact(prior.raw) == exact(raw)
+                    && prior.work == work
+                {
+                    prior.occurrences += 1;
+                    return;
+                }
+                previous[test] = Some(at);
+                if !exact(raw) {
+                    unbounded.push(at);
+                }
+            }
+            for point in &work.0.hits {
+                by_point.entry(point.clone()).or_default().push(at);
+            }
+            seen.push(Seen {
+                test,
+                raw,
+                occurrences: 1,
+                work,
+                requests: (!matches!(role_of(raw), "test" | "setup")).then(|| request_times(raw)),
+            });
         });
     }
 
     // Each mutant is planned on its own, from what is read above, on every
     // core.
+    // A broad mutant can compare the same paths thousands of times.
+    let test_stems = tests
+        .iter()
+        .map(|test| test.file.as_deref().map(file_stem))
+        .collect::<Vec<_>>();
     let each = listed
         .files
         .iter()
@@ -932,8 +966,8 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
         };
         if let Some(function) = &mutant.function {
             for at in by_point.get(function).into_iter().flatten() {
-                let role = role_of(&raw_results[seen[*at].record]).to_owned();
-                *planned.function_hit_by.entry(role).or_default() += 1;
+                let role = role_of(seen[*at].raw).to_owned();
+                *planned.function_hit_by.entry(role).or_default() += seen[*at].occurrences;
             }
         }
         match status {
@@ -956,12 +990,10 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
             Status::Infected { .. } | Status::Unknown | Status::NotInfected => {
                 let reach_only = status == Status::NotInfected;
                 let context = Selecting {
-                    raw_results,
                     seen: &seen,
                     by_point: &by_point,
                     unbounded: &unbounded,
                     tests: &tests,
-                    test_index: &test_index,
                     by_file: &by_file,
                     whole: &whole,
                     language: &planned.language,
@@ -975,10 +1007,11 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
                     .reads
                     .as_ref()
                     .filter(|_| mutant.function.is_none() && !reach_only);
-                let mut chosen = broad.chosen.clone();
-                let mut whole_files = broad.whole_files.clone();
+                let tested = !broad.chosen.is_empty();
+                let mut chosen = broad.chosen;
+                let mut whole_files = broad.whole_files;
                 if let Some(reads) = reads {
-                    let broad_count = broad.chosen.keys().filter(|test| runnable[**test]).count();
+                    let broad_count = chosen.keys().filter(|test| runnable[**test]).count();
                     if whole.hits.contains(&reads.escape) {
                         planned.narrowed = Some(Narrowed {
                             from: broad_count,
@@ -1002,7 +1035,6 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
                 // the run could have caused (a run with no test, a test
                 // file's modules loaded with no test of it), and no test
                 // can kill it. StrykerJS calls it NoCoverage.
-                let tested = !broad.chosen.is_empty();
                 let mut candidates = chosen
                     .into_iter()
                     .filter(|(test, _)| runnable[*test])
@@ -1012,15 +1044,16 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
                 // (`JvmAnnotationsTest` for `JvmAnnotations.kt`): it is the
                 // likeliest to kill it, and the first kill ends the
                 // mutant's run. Then the fastest.
-                let own = |test: &PlannedTest| !names_its_test_file(file, test);
-                candidates.sort_by(|a, b| {
-                    let (ta, tb) = (&tests[a.test], &tests[b.test]);
-                    (own(ta), ta.duration_ms.is_none(), ta.duration_ms, &ta.name).cmp(&(
-                        own(tb),
-                        tb.duration_ms.is_none(),
-                        tb.duration_ms,
-                        &tb.name,
-                    ))
+                let source = file_stem(file);
+                candidates.sort_by_key(|candidate| {
+                    let test = &tests[candidate.test];
+                    let own = names_its_test_file(&source, test_stems[candidate.test].as_deref());
+                    (
+                        !own,
+                        test.duration_ms.is_none(),
+                        test.duration_ms,
+                        &test.name,
+                    )
                 });
                 if !tested {
                     planned.decided = Some(Decided::NoCoverage);
@@ -1029,8 +1062,10 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
                     planned.decided = Some(Decided::Survived);
                     planned.reason = Some(
                         // Narrowed to none of the tests that could run.
-                        if planned.narrowed.is_some()
-                            && broad.chosen.keys().any(|test| runnable[*test])
+                        if planned
+                            .narrowed
+                            .as_ref()
+                            .is_some_and(|narrowed| narrowed.from > 0)
                         {
                             "no-test-read-it"
                         } else {
@@ -1057,9 +1092,10 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
 
 /// One record's own observations, by its place among the run's.
 struct Seen<'r> {
-    record: usize,
-    seen: Observations,
-    server: ServerRuns<'r>,
+    test: Option<usize>,
+    raw: &'r RawTestResult,
+    occurrences: usize,
+    work: (Observations, ServerRuns<'r>),
     /// For a record no test was credited with, when requests that named no
     /// test ran each point (`request_times`).
     requests: Option<RequestTimes<'r>>,
@@ -1079,12 +1115,10 @@ struct Selection {
 
 /// What choosing a mutant's candidates reads.
 struct Selecting<'r> {
-    raw_results: &'r [RawTestResult],
     seen: &'r [Seen<'r>],
     by_point: &'r HashMap<String, Vec<usize>>,
     unbounded: &'r [usize],
     tests: &'r [PlannedTest],
-    test_index: &'r HashMap<String, usize>,
     by_file: &'r BTreeMap<String, Vec<usize>>,
     whole: &'r Observations,
     language: &'r str,
@@ -1167,15 +1201,14 @@ impl Selecting<'_> {
         let mut covering = HashSet::<usize>::new();
         for at in records {
             let Seen {
-                record,
-                seen: own,
-                server,
+                test,
+                raw,
+                work: (own, server),
                 requests,
+                ..
             } = &self.seen[at];
-            let raw = &self.raw_results[*record];
             let role = role_of(raw);
-            let test = (role == "test")
-                .then(|| self.test_index[&raw.test_id.clone().unwrap_or_else(|| raw.test.clone())]);
+            let test = *test;
             // Every test record was indexed by this id above.
             if let Some(test) = test
                 && (may_reach(mutant, own)
@@ -1377,20 +1410,14 @@ impl StrongPlan {
     }
 }
 
-/// Whether `test`'s file is named after `file` (`a/Cart.kt` and
-/// `test/CartTest.kt`, `cart.test.ts`, `test_cart.py`): its file name
-/// without extension holds the source's, whatever the case.
-fn names_its_test_file(file: &str, test: &PlannedTest) -> bool {
-    let stem = |path: &str| {
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        name.split('.').next().unwrap_or(name).to_ascii_lowercase()
-    };
-    let source = stem(file);
-    !source.is_empty()
-        && test
-            .file
-            .as_deref()
-            .is_some_and(|test_file| stem(test_file).contains(&source))
+fn file_stem(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.split('.').next().unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Whether the test file name contains the source name, ignoring case and extensions.
+fn names_its_test_file(source: &str, test: Option<&str>) -> bool {
+    !source.is_empty() && test.is_some_and(|name| name.contains(source))
 }
 
 /// The share (0 to n - 1) of n that the mutant `id` is in: the first eight
@@ -1416,19 +1443,9 @@ mod tests {
 
     #[test]
     fn a_test_file_named_after_the_source_is_its_own() {
-        let test = |file: Option<&str>| PlannedTest {
-            id: "t".into(),
-            file: file.map(str::to_owned),
-            name: "t".into(),
-            title: None,
-            runner: "r".into(),
-            duration_ms: None,
-            span: None,
-            runnable: true,
-            failed: false,
-            skipped: false,
+        let own = |file: &str, test_file: Option<&str>| {
+            names_its_test_file(&file_stem(file), test_file.map(file_stem).as_deref())
         };
-        let own = |file, test_file| names_its_test_file(file, &test(test_file));
         assert!(own(
             "src/jvm/JvmAnnotations.kt",
             Some("test/jvm/JvmAnnotationsTest.kt")
@@ -1470,14 +1487,20 @@ mod tests {
 
     fn server_hit(id: &str, request: Option<u64>) -> ServerRecord {
         ServerRecord {
-            record_type: "hit".into(),
-            vector: None,
-            id: Some(id.into()),
-            timestamp_ms: None,
-            phase_id: None,
-            scope: None,
-            request,
-            outcome: None,
+            probe: crate::coverage_report::ServerProbe {
+                record_type: "hit".into(),
+                vector: None,
+                id: Some(id.into()),
+                outcome: None,
+            }
+            .into(),
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: None,
+                phase_id: None,
+                scope: None,
+                request,
+            }
+            .into(),
         }
     }
 
@@ -1524,6 +1547,35 @@ mod tests {
         plan.mutants.iter().find(|mutant| mutant.id == id).unwrap()
     }
 
+    #[test]
+    fn repeated_attempts_keep_every_hit_and_distinct_selection_input() {
+        let mut first = record("a", "test", Some("a.js"), &["s", "f"]);
+        first.runtime[0].decisions = vec![decision("d", &[(true, true), (false, false)])];
+        let mut second = first.clone();
+        second.runtime[0].decisions[0].vectors.reverse();
+        second.duration_ms = Some(41);
+        let mut from_server = second.clone();
+        from_server.server.push(server_hit("f", Some(1)));
+        let mut other_file = from_server.clone();
+        other_file.test_file = Some("b.js".into());
+        let mut inexact = other_file.clone();
+        inexact.attribution = ATTRIBUTION_RUN_WIDE.into();
+        let other = record("b", "test", Some("b.js"), &[]);
+        let mutants = vec![
+            mutant(serde_json::json!({"id":"fn","statement":"s","function":"f"})),
+            mutant(serde_json::json!({"id":"load","statement":"s"})),
+            mutant(serde_json::json!({"id":"other","statement":"not-hit","function":"f"})),
+        ];
+        let raw = [first, second, from_server, other_file, inexact, other];
+        let plan = plan(&raw, listed(mutants, &[])).unwrap();
+        let function = planned(&plan, "fn");
+        assert_eq!(function.function_hit_by["test"], 5);
+        assert_eq!(function.covering, 1);
+        assert_eq!(function.server_wide, Some(ServerWide::ByTime));
+        assert_eq!(plan.tests[0].duration_ms, Some(41));
+        assert_eq!(planned(&plan, "load").whole_files, ["a.js", "b.js"]);
+    }
+
     /// Work no test was credited with, done for requests that named no test
     /// while tests ran (a webhook a mock server sends while several tests
     /// run): its mutants' candidates are the tests running at those moments,
@@ -1538,9 +1590,10 @@ mod tests {
             raw.span = Some(span);
             raw
         };
-        let at = |id: &str, request: Option<u64>, ms: Option<i64>| ServerRecord {
-            timestamp_ms: ms,
-            ..server_hit(id, request)
+        let at = |id: &str, request: Option<u64>, ms: Option<i64>| {
+            let mut hit = server_hit(id, request);
+            std::sync::Arc::make_mut(&mut hit.context).timestamp_ms = ms;
+            hit
         };
         let mut background = record("bg", "background", None, &["runner"]);
         let during = Some(crate::coverage_report::REQUEST_DURING_TESTS);
@@ -1653,7 +1706,13 @@ mod tests {
         let mut started = record("bg", "background", None, &[]);
         // A hit that names no point says nothing of any mutant.
         let unnamed = ServerRecord {
-            id: None,
+            probe: crate::coverage_report::ServerProbe {
+                id: None,
+                record_type: "hit".to_owned(),
+                vector: None,
+                outcome: None,
+            }
+            .into(),
             ..server_hit("s", None)
         };
         started.server = vec![server_hit("s", None), unnamed];

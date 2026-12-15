@@ -3229,6 +3229,59 @@ fn a_match_guard_holding_a_let_is_measured_both_ways() {
     );
 }
 
+/// The test harness builds the library twice. Only the copy linked by
+/// the integration test includes the item behind cfg(not(test)).
+#[test]
+fn rust_reused_build_counts_the_code_of_the_selected_tests() {
+    let project = Project::empty("cfg-reuse");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"selected\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "pub fn common() -> u32 { 4 }\n#[cfg(not(test))]\npub fn extra() -> u32 {\n    common() + 1\n}\n#[test]\nfn unit() { assert_eq!(common(), 4); }\n#[cfg(feature = \"never\")]\npub mod unused;\n",
+    );
+    project.write(
+        "tests/external.rs",
+        "#[test]\nfn external() { assert_eq!(selected::extra(), 5); }\n",
+    );
+    // A module Cargo never compiles stays outside the denominator even on reuse.
+    project.write("src/unused.rs", "pub fn unused() -> u32 { 99 }\n");
+    project.git(&["init", "-q"]);
+    let measure = |test| project.supercov(&["--", "cargo", "test", "--tests", "--", test]);
+    let first = measure("unit");
+    first.succeeds();
+    let excluded = "behind a #[cfg] no build compiled";
+    assert!(first.stderr().contains(excluded), "{}", first.stderr());
+    let lines = || {
+        project.supercov(&["runs", "latest", "--json"]).json()["data"]["coverage"]["lines"].clone()
+    };
+    let unit_lines = lines();
+    assert!(unit_lines["total"].as_u64().unwrap() > 0);
+    let reuse = |name| {
+        let run = measure(name);
+        run.succeeds();
+        let log = run.stderr();
+        assert!(
+            log.contains("reusing authenticated instrumented workspace"),
+            "{log}"
+        );
+        log
+    };
+    assert!(!reuse("external").contains(excluded));
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:4"])
+        .succeeds();
+    assert!(
+        line.contains("COVERED") && !line.contains("NOT COVERED") && line.contains("external"),
+        "{line}"
+    );
+    // Switching back must also omit the integration-only item again.
+    assert!(reuse("unit").contains(excluded));
+    assert_eq!(lines(), unit_lines);
+}
+
 /// A match arm behind a `#[cfg]` no build compiled stays in the match's
 /// table, and selecting a later arm passed over it. The first run counted
 /// that and then left the arm out of the denominator; the next run, which
@@ -3284,6 +3337,490 @@ fn file_times(
         }
     }
     times
+}
+
+#[test]
+fn rust_recorder_setup_errors_fail_the_build_before_a_test_runs() {
+    // A longer label plus a five-digit PID can put the library past
+    // MAX_PATH, selecting the embedded recorder before any fault fires.
+    let project = Project::empty("rlib-faults");
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    if project.root.to_str().unwrap().contains(char::is_whitespace) {
+        // This project uses the embedded recorder.
+        project.supercov(&["--", "cargo", "test"]).succeeds();
+        return;
+    }
+    for (op, site) in [
+        ("fs.create_dir", "rust-runtime.recorder-parent"),
+        ("fs.create_dir", "rust-runtime.recorder-directory"),
+        ("fs.write", "rust-runtime.recorder-source"),
+        ("spawn", "rust-runtime.compile-recorder"),
+    ] {
+        let mut command = project.supercov_command(&["--", "cargo", "test"]);
+        command
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("SUPERCOV_TEST_FAULT", format!("{op}#{site}"));
+        let result = command.output().unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && fired_at(&log, site),
+            "{site}: {log}"
+        );
+        assert!(!project.root.join(".supercov/runs").exists());
+    }
+}
+
+/// Hold the library's first probe inside the allocator while a second
+/// thread reaches a different function. Only recursive calls on the
+/// opening thread should be ignored.
+#[test]
+fn rust_recorder_keeps_the_first_hit_from_another_thread() {
+    let project = Project::empty("rlib-threads");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn first() -> usize {
+    11
+}
+pub fn second() -> usize {
+    22
+}
+pub fn path(bits: u8) -> usize {
+    if (bits & 1 != 0 || bits & 2 != 0) && (bits & 4 != 0 || bits & 8 != 0) && bits & 16 != 0 {
+        1
+    } else {
+        0
+    }
+}
+"#,
+    );
+    project.write(
+        "tests/first.rs",
+        r#"use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+thread_local! { static HOLD: Cell<bool> = const { Cell::new(false) }; }
+static STEP: AtomicU8 = AtomicU8::new(0);
+
+struct Allocator;
+#[global_allocator]
+static HEAP: Allocator = Allocator;
+
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if HOLD.with(|hold| hold.replace(false)) {
+            STEP.store(1, Ordering::Release);
+            let start = Instant::now();
+            while STEP.load(Ordering::Acquire) == 1 && start.elapsed() < Duration::from_secs(3) {
+                std::thread::yield_now();
+            }
+        }
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn together(one: fn() -> usize, other: fn() -> usize) -> (usize, usize) {
+    STEP.store(0, Ordering::Release);
+    let first = std::thread::spawn(move || {
+        HOLD.with(|hold| hold.set(true));
+        let answer = one();
+        HOLD.with(|hold| hold.set(false));
+        answer
+    });
+    while STEP.load(Ordering::Acquire) == 0 && !first.is_finished() {
+        std::thread::yield_now();
+    }
+    let answer = other();
+    STEP.store(2, Ordering::Release);
+    (first.join().unwrap(), answer)
+}
+
+#[test]
+fn both_threads() {
+    assert_eq!(together(w::first, w::second), (11, 22));
+    // Fill the eight mapped slots, then race two different combinations
+    // while the first overflow record opens the file.
+    for bits in [0, 1, 2, 5, 6, 9, 10, 21] {
+        w::path(bits);
+    }
+    assert_eq!(together(|| w::path(22), || w::path(25)), (1, 1));
+    assert_eq!(w::path(26), 1);
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--test", "first"])
+        .succeeds();
+    for at in ["src/lib.rs:2", "src/lib.rs:5"] {
+        let detail = project.supercov(&["runs", "latest", "line", at]).succeeds();
+        assert!(detail.contains("both_threads"), "{at}: {detail}");
+    }
+    let detail = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "decision",
+            "src/lib.rs:8",
+            "--limit",
+            "20",
+        ])
+        .succeeds();
+    assert_eq!(detail.matches("  tests=1 ").count(), 11, "{detail}");
+    contains_all(&detail, &["FTT-T -> T", "T-FTT -> T", "FTFTT -> T"]);
+}
+
+/// The workspace repeats the project name. Make the library path too
+/// long for link.exe while the crate's own files still fit.
+#[cfg(windows)]
+#[test]
+fn rust_recorder_keeps_measuring_beyond_the_windows_linker_path_limit() {
+    use std::os::windows::ffi::OsStrExt;
+    let parent = Project::empty("link");
+    // Reserve 32 units for the workspace directories and separators.
+    // Aim for a 216-unit workspace even under a very short TEMP.
+    let width = 184_usize.saturating_sub(parent.root.as_os_str().encode_wide().count());
+    let project = Project {
+        root: parent.root.join("w".repeat(width.div_ceil(2).max(1))),
+    };
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    let result = project.supercov(&["--", "cargo", "test", "--lib"]);
+    result.succeeds();
+    let log = result.stderr();
+    assert!(log.contains("Rust coverage: 1 test(s)"), "{log}");
+    let workspace = project
+        .root
+        .join(".supercov/workspaces/workspace")
+        .join(project.root.file_name().unwrap());
+    assert!(!workspace.join(".supercov/recorder").exists());
+}
+
+/// Without a target cfg the recorder stays in the source, so no additional
+/// compiler command or library search path is needed.
+#[test]
+fn rust_recorder_stays_embedded_when_the_target_query_fails() {
+    let project = Project::empty("rust-recorder-no-cfg");
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    let result = project.supercov_with(
+        &["--", "cargo", "test", "--lib"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "spawn#rust-cargo-configuration.target-cfg",
+        )],
+    );
+    result.succeeds();
+    let log = result.stderr();
+    assert!(
+        fired_at(&log, "rust-cargo-configuration.target-cfg"),
+        "{log}"
+    );
+    assert!(log.contains("Rust coverage: 1 test(s)"), "{log}");
+    let workspace = project
+        .root
+        .join(".supercov/workspaces/workspace")
+        .join(project.root.file_name().unwrap());
+    assert!(!workspace.join(".supercov/recorder").exists());
+}
+
+#[test]
+fn rust_runs_without_a_file_cache_when_the_write_fails() {
+    for operation in ["create_dir_all", "rename"] {
+        let project = Project::empty("rust-optional-cache");
+        small_crate(&project);
+        project.git(&["init", "-q"]);
+        let site = "rust-build-cache.write-transforms";
+        let fault = format!("fs.{operation}#{site}");
+        let ran = project.supercov_with(
+            &["--", "cargo", "test", "--lib"],
+            &[("SUPERCOV_TEST_FAULT", &fault)],
+        );
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        assert!(fired_at(&ran.stderr(), site), "{}", ran.stderr());
+        assert!(!project.root.join(".supercov/cache/rust-files").exists());
+        let line = project
+            .supercov(&["runs", "latest", "line", "src/lib.rs:5"])
+            .succeeds();
+        assert!(line.contains("::doubles"), "{line}");
+    }
+}
+
+#[test]
+fn rust_reuses_unchanged_files_only_at_their_original_probe_positions() {
+    let project = Project::empty("rust-reuse-files");
+    small_crate(&project);
+    project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+    project.write("src/a.rs", "pub fn number() -> u32 { 3 }\n");
+    project.write(
+        "src/b.rs",
+        "#[cfg(feature = \"count\")]\npub fn even(n: u32) -> bool {\n    n > 0 && n % 2 == 0\n}\n",
+    );
+    project.write(
+        "tests/it.rs",
+        "#[test] fn result() { assert!(w::b::even(2)); assert!(w::a::number() > 0); }\n",
+    );
+    project.edit(
+        "Cargo.toml",
+        "[workspace]",
+        "[features]\ncount = []\n[workspace]",
+    );
+    project.git(&["init", "-q"]);
+    let run = |expected: usize, mutants: &str| {
+        let out = project.supercov_with(
+            &["--", "cargo", "test", "--features", "count", "--tests"],
+            &[
+                ("SUPERCOV_PHASE_TIMING", "1"),
+                ("SUPERCOV_MUTANTS", mutants),
+            ],
+        );
+        assert_eq!(out.code(), 0, "{}", out.stderr());
+        assert!(
+            out.stderr().contains(&format!("reused-files={expected}")),
+            "{}",
+            out.stderr()
+        );
+        let line = project
+            .supercov(&["runs", "latest", "line", "src/b.rs:3"])
+            .succeeds();
+        assert!(line.contains("::result"), "{line}");
+    };
+    run(0, "1");
+    project.edit("src/a.rs", "{ 3 }", "{ 5 }");
+    run(3, "1");
+    project.edit("src/a.rs", "{ 5 }", "{ let n = 5; n }");
+    run(0, "1");
+    run(0, "0");
+    let file = ".supercov/cache/rust-files";
+    std::fs::remove_file(project.root.join(file)).unwrap();
+    project.edit("src/a.rs", "n = 5", "n = 4");
+    run(0, "0");
+    project.edit("src/a.rs", "n = 4", "n = 5");
+    let site = "rust-build-cache.read-transforms";
+    let out = project.supercov_with(
+        &["--", "cargo", "test", "--features", "count", "--tests"],
+        &[
+            ("SUPERCOV_TEST_FAULT", &format!("fs.read#{site}")),
+            ("SUPERCOV_PHASE_TIMING", "1"),
+            ("SUPERCOV_MUTANTS", "0"),
+        ],
+    );
+    assert_eq!(out.code(), 0, "{}", out.stderr());
+    assert!(fired_at(&out.stderr(), site), "{}", out.stderr());
+    assert!(out.stderr().contains("reused-files=0"), "{}", out.stderr());
+    project.write(file, "short");
+    project.edit("src/a.rs", "n = 5", "n = 6");
+    run(0, "0");
+    project.write(file, &"x".repeat(48));
+    project.edit("src/a.rs", "n = 6", "n = 7");
+    run(0, "0");
+    #[cfg(unix)]
+    {
+        let outside = Project::empty("rust-reuse-link");
+        outside.write("file", "untouched");
+        std::fs::remove_file(project.root.join(file)).unwrap();
+        std::os::unix::fs::symlink(outside.root.join("file"), project.root.join(file)).unwrap();
+        project.edit("src/a.rs", "n = 7", "n = 8");
+        run(0, "0");
+        assert_eq!(outside.read("file"), "untouched");
+    }
+}
+
+#[test]
+fn rust_assertions_in_test_files_keep_their_own_calls_across_modules() {
+    let project = Project::empty("rust-markers");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        "pub mod other;\npub fn accepts(n: i32) -> bool {\n    n > 0 && n < 8\n}\n",
+    );
+    project.write(
+        "src/other.rs",
+        "pub fn choice() -> Option<i32> {\n    Some(7)\n}\n",
+    );
+    project.write(
+        "tests/check.rs",
+        r#"#[test]
+fn bounds() {
+    assert!(w::accepts(3), "valid");
+    assert!(!w::accepts(9));
+    #[cfg(any())]
+    assert!(w::accepts(0));
+}
+#[test]
+fn choice() {
+    if let Some(value) = w::other::choice() {
+        assert!(matches!(value, 6 | 7));
+    } else {
+        panic!();
+    }
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--tests"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    for (location, present, absent) in [
+        ("src/lib.rs:3", "bounds", "choice"),
+        ("src/other.rs:2", "choice", "bounds"),
+    ] {
+        let line = project
+            .supercov(&["runs", "latest", "line", location])
+            .succeeds();
+        assert!(line.contains(present) && !line.contains(absent), "{line}");
+    }
+}
+
+/// A test can invoke Cargo again on the measured crate without inheriting
+/// the outer build's flags. Its program still writes into that test's region.
+#[test]
+fn rust_recorder_keeps_the_hits_of_a_nested_cargo_build() {
+    let project = Project::empty("rust-recorder-nested");
+    small_crate(&project);
+    project.write(
+        "src/main.rs",
+        "fn main() { assert_eq!(w::double(4), 8); }\n",
+    );
+    project.write(
+        "tests/nested.rs",
+        r#"#[test]
+fn builds_again() {
+    let status = std::process::Command::new(env!("CARGO"))
+        .args(["run", "--offline", "--quiet", "--target-dir", "target/nested"])
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .status().unwrap();
+    assert!(status.success());
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--test", "nested"])
+        .succeeds();
+    let line = project.supercov(&["runs", "latest", "line", "src/lib.rs:5"]);
+    line.succeeds();
+    assert!(line.stdout().contains("builds_again"), "{}", line.stdout());
+}
+
+/// The library is authenticated when a build is carried to another run.
+/// Replacing even its final byte makes the build unusable.
+#[test]
+fn rust_recorder_is_a_checked_build_input_and_never_a_coverage_subject() {
+    let project = Project::empty("rlib-cache");
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    let command = ["--", "cargo", "test", "--no-run"];
+    let build = || {
+        let mut process = project.supercov_command(&command);
+        for variable in [
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_ENCODED_RUSTFLAGS",
+        ] {
+            process.env_remove(variable);
+        }
+        let output = process.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{log}");
+        assert!(!log.contains("libsupercov_collector_"), "{log}");
+        log
+    };
+    build();
+    let workspace = project
+        .root
+        .join(".supercov/workspaces/workspace")
+        .join(project.root.file_name().unwrap());
+    let directory = workspace.join(".supercov/recorder");
+    assert!(build().contains("already there: nothing to build"));
+    // A path with a space cannot be passed through Cargo's RUSTFLAGS.
+    if workspace.to_str().unwrap().contains(char::is_whitespace) {
+        assert!(!directory.exists());
+        return;
+    }
+    let file = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "rlib"))
+        .unwrap();
+    let mut bytes = std::fs::read(&file).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&file, &bytes).unwrap();
+    assert!(!build().contains("already there: nothing to build"));
+    assert_ne!(std::fs::read(&file).unwrap(), bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for original in [directory, workspace.join(".supercov")] {
+            let outside = Project::empty("rust-recorder-outside");
+            let moved = outside.root.join("moved");
+            std::fs::rename(&original, &moved).unwrap();
+            symlink(&moved, &original).unwrap();
+            assert!(!build().contains("already there: nothing to build"));
+            assert!(moved.is_dir());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_recorder_respects_the_compiler_and_cargo_flag_boundaries() {
+    for (variable, label) in [
+        ("RUSTC_WRAPPER", "wrapped"),
+        ("RUSTC_WORKSPACE_WRAPPER", "workspace-wrapper"),
+        ("CARGO_ENCODED_RUSTFLAGS", "encoded"),
+        ("RUSTFLAGS", "path with spaces"),
+    ] {
+        let project = Project::empty(label);
+        small_crate(&project);
+        project.write_script("wrapper", "#!/bin/sh\nexec \"$@\"\n");
+        project.git(&["init", "-q"]);
+        let wrapper = project.root.join("wrapper");
+        let value = if variable.ends_with("WRAPPER") {
+            wrapper.to_str().unwrap()
+        } else {
+            "-Cdebuginfo=0"
+        };
+        let result = project.supercov_with(&["--", "cargo", "test", "-q"], &[(variable, value)]);
+        result.succeeds();
+        let workspace = project
+            .root
+            .join(".supercov/workspaces/workspace")
+            .join(project.root.file_name().unwrap());
+        assert!(!workspace.join(".supercov/recorder").exists(), "{variable}");
+        assert!(
+            result.stderr().contains("Rust coverage: 2 test(s)"),
+            "{}",
+            result.stderr()
+        );
+    }
+    let project = Project::empty("refuse-recorder");
+    small_crate(&project);
+    project.write_script("compiler", "#!/bin/sh\ncase \" $* \" in *' --crate-name supercov_collector_'*) echo recorder-refused >&2; exit 1 ;; esac\nexec rustc \"$@\"\n");
+    project.git(&["init", "-q"]);
+    let compiler = project.root.join("compiler");
+    let result = project.supercov_with(
+        &["--", "cargo", "test"],
+        &[("RUSTC", compiler.to_str().unwrap())],
+    );
+    assert_ne!(result.code(), 0, "{}", result.stderr());
+    assert!(
+        result.stderr().contains("recorder-refused"),
+        "{}",
+        result.stderr()
+    );
 }
 
 /// `--no-run` builds the instrumented copy once and records no run; a run
@@ -3480,6 +4017,16 @@ fn a_no_run_build_that_fails_says_so() {
             vec!["--", "cargo", "test", "--no-run"],
             "diagnostics@2",
             "test fault at diagnostics",
+        ),
+        (
+            vec!["--", "cargo", "test", "--no-run"],
+            "fs.open#rust-build-cache.open-artifact",
+            "rust-build-cache.open-artifact",
+        ),
+        (
+            vec!["--", "cargo", "test", "--no-run"],
+            "fs.read_from#rust-build-cache.read-artifact",
+            "rust-build-cache.read-artifact",
         ),
         (
             vec!["--", "cargo", "test", "--no-run"],
@@ -8019,6 +8566,574 @@ fn a_second_run_restores_the_browser_runtime_the_bundled_modules_import() {
     assert!(file.contains("Lines not executed              0"), "{file}");
 }
 
+/// The normal record is self-contained. A durable run keeps its separate
+/// attempt journal, with the same observations and transport counts.
+#[test]
+fn node_test_stores_local_events_once_and_keeps_durable_journals() {
+    use supercov_engine::evidence_archive::read_archive;
+    let project = Project::empty("node-local-events");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/value.js",
+        "export function sign(n) {\n  if (n > 0) return 1;\n  return 0;\n}\n",
+    );
+    project.write(
+        "test/sign.test.js",
+        r#"import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { sign } from '../src/value.js';
+test('positive', t => {
+  t.after(() => assert.equal(sign(0), 0));
+  assert.equal(sign(2) + sign(3), 2);
+  assert.equal(sign(4), 1);
+});
+"#,
+    );
+    project.git(&["init", "-q"]);
+    let measure = |durable: &str| {
+        project
+            .supercov_with(
+                &["--", "node", "--test"],
+                &[("SUPERCOV_DURABLE_EVIDENCE_EACH_TEST", durable)],
+            )
+            .succeeds();
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        let run = project.supercov(&["runs", "--json"]).json();
+        let id = run["data"]["runs"][0]["id"].as_str().unwrap();
+        let entries = read_archive(
+            &project
+                .root
+                .join(".supercov/runs")
+                .join(id)
+                .join("evidence.raw.gz"),
+        )
+        .unwrap();
+        let result = entries
+            .iter()
+            .find(|entry| entry.path.ends_with(".mcdc.jsonl"))
+            .unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&result.contents).unwrap();
+        let server = record["server"].as_array().unwrap();
+        assert_eq!(server[0]["scope"], record["scope"]);
+        assert!(server.len() > 2);
+        assert!(server[1..].iter().all(|event| event["scope"] == "previous"));
+        let file = format!(
+            "server/attempts/{}.jsonl",
+            record["scope"]["attemptId"].as_str().unwrap()
+        );
+        assert_eq!(
+            entries.iter().any(|entry| entry.path == file),
+            durable == "1"
+        );
+        assert_eq!(
+            summary["data"]["transport"]["scopedServerRecords"],
+            server.len() - 1
+        );
+        // The two positive assertions hit the same statement. Both of
+        // their phases count, including when a probe repeats in the first.
+        let line = project
+            .supercov(&["runs", id, "line", "src/value.js:2", "--json"])
+            .json();
+        assert_eq!(line["data"]["totalTests"], 1, "{line}");
+        assert_eq!(line["data"]["totalPhases"], 3, "{line}");
+        let vectors = project
+            .supercov(&["runs", id, "decision", "src/value.js:2", "--json"])
+            .json();
+        let decision = &vectors["data"]["decisions"][0];
+        assert_eq!(decision["vectors"].as_array().unwrap().len(), 2);
+        (
+            summary["data"]["coverage"].clone(),
+            server.len(),
+            decision["conditions"].clone(),
+        )
+    };
+    assert_eq!(measure("0"), measure("1"));
+}
+
+/// One test can have more observations than fit in a single event block.
+/// Every occurrence still names its own assertion after the run is read.
+#[test]
+fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
+    use supercov_engine::evidence_archive::read_archive;
+    let project = Project::empty("node-many-phases");
+    project.write("package.json", r#"{"type":"module"}"#);
+    // The last assertion comes after the 262,144-event block boundary.
+    let work = "  n++;\n".repeat(150);
+    project.write(
+        "src/value.js",
+        &format!("export function add(n) {{\n{work}  if (n % 2 === 0 && n < 214) {{\n    return n + 1;\n  }}\n  if (n === 1949) {{\n    return -n;\n  }}\n  return n || 0;\n}}\n"),
+    );
+    project.write(
+        "test/add.test.js",
+        r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import { add } from '../src/value.js';
+test('adds', () => {
+  for (let i = 0; i < 1800; i++) {
+    const expected = i === 1799 ? -1949 : i + 150 + Number(i % 2 === 0 && i < 64);
+    assert.equal(add(i), expected);
+  }
+});
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov_with(
+            &["--", "node", "--test"],
+            &[("SUPERCOV_DURABLE_EVIDENCE_EACH_TEST", "0")],
+        )
+        .succeeds();
+    let run = project.supercov(&["runs", "--json"]).json();
+    let id = run["data"]["runs"][0]["id"].as_str().unwrap();
+    let entries = read_archive(
+        &project
+            .root
+            .join(".supercov/runs")
+            .join(id)
+            .join("evidence.raw.gz"),
+    )
+    .unwrap();
+    let result = entries
+        .iter()
+        .find(|e| e.path.ends_with(".mcdc.jsonl"))
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&result.contents).unwrap();
+    let blocks = record["server"]["blocks"].as_array().unwrap();
+    assert!(blocks.len() >= 2);
+    let events: usize = blocks
+        .iter()
+        .flat_map(|block| block["rows"].as_array().unwrap())
+        .map(|row| row[2].as_array().unwrap().len())
+        .sum();
+    // Publication uses the already parsed records. Make the CLI read the
+    // archive itself, including both repeated probes and the single final
+    // hit, and check the rebuilt index against the original.
+    let index = project
+        .root
+        .join(".supercov/runs")
+        .join(id)
+        .join("query-index.v1.bin");
+    let original = std::fs::read(&index).unwrap();
+    // Publication and rebuilding both use phase summaries. Check them
+    // against the full report too, including every vector and line relation.
+    {
+        use supercov_engine::{coverage_index, query_index, run_store};
+        let inventory = run_store::discover_runs(&project.root).unwrap();
+        let stored = run_store::select_run(&inventory, Some(id)).unwrap();
+        let report = run_store::analyze_stored_run(stored).unwrap();
+        let sections = coverage_index::coverage_index_sections(&report).unwrap();
+        // A caller can also supply one full view at a time. It should
+        // produce the same coverage sections, before any mutation data.
+        use coverage_index::{CoverageIndexError, CoverageViewId};
+        let streamed = coverage_index::coverage_index_sections_with_whole_passed(
+            [
+                (CoverageViewId::All, &report.view),
+                (CoverageViewId::Passed, &report.filters.passed),
+                (CoverageViewId::Failed, &report.filters.failed),
+            ]
+            .map(Ok::<_, CoverageIndexError>),
+            report.passed_is_whole,
+        )
+        .unwrap();
+        assert!(!streamed.is_empty() && sections.starts_with(&streamed));
+        let identity = run_store::query_index_identity(stored).unwrap();
+        let full = index.with_file_name("full-report.bin");
+        query_index::write_query_index(&sections, &identity, &full).unwrap();
+        assert!(
+            original == std::fs::read(full).unwrap(),
+            "publication differs from the full report"
+        );
+    }
+    std::fs::remove_file(&index).unwrap();
+    let summary = project.supercov(&["runs", id, "--json"]).json();
+    assert_eq!(summary["data"]["transport"]["scopedServerRecords"], events);
+    let rebuilt = std::fs::read(&index).unwrap();
+    assert!(
+        original == rebuilt,
+        "the archived observations rebuilt a different index"
+    );
+    // The branch is taken in 32 of the first 64 phases. No later
+    // occurrence of those probes may stand in for the other 1768 phases.
+    let reply = project
+        .supercov(&["runs", id, "decision", "src/value.js:152", "--json"])
+        .json();
+    // The phase lists can push the second and third vectors onto later pages.
+    let decision = &reply["data"]["decisions"][0];
+    assert_eq!(decision["totals"]["vectorObservations"], 3, "{reply}");
+    assert_eq!(decision["covered"], true, "{reply}");
+    for (place, count) in [
+        ("src/value.js:2", 1800),
+        ("src/value.js:151", 1800),
+        ("src/value.js:153", 32),
+        ("src/value.js:155", 1768),
+        // Only the last assertion observes this hit, in the second block.
+        ("src/value.js:156", 1),
+        ("src/value.js:158", 1767),
+    ] {
+        let line = project
+            .supercov(&["runs", id, "line", place, "--json"])
+            .json();
+        assert_eq!(line["data"]["totalTests"], 1, "{line}");
+        assert_eq!(line["data"]["totalPhases"], count, "{line}");
+    }
+}
+
+/// Work started in one test can arrive after its result was written.
+/// It belongs to the original attempt even while another test runs.
+#[test]
+fn node_test_joins_late_events_to_the_completed_attempt() {
+    let project = Project::empty("node-late-events");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/value.js",
+        "export function sign(n) {\n  if (n > 0) return 1;\n  return 0;\n}\n",
+    );
+    project.write(
+        "test/sign.test.js",
+        r#"import { test } from 'node:test';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import assert from 'node:assert/strict';
+import { sign } from '../src/value.js';
+let later;
+test('owner', () => {
+  assert.equal(sign(1), 1);
+  later = AsyncLocalStorage.bind(() => sign(0));
+});
+test('neighbour', () => assert.equal(later(), 0));
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "decision", "src/value.js:2", "--json"])
+        .json();
+    let decision = &reply["data"]["decisions"][0];
+    assert_eq!(
+        decision["vectors"].as_array().map(Vec::len),
+        Some(2),
+        "{reply}"
+    );
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/value.js:3", "--json"])
+        .json();
+    assert_eq!(line["data"]["totalTests"], 1, "{line}");
+    assert_eq!(line["data"]["tests"][0]["name"], "owner", "{line}");
+}
+
+/// Even when a test has no separate attempt journal, its last write
+/// must be complete before Supercov can publish a run.
+#[test]
+fn node_test_rejects_a_truncated_local_result() {
+    let project = Project::empty("node-torn-result");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write("src/value.js", "export function value() { return 1; }\n");
+    project.write(
+        "test/value.test.js",
+        r#"import { test } from 'node:test';
+import { readFileSync, readdirSync, truncateSync } from 'node:fs';
+import { join } from 'node:path';
+import { value } from '../src/value.js';
+test('local', () => { value(); });
+process.on('exit', () => {
+  const dir = process.env.SUPERCOV_EVIDENCE_DIR;
+  const path = join(dir, readdirSync(dir).find(name => name.endsWith('.mcdc.jsonl')));
+  const bytes = readFileSync(path);
+  if (JSON.parse(bytes).server[0].type === 'inline-values') truncateSync(path, bytes.length - 1);
+});
+"#,
+    );
+    project.git(&["init", "-q"]);
+    let run = project.supercov(&["--", "node", "--test"]);
+    assert_ne!(run.code(), 0);
+    assert!(
+        run.stderr()
+            .contains(".mcdc.jsonl does not end with a newline"),
+        "{}",
+        run.stderr()
+    );
+}
+
+/// Which process writes its journal first must not decide which vector
+/// appears on page one or which tests witness the condition.
+#[test]
+fn node_test_decision_pages_are_independent_of_worker_names() {
+    let project = Project::empty("node-worker-order");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/value.js",
+        "export function sign(n) {\n  if (n > 0) return 1;\n  return 0;\n}\n",
+    );
+    for n in [0, 1] {
+        project.write(
+            &format!("test/{n}.test.js"),
+            &format!(
+                r#"import {{ test }} from 'node:test';
+import assert from 'node:assert/strict';
+import {{ sign }} from '../src/value.js';
+process.env.SUPERCOV_EXECUTION_LOG_SHARD = process.env.REVERSE === 'yes' ? '{n}' : '{other}';
+test('sign of {n}', () => assert.equal(sign({n}), {n}));
+"#,
+                other = 1 - n
+            ),
+        );
+    }
+    project.git(&["init", "-q"]);
+    let page = |reverse| {
+        project
+            .supercov_with(&["--", "node", "--test"], &[("REVERSE", reverse)])
+            .succeeds();
+        let reply = project
+            .supercov(&[
+                "runs",
+                "latest",
+                "decision",
+                "src/value.js:2",
+                "--limit",
+                "1",
+                "--json",
+            ])
+            .json();
+        let detail = &reply["data"]["decisions"][0];
+        let vectors = &detail["vectors"];
+        let tests = &detail["conditions"][0]["witnessTests"];
+        assert_eq!(vectors.as_array().map(Vec::len), Some(1), "{reply}");
+        assert_eq!(tests.as_array().map(Vec::len), Some(2), "{reply}");
+        (vectors.clone(), tests.clone())
+    };
+    assert_eq!(page("no"), page("yes"));
+}
+
+#[cfg(unix)]
+#[test]
+fn vitest_reexecutes_compiled_modules_with_fresh_observations() {
+    let source = "export function read(yes) {\n  if (yes) {\n    return 3;\n  }\n  return 4;\n}\n";
+    let project = linked_project(
+        "vitest-compiled-inputs",
+        &[
+            ("package.json", r#"{ "name": "inputs", "type": "module" }"#),
+            ("src/read.js", source),
+            (
+                "test/read.test.js",
+                r#"import { expect, it } from "vitest";
+import { read } from "../src/read.js";
+it("reads", () => expect(read(process.env.CHOOSE === "yes")).toBe(Number(process.env.VALUE)));
+"#,
+            ),
+        ],
+    );
+    let check = |choose: &str, value: &str, reached: &str, missed: &str| {
+        project
+            .supercov_with(
+                &["--", "npx", "vitest", "run"],
+                &[("CHOOSE", choose), ("VALUE", value)],
+            )
+            .succeeds();
+        for (place, count) in [(reached, 1), (missed, 0)] {
+            let page = project
+                .supercov(&["runs", "latest", "line", place, "--json"])
+                .json();
+            assert_eq!(page["data"]["totalTests"], count, "{page}");
+            assert_eq!(page["data"]["totalPhases"], count, "{page}");
+        }
+    };
+    check("yes", "3", "src/read.js:3", "src/read.js:5");
+    let cached = project.root.join(".supercov/workspaces/node-compile");
+    assert!(std::fs::read_dir(&cached).unwrap().next().is_some());
+    let marker = cached.join("retained");
+    std::fs::write(&marker, "compiled").unwrap();
+    check("no", "4", "src/read.js:5", "src/read.js:3");
+    project.write("src/read.js", &source.replace("return 3", "return 8"));
+    check("yes", "8", "src/read.js:3", "src/read.js:5");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "compiled");
+    project.supercov(&["runs", "clean"]).succeeds();
+    assert!(!cached.exists());
+}
+
+#[test]
+fn node_compile_cache_rechecks_source_and_imports() {
+    let project = Project::empty("node-compile-edit");
+    project.write("package.json", r#"{"type":"module"}"#);
+    let source =
+        "import choose from './choose.cjs';\nexport function read() { return choose() + 1; }\n";
+    project.write("src/read.js", source);
+    project.write("src/choose.cjs", "module.exports = () => 2;\n");
+    project.write(
+        "test/read.test.js",
+        r#"import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { read } from '../src/read.js';
+test('value', () => assert.equal(read(), Number(process.env.VALUE)));
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("inputs");
+    let check = |value| {
+        project
+            .supercov_with(&["--", "node", "--test"], &[("VALUE", value)])
+            .succeeds();
+    };
+    check("3");
+    project.write("src/choose.cjs", "module.exports = () => 7;\n");
+    check("8");
+    project.write("src/read.js", &source.replace("+ 1", "- 1"));
+    check("6");
+    project.write("src/switch.cjs", "module.exports = () => 4;\n");
+    project.write("src/read.js", &source.replace("choose.cjs", "switch.cjs"));
+    std::fs::remove_file(project.root.join("src/choose.cjs")).unwrap();
+    check("5");
+}
+
+#[cfg(unix)]
+#[test]
+fn node_compile_cache_is_disposable_and_private_to_the_first_copy() {
+    use std::fs;
+    use supercov_engine::lifecycle::ProjectLock;
+    let project = Project::cart("node-cache-bound");
+    let run = || project.supercov(&["--", "node", "--test"]).succeeds();
+    run();
+    let cache = project.root.join(".supercov/workspaces/node-compile");
+    let marker = cache.join("retained");
+    fs::write(&marker, "first").unwrap();
+    let mut lock = ProjectLock::acquire(&project.root, "run-busy", "2026-01-01T00:00:00Z").unwrap();
+    assert_eq!(lock.copy(), 1);
+    fs::File::create(cache.join("large"))
+        .unwrap()
+        .set_len(129 << 20)
+        .unwrap();
+    run();
+    assert!(marker.exists(), "a second copy touched the busy cache");
+    lock.release().unwrap();
+    run();
+    assert!(!marker.exists());
+    assert!(!cache.join("large").exists());
+    let outside = Project::empty("other-cache");
+    outside.write("keep", "outside");
+    std::os::unix::fs::symlink(&outside.root, cache.join("linked")).unwrap();
+    run();
+    assert!(!cache.join("linked").exists());
+    assert_eq!(outside.read("keep"), "outside");
+    for op in ["read_dir", "read_dir entry"] {
+        fs::write(&marker, "stale").unwrap();
+        let site = "javascript-run.node-cache-fits.read-dir";
+        let fault = format!("fs.{op}#{site}");
+        let ran = project.supercov_with(
+            &["--", "node", "--test"],
+            &[("SUPERCOV_TEST_FAULT", &fault)],
+        );
+        assert!(fired_at(&ran.stderr(), site), "{}", ran.stderr());
+        ran.succeeds();
+        assert!(!marker.exists());
+    }
+}
+
+/// A hit before an assertion belongs only to its test even if the clock
+/// gives it the exact timestamp of a later assertion. A hit inside the
+/// assertion still has its recorded phase.
+#[cfg(unix)]
+#[test]
+fn vitest_keeps_hits_before_an_assertion_out_of_its_phase() {
+    let project = linked_project(
+        "vitest-phase-clock",
+        &[
+            (
+                "package.json",
+                r#"{ "name": "phase-clock", "type": "module" }"#,
+            ),
+            (
+                "src/read.js",
+                "export function before() {\n  return 3;\n}\nexport function inside() {\n  return 4;\n}\n",
+            ),
+            (
+                "test/read.test.js",
+                r#"import { expect, it, vi } from "vitest";
+import { before, inside } from "../src/read.js";
+it("reads", () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(123456);
+  try {
+    const value = before();
+    expect(value).toBe(3);
+    expect(inside()).toBe(4);
+  } finally {
+    clock.mockRestore();
+  }
+});
+"#,
+            ),
+        ],
+    );
+    project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
+    let line = |place| {
+        project
+            .supercov(&["runs", "latest", "line", place, "--json"])
+            .json()
+    };
+    let before = line("src/read.js:2");
+    assert_eq!(before["data"]["totalTests"], 1, "{before}");
+    assert_eq!(before["data"]["totalPhases"], 0, "{before}");
+    let inside = line("src/read.js:5");
+    assert_eq!(inside["data"]["totalTests"], 1, "{inside}");
+    assert_eq!(inside["data"]["totalPhases"], 1, "{inside}");
+    assert_eq!(
+        inside["data"]["phases"][0]["source"], "test/read.test.js:8:5",
+        "{inside}"
+    );
+}
+
+/// A hit before an assertion belongs only to its test even if the clock
+/// gives it the exact timestamp of a later assertion. A hit inside the
+/// assertion still has its recorded phase.
+#[cfg(unix)]
+#[test]
+fn node_test_keeps_hits_before_an_assertion_out_of_its_phase() {
+    let project = linked_project(
+        "node-phase-clock",
+        &[
+            (
+                "package.json",
+                r#"{ "name": "phase-clock", "type": "module" }"#,
+            ),
+            (
+                "src/read.js",
+                "export function before() {\n  return 3;\n}\nexport function inside() {\n  return 4;\n}\n",
+            ),
+            (
+                "test/read.test.js",
+                r#"import { it } from "node:test";
+import assert from "node:assert/strict";
+import { before, inside } from "../src/read.js";
+it("reads", () => {
+  const clock = Date.now;
+  Date.now = () => 123456;
+  try {
+    const value = before();
+    assert.equal(value, 3);
+    assert.equal(inside(), 4);
+  } finally {
+    Date.now = clock;
+  }
+});
+"#,
+            ),
+        ],
+    );
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    let line = |place| {
+        project
+            .supercov(&["runs", "latest", "line", place, "--json"])
+            .json()
+    };
+    let before = line("src/read.js:2");
+    assert_eq!(before["data"]["totalTests"], 1, "{before}");
+    assert_eq!(before["data"]["totalPhases"], 0, "{before}");
+    let inside = line("src/read.js:5");
+    assert_eq!(inside["data"]["totalTests"], 1, "{inside}");
+    assert_eq!(inside["data"]["totalPhases"], 1, "{inside}");
+    assert_eq!(
+        inside["data"]["phases"][0]["source"], "test/read.test.js:10:5",
+        "{inside}"
+    );
+}
+
 /// Vitest reads `@vitest-environment` (and `@jest-environment`) anywhere in
 /// a test file; a rewritten file keeps each where the file had it, and each
 /// test runs where it asks to, the project's default a browser-like
@@ -8418,7 +9533,7 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
     let builds = project.root.join("builds.log");
     project.write(
         "package.json",
-        r#"{ "name": "tsc-build-strong", "scripts": { "build": "node count.js && tsc -p ." } }"#,
+        r#"{ "name": "tsc-build-strong", "exports": "./dist/names.js", "scripts": { "build": "node count.js && tsc -p ." } }"#,
     );
     let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules");
     std::os::unix::fs::symlink(
@@ -8437,11 +9552,11 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
     );
     project.write(
         "tsconfig.json",
-        r#"{ "compilerOptions": { "module": "commonjs", "target": "es2022", "outDir": "dist", "rootDir": "src", "strict": true, "types": ["node"] }, "include": ["src"] }"#,
+        r#"{ "compilerOptions": { "module": "commonjs", "target": "es2022", "outDir": "dist", "rootDir": "src", "strict": true, "sourceMap": true, "types": ["node"] }, "include": ["src"] }"#,
     );
     project.write(
         "src/names.ts",
-        "export const label = (name: string) => name.trim() || \"anonymous\";\n\nexport function fee(sum: number) {\n  if (sum > 100) {\n    return 0;\n  }\n  return 5;\n}\n\nexport function* steps(to: number) {\n  for (let at = 1; at <= to; at++) {\n    yield at;\n  }\n}\n",
+        "export const label = (name: string) => name.trim() || \"anonymous\";\n\nexport function fee(sum: number) {\n  if (sum > 100) {\n    return 0;\n  }\n  return 5;\n}\n\nexport function packageFee(sum: number) {\n  return sum * 2;\n}\n\nexport function* steps(to: number) {\n  for (let at = 1; at <= to; at++) {\n    yield at;\n  }\n}\n",
     );
     // `use.ts` has no mutant, so it is checked as written: the types it
     // reads from `names.ts` are what the switches leave them. (A file with a
@@ -8462,6 +9577,10 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
         "tests/built.test.js",
         "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { execFileSync } = require('node:child_process');\nconst run = (...args) => execFileSync(process.execPath, ['dist/main.js', ...args], { encoding: 'utf8' }).trim();\ntest('big orders ship free', () => equal(run(' ann ', '150'), 'ann 0 150'));\ntest('small orders pay, unnamed', () => equal(run('  ', '10'), 'anonymous 5 10'));\ntest('one step', () => equal(run('b', '1'), 'b 5 1'));\n",
     );
+    project.write(
+        "tests/package.test.js",
+        "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { packageFee } = require('tsc-build-strong');\ntest('package fee', () => equal(packageFee(3), 6));\n",
+    );
     // A test file no mutant has for a candidate: no job starts a process
     // for it, as a node:test job starts `node --test` with its own file
     // alone. `started.js`, which node:test loads in each file's process,
@@ -8479,19 +9598,42 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
     );
     project.git(&["init", "-q"]);
     project.commit("fixture");
-    let tested = project
-        .supercov(&[
-            "mutants",
-            "--json",
-            "--",
-            "sh",
-            "-c",
-            "npm run build && node --require ./started.js --test 'tests/*.test.js'",
-        ])
-        .json();
+    let tested = project.supercov(&[
+        "mutants",
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        "npm run build -- --noCheck false && node --require ./started.js --test 'tests/*.test.js'",
+    ]);
+    let said = tested.stderr();
+    let tested = tested.json();
     // Every mutant was tested, through the build: the tests read only
     // `dist/`.
-    assert_eq!(tested["summary"]["error"], 0, "{tested}");
+    assert_eq!(tested["summary"]["error"], 0, "{tested}\n{said}");
+    let listing = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let package_mutant = listing["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mutant| {
+            mutant["id"].as_str().is_some_and(|id| {
+                id.starts_with("src/names.ts:11:") && id.contains("ArithmeticOperator")
+            })
+        })
+        .unwrap_or_else(|| panic!("package-only mutant missing: {listing}"));
+    assert_eq!(
+        package_mutant["strong"]["status"], "killed",
+        "{package_mutant}"
+    );
+    assert!(
+        package_mutant["strong"]["killedBy"]
+            .as_str()
+            .is_some_and(|test| test.contains("package fee")),
+        "{package_mutant}"
+    );
     assert!(
         tested["summary"]["killed"].as_u64().unwrap_or(0) > 5,
         "{tested}"
@@ -8503,6 +9645,85 @@ fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
         "{said}"
     );
     assert!(!said.contains("other"), "{said}");
+}
+
+#[cfg(unix)]
+#[test]
+fn node_test_control_uses_measured_process_teardown() {
+    let project = Project::empty("node-teardown");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(".gitignore", ".supercov/\n");
+    project.write("src/fee.js", "export const fee = (n) => n * 2;\n");
+    project.write(
+        "test/fee.test.js",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { fee } from '../src/fee.js';\ntest('fee', () => { setTimeout(() => {}, 800); assert.equal(fee(3), 6); });\n",
+    );
+    let pass = project.supercov_with(
+        &[
+            "mutants",
+            "--file",
+            "src/fee.js",
+            "--json",
+            "--",
+            "node",
+            "--test",
+        ],
+        &[
+            ("SUPERCOV_STRONG_BASELINE_GRACE_MS", "300"),
+            ("SUPERCOV_STRONG_GRACE_MS", "300"),
+        ],
+    );
+    let said = pass.stderr();
+    let reply = pass.json();
+    assert_eq!(pass.code(), 0, "{reply}\n{said}");
+    assert_eq!(reply["summary"]["error"], 0, "{reply}\n{said}");
+    assert!(
+        reply["summary"]["killed"].as_u64() > Some(0),
+        "{reply}\n{said}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_mutation_gate_fails_on_an_error_before_the_budget_runs_out() {
+    let project = Project::empty("mutation-errors-and-budget");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(".gitignore", ".supercov/\n");
+    project.write("src/fast.js", "export const double = (n) => n * 2;\n");
+    project.write("src/slow.js", "export const triple = (n) => n * 3;\n");
+    project.write("test/fast.test.js",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { double } from '../src/fast.js';\ntest('fast', () => { const result = double(3); if (process.env.SUPERCOV_STRONG_JOB) throw new Error('in all controls'); assert.equal(result, 6); });\n");
+    project.write("test/slow.test.js",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { triple } from '../src/slow.js';\ntest('slow', async () => { if (process.env.SUPERCOV_ACTIVE_MUTANT?.includes('src/slow.js')) await new Promise((done) => setTimeout(done, 60_000)); assert.equal(triple(3), 9); });\n");
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    // Two slow mutants can occupy two workers until the budget expires.
+    // Leave room for the failing controls even when the slow file goes first.
+    let pass = project.supercov_with(
+        &[
+            "runs",
+            "latest",
+            "mutants",
+            "test",
+            "--budget",
+            "8",
+            "--fail-on",
+            "error",
+            "--json",
+        ],
+        &[("SUPERCOV_STRONG_WORKERS", "4")],
+    );
+    let said = pass.stderr();
+    let reply = pass.json();
+    assert_eq!(pass.code(), 1, "{reply}\n{said}");
+    assert!(
+        reply["budget"]["left"].as_u64() > Some(0),
+        "{reply}\n{said}"
+    );
+    assert_eq!(reply["gate"]["failed"], true, "{reply}\n{said}");
+    assert!(
+        said.contains("gate failed on mutation errors"),
+        "{reply}\n{said}"
+    );
 }
 
 /// A build that fails in the switched copy makes every mutant an error that
@@ -10558,6 +11779,26 @@ fn a_module_added_since_the_last_run_is_measured() {
         scope(&project).contains("EXCLUDED  src/off.rs  not compiled by this build"),
         "{}",
         scope(&project)
+    );
+
+    let first = scope(&project);
+    let again = project.supercov(&["--", "cargo", "test", "--doc"]);
+    again.succeeds();
+    assert!(
+        again
+            .stderr()
+            .contains("reusing authenticated instrumented workspace"),
+        "{}",
+        again.stderr()
+    );
+    assert!(again.stdout().contains("1 passed"), "{}", again.stdout());
+    assert_eq!(scope(&project), first);
+    let refused = project.supercov(&["--", "cargo", "test", "--doc", "--no-run"]);
+    assert_eq!(refused.code(), 1);
+    assert!(
+        refused
+            .stderr()
+            .contains("rustdoc builds each doctest when it runs")
     );
 
     let grow = |module: &str, value: u32| {
@@ -12848,6 +14089,416 @@ fn a_changed_helper_reaches_the_tests_that_load_it_and_an_unplaced_one_reaches_a
 /// In a Rust run every project file that is neither source nor a manifest is
 /// configuration to the fingerprint; `tests affected` reads such a file as a
 /// helper, and only Cargo's own configuration as a change to every test.
+#[test]
+fn rust_serial_doctests_observe_the_same_worker_limit() {
+    // The pair of tests in b.rs is batched when the environment alone
+    // selects one worker. The single test in a.rs still runs first.
+    for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads", "1"][..])] {
+        let project = Project::empty("rust-serial-docs");
+        small_crate(&project);
+        project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+        project.write(
+            "src/a.rs",
+            r#"/// ```
+/// std::fs::write("serial-step", w::a::first().to_string()).unwrap();
+/// ```
+pub fn first() -> u32 {
+    42
+}
+"#,
+        );
+        project.write(
+            "src/b.rs",
+            r#"/// ```
+/// assert_eq!(std::fs::read_to_string("serial-step").unwrap(), "42");
+/// ```
+/// ```
+/// assert_eq!(w::b::second(), 7);
+/// ```
+pub fn second() -> u32 {
+    7
+}
+"#,
+        );
+        project.git(&["init", "-q"]);
+        let mut args = vec!["--", "cargo", "test", "--doc"];
+        args.extend_from_slice(extra);
+        let ran = project.supercov_with(&args, &[("RUST_TEST_THREADS", setting)]);
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        assert!(
+            ran.stderr().contains("Rust coverage: 3 test(s)"),
+            "{}",
+            ran.stderr()
+        );
+    }
+}
+
+#[test]
+fn rust_lone_patterns_record_exhaustion_but_not_a_break_as_a_miss() {
+    let project = Project::empty("rust-pattern");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn scan(mut values: &[Option<i32>]) {
+    while let Some((head, tail)) = values.split_first() {
+        if let Some(value) = head {
+            if *value == 0 { break; }
+        }
+        if (if let Some(inner) = head { *inner < 0 } else { false }) { return; }
+        values = tail;
+    }
+}
+
+#[test]
+fn breaks() { scan(&[None, Some(0)]); }
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    let decision = |line: &str| {
+        project
+            .supercov(&["runs", "latest", "decision", line])
+            .succeeds()
+    };
+    let loop_result = decision("src/lib.rs:2");
+    assert!(
+        loop_result.contains("T -> T") && !loop_result.contains("F -> F"),
+        "{loop_result}"
+    );
+    contains_all(&decision("src/lib.rs:3"), &["F -> F", "T -> T"]);
+    project.edit("src/lib.rs", "Some(0)", "Some(1)");
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    contains_all(&decision("src/lib.rs:2"), &["T -> T", "F -> F"]);
+}
+
+#[test]
+fn rust_parallel_tests_have_distinct_temporary_directories() {
+    let scratch = Project::empty("rust-temp-parent");
+    let parent = scratch.root.to_str().unwrap();
+    let project = Project::empty("rust-parallel-temp");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn claim() {
+    let dir = std::env::temp_dir();
+    assert!(dir.starts_with(std::env::var("TEMP_PARENT").unwrap()));
+    std::fs::create_dir(dir.join("case-0")).unwrap();
+}
+
+#[test]
+fn first() { claim(); }
+
+#[test]
+fn second() { claim(); }
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--lib", "--", "--test-threads=2"],
+            &[
+                ("TMPDIR", parent),
+                ("TMP", parent),
+                ("TEMP", parent),
+                ("TEMP_PARENT", parent),
+            ],
+        )
+        .succeeds();
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:4"])
+        .succeeds();
+    assert!(line.contains("first") && line.contains("second"), "{line}");
+    assert!(!scratch.root.join("case-0").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_parallel_tests_share_worker_build_locks_across_integration_tests() {
+    let scratch = Project::empty("worker-temp");
+    let project = Project::empty("worker-lock");
+    small_crate(&project);
+    project.edit(
+        "Cargo.toml",
+        "[workspace]",
+        "[workspace]\nmembers = [\"edge\"]",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub fn build_once() {
+    let ready = std::env::temp_dir().join(std::env::var("SUPERCOV_RUN_ID").unwrap());
+    let lock = std::fs::File::create(ready.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    if !ready.exists() {
+        let output = std::path::PathBuf::from(std::env::var_os("BUILD_DIR").unwrap());
+        std::fs::File::create_new(output.join("bundle")).expect("rebuilt a watched bundle");
+        std::fs::write(ready, "").unwrap();
+    }
+}
+
+#[test]
+fn ordinary() {
+    std::fs::create_dir(std::env::temp_dir().join("case-0")).unwrap();
+}
+
+#[test]
+fn another() { ordinary(); }
+"#,
+    );
+    project.write(
+        "edge/Cargo.toml",
+        "[package]\nname = \"edge\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nw = { path = \"..\" }\n",
+    );
+    project.write("edge/src/lib.rs", "pub fn edge() {}\n");
+    project.write(
+        "edge/wrangler.toml",
+        "name = \"edge\"\nmain = \"build/index.js\"\n[build]\ncommand = \"worker-build --release\"\n",
+    );
+    project.write_script("bin/wrangler", "#!/bin/sh\necho wrangler\n");
+    project.write(
+        "edge/tests/launch.rs",
+        "#[test] fn first() { w::build_once(); }\n",
+    );
+    project.write(
+        "tests/launch.rs",
+        "#[test] fn second() { w::build_once(); }\n",
+    );
+    project.git(&["init", "-q"]);
+    let path = format!(
+        "{}:{}",
+        project.root.join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    project
+        .supercov_with(
+            &[
+                "--",
+                "cargo",
+                "test",
+                "--workspace",
+                "--tests",
+                "--",
+                "--test-threads=2",
+            ],
+            &[
+                ("PATH", &path),
+                ("TMPDIR", scratch.root.to_str().unwrap()),
+                ("BUILD_DIR", scratch.root.to_str().unwrap()),
+            ],
+        )
+        .succeeds();
+    let line = |site: &str| {
+        project
+            .supercov(&["runs", "latest", "line", site])
+            .succeeds()
+    };
+    let locked = line("src/lib.rs:4");
+    assert!(
+        locked.contains("first") && locked.contains("second"),
+        "{locked}"
+    );
+    let built = line("src/lib.rs:7");
+    assert_ne!(built.contains("first"), built.contains("second"), "{built}");
+    assert!(!scratch.root.join("case-0").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_parallel_tests_stop_when_the_temporary_parent_disappears() {
+    let scratch = Project::empty("rust-temp-unavailable");
+    let parent = scratch.root.join("parent");
+    let target = scratch.root.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &parent).unwrap();
+    let project = Project::empty("rust-temp-failure");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"fn remove_parent() {
+    // Whichever worker finishes first blocks the third launch.
+    let path = std::env::var("TEMP_PARENT").unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(!std::path::Path::new(&path).exists());
+}
+
+#[test]
+fn a_first() { remove_parent(); }
+
+#[test]
+fn b_second() { remove_parent(); }
+
+#[test]
+fn c_must_not_start() {
+    std::fs::write("unexpected", "ran").unwrap();
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    let path = parent.to_str().unwrap();
+    let ran = project.supercov_with(
+        &["--", "cargo", "test", "--lib", "--", "--test-threads=2"],
+        &[("TMPDIR", path), ("TEMP_PARENT", path)],
+    );
+    assert_ne!(ran.code(), 0);
+    assert!(
+        ran.stderr().contains("could not launch Rust test process"),
+        "{}",
+        ran.stderr()
+    );
+    assert!(!project.root.join("unexpected").exists());
+}
+
+#[test]
+fn rust_results_across_worker_batches_keep_their_own_hits() {
+    let project = Project::empty("rust-results");
+    small_crate(&project);
+    let mut source = String::from(
+        "pub fn pick(n: u32) -> u32 {\n    if n == 64 {\n        return 9;\n    }\n    0\n}\n",
+    );
+    for n in 0..66 {
+        let expected = if n == 64 { 9 } else { 0 };
+        source.push_str(&format!(
+            "#[test] fn case_{n:02}() {{ assert_eq!(pick({n}), {expected}); }}\n"
+        ));
+    }
+    project.write("src/lib.rs", &source);
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    let run = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(run["data"]["tests"], 66, "{run}");
+    let hit = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:3"])
+        .succeeds();
+    assert!(
+        hit.contains("case_64") && !hit.contains("case_63") && !hit.contains("case_65"),
+        "{hit}"
+    );
+}
+
+/// The latest successful run supplies durations. The long test and one
+/// other test must enter before either short test can finish. No sleep
+/// decides the order: each short test waits for the long one's signal.
+#[test]
+fn rust_parallel_tests_start_the_slowest_case_early_and_keep_each_result() {
+    let project = Project::empty("rust-duration-order");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn value() -> u32 { 42 }
+#[cfg(test)]
+fn short() {
+    if let Some(flag) = std::env::var_os("LONG_TEST_STARTED") {
+        let start = std::time::Instant::now();
+        while !std::path::Path::new(&flag).exists() {
+            assert!(start.elapsed().as_secs() < 15, "long case still queued");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+#[test] fn a() { short(); }
+#[test] fn b() { short(); }
+#[test] fn z() {
+    if let Some(flag) = std::env::var_os("LONG_TEST_STARTED") {
+        std::fs::write(flag, "").unwrap();
+    }
+    assert_eq!(value(), 42);
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    let command = ["--", "cargo", "test", "--lib", "--", "--test-threads=2"];
+    project.supercov(&command).succeeds();
+    let file = format!(".supercov/runs/{}/test-executions.json", project.latest());
+    let mut previous: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
+    let tests = previous["tests"].as_array_mut().unwrap();
+    assert_eq!(tests.len(), 3);
+    for record in tests {
+        let name = record["test"]["name"].as_str().unwrap();
+        record["durationMs"] = match name {
+            "src/lib.rs::z" => 10000.into(),
+            "src/lib.rs::a" => 1.into(),
+            _ => serde_json::Value::Null,
+        };
+    }
+    project.write(&file, &previous.to_string());
+    let signal = Project::empty("rust-duration-signal");
+    let flag = signal.root.join("started");
+    let ran = project.supercov_with(&command, &[("LONG_TEST_STARTED", flag.to_str().unwrap())]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(flag.is_file());
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:1"])
+        .succeeds();
+    assert!(
+        line.contains("::z") && !line.contains("::a") && !line.contains("::b"),
+        "{line}"
+    );
+    // Unavailable history is never a reason to lose a test.
+    let history = || format!(".supercov/runs/{}/test-executions.json", project.latest());
+    for (operation, site) in [
+        ("read_dir", "run-store.discover-runs"),
+        ("read", "rust-test-runner.read-history"),
+    ] {
+        let fault = format!("fs.{operation}#{site}");
+        let ran = project.supercov_with(&command, &[("SUPERCOV_TEST_FAULT", &fault)]);
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        assert!(fired_at(&ran.stderr(), site), "{}", ran.stderr());
+        let published: serde_json::Value = serde_json::from_str(&project.read(&history())).unwrap();
+        assert_eq!(published["tests"].as_array().unwrap().len(), 3);
+    }
+    std::fs::remove_file(project.root.join(history())).unwrap();
+    project.supercov(&command).succeeds();
+    let path = project.root.join(history());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    project.supercov(&command).succeeds();
+    project.write(&history(), "{");
+    project.supercov(&command).succeeds();
+}
+
+#[test]
+fn rust_serial_tests_finish_in_order_and_keep_distinct_evidence() {
+    for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads=1"][..])] {
+        let project = Project::empty("rust-serial");
+        small_crate(&project);
+        project.write(
+            "src/lib.rs",
+            r#"pub fn first() -> u32 {
+    42
+}
+
+#[test]
+fn a_write() {
+    std::fs::write("serial-step", first().to_string()).unwrap();
+}
+
+#[test]
+fn b_read() {
+    assert_eq!(std::fs::read_to_string("serial-step").unwrap(), "42");
+}
+"#,
+        );
+        project.git(&["init", "-q"]);
+        let mut args = vec!["--", "cargo", "test", "--lib"];
+        args.extend_from_slice(extra);
+        project
+            .supercov_with(&args, &[("RUST_TEST_THREADS", setting)])
+            .succeeds();
+        let line = project
+            .supercov(&["runs", "latest", "line", "src/lib.rs:2"])
+            .succeeds();
+        assert!(
+            line.contains("a_write") && !line.contains("b_read"),
+            "{line}"
+        );
+    }
+}
+
 #[test]
 fn a_rust_run_reads_a_data_file_as_a_helper_and_cargo_configuration_as_every_test() {
     let project = Project::empty("rust-helpers");
@@ -17420,6 +19071,155 @@ fn a_per_name_doctest_pass_must_run_its_doctest_alone_and_once() {
     assert!(output.contains("could not launch"), "{output}");
 }
 
+#[test]
+fn rustdoc_checks_the_example_but_does_not_diagnose_generated_parentheses() {
+    let project = Project::empty("rustdoc-generated-parens");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"/// ```
+/// assert!(w::between(3));
+/// ```
+///
+/// ```compile_fail
+/// #![deny(unused_parens)]
+/// if (w::between(3)) {}
+/// ```
+pub fn between(n: u32) -> bool {
+    if n > 1 && n < 8 {
+        return true;
+    }
+    false
+}
+"#,
+    );
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov_with(
+        &["--", "cargo", "test", "--doc"],
+        &[("RUSTDOCFLAGS", "-D warnings")],
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 2 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:11"])
+        .succeeds();
+    assert!(line.contains("src/lib.rs - between (line 1)"), "{line}");
+    assert!(!line.contains("line 5)"), "{line}");
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_doctest_batches_only_assign_examples_that_run() {
+    let project = Project::empty("shared-doctest-batches");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    );
+    let mut source = String::new();
+    for n in 0..20 {
+        let mode = ["", "ignore", "no_run", "should_panic", "compile_fail"][n % 5];
+        let tail = match mode {
+            "should_panic" => "panic!(\"expected\");",
+            "compile_fail" => "w::missing();",
+            _ => "",
+        };
+        source += &format!(
+            "/// ```{mode}\n/// w::f{n}(); {tail}\n/// ```\npub fn f{n}() -> u32 {{\n    {n}\n}}\n\n"
+        );
+    }
+    project.write("src/lib.rs", &source);
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let args = ["--", "cargo", "test", "--doc", "-q"];
+    let ran = project.supercov_with(&args, &[("RUST_TEST_THREADS", "2")]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 20 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+    for n in 0..20 {
+        let query = format!("src/lib.rs:{}", 7 * n + 5);
+        let line = project
+            .supercov(&["runs", "latest", "line", &query])
+            .succeeds();
+        let own = format!("src/lib.rs - f{n} (line {})", 7 * n + 1);
+        if matches!(n % 5, 0 | 3) {
+            assert!(
+                line.contains(&own) && line.contains("(1 covering test)"),
+                "{line}"
+            );
+        } else {
+            assert!(!line.contains("src/lib.rs - f"), "{line}");
+        }
+    }
+
+    let wrapper = "env:SUPERCOV_DOCTEST_WRAPPER_ROOT/";
+    for (process, op, site) in [
+        (wrapper, "open_with", "launcher-open"),
+        (wrapper, "write_all", "launcher-write"),
+        (wrapper, "read", "batch-name.read"),
+        (wrapper, "read_dir", "list-invocations"),
+        (wrapper, "read_dir entry", "list-invocations"),
+        ("", "read_dir", "list-packages"),
+        ("", "read_dir entry", "list-packages"),
+    ] {
+        let site = format!("rust-owned-doctests.{site}");
+        let fault = format!("{process}fs.{op}#{site}");
+        let ran = project.supercov_with(
+            &args,
+            &[("RUST_TEST_THREADS", "2"), ("SUPERCOV_TEST_FAULT", &fault)],
+        );
+        let said = format!("{}{}", ran.stdout(), ran.stderr());
+        assert_ne!(ran.code(), 0, "{fault}: {said}");
+        assert!(fired_at(&said, &site), "{fault}: {said}");
+    }
+}
+
+#[test]
+fn doctests_of_one_large_file_keep_each_tests_own_lines() {
+    let project = Project::empty("large-doctest-file");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    );
+    let source = (0..20).map(|n| format!(
+        "/// ```\n/// assert_eq!(w::f{n}(), {n});\n/// ```\npub fn f{n}() -> u32 {{\n    {n}\n}}\n\n"
+    )).collect::<String>();
+    project.write("src/lib.rs", &source);
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov(&["--", "cargo", "test", "--doc", "-q"]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 20 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+    for n in 0..20 {
+        let query = format!("src/lib.rs:{}", 7 * n + 5);
+        let line = project
+            .supercov(&["runs", "latest", "line", &query])
+            .succeeds();
+        assert!(
+            line.contains(&format!("src/lib.rs - f{n} (line {})", 7 * n + 1)),
+            "{line}"
+        );
+        assert!(line.contains("(1 covering test)"), "{line}");
+    }
+}
+
 /// The doctests of one file run in one rustdoc, one after another, each
 /// named by the line its harness printed as it started it: every doctest
 /// is a test of its own, with its own evidence, as when each ran alone. A
@@ -17435,11 +19235,17 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
         );
         project.write(
             "src/lib.rs",
-            "pub mod one;\n\n/// ```\n/// assert_eq!(w::double(1), 2);\n/// ```\npub fn double(n: u32) -> u32 {\n    if n == 0 { 0 } else { n * 2 }\n}\n\n/// ```\n/// assert_eq!(w::half(4), 2);\n/// ```\n///\n/// ```should_panic\n/// w::half(1);\n/// ```\npub fn half(n: u32) -> u32 {\n    assert!(n % 2 == 0, \"odd\");\n    n / 2\n}\n",
+            "pub mod one; pub mod earlier;\n\n/// ```\n/// assert_eq!(w::double(1), 2);\n/// ```\npub fn double(n: u32) -> u32 {\n    if n == 0 { 0 } else { n * 2 }\n}\n\n/// ```\n/// assert_eq!(w::half(4), 2);\n/// ```\n///\n/// ```should_panic\n/// w::half(1);\n/// ```\npub fn half(n: u32) -> u32 {\n    assert!(n % 2 == 0, \"odd\");\n    n / 2\n}\n",
         );
         project.write(
             "src/one.rs",
             "/// ```\n/// assert_eq!(w::one::one(), 1);\n/// ```\npub fn one() -> u32 {\n    1\n}\n",
+        );
+        // A shorter batch sorts before lib.rs by path. Running the longer
+        // one first must preserve which tests reached which function.
+        project.write(
+            "src/earlier.rs",
+            "/// ```\n/// assert_eq!(w::earlier::add(1), 2);\n/// ```\n///\n/// ```\n/// assert_eq!(w::earlier::add(3), 4);\n/// ```\npub fn add(n: u32) -> u32 {\n    n + 1\n}\n",
         );
         project.write(".gitignore", "target/\n");
         project.git(&["init", "-q"]);
@@ -17450,7 +19256,7 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
     let ran = project.supercov(&["--", "cargo", "test", "-q"]);
     assert_eq!(ran.code(), 0, "{}", ran.stderr());
     assert!(
-        ran.stderr().contains("Rust coverage: 4 test(s)"),
+        ran.stderr().contains("Rust coverage: 6 test(s)"),
         "{}",
         ran.stderr()
     );
@@ -17469,6 +19275,16 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
         "{line}"
     );
 
+    let earlier = project
+        .supercov(&["runs", "latest", "line", "src/earlier.rs:9"])
+        .succeeds();
+    assert!(
+        earlier.contains("src/earlier.rs - earlier::add (line 1)")
+            && earlier.contains("src/earlier.rs - earlier::add (line 5)")
+            && !earlier.contains("src/lib.rs -"),
+        "{earlier}"
+    );
+
     let stand_in = "env:SUPERCOV_DOCTEST_WRAPPER_ROOT/";
     for (fault, place) in [
         (
@@ -17476,12 +19292,16 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
             "rust-owned-doctests.run-batched.launch",
         ),
         (
-            format!("{stand_in}wait#rust-owned-doctests.run-batched.reap"),
-            "rust-owned-doctests.run-batched.reap",
+            format!("{stand_in}fs.open_with#rust-owned-doctests.run-batched.open"),
+            "rust-owned-doctests.run-batched.open",
         ),
         (
-            "__doctest-runner/fs.write#rust-owned-doctests.asked-name.write".to_owned(),
-            "rust-owned-doctests.asked-name.write",
+            format!("{stand_in}fs.read#rust-owned-doctests.run-batched.read"),
+            "rust-owned-doctests.run-batched.read",
+        ),
+        (
+            "__doctest-runner/fs.read#rust-owned-doctests.batch-name.read".to_owned(),
+            "rust-owned-doctests.batch-name.read",
         ),
     ] {
         let project = crate_with_doctests("doctest-batch-steps");
@@ -17513,6 +19333,10 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
                 project.root.join(binary).to_str().unwrap(),
             ],
             &[
+                (
+                    "SUPERCOV_DOCTEST_BATCH_OUTPUT",
+                    directory.join("harness.out").to_str().unwrap(),
+                ),
                 ("FAKE_RUSTDOC_DIR", directory.to_str().unwrap()),
                 // Neither makes this the wrapper or a merged harness's
                 // child: the runtool is named by its argument, and a child
@@ -17528,6 +19352,86 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
             .unwrap_or_default();
         (ran, record)
     };
+    // A finished case is never credited with a later binary's evidence.
+    let (ran, record) = runtool(
+        "no-active",
+        "batched",
+        "bin/doctest",
+        &[("harness.out", "test src/lib.rs - a (line 1) ... ok\n")],
+        "",
+    );
+    let output = ran.exits(101);
+    assert!(
+        output.contains("did not name the active doctest"),
+        "{output}"
+    );
+    assert!(record.is_null());
+    // Test output is never a merged-harness announcement in a batch.
+    project.write_script(
+        "bin/intentional-failure",
+        "#!/bin/sh\necho 'running 0 tests'\necho 'own stderr' >&2\nexit 42\n",
+    );
+    let (ran, record) = runtool(
+        "batch-output",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - a (line 1) ... ")],
+        "",
+    );
+    assert_eq!(ran.code(), 42, "{}", ran.stderr());
+    assert!(ran.stdout().contains("running 0 tests"));
+    assert!(ran.stderr().contains("own stderr"));
+    assert_eq!(record["kind"], "standalone");
+    assert_eq!(record["name"], "src/lib.rs - a (line 1)");
+    // A dangling link is absent to the initial existence check but
+    // occupied to exclusive creation, just like a concurrent claim.
+    let claims = project.root.join("occupied/invocations");
+    std::fs::create_dir_all(&claims).unwrap();
+    let first = claims.join("00000000.claim");
+    std::os::unix::fs::symlink("missing", &first).unwrap();
+    let (ran, record) = runtool(
+        "occupied",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - c (line 3) ... ")],
+        "",
+    );
+    ran.exits(42);
+    assert!(record.is_null());
+    assert!(first.is_symlink());
+    let next: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(claims.join("00000001.json")).unwrap()).unwrap();
+    assert_eq!(next["name"], "src/lib.rs - c (line 3)");
+    let (ran, record) = runtool(
+        "unrecorded-batch",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - d (line 4) ... ")],
+        "fs.write#rust-owned-doctests.doctest-runtool-inner.write-batch-record",
+    );
+    let error = ran.exits(101);
+    assert!(
+        fired_at(
+            &error,
+            "rust-owned-doctests.doctest-runtool-inner.write-batch-record"
+        ),
+        "{error}"
+    );
+    assert!(!error.contains("own stderr"), "{error}");
+    assert!(record.is_null());
+    let (ran, _) = runtool(
+        "missing-binary",
+        "batched",
+        "bin/missing",
+        &[("harness.out", "test src/lib.rs - b (line 2) ... ")],
+        "",
+    );
+    ran.exits(101);
+    assert!(
+        std::fs::read_to_string(project.root.join("missing-binary.error"))
+            .unwrap()
+            .contains("could not launch")
+    );
     // A binary listing nothing leaves no listing behind.
     let (ran, record) = runtool("empty-list", "list", "bin/doctest", &[], "");
     ran.succeeds();
@@ -17557,8 +19461,8 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
             .contains("test fault at fs (rust-owned-doctests.doctest-runtool-inner.write-record-2"),
         "{output}"
     );
-    // A merged harness whose children's records went missing reports its
-    // cases without evidence.
+    // Losing the records must not turn a successful example into one
+    // that passed without ever running its instrumented code.
     let order = r#"["src/lib.rs - a (line 1)"]"#;
     let (ran, record) = runtool(
         "children-gone",
@@ -17566,16 +19470,28 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
         "bin/harness",
         &[
             ("merged-order.json", order),
-            ("merged.sh", "rm -rf \"$SUPERCOV_DOCTEST_CHILD_DIR\"\n"),
+            ("merged.sh", "rmdir \"$SUPERCOV_DOCTEST_CHILD_DIR\"\n"),
             ("merged.out", "test src/lib.rs - a (line 1) ... ok\n"),
         ],
         "",
     );
-    ran.succeeds();
-    assert_eq!(
-        record,
-        serde_json::json!({"kind": "merged", "cases": [{"name": "src/lib.rs - a (line 1)", "status": "passed", "evidence": null}]})
-    );
+    ran.exits(101);
+    assert!(record.is_null());
+    // A quiet harness needs the wrapper's selection and source directory
+    // to tell ignored examples from compiled examples.
+    for (name, extra) in [
+        ("no-selection", None),
+        ("bad-selection", Some("not json")),
+        ("no-manifest", Some(order)),
+    ] {
+        let mut files = vec![("merged-order.json", order), ("merged.out", "")];
+        if let Some(selected) = extra {
+            files.push(("merged-selected.json", selected));
+        }
+        let (ran, record) = runtool(name, "merged", "bin/harness", &files, "");
+        ran.exits(101);
+        assert!(record.is_null());
+    }
     // A child ran for a case the harness never reported.
     let (ran, _) = runtool(
         "stray-child",
@@ -18046,6 +19962,15 @@ fn ctrl_c_during_a_go_python_ruby_or_jvm_run_exits_as_the_signal_and_publishes_n
         );
         project.write("w_test.go", "package w\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestWaits(t *testing.T) {\n\tif Double(2) != 4 {\n\t\tt.Fatal(\"double\")\n\t}\n\tfmt.Println(\"waiting now\")\n\ttime.Sleep(60 * time.Second)\n}\n");
         project.git(&["init", "-q"]);
+        // A fresh Go cache can take the entire terminal wait to build the
+        // standard library. Compile the fixture without running it before
+        // the wait begins. Supercov still builds and runs its measured copy.
+        let build = std::process::Command::new(go)
+            .current_dir(&project.root)
+            .args(["test", "-c", "-o", "/dev/null", "."])
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{build:?}");
         interrupt(&project, &["--", go, "test", "-v", "./..."], "waiting now");
     }
     let project = Project::empty("interrupt-python");
@@ -18418,9 +20343,9 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.canonicalize@1",
             "fs.read_dir@2",
             "fs.file_type@1",
-            "fs.create_dir_all@9",
-            "fs.rename@6",
-            "fs.open@10",
+            "fs.create_dir_all#rust-owned-doctests.packages => rust-owned-doctests.packages",
+            "fs.rename#lifecycle.publish-metadata => lifecycle.publish-metadata",
+            "fs.open_with#evidence-archive.write-entries.open-with => evidence-archive.write-entries.open-with",
             "fs.canonicalize@9",
             "fs.canonicalize@10",
             "fs.canonicalize@11",
@@ -18429,12 +20354,14 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read_to_string@5",
             "fs.read_to_string@6",
             "fs.write@3",
-            "fs.write@4",
-            "fs.create_dir_all@8",
-            "fs.create_dir_all@10",
-            "fs.rename@3",
-            "fs.open@5",
-            "fs.file_type@9",
+            "fs.write#rust-project.write-runtime => rust-project.write-runtime",
+            "fs.create_dir_all#rust-test-runner.evidence-root => rust-test-runner.evidence-root",
+            "fs.create_dir_all#rust-build-cache.write => rust-build-cache.write",
+            "fs.rename#rust-build-cache.write => rust-build-cache.write",
+            // The fifth open can be the optional archive directory sync on
+            // Windows. Name the binary and the completed archive separately.
+            "fs.open#rust-build-cache.open-artifact => rust-build-cache.open-artifact",
+            "fs.file_type#rust-runtime.region-file-type => rust-runtime.region-file-type",
             "fs.read@10",
             "fs.read@11",
             // The lock and recovery, the inputs captured and digested, the
@@ -18449,16 +20376,16 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read@5",
             "fs.open@1",
             "fs.read_dir@5",
-            "fs.create_dir_all@7",
+            "fs.create_dir_all#rust-run.target => rust-run.target",
             "fs.read_dir@11",
             "fs.read_dir#7@3",
-            "fs.create_dir_all#10",
-            "fs.create_dir_all#11",
-            "fs.create_dir_all#17",
+            "fs.create_dir_all#evidence-archive.write-entries.create-dir-all => evidence-archive.write-entries.create-dir-all",
+            "fs.create_dir_all#rust-run.discard-evidence => rust-run.discard-evidence",
+            "fs.create_dir_all#rust-run.finalize => rust-run.finalize",
             "fs.canonicalize#12",
             "fs.canonicalize#13",
             "fs.canonicalize#14",
-            "fs.create_dir#2",
+            "fs.create_dir#rust-test-runner.test-evidence-directory => rust-test-runner.test-evidence-directory",
             "fs.read_dir#8",
             // The doctest runner: Supercov's own path resolved, the packages
             // it recorded listed and read, a doctest's evidence listed.
@@ -18481,6 +20408,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "spawn",
             // The store of copies made.
             "fs.create_dir_all#workspace.ensure-container => workspace.ensure-container",
+            "fs.open#lifecycle.hash-evidence => lifecycle.hash-evidence",
         ],
     );
     // A binary none of whose tests were asked for is listed again for how
@@ -18500,11 +20428,11 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             small_crate,
             &["--", "cargo", "nextest", "run"],
             &[
-                "fs.write@5",
+                "fs.write#rust-owned-nextest.write-plan => rust-owned-nextest.write-plan",
                 // The attempts' directory, Supercov's own path, Cargo's
                 // runner configuration resolved, the attempts listed and
                 // read, an attempt's evidence listed.
-                "fs.create_dir_all#8",
+                "fs.create_dir_all#rust-owned-nextest.attempts => rust-owned-nextest.attempts",
                 "fs.canonicalize#12",
                 "fs.canonicalize#5@3",
                 "fs.read_dir#8",
@@ -18538,10 +20466,10 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
 #[test]
 fn a_rust_run_that_cannot_put_its_wrangler_in_place_says_so() {
     for fault in [
-        "fs.create_dir_all@11",
-        "fs.write@5",
-        "fs.set_permissions@1",
-        "fs.write@6",
+        "fs.create_dir_all#rust-worker.stand-in-tools",
+        "fs.write#rust-worker.stand-in-script",
+        "fs.set_permissions#rust-worker.stand-in-mode",
+        "fs.write#rust-worker.inspector-hook",
     ] {
         let project = Project::empty("worker-stand-in");
         small_crate(&project);
@@ -18580,7 +20508,7 @@ fn a_rust_run_that_cannot_put_its_wrangler_in_place_says_so() {
             .succeeds();
         // With no wrangler installed there is none to stand in for: a test
         // that looks for one finds none, as it would without Supercov.
-        if fault != "fs.write@6" {
+        if fault != "fs.write#rust-worker.inspector-hook" {
             continue;
         }
         let bare = std::env::split_paths(&std::env::var_os("PATH").unwrap())
@@ -18762,6 +20690,8 @@ fn v8_coverage_files_read_as_without_supercov() {
         .status()
         .unwrap();
     assert!(status.success());
+    // Warm Node first. V8 still needs the same function ranges as on a fresh run.
+    project.supercov(&["--", "node", "--test"]).succeeds();
     let measured = project.root.join("v8-measured");
     project
         .supercov_with(
@@ -19829,8 +21759,13 @@ fn a_workspace_whose_git_repository_cannot_be_made_runs_without_one() {
 #[test]
 fn a_run_that_cannot_bring_back_what_its_tests_wrote_says_so() {
     for (fault, said) in [
-        ("fs.read_dir@54", "workspaces"),
-        ("fs.read_dir@55", "/out"),
+        // The baseline visits the root, src and test. Target the second
+        // walk by name, independently of any cache reads in between.
+        (
+            "fs.read_dir#workspace.walk-output-files.read-dir@4",
+            "workspaces",
+        ),
+        ("fs.read_dir#workspace.walk-output-files.read-dir@5", "/out"),
         ("fs.read#workspace.naming-the-project.read", "workspaces"),
         ("fs.create_dir_all@19", "/out: injected fault at fs"),
         ("fs.write@6", "out/note.txt"),
@@ -20084,8 +22019,20 @@ fn a_javascript_run_whose_record_step_fails_says_so() {
         let project = Project::cart("js-records");
         project.write(".gitignore", "out/\nnode_modules/\n");
         project.commit("ignore");
-        let ran =
-            project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
+        // A local attempt can finish without a server directory. Use
+        // a durable journal when injecting the failure that removes it.
+        let durable = if fault.ends_with("remove-stored-tree-deferred-4") {
+            "1"
+        } else {
+            "0"
+        };
+        let ran = project.supercov_with(
+            &["--", "node", "--test"],
+            &[
+                ("SUPERCOV_TEST_FAULT", fault),
+                ("SUPERCOV_DURABLE_EVIDENCE_EACH_TEST", durable),
+            ],
+        );
         let stderr = ran.stderr();
         assert_eq!(ran.code(), 1, "{fault}: {stderr}");
         assert!(
@@ -20245,20 +22192,22 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
 #[test]
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
-        ("fs.rename@49", "runtime.d.mts"),
-        ("fs.rename@50", "playwright.mjs"),
-        ("fs.rename@52", "playwright.config.mjs"),
-        ("fs.rename@53", "vitest.config.mjs"),
-        ("fs.rename@55", ".layout/src/cart.js.json"),
-        ("fs.rename@57", "vitestCommands.mjs"),
+        ("fs.rename@21", "nodeTypes.cjs"),
+        ("fs.rename@50", "strongNodeHost.mjs"),
+        ("fs.rename@51", "runtime.d.mts"),
+        ("fs.rename@52", "playwright.mjs"),
+        ("fs.rename@54", "playwright.config.mjs"),
+        ("fs.rename@55", "vitest.config.mjs"),
+        ("fs.rename@57", ".layout/src/cart.js.json"),
+        ("fs.rename@59", "vitestCommands.mjs"),
         ("fs.create_dir_all@13", ".authored/test"),
-        ("fs.rename@59", "test/cart.test.js"),
-        ("fs.rename@60", "authored-sources.json"),
-        ("fs.rename@61", "statement-exclusions.json"),
-        ("fs.rename@62", "mutants.json"),
-        ("fs.rename@63", "manifest.json"),
-        ("fs.rename@64", "instrumentation-complete"),
-        ("fs.rename@65", "injected fault at fs"),
+        ("fs.rename@61", "test/cart.test.js"),
+        ("fs.rename@62", "authored-sources.json"),
+        ("fs.rename@63", "statement-exclusions.json"),
+        ("fs.rename@64", "mutants.json"),
+        ("fs.rename@65", "manifest.json"),
+        ("fs.rename@66", "instrumentation-complete"),
+        ("fs.rename@67", "injected fault at fs"),
     ] {
         let project = Project::cart("js-copy-writes");
         project.write(".gitignore", "out/\nnode_modules/\n");
@@ -21819,6 +23768,61 @@ fn a_standalone_doctest_another_s_name_holds_is_run_with_a_skip() {
         ran.stderr().contains("Rust coverage: 2 test(s)"),
         "{}",
         ran.stderr()
+    );
+}
+
+/// A loop allocating until the heap fills can hit either limit first.
+/// Simulate the heap failure without putting the test runner under pressure.
+#[test]
+fn java_mutants_that_exhaust_the_heap_hit_a_limit_instead_of_an_assertion() {
+    if !std::process::Command::new("mvn")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let project = Project::empty("jvm-mutant-heap");
+    small_maven_project(&project);
+    project.write(
+        "src/main/java/w/W.java",
+        "package w;\npublic class W { public static int twice(int n) { return n * 2; } }\n",
+    );
+    project.write(
+        "src/test/java/w/WTest.java",
+        r#"package w;
+import org.junit.jupiter.api.Test;
+class WTest {
+    @Test void check() {
+        int result = W.twice(2);
+        if (result == 1) throw new RuntimeException(new OutOfMemoryError("Java heap space: failed reallocation of scalar replaced objects"));
+        if (result != 4) throw new AssertionError("Java heap space");
+    }
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov(&["mutants", "--json", "--", "mvn", "-q", "test"]);
+    let verdicts = saved_strong_verdicts(&project)
+        .unwrap_or_else(|| panic!("{} {}", ran.stdout(), ran.stderr()));
+    let verdict = |suffix: &str| {
+        verdicts["mutants"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| id.ends_with(suffix))
+            .unwrap_or_else(|| panic!("{verdicts}"))
+            .1
+            .clone()
+    };
+    let heap = verdict(":Math:/");
+    assert_eq!(heap["status"], "timeout", "{verdicts}");
+    assert!(heap["reason"].as_str().unwrap().contains("heap"), "{heap}");
+    assert_eq!(
+        verdict(":PrimitiveReturns:0")["status"],
+        "killed",
+        "{verdicts}"
     );
 }
 
@@ -23824,6 +25828,41 @@ fn a_summary_whose_unclassified_source_cannot_be_read_is_refused() {
     );
 }
 
+/// A worker's empty event table is still a test that ran. Its neighbour's
+/// hit must stay with that neighbour when both records enter the report.
+#[test]
+fn an_empty_event_table_counts_its_test_without_claiming_a_hit() {
+    let project = Project::cart("empty-event-table");
+    project.write(
+        "test/empty.test.js",
+        r#"import test from "node:test";
+import fs from "node:fs";
+import path from "node:path";
+
+test("writes a worker record", () => {
+  const directory = path.join(process.env.SUPERCOV_SERVER_EVIDENCE_ROOT, process.env.SUPERCOV_RUN_ID);
+  fs.mkdirSync(directory, { recursive: true });
+  const eventRuns = { phases: [], data: [], decisions: [], logicals: [] };
+  const record = { test: "empty worker", testId: "vitest:empty", status: "passed", runtime: [{ hits: [], eventRuns }] };
+  fs.writeFileSync(path.join(directory, "empty.mcdc.jsonl"), JSON.stringify(record) + "\n");
+});
+"#,
+    );
+    project.commit("empty worker");
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    let run = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(run["data"]["tests"], 5, "{run}");
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/cart.js:2"])
+        .succeeds();
+    assert!(
+        line.contains("total adds prices")
+            && line.contains("total applies a coupon")
+            && !line.contains("empty worker"),
+        "{line}"
+    );
+}
+
 /// A record the run's evidence holds that is no JSON -- a process that tore
 /// it as it died -- refuses the run and names the file and line.
 #[test]
@@ -23922,6 +25961,21 @@ fn a_doctest_stand_ins_rustdoc_or_a_package_record_that_fails_is_named() {
             format!("{stand_in}fs.read#rust-owned-doctests.read-invocations@1"),
             "rust-owned-doctests.read-invocations",
         ),
+        (
+            "2024",
+            format!("{stand_in}fs.create_dir_all#rust-owned-doctests.create-listing"),
+            "rust-owned-doctests.create-listing",
+        ),
+        (
+            "2024",
+            format!("{stand_in}fs.read_dir#rust-owned-doctests.list-harnesses"),
+            "rust-owned-doctests.list-harnesses",
+        ),
+        (
+            "2024",
+            format!("{stand_in}fs.read_dir entry#rust-owned-doctests.list-harnesses"),
+            "rust-owned-doctests.list-harnesses",
+        ),
         // The stand-in's own path, and the merged harness runner's: each
         // resolves itself first.
         (
@@ -23933,6 +25987,16 @@ fn a_doctest_stand_ins_rustdoc_or_a_package_record_that_fails_is_named() {
             "2024",
             "__doctest-runner/fs.canonicalize@1".to_owned(),
             "canonicalize",
+        ),
+        (
+            "2024",
+            "__doctest-runner/fs.read_dir#rust-owned-doctests.list-children".to_owned(),
+            "rust-owned-doctests.list-children",
+        ),
+        (
+            "2024",
+            "__doctest-runner/fs.read_dir entry#rust-owned-doctests.list-children".to_owned(),
+            "rust-owned-doctests.list-children",
         ),
         // The merged harness's order, and a child's record, read back.
         (
@@ -25546,6 +27610,424 @@ fn a_strong_pass_keeps_what_it_decides_and_says_what_cannot_gate() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn packed_runs_answer_after_unpacking_without_the_original() {
+    let project = vitest_mutants_project("strong-packed-run");
+    project
+        .supercov_with(
+            &["--", "npx", "vitest", "run"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let run = project.latest();
+    let ask = || {
+        project
+            .supercov(&[
+                "runs",
+                &run,
+                "line",
+                "src/cart.js:2",
+                "--limit",
+                "0",
+                "--json",
+            ])
+            .json()
+    };
+    assert!(
+        project
+            .supercov(&["runs", "pack", "--help"])
+            .succeeds()
+            .contains("archive.tgz")
+    );
+    for args in [
+        vec!["runs", "pack"],
+        vec!["runs", "pack", "latest"],
+        vec!["runs", "pack", "latest", "--for", "merge"],
+        vec!["runs", "pack", "latest", "--for", "other"],
+        vec!["runs", "pack", "latest", "--for", "merge", "--for", "query"],
+        vec!["runs", "pack", "latest", "--output", "a", "--output", "b"],
+    ] {
+        assert!(project.supercov(&args).exits(2).contains("Usage:"));
+    }
+    assert!(
+        project
+            .supercov(&[
+                "runs",
+                "pack",
+                "latest",
+                "--for",
+                "merge",
+                "--output",
+                &format!(".supercov/runs/{run}/recursive.tgz")
+            ])
+            .exits(2)
+            .contains("outside")
+    );
+    for (selector, output) in [
+        ("absent", "a.tgz"),
+        ("latest", "missing/a.tgz"),
+        ("latest", "/"),
+    ] {
+        project
+            .supercov(&[
+                "runs", "pack", selector, "--for", "merge", "--output", output,
+            ])
+            .exits(2);
+    }
+    for fault in [
+        "fs.read_dir#run-store.discover-runs",
+        "fs.canonicalize#run-pack.source",
+        "fs.read_dir entry#run-pack.entries",
+        "fs.file_type#run-pack.kind",
+    ] {
+        let reply = project
+            .supercov_with(
+                &[
+                    "runs",
+                    "pack",
+                    "latest",
+                    "--for",
+                    "merge",
+                    "--output",
+                    "broken.tgz",
+                ],
+                &[("SUPERCOV_TEST_FAULT", fault)],
+            )
+            .exits(2);
+        assert!(reply.contains("fault"), "{reply}");
+        assert!(!project.root.join("broken.tgz").exists());
+    }
+    // A dangling destination link passes the existence check, but publishing
+    // must still refuse to replace it or create its missing target.
+    let taken = project.root.join("taken.tgz");
+    std::os::unix::fs::symlink("missing.tgz", &taken).unwrap();
+    assert!(
+        project
+            .supercov(&[
+                "runs",
+                "pack",
+                "latest",
+                "--for",
+                "query",
+                "--output",
+                "taken.tgz"
+            ])
+            .exits(2)
+            .contains("taken.tgz")
+    );
+    assert_eq!(
+        std::fs::read_link(taken).unwrap(),
+        std::path::Path::new("missing.tgz")
+    );
+    assert!(!project.root.join("missing.tgz").exists());
+    let original = ask();
+    let store = project.root.join(".supercov/runs").join(&run);
+    let part = store.join("parts/run_abcd");
+    std::fs::create_dir_all(&part).unwrap();
+    let link = part.join("link");
+    std::os::unix::fs::symlink(&store, &link).unwrap();
+    assert!(
+        project
+            .supercov(&[
+                "runs",
+                "pack",
+                "latest",
+                "--for",
+                "merge",
+                "--output",
+                "broken.tgz"
+            ])
+            .exits(2)
+            .contains("unsupported run entry")
+    );
+    std::fs::remove_file(link).unwrap();
+    std::fs::write(part.join("evidence.raw.gz"), b"part data").unwrap();
+    for mode in ["merge", "query"] {
+        let filename = format!("{mode}.tgz");
+        let args = ["runs", "pack", &run, "--for", mode, "--output", &filename];
+        project.supercov(&args).succeeds();
+        assert!(project.supercov(&args).exits(2).contains("already exists"));
+        let backup = project.root.join("unpacked-input");
+        std::fs::rename(&store, &backup).unwrap();
+        let file = std::fs::File::open(project.root.join(filename)).unwrap();
+        tar::Archive::new(flate2::read::GzDecoder::new(file))
+            .unpack(&project.root)
+            .unwrap();
+        assert_eq!(store.join("query-index.v1.bin").exists(), mode == "query");
+        assert_eq!(
+            std::fs::read(part.join("evidence.raw.gz")).unwrap(),
+            b"part data"
+        );
+        assert_eq!(ask(), original);
+        std::fs::remove_dir_all(&backup).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_plan_reports_only_the_shards_still_needed() {
+    let project = vitest_mutants_project("strong-shared-plan");
+    let source = project.read("src/cart.js");
+    project.write("src/cart.js", "");
+    project.commit("empty cart");
+    let base = project.git(&["rev-parse", "HEAD"]);
+    let base = base.trim();
+    project.write("src/cart.js", &source);
+    project.commit("add cart");
+    project
+        .supercov_with(
+            &["--", "npx", "vitest", "run"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let run = project.latest();
+    let plan = project
+        .supercov(&[
+            "runs",
+            &run,
+            "mutants",
+            "test",
+            "--plan",
+            "--plan-shards",
+            "2",
+            "--json",
+        ])
+        .json();
+    project.write("shards.json", &plan.to_string());
+    let invalid = |args: &[&str]| {
+        let mut words = vec!["runs", &run, "mutants", "test"];
+        words.extend_from_slice(args);
+        project.supercov(&words).exits(2)
+    };
+    for args in [
+        vec!["--plan-shards", "0"],
+        vec!["--plan-shards", "2"],
+        vec!["--plan-shards", "2", "--plan"],
+        vec!["--plan-shards", "2", "--plan", "--json", "--shard", "1/2"],
+        vec![
+            "--plan-shards",
+            "2",
+            "--plan",
+            "--json",
+            "--shard-plan",
+            "shards.json",
+        ],
+        vec!["--cost-history", "unused"],
+        vec!["--shard-plan"],
+        vec!["--shard-plan", "shards.json"],
+        vec!["--shard-plan", "shards.json", "--plan"],
+    ] {
+        assert!(invalid(&args).contains("--"));
+    }
+    for (name, value) in [
+        ("missing-count", serde_json::json!({})),
+        (
+            "zero-count",
+            serde_json::json!({"shardPlan":{"count":0,"mutantSet":"x","owners":{}}}),
+        ),
+        (
+            "bad-owner",
+            serde_json::json!({"shardPlan":{"count":2,"mutantSet":"x","owners":{"a":3}}}),
+        ),
+    ] {
+        project.write(name, &value.to_string());
+        assert!(!invalid(&["--shard-plan", name, "--plan", "--json"]).is_empty());
+    }
+    assert!(invalid(&["--shard-plan", "absent.json", "--plan", "--json"]).contains("absent.json"));
+    assert!(invalid(&["--shard-plan", "shards.json", "--shard", "1/3"]).contains("mismatched"));
+    let mut stale = plan.clone();
+    stale["shardPlan"]["mutantSet"] = serde_json::json!("another set");
+    project.write("stale.json", &stale.to_string());
+    assert!(
+        invalid(&["--shard-plan", "stale.json", "--plan", "--json"])
+            .contains("different mutant set")
+    );
+    let mut stale = plan.clone();
+    let owners = stale["shardPlan"]["owners"].as_object_mut().unwrap();
+    let key = owners.keys().next().unwrap().clone();
+    let entry = owners.remove(&key).unwrap();
+    project.write("stale.json", &stale.to_string());
+    assert!(
+        invalid(&["--shard-plan", "stale.json", "--plan", "--json"])
+            .contains("different mutant set")
+    );
+    stale["shardPlan"]["owners"]["foreign"] = entry;
+    project.write("stale.json", &stale.to_string());
+    assert!(
+        invalid(&["--shard-plan", "stale.json", "--plan", "--json"])
+            .contains("different mutant set")
+    );
+    let representative = plan["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row.get("decided").is_none())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    project.write(
+        "empty.json",
+        &serde_json::json!({
+            "schemaVersion": 1, "run": run, "mutantSet": plan["mutantSet"], "mutants": {}
+        })
+        .to_string(),
+    );
+    let estimate = |base: &str| {
+        project
+            .supercov(&[
+                "runs",
+                &run,
+                "mutants",
+                "test",
+                "--plan",
+                "--json",
+                "--plan-shards",
+                "2",
+                "--cost-history",
+                "empty.json",
+                "--diff",
+                base,
+            ])
+            .json()
+    };
+    assert_eq!(estimate(base)["shardPlan"], plan["shardPlan"]);
+    assert_eq!(
+        estimate("HEAD")["shardPlan"]["owners"],
+        serde_json::json!({})
+    );
+    let history = serde_json::json!({
+        "schemaVersion": 1, "run": run, "mutantSet": plan["mutantSet"],
+        "mutants": {
+            (representative): {"status":"killed","durationMs":100000},
+            "from an older checkout":{"status":"killed","durationMs":1}
+        }
+    });
+    project.write("history.json", &history.to_string());
+    let by_history = project
+        .supercov(&[
+            "runs",
+            &run,
+            "mutants",
+            "test",
+            "--plan",
+            "--json",
+            "--plan-shards",
+            "2",
+            "--cost-history",
+            "history.json",
+        ])
+        .json();
+    assert_eq!(by_history["shardPlan"]["owners"][representative], 1);
+    assert_eq!(by_history["mutants"], plan["mutants"]);
+    assert!(
+        invalid(&[
+            "--plan",
+            "--json",
+            "--plan-shards",
+            "2",
+            "--cost-history",
+            "missing.json"
+        ])
+        .contains("missing.json")
+    );
+    let scoped = project
+        .supercov(&[
+            "runs",
+            &run,
+            "mutants",
+            "test",
+            "--plan",
+            "--json",
+            "--shard-plan",
+            "shards.json",
+            "--file",
+            "src/cart.js",
+            "--diff",
+            base,
+            "--timeout-factor",
+            "2",
+            "--",
+            "npx",
+            "vitest",
+            "run",
+        ])
+        .json();
+    let args = scoped["remainingShards"][0]["command"].as_array().unwrap();
+    assert!(
+        args.ends_with(
+            &[
+                "--file",
+                "src/cart.js",
+                "--diff",
+                base,
+                "--timeout-factor",
+                "2",
+                "--",
+                "npx",
+                "vitest",
+                "run"
+            ]
+            .map(serde_json::Value::from)
+        )
+    );
+    let remaining = || {
+        project
+            .supercov(&[
+                "runs",
+                &run,
+                "mutants",
+                "test",
+                "--plan",
+                "--shard-plan",
+                "shards.json",
+                "--json",
+            ])
+            .json()
+    };
+    let before = remaining();
+    assert_eq!(before["remainingShards"].as_array().unwrap().len(), 2);
+    // A duplicate follows its representative only on the owning shard.
+    for (index, shard) in ["1/2", "2/2"].iter().enumerate() {
+        let single = project
+            .supercov(&[
+                "runs",
+                &run,
+                "mutants",
+                "test",
+                "--plan",
+                "--json",
+                "--shard-plan",
+                "shards.json",
+                "--shard",
+                shard,
+            ])
+            .json();
+        assert_eq!(
+            single["remainingShards"],
+            serde_json::json!([before["remainingShards"][index]])
+        );
+    }
+    let finish = |row: &serde_json::Value| {
+        let args = row["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .map(|a| a.as_str().unwrap())
+            .collect::<Vec<_>>();
+        project.supercov(&args).succeeds();
+    };
+    finish(&before["remainingShards"][0]);
+    let partial = remaining();
+    assert_eq!(
+        partial["remainingShards"],
+        serde_json::json!([before["remainingShards"][1]])
+    );
+    finish(&partial["remainingShards"][0]);
+    assert_eq!(remaining()["remainingShards"], serde_json::json!([]));
+}
+
 /// A strong pass split across machines: each shard's run holds its share of
 /// the verdicts, `merge` keeps them all in the merged run, so a pass over it
 /// runs nothing, and after an edit `supercov mutants` keeps each unchanged
@@ -26652,6 +29134,114 @@ fn mutants_that_compile_to_the_same_code_are_decided_once_or_not_run() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn mutation_shards_prefer_a_complete_merge_and_bare_merge_combines_their_reports() {
+    let project = Project::empty("strong-merge-shards");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(".gitignore", ".supercov/\n");
+    project.write(
+        "src/fee.js",
+        "export const fee = (n) => n > 10 ? n * 2 : n - 1;\n",
+    );
+    project.write("test/fee.test.js",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { fee } from '../src/fee.js';\nif (process.env.PART !== 'large') test('small', () => assert.equal(fee(5), 4));\nif (process.env.PART !== 'small') test('large', () => assert.equal(fee(15), 30));\n");
+    let measure = |part| {
+        project
+            .supercov_with(
+                &["--", "node", "--test"],
+                &[("PART", part), ("SUPERCOV_MUTANTS", "1")],
+            )
+            .succeeds();
+        project.latest()
+    };
+    let small = measure("small");
+    let large = measure("large");
+    project.supercov(&["merge", &small, &large]).succeeds();
+    let baseline = project.latest();
+    // A newer merge can hold the same part again, or only a disjoint
+    // part. Neither has a strict superset of the newest run's tests.
+    let small_again = measure("small");
+    project
+        .supercov(&["merge", &small, &small_again])
+        .succeeds();
+    let same_part_merge = project.latest();
+    let large_again = measure("large");
+    project
+        .supercov(&["merge", &large, &large_again])
+        .succeeds();
+    let disjoint_merge = project.latest();
+    let newest_partial = measure("small");
+    let plan = project
+        .supercov(&[
+            "runs", &baseline, "mutants", "test", "--plan", "--shard", "2/2", "--json",
+        ])
+        .json();
+    let elsewhere = plan["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mutant| !mutant["candidates"].as_array().unwrap().is_empty())
+        .unwrap_or_else(|| panic!("share needs a runnable mutant: {plan}"));
+    project.write(
+        "supercov.accepted.json",
+        &serde_json::json!([{"id": elsewhere["id"], "reason": "another shard owns this mutant"}])
+            .to_string(),
+    );
+    let shard = |share: &str| {
+        let mut args = vec!["mutants", "--shard", share, "--json"];
+        if share == "2/2" {
+            args.extend(["--", "node", "--test"]);
+        }
+        let pass = project.supercov(&args);
+        let said = pass.stderr();
+        let reply = pass.json();
+        assert_eq!(pass.code(), 0, "{reply}\n{said}");
+        assert_eq!(
+            reply["measurement"]["derivedFrom"], baseline,
+            "{reply}\n{said}"
+        );
+        reply
+    };
+    let first = shard("1/2");
+    assert_eq!(
+        first["gate"]["staleAccepted"],
+        serde_json::json!([]),
+        "{first}"
+    );
+    assert_eq!(
+        first["gate"]["goneAccepted"],
+        serde_json::json!([]),
+        "{first}"
+    );
+    let second = shard("2/2");
+    let runs = project.root.join(".supercov/runs");
+    let away = project.root.join(".supercov/baselines");
+    std::fs::create_dir(&away).unwrap();
+    for id in [
+        small,
+        large,
+        baseline,
+        small_again,
+        same_part_merge,
+        large_again,
+        disjoint_merge,
+        newest_partial,
+    ] {
+        std::fs::rename(runs.join(&id), away.join(&id)).unwrap();
+    }
+    let merged = project.supercov(&["merge"]).succeeds();
+    assert!(merged.contains(first["run"].as_str().unwrap()), "{merged}");
+    assert!(merged.contains(second["run"].as_str().unwrap()), "{merged}");
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json"])
+        .json();
+    assert!(
+        listed["data"]["summary"]["mutationScore"].is_number(),
+        "{listed}"
+    );
+}
+
 /// `mutants test` over a Vitest run: each mutant the tests infected runs
 /// against the tests that infected it, and the verdicts are StrykerJS's:
 /// killed where a test fails, survived where none can, no coverage where
@@ -26662,6 +29252,19 @@ fn mutants_test_kills_and_keeps_what_the_vitest_tests_can_and_cannot_tell() {
     let project = vitest_mutants_project("strong-vitest");
     project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
     let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+    // A plain Vitest run scans hidden directories too. A test file left in
+    // the trash would run again from there, without its imports beside it.
+    let plain = std::process::Command::new("node")
+        .args(["node_modules/vitest/vitest.mjs", "run"])
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    assert!(
+        plain.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&plain.stdout),
+        String::from_utf8_lossy(&plain.stderr)
+    );
     let said = ran.stderr();
     let reply = ran.json();
     let summary = &reply["summary"];
@@ -26706,6 +29309,145 @@ fn mutants_test_kills_and_keeps_what_the_vitest_tests_can_and_cannot_tell() {
         .json();
     assert_eq!(again["summary"]["ran"], 0, "{again}");
     assert_eq!(again["summary"]["killed"], 8, "{again}");
+}
+
+/// A strong switch copies the JSX into its alternate branch. Closing tags
+/// and text in that copy must survive the layout of the switch.
+#[cfg(unix)]
+#[test]
+fn vitest_switches_logical_expressions_with_jsx_children() {
+    let project = vitest_mutants_project("strong-jsx");
+    project.write(
+        "src/view.tsx",
+        r#"export function view(text) { return text && <p>{text}</p>; }
+export function badge(text) { return text && <b label={text}/>; }
+export function title(text) { return text && <p>It's {text}</p>; }
+"#,
+    );
+    project.write(
+        "test/cart.test.js",
+        r#"import { expect, it } from "vitest";
+import { view, badge, title } from "../src/view.tsx";
+it("renders labels", () => {
+  expect(view("ready").props.children).toBe("ready");
+  expect(badge("ready").props.label).toBe("ready");
+  expect(title("ready").props.children[0]).toBe("It's ");
+  expect(view(false)).toBe(false);
+  expect(badge(false)).toBe(false);
+  expect(title(false)).toBe(false);
+});
+"#,
+    );
+    project.commit("jsx");
+    project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(reply["summary"]["error"], 0, "{reply}");
+    let listed = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "mutants",
+            "src/view.tsx",
+            "--json",
+            "--limit",
+            "0",
+        ])
+        .json();
+    let logical: Vec<_> = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["mutator"] == "LogicalOperator")
+        .collect();
+    assert_eq!(logical.len(), 3, "{listed}");
+    for mutant in logical {
+        assert_eq!(mutant["strong"]["status"], "killed", "{mutant}");
+    }
+}
+
+/// A test that passes during measurement can still fail in both the
+/// switched build and its unmutated control. It cannot prove survival.
+#[cfg(unix)]
+#[test]
+fn vitest_does_not_count_candidates_that_fail_without_a_mutant_as_survival() {
+    let project = vitest_mutants_project("strong-vitest-control");
+    project.write(
+        "src/control.js",
+        "export const fee = (n) => n * 2;\nexport const discount = (n) => n - 2;\n",
+    );
+    project.write(
+        "test/control.test.js",
+        "import { expect, test } from 'vitest';\nimport { discount, fee } from '../src/control.js';\ntest('control', () => { const result = [fee(3), discount(3)]; expect(process.env.SUPERCOV_STRONG_RESULTS).toBeUndefined(); expect(result).toEqual([6, 1]); });\n",
+    );
+    project.write(
+        "test/discount.test.js",
+        "import { expect, test } from 'vitest';\nimport { discount } from '../src/control.js';\ntest('discount', () => expect(discount(3)).toBe(1));\n",
+    );
+    project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
+    let plan = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "mutants",
+            "test",
+            "--file",
+            "src/control.js",
+            "--plan",
+            "--json",
+        ])
+        .json();
+    let healthy = plan["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|test| test["file"] == "test/discount.test.js")
+        .and_then(|test| test["id"].as_str())
+        .unwrap_or_else(|| panic!("{plan}"));
+    let pass = project.supercov(&[
+        "runs",
+        "latest",
+        "mutants",
+        "test",
+        "--file",
+        "src/control.js",
+        "--json",
+    ]);
+    let said = pass.stderr();
+    let reply = pass.json();
+    assert!(
+        reply["summary"]["error"].as_u64() > Some(0),
+        "{reply}\n{said}"
+    );
+    assert_eq!(reply["summary"]["survived"], 0, "{reply}\n{said}");
+    let listing = project
+        .supercov(&["runs", "latest", "mutants", "src/control.js", "--json"])
+        .json();
+    let mutants = listing["data"]["mutants"].as_array().unwrap();
+    let arithmetic = |line: u64| {
+        mutants
+            .iter()
+            .find(|mutant| {
+                mutant["span"]["start"][0] == line && mutant["mutator"] == "ArithmeticOperator"
+            })
+            .unwrap_or_else(|| panic!("{listing}"))
+    };
+    let fee = arithmetic(1);
+    let discount = arithmetic(2);
+    assert_eq!(fee["strong"]["status"], "error", "{fee}");
+    assert!(
+        fee["strong"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("failed without a mutant")),
+        "{fee}"
+    );
+    assert_eq!(discount["strong"]["status"], "killed", "{discount}");
+    assert_eq!(
+        discount["strong"]["killedBy"],
+        healthy.trim_start_matches("test/discount.test.js::"),
+        "{discount}"
+    );
 }
 
 /// The cart of `mutants_project`, and a countdown whose `i--` made `i++`
@@ -26958,7 +29700,7 @@ fn mutants_test_runs_node_test_mocha_jest_and_ava_mutants_one_job_at_a_time() {
             (
                 "test/cart.test.js",
                 &esm_cart(
-                    "import assert from \"node:assert/strict\";\nimport { it } from \"node:test\";\n",
+                    "import assert from \"node:assert/strict\";\nimport { it } from \"node:test\";\nimport { writeFileSync } from \"node:fs\";\nwriteFileSync(`job-${process.pid}`, \"\", {flag: \"wx\"});\n",
                     false,
                 ),
             ),
@@ -26968,7 +29710,17 @@ fn mutants_test_runs_node_test_mocha_jest_and_ava_mutants_one_job_at_a_time() {
             ),
         ],
     );
-    assert_cart_verdicts(&node, &["node", "--test"], "node:test");
+    let reply = assert_cart_verdicts(&node, &["node", "--test"], "node:test");
+    let pass = &reply["passes"][0];
+    assert!(pass["residentJobs"].as_u64().unwrap_or(0) > 0, "{reply}");
+    assert_eq!(pass["residentFallbacks"], 0, "{reply}");
+    // A flag that changes how the coordinator runs stays on the command.
+    let flagged = assert_cart_verdicts(
+        &node,
+        &["node", "--test", "--test-concurrency=1"],
+        "node:test",
+    );
+    assert_eq!(flagged["passes"][0]["residentJobs"], 0, "{flagged}");
     // A suite of ES modules runs each job in a fresh thread of a resident
     // Mocha.
     let mocha = job_runner_project(
@@ -28691,17 +31443,13 @@ fn mutants_test_runs_alone_a_survivor_no_attempt_ran() {
 #[test]
 fn a_survivor_no_attempt_ran_keeps_no_progress_when_the_budget_stops_it_alone() {
     let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules");
-    let available = std::process::Command::new("node")
-        .args(["--input-type=module", "-e", "import { chromium } from '@playwright/test'; import { existsSync } from 'node:fs'; process.exit(existsSync(chromium.executablePath()) ? 0 : 1)"])
-        .current_dir(modules.parent().unwrap())
-        .output()
-        .is_ok_and(|output| output.status.success());
-    if !available {
+    // This suite uses Playwright's APIRequestContext, without a browser.
+    if !modules.join("@playwright/test").exists() {
         assert!(
             std::env::var_os("SUPERCOV_REQUIRE_BROWSER").is_none(),
-            "Playwright and Chromium are required"
+            "Playwright is required"
         );
-        eprintln!("skipping: Playwright or Chromium is unavailable");
+        eprintln!("skipping: Playwright is unavailable");
         return;
     }
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -28793,6 +31541,11 @@ fn a_survivor_no_attempt_ran_keeps_no_progress_when_the_budget_stops_it_alone() 
     };
     // The budget ends while the round alone waits for its server.
     project.write("support/slow-alone", "");
+    let (_, initial) = divided_id();
+    assert_eq!(
+        initial["weak"]["reach"], "reached",
+        "the worker's original hit is missing: {initial}"
+    );
     let stopped = project.supercov_with(
         &[
             "runs", "latest", "mutants", "test", "--json", "--budget", "60",
@@ -28802,6 +31555,11 @@ fn a_survivor_no_attempt_ran_keeps_no_progress_when_the_budget_stops_it_alone() 
     let said = stopped.stderr();
     let (id, divided) = divided_id();
     let context = format!("{divided}\n{}\n{said}", saved());
+    assert!(
+        !said.is_empty(),
+        "initial: {initial}\n{context}\n{}",
+        stopped.stdout()
+    );
     contains_all(
         &said,
         &[
@@ -29167,7 +31925,7 @@ fn a_playwright_attempt_ends_at_its_baseline_s_time_limit() {
 /// A Playwright mutant tries its cheap candidates before its slow one: a
 /// test that polls for seconds until the page says it is active is declared
 /// first in its file, beside three fast tests that each read one text. The
-/// mutants a fast test kills are decided by it, in under a second each, and
+/// mutants a fast test kills are decided by it, and
 /// the slow test never runs them; it runs only the mutants every fast test
 /// let live, and a survivor runs all four of its candidates. While it runs,
 /// the progress lines name the slow test as the costliest left and say the
@@ -29221,9 +31979,14 @@ fn a_playwright_mutant_tries_its_cheap_candidates_before_its_slow_one() {
     );
     // The slow test first: a pass that ran a file's tests in their order,
     // each test all its mutants, would run every mutant with it first.
+    // The three labels are already present when navigation finishes. Give
+    // their reads a Playwright deadline shorter than the minimum five-second
+    // mutant budget. With no deadline a delayed read on a quiet page can
+    // trigger stall detection before the assertion sees the empty label.
+    // Only the slow test deliberately waits past the mutant budget.
     project.write(
         "tests/app.spec.js",
-        "import { test, expect } from \"@playwright/test\";\ntest(\"waits until it is active\", async ({ page }) => {\n  await page.goto(\"/\");\n  await expect(page.locator(\"#state\")).toHaveText(\"Active\", { timeout: 60_000 });\n});\nfor (const [id, text] of [[\"first\", \"First\"], [\"second\", \"Second\"], [\"third\", \"Third\"]]) {\n  test(`shows the ${id}`, async ({ page }) => {\n    await page.goto(\"/\");\n    expect(await page.locator(`#${id}`).textContent()).toBe(text);\n  });\n}\n",
+        "import { test, expect } from \"@playwright/test\";\ntest(\"waits until it is active\", async ({ page }) => {\n  await page.goto(\"/\");\n  await expect(page.locator(\"#state\")).toHaveText(\"Active\", { timeout: 60_000 });\n});\nfor (const [id, text] of [[\"first\", \"First\"], [\"second\", \"Second\"], [\"third\", \"Third\"]]) {\n  test(`shows the ${id}`, async ({ page }) => {\n    await page.goto(\"/\");\n    expect(await page.locator(`#${id}`).textContent({ timeout: 4_000 })).toBe(text);\n  });\n}\n",
     );
     project.git(&["init", "-q"]);
     project.commit("strong playwright order");
@@ -30450,10 +33213,13 @@ fn a_large_playwright_plan_runs_in_a_small_heap() {
         "support/server.js",
         "import http from \"node:http\";\nimport { total } from \"../server/app.js\";\nhttp.createServer((request, response) => {\n  const url = new URL(request.url, \"http://local\");\n  response.end(String(total(Number(url.searchParams.get(\"n\")))));\n}).listen(Number(process.env.PORT));\n",
     );
+    // Playwright clears its output directory on startup and writes
+    // .last-run.json at exit. Keep each server's results separate so
+    // starting the next slot cannot remove the first one's directory.
     project.write(
         "playwright.config.js",
         &format!(
-            "const port = process.env.SLOT_PORT ?? \"{}\";\nexport default {{\n  testDir: \"tests\",\n  workers: 4,\n  reporter: \"line\",\n  use: {{ baseURL: `http://127.0.0.1:${{port}}` }},\n  webServer: {{ command: \"node support/server.js\", url: `http://127.0.0.1:${{port}}/?n=1`, reuseExistingServer: false, timeout: 20000, env: {{ PORT: port }} }},\n}};\n",
+            "const port = process.env.SLOT_PORT ?? \"{}\";\nexport default {{\n  testDir: \"tests\",\n  outputDir: `test-results/${{port}}`,\n  workers: 4,\n  reporter: \"line\",\n  use: {{ baseURL: `http://127.0.0.1:${{port}}` }},\n  webServer: {{ command: \"node support/server.js\", url: `http://127.0.0.1:${{port}}/?n=1`, reuseExistingServer: false, timeout: 20000, env: {{ PORT: port }} }},\n}};\n",
             ports[0]
         ),
     );
@@ -31687,9 +34453,28 @@ fn a_mutant_whose_work_keeps_rearming_after_the_tests_is_a_timeout() {
         "src/ticker.js",
         "export function tick(done) {\n  let n = 0;\n  const step = () => {\n    n++;\n    if (n < 3) {\n      setImmediate(step);\n    } else {\n      done(n);\n    }\n  };\n  setImmediate(step);\n}\n",
     );
+    // A worker can lose its time slice just as the test ends. Stall
+    // three turns so the entire 300 ms window expires before five ticks.
     project.write(
         "test/ticker.test.js",
-        "import { expect, it } from \"vitest\";\nimport { tick } from \"../src/ticker.js\";\nit(\"ticks\", async () => {\n  const seen = [];\n  tick((n) => seen.push(n));\n  for (let turn = 0; turn < 10; turn++) {\n    await new Promise((resolve) => setImmediate(resolve));\n  }\n  expect(seen.length).toBeLessThan(2);\n});\n",
+        r#"import { expect, it } from "vitest";
+import { tick } from "../src/ticker.js";
+it("ticks", async () => {
+  const seen = [];
+  tick((n) => seen.push(n));
+  for (let turn = 0; turn < 10; turn++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  expect(seen.length).toBeLessThan(2);
+  const word = new Int32Array(new SharedArrayBuffer(4));
+  let left = 3;
+  function stall() {
+    Atomics.wait(word, 0, 0, 115);
+    if (--left) setImmediate(stall);
+  }
+  setImmediate(stall);
+});
+"#,
     );
     project.commit("ticker");
     project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
@@ -31707,6 +34492,15 @@ fn a_mutant_whose_work_keeps_rearming_after_the_tests_is_a_timeout() {
             "0",
         ])
         .json();
+    // Forcing the condition false ends the ticker on its first turn.
+    // The same delay alone must not time this copy out.
+    let finite = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mutant| mutant["id"] == "src/ticker.js:5:9-5:14:ConditionalExpression:false")
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(finite["strong"]["status"], "survived", "{finite}");
     let endless = listed["data"]["mutants"]
         .as_array()
         .unwrap()
@@ -32319,6 +35113,9 @@ fn mutants_test_narrows_shares_and_gates_what_it_asks_about() {
         "the command ended (exit 0) before this mutant's verdict"
     );
 
+    let plan = project
+        .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
+        .json();
     // cart.js's mutants, half first: the gate passes over those with no
     // verdict yet.
     let half = project
@@ -32349,6 +35146,23 @@ fn mutants_test_narrows_shares_and_gates_what_it_asks_about() {
         project.supercov(&command)
     };
     gated(&[]).succeeds();
+    let all = gated(&["--format", "markdown", "--all"]).succeeds();
+    assert!(all.contains("Mutation score"), "{all}");
+    let missing_format = gated(&["--all"]);
+    assert_eq!(missing_format.code(), 2);
+    assert!(
+        missing_format
+            .stderr()
+            .contains("--all requires --format markdown")
+    );
+    let wrong_format =
+        project.supercov(&["runs", "latest", "mutants", "--format", "jsonl", "--all"]);
+    assert_eq!(wrong_format.code(), 2);
+    assert!(
+        wrong_format
+            .stderr()
+            .contains("--all requires --format markdown")
+    );
     let survivor = "src/cart.js:2:7-2:16:EqualityOperator:>";
     let failed = gated(&["--fail-on", "survived"]).exits(1);
     assert!(
@@ -32377,6 +35191,13 @@ fn mutants_test_narrows_shares_and_gates_what_it_asks_about() {
         .as_str()
         .unwrap_or_else(|| panic!("{failing}"))
         .to_owned();
+    let planned = plan["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mutant| mutant["id"] == survivor)
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert_eq!(planned["anchor"], anchor, "{planned}");
     assert_eq!(failing["gate"]["failing"][0]["id"], survivor, "{failing}");
     // An entry whose id lines above it moved finds its mutant by its anchor;
     // one whose anchor names no mutant now is stale, whatever its id.
@@ -35898,6 +38719,38 @@ fn a_run_that_left_kinds_out_has_no_obligation_of_them_anywhere() {
     let merged = project.supercov(&["runs", "latest"]).succeeds();
     assert!(merged.contains("MC/DC      "), "{merged}");
     assert!(!merged.contains("not measured in this run"), "{merged}");
+}
+
+#[test]
+fn javascript_logical_assignments_preserve_statement_boundaries() {
+    let project = Project::empty("assignment-boundaries");
+    project.write("package.json", r#"{ "private": true, "type": "module" }"#);
+    project.write(
+        "src/render.js",
+        r#"export function render(callbacks) {
+  let text = ''
+  callbacks ||= []
+  callbacks &&= callbacks.slice()
+  callbacks[0] ??= 'new'
+  return text + callbacks[0]
+}
+"#,
+    );
+    project.write(
+        "test/render.test.js",
+        r#"import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { render } from '../src/render.js'
+test('empty', () => assert.equal(render(), 'new'))
+test('existing', () => assert.equal(render(['old']), 'old'))
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("render");
+    project.measure(&[]);
+    project
+        .supercov(&["--metric", "branches", "--", "node", "--test"])
+        .succeeds();
 }
 
 /// A run that leaves branches out places none of their probes: its evidence

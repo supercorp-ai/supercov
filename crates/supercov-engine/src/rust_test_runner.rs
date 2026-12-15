@@ -10,6 +10,7 @@
 
 use crate::fault_fs as fs;
 use crate::fault_process::Launch;
+use crate::interned::{FastMap, FastSet};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -54,6 +55,22 @@ pub struct RustFrontendRun {
     pub execution_ms: f64,
 }
 
+fn result_path(index: usize) -> String {
+    format!("results/{index:08}/mcdc.json")
+}
+
+/// The same records as `archive_entries`, transferred without cloning
+/// their hits, decisions and per-thread events.
+pub(crate) fn archived_results(
+    results: Vec<RawTestResult>,
+) -> crate::coverage_report::ParsedResults {
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(index, result)| (result_path(index), vec![result]))
+        .collect()
+}
+
 impl RustFrontendRun {
     pub fn archive_entries(&self) -> Vec<EvidenceArchiveEntry> {
         let model = PersistedCoverageModel::from_declaration(
@@ -78,12 +95,15 @@ impl RustFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        for (index, result) in self.request.raw_results.iter().enumerate() {
-            entries.push(EvidenceArchiveEntry {
-                path: format!("results/{index:08}/mcdc.json"),
-                contents: serde_json::to_vec(result).expect("plain data serializes"),
-            });
-        }
+        let records = crate::threads::parallel_map(&self.request.raw_results, |result| {
+            serde_json::to_vec(result).expect("plain data serializes")
+        });
+        entries.extend(records.into_iter().enumerate().map(|(index, contents)| {
+            EvidenceArchiveEntry {
+                path: result_path(index),
+                contents,
+            }
+        }));
         entries
     }
 }
@@ -324,6 +344,7 @@ impl CargoTestInvocation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RustLibtestSelection {
     pub list_arguments: Vec<String>,
+    test_threads: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -801,7 +822,39 @@ pub(crate) fn rust_libtest_selection(
         }
         index += 1;
     }
-    Ok(RustLibtestSelection { list_arguments })
+    Ok(RustLibtestSelection {
+        list_arguments,
+        test_threads,
+    })
+}
+
+fn test_scratch_directory(command: &mut Command) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.prefix("sc-").tempdir()?;
+    #[cfg(windows)]
+    command.env("TMP", dir.path()).env("TEMP", dir.path());
+    #[cfg(not(windows))]
+    command.env("TMPDIR", dir.path());
+    Ok(dir)
+}
+
+/// Independent native test processes and standalone doctest workers
+/// share the same libtest limit, with a command-line override first.
+pub(crate) fn libtest_parallelism(requested: Option<usize>) -> usize {
+    requested
+        .or_else(|| {
+            std::env::var("RUST_TEST_THREADS")
+                .ok()?
+                .parse::<std::num::NonZeroUsize>()
+                .ok()
+                .map(usize::from)
+        })
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
 fn parse_libtest_threads(value: &str) -> Result<usize, RustTestRunnerError> {
@@ -1318,33 +1371,60 @@ struct PendingRecord {
     sequence: i64,
 }
 
-/// `attempt` names what this evidence belongs to, so its phase IDs are
-/// unique across the run: every test runs in a process of its own and numbers
-/// its records from one.
-pub(crate) fn snapshot(
-    manifest: &CoverageManifest,
-    probes: &crate::rust_instrumenter::RustProbeLayout,
-    directory: &Path,
-    attempt: &str,
-) -> Result<RustEvidence, RustTestRunnerError> {
-    // Evidence files are named by the instrumentation that wrote them. A
-    // test may build and run a program instrumented on its own -- a fixture
-    // prepared inside the instrumented workspace -- and that program
-    // inherits the evidence directory; its obligations are not this run's.
-    let known = manifest_alternatives(manifest);
-    let gated = gated_obligations(probes);
-    let regions = read_rust_region_directory(directory, &probes.token, probes)
-        .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?
-        .into_iter()
-        .map(|(_, mut observations)| {
-            observations.retain(|entry| keeps(entry, &known, &gated));
-            observations
-        });
-    snapshot_regions(manifest, regions, attempt)
+/// The manifest and the probe layout stay fixed while a batch of tests
+/// is read. Share their lookups, keeping observations local to each attempt.
+pub(crate) struct EvidenceIndex<'a> {
+    points: FastSet<&'a str>,
+    asserting: FastMap<&'a str, &'a crate::coverage_report::PointMeta>,
+    alternatives: FastSet<&'a str>,
+    decisions: FastMap<&'a str, &'a crate::coverage_report::DecisionMeta>,
+}
+
+impl<'a> EvidenceIndex<'a> {
+    pub(crate) fn new(manifest: &'a CoverageManifest) -> Self {
+        Self {
+            points: manifest
+                .points
+                .iter()
+                .map(|point| point.id.as_str())
+                .collect(),
+            // An assertion in test code names a site outside the measured points.
+            asserting: manifest
+                .points
+                .iter()
+                .chain(&manifest.assertion_sites)
+                .map(|point| (point.id.as_str(), point))
+                .collect(),
+            alternatives: manifest_alternatives(manifest),
+            decisions: manifest
+                .decisions
+                .iter()
+                .map(|decision| (decision.id.as_str(), decision))
+                .collect(),
+        }
+    }
+}
+
+pub(crate) fn snapshot_reader(
+    project: &PreparedRustProject,
+) -> impl Fn(&Path, &str) -> Result<RustEvidence, RustTestRunnerError> + '_ {
+    let index = EvidenceIndex::new(&project.manifest);
+    let probes = &project.probes;
+    move |directory, attempt| {
+        // Evidence files are named by the instrumentation that wrote them. A
+        // test may build and run a program instrumented on its own -- a fixture
+        // prepared inside the instrumented workspace -- and that program
+        // inherits the evidence directory; its obligations are not this run's.
+        let regions = read_rust_region_directory(directory, &probes.token, probes)
+            .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?
+            .into_iter()
+            .map(|(_, observations)| observations);
+        snapshot_regions(&index, regions, attempt)
+    }
 }
 
 /// Every branch alternative of `manifest`, by id.
-fn manifest_alternatives(manifest: &CoverageManifest) -> BTreeSet<&str> {
+fn manifest_alternatives(manifest: &CoverageManifest) -> FastSet<&str> {
     manifest
         .branches
         .iter()
@@ -1357,39 +1437,10 @@ fn manifest_alternatives(manifest: &CoverageManifest) -> BTreeSet<&str> {
         .collect()
 }
 
-/// Every obligation behind a `#[cfg]` the target alone does not settle.
-fn gated_obligations(probes: &crate::rust_instrumenter::RustProbeLayout) -> BTreeSet<&str> {
-    probes
-        .cfgs
-        .iter()
-        .flat_map(|gate| gate.obligations.iter().map(String::as_str))
-        .collect()
-}
-
-/// A match arm behind a `#[cfg]` no build compiled is still in the match's
-/// table, so a later arm's selection passes over it and hits its `missed`.
-/// The arm is not in that build: there was nothing to pass over. Once the
-/// gate is settled its branch leaves the manifest, and its `missed` with it:
-/// whether `entry` is anything but such a `missed`.
-fn keeps(
-    entry: &crate::rust_runtime::RustProbeEntry,
-    known: &BTreeSet<&str>,
-    gated: &BTreeSet<&str>,
-) -> bool {
-    let crate::rust_runtime::RustProbeObservation::Hit { id } = &entry.observation else {
-        return true;
-    };
-    known.contains(id.as_str())
-        || !id
-            .strip_suffix(":missed")
-            .is_some_and(|branch| gated.contains(branch))
-}
-
-/// What the tests recorded of the alternatives `settled` left out of
-/// `measured`: a match arm no build compiled, passed over (see `keeps`).
-/// A run that read its evidence against the unsettled manifest keeps the
-/// same records as one that read it against the settled one, which a reused
-/// build does.
+/// A later match arm records a missed hit for earlier arms, even those
+/// excluded by cfg. Read every record in order on both fresh and reused
+/// builds so assertion positions agree. Once the gates are settled, drop
+/// the hits and events for alternatives no selected binary compiled.
 fn drop_settled_alternatives<'a>(
     snapshots: impl IntoIterator<Item = &'a mut RuntimeSnapshot>,
     measured: &CoverageManifest,
@@ -1412,41 +1463,22 @@ fn drop_settled_alternatives<'a>(
     }
 }
 
-/// `snapshot` of regions already read: each one's records in the order its
-/// process wrote them. A server's windows arrive this way.
+/// Each region retains its record order. The attempt names its assertion
+/// phases because every process numbers its own records from one.
 pub(crate) fn snapshot_regions(
-    manifest: &CoverageManifest,
+    index: &EvidenceIndex<'_>,
     regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry>>,
     attempt: &str,
 ) -> Result<RustEvidence, RustTestRunnerError> {
-    let points = manifest
-        .points
-        .iter()
-        .map(|point| (point.id.as_str(), point))
-        .collect::<BTreeMap<_, _>>();
-    // An assertion in test code, which is not measured, names a site instead.
-    let asserting = manifest
-        .points
-        .iter()
-        .chain(&manifest.assertion_sites)
-        .map(|point| (point.id.as_str(), point))
-        .collect::<BTreeMap<_, _>>();
-    let alternatives = manifest
-        .branches
-        .iter()
-        .flat_map(|branch| {
-            branch
-                .alternatives
-                .iter()
-                .map(|alternative| alternative.id.as_str())
-        })
-        .collect::<BTreeSet<_>>();
-    let decisions = manifest
-        .decisions
-        .iter()
-        .map(|decision| (decision.id.as_str(), decision))
-        .collect::<BTreeMap<_, _>>();
-    let mut hits = BTreeSet::new();
+    let EvidenceIndex {
+        points,
+        asserting,
+        alternatives,
+        decisions,
+    } = index;
+    // Hit order in the snapshot is lexical. Events keep observation order,
+    // including observations from other regions of this attempt.
+    let mut hits = Vec::new();
     let mut values = BTreeMap::<String, BTreeSet<String>>::new();
     let mut vectors = BTreeMap::<String, BTreeSet<(Vec<Option<bool>>, bool)>>::new();
     // Records a thread wrote since its last assertion. An assertion witnesses
@@ -1475,10 +1507,10 @@ pub(crate) fn snapshot_regions(
                         .insert(outcome.to_owned());
                 }
                 RustProbeObservation::Hit { id } => {
-                    if !points.contains_key(id.as_str()) && !alternatives.contains(id.as_str()) {
+                    if !points.contains(id.as_str()) && !alternatives.contains(id.as_str()) {
                         return Err(RustTestRunnerError::UnknownProbe(id));
                     }
-                    hits.insert(id.clone());
+                    hits.push(id.clone());
                     pending.entry(thread).or_default().push(PendingRecord {
                         event_type: "hit",
                         id,
@@ -1501,7 +1533,7 @@ pub(crate) fn snapshot_regions(
                             actual: values.len(),
                         });
                     }
-                    hits.insert(format!(
+                    hits.push(format!(
                         "{}:outcome:{}",
                         meta.id,
                         if outcome { "true" } else { "false" }
@@ -1555,6 +1587,8 @@ pub(crate) fn snapshot_regions(
             }
         }
     }
+    hits.sort_unstable();
+    hits.dedup();
     let mut decision_snapshots = Vec::new();
     for (id, observed) in vectors {
         decision_snapshots.push(DecisionSnapshot {
@@ -1568,7 +1602,7 @@ pub(crate) fn snapshot_regions(
     Ok(RustEvidence {
         snapshot: RuntimeSnapshot {
             decisions: decision_snapshots,
-            hits: hits.into_iter().collect(),
+            hits,
             events,
             logicals: Vec::new(),
             comparisons: values
@@ -1772,6 +1806,10 @@ pub(crate) fn capped_rustflags(
     } else {
         "--cap-lints=allow"
     });
+    if let Some(dir) = project.collector_directory() {
+        rustflags.push_str(&format!(" --cfg={} ", crate::rust_runtime::COLLECTOR_CFG));
+        rustflags.push_str(&crate::rust_runtime::collector_flags(&dir).join(" "));
+    }
     rustflags
 }
 
@@ -2387,6 +2425,64 @@ pub fn build_prepared_rust_tests(
     })
 }
 
+// The previous run is only a scheduling hint. A missing file, old schema
+// or unknown test must never change selection, reporting or time limits.
+fn previous_times(root: &Path) -> Option<BTreeMap<(String, String), u64>> {
+    let inventory = crate::run_store::discover_runs(root).ok()?;
+    let run = inventory
+        .runs
+        .iter()
+        .find(|run| run.metadata.test_exit_code == Some(0))?;
+    // Ignore the per-file coverage maps here. Only the libtest identity
+    // and its elapsed time are scheduling inputs.
+    #[derive(Deserialize)]
+    struct Times {
+        tests: Vec<Time>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Time {
+        test: crate::source_manifest::TestSelector,
+        duration_ms: Option<u64>,
+    }
+    let path = run.directory.join(crate::source_manifest::EXECUTIONS_FILE);
+    if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
+    }
+    // fault-site: rust-test-runner.read-history
+    let records: Times = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    Some(
+        records
+            .tests
+            .into_iter()
+            .filter_map(|record| {
+                let duration = record.duration_ms?;
+                Some(((record.test.file, record.test.name), duration))
+            })
+            .collect(),
+    )
+}
+
+// Longest first gives a late, expensive case a chance to overlap the
+// smaller cases. Stable ties and unknown tests keep their initial order.
+// The original ordinal still names the result, even after an interruption.
+fn schedule(tasks: &mut [ProcessTask], workers: usize, root: &Path) {
+    if workers > 1
+        && tasks.len() > workers
+        && let Some(times) = previous_times(root)
+    {
+        tasks.sort_by_cached_key(|task| {
+            let name = format!("{}::{}", task.artifact.source, task.test);
+            std::cmp::Reverse(
+                times
+                    .get(&(task.artifact.source.clone(), name))
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        });
+    }
+}
+
 /// `rust_workers`: the stand-in for `wrangler` the test processes find
 /// first, when the workspace has a Rust Worker a test may start.
 pub fn run_prepared_rust_tests(
@@ -2398,6 +2494,34 @@ pub fn run_prepared_rust_tests(
     runner_environment: &[(String, String)],
     diagnostics: &mut dyn Write,
 ) -> Result<RustFrontendRun, RustTestRunnerError> {
+    run_project_tests(
+        project,
+        command,
+        &crate::rust_run::DirectRustRunRequest {
+            root: project.workspace_root.clone(),
+            command: command.to_vec(),
+            run_id: run_id.to_owned(),
+            started_at: generated_at.to_owned(),
+        },
+        rust_workers,
+        runner_environment,
+        diagnostics,
+    )
+    .map(|(run, _)| run)
+}
+
+// Keep the build's manifest from before cfg settlement. Two selections
+// of one build can exercise different configurations of the same crate.
+pub(crate) fn run_project_tests(
+    project: &PreparedRustProject,
+    command: &[String],
+    request: &crate::rust_run::DirectRustRunRequest,
+    rust_workers: Option<&crate::rust_worker::CargoTestWorkers>,
+    runner_environment: &[(String, String)],
+    diagnostics: &mut dyn Write,
+) -> Result<(RustFrontendRun, CoverageManifest), RustTestRunnerError> {
+    let run_id = request.run_id.as_str();
+    let generated_at = request.started_at.as_str();
     let invocation = cargo_invocation(&project.workspace_root, command)?;
     let selection = rust_cargo_execution_selection(&invocation)?;
     let build_started = Instant::now();
@@ -2419,6 +2543,7 @@ pub fn run_prepared_rust_tests(
         .workspace_root
         .join(".supercov/rust-evidence")
         .join(run_id);
+    // fault-site: rust-test-runner.evidence-root
     fs::create_dir_all(&evidence_root)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
     let mut results = Vec::new();
@@ -2444,12 +2569,9 @@ pub fn run_prepared_rust_tests(
         );
         let project = &project;
         let artifact_count = outcome.artifact_files.len();
-        let project = &without_uncompiled_sources(project, diagnostics)?;
+        let project = without_uncompiled_sources(project, diagnostics)?;
+        let manifest = settle_cfg_gates(&project, &evidence_root, diagnostics)?;
         let measured = &project.manifest;
-        let project = &PreparedRustProject {
-            manifest: settle_cfg_gates(project, &evidence_root, diagnostics)?,
-            ..project.clone()
-        };
         let mut outcome = outcome;
         drop_settled_alternatives(
             outcome
@@ -2457,10 +2579,10 @@ pub fn run_prepared_rust_tests(
                 .iter_mut()
                 .flat_map(|result| &mut result.runtime),
             measured,
-            &project.manifest,
+            &manifest,
         );
         report_unmeasured_workers(&unmeasured_workers, diagnostics);
-        return Ok(RustFrontendRun {
+        let run = RustFrontendRun {
             declaration: FrontendRunDeclaration {
                 protocol_version: LANGUAGE_FRONTEND_PROTOCOL_VERSION,
                 frontend_id: "rust".into(),
@@ -2468,11 +2590,11 @@ pub fn run_prepared_rust_tests(
                 language: "rust".into(),
                 structural_source: StructuralSource::OwnedProbes,
                 runners: vec![rust_runner_declaration("nextest")],
-                structural_limitations: structural_limitations(&project.manifest),
+                structural_limitations: structural_limitations(&manifest),
             },
             request: CoverageReportRequest {
                 run_id: run_id.into(),
-                manifest: project.manifest.clone(),
+                manifest,
                 raw_results: outcome.results,
                 generated_at: generated_at.into(),
                 coverage_model: Some(rust_coverage_model()),
@@ -2484,7 +2606,8 @@ pub fn run_prepared_rust_tests(
             artifact_files: outcome.artifact_files,
             build_ms,
             execution_ms: execution_started.elapsed().as_secs_f64() * 1000.0,
-        });
+        };
+        return Ok((run, project.manifest));
     }
     // The user's libtest filters, validated against the discovery contract.
     // This was computed and never used: every artifact was listed bare, and
@@ -2544,6 +2667,7 @@ pub fn run_prepared_rust_tests(
             .map_err(|error| RustTestRunnerError::Context(error.to_string()))?;
         for (test_index, test) in tests.into_iter().enumerate() {
             let directory = evidence_root.join(format!("{artifact_index:04}-{test_index:08}"));
+            // fault-site: rust-test-runner.test-evidence-directory
             fs::create_dir(&directory)
                 .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
             tasks.push(ProcessTask {
@@ -2557,10 +2681,12 @@ pub fn run_prepared_rust_tests(
             });
         }
     }
-    let workers = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(tasks.len().max(1));
+    // Each child runs just one test. Apply libtest's concurrency setting
+    // here, where the independent test processes are actually scheduled.
+    let requested = libtest_selection.test_threads;
+    let workers = libtest_parallelism(requested).min(tasks.len().max(1));
+    schedule(&mut tasks, workers, &request.root);
+    let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
     let next = AtomicUsize::new(0);
     let outcomes = Mutex::new(Vec::<Result<ProcessOutcome, String>>::with_capacity(
         tasks.len(),
@@ -2583,6 +2709,17 @@ pub fn run_prepared_rust_tests(
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(task) = tasks.get(index) else { break };
                     let run = |command: &mut Command| {
+                        // Each libtest process starts its own scratch-file counters at
+                        // zero. Keep simultaneous native cases from deleting one
+                        // another's files, including files used by their children.
+                        // Integration tests can start the same Worker from different
+                        // packages. They must see the same locks before rebuilding
+                        // a bundle that another test's wrangler is watching.
+                        let worker_suite =
+                            rust_workers.is_some() && task.artifact.kind == "integration";
+                        let _scratch = (workers > 1 && launcher.runner.is_none() && !worker_suite)
+                            .then(|| test_scratch_directory(command))
+                            .transpose()?;
                         if uncaptured {
                             crate::child_signal_guard::output_streamed(
                                 command.arg("--nocapture"),
@@ -2604,6 +2741,7 @@ pub fn run_prepared_rust_tests(
                         // iteration, and --nocapture alone cost 6.9s of its
                         // 14.4s (baseline 8.0s streamed vs 1.0s captured).
                         .args(["--exact", &task.test])
+                        .args(&thread_argument)
                         .args(&ignored_mode)
                         .args(coloured_results.then_some("--color=always"))
                         .current_dir(&task.artifact.package_directory)
@@ -2746,13 +2884,21 @@ pub fn run_prepared_rust_tests(
         .collect::<Vec<_>>();
     crate::rust_libtest_report::write_reports(diagnostics, &reports)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
-    for outcome in outcomes {
+    // Each completed process has its own directory. Read them together,
+    // consuming the results (including errors) in libtest order. Assign
+    // attempt ids from the original tasks, even for an interrupted run.
+    let snapshot = snapshot_reader(project);
+    let observations = crate::threads::parallel_map(&outcomes, |outcome| {
+        let task = &outcome.task;
+        let attempt_id = format!("{run_id}:{:04}:{:08}", task.artifact_index, task.test_index);
+        let evidence = snapshot(&task.directory, &attempt_id);
+        (attempt_id, evidence)
+    });
+    for (outcome, (attempt_id, evidence)) in outcomes.into_iter().zip(observations) {
         let ProcessTask {
             artifact_index,
-            test_index,
             artifact,
             test,
-            directory,
             ..
         } = outcome.task;
         // Target names are not workspace-unique: two packages may both
@@ -2760,7 +2906,6 @@ pub fn run_prepared_rust_tests(
         // libtest name is stable and unique within the frozen workspace.
         let test_id = format!("{}::{test}", artifact.source);
         let worker_id = format!("artifact-{artifact_index:04}");
-        let attempt_id = format!("{run_id}:{artifact_index:04}:{test_index:08}");
         let output = outcome.output;
         let duration_ms = outcome.duration_ms;
         let exit = output.status.code().unwrap_or(1);
@@ -2769,7 +2914,7 @@ pub fn run_prepared_rust_tests(
         if exit != 0 {
             overall_exit = exit;
         }
-        let evidence = snapshot(&project.manifest, &project.probes, &directory, &attempt_id)?;
+        let evidence = evidence?;
         results.push(RawTestResult {
             duration_ms: Some(duration_ms),
             span: None,
@@ -2830,21 +2975,18 @@ pub fn run_prepared_rust_tests(
     } else {
         Vec::new()
     };
-    let project = &without_uncompiled_sources(project, diagnostics)?;
+    let project = without_uncompiled_sources(project, diagnostics)?;
     // Only observed runners may be declared. A run with no tests at all keeps
     // the libtest declaration, as it always has.
+    let manifest = settle_cfg_gates(&project, &evidence_root, diagnostics)?;
     let measured = &project.manifest;
-    let project = &PreparedRustProject {
-        manifest: settle_cfg_gates(project, &evidence_root, diagnostics)?,
-        ..project.clone()
-    };
     let ran_libtests = !results.is_empty();
     let ran_doctests = !doctest_results.is_empty();
     results.extend(doctest_results);
     drop_settled_alternatives(
         results.iter_mut().flat_map(|result| &mut result.runtime),
         measured,
-        &project.manifest,
+        &manifest,
     );
     let mut runners = Vec::new();
     if ran_libtests || !ran_doctests {
@@ -2853,9 +2995,9 @@ pub fn run_prepared_rust_tests(
     if ran_doctests {
         runners.push(rust_runner_declaration("rustdoc"));
     }
-    let structural_limitations = structural_limitations(&project.manifest);
+    let structural_limitations = structural_limitations(&manifest);
     report_unmeasured_workers(&unmeasured_workers, diagnostics);
-    Ok(RustFrontendRun {
+    let run = RustFrontendRun {
         declaration: FrontendRunDeclaration {
             protocol_version: LANGUAGE_FRONTEND_PROTOCOL_VERSION,
             frontend_id: "rust".into(),
@@ -2867,7 +3009,7 @@ pub fn run_prepared_rust_tests(
         },
         request: CoverageReportRequest {
             run_id: run_id.into(),
-            manifest: project.manifest.clone(),
+            manifest,
             raw_results: results,
             generated_at: generated_at.into(),
             coverage_model: Some(rust_coverage_model()),
@@ -2882,7 +3024,8 @@ pub fn run_prepared_rust_tests(
             .collect(),
         build_ms,
         execution_ms: execution_started.elapsed().as_secs_f64() * 1000.0,
-    })
+    };
+    Ok((run, project.manifest))
 }
 
 impl ArtifactLauncher {
@@ -4541,7 +4684,10 @@ mod tests {
 
     #[test]
     fn libtest_thread_count_is_preserved_as_runner_scheduling() {
-        for arguments in [vec!["--test-threads", "1"], vec!["--test-threads=8"]] {
+        for (arguments, count) in [
+            (vec!["--test-threads", "1"], 1),
+            (vec!["--test-threads=8"], 8),
+        ] {
             let invocation = CargoTestInvocation {
                 program: "cargo".into(),
                 kind: RustCargoCommandKind::CargoTest,
@@ -4550,6 +4696,7 @@ mod tests {
             };
             let selection = rust_libtest_selection(&invocation).unwrap();
             assert!(selection.list_arguments.is_empty());
+            assert_eq!(selection.test_threads, Some(count));
         }
     }
 
@@ -4776,7 +4923,8 @@ mod tests {
             thread,
             observation,
         };
-        let read = |entries: Vec<RustProbeEntry>| snapshot_regions(&manifest, [entries], "attempt");
+        let index = EvidenceIndex::new(&manifest);
+        let read = |entries: Vec<RustProbeEntry>| snapshot_regions(&index, [entries], "attempt");
         for (entries, expected) in [
             (vec![entry(1, O::Hit { id: "zzz".into() })], "zzz"),
             (
@@ -4823,7 +4971,51 @@ mod tests {
             ),
             entry(1, O::Assertion { id: "p".into() }),
         ]);
-        assert_eq!(evidence.err().map(|error| error.to_string()), None);
+        let first = evidence.unwrap();
+        assert_eq!(first.snapshot.hits, ["alt", "d:outcome:false"]);
+        assert_eq!(first.snapshot.events.len(), 1);
+        assert_eq!(first.snapshot.events[0].id, "alt");
+        assert_eq!(first.phases[0].id, "attempt:assertion:3");
+
+        // A helper process can reach the same sites. Hits are a sorted
+        // set, while each witnessed occurrence keeps its phase and order.
+        let region = || {
+            vec![
+                entry(1, O::Hit { id: "p".into() }),
+                entry(1, O::Hit { id: "alt".into() }),
+                entry(1, O::Assertion { id: "p".into() }),
+            ]
+        };
+        let repeated = snapshot_regions(&index, [region(), region()], "helper").unwrap();
+        assert_eq!(repeated.snapshot.hits, ["alt", "p"]);
+        let witnessed = repeated
+            .snapshot
+            .events
+            .iter()
+            .map(|event| (event.id.as_str(), event.phase_id.as_deref().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            witnessed,
+            [
+                ("p", "helper:assertion:3"),
+                ("alt", "helper:assertion:3"),
+                ("p", "helper:assertion:6"),
+                ("alt", "helper:assertion:6"),
+            ]
+        );
+
+        // The second test uses the same lookup tables and thread number,
+        // but cannot witness the first test's pending decision.
+        let second = snapshot_regions(
+            &index,
+            [vec![entry(2, O::Assertion { id: "p".into() })]],
+            "second",
+        )
+        .unwrap();
+        assert_eq!(second.phases[0].id, "second:assertion:1");
+        assert!(second.snapshot.hits.is_empty());
+        assert!(second.snapshot.decisions.is_empty());
+        assert!(second.snapshot.events.is_empty());
     }
 
     #[test]
@@ -5413,16 +5605,22 @@ mod tests {
         );
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
         let archive = root.join("evidence.raw.gz");
-        write_archive(run.archive_entries(), &archive).unwrap();
-        let report = analyze_coverage_archive(&ArchiveReportRequest {
+        let entries = crate::evidence_archive::canonicalize_entries(run.archive_entries()).unwrap();
+        write_archive(entries.clone(), &archive).unwrap();
+        let request = ArchiveReportRequest {
             archive_path: archive,
             run_id: "rust-fixture".into(),
             generated_at: "2026-08-26T00:00:00.000Z".into(),
             integrity: None,
             test_exit_code: ExitCodeInput::Present(Some(0)),
             test_filter: None,
-        })
-        .unwrap();
+        };
+        let report = analyze_coverage_archive(&request).unwrap();
+        let parsed = super::archived_results(run.request.raw_results);
+        let direct =
+            crate::coverage_report::analyze_coverage_entries(&request, &entries, Some(parsed))
+                .unwrap();
+        assert_eq!(direct, report);
         assert_eq!(report.view.tests.len(), 16);
         assert!(report.view.summary.lines.covered > 0);
         assert!(report.view.summary.decisions > 0);

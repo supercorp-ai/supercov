@@ -388,13 +388,14 @@ export function packageIsCommonJs(root) {
 // Resident runners (strongJestHost.mjs, strongMochaHost.mjs), each running one
 // job at a time. A host whose job passes its limit is stopped, and the next
 // job starts another.
-function residentHosts({ script, args, root, environment, log, asCommand = false }) {
+function residentHosts({ script, args, root, environment, log, asCommand = false, execArgv }) {
     const idle = [];
     const all = new Set();
     const host = () => new Promise((resolveHost, rejectHost) => {
         const child = fork(fileURLToPath(new URL(`./${script}`, import.meta.url)), [], {
             cwd: root,
             env: environment,
+            execArgv,
             stdio: ["ignore", "pipe", "pipe", "ipc"],
             detached: process.platform !== "win32",
         });
@@ -411,7 +412,10 @@ function residentHosts({ script, args, root, environment, log, asCommand = false
         child.stderr.on("data", keep);
         track(child);
         all.add(child);
-        child.once("exit", () => all.delete(child));
+        child.once("exit", () => {
+            all.delete(child);
+            rejectHost(new Error("the resident runner ended before it was ready"));
+        });
         child.on("message", function started(message) {
             if (message?.type === "started")
                 child.send({ type: "init", args: args ?? [] });
@@ -462,7 +466,7 @@ function residentHosts({ script, args, root, environment, log, asCommand = false
                             stop(child);
                         else
                             idle.push(child);
-                        settle({ timedOut: false, error: message.error, fallback: message.fallback, tainted: message.tainted });
+                        settle({ timedOut: message.runnerTimedOut === true, error: message.error, fallback: message.fallback, tainted: message.tainted });
                     }
                 };
                 const exited = () => settle({ timedOut: false, error: "the resident runner ended" });
@@ -648,12 +652,26 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     // (strongAvaHost.mjs).
     const avaArgs = residentAllowed ? avaArguments(withoutNpx(command, root)) : undefined;
     const avaHosts = residentHosts({ script: "strongAvaHost.mjs", args: avaArgs, root, environment: { ...environment, SUPERCOV_STRONG_PLAN: "" }, log: join(work, "ava-hosts.log"), asCommand: true });
+    // A native TypeScript flag applies both to the coordinator and to
+    // every isolated test child. Keep the original order of those flags.
+    // Loaders, test options, wrappers and rebuilds still need the command.
+    const nodeArgs = nodeTestFile && nodeTestWords(command, nodeTestFile, root);
+    const flags = nodeArgs?.slice(1, -1).filter(word => word !== "--test");
+    const nodeResident = residentAllowed && !environment.SUPERCOV_WASM_STRONG && nodeArgs?.[0] === "node" &&
+        flags.length === nodeArgs.length - 3 && flags.every(word =>
+            word === "--experimental-transform-types" || word === "--experimental-strip-types" ||
+            word === "--no-warnings" || word === "--enable-source-maps") &&
+        !process.execArgv.length && !environment.NODE_TEST_CONTEXT && !environment.NODE_V8_COVERAGE &&
+        (!environment.NODE_OPTIONS || environment.NODE_OPTIONS.startsWith("--enable-source-maps --import=" + new URL("./register.mjs", import.meta.url).href + " --require="));
+    const nodeHosts = residentHosts({ script: "strongNodeHost.mjs", root, environment, execArgv: flags, log: join(work, "node-test-hosts.log"), asCommand: true });
     const commonJs = packageIsCommonJs(root);
     const broken = new Set();
     const residentFor = (file) => {
         const runner = runnerOf.get(file);
         if (broken.has(runner))
             return undefined;
+        if (runner === "node:test" && nodeResident && !commandOnly.has(file))
+            return nodeHosts;
         if (runner === "jest" && jestArgs)
             return jestHosts;
         if (runner === "mocha" && mochaArgs && (/\.cjs$/.test(file) || (commonJs && /\.js$/.test(file))))
@@ -790,13 +808,13 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                         profile.stopped += 1;
                         stop(child);
                     };
-                    let timer = setTimeout(expire, handle?.limitMs ?? limitMs);
+                    let timer = setTimeout(expire, Math.min(2_147_483_647, handle?.limitMs ?? limitMs));
                     // A job started beside its control is given its limit
                     // once the control ends, or starts with it.
                     if (handle)
                         handle.setLimit = (ms) => {
                             clearTimeout(timer);
-                            timer = setTimeout(expire, Math.max(0, begun + ms - Date.now()));
+                            timer = setTimeout(expire, Math.min(2_147_483_647, Math.max(0, begun + ms - Date.now())));
                         };
                     const finish = (code, error) => {
                         clearTimeout(timer);
@@ -886,7 +904,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     const confirmations = new Map();
     const cost = (file, chosen) => (chosen ? [...chosen] : (testsOf.get(file) ?? []).map((test) => test.id))
         .reduce((sum, id) => sum + (byId.get(id)?.durationMs ?? 1_000), 0);
-    const baselineLimit = (file, chosen) => 3 * cost(file, chosen) + baselineGraceMs;
+    const baselineLimit = (file, chosen) => 3 * Math.max(cost(file, chosen), plan.fileWallMs?.[file] ?? 0) + baselineGraceMs;
     const passedAll = (result, chosen) => !result.timedOut && [...chosen].every((id) => result.statuses.get(id) === "passed");
     // A file's first baseline: two copies at once, where the pass runs jobs
     // side by side. Where the copies end alike, the file runs beside itself
@@ -897,15 +915,20 @@ export async function drive({ command, build, plan, resultsPath, root = process.
         && one.statuses.size === other.statuses.size
         && [...one.statuses].every(([id, status]) => other.statuses.get(id) === status);
     async function baselineJob(spec) {
-        if (workers < 2 || probed.has(spec.file) || oneAtATime.has(spec.file))
-            return job(spec);
+        if (workers < 2 || probed.has(spec.file) || oneAtATime.has(spec.file)) {
+            const result = await job(spec);
+            return result.timedOut && !result.resident ? job(spec) : result;
+        }
         probed.add(spec.file);
         const [one, other] = await Promise.all([job(spec), job(spec)]);
-        if (alike(one, other))
+        if (!one.timedOut && alike(one, other))
             return one;
         oneAtATime.set(spec.file, Promise.resolve());
         profile.oneAtATime.push(spec.file);
-        console.error(`[supercov] ${spec.file} does not run beside a copy of itself as it runs alone (a fixed port or path?): its jobs run one at a time`);
+        const reason = one.timedOut && other.timedOut
+            ? "timed out in both parallel baselines"
+            : "does not run beside a copy of itself as it runs alone (a fixed port or path?)";
+        console.error(`[supercov] ${spec.file} ${reason}: its jobs run one at a time`);
         return job(spec);
     }
     async function wholeBaseline(file) {
@@ -994,7 +1017,9 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                 // A resident runner's limit is tighter than a command's, which
                 // starts the runner and the browser within it: the job runs
                 // again as a command, with a command's limit.
-                const asCommand = Boolean(result.resident);
+                // Only AVA's API reports its own inactivity timeout. Keep that
+                // signal on the retry rather than losing it in a command exit.
+                const asCommand = result.resident && runnerOf.get(group.file) !== "ava";
                 const controlLimit = baselineLimit(group.file, chosen);
                 const limitAfter = (control) => 3 * Math.max(baseline.durationMs, control.durationMs) + aloneGraceMs;
                 const control = { mutant: null, file: group.file, tests: chosen, bail: false, limitMs: controlLimit, priority: -1, command: asCommand };
@@ -1186,6 +1211,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     esmHosts.close();
     vitestHosts.close();
     avaHosts.close();
+    nodeHosts.close();
     write({ summary: true, driver: "jobs", workers, ...profile, durationMs: Date.now() - started });
     return 0;
 }
@@ -1217,5 +1243,18 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
     process.on("exit", stopStarted);
     const plan = JSON.parse(readFileSync(planPath, "utf8"));
-    process.exitCode = await drive({ command, build, plan, resultsPath });
+    const grace = (name, fallback) => {
+        const value = process.env[name];
+        if (value === undefined)
+            return fallback;
+        const ms = Number(value);
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(ms) || ms > 2_147_483_647)
+            throw new Error(`${name} must be a whole number of milliseconds from 0 to 2147483647`);
+        return ms;
+    };
+    process.exitCode = await drive({
+        command, build, plan, resultsPath,
+        baselineGraceMs: grace("SUPERCOV_STRONG_BASELINE_GRACE_MS", 60_000),
+        graceMs: grace("SUPERCOV_STRONG_GRACE_MS", 10_000),
+    });
 }

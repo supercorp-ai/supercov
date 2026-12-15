@@ -1211,7 +1211,7 @@ fn index_sections(
     RunIndexError,
 > {
     use crate::coverage_index::CoverageViewId;
-    let (_, normalized, transport, read, mutation) =
+    let (_, mut normalized, transport, read, mutation) =
         crate::coverage_report::archive_request(&ArchiveReportRequest {
             archive_path: run.evidence_path.clone(),
             run_id: run.evidence_run_id().to_owned(),
@@ -1222,6 +1222,7 @@ fn index_sections(
             test_exit_code: ExitCodeInput::Present(run.metadata.test_exit_code),
             test_filter: filter.cloned(),
         })?;
+    crate::coverage_report::prepare_for_index(&mut normalized.raw_results);
     // The passed view of a run whose every result passed is the whole view:
     // its records are the whole view's, as publication writes them, and it
     // is not built.
@@ -1235,8 +1236,8 @@ fn index_sections(
             CoverageViewId::Failed,
         ]
     };
-    let mut sections = crate::coverage_index::coverage_index_sections_with_whole_passed(
-        crate::coverage_report::coverage_views(&normalized, views, Some(transport))?
+    let mut sections = crate::coverage_index::sections_for_views(
+        crate::coverage_report::views_with_phases(&normalized, views, Some(transport), true)?
             .map(|view| view.map_err(RunIndexError::Report)),
         passed_is_whole,
     )?;

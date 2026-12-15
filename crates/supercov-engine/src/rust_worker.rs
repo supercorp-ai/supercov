@@ -1310,8 +1310,10 @@ impl CargoTestWorkers {
             std::env::current_exe,
         )
         .map_err(|error| error.to_string())?;
+        // fault-site: rust-worker.stand-in-tools
         fs::create_dir_all(tools).map_err(|error| format!("{}: {error}", tools.display()))?;
         write_stand_in(tools, &supercov)?;
+        // fault-site: rust-worker.inspector-hook
         let hook = write_hook(tools)?;
         let mut directories = vec![tools.to_owned()];
         directories.extend(std::env::split_paths(path));
@@ -1358,11 +1360,13 @@ fn write_stand_in(tools: &Path, supercov: &Path) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let quoted = supercov.to_string_lossy().replace('\'', r"'\''");
         let script = tools.join("wrangler");
+        // fault-site: rust-worker.stand-in-script
         fs::write(
             &script,
             format!("#!/bin/sh\nexec '{quoted}' {WRANGLER_COMMAND} \"$@\"\n"),
         )
         .map_err(|error| format!("{}: {error}", script.display()))?;
+        // fault-site: rust-worker.stand-in-mode
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
             .map_err(|error| format!("{}: {error}", script.display()))?;
     }
@@ -3583,11 +3587,7 @@ mod tests {
                 script(&mut socket);
             });
             let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_millis(20)))
-                .unwrap();
-            let (mut socket, _) =
-                tungstenite::client::client(format!("ws://127.0.0.1:{port}/ws"), stream).unwrap();
+            let mut socket = inspector_client(stream, port);
             let seen = reach_session(&mut socket, "src/lib.rs#0", &stop);
             drop(socket);
             server.join().unwrap();
@@ -4046,6 +4046,18 @@ mod tests {
         assert!(!partial(&windows).exists());
     }
 
+    fn inspector_client(stream: TcpStream, port: u16) -> tungstenite::WebSocket<TcpStream> {
+        // The polling interval applies to session reads. The server thread
+        // may take longer than one interval to start the handshake.
+        let (socket, _) =
+            tungstenite::client::client(format!("ws://127.0.0.1:{port}/ws"), stream).unwrap();
+        socket
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        socket
+    }
+
     /// An inspector standing in for wrangler's: it plays `script` against
     /// one connection, each step receiving the message the session sent
     /// (or none) and answering with messages of its own. The script holds
@@ -4067,11 +4079,7 @@ mod tests {
             let mut socket = tungstenite::accept(stream).unwrap();
             script(&mut socket, &server_stop, &client);
         });
-        stream
-            .set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
-        let (mut socket, _) =
-            tungstenite::client::client(format!("ws://127.0.0.1:{port}/ws"), stream).unwrap();
+        let mut socket = inspector_client(stream, port);
         let path = std::env::temp_dir().join(format!(
             "supercov-inspector-{}-{}-{port}.windows",
             std::process::id(),

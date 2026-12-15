@@ -1,12 +1,5 @@
-#[doc(hidden)]
-// Injected code must be immune to the HOST crate's lint configuration: serde
-// builds with `#![deny(warnings)]`, so this module's fully-qualified imports
-// (required for no_std hosts) became hard errors as "unused imports".
 #[allow(warnings)]
-mod __SUPERCOV_MODULE__ {
-    // The host crate may be `#![no_std]` or turn the prelude off outright
-    // (`#![no_implicit_prelude]`): std is brought in explicitly and every name
-    // below is imported in full.
+pub mod recorder {
     extern crate std;
     use std::cmp::{Ord, PartialEq, PartialOrd};
     use std::convert::From;
@@ -33,13 +26,6 @@ mod __SUPERCOV_MODULE__ {
     /// `#[cfg]` predicates of the workspace the target alone does not settle.
     const CFGS: usize = __SUPERCOV_CFGS__;
     const TOKEN: &[u8] = b"__SUPERCOV_TOKEN__";
-    /// What `cfg!` says, in THIS crate, of the predicates in its own files:
-    /// the compiler that builds the crate decides, with its features, its
-    /// `test` and its build script's `--cfg`s. (A predicate naming a cfg the
-    /// crate never declares is the author's own warning; it is not repeated
-    /// here.)
-    #[allow(unexpected_cfgs)]
-    const COMPILED: &[(usize, bool)] = &[__SUPERCOV_CFG_TABLE__];
 
     const MAGIC: u64 = u64::from_le_bytes(*b"SCVRGN01");
     const VERSION: u32 = 1;
@@ -79,45 +65,8 @@ mod __SUPERCOV_MODULE__ {
     // NOTHING ON THE PROBE PATH MAY ALLOCATE. The crate under test may install
     // a `#[global_allocator]` whose body carries probes; an allocating probe
     // re-enters it. Opening the region is the one step that allocates (an
-    // environment lookup, a path), and while it runs every probe declines:
-    // a few observations at startup cost less than a recursion.
-    static REGION: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
-    /// 0 unopened, 1 opening, 2 open, 3 unavailable.
-    static STATE: AtomicU8 = AtomicU8::new(0);
-
-    #[inline(always)]
-    fn region() -> Option<*mut u8> {
-        let pointer = REGION.load(Ordering::Acquire);
-        if !pointer.is_null() {
-            return Some(pointer);
-        }
-        open_region()
-    }
-
-    #[inline(never)]
-    fn open_region() -> Option<*mut u8> {
-        if STATE
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            let pointer = REGION.load(Ordering::Acquire);
-            return if pointer.is_null() { None } else { Some(pointer) };
-        }
-        match channel::open() {
-            Some(pointer) if initialise(pointer) => {
-                settle_cfgs(pointer);
-                REGION.store(pointer, Ordering::Release);
-                STATE.store(2, Ordering::Release);
-                channel::started(pointer);
-                Some(pointer)
-            }
-            _ => {
-                STATE.store(3, Ordering::Release);
-                None
-            }
-        }
-    }
-
+    // environment lookup, a path). Only probes it re-enters on its own
+    // thread decline. Another thread can reach its first probe meanwhile.
     #[inline(always)]
     fn atomic_u32(base: *mut u8, offset: usize) -> &'static AtomicU32 {
         // SAFETY: offsets are 4-aligned within the page-aligned region, which
@@ -156,7 +105,9 @@ mod __SUPERCOV_MODULE__ {
             let mut byte = 0;
             while byte < TOKEN.len() && byte < 16 {
                 // SAFETY: inside the header.
-                unsafe { base.add(TOKEN_AT + byte).write_volatile(TOKEN[byte]) };
+                // Two crates can initialise the same file concurrently.
+                let cell = unsafe { &*base.add(TOKEN_AT + byte).cast::<AtomicU8>() };
+                cell.store(TOKEN[byte], Ordering::Relaxed);
                 byte += 1;
             }
             let _ = magic.compare_exchange(0, MAGIC, Ordering::AcqRel, Ordering::Acquire);
@@ -172,24 +123,6 @@ mod __SUPERCOV_MODULE__ {
             index += 1;
         }
         true
-    }
-
-    /// Record which of this crate's gated code the compiler built. Every
-    /// crate writes its own predicates; one file compiled into two crates
-    /// may be built by one and not the other, so the bits accumulate.
-    fn settle_cfgs(base: *mut u8) {
-        let mut index = 0;
-        while index < COMPILED.len() {
-            let (ordinal, built) = COMPILED[index];
-            if ordinal < CFGS {
-                let offset = CFGS_AT + ordinal;
-                // SAFETY: inside the region's predicate bytes.
-                let byte = unsafe { &*base.add(offset).cast::<AtomicU8>() };
-                byte.fetch_or(if built { 2 } else { 1 }, Ordering::AcqRel);
-                touched(base, offset);
-            }
-            index += 1;
-        }
     }
 
     // ---------------------------------------------------------------- threads
@@ -244,169 +177,6 @@ mod __SUPERCOV_MODULE__ {
         byte.fetch_or(1 << (page % 8), Ordering::Relaxed);
     }
 
-    // ------------------------------------------------------------ hit probes
-
-    /// A statement, function or branch alternative ran. Only the first
-    /// sighting in a process carries information, and each test runs in a
-    /// process of its own: after it, a probe is one load.
-    #[inline(always)]
-    pub fn hit(ordinal: u32) {
-        let ordinal = ordinal as usize;
-        if ordinal >= HITS {
-            return;
-        }
-        let Some(base) = region() else { return };
-        let offset = HITS_AT + ordinal * 8;
-        if atomic_u64(base, offset).load(Ordering::Relaxed) == 0 {
-            sight(base, offset);
-        }
-    }
-
-    /// Control passed a statement that asserts, so every assertion in it
-    /// held: a failing one panics instead. What this thread recorded before
-    /// this point was in scope for that check.
-    #[inline(always)]
-    pub fn assertion(ordinal: u32) {
-        let ordinal = ordinal as usize;
-        if ordinal >= ASSERTIONS {
-            return;
-        }
-        let Some(base) = region() else { return };
-        let offset = ASSERTIONS_AT + ordinal * 8;
-        if atomic_u64(base, offset).load(Ordering::Relaxed) == 0 {
-            sight(base, offset);
-        }
-    }
-
-    /// One arm of a match was selected. `ids` holds each arm's `not selected`
-    /// and `selected` ordinals in source order, so every arm before `selected`
-    /// was considered and passed over.
-    #[inline(always)]
-    pub fn arms(ids: &[u32], selected: usize) {
-        for arm in 0..selected {
-            if let Some(id) = ids.get(arm * 2) {
-                hit(*id);
-            }
-        }
-        if let Some(id) = ids.get(selected * 2 + 1) {
-            hit(*id);
-        }
-    }
-
-    /// The left operand of `&&` or `||`: it short-circuits when it equals
-    /// `short_circuits_when`, otherwise the right operand is about to run.
-    #[inline(always)]
-    pub fn logical(left: bool, short_circuits_when: bool, short_circuit: u32, evaluated: u32) -> bool {
-        hit(if left == short_circuits_when { short_circuit } else { evaluated });
-        left
-    }
-
-    /// A `for` loop's iterator, recording on the first `next` whether the
-    /// body ran at all. `size_hint` passes through so collection sizing is
-    /// unchanged.
-    pub struct ForLoop<I> {
-        inner: I,
-        first: bool,
-        zero: u32,
-        entered: u32,
-    }
-
-    impl<I: Iterator> Iterator for ForLoop<I> {
-        type Item = I::Item;
-
-        #[inline(always)]
-        fn next(&mut self) -> Option<I::Item> {
-            let item = self.inner.next();
-            if self.first {
-                self.first = false;
-                hit(if item.is_some() { self.entered } else { self.zero });
-            }
-            item
-        }
-
-        #[inline(always)]
-        fn size_hint(&self) -> (usize, Option<usize>) {
-            self.inner.size_hint()
-        }
-    }
-
-    #[inline(always)]
-    pub fn for_loop<I: IntoIterator>(iterable: I, zero: u32, entered: u32) -> ForLoop<I::IntoIter> {
-        ForLoop { inner: iterable.into_iter(), first: true, zero, entered }
-    }
-
-    /// A `while` body ran: clear the loop's flag on the first entry.
-    #[inline(always)]
-    pub fn entered(first: &mut bool, id: u32) {
-        if *first {
-            *first = false;
-            hit(id);
-        }
-    }
-
-    /// A `while` loop is over: a flag still set means the body never ran.
-    #[inline(always)]
-    pub fn zero_iterations(first: bool, id: u32) {
-        if first {
-            hit(id);
-        }
-    }
-
-    /// The operand of `?`, recording which way the operator goes. Every type
-    /// `?` accepts on stable Rust implements this.
-    pub trait TryProbe: Sized {
-        fn probe(self, continued: u32, returned: u32) -> Self;
-    }
-
-    impl<T> TryProbe for Option<T> {
-        #[inline(always)]
-        fn probe(self, continued: u32, returned: u32) -> Self {
-            hit(if self.is_some() { continued } else { returned });
-            self
-        }
-    }
-
-    impl<T, E> TryProbe for Result<T, E> {
-        #[inline(always)]
-        fn probe(self, continued: u32, returned: u32) -> Self {
-            hit(if self.is_ok() { continued } else { returned });
-            self
-        }
-    }
-
-    impl<B, C> TryProbe for ControlFlow<B, C> {
-        #[inline(always)]
-        fn probe(self, continued: u32, returned: u32) -> Self {
-            hit(match self {
-                ControlFlow::Continue(_) => continued,
-                _ => returned,
-            });
-            self
-        }
-    }
-
-    impl<T, E> TryProbe for Poll<Result<T, E>> {
-        #[inline(always)]
-        fn probe(self, continued: u32, returned: u32) -> Self {
-            hit(match self {
-                Poll::Ready(Err(_)) => returned,
-                _ => continued,
-            });
-            self
-        }
-    }
-
-    impl<T, E> TryProbe for Poll<Option<Result<T, E>>> {
-        #[inline(always)]
-        fn probe(self, continued: u32, returned: u32) -> Self {
-            hit(match self {
-                Poll::Ready(Some(Err(_))) => returned,
-                _ => continued,
-            });
-            self
-        }
-    }
-
     // -------------------------------------------------------------- decisions
     //
     // A frame lives on the stack of the function whose decision it records,
@@ -454,7 +224,7 @@ mod __SUPERCOV_MODULE__ {
 
     /// A let chain got to condition `index` (0 marks the chain evaluated at
     /// all). Always true, so it sits in the chain as an operand.
-    #[inline(always)]
+    #[inline(__SUPERCOV_INLINE__)]
     pub fn reached(frame: &mut DecisionFrame, index: usize) -> bool {
         if index < MAX_CONDITIONS {
             frame.reached |= 1u64 << index;
@@ -462,122 +232,13 @@ mod __SUPERCOV_MODULE__ {
         true
     }
 
-    /// A let chain decided. A chain tries its conditions in order and stops
-    /// at the first that fails, so every reached `let` before the last
-    /// reached condition held, the last one held when the chain was taken and
-    /// failed when it was not, and conditions never reached stay unevaluated.
-    /// `operators` lists the `&&` whose left side holds a `let`, by the index
-    /// of their right side's first condition: reached means the operator
-    /// evaluated its right side, otherwise it short-circuited. The frame then
-    /// resets for the next evaluation, which a `while let` makes every turn.
-    pub fn decision_chain(frame: &mut DecisionFrame, outcome: bool, operators: &[(usize, u32, u32)]) {
-        if !frame.is_reached(0) {
-            return;
-        }
-        let conditions = frame.conditions.min(MAX_CONDITIONS);
-        let mut last = 0;
-        let mut index = 0;
-        while index < conditions {
-            if frame.is_reached(index) || frame.value(index) != 0 {
-                last = index;
-            }
-            index += 1;
-        }
-        let mut index = 0;
-        while index < conditions {
-            if frame.value(index) == 0 && frame.is_reached(index) {
-                frame.set_value(index, if index < last || outcome { 2 } else { 1 });
-            }
-            index += 1;
-        }
-        for (first, short_circuit, evaluated) in operators {
-            let got_there = frame.is_reached(*first) || (*first < MAX_CONDITIONS && frame.value(*first) != 0);
-            hit(if got_there { *evaluated } else { *short_circuit });
-        }
-        decision(outcome, frame);
-        frame.values = 0;
-        frame.reached = 0;
-    }
+    #[inline(never)]
+    pub fn condition(value: bool, frame: &mut DecisionFrame, index: usize) -> bool {
 
-    // Anything `!` turns into a bool: `assert!(was_seen)` compiles with a
-    // `&bool` (tokio iterates `for was_seen in &seen`), since the macro only
-    // negates its operand.
-    #[inline(always)]
-    pub fn condition<V: std::ops::Not<Output = bool>>(value: V, frame: &mut DecisionFrame, index: usize) -> bool {
-        let value = !!value;
         if index < frame.conditions && index < MAX_CONDITIONS {
             frame.set_value(index, if value { 2 } else { 1 });
         }
         value
-    }
-
-    #[inline(always)]
-    pub fn decision(value: bool, frame: &mut DecisionFrame) -> bool {
-        if frame.recordable {
-            record_decision(value, frame);
-        }
-        value
-    }
-
-    /// A decision's (vector, outcome) combinations, each recorded on its
-    /// first sighting. A combination is compared whole -- a hash collision
-    /// would silently drop a distinct vector and understate MC/DC.
-    /// Entries go 0 (empty) -> 1 (being written) -> 2 (readable); a reader
-    /// that meets one mid-write looks again.
-    #[inline(never)]
-    fn record_decision(outcome: bool, frame: &DecisionFrame) {
-        let Some(base) = region() else { return };
-        let width = if frame.conditions < MAX_CONDITIONS { frame.conditions } else { MAX_CONDITIONS };
-        let tag = (if outcome { 2u8 } else { 1u8 }, width as u8);
-        let area = DECISIONS_AT + frame.id as usize * DECISION_ENTRIES * ENTRY;
-        let mut slot = 0;
-        while slot < DECISION_ENTRIES {
-            let entry = area + slot * ENTRY;
-            // SAFETY: entries are 8-aligned inside the region.
-            let state = unsafe { &*base.add(entry).cast::<AtomicU8>() };
-            match state.load(Ordering::Acquire) {
-                2 => {
-                    // SAFETY: a readable entry is never written again. The
-                    // values are only 8-aligned (the table follows the 8-byte
-                    // slots), and x86_64 loads a u128 with an aligned SSE move
-                    // that faults on anything less than 16: unaligned access.
-                    let same = unsafe {
-                        base.add(entry + 1).read() == tag.0
-                            && base.add(entry + 2).read() == tag.1
-                            && base.add(entry + 16).cast::<u128>().read_unaligned() == frame.values
-                    };
-                    if same {
-                        return;
-                    }
-                    slot += 1;
-                }
-                0 => {
-                    if state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
-                        continue;
-                    }
-                    let sequence = atomic_u32(base, SEQUENCE_AT).fetch_add(1, Ordering::Relaxed) as u64 + 1;
-                    // SAFETY: this thread owns the entry until it publishes 2.
-                    unsafe {
-                        base.add(entry + 1).write(tag.0);
-                        base.add(entry + 2).write(tag.1);
-                        base.add(entry + 16).cast::<u128>().write_unaligned(frame.values);
-                    }
-                    atomic_u64(base, entry + 8).store((sequence << 32) | thread() as u64, Ordering::Relaxed);
-                    state.store(2, Ordering::Release);
-                    touched(base, entry);
-                    // Entries follow the 8-byte slots, so one may end on the
-                    // next page: a host that reads only marked pages (a
-                    // Worker's take) must read that page too.
-                    mark(base, entry + ENTRY - 1);
-                    return;
-                }
-                _ => {
-                    // Another thread is writing this entry: wait for it.
-                    std::hint::spin_loop();
-                }
-            }
-        }
-        overflow::decision(base, frame.id, outcome, width, frame.values);
     }
 
     // --------------------------------------------------------------- overflow
@@ -586,27 +247,27 @@ mod __SUPERCOV_MODULE__ {
     // in one process keeps the rest in an append-only file beside the region,
     // deduplicated in memory so a hot loop writes each once.
     mod overflow {
-        extern crate std;
+
         use super::*;
 
-        const SLOTS: usize = 1 << 11;
-        struct Slot {
+        pub const SLOTS: usize = 1 << 11;
+        pub struct Slot {
             state: AtomicU8,
             key: AtomicU64,
             values: [AtomicU64; 2],
         }
-        static SEEN: [Slot; SLOTS] = [const {
+        pub const fn empty() -> [Slot; SLOTS] { [const {
             Slot { state: AtomicU8::new(0), key: AtomicU64::new(0), values: [const { AtomicU64::new(0) }; 2] }
-        }; SLOTS];
+        }; SLOTS] }
 
-        fn first(id: u32, outcome: bool, width: usize, values: u128) -> bool {
+        fn first(seen: &[Slot; SLOTS], id: u32, outcome: bool, width: usize, values: u128) -> bool {
             let key = ((id as u64) << 16) | ((outcome as u64) << 8) | width as u64 | (1 << 63);
             let low = values as u64;
             let high = (values >> 64) as u64;
             let mut slot = ((id as usize).wrapping_mul(2654435761) ^ low as usize) & (SLOTS - 1);
             let mut attempts = 0;
             while attempts < 16 {
-                let cell = &SEEN[slot];
+                let cell = &seen[slot];
                 match cell.state.load(Ordering::Acquire) {
                     2 => {
                         if cell.key.load(Ordering::Relaxed) == key
@@ -637,8 +298,8 @@ mod __SUPERCOV_MODULE__ {
         }
 
         #[inline(never)]
-        pub fn decision(base: *mut u8, id: u32, outcome: bool, width: usize, values: u128) {
-            if !first(id, outcome, width, values) {
+        pub fn decision(seen: &[Slot; SLOTS], base: *mut u8, id: u32, outcome: bool, width: usize, values: u128) {
+            if !first(seen, id, outcome, width, values) {
                 return;
             }
             atomic_u32(base, OVERFLOW_AT).fetch_add(1, Ordering::Relaxed);
@@ -707,7 +368,7 @@ mod __SUPERCOV_MODULE__ {
     // memory a host reads through the exported functions.
     #[cfg(any(unix, windows))]
     mod channel {
-        extern crate std;
+
         use super::*;
         use std::fs::OpenOptions;
         use std::sync::Mutex;
@@ -730,7 +391,7 @@ mod __SUPERCOV_MODULE__ {
             Some(directory.join(std::format!("{}-{}.{}", token, std::process::id(), extension)))
         }
 
-        pub fn open() -> Option<*mut u8> {
+        pub fn prepare() -> Option<std::fs::File> {
             let path = path("region")?;
             let file = OpenOptions::new().read(true).write(true).create(true).open(&path).ok()?;
             let metadata = file.metadata().ok()?;
@@ -741,7 +402,11 @@ mod __SUPERCOV_MODULE__ {
                 // A sparse file: pages no probe touches take no space.
                 file.set_len(REGION_BYTES as u64).ok()?;
             }
-            platform::map(&file, REGION_BYTES)
+            Some(file)
+        }
+
+        pub fn open(file: &std::fs::File) -> Option<*mut u8> {
+            platform::map(file, REGION_BYTES)
         }
 
         pub fn started(base: *mut u8) {
@@ -772,29 +437,31 @@ mod __SUPERCOV_MODULE__ {
         pub fn persist(_: *mut u8, _: usize) {}
 
         static OVERFLOW: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
-        static OPENING: AtomicU8 = AtomicU8::new(0);
+        std::thread_local! {
+            static OPENING_OVERFLOW: Cell<bool> = const { Cell::new(false) };
+        }
+
+        fn overflow_writer() -> Option<Mutex<std::fs::File>> {
+            let file = OpenOptions::new().create(true).append(true).open(path("overflow")?).ok()?;
+            let guarded = Mutex::new(file);
+            // Warm any platform mutex that allocates before publishing it.
+            std::mem::drop(guarded.lock());
+            Some(guarded)
+        }
 
         pub fn append_overflow(record: &[u8]) {
-            let writer = match OVERFLOW.get() {
-                Some(writer) => writer,
-                None => {
-                    // Opening allocates; a probe it re-enters declines.
-                    if OPENING.swap(1, Ordering::AcqRel) != 0 {
-                        return;
+            if OVERFLOW.get().is_none() {
+                // A distinct vector has already claimed its deduplication
+                // slot. It must not be lost if a different thread is also
+                // opening the file. Allocate independently, share one writer.
+                OPENING_OVERFLOW.with(|opening| {
+                    if !opening.replace(true) {
+                        let _ = OVERFLOW.set(overflow_writer());
+                        opening.set(false);
                     }
-                    let writer = OVERFLOW.get_or_init(|| {
-                        let file = OpenOptions::new().create(true).append(true).open(path("overflow")?).ok()?;
-                        let guarded = Mutex::new(file);
-                        // A std Mutex boxes its platform mutex on the first
-                        // lock; do that here, where re-entry is harmless.
-                        std::mem::drop(guarded.lock());
-                        Some(guarded)
-                    });
-                    OPENING.store(0, Ordering::Release);
-                    writer
-                }
-            };
-            if let Some(writer) = writer {
+                });
+            }
+            if let Some(Some(writer)) = OVERFLOW.get() {
                 if let Ok(mut file) = writer.lock() {
                     let _ = file.write_all(record);
                 }
@@ -803,7 +470,7 @@ mod __SUPERCOV_MODULE__ {
 
         #[cfg(unix)]
         mod platform {
-            extern crate std;
+
             use super::*;
             use std::os::fd::AsRawFd as _;
 
@@ -873,7 +540,7 @@ mod __SUPERCOV_MODULE__ {
 
         #[cfg(windows)]
         mod platform {
-            extern crate std;
+
             use super::*;
             use std::os::windows::io::AsRawHandle as _;
 
@@ -1061,7 +728,7 @@ mod __SUPERCOV_MODULE__ {
     #[cfg(not(any(unix, windows)))]
     #[unsafe(no_mangle)]
     pub extern "C" fn __SUPERCOV_REGION_EXPORT__() -> u64 {
-        match region() {
+        match super::super::COLLECTOR.region() {
             Some(base) => ((base as usize as u64) << 32) | REGION_BYTES as u64,
             None => 0,
         }
@@ -1071,7 +738,7 @@ mod __SUPERCOV_MODULE__ {
     #[cfg(not(any(unix, windows)))]
     #[unsafe(no_mangle)]
     pub extern "C" fn __SUPERCOV_CLEAR_EXPORT__() {
-        if let Some(base) = region() {
+        if let Some(base) = super::super::COLLECTOR.region() {
             let mut offset = HEADER;
             while offset < REGION_BYTES {
                 atomic_u64(base, offset).store(0, Ordering::Relaxed);
@@ -1080,266 +747,368 @@ mod __SUPERCOV_MODULE__ {
             atomic_u32(base, SEQUENCE_AT).store(0, Ordering::Relaxed);
             atomic_u32(base, OVERFLOW_AT).store(0, Ordering::Relaxed);
             // What the compiler built is no test's record: write it again.
-            settle_cfgs(base);
+            super::super::COLLECTOR.settle_cfgs(base);
         }
     }
 
-    // ------------------------------------------------------------- values
-    //
-    // Weak mutation's value probes (`SUPERCOV_MUTANTS=1`): what a comparison's
-    // operands were to each other, whether an arithmetic operator's mutants
-    // give its value, what a function returned. Each outcome is a hit of its
-    // own id. An operand is read where its type is a built-in number, `char`
-    // or `bool`, by the type's name; anything else records `unknown`. No
-    // probe has a trait bound, so it compiles wherever its operands borrow.
-
-    #[derive(std::clone::Clone, std::marker::Copy, std::cmp::PartialEq)]
-    pub enum Num {
-        /// An integer of `bits` bits, signed or not.
-        Int { value: i128, wide: u128, signed: bool, bits: u32 },
-        Float { value: f64, single: bool },
-        /// An integer or float literal: the other operand's type.
-        LitInt(i128),
-        LitFloat(f64),
-        None,
+    // Every host crate has its own caches and compiler answers. Only code
+    // and the OS thread id lookup are shared. The mapped file orders records
+    // from all crates in the process.
+    pub struct Collector {
+        overflow: [overflow::Slot; overflow::SLOTS],
+        compiled: &'static [(usize, bool)],
+        region: AtomicPtr<u8>,
+        startup: std::sync::Once,
+        #[cfg(any(unix, windows))]
+        seen: [AtomicU8; HITS],
+        #[cfg(any(unix, windows))]
+        predecessors: [AtomicU32; HITS],
+        #[cfg(any(unix, windows))]
+        asserted: [AtomicU8; ASSERTIONS],
+        #[cfg(any(unix, windows))]
+        vectors: [AtomicU32; DECISIONS],
     }
-
-    /// The value behind `v`, where its type is a built-in number, `char` or
-    /// `bool`.
-    pub fn num<T: ?Sized>(v: &T) -> Num {
-        let name = std::any::type_name::<T>();
-        // Every type read is named in at most five characters: anything
-        // longer is not one, decided without comparing names.
-        if name.len() > 5 {
-            return Num::None;
-        }
-        let at = v as *const T;
-        macro_rules! read {
-            ($t:ty) => {
-                unsafe { at.cast::<$t>().read_unaligned() }
-            };
-        }
-        let int = |value: i128, signed: bool, bits: u32| Num::Int { value, wide: value as u128, signed, bits };
-        match name {
-            "i8" => int(read!(i8) as i128, true, 8),
-            "i16" => int(read!(i16) as i128, true, 16),
-            "i32" => int(read!(i32) as i128, true, 32),
-            "i64" => int(read!(i64) as i128, true, 64),
-            "i128" => int(read!(i128), true, 128),
-            "isize" => int(read!(isize) as i128, true, isize::BITS),
-            "u8" | "bool" => int(read!(u8) as i128, false, 8),
-            "u16" => int(read!(u16) as i128, false, 16),
-            "u32" | "char" => int(read!(u32) as i128, false, 32),
-            "u64" => int(read!(u64) as i128, false, 64),
-            "usize" => int(read!(usize) as i128, false, usize::BITS),
-            "u128" => {
-                let wide = read!(u128);
-                Num::Int { value: wide as i128, wide, signed: false, bits: 128 }
+    impl Collector {
+        pub const fn new(compiled: &'static [(usize, bool)]) -> Self {
+            Self {
+                compiled,
+                overflow: overflow::empty(),
+                region: AtomicPtr::new(std::ptr::null_mut()),
+                startup: std::sync::Once::new(),
+                #[cfg(any(unix, windows))]
+                seen: [const { AtomicU8::new(0) }; HITS],
+                #[cfg(any(unix, windows))]
+                predecessors: [const { AtomicU32::new(0) }; HITS],
+                #[cfg(any(unix, windows))]
+                asserted: [const { AtomicU8::new(0) }; ASSERTIONS],
+                #[cfg(any(unix, windows))]
+                vectors: [const { AtomicU32::new(0) }; DECISIONS],
             }
-            "f32" => Num::Float { value: read!(f32) as f64, single: true },
-            "f64" => Num::Float { value: read!(f64), single: false },
-            _ => Num::None,
         }
-    }
-
-    /// Both operands in one type, a literal taking the other's.
-    fn pair(left: Num, right: Num) -> Option<(Num, Num)> {
-        let adopt = |literal: Num, typed: Num| match (literal, typed) {
-            (Num::LitInt(value), Num::Int { signed, bits, .. }) => {
-                Some(Num::Int { value, wide: value as u128, signed, bits })
+        #[inline(always)]
+        fn region(&self) -> Option<*mut u8> {
+            let pointer = self.region.load(Ordering::Acquire);
+            if !pointer.is_null() {
+                return Some(pointer);
             }
-            (Num::LitInt(value), Num::Float { single, .. }) => Some(Num::Float { value: value as f64, single }),
-            (Num::LitFloat(value), Num::Float { single, .. }) => Some(Num::Float { value, single }),
-            (Num::Int { .. } | Num::Float { .. }, _) => Some(literal),
-            _ => None,
-        };
-        Some((adopt(left, right)?, adopt(right, left)?))
-    }
-
-    /// Whether a probe site can still learn something: its probe reads its
-    /// operands only then.
-    #[inline(always)]
-    pub fn open(state: &AtomicU32) -> bool {
-        state.load(Ordering::Relaxed) != DECIDED
-    }
-
-    /// A comparison's operands: `ids` are its `lt`, `eq`, `gt`, `unordered`
-    /// and `unknown` outcomes. `strict` for `<` and `>`.
-    pub fn compare(left: Num, right: Num, ids: &[u32; 5], strict: bool, state: &AtomicU32) {
-        let outcome = match pair(left, right) {
-            Some((Num::Int { value: a, wide: x, signed, bits }, Num::Int { value: b, wide: y, .. })) => {
-                let order = if bits == 128 && !signed { x.cmp(&y) } else { a.cmp(&b) };
-                order as i8 as i32 + 1
-            }
-            Some((Num::Float { value: a, .. }, Num::Float { value: b, .. })) => match a.partial_cmp(&b) {
-                Some(order) => order as i8 as i32 + 1,
-                None => 3,
-            },
-            _ => 4,
-        };
-        hit(ids[outcome as usize]);
-        // Each replacement has differed once, and nothing more can be
-        // learned: `<` to `<=` differs only where the operands are equal,
-        // `<` to `==` or `>` wherever they are ordered and not equal or
-        // where they are equal; `<=` to `>` wherever they are ordered.
-        settle(state, 1 << outcome, |seen| {
-            seen & 0b10000 != 0
-                || if strict { seen & 0b010 != 0 && seen & 0b101 != 0 } else { seen & 0b111 != 0 }
-        });
-    }
-
-    /// A probe site's state, which each site keeps in a `static` of its own.
-    pub type State = AtomicU32;
-
-    /// What a probe site's state holds once more evaluations cannot change
-    /// the weak verdict of any of its mutants in this process.
-    const DECIDED: u32 = u32::MAX;
-
-    /// Adds `bits` to a site's outcomes, and marks it decided where `done`.
-    fn settle(state: &AtomicU32, bits: u32, done: impl std::ops::Fn(u32) -> bool) {
-        let seen = state.fetch_or(bits, Ordering::Relaxed) | bits;
-        if seen != DECIDED && done(seen) {
-            state.store(DECIDED, Ordering::Relaxed);
+            self.open_region()
         }
-    }
 
-    /// What an integer operator gives, `None` where it panics (overflow,
-    /// division by zero, a shift past the width), as in a test build.
-    fn int_op(op: u8, a: i128, b: i128, x: u128, y: u128, signed: bool, bits: u32) -> Option<u128> {
-        let fits = |value: i128| {
-            if signed {
-                bits == 128 || (value >= -(1i128 << (bits - 1)) && value < (1i128 << (bits - 1)))
-            } else {
-                value >= 0 && (bits >= 127 || value < (1i128 << bits))
+        #[inline(never)]
+        fn open_region(&self) -> Option<*mut u8> {
+            std::thread_local! {
+                static OPENING: Cell<bool> = const { Cell::new(false) };
             }
-        };
-        let mask = |value: u128| if bits == 128 { value } else { value & ((1u128 << bits) - 1) };
-        if bits == 128 && !signed {
-            return match op {
-                b'+' => x.checked_add(y),
-                b'-' => x.checked_sub(y),
-                b'*' => x.checked_mul(y),
-                b'/' => x.checked_div(y),
-                b'%' => x.checked_rem(y),
-                b'&' => Some(x & y),
-                b'|' => Some(x | y),
-                b'^' => Some(x ^ y),
-                b'<' => (y < 128).then(|| x << y),
-                b'>' => (y < 128).then(|| x >> y),
-                _ => None,
-            };
+            if !self.startup.is_completed() {
+                OPENING.with(|opening| {
+                    if opening.replace(true) {
+                        return;
+                    }
+                    // Do allocating work before the once guard. The allocator
+                    // can run a probe recursively, or be waiting on another
+                    // thread whose first probe also needs this region.
+                    #[cfg(any(unix, windows))]
+                    let file = channel::prepare();
+                    let mut started = None;
+                    self.startup.call_once(|| {
+                        #[cfg(any(unix, windows))]
+                        let mapping = file.as_ref().and_then(channel::open);
+                        #[cfg(not(any(unix, windows)))]
+                        let mapping = channel::open();
+                        if let Some(pointer) = mapping {
+                            if initialise(pointer) {
+                                self.settle_cfgs(pointer);
+                                self.region.store(pointer, Ordering::Release);
+                                started = Some(pointer);
+                            }
+                        }
+                    });
+                    opening.set(false);
+                    if let Some(pointer) = started {
+                        channel::started(pointer);
+                    }
+                });
+            }
+            let pointer = self.region.load(Ordering::Acquire);
+            if pointer.is_null() { None } else { Some(pointer) }
         }
-        let shift = |b: i128| (b >= 0 && b < bits as i128).then_some(b as u32);
-        let value = match op {
-            b'+' => a.checked_add(b).filter(|v| fits(*v))?,
-            b'-' => a.checked_sub(b).filter(|v| fits(*v))?,
-            b'*' => a.checked_mul(b).filter(|v| fits(*v))?,
-            b'/' => a.checked_div(b).filter(|v| fits(*v))?,
-            b'%' => a.checked_rem(b)?,
-            b'&' => a & b,
-            b'|' => a | b,
-            b'^' => a ^ b,
-            b'<' => return Some(mask((x as u128) << shift(b)?)),
-            b'>' => {
-                let by = shift(b)?;
-                if signed { a >> by } else { (mask(x) >> by) as i128 }
-            }
-            _ => return None,
-        };
-        Some(mask(value as u128))
-    }
 
-    fn float_op(op: u8, a: f64, b: f64, single: bool) -> Option<u64> {
-        let value = match op {
-            b'+' => a + b,
-            b'-' => a - b,
-            b'*' => a * b,
-            b'/' => a / b,
-            b'%' => a % b,
-            _ => return None,
-        };
-        Some(if single { (value as f32).to_bits() as u64 } else { value.to_bits() })
-    }
-
-    /// An operator `op` and each of its mutants' `(operator, same, differs)`
-    /// ids: whether the mutant's value is the original's here. `unknown` is
-    /// each mutant's id for operands no probe reads.
-    pub fn arithmetic(
-        left: Num,
-        right: Num,
-        op: u8,
-        mutants: &[(u8, u32, u32, u32)],
-        state: &AtomicU32,
-    ) {
-        let pair = pair(left, right);
-        let mut infected = 0u32;
-        for (at, &(mutant, same, differs, unknown)) in mutants.iter().enumerate() {
-            let equal = match pair {
-                Some((Num::Int { value: a, wide: x, signed, bits }, Num::Int { value: b, wide: y, .. })) => {
-                    int_op(op, a, b, x, y, signed, bits) == int_op(mutant, a, b, x, y, signed, bits)
+        /// Record which of this crate's gated code the compiler built. Every
+        /// crate writes its own predicates; one file compiled into two crates
+        /// may be built by one and not the other, so the bits accumulate.
+        fn settle_cfgs(&self, base: *mut u8) {
+            let mut index = 0;
+            while index < self.compiled.len() {
+                let (ordinal, built) = self.compiled[index];
+                if ordinal < CFGS {
+                    let offset = CFGS_AT + ordinal;
+                    // SAFETY: inside the region's predicate bytes.
+                    let byte = unsafe { &*base.add(offset).cast::<AtomicU8>() };
+                    byte.fetch_or(if built { 2 } else { 1 }, Ordering::AcqRel);
+                    touched(base, offset);
                 }
-                Some((Num::Float { value: a, single }, Num::Float { value: b, .. })) => {
-                    float_op(op, a, b, single) == float_op(mutant, a, b, single)
-                }
-                _ => {
-                    hit(unknown);
-                    infected |= 1 << at;
-                    continue;
-                }
-            };
-            hit(if equal { same } else { differs });
-            if !equal {
-                infected |= 1 << at;
+                index += 1;
             }
         }
-        // A mutant that differed once is infected here, whatever follows.
-        let all = (1u32 << mutants.len()) - 1;
-        settle(state, infected, |seen| seen & all == all);
-    }
 
-    /// `-x`'s operand: whether it is zero, where deleting the `-` changes
-    /// nothing. `ids`: zero, nonzero, unknown.
-    pub fn negated(operand: Num, ids: &[u32; 3], state: &AtomicU32) {
-        let outcome = match operand {
-            Num::Int { value, wide, .. } => usize::from(value != 0 || wide != 0),
-            // `-0.0` is not `0.0` to every operation: always counted as differing.
-            Num::Float { .. } => 1,
-            _ => 2,
-        };
-        hit(ids[outcome]);
-        settle(state, 1 << outcome, |seen| seen & 0b110 != 0);
-    }
-
-    /// What a function returning a built-in number or `bool` returned:
-    /// `ids` are `0`, `1`, `-1`, any other value, and `unknown`.
-    pub fn returned<T>(value: T, ids: &[u32; 5], state: &AtomicU32) -> T {
-        if !open(state) {
-            return value;
+        #[inline(__SUPERCOV_INLINE__)]
+        pub fn hit(&self, ordinal: u32) {
+            let ordinal = ordinal as usize;
+            if ordinal >= HITS {
+                return;
+            }
+            #[cfg(any(unix, windows))]
+            if self.seen[ordinal].load(Ordering::Relaxed) != 0 {
+                return;
+            }
+            self.record_hit(ordinal);
         }
-        let outcome = match num(&value) {
-            Num::Int { value: v, wide, signed, bits } => {
-                if v == 0 { 0 } else if v == 1 { 1 } else if signed && v == -1 { 2 } else { let _ = (wide, bits); 3 }
-            }
-            Num::Float { value: v, .. } => {
-                if v == 0.0 && v.is_sign_positive() { 0 } else if v == 1.0 { 1 } else if v == -1.0 { 2 } else { 3 }
-            }
-            _ => 4,
-        };
-        hit(ids[outcome]);
-        // Two values returned differ from each of `0`, `1` and `-1`.
-        settle(state, 1 << outcome, |seen| (seen & 0b1111).count_ones() >= 2 || seen & 0b10000 != 0);
-        value
-    }
 
-    /// Dropped as a probed function ends: where it ends by a panic, records
-    /// that it returned nothing.
-    pub struct Unwound(pub u32);
-
-    impl std::ops::Drop for Unwound {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                hit(self.0);
+        #[inline(__SUPERCOV_INLINE__)]
+        pub fn hit_pair(&self, first: u32, second: u32) {
+            #[cfg(any(unix, windows))]
+            if first != u32::MAX && (second as usize) < HITS &&
+                self.predecessors[second as usize].load(Ordering::Relaxed) == !first {
+                return;
             }
+            self.record_pair(first, second);
+        }
+
+        #[inline(never)]
+        fn record_pair(&self, first: u32, second: u32) {
+            self.hit(first);
+            self.hit(second);
+            #[cfg(any(unix, windows))]
+            if (first as usize) < HITS && (second as usize) < HITS &&
+                self.seen[first as usize].load(Ordering::Relaxed) != 0 &&
+                self.seen[second as usize].load(Ordering::Relaxed) != 0 {
+                self.predecessors[second as usize].store(!first, Ordering::Relaxed);
+            }
+        }
+
+        #[inline(never)]
+        fn record_hit(&self, ordinal: usize) {
+            let Some(base) = self.region() else { return };
+            let offset = HITS_AT + ordinal * 8;
+            if atomic_u64(base, offset).load(Ordering::Relaxed) == 0 {
+                sight(base, offset);
+            }
+            // Only remember a hit after the region was available. Opening it
+            // can re-enter an instrumented allocator before a probe can write.
+            #[cfg(any(unix, windows))]
+            self.seen[ordinal].store(1, Ordering::Relaxed);
+        }
+
+        /// Control passed a statement that asserts, so every assertion in it
+        /// held: a failing one panics instead. What this thread recorded before
+        /// this point was in scope for that check.
+        #[inline(__SUPERCOV_INLINE__)]
+        pub fn assertion(&self, ordinal: u32) {
+            let ordinal = ordinal as usize;
+            if ordinal >= ASSERTIONS {
+                return;
+            }
+            #[cfg(any(unix, windows))]
+            if self.asserted[ordinal].load(Ordering::Relaxed) != 0 {
+                return;
+            }
+            self.record_assertion(ordinal);
+        }
+
+        #[inline(never)]
+        fn record_assertion(&self, ordinal: usize) {
+            let Some(base) = self.region() else { return };
+            let offset = ASSERTIONS_AT + ordinal * 8;
+            if atomic_u64(base, offset).load(Ordering::Relaxed) == 0 {
+                sight(base, offset);
+            }
+            #[cfg(any(unix, windows))]
+            self.asserted[ordinal].store(1, Ordering::Relaxed);
+        }
+
+        /// One arm of a match was selected. `ids` holds each arm's `not selected`
+        /// and `selected` ordinals in source order, so every arm before `selected`
+        /// was considered and passed over.
+        #[inline(__SUPERCOV_INLINE__)]
+        pub fn arms(&self, ids: &[u32], selected: usize) {
+            let chosen = ids[2 * selected + 1] as usize;
+            // A selected ordinal names one match arm by file and source span.
+            // Its prefix is fixed. Remember the whole prefix only once all its
+            // observations have reached the mapping, even across re-entry.
+            #[cfg(any(unix, windows))]
+            if chosen < HITS && self.seen[chosen].load(Ordering::Relaxed) == 2 {
+                return;
+            }
+            self.record_arms(ids, selected, chosen);
+        }
+
+        #[inline(never)]
+        fn record_arms(&self, ids: &[u32], selected: usize, chosen: usize) {
+            #[cfg(any(unix, windows))]
+            let mut complete = true;
+            for arm in 0..selected {
+                let missed = ids[arm * 2];
+                self.hit(missed);
+                #[cfg(any(unix, windows))]
+                {
+                    complete &= (missed as usize) < HITS &&
+                        self.seen[missed as usize].load(Ordering::Relaxed) != 0;
+                }
+            }
+            self.hit(chosen as u32);
+            #[cfg(any(unix, windows))]
+            if complete && chosen < HITS && self.seen[chosen].load(Ordering::Relaxed) != 0 {
+                self.seen[chosen].store(2, Ordering::Relaxed);
+            }
+        }
+
+        /// The left operand of `&&` or `||`: it short-circuits when it equals
+        /// `short_circuits_when`, otherwise the right operand is about to run.
+        #[inline(__SUPERCOV_INLINE__)]
+        pub fn logical(&self, left: bool, short_circuits_when: bool, short_circuit: u32, evaluated: u32) -> bool {
+            self.hit(if left == short_circuits_when { short_circuit } else { evaluated });
+            left
+        }
+
+        /// A let chain decided. A chain tries its conditions in order and stops
+        /// at the first that fails, so every reached `let` before the last
+        /// reached condition held, the last one held when the chain was taken and
+        /// failed when it was not, and conditions never reached stay unevaluated.
+        /// `operators` lists the `&&` whose left side holds a `let`, by the index
+        /// of their right side's first condition: reached means the operator
+        /// evaluated its right side, otherwise it short-circuited. The frame then
+        /// resets for the next evaluation, which a `while let` makes every turn.
+        pub fn decision_chain(&self, frame: &mut DecisionFrame, outcome: bool, operators: &[(usize, u32, u32)]) {
+            if !frame.is_reached(0) {
+                return;
+            }
+            let conditions = frame.conditions.min(MAX_CONDITIONS);
+            let mut last = 0;
+            let mut index = 0;
+            while index < conditions {
+                if frame.is_reached(index) || frame.value(index) != 0 {
+                    last = index;
+                }
+                index += 1;
+            }
+            let mut index = 0;
+            while index < conditions {
+                if frame.value(index) == 0 && frame.is_reached(index) {
+                    frame.set_value(index, if index < last || outcome { 2 } else { 1 });
+                }
+                index += 1;
+            }
+            for (first, short_circuit, evaluated) in operators {
+                let got_there = frame.is_reached(*first) || (*first < MAX_CONDITIONS && frame.value(*first) != 0);
+                self.hit(if got_there { *evaluated } else { *short_circuit });
+            }
+            self.decision(outcome, frame);
+            frame.values = 0;
+            frame.reached = 0;
+        }
+
+        // For a decision that is its own condition the only observations
+        // are ([false], false) and ([true], true). Look for the same bits
+        // as decision() before building a frame in an unoptimized test.
+        #[inline(__SUPERCOV_INLINE__)]
+        pub fn single_condition(&self, value: bool, id: u32) -> bool {
+
+            #[cfg(any(unix, windows))]
+            if (id as usize) < DECISIONS {
+                let bit = if value { 1 << 5 } else { 1 << 2 };
+                if self.vectors[id as usize].load(Ordering::Relaxed) & bit != 0 {
+                    return value;
+                }
+            }
+            self.record_single_condition(value, id);
+            value
+        }
+
+        #[inline(never)]
+        fn record_single_condition(&self, value: bool, id: u32) {
+            let mut frame = DecisionFrame::new(id, 1);
+            frame.values = if value { 2 } else { 1 };
+            self.decision(value, &mut frame);
+        }
+
+        #[inline(__SUPERCOV_INLINE__)]
+        pub fn decision(&self, value: bool, frame: &mut DecisionFrame) -> bool {
+            if frame.recordable {
+                #[cfg(any(unix, windows))]
+                if frame.conditions == 1 || frame.conditions == 2 {
+                    let seen = &self.vectors[frame.id as usize];
+                    let start = if frame.conditions == 1 { 0 } else { 8 };
+                    let bit = 1u32 << (start + 2 * frame.values as u32 + value as u32);
+                    if seen.load(Ordering::Relaxed) & bit == 0 && self.record_decision(value, frame) {
+                        seen.fetch_or(bit, Ordering::Relaxed);
+                    }
+                    return value;
+                }
+                self.record_decision(value, frame);
+            }
+            value
+        }
+
+        /// A decision's (vector, outcome) combinations, each recorded on its
+        /// first sighting. A combination is compared whole -- a hash collision
+        /// would silently drop a distinct vector and understate MC/DC.
+        /// Entries go 0 (empty) -> 1 (being written) -> 2 (readable); a reader
+        /// that meets one mid-write looks again.
+        #[inline(never)]
+        fn record_decision(&self, outcome: bool, frame: &DecisionFrame) -> bool {
+            let Some(base) = self.region() else { return false };
+            let width = if frame.conditions < MAX_CONDITIONS { frame.conditions } else { MAX_CONDITIONS };
+            let tag = (if outcome { 2u8 } else { 1u8 }, width as u8);
+            let area = DECISIONS_AT + frame.id as usize * DECISION_ENTRIES * ENTRY;
+            let mut slot = 0;
+            while slot < DECISION_ENTRIES {
+                let entry = area + slot * ENTRY;
+                // SAFETY: entries are 8-aligned inside the region.
+                let state = unsafe { &*base.add(entry).cast::<AtomicU8>() };
+                match state.load(Ordering::Acquire) {
+                    2 => {
+                        // SAFETY: a readable entry is never written again. The
+                        // values are only 8-aligned (the table follows the 8-byte
+                        // slots), and x86_64 loads a u128 with an aligned SSE move
+                        // that faults on anything less than 16: unaligned access.
+                        let same = unsafe {
+                            base.add(entry + 1).read() == tag.0
+                                && base.add(entry + 2).read() == tag.1
+                                && base.add(entry + 16).cast::<u128>().read_unaligned() == frame.values
+                        };
+                        if same {
+                            return true;
+                        }
+                        slot += 1;
+                    }
+                    0 => {
+                        if state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                            continue;
+                        }
+                        let sequence = atomic_u32(base, SEQUENCE_AT).fetch_add(1, Ordering::Relaxed) as u64 + 1;
+                        // SAFETY: this thread owns the entry until it publishes 2.
+                        unsafe {
+                            base.add(entry + 1).write(tag.0);
+                            base.add(entry + 2).write(tag.1);
+                            base.add(entry + 16).cast::<u128>().write_unaligned(frame.values);
+                        }
+                        atomic_u64(base, entry + 8).store((sequence << 32) | thread() as u64, Ordering::Relaxed);
+                        state.store(2, Ordering::Release);
+                        touched(base, entry);
+                        // Entries follow the 8-byte slots, so one may end on the
+                        // next page: a host that reads only marked pages (a
+                        // Worker's take) must read that page too.
+                        mark(base, entry + ENTRY - 1);
+                        return true;
+                    }
+                    _ => {
+                        // Another thread is writing this entry: wait for it.
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+            overflow::decision(&self.overflow, base, frame.id, outcome, width, frame.values);
+            false
         }
     }
 }

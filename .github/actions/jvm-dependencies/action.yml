@@ -7,6 +7,9 @@ description: >
   a plugin with HTTP 429 and failed whole rounds of runs on 2026-11-23: Maven
   and Gradle fetch it from Google's mirror of it.
 inputs:
+  java-version:
+    description: Optional Temurin version to install after configuring Maven.
+    required: false
   step:
     description: "`restore` or `save`."
     required: true
@@ -112,6 +115,14 @@ runs:
         systemProp.org.gradle.internal.http.connectionTimeout=60000
         systemProp.org.gradle.internal.http.socketTimeout=60000
         EOF
+    # setup-java normally writes its own settings.xml. Install the JDK
+    # after the mirror and keep that file even on runners with a cold cache.
+    - if: inputs.step == 'restore' && inputs.java-version != ''
+      uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: ${{ inputs.java-version }}
+        overwrite-settings: false
     - if: inputs.step == 'save'
       id: grew
       shell: bash

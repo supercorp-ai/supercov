@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{coverage_report::CoverageManifest, lifecycle::atomic_write, run_store::RunIntegrity};
 
-pub const RUST_BUILD_CACHE_SCHEMA_VERSION: u32 = 5;
+pub const RUST_BUILD_CACHE_SCHEMA_VERSION: u32 = 8;
 const CACHE_FILE: &str = ".supercov/rust-build-cache.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +117,25 @@ fn safe_relative(value: &str) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
-fn digest_files(root: &Path, files: &[String]) -> Option<String> {
+fn digest_inputs(
+    root: &Path,
+    files: &[String],
+    probes: &crate::rust_instrumenter::RustProbeLayout,
+) -> Option<String> {
+    let recorder = if probes.native_collector {
+        if !regular_directory(&root.join(".supercov"))
+            || !regular_directory(&root.join(crate::rust_runtime::COLLECTOR_DIR))
+        {
+            return None;
+        }
+        Some(crate::rust_runtime::collector_file(&probes.token))
+    } else {
+        None
+    };
+    digest_files(root, files.iter().chain(recorder.iter()))
+}
+
+fn digest_files<'a>(root: &Path, files: impl IntoIterator<Item = &'a String>) -> Option<String> {
     let mut digest = Sha256::new();
     for relative in files {
         if !safe_relative(relative) {
@@ -137,13 +155,32 @@ fn digest_files(root: &Path, files: &[String]) -> Option<String> {
     Some(format!("{:x}", digest.finalize()))
 }
 
+// Independent executables can each be hundreds of megabytes. Hash the
+// complete contents on both reads, with no more than four open at once.
+fn artifact_digest(path: &Path) -> std::io::Result<(u64, String)> {
+    // fault-site: rust-build-cache.open-artifact
+    let mut file = fs::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 128 * 1024];
+    let mut bytes = 0;
+    loop {
+        // fault-site: rust-build-cache.read-artifact
+        let read = fs::read_from(&mut file, &mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        bytes += read as u64;
+    }
+    Ok((bytes, format!("{:x}", hasher.finalize())))
+}
+
 fn fingerprint_artifacts(
     target_directory: &Path,
     artifacts: &[PathBuf],
 ) -> Result<Vec<RustArtifactFingerprint>, String> {
     let canonical_target = fs::canonicalize(target_directory).map_err(|error| error.to_string())?;
-    let mut fingerprints = Vec::new();
-    for artifact in artifacts {
+    let mut fingerprints = crate::threads::parallel_map_up_to(artifacts, 4, |artifact| {
         let artifact = fs::canonicalize(artifact).map_err(|error| error.to_string())?;
         let relative = artifact
             .strip_prefix(&canonical_target)
@@ -165,23 +202,25 @@ fn fingerprint_artifacts(
                 artifact.display()
             ));
         }
-        let bytes = fs::read(&artifact).map_err(|error| error.to_string())?;
-        fingerprints.push(RustArtifactFingerprint {
+        let (bytes, sha256) = artifact_digest(&artifact).map_err(|error| error.to_string())?;
+        Ok(RustArtifactFingerprint {
             path: relative,
-            bytes: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
-        });
-    }
+            bytes,
+            sha256,
+        })
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>, String>>()?;
     fingerprints.sort_by(|left, right| left.path.cmp(&right.path));
     fingerprints.dedup_by(|left, right| left.path == right.path);
     Ok(fingerprints)
 }
 
 fn artifacts_match(target_directory: &Path, expected: &[RustArtifactFingerprint]) -> bool {
-    if expected.is_empty() || expected.windows(2).any(|pair| pair[0].path >= pair[1].path) {
+    if expected.windows(2).any(|pair| pair[0].path >= pair[1].path) {
         return false;
     }
-    expected.iter().all(|expected| {
+    crate::threads::parallel_map_up_to(expected, 4, |expected| {
         if !safe_relative(&expected.path) {
             return false;
         }
@@ -189,17 +228,70 @@ fn artifacts_match(target_directory: &Path, expected: &[RustArtifactFingerprint]
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             return false;
         };
-        if !metadata.file_type().is_file() || metadata.len() != expected.bytes {
+        if !metadata.file_type().is_file() {
             return false;
         }
-        fs::read(path).is_ok_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == expected.sha256)
+        // The size and digest must describe the same bytes.
+        artifact_digest(&path)
+            .is_ok_and(|(bytes, digest)| bytes == expected.bytes && digest == expected.sha256)
     })
+    .into_iter()
+    .all(|matches| matches)
+}
+
+// Keep only the most recent workspace's files. This is separate from the
+// authenticated full build: a partial hit never bypasses Cargo or discovery.
+const TRANSFORMS: &str = ".supercov/cache/rust-files";
+pub(crate) type Transforms =
+    std::collections::BTreeMap<String, crate::rust_instrumenter::FileTransform>;
+
+pub(crate) fn read_transforms(root: &Path) -> Option<Transforms> {
+    let path = root.join(TRANSFORMS);
+    if !regular_directory(&root.join(".supercov/cache"))
+        || !fs::symlink_metadata(&path).ok()?.file_type().is_file()
+    {
+        return None;
+    }
+    // fault-site: rust-build-cache.read-transforms
+    let bytes = fs::read(path).ok()?;
+    let (digest, data) = bytes.split_at_checked(32)?;
+    if digest != &Sha256::digest(data)[..] {
+        return None;
+    }
+    serde_json::Deserializer::from_slice(data)
+        .into_iter::<(String, crate::rust_instrumenter::FileTransform)>()
+        .collect::<Result<_, _>>()
+        .ok()
+}
+
+// Encode one file at a time so the workspace never has to retain a second
+// copy of every manifest and every generated source string.
+pub(crate) struct TransformWriter(Vec<u8>);
+
+impl TransformWriter {
+    pub(crate) fn new() -> Self {
+        Self(vec![0; 32])
+    }
+
+    pub(crate) fn record(&mut self, key: &str, file: &crate::rust_instrumenter::FileTransform) {
+        serde_json::to_writer(&mut self.0, &(key, file)).expect("Rust file transforms serialize");
+        self.0.push(b'\n');
+    }
+
+    pub(crate) fn finish(mut self, root: &Path) {
+        let digest = Sha256::digest(&self.0[32..]);
+        self.0[..32].copy_from_slice(&digest);
+        // A failed cache write only costs another transform on the next edit.
+        // fault-site: rust-build-cache.write-transforms
+        let _ = atomic_write(root, &root.join(TRANSFORMS), &self.0);
+    }
 }
 
 pub fn read_rust_build_cache(
     workspace: &Path,
     target_directory: &Path,
     key: &str,
+    run: Option<&[String]>,
 ) -> Option<RustBuildCacheMetadata> {
     if !regular_directory(workspace) || !regular_directory(target_directory) {
         return None;
@@ -217,10 +309,24 @@ pub fn read_rust_build_cache(
             .source_files
             .windows(2)
             .any(|pair| pair[0] >= pair[1])
-        || digest_files(workspace, &metadata.source_files).as_deref()
+        || digest_inputs(workspace, &metadata.source_files, &metadata.probes).as_deref()
             != Some(metadata.instrumented_source_sha256.as_str())
-        || !artifacts_match(target_directory, &metadata.artifacts)
     {
+        return None;
+    }
+    // Only a doctest-only run can reuse the verified sources and recorder
+    // without a test binary. Cargo still builds and runs every example.
+    // Parse the selection so a harness filter called "--doc" cannot qualify.
+    // A build-only request has no run and must reach the --no-run checks.
+    if metadata.artifacts.is_empty() {
+        let selection =
+            crate::rust_test_runner::cargo_invocation(workspace, run?).and_then(|invocation| {
+                crate::rust_test_runner::rust_cargo_execution_selection(&invocation)
+            });
+        if !selection.is_ok_and(|selection| !selection.run_libtests) {
+            return None;
+        }
+    } else if !artifacts_match(target_directory, &metadata.artifacts) {
         return None;
     }
     Some(metadata)
@@ -242,7 +348,7 @@ pub fn write_rust_build_cache(
     let mut source_files = source_files.to_vec();
     source_files.sort();
     source_files.dedup();
-    let instrumented_source_sha256 = digest_files(workspace, &source_files)
+    let instrumented_source_sha256 = digest_inputs(workspace, &source_files, probes)
         .ok_or_else(|| "could not authenticate instrumented Rust sources".to_owned())?;
     let target_directory = rust_target_directory(project_root);
     let metadata = RustBuildCacheMetadata {
@@ -340,7 +446,8 @@ mod tests {
         assert_eq!(digest_files(&root, &["missing.rs".into()]), None);
         let target = root.join("target");
         fs::write(target.join("debug/bin"), "binary").unwrap();
-        fs::write(target.join("debug/other"), "other").unwrap();
+        let mut other = vec![7; 256 * 1024 + 1];
+        fs::write(target.join("debug/other"), &other).unwrap();
         fs::write(root.join("outside"), "x").unwrap();
         let fingerprints = fingerprint_artifacts(
             &target,
@@ -359,6 +466,22 @@ mod tests {
             ["debug/bin", "debug/other"]
         );
         assert!(artifacts_match(&target, &fingerprints));
+        assert_eq!(
+            fingerprints[1].sha256,
+            format!("{:x}", Sha256::digest(&other))
+        );
+        *other.last_mut().unwrap() = 0;
+        fs::write(target.join("debug/other"), &other).unwrap();
+        assert!(!artifacts_match(&target, &fingerprints));
+        *other.last_mut().unwrap() = 7;
+        fs::write(target.join("debug/other"), &other).unwrap();
+        assert!(artifacts_match(&target, &fingerprints));
+        assert!(
+            crate::fault::during("fs.read_from@2", || {
+                fingerprint_artifacts(&target, &[target.join("debug/other")])
+            })
+            .is_err()
+        );
         // Each step of fingerprinting that fails is refused: the target and
         // the artifact resolved, the artifact looked at and read; a file
         // that cannot be read is no digest.
@@ -366,7 +489,6 @@ mod tests {
             "fs.canonicalize",
             "fs.canonicalize@2",
             "fs.symlink_metadata",
-            "fs.read",
         ] {
             assert!(
                 crate::fault::during(fault, || {
@@ -387,7 +509,6 @@ mod tests {
             fingerprint_artifacts(&target, std::slice::from_ref(&target)),
             Err("unsafe cached Rust artifact: ".into())
         );
-        assert!(!artifacts_match(&target, &[]));
         let reversed = fingerprints.iter().rev().cloned().collect::<Vec<_>>();
         assert!(!artifacts_match(&target, &reversed));
         let mut wrong = fingerprints.clone();
@@ -456,21 +577,23 @@ mod tests {
             &[target.join("debug/test-bin")],
         )
         .unwrap();
+        let command = ["cargo".into(), "test".into(), "--".into(), "--doc".into()];
+        let run = Some(command.as_slice());
         assert_eq!(written.source_files, ["src/lib.rs", "tests/test.rs"]);
         assert_eq!(
-            read_rust_build_cache(&workspace, &target, "key"),
+            read_rust_build_cache(&workspace, &target, "key", run),
             Some(written.clone())
         );
-        assert!(read_rust_build_cache(&workspace, &target, "other").is_none());
+        assert!(read_rust_build_cache(&workspace, &target, "other", run).is_none());
         fs::write(workspace.join("src/lib.rs"), "fn changed() {}\n").unwrap();
-        assert!(read_rust_build_cache(&workspace, &target, "key").is_none());
+        assert!(read_rust_build_cache(&workspace, &target, "key", run).is_none());
         fs::write(workspace.join("src/lib.rs"), "fn work() {}\n").unwrap();
-        assert!(read_rust_build_cache(&workspace, &target, "key").is_some());
+        assert!(read_rust_build_cache(&workspace, &target, "key", run).is_some());
         // A record that cannot be read is no cache, and one whose artifacts
         // cannot be fingerprinted is not written.
         assert!(
             crate::fault::during("fs.read", || read_rust_build_cache(
-                &workspace, &target, "key"
+                &workspace, &target, "key", run
             ))
             .is_none()
         );
@@ -499,11 +622,12 @@ mod tests {
                 serde_json::to_vec(&metadata).unwrap(),
             )
             .unwrap();
-            read_rust_build_cache(&workspace, &target, "key")
+            read_rust_build_cache(&workspace, &target, "key", run)
         };
         assert!(tampered(&|metadata| metadata.schema_version += 1).is_none());
         assert!(tampered(&|metadata| metadata.source_files.clear()).is_none());
         assert!(tampered(&|metadata| metadata.manifest.points.clear()).is_none());
+        assert!(tampered(&|metadata| metadata.artifacts.clear()).is_none());
         assert!(tampered(&|metadata| metadata.source_files.reverse()).is_none());
         assert!(tampered(&|_| {}).is_some());
         // Nor is one whose built artifact has changed since.
@@ -513,7 +637,7 @@ mod tests {
         // A record that is no JSON is no cache, and a source that cannot be
         // read is not cached at all.
         fs::write(workspace.join(CACHE_FILE), "{").unwrap();
-        assert!(read_rust_build_cache(&workspace, &target, "key").is_none());
+        assert!(read_rust_build_cache(&workspace, &target, "key", run).is_none());
         assert_eq!(
             write_rust_build_cache(
                 &root,
@@ -528,9 +652,9 @@ mod tests {
             Err("could not authenticate instrumented Rust sources".into())
         );
         fs::write(target.join("debug/test-bin"), b"tamper").unwrap();
-        assert!(read_rust_build_cache(&workspace, &target, "key").is_none());
+        assert!(read_rust_build_cache(&workspace, &target, "key", run).is_none());
         fs::remove_dir_all(target).unwrap();
-        assert!(read_rust_build_cache(&workspace, &root.join("missing"), "key").is_none());
+        assert!(read_rust_build_cache(&workspace, &root.join("missing"), "key", run).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }

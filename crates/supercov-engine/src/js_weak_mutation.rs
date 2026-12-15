@@ -57,7 +57,7 @@ pub(crate) struct Reason {
 pub(crate) type Vector = (Vec<Option<bool>>, bool);
 
 /// What one run observed, as plain data.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Observations {
     /// Every point hit, branch outcomes (`id:short`, `id:continued`) among
     /// them.
@@ -567,21 +567,22 @@ fn rust_valued(mutant: &CandidateMutant, records: &Records<'_>) -> (Status, Reas
             _ if matches!(operator, "==" | "!=") => Some((relation == "eq") == (operator == "==")),
             _ => relational_value(operator, relation),
         };
-        // Each evaluation's two values; `None` where the operands could not
-        // be ordered. (A comparison site that ran has an evaluation.)
-        let values = relations
+        // A set has no observation order. Cite the same actual differing
+        // relation on every read, even when several prove infection.
+        let mut unknown = false;
+        let differing = relations
             .iter()
-            .map(|relation| {
-                (
-                    relation,
-                    value(operator, relation).zip(value(replacement, relation)),
-                )
-            })
-            .collect::<Vec<_>>();
-        if let Some((relation, _)) = values
-            .iter()
-            .find(|(_, values)| values.is_some_and(|(original, mutated)| original != mutated))
-        {
+            .filter(
+                |relation| match value(operator, relation).zip(value(replacement, relation)) {
+                    Some((original, mutated)) => original != mutated,
+                    None => {
+                        unknown = true;
+                        false
+                    }
+                },
+            )
+            .min();
+        if let Some(relation) = differing {
             return verdict_of(
                 INFECTED,
                 "comparison-differs",
@@ -590,7 +591,7 @@ fn rust_valued(mutant: &CandidateMutant, records: &Records<'_>) -> (Status, Reas
                 ),
             );
         }
-        if values.iter().any(|(_, values)| values.is_none()) {
+        if unknown {
             return verdict_of(
                 Status::Unknown,
                 "non-primitive-operands",
@@ -1779,14 +1780,20 @@ mod tests {
         };
         let vector = |values: Vec<Option<bool>>, outcome: bool| McdcVector { values, outcome };
         let record = |kind: &str, id: &str, vector: Option<McdcVector>| ServerRecord {
-            record_type: kind.into(),
-            vector,
-            id: Some(id.into()),
-            timestamp_ms: None,
-            phase_id: None,
-            scope: None,
-            request: None,
-            outcome: None,
+            probe: crate::coverage_report::ServerProbe {
+                record_type: kind.into(),
+                vector,
+                id: Some(id.into()),
+                outcome: None,
+            }
+            .into(),
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: None,
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         let raw = |runtime: RuntimeSnapshot, browser: Vec<RuntimeSnapshot>, server| {
             let mut raw: RawTestResult = serde_json::from_value(serde_json::json!({
@@ -3123,14 +3130,20 @@ mod tests {
     fn a_verdict_from_a_server_process_that_records_values_stands() {
         use crate::coverage_report::{ComparisonSnapshot, RuntimeSnapshot, ServerRecord};
         let record = |kind: &str, id: &str| ServerRecord {
-            record_type: kind.into(),
-            vector: None,
-            id: Some(id.into()),
-            timestamp_ms: None,
-            phase_id: None,
-            scope: None,
-            request: None,
-            outcome: None,
+            probe: crate::coverage_report::ServerProbe {
+                record_type: kind.into(),
+                vector: None,
+                id: Some(id.into()),
+                outcome: None,
+            }
+            .into(),
+            context: crate::coverage_report::ServerContext {
+                timestamp_ms: None,
+                phase_id: None,
+                scope: None,
+                request: None,
+            }
+            .into(),
         };
         let served = |values: bool, outcomes: &[&str]| {
             let mut raw: RawTestResult = serde_json::from_value(serde_json::json!({

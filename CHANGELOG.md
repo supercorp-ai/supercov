@@ -1,5 +1,187 @@
 # Changelog
 
+## 5.2.1
+
+**Changed**
+
+- Node.js coverage runs faster on tests with many assertions. On js-yaml,
+  a warm run took 6.50 seconds, down from 15.24 seconds in 5.2.0. The run
+  now captures 3,858,514 observations that the previous version missed.
+- Large Node.js tests use less memory and reopen faster. Supercov stores
+  repeated probe descriptions once per block. Each observation keeps its
+  time, order and assertion, even when a callback resumes an earlier assertion.
+- On Node 22, test workers can share TypeScript translations for ES modules.
+  Each worker checks the source before using a translation and runs tests
+  in its own process. On mock-xmlhttprequest, warm coverage runs took 23%
+  less time than in 5.2.0.
+- Node.js workers load HTTP support on demand. The built-in test runner
+  stores local observations once in the test result. Late events and events
+  from other processes keep their original test attribution.
+- JavaScript and Rust runs use less memory to build the coverage index.
+  Looking up a decision by file and line reads the decision details once.
+  An exact decision ID still takes precedence.
+- Rust documentation tests distribute examples more evenly across workers.
+  Warm coverage runs took 13% less time on both Bytes and Serde JSON
+  than in 5.2.0. Each example keeps its own coverage record.
+- Repeated `cargo test --doc` runs reuse the instrumented workspace when
+  its inputs match. Cargo still builds and runs the examples each time.
+
+**Fixed**
+
+- A Node.js test could pass with no recorded coverage when its events
+  exceeded JavaScript's string limit. Supercov now writes the events in
+  batches and reports journal write failures.
+- Playwright mutation runs give a failed assertion time to report its
+  result when its timeout falls just before the mutant's time limit.
+  This prevents a killed mutant from being reported as a timeout.
+- Rust coverage stops if Supercov cannot read the list of examples or
+  child process records in a merged documentation test harness.
+  Previously a run could succeed with missing evidence.
+- Rust coverage works when a reused build switches from unit tests to
+  integration tests that reach code behind `#[cfg(not(test))]`. Previously
+  the second run could fail with an unknown obligation.
+- On Windows, launching a test in a Unix guest keeps the guest's absolute
+  paths and file URLs. A host drive letter could prevent Node.js from
+  loading the coverage runtime inside the guest.
+
+## 5.2.0
+
+**Changed**
+
+- `supercov merge` uses less memory and finishes sooner on large sharded runs.
+  In a replay of eight jobs with 10.96 GB of expanded evidence, merge time fell
+  from 143 to 76 seconds. Peak sampled process memory fell from 8.27 to 3.16 GiB.
+  The merge, first mutation report and checkpoint finished under a 4 GiB limit.
+  All 19,795 mutation rows and 2,456 verdicts matched 5.1.3.
+- Rust coverage avoids rebuilding unchanged dependencies when an edit moves
+  probes. In a workspace with 48 tests and a regular expression dependency,
+  coverage after an edit took 1.56–1.57 seconds, down from 5.00–5.15 seconds.
+- On Linux, Rust mutation testing can start the next job as soon as the test
+  process exits. Across two layouts of a 286-mutant suite, mutation time fell
+  from 1.52–1.78 seconds to 0.75–0.88 seconds. The same tests killed the same
+  mutants.
+- Node.js coverage stores repeated test information once per group of events.
+  In a 160-test suite with 300 branches, warm coverage time fell from 2.23 to
+  1.82 seconds. Every event keeps its test, attempt and phase.
+- `node --test` can reuse the test coordinator during mutation testing with
+  Node’s built-in TypeScript flags. Each job still runs its test file in a
+  fresh process.
+
+## 5.1.3
+
+**Fixed**
+
+- `supercov merge` could run out of memory when several jobs measured the
+  same suite independently. In a replay of eight jobs with 10.96 GB of
+  expanded evidence, the merge, mutation report and checkpoint completed
+  under a 10 GiB memory limit. All 2,442 input verdicts kept their status.
+
+**Changed**
+
+- Rust coverage prepares large test files with fewer syntax tree searches.
+  In two cold runs of a Linux benchmark with 1,920 assertions in one file,
+  coverage time fell from 18.75–18.76 seconds to 1.12–1.16 seconds.
+  All 48 tests passed with exact attribution in each run.
+- Rust coverage analyzes files in parallel and reuses unchanged instrumentation
+  after edits when probe positions still match. Every selected test runs again.
+- Native Rust crates can share a coverage recorder when the workspace also
+  builds a WebAssembly Worker.
+- Parallel Cargo tests start longer cases first when a previous successful
+  run recorded their durations. Serial tests keep their original order.
+
+## 5.1.2
+
+**Changed**
+
+- Repeated JavaScript and TypeScript runs reuse modules compiled by Node.
+  Every test still runs and records fresh coverage. `supercov runs clean`
+  clears the cache.
+
+**Fixed**
+
+- Parallel Rust integration tests can share temporary build locks again when Supercov runs Wrangler. This prevents a second test from rebuilding a watched Worker and interrupting requests.
+
+## 5.1.1
+
+**Performance**
+
+- On Excalidraw, median time for the test suite, production build and coverage merge fell from 289.83 seconds in 5.1.0 to 271.96 seconds in three paired Linux runs. All 2,654 passing tests ran each time.
+- In four warm runs on Linux, median Rust coverage time fell from 10.37 to 5.38 seconds on Bytes, from 7.96 to 4.75 seconds on Serde JSON and from 1.18 to 0.69 seconds on Semver compared with 5.1.0.
+
+**Changed**
+
+- Vitest 3 fork workers reuse files Vite has already transformed during test collection. Each worker still evaluates the modules in isolation.
+- Vitest writes consecutive events together when they share a phase and millisecond. Large runs build reports faster and keep every hit and decision in order.
+- JavaScript test processes reuse compiled Supercov startup code within a run. Coverage records the first hit in each phase as tests run.
+- Native Cargo builds can share an optimized coverage recorder across crates. Rust spends less time on repeated hits, assertions, match arms and decisions in hot loops.
+- Rust runs independent groups of documentation tests in parallel and starts larger groups first. Projects that deny warnings can run doctests without relaxing their lint settings.
+- Rust checks cached executables in parallel, verifies every digest and prepares the first report while writing the archive.
+- File and decision gaps share MC/DC results. Test kinds and runners that select the same tests share the work of calculating coverage.
+- Mutation planning reuses test identities. Vitest reuses compiled modules in fresh workers and checks failures against the control sooner. Plain `node --test` keeps the coordinator running and starts each test file in a fresh process.
+
+**Fixed**
+
+- JavaScript coverage preserves statement boundaries before logical assignments. Hits stay in the right phase when a request or assertion starts before the first instrumented module loads.
+- Node workers save pending coverage before replying to a parent that may stop them immediately. Worker names no longer change the order of MC/DC witnesses.
+- Playwright workers that stay open across tests send the current test and phase with same-origin requests. Shared pages release worker listeners after each test.
+- JavaScript mutation runs handle JSX closing tags and remove copied tests before the next command.
+- Vitest handles mutation plans with more than 125,000 combinations of mutants and test files without overflowing the call stack. Supercov detects mutants that stall after tests finish and stops workers cleanly when the budget expires during a reply.
+- Rust preserves concurrent hits during recorder startup and simultaneous decision vectors when a test outgrows its initial storage.
+- Rust respects `--test-threads` and `RUST_TEST_THREADS`. Parallel tests have separate temporary directories. On Windows, long linker paths no longer prevent coverage or mutation runs.
+- Rust keeps doctest coverage when a test prints `running 0 tests`. Rust weak mutation reports consistently identify which operand relation explains a changed comparison.
+
+**Limitations**
+
+- On large Node suites, a single decision with many witness tests can exceed the 64 KiB JSON response limit. The new witness order can change which pages fit. Use the text view or narrow the query by test kind or runner.
+
+## 5.1.0
+
+**Added**
+
+- Mutation workers can share one cost-balanced plan with `--plan-shards` and `--shard-plan`. After a partial merge, the plan lists the pending mutants on each shard and the command to finish them.
+- `supercov runs pack` packages a stored run for a merge worker or a reviewer. Both profiles keep the evidence and saved mutation results.
+
+**Changed**
+
+- Merging mutation shards that share one baseline now reads its test names once. On 12 KotlinPoet shards the median merge took 1.54 seconds, down from 2.38 seconds.
+- The GitHub Action sends smaller run archives to the merge job by leaving out rebuildable query indexes.
+
+**Fixed**
+
+- When AVA ends a test file at its own inactivity limit, Supercov now checks it again with a control and reports a repeated timeout instead of counting the unfinished file as a kill.
+- `backgroundServerRecords` now counts records received before attribution. Two processes reporting the same hit in the same millisecond no longer change that total.
+- A JVM mutant that fills the heap before the timer fires now counts as a `timeout` after the test passes again without it. The mutation score stays the same whichever limit it hits first.
+- Vitest and `node:test` line coverage now attributes work done before an assertion to its test, even when the assertion starts in the same millisecond.
+
+## 5.0.3
+
+**Added**
+
+- `mutants --plan --json` includes the acceptance anchor on each mutant
+  when Supercov can verify the source. It uses the same anchor as the gate.
+  `--format markdown --all` prints every row in the mutant tables.
+- `supercov docs ci-mutants` gives a GitHub Actions workflow that measures the
+  suite once, distributes it to the mutation shards and merges the reports.
+- For the JavaScript jobs driver, `SUPERCOV_STRONG_BASELINE_GRACE_MS` and
+  `SUPERCOV_STRONG_GRACE_MS` set the baseline and mutant-job grace periods.
+
+**Fixed**
+
+- A mutation shard can reuse a compatible merge that covers more of its
+  tests than a single measured part. Bare `supercov merge` also finds shard
+  reports derived from a merged baseline.
+- Vitest reports an error when the mutant's candidates all fail without it.
+  An all-error pass prints its first error's reason, and a gated pass that
+  finds an error before its budget runs out fails the gate and saves what
+  it decided.
+- For node:test the unmutated control's limit includes measured process
+  time through exit. The JavaScript jobs driver retries timed-out baselines
+  and runs a file one job at a time if both parallel baselines time out.
+- A strong TypeScript build with tsc 5.6 or later emits the switched code
+  with `--noCheck`, so inference changes introduced by switches cannot
+  block emission. The measured build keeps the project's type-checking
+  options.
+
 ## 5.0.2
 
 **Added**

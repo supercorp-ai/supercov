@@ -633,8 +633,7 @@ many in a line per runner (`12 mutant(s) not run: no strong driver for
 phpunit`). See `docs/design/strong-mutation.md`,
 `docs/design/python-mutants.md` and `docs/design/mutation-drivers.md`.
 
-- `--shard k/n` runs one of n shares of the mutants, of about the same cost
-  (the copies and tests each mutant runs), for parallel jobs; each
+- `--shard k/n` assigns each mutant to a parallel job by its ID. Each
   job's run holds its share's verdicts, `merge` keeps them all in the merged
   run, and a later `supercov mutants` keeps each verdict nothing changed could
   move from whichever earlier run holds it (see
@@ -647,6 +646,17 @@ phpunit`). See `docs/design/strong-mutation.md`,
   passed: a failed test is no candidate, and the shard says which it leaves
   out. A run whose command failed otherwise (no test failed, or no exit
   status) is not, and the shard measures, saying what kept that run out.
+- Save one shared plan with `supercov mutants --plan --json --plan-shards 12 > plan.json`.
+  Give each job that file and pass `--shard-plan plan.json --shard k/12`, replacing
+  `k` with its job number. The planner assigns the longest estimated mutants
+  first. Add `--cost-history path/to/strong-mutation.json` when creating the
+  plan to use measured durations for matching IDs. Every job must use the
+  same file and diff filters.
+- After merging the jobs that finished, run
+  `supercov runs latest mutants test --plan --json --shard-plan plan.json`
+  with the original filters. Each entry in `remainingShards` names a shard,
+  its pending mutants and the command arguments to complete it. Run those
+  commands in sequence when updating one stored run.
 - `--critical <glob>` (repeatable): every mutant there must be killed or
   accepted, or the command fails.
 - `--fail-on survived,timeout,no-coverage,error`: fail on any asked mutant with
@@ -1365,6 +1375,20 @@ itsdangerous, java-classmate), where file order managed 11; without an
 assessment, name alone managed 8 and 12. After a project's first
 assessment, each commit cost under a cent.
 
+## Transfer a stored run
+
+Pack a run for its next job, then extract the archive at the project root.
+
+```sh
+supercov runs pack latest --for merge --output worker.tgz
+tar xzf worker.tgz
+```
+
+Choose `--for merge` for worker uploads. It keeps the original evidence,
+nested parts and saved mutation results. Choose `--for query` to include
+the stored query index for a reviewer. Both modes can rebuild the index from
+evidence. The output must be a new file outside the selected run.
+
 ## Combine shards
 
 ```sh supercov
@@ -1703,6 +1727,8 @@ terminal or offline environment after the package has been downloaded.
 | `SUPERCOV_MUTANTS` | Set to `1` to measure a run with the probes that record the values its mutants' verdicts read, and list its mutants as it runs (see [Mutants](#mutants)); a plain run lists none and places no probe |
 | `SUPERCOV_STRONG_WORKERS` | How many test processes a JavaScript or Python strong pass runs at once (default: about one per CPU) |
 | `SUPERCOV_STRONG_TIMEOUT_FACTOR` | A Playwright strong pass's time limit for a test run with a mutant: this many times the test's baseline, + 5 s (default `1.5`; `--timeout-factor` overrides it) |
+| `SUPERCOV_STRONG_BASELINE_GRACE_MS` | JavaScript jobs driver's grace period for runs without a mutant, in milliseconds (default `60000`) |
+| `SUPERCOV_STRONG_GRACE_MS` | JavaScript jobs driver's grace period when judging mutant jobs, in milliseconds (default `10000`) |
 | `SUPERCOV_COMMAND_TIMEOUT_MS` | Stop the test command after this many milliseconds: what is still running is asked to stop, then made to five seconds later, what ran is recorded, and Supercov exits `124`. No deadline by default |
 
 Examples:

@@ -21,6 +21,7 @@ pub fn command(arguments: &[String]) -> ExitCode {
     let mut passed = Vec::new();
     let mut output = None;
     let mut format = None;
+    let mut all = false;
     // Dispatch sends `<run> mutants ... --format ...` here: never nothing.
     let mut index = 0;
     loop {
@@ -36,6 +37,7 @@ pub fn command(arguments: &[String]) -> ExitCode {
             // Pages and the JSON envelope are the export's to choose.
             "--offset" | "--limit" => index += 1,
             "--json" => {}
+            "--all" => all = true,
             other => passed.push(other.to_owned()),
         }
         index += 1;
@@ -51,6 +53,10 @@ pub fn command(arguments: &[String]) -> ExitCode {
         }
     };
     let markdown = format == "markdown";
+    if all && !markdown {
+        eprintln!("[supercov] --all requires --format markdown");
+        return ExitCode::from(2);
+    }
     // Dispatch sends `<run> mutants ...` here.
     let run = passed[0].clone();
     let mut mutants_arguments = passed[2..].to_vec();
@@ -87,7 +93,11 @@ pub fn command(arguments: &[String]) -> ExitCode {
     }
     let mut lines = String::new();
     if markdown {
-        lines = self::markdown(&request, data);
+        lines = if all {
+            markdown_with_limit(&request, data, usize::MAX)
+        } else {
+            self::markdown(&request, data)
+        };
     } else if format == "stryker" {
         lines = stryker(&root, data);
     } else if format == "pit" {
@@ -200,6 +210,14 @@ fn stryker(
 pub(crate) fn markdown(
     request: &supercov_engine::indexed_query::IndexedQueryRequest,
     data: &supercov_engine::mutants_query::CoverageMutantsData,
+) -> String {
+    markdown_with_limit(request, data, MARKDOWN_ROWS)
+}
+
+fn markdown_with_limit(
+    request: &supercov_engine::indexed_query::IndexedQueryRequest,
+    data: &supercov_engine::mutants_query::CoverageMutantsData,
+    row_limit: usize,
 ) -> String {
     use supercov_engine::coverage_index::MutantStatus;
     use supercov_engine::mutation_report::{self as report, Outcome};
@@ -368,7 +386,7 @@ pub(crate) fn markdown(
             table.push_str(
                 "\n| Where | Mutant | Weak | Strong | Tests on its line | Why |\n| --- | --- | --- | --- | --- | --- |\n",
             );
-            table.extend(rows.iter().take(MARKDOWN_ROWS).map(|mutant| {
+            table.extend(rows.iter().take(row_limit).map(|mutant| {
                 let outcome = report::outcome(mutant);
                 format!(
                     "| {} | {} | {} | {} | {} | {} |\n",
@@ -387,7 +405,7 @@ pub(crate) fn markdown(
             table.push_str(
                 "\n| Where | Mutant | Status | Tests on its line | Why |\n| --- | --- | --- | --- | --- |\n",
             );
-            table.extend(rows.iter().take(MARKDOWN_ROWS).map(|mutant| {
+            table.extend(rows.iter().take(row_limit).map(|mutant| {
                 format!(
                     "| {} | {} | {} | {} | {} |\n",
                     place(mutant),
@@ -403,8 +421,8 @@ pub(crate) fn markdown(
     // A folded table, with how many it leaves out.
     let folded = |summary: String, rows: &[&supercov_engine::mutants_query::MutantEntry]| {
         let mut folded = format!("\n<details><summary>{summary}</summary>\n{}", table(rows));
-        if rows.len() > MARKDOWN_ROWS {
-            folded.push_str(&format!("\n_…and {} more_\n", rows.len() - MARKDOWN_ROWS));
+        if rows.len() > row_limit {
+            folded.push_str(&format!("\n_…and {} more_\n", rows.len() - row_limit));
         }
         folded.push_str("\n</details>\n");
         folded
@@ -426,14 +444,14 @@ pub(crate) fn markdown(
         ));
     } else {
         text.push_str(&table(&rows));
-        if rows.len() > MARKDOWN_ROWS {
+        if rows.len() > row_limit {
             let mut asked = request.clone();
             if !strong {
                 asked.mutants.statuses = wanted.clone();
             }
             text.push_str(&format!(
                 "\n_…and {} more: `{}`_\n",
-                rows.len() - MARKDOWN_ROWS,
+                rows.len() - row_limit,
                 crate::human_query::mutants_command(&asked, data, data.file.as_deref())
             ));
         }
@@ -712,6 +730,9 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.matches("| `src/a.py:").count(), 25, "{text}");
+        let all = markdown_with_limit(&request(), &data(mutants.clone()), usize::MAX);
+        assert!(all.matches("| `src/a.py:").count() > 25, "{all}");
+        assert!(!all.contains("…and "), "{all}");
         // The rest of the survivors: two survived, the uncovered and the not infected.
         assert!(
             text.contains("_…and 5 more: `supercov runs 'run_1' mutants`_"),
