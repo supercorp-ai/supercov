@@ -3240,18 +3240,25 @@ fn rust_reused_build_counts_the_code_of_the_selected_tests() {
     );
     project.write(
         "src/lib.rs",
-        "pub fn common() -> u32 { 4 }\n#[cfg(not(test))]\npub fn extra() -> u32 {\n    common() + 1\n}\n#[test]\nfn unit() { assert_eq!(common(), 4); }\n",
+        "pub fn common() -> u32 { 4 }\n#[cfg(not(test))]\npub fn extra() -> u32 {\n    common() + 1\n}\n#[test]\nfn unit() { assert_eq!(common(), 4); }\n#[cfg(feature = \"never\")]\npub mod unused;\n",
     );
     project.write(
         "tests/external.rs",
         "#[test]\nfn external() { assert_eq!(selected::extra(), 5); }\n",
     );
+    // A module Cargo never compiles stays outside the denominator even on reuse.
+    project.write("src/unused.rs", "pub fn unused() -> u32 { 99 }\n");
     project.git(&["init", "-q"]);
     let measure = |test| project.supercov(&["--", "cargo", "test", "--tests", "--", test]);
     let first = measure("unit");
     first.succeeds();
     let excluded = "behind a #[cfg] no build compiled";
     assert!(first.stderr().contains(excluded), "{}", first.stderr());
+    let lines = || {
+        project.supercov(&["runs", "latest", "--json"]).json()["data"]["coverage"]["lines"].clone()
+    };
+    let unit_lines = lines();
+    assert!(unit_lines["total"].as_u64().unwrap() > 0);
     let reuse = |name| {
         let run = measure(name);
         run.succeeds();
@@ -3272,6 +3279,7 @@ fn rust_reused_build_counts_the_code_of_the_selected_tests() {
     );
     // Switching back must also omit the integration-only item again.
     assert!(reuse("unit").contains(excluded));
+    assert_eq!(lines(), unit_lines);
 }
 
 /// A match arm behind a `#[cfg]` no build compiled stays in the match's
