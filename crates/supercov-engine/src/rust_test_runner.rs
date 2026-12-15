@@ -1410,7 +1410,6 @@ pub(crate) fn snapshot_reader(
 ) -> impl Fn(&Path, &str) -> Result<RustEvidence, RustTestRunnerError> + '_ {
     let index = EvidenceIndex::new(&project.manifest);
     let probes = &project.probes;
-    let gated = gated_obligations(probes);
     move |directory, attempt| {
         // Evidence files are named by the instrumentation that wrote them. A
         // test may build and run a program instrumented on its own -- a fixture
@@ -1419,10 +1418,7 @@ pub(crate) fn snapshot_reader(
         let regions = read_rust_region_directory(directory, &probes.token, probes)
             .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?
             .into_iter()
-            .map(|(_, mut observations)| {
-                observations.retain(|entry| keeps(entry, &index.alternatives, &gated));
-                observations
-            });
+            .map(|(_, observations)| observations);
         snapshot_regions(&index, regions, attempt)
     }
 }
@@ -1441,38 +1437,10 @@ fn manifest_alternatives(manifest: &CoverageManifest) -> FastSet<&str> {
         .collect()
 }
 
-/// Every obligation behind a `#[cfg]` the target alone does not settle.
-fn gated_obligations(probes: &crate::rust_instrumenter::RustProbeLayout) -> FastSet<&str> {
-    probes
-        .cfgs
-        .iter()
-        .flat_map(|gate| gate.obligations.iter().map(String::as_str))
-        .collect()
-}
-
-/// A match arm behind a `#[cfg]` no build compiled is still in the match's
-/// table, so a later arm's selection passes over it and hits its `missed`.
-/// The arm is not in that build: there was nothing to pass over. Once the
-/// gate is settled its branch leaves the manifest, and its `missed` with it:
-/// whether `entry` is anything but such a `missed`.
-fn keeps(
-    entry: &crate::rust_runtime::RustProbeEntry,
-    known: &FastSet<&str>,
-    gated: &FastSet<&str>,
-) -> bool {
-    let crate::rust_runtime::RustProbeObservation::Hit { id } = &entry.observation else {
-        return true;
-    };
-    !id.strip_suffix(":missed")
-        .is_some_and(|branch| gated.contains(branch))
-        || known.contains(id.as_str())
-}
-
-/// What the tests recorded of the alternatives `settled` left out of
-/// `measured`: a match arm no build compiled, passed over (see `keeps`).
-/// A run that read its evidence against the unsettled manifest keeps the
-/// same records as one that read it against the settled one, which a reused
-/// build does.
+/// A later match arm records a missed hit for earlier arms, even those
+/// excluded by cfg. Read every record in order on both fresh and reused
+/// builds so assertion positions agree. Once the gates are settled, drop
+/// the hits and events for alternatives no selected binary compiled.
 fn drop_settled_alternatives<'a>(
     snapshots: impl IntoIterator<Item = &'a mut RuntimeSnapshot>,
     measured: &CoverageManifest,
