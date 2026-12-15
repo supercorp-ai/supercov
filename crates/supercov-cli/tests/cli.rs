@@ -3229,6 +3229,51 @@ fn a_match_guard_holding_a_let_is_measured_both_ways() {
     );
 }
 
+/// The test harness builds the library twice. Only the copy linked by
+/// the integration test includes the item behind cfg(not(test)).
+#[test]
+fn rust_reused_build_counts_the_code_of_the_selected_tests() {
+    let project = Project::empty("cfg-reuse");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"selected\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "pub fn common() -> u32 { 4 }\n#[cfg(not(test))]\npub fn extra() -> u32 {\n    common() + 1\n}\n#[test]\nfn unit() { assert_eq!(common(), 4); }\n",
+    );
+    project.write(
+        "tests/external.rs",
+        "#[test]\nfn external() { assert_eq!(selected::extra(), 5); }\n",
+    );
+    project.git(&["init", "-q"]);
+    let measure = |test| project.supercov(&["--", "cargo", "test", "--tests", "--", test]);
+    let first = measure("unit");
+    first.succeeds();
+    let excluded = "behind a #[cfg] no build compiled";
+    assert!(first.stderr().contains(excluded), "{}", first.stderr());
+    let reuse = |name| {
+        let run = measure(name);
+        run.succeeds();
+        let log = run.stderr();
+        assert!(
+            log.contains("reusing authenticated instrumented workspace"),
+            "{log}"
+        );
+        log
+    };
+    assert!(!reuse("external").contains(excluded));
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:4"])
+        .succeeds();
+    assert!(
+        line.contains("COVERED") && !line.contains("NOT COVERED") && line.contains("external"),
+        "{line}"
+    );
+    // Switching back must also omit the integration-only item again.
+    assert!(reuse("unit").contains(excluded));
+}
+
 /// A match arm behind a `#[cfg]` no build compiled stays in the match's
 /// table, and selecting a later arm passed over it. The first run counted
 /// that and then left the arm out of the denominator; the next run, which

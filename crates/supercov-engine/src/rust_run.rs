@@ -632,18 +632,23 @@ fn run_direct_rust_timed(
         {
             let _ = writeln!(diagnostics, "{line}");
         }
-        write_rust_build_cache(
-            &root,
-            &workspace,
-            &build_cache_key,
-            &request.started_at,
-            &project.source_files,
-            // The manifest the run reported: pruned to what the build
-            // compiled, so a reused build reuses the same denominator.
-            &run.request.manifest,
-            &project.probes,
-            &run.artifact_files,
-        )?;
+        // A harness filter can select another build of the same crate
+        // next time. Keep every instrumented point in the cache. Only
+        // this run's report knows which cfg gates its processes observed.
+        // On a cache hit the next read will verify the same inputs and
+        // binaries again, so leave their original fingerprints intact.
+        if !reused_build {
+            write_rust_build_cache(
+                &root,
+                &workspace,
+                &build_cache_key,
+                &request.started_at,
+                &project.source_files,
+                &project.manifest,
+                &project.probes,
+                &run.artifact_files,
+            )?;
+        }
 
         let publication_started = Instant::now();
         let archive_path = root
