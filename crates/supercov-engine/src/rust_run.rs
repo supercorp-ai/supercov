@@ -591,8 +591,8 @@ fn run_direct_rust_timed(
         );
         // Past the deadline the tests that ran are the run, and it ends as
         // a supervised command that timed out does.
-        let run = match (run, deadline.passed()) {
-            (Ok(mut run), Some(milliseconds))
+        let (run, build_manifest) = match (run, deadline.passed()) {
+            (Ok((mut run, manifest)), Some(milliseconds))
                 if run.request.raw_results.iter().any(|raw| raw.role == "test") =>
             {
                 let _ = writeln!(
@@ -600,9 +600,9 @@ fn run_direct_rust_timed(
                     "[supercov] command timed out after {milliseconds} ms: the tests still running were stopped, and no other was started"
                 );
                 run.exit_code = supercov_contracts::COMMAND_TIMEOUT_EXIT_CODE;
-                run
+                (run, manifest)
             }
-            (Ok(run), None) => run,
+            (Ok(result), None) => result,
             // No test reported before the deadline: there is nothing to
             // publish, as for a supervised command.
             (_, Some(milliseconds)) => {
@@ -632,18 +632,23 @@ fn run_direct_rust_timed(
         {
             let _ = writeln!(diagnostics, "{line}");
         }
-        write_rust_build_cache(
-            &root,
-            &workspace,
-            &build_cache_key,
-            &request.started_at,
-            &project.source_files,
-            // The manifest the run reported: pruned to what the build
-            // compiled, so a reused build reuses the same denominator.
-            &run.request.manifest,
-            &project.probes,
-            &run.artifact_files,
-        )?;
+        // A harness filter can select another build of the same crate
+        // next time. Cache which files Cargo compiled, but let each run
+        // settle its own cfg gates from the processes that actually ran.
+        // On a cache hit the next read will verify the same inputs and
+        // binaries again, so leave their original fingerprints intact.
+        if !reused_build {
+            write_rust_build_cache(
+                &root,
+                &workspace,
+                &build_cache_key,
+                &request.started_at,
+                &project.source_files,
+                &build_manifest,
+                &project.probes,
+                &run.artifact_files,
+            )?;
+        }
 
         let publication_started = Instant::now();
         let archive_path = root

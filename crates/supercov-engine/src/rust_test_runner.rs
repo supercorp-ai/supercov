@@ -1410,7 +1410,6 @@ pub(crate) fn snapshot_reader(
 ) -> impl Fn(&Path, &str) -> Result<RustEvidence, RustTestRunnerError> + '_ {
     let index = EvidenceIndex::new(&project.manifest);
     let probes = &project.probes;
-    let gated = gated_obligations(probes);
     move |directory, attempt| {
         // Evidence files are named by the instrumentation that wrote them. A
         // test may build and run a program instrumented on its own -- a fixture
@@ -1419,10 +1418,7 @@ pub(crate) fn snapshot_reader(
         let regions = read_rust_region_directory(directory, &probes.token, probes)
             .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?
             .into_iter()
-            .map(|(_, mut observations)| {
-                observations.retain(|entry| keeps(entry, &index.alternatives, &gated));
-                observations
-            });
+            .map(|(_, observations)| observations);
         snapshot_regions(&index, regions, attempt)
     }
 }
@@ -1441,38 +1437,10 @@ fn manifest_alternatives(manifest: &CoverageManifest) -> FastSet<&str> {
         .collect()
 }
 
-/// Every obligation behind a `#[cfg]` the target alone does not settle.
-fn gated_obligations(probes: &crate::rust_instrumenter::RustProbeLayout) -> FastSet<&str> {
-    probes
-        .cfgs
-        .iter()
-        .flat_map(|gate| gate.obligations.iter().map(String::as_str))
-        .collect()
-}
-
-/// A match arm behind a `#[cfg]` no build compiled is still in the match's
-/// table, so a later arm's selection passes over it and hits its `missed`.
-/// The arm is not in that build: there was nothing to pass over. Once the
-/// gate is settled its branch leaves the manifest, and its `missed` with it:
-/// whether `entry` is anything but such a `missed`.
-fn keeps(
-    entry: &crate::rust_runtime::RustProbeEntry,
-    known: &FastSet<&str>,
-    gated: &FastSet<&str>,
-) -> bool {
-    let crate::rust_runtime::RustProbeObservation::Hit { id } = &entry.observation else {
-        return true;
-    };
-    !id.strip_suffix(":missed")
-        .is_some_and(|branch| gated.contains(branch))
-        || known.contains(id.as_str())
-}
-
-/// What the tests recorded of the alternatives `settled` left out of
-/// `measured`: a match arm no build compiled, passed over (see `keeps`).
-/// A run that read its evidence against the unsettled manifest keeps the
-/// same records as one that read it against the settled one, which a reused
-/// build does.
+/// A later match arm records a missed hit for earlier arms, even those
+/// excluded by cfg. Read every record in order on both fresh and reused
+/// builds so assertion positions agree. Once the gates are settled, drop
+/// the hits and events for alternatives no selected binary compiled.
 fn drop_settled_alternatives<'a>(
     snapshots: impl IntoIterator<Item = &'a mut RuntimeSnapshot>,
     measured: &CoverageManifest,
@@ -2539,8 +2507,11 @@ pub fn run_prepared_rust_tests(
         runner_environment,
         diagnostics,
     )
+    .map(|(run, _)| run)
 }
 
+// Keep the build's manifest from before cfg settlement. Two selections
+// of one build can exercise different configurations of the same crate.
 pub(crate) fn run_project_tests(
     project: &PreparedRustProject,
     command: &[String],
@@ -2548,7 +2519,7 @@ pub(crate) fn run_project_tests(
     rust_workers: Option<&crate::rust_worker::CargoTestWorkers>,
     runner_environment: &[(String, String)],
     diagnostics: &mut dyn Write,
-) -> Result<RustFrontendRun, RustTestRunnerError> {
+) -> Result<(RustFrontendRun, CoverageManifest), RustTestRunnerError> {
     let run_id = request.run_id.as_str();
     let generated_at = request.started_at.as_str();
     let invocation = cargo_invocation(&project.workspace_root, command)?;
@@ -2598,12 +2569,9 @@ pub(crate) fn run_project_tests(
         );
         let project = &project;
         let artifact_count = outcome.artifact_files.len();
-        let project = &without_uncompiled_sources(project, diagnostics)?;
+        let project = without_uncompiled_sources(project, diagnostics)?;
+        let manifest = settle_cfg_gates(&project, &evidence_root, diagnostics)?;
         let measured = &project.manifest;
-        let project = &PreparedRustProject {
-            manifest: settle_cfg_gates(project, &evidence_root, diagnostics)?,
-            ..project.clone()
-        };
         let mut outcome = outcome;
         drop_settled_alternatives(
             outcome
@@ -2611,10 +2579,10 @@ pub(crate) fn run_project_tests(
                 .iter_mut()
                 .flat_map(|result| &mut result.runtime),
             measured,
-            &project.manifest,
+            &manifest,
         );
         report_unmeasured_workers(&unmeasured_workers, diagnostics);
-        return Ok(RustFrontendRun {
+        let run = RustFrontendRun {
             declaration: FrontendRunDeclaration {
                 protocol_version: LANGUAGE_FRONTEND_PROTOCOL_VERSION,
                 frontend_id: "rust".into(),
@@ -2622,11 +2590,11 @@ pub(crate) fn run_project_tests(
                 language: "rust".into(),
                 structural_source: StructuralSource::OwnedProbes,
                 runners: vec![rust_runner_declaration("nextest")],
-                structural_limitations: structural_limitations(&project.manifest),
+                structural_limitations: structural_limitations(&manifest),
             },
             request: CoverageReportRequest {
                 run_id: run_id.into(),
-                manifest: project.manifest.clone(),
+                manifest,
                 raw_results: outcome.results,
                 generated_at: generated_at.into(),
                 coverage_model: Some(rust_coverage_model()),
@@ -2638,7 +2606,8 @@ pub(crate) fn run_project_tests(
             artifact_files: outcome.artifact_files,
             build_ms,
             execution_ms: execution_started.elapsed().as_secs_f64() * 1000.0,
-        });
+        };
+        return Ok((run, project.manifest));
     }
     // The user's libtest filters, validated against the discovery contract.
     // This was computed and never used: every artifact was listed bare, and
@@ -3006,21 +2975,18 @@ pub(crate) fn run_project_tests(
     } else {
         Vec::new()
     };
-    let project = &without_uncompiled_sources(project, diagnostics)?;
+    let project = without_uncompiled_sources(project, diagnostics)?;
     // Only observed runners may be declared. A run with no tests at all keeps
     // the libtest declaration, as it always has.
+    let manifest = settle_cfg_gates(&project, &evidence_root, diagnostics)?;
     let measured = &project.manifest;
-    let project = &PreparedRustProject {
-        manifest: settle_cfg_gates(project, &evidence_root, diagnostics)?,
-        ..project.clone()
-    };
     let ran_libtests = !results.is_empty();
     let ran_doctests = !doctest_results.is_empty();
     results.extend(doctest_results);
     drop_settled_alternatives(
         results.iter_mut().flat_map(|result| &mut result.runtime),
         measured,
-        &project.manifest,
+        &manifest,
     );
     let mut runners = Vec::new();
     if ran_libtests || !ran_doctests {
@@ -3029,9 +2995,9 @@ pub(crate) fn run_project_tests(
     if ran_doctests {
         runners.push(rust_runner_declaration("rustdoc"));
     }
-    let structural_limitations = structural_limitations(&project.manifest);
+    let structural_limitations = structural_limitations(&manifest);
     report_unmeasured_workers(&unmeasured_workers, diagnostics);
-    Ok(RustFrontendRun {
+    let run = RustFrontendRun {
         declaration: FrontendRunDeclaration {
             protocol_version: LANGUAGE_FRONTEND_PROTOCOL_VERSION,
             frontend_id: "rust".into(),
@@ -3043,7 +3009,7 @@ pub(crate) fn run_project_tests(
         },
         request: CoverageReportRequest {
             run_id: run_id.into(),
-            manifest: project.manifest.clone(),
+            manifest,
             raw_results: results,
             generated_at: generated_at.into(),
             coverage_model: Some(rust_coverage_model()),
@@ -3058,7 +3024,8 @@ pub(crate) fn run_project_tests(
             .collect(),
         build_ms,
         execution_ms: execution_started.elapsed().as_secs_f64() * 1000.0,
-    })
+    };
+    Ok((run, project.manifest))
 }
 
 impl ArtifactLauncher {
