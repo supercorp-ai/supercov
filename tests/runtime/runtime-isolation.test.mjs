@@ -257,3 +257,42 @@ test("work outside any request is recorded again for each test", () => {
   `);
   assert.notEqual(recorded[1], recorded[0], "the second test's hit is recorded at its own epoch");
 });
+
+test("a carrier started before registration keeps its phase when it resumes", () => {
+  const recorded = run(`
+    runtime.activateCoverageScope(scope("a"));
+    runtime.resetCoverage("a");
+    let file;
+    const pending = runtime.withCoverageCarrier({ scope: scope("a"), phaseId: "a-0:phase:1" }, async () => {
+      await Promise.resolve();
+      file.hit(0);
+    });
+    file = runtime.registerProbeV2({ key: "k", points: 1, decisionWidths: [] });
+    file.hit(0);
+    await pending;
+    console.log(JSON.stringify(runtime.coverageSnapshot().events.map(event => event.phaseId)));
+  `);
+  assert.deepEqual(recorded, [null, "a-0:phase:1"]);
+});
+
+test("an assertion started before registration keeps its own decisions after awaiting", () => {
+  const recorded = run(`
+    runtime.activateCoverageScope(scope("a"));
+    runtime.resetCoverage("a");
+    let file;
+    const phase = runtime.openNodeAssertionPhase("expect", "test.ts:1:1");
+    const pending = phase.close(Promise.resolve().then(() => file.end(0, 2, 1)));
+    file = runtime.registerProbeV2({ key: "k", points: 0, decisionWidths: [1] });
+    file.end(0, 2, 1);
+    await pending;
+    const phases = runtime.takeNodeAssertionPhases(scope("a"));
+    console.log(JSON.stringify({
+      events: runtime.coverageSnapshot().events.map(event => [event.type, event.phaseId]),
+      phases: phases.map(phase => [phase.id, phase.status]),
+    }));
+  `);
+  assert.deepEqual(recorded, {
+    events: [["decision", null], ["decision", "a-0:assertion:1"]],
+    phases: [["a-0:assertion:1", "passed"]],
+  });
+});

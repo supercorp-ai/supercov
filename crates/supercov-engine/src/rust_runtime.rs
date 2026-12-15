@@ -1,12 +1,13 @@
 //! The region runtime for owned Rust probes, and its strict reader.
 //!
-//! Each instrumented crate carries a copy of the runtime
-//! (`runtime-assets/rust-region-runtime.rs`); every copy in a process maps
-//! one region, a slot per probe holding its first sighting's sequence and
+//! Each instrumented crate owns its state. The recorder code is shared
+//! by native crates or embedded when the build needs its own compiler.
+//! All crates of a process map one region, holding each probe's sequence and
 //! thread. The runtime never computes coverage: the reader rebuilds the
 //! records in execution order and the evidence model takes them from there.
 
 use crate::fault_fs as fs;
+use crate::fault_process::Launch;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -120,12 +121,107 @@ pub fn render_rust_region_runtime(
     // Every name here is Supercov's own: the runtime module chosen to clash
     // with none of the crate's, the instrumentation's hex token and a crate
     // key of it, and gates the instrumenter read with `cfg!`'s parser.
+    let template = include_str!("../runtime-assets/rust-probe-bindings.rs");
+    let backend =
+        format!("mod backend {{ {REGION_TEMPLATE} }}").replace("__SUPERCOV_INLINE__", "always");
+    // A test can build this same source again with its own Cargo command.
+    // Only the build given this recorder's search paths can link the library.
+    // A nested build keeps the same token, layout and crate-specific exports.
+    let backend = if layout.native_collector {
+        let name = format!("supercov_collector_{token}");
+        // A Worker build can inherit the host flags, but its compiler
+        // cannot link the host library.
+        let native = format!(r#"all({COLLECTOR_CFG}, not(target_family = "wasm"))"#);
+        format!(
+            "#[cfg({native})] extern crate {name} as backend;\n    #[cfg(not({native}))] {backend}"
+        )
+    } else {
+        backend
+    };
+    render(
+        &template.replace("__SUPERCOV_BACKEND__", &backend),
+        module_name,
+        token,
+        crate_key,
+        layout,
+        crate_cfgs,
+    )
+}
+
+// Cargo fingerprints RUSTFLAGS for every dependency. Only advertise
+// that this build can link a native recorder there. The instrumented
+// roots still name the exact library for their layout in extern crate.
+pub(crate) const COLLECTOR_CFG: &str = "__supercov_native_collector";
+
+pub(crate) const COLLECTOR_DIR: &str = ".supercov/recorder";
+
+pub(crate) fn collector_file(token: &str) -> String {
+    format!("{COLLECTOR_DIR}/libsupercov_collector_{token}.rlib")
+}
+
+/// Rustc needs the crate directly when building a measured module and
+/// as a dependency when linking that module into another executable.
+/// Keep this directory off the native linker and framework search paths.
+pub(crate) fn collector_flags(directory: &Path) -> [String; 2] {
+    ["crate", "dependency"].map(|kind| format!("-L{kind}={}", directory.display()))
+}
+
+/// The compiler selected for the command builds Supercov's own library
+/// with optimization. The application keeps its own profile.
+pub(crate) fn build_collector(
+    mut command: std::process::Command,
+    workspace: &Path,
+    token: &str,
+    layout: &crate::rust_instrumenter::RustProbeLayout,
+) -> Result<(), String> {
+    let dir = workspace.join(COLLECTOR_DIR);
+    let name = format!("supercov_collector_{token}");
+    let code = render(REGION_TEMPLATE, "recorder", token, "native", layout, &[])
+        .replace("__SUPERCOV_INLINE__", "never");
+    let input = dir.join("collector.rs");
+    // Only a freshly prepared workspace gets a library. Create the
+    // reserved directory ourselves, rejecting a pre-existing link.
+    // fault-site: rust-runtime.recorder-parent
+    fs::create_dir(workspace.join(".supercov")).map_err(|e| e.to_string())?;
+    // fault-site: rust-runtime.recorder-directory
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    // fault-site: rust-runtime.recorder-source
+    fs::write(&input, code).map_err(|e| e.to_string())?;
+    let result = command
+        .current_dir(workspace)
+        .args([
+            "--edition=2021",
+            "--crate-name",
+            &name,
+            "--crate-type=rlib",
+            "-O",
+            "--out-dir",
+        ])
+        .arg(&dir)
+        .arg(&input)
+        // fault-site: rust-runtime.compile-recorder
+        .launch_output()
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).to_string());
+    }
+    Ok(())
+}
+
+fn render(
+    template: &str,
+    module_name: &str,
+    token: &str,
+    crate_key: &str,
+    layout: &crate::rust_instrumenter::RustProbeLayout,
+    crate_cfgs: &[usize],
+) -> String {
     let mut table = String::new();
     for ordinal in crate_cfgs {
         let predicate = &layout.cfgs[*ordinal].predicate;
         table.push_str(&format!("({ordinal}, cfg!({predicate})), "));
     }
-    REGION_TEMPLATE
+    template
         .replace("__SUPERCOV_MODULE__", module_name)
         .replace("__SUPERCOV_HITS__", &layout.hits.len().to_string())
         .replace(
@@ -203,31 +299,46 @@ pub fn parse_rust_region(
     const HEADER: usize = 128;
     const PAGE: usize = 4096;
     const ENTRY: usize = 32;
-    let u64_at = |offset: usize| -> Option<u64> {
-        bytes
-            .get(offset..offset + 8)
-            .map(|word| u64::from_le_bytes(word.try_into().unwrap_or([0; 8])))
+    // marked_slots yields only complete slots, including on a truncated page.
+    let u64_at = |offset: usize| {
+        u64::from_le_bytes(
+            bytes[offset..offset + 8]
+                .try_into()
+                .expect("eight bytes of a slot"),
+        )
     };
     let RegionHeader {
         entries_per_decision,
         body_at,
     } = region_header(bytes, token, layout)?;
-    let touched = |offset: usize| -> bool {
-        let page = (offset - body_at) / PAGE;
-        bytes
-            .get(HEADER + page / 8)
-            .is_some_and(|byte| byte & (1 << (page % 8)) != 0)
+    // Visit only slots that start on marked pages. Tables can start partway
+    // through a page, and a decision can span two pages. Round both bounds
+    // up so its first byte alone determines which page owns it.
+    let marked_slots = |start: usize, stride: usize, count: usize| {
+        let slots = count.min(bytes.len().saturating_sub(start) / stride);
+        let first = start - body_at;
+        let end = first + slots * stride;
+        (first / PAGE..end.div_ceil(PAGE))
+            .filter(move |page| {
+                bytes
+                    .get(HEADER + page / 8)
+                    .is_some_and(|byte| byte & (1 << (page % 8)) != 0)
+            })
+            .flat_map(move |page| {
+                let offset = page * PAGE;
+                let low = offset.saturating_sub(first).div_ceil(stride);
+                let high = (offset + PAGE - first).div_ceil(stride);
+                low..high.min(slots)
+            })
     };
     let slot = |offset: usize| -> Option<(u64, u64)> {
-        if !touched(offset) {
-            return None;
-        }
-        let value = u64_at(offset)?;
+        let value = u64_at(offset);
         (value != 0).then_some((value >> 32, value & 0xffff_ffff))
     };
     let mut records = Vec::<(u64, RustProbeEntry)>::new();
     let hits_at = body_at;
-    for (ordinal, id) in layout.hits.iter().enumerate() {
+    for ordinal in marked_slots(hits_at, 8, layout.hits.len()) {
+        let id = &layout.hits[ordinal];
         if let Some((sequence, thread)) = slot(hits_at + ordinal * 8) {
             records.push((
                 sequence,
@@ -239,7 +350,8 @@ pub fn parse_rust_region(
         }
     }
     let assertions_at = hits_at + layout.hits.len() * 8;
-    for (ordinal, id) in layout.assertions.iter().enumerate() {
+    for ordinal in marked_slots(assertions_at, 8, layout.assertions.len()) {
+        let id = &layout.assertions[ordinal];
         if let Some((sequence, thread)) = slot(assertions_at + ordinal * 8) {
             records.push((
                 sequence,
@@ -263,38 +375,34 @@ pub fn parse_rust_region(
     // A slot past the end of the file holds nothing, so only the slots the
     // file has are read: a damaged header naming billions of entries per
     // decision reads as what is there instead of looping through them.
-    let slots = bytes.len().saturating_sub(decisions_at) / ENTRY;
-    for (ordinal, id) in layout.decisions.iter().enumerate() {
-        let first_slot = ordinal.saturating_mul(entries_per_decision);
-        if first_slot >= slots {
-            break;
+    let slots = layout.decisions.len().saturating_mul(entries_per_decision);
+    for entry in marked_slots(decisions_at, ENTRY, slots) {
+        let at = decisions_at + entry * ENTRY;
+        if bytes[at] != 2 {
+            continue;
         }
-        for entry in 0..entries_per_decision.min(slots - first_slot) {
-            let at = decisions_at + (first_slot + entry) * ENTRY;
-            if !touched(at) || bytes.get(at) != Some(&2) {
-                continue;
-            }
-            let outcome = bytes.get(at + 1).copied().unwrap_or(0) == 2;
-            let width = bytes.get(at + 2).copied().unwrap_or(0) as usize;
-            let values = bytes
-                .get(at + 16..at + 32)
-                .map(|word| u128::from_le_bytes(word.try_into().unwrap_or([0; 16])))
-                .unwrap_or(0);
-            let Some(first) = u64_at(at + 8).filter(|value| *value != 0) else {
-                continue;
-            };
-            records.push((
-                first >> 32,
-                RustProbeEntry {
-                    thread: first & 0xffff_ffff,
-                    observation: RustProbeObservation::Decision {
-                        id: id.clone(),
-                        values: vector(values, width),
-                        outcome,
-                    },
+        let id = &layout.decisions[entry / entries_per_decision];
+        let outcome = bytes.get(at + 1).copied().unwrap_or(0) == 2;
+        let width = bytes.get(at + 2).copied().unwrap_or(0) as usize;
+        let values = bytes
+            .get(at + 16..at + 32)
+            .map(|word| u128::from_le_bytes(word.try_into().unwrap_or([0; 16])))
+            .unwrap_or(0);
+        let first = u64_at(at + 8);
+        if first == 0 {
+            continue;
+        }
+        records.push((
+            first >> 32,
+            RustProbeEntry {
+                thread: first & 0xffff_ffff,
+                observation: RustProbeObservation::Decision {
+                    id: id.clone(),
+                    values: vector(values, width),
+                    outcome,
                 },
-            ));
-        }
+            },
+        ));
     }
     // Overflow: `D <sequence> <thread> <ordinal> <values> <outcome>`.
     for (index, line) in overflow
@@ -441,6 +549,7 @@ pub fn read_rust_region_directory(
         if !name.starts_with(&format!("{token}-")) || !name.ends_with(".region") {
             continue;
         }
+        // fault-site: rust-runtime.region-file-type
         if !fs::file_type(&entry)
             .map_err(|error| RustProbeReadError::Io(error.to_string()))?
             .is_file()
@@ -1087,6 +1196,11 @@ fn main() {
 }
 
 fn main() {
+    for _ in 0..100 {
+        choose(false, true);
+        choose(true, true);
+        choose(true, false);
+    }
     println!("{} {}", choose(false, true), choose(true, true));
 }
 "#;
@@ -1119,6 +1233,34 @@ fn main() {
         let files = read_regions(&evidence, &transformed.probes);
         assert_eq!(files.len(), 1);
         let observations = files.values().next().unwrap();
+        // A second test process executes the same hot sites. Every hit
+        // belongs to both tests, exactly once within each.
+        let second = directory.join("second");
+        assert!(
+            Command::new(&binary)
+                .env("SUPERCOV_RUST_EVIDENCE_DIR", &second)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let other = read_regions(&second, &transformed.probes);
+        let hit_ids = |entries: &[RustProbeEntry]| {
+            entries
+                .iter()
+                .filter_map(|entry| match &entry.observation {
+                    RustProbeObservation::Hit { id } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let hits = hit_ids(observations);
+        assert!(!hits.is_empty());
+        assert_eq!(
+            hits.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            hits.len()
+        );
+        assert_eq!(hits, hit_ids(other.values().next().unwrap()));
         let decisions = observations
             .iter()
             .filter_map(|entry| match &entry.observation {
@@ -1132,7 +1274,8 @@ fn main() {
             decisions,
             [
                 (vec![Some(false), None], false),
-                (vec![Some(true), Some(true)], true)
+                (vec![Some(true), Some(true)], true),
+                (vec![Some(true), Some(false)], false),
             ]
         );
         fs::remove_dir_all(directory).unwrap();
@@ -1253,7 +1396,7 @@ fn main() {
         assert!(
             transformed
                 .code
-                .contains("fn note(size: usize) {crate::__supercov_runtime_v1::hit("),
+                .contains("fn note(size: usize) {crate::__supercov_runtime_v1::hit_pair("),
             "the free function reached from the allocator should still be probed"
         );
         let runtime = region_runtime(&transformed.probes);
@@ -1345,52 +1488,161 @@ fn main() {
 
 fn main() {
     let mut seen = 0;
-    for value in 0..64 {
+    for value in 0_usize..64 {
+        assert_eq!(seen, value.saturating_sub(3));
         if step(value) { seen += 1; }
+        match value % 3 {
+            0 => (),
+            1 => (),
+            _ => (),
+        }
     }
     println!("{seen}");
 }
 "#;
         let transformed =
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
-        let runtime = region_runtime(&transformed.probes);
-        let directory = temporary_directory("dedup");
-        let input = directory.join("main.rs");
-        let binary = directory.join("program");
-        let evidence = directory.join("evidence");
-        fs::write(&input, format!("{}\n{runtime}", transformed.code)).unwrap();
-        let compile = Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(&input)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
         assert!(
-            compile.status.success(),
+            transformed.code.contains("::hit_pair("),
             "{}",
-            String::from_utf8_lossy(&compile.stderr)
+            transformed.code
         );
-        let output = Command::new(&binary)
-            .env("SUPERCOV_RUST_EVIDENCE_DIR", &evidence)
-            .output()
+        assert!(
+            transformed.code.contains("::single_condition("),
+            "{}",
+            transformed.code
+        );
+        let directory = temporary_directory("dedup");
+        super::build_collector(
+            Command::new("rustc"),
+            &directory,
+            TOKEN,
+            &transformed.probes,
+        )
+        .unwrap();
+        let mut layout = transformed.probes.clone();
+        layout.native_collector = true;
+        let runtime = region_runtime(&layout);
+        let run = |name: &str, native: bool| {
+            let input = directory.join("main.rs");
+            let binary = directory.join("program");
+            let evidence = directory.join(name);
+            fs::write(&input, format!("{}\n{runtime}", transformed.code)).unwrap();
+            let mut compiler = Command::new("rustc");
+            if native {
+                compiler
+                    .arg(format!("--cfg={COLLECTOR_CFG}"))
+                    .args(super::collector_flags(
+                        &directory.join(super::COLLECTOR_DIR),
+                    ));
+            }
+            let compile = compiler
+                .arg("--edition=2024")
+                .arg(&input)
+                .arg("-o")
+                .arg(&binary)
+                .output()
+                .unwrap();
+            assert!(
+                compile.status.success(),
+                "{}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+            let output = Command::new(&binary)
+                .env("SUPERCOV_RUST_EVIDENCE_DIR", &evidence)
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout, b"61\n");
+            let files = read_regions(&evidence, &transformed.probes);
+
+            assert_eq!(files.len(), 1);
+            let entries = files.into_values().next().unwrap();
+            assert!(entries.iter().all(|e| e.thread == entries[0].thread));
+            entries
+        };
+        let control = run("control", false);
+        let observations = run("native", true);
+        assert!(
+            observations
+                .iter()
+                .map(|e| &e.observation)
+                .eq(control.iter().map(|e| &e.observation))
+        );
+        // The assertion ran on every iteration. Its first success
+        // precedes the first decision, even after 63 more returns.
+        let mut assertions = observations.iter().enumerate().filter(|(_, entry)| {
+            matches!(entry.observation, RustProbeObservation::Assertion { .. })
+        });
+        let (asserted, assertion) = assertions.next().unwrap();
+        // The loop is also a statement containing the assertion.
+        // Its own success is recorded only once it has finished.
+        let (finished, completion) = assertions.next().unwrap();
+        assert!(assertions.next().is_none());
+        assert_ne!(assertion.observation, completion.observation);
+        let (decided, first) = observations
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| matches!(entry.observation, RustProbeObservation::Decision { .. }))
             .unwrap();
-        assert_eq!(output.stdout, b"61\n");
-        let files = read_regions(&evidence, &transformed.probes);
-        let observations = files.values().next().unwrap();
+        assert!(asserted < decided && decided < finished);
+        assert_eq!(assertion.thread, first.thread);
+        assert_eq!(completion.thread, first.thread);
 
         // `doubled > 4` runs 64 times; its hit is recorded once.
         let mut hits = BTreeMap::<&str, usize>::new();
-        for entry in observations {
+        for entry in &observations {
             if let RustProbeObservation::Hit { id } = &entry.observation {
                 *hits.entry(id.as_str()).or_default() += 1;
             }
         }
+        let step = transformed
+            .manifest
+            .points
+            .iter()
+            .find(|point| point.label.as_deref() == Some("step"))
+            .unwrap();
+        let body = transformed
+            .manifest
+            .points
+            .iter()
+            .find(|point| point.line == 2)
+            .unwrap();
+        let ordered = observations
+            .iter()
+            .filter_map(|entry| match &entry.observation {
+                RustProbeObservation::Hit { id } if id == &step.id || id == &body.id => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        // The statement probe moves before its line, to the same offset
+        // as the function probe. The instrumenter inserts statements
+        // first there, so their original order must survive pairing.
+        assert_eq!(ordered, [&body.id, &step.id]);
         assert!(!hits.is_empty(), "no hits recorded at all");
         assert!(
             hits.values().all(|count| *count == 1),
             "a repeated hit was written more than once: {hits:?}"
         );
+
+        // A different arm can still run after the first one repeats.
+        // Only the two arms before the final choice can be missed.
+        let arms = observations
+            .iter()
+            .filter_map(|entry| match &entry.observation {
+                RustProbeObservation::Hit { id }
+                    if id.ends_with(":selected") || id.ends_with(":missed") =>
+                {
+                    Some(id.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(arms.len(), 5, "{arms:?}");
+        assert!(arms[0].ends_with(":selected"));
+        assert_eq!(arms[1], arms[0].replace(":selected", ":missed"));
+        assert!(arms[2].ends_with(":selected"));
+        assert_eq!(arms[3], arms[2].replace(":selected", ":missed"));
+        assert!(arms[4].ends_with(":selected"));
 
         // MC/DC needs the SET of condition vectors, not how often each recurred,
         // so a repeat of an already-seen vector carries nothing -- but every
@@ -1506,6 +1758,7 @@ fn main() {
     fn layout(hits: &[&str], decisions: &[&str]) -> RustProbeLayout {
         RustProbeLayout {
             token: TOKEN.into(),
+            native_collector: false,
             hits: hits.iter().map(|id| (*id).to_owned()).collect(),
             assertions: Vec::new(),
             decisions: decisions.iter().map(|id| (*id).to_owned()).collect(),
@@ -1584,6 +1837,31 @@ fn main() {
         bytes[56..56 + TOKEN.len()].copy_from_slice(TOKEN.as_bytes());
         bytes[72..76].copy_from_slice(&(probes.cfgs.len() as u32).to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn sparse_region_skips_whole_pages_between_recorded_slots() {
+        let probes = layout(&["p"; 1600], &["first", "last"]);
+        let mut bytes = empty_region(&probes);
+        bytes.resize(4096 * 5, 0);
+        bytes[28..32].copy_from_slice(&8u32.to_le_bytes());
+        bytes[32..36].copy_from_slice(&4096u32.to_le_bytes());
+        bytes[128] = 0b1001;
+        for ordinal in [0, 511, 512, 1535, 1536, 1599] {
+            let at = 4096 + ordinal * 8;
+            bytes[at..at + 8].copy_from_slice(&(ordinal as u64 + 1).to_le_bytes());
+        }
+        let at = 4096 + 1600 * 8 + 15 * 32;
+        bytes[at] = 2;
+        bytes[at + 8] = 42;
+        let entries = parse_rust_region(&bytes, None, TOKEN, &probes).unwrap();
+        assert_eq!(
+            entries.iter().map(|entry| entry.thread).collect::<Vec<_>>(),
+            [1, 512, 1537, 1600, 42]
+        );
+        assert!(
+            matches!(&entries[4].observation, RustProbeObservation::Decision { id, .. } if id == "last")
+        );
     }
 
     #[test]

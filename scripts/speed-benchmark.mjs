@@ -21,6 +21,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { join, resolve } from 'node:path';
 
 const binaries = (process.env.SUPERCOV_BINARIES ?? '')
@@ -111,6 +112,15 @@ const applications = {
     const project = join(root, 'apps/nextjs-app');
     run(project, 'npx', ['-y', 'yarn@1.22.22', 'install', '--frozen-lockfile', '--non-interactive'], 'install');
     copyFileSync(join(project, '.env.example'), join(project, '.env'));
+    // Falso 7.2 draws both bodies from 100 paragraphs. When they match,
+    // the discussion still satisfies getByText(comment.body) after deletion.
+    // Keep the original assertions and distinguish the two inputs in every run.
+    const smoke = join(project, 'e2e/tests/smoke.spec.ts');
+    const source = readFileSync(smoke, 'utf8');
+    const declaration = 'const comment = createComment();';
+    assert.ok(source.includes(declaration), 'Bulletproof smoke fixture changed');
+    writeFileSync(smoke, source.replace(declaration, `${declaration}
+  comment.body = 'Comment: ' + comment.body;`));
     // One worker: the flow's user shares one team, whose discussion list each
     // repetition empties again. A production build, as CI serves it, without
     // the lint \`next build\` runs first: the same for every variant, and a
@@ -147,15 +157,23 @@ export default defineConfig({
       project,
       description: `the e2e flow repeated ${repeat} times`,
       suites: [
-        // The app's own unit tests compare a time to the minute, and fail now
-        // and then as the minute turns: plain or measured alike.
-        { name: 'unit', command: ['npx', 'vitest', 'run'], mayFail: true },
+        {
+          name: 'unit',
+          command: ['npx', 'vitest', 'run'],
+          // The discussion fixture and the mock API stamp the same row
+          // independently. The assertion compares their formatted minutes.
+          // Give every variant at least half a minute before the next tick.
+          // The wait precedes timing and sampling. A failure still fails CI.
+          async beforeRun() {
+            const remaining = 60_000 - (Date.now() % 60_000);
+            if (remaining < 30_000) {
+              console.log(`[speed] waiting ${remaining}ms for a fresh minute before Bulletproof's unit suite`);
+              await delay(remaining);
+            }
+          },
+        },
         {
           name: 'e2e',
-          // On a shared runner the flow now and then misses a timeout, and the
-          // repetition after it finds that one's discussion left behind: a
-          // failure is counted, and the passing repetitions are what is timed.
-          mayFail: true,
           command: ['npx', 'playwright', 'test', '--config', 'playwright.speed.config.ts', '--repeat-each', String(repeat)],
         },
       ],
@@ -173,6 +191,18 @@ export default defineConfig({
     const pnpm = ['-y', 'pnpm@12.14.0'];
     run(root, 'npx', [...pnpm, 'install', '--frozen-lockfile'], 'install');
     run(root, 'npx', [...pnpm, 'db:generate'], 'db-generate');
+    // The test creates a personal membership and a team membership in quick
+    // succession. Rallly selects by lastSelectedAt alone. A tie can open the
+    // empty personal space for the recipient or invalidate the bystander check.
+    const members = join(project, 'tests/member-removal-content.spec.ts');
+    const source = readFileSync(members, 'utf8');
+    const create = 'await prisma.spaceMember.create({';
+    assert.equal(source.split(create).length, 2, 'Rallly membership fixture changed');
+    writeFileSync(members, source.replace(create, `await prisma.spaceMember.updateMany({
+    where: { userId: user.id },
+    data: { lastSelectedAt: new Date(0) },
+  });
+  ${create}`));
     // Its own configuration, with the build in the command (Supercov measures
     // the server it builds) and the one worker its suite is written for: the
     // tests share one database and one mailbox.
@@ -269,12 +299,20 @@ export default {
     const text = readFileSync(config, 'utf8');
     assert.ok(text.includes('maximumFileSizeToCacheInBytes: 2.3 * 1024 ** 2'), 'Excalidraw no longer limits its precache as expected');
     writeFileSync(config, text.replace('maximumFileSizeToCacheInBytes: 2.3 * 1024 ** 2', 'maximumFileSizeToCacheInBytes: 64 * 1024 ** 2'));
+    // The crop suite compares two aspect ratios with exact equality. A
+    // random scale can change the last bit, even for the same dimensions.
+    // Use the midpoint of its range for every variant and keep the assertion.
+    const crop = join(project, 'packages/element/tests/cropElement.test.tsx');
+    const source = readFileSync(crop, 'utf8');
+    const randomScale = 'const scale = 1 + Math.random() * 5;';
+    assert.equal(source.split(randomScale).length, 2, 'Expected one random crop scale');
+    writeFileSync(crop, source.replace(randomScale, 'const scale = 3.5;'));
     return {
       project,
       description: 'the Vite build once',
       outputs: ['excalidraw-app/build'],
       suites: [
-        { name: 'unit', command: ['npx', 'vitest', 'run'], mayFail: true },
+        { name: 'unit', command: ['npx', 'vitest', 'run'] },
         // A build runs no test: Supercov publishes no run of its own for it.
         { name: 'build', command: ['npx', '-y', 'yarn@1.22.22', '--cwd', 'excalidraw-app', 'build:app:docker'], build: true },
       ],
@@ -367,7 +405,7 @@ function retiredInstructions(file, event) {
   return Number.isFinite(count) ? count : undefined;
 }
 
-function suiteRun(round, variant, suite, binary) {
+async function suiteRun(round, variant, suite, binary) {
   reset(`${round}-${variant}-${suite.name}`);
   // Every run builds from nothing, as on a fresh CI checkout: Supercov's copy
   // never has the project's build, and a plain run after the first found the
@@ -394,18 +432,23 @@ function suiteRun(round, variant, suite, binary) {
     : [plainCommand, ...plainArgs];
   // CPU by kind of process (scripts/speed/cpu-sampler.py), on Linux.
   const cpuFile = join(output, `cpu-${round}-${variant}-${suite.name}.json`);
+  await suite.beforeRun?.();
   const sampler = process.platform === 'linux'
     ? spawn('python3', [new URL('./speed/cpu-sampler.py', import.meta.url).pathname, cpuFile], { stdio: 'ignore' })
     : undefined;
-  const { seconds } = run(
-    project,
-    command,
-    args,
-    `${round}-${variant}-${suite.name}`,
-    env,
-    suite.mayFail,
-  );
-  sampler?.kill();
+  let seconds;
+  try {
+    ({ seconds } = run(
+      project,
+      command,
+      args,
+      `${round}-${variant}-${suite.name}`,
+      env,
+      suite.mayFail,
+    ));
+  } finally {
+    sampler?.kill();
+  }
   const extra = existsSync(report) ? flowTimes(report) : {};
   const count = perfStat ? retiredInstructions(counts, perfStat.event) : undefined;
   if (count !== undefined) extra[perfStat.event === 'task-clock' ? 'cpuMs' : 'instructions'] = count;
@@ -462,10 +505,10 @@ for (let round = 1; round <= rounds; round += 1) {
   for (const { name, path } of order) {
     rmSync(join(project, '.supercov'), { recursive: true, force: true });
     if (!path) {
-      for (const suite of suites) suiteRun(round, 'plain', suite);
+      for (const suite of suites) await suiteRun(round, 'plain', suite);
       continue;
     }
-    for (const suite of suites) suiteRun(round, name, suite, path);
+    for (const suite of suites) await suiteRun(round, name, suite, path);
     const { seconds } = run(project, path, ['merge'], `${round}-${name}-merge`);
     sample(round, name, 'merge', seconds);
   }
@@ -495,6 +538,7 @@ if (process.env.SPEED_DIAGNOSE === '1') {
     const unit = suites.find((suite) => suite.name === 'unit');
     if (unit) try {
       reset('samply-unit');
+      await unit.beforeRun?.();
       run(
         project,
         process.env.SPEED_SAMPLY,
@@ -541,6 +585,7 @@ if (process.env.SPEED_DIAGNOSE === '1') {
       const directory = join(output, 'profiles', `${variant}-${suite.name}`);
       mkdirSync(directory, { recursive: true });
       const options = `${process.env.NODE_OPTIONS ?? ''} --require=${exitOnSignal} --cpu-prof --cpu-prof-dir=${directory}`.trim();
+      await suite.beforeRun?.();
       const [command, ...args] = binary ? [binary, '--', ...suite.command] : suite.command;
       // The browser's pages too, for a suite that drives one.
       const pages = browserProfile && suite.name === 'e2e' ? join(output, `browser-profile-${variant}.json`) : undefined;

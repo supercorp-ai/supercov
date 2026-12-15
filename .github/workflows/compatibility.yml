@@ -543,16 +543,13 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: ${{ matrix.java }}
       # What the tests' Maven and Gradle builds fetch, kept; and their own
       # retries turned up for the rest. Here rather than setup-gradle's
       # cache, which a pull request only reads and nothing here ever wrote.
       - uses: ./.github/actions/jvm-dependencies
         with:
           step: restore
+          java-version: ${{ matrix.java }}
       # Not preinstalled on any runner. One test compiles Kotlin with the
       # standalone compiler rather than through Gradle, so that what the
       # rewriter produces is known to be Kotlin the compiler accepts and not

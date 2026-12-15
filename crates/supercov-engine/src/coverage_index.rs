@@ -198,8 +198,10 @@ fn get_usize(record: &[u8], offset: usize) -> usize {
 
 #[derive(Default)]
 struct StringTable {
-    ids: crate::interned::FastMap<String, u32>,
-    strings: Vec<String>,
+    // The lookup and the output order share the same allocation, even
+    // for the millions of phase names used just once per view.
+    ids: crate::interned::FastMap<Id, u32>,
+    strings: Vec<Id>,
     // Keep each allocation alive: its address can then identify repeated Id
     // references without hashing the same long test name for every line.
     shared_ids: crate::interned::FastMap<usize, (Id, u32)>,
@@ -274,23 +276,29 @@ impl StringTable {
         }
         // Different allocations of identical text still use the same string
         // table entry, including IDs built outside the report's interner.
-        let id = self.intern(value.as_str());
+        let id = self.intern_with(value, || value.clone());
         self.shared_ids.insert(allocation, (value.clone(), id));
         id
     }
 
     fn intern(&mut self, value: &str) -> u32 {
+        self.intern_with(value, || Id::from(value))
+    }
+
+    fn intern_with(&mut self, value: &str, own: impl FnOnce() -> Id) -> u32 {
         if let Some(id) = self.ids.get(value) {
             return *id;
         }
         let id = usize_u32(self.strings.len());
-        self.ids.insert(value.into(), id);
-        self.strings.push(value.into());
+        let name = own();
+        self.ids.insert(name.clone(), id);
+        self.strings.push(name);
         id
     }
 
     fn sections(self) -> [QueryIndexSection; 2] {
-        let mut blob = Vec::new();
+        drop((self.ids, self.shared_ids));
+        let mut blob = Vec::with_capacity(self.strings.iter().map(|name| name.len()).sum());
         let mut records = Vec::with_capacity(self.strings.len() * STRING_RECORD_SIZE);
         // Every index interns its views' names, so there are strings.
         self.strings.iter().for_each(|string| {
@@ -742,7 +750,10 @@ fn check_view(view: &CoverageView) -> Result<(), CoverageIndexError> {
 
 const CHECKED: &str = "a view is checked before any record is written";
 
-fn file_gaps(view: &CoverageView, selected: Option<&Selected>) -> Vec<(String, MutableFileGap)> {
+fn file_gaps(
+    view: &CoverageView,
+    selected: Option<&Selected>,
+) -> (Vec<(String, MutableFileGap)>, Vec<usize>) {
     let mut files = BTreeMap::<String, MutableFileGap>::new();
     for line in &view.lines {
         let gap = gap_for(&mut files, &line.file);
@@ -783,28 +794,28 @@ fn file_gaps(view: &CoverageView, selected: Option<&Selected>) -> Vec<(String, M
             }
         }
     }
+    // Both kinds of gap records use the same selected witnesses. Keep the
+    // missing count in decision order until the records are written.
+    let mut missing = Vec::with_capacity(view.decisions.len());
     for decision in &view.decisions {
         let gap = gap_for(&mut files, &decision.meta.file);
         gap.totals[4] += decision.meta.conditions.len();
-        let selected_vectors = decision
+        let vectors = decision
             .vector_observations
             .iter()
             .filter(|observation| includes_selected(&observation.tests, selected, true))
             .map(|observation| observation.vector.clone())
             .collect::<Vec<_>>();
         let witnesses =
-            find_witnesses_for_conditions(&selected_vectors, decision.meta.conditions.len())
-                .expect(CHECKED);
-        // A decision has conditions, each with its witness or none.
-        witnesses
-            .into_iter()
+            find_witnesses_for_conditions(&vectors, decision.meta.conditions.len()).expect(CHECKED);
+        let count = witnesses
+            .iter()
             .enumerate()
-            .for_each(|(index, witness)| {
-                if witness.is_none() {
-                    gap.missing_mcdc_conditions += 1;
-                    classify(gap, 4, selected, decision.conditions[index].covered);
-                }
-            });
+            .filter(|(_, witness)| witness.is_none())
+            .inspect(|(index, _)| classify(gap, 4, selected, decision.conditions[*index].covered))
+            .count();
+        gap.missing_mcdc_conditions += count;
+        missing.push(count);
     }
     for limitation in &view.limitations {
         let (file, kind) = limitation_kind(limitation);
@@ -817,7 +828,7 @@ fn file_gaps(view: &CoverageView, selected: Option<&Selected>) -> Vec<(String, M
             _ => 8,
         };
     }
-    files.into_iter().collect()
+    (files.into_iter().collect(), missing)
 }
 
 fn file_gap_record(
@@ -928,19 +939,11 @@ fn projections(view: &CoverageView) -> Vec<(Option<String>, Option<String>, Sele
 fn decision_gap_record(
     view_id: CoverageViewId,
     decision: &crate::coverage_report::DecisionResult,
-    selected: Option<&Selected>,
+    missing: usize,
     kind: Option<&str>,
     runner: Option<&str>,
     strings: &mut StringTable,
 ) -> [u8; DECISION_GAP_RECORD_SIZE] {
-    let vectors = decision
-        .vector_observations
-        .iter()
-        .filter(|observation| includes_selected(&observation.tests, selected, true))
-        .map(|observation| observation.vector.clone())
-        .collect::<Vec<_>>();
-    let witnesses =
-        find_witnesses_for_conditions(&vectors, decision.meta.conditions.len()).expect(CHECKED);
     let mut record = [0_u8; DECISION_GAP_RECORD_SIZE];
     record[0] = view_id as u8;
     put_u32(
@@ -971,11 +974,7 @@ fn decision_gap_record(
     put_u64(&mut record, 32, usize_u64(decision.meta.line));
     put_u64(&mut record, 40, usize_u64(decision.meta.column));
     put_u64(&mut record, 48, usize_u64(decision.meta.conditions.len()));
-    put_u64(
-        &mut record,
-        56,
-        usize_u64(witnesses.iter().filter(|witness| witness.is_none()).count()),
-    );
+    put_u64(&mut record, 56, usize_u64(missing));
     record
 }
 
@@ -1101,10 +1100,12 @@ struct Projected {
     /// covers.
     summary: Option<CoverageSummary>,
     gaps: Vec<(String, MutableFileGap)>,
+    missing: Vec<usize>,
 }
 
 impl Projected {
     fn of(view: &CoverageView, selected: Option<&Selected>, summarized: bool) -> Self {
+        let (gaps, missing) = file_gaps(view, selected);
         Self {
             summary: summarized.then(|| {
                 selected.map_or_else(
@@ -1115,33 +1116,86 @@ impl Projected {
                     },
                 )
             }),
-            gaps: file_gaps(view, selected),
+            gaps,
+            missing,
         }
     }
 }
 
-/// [`Projected`] for each selection, in their order, and whether it is
-/// summarized.
-fn projected_all(view: &CoverageView, selections: &[(Option<&Selected>, bool)]) -> Vec<Projected> {
+/// A kind, runner and kind/runner pair can select the same tests. Compute
+/// the gaps and summary once per distinct set of test IDs. Keep the whole
+/// view (None) separate, and write every selector in its original order.
+fn projected_all<'a>(
+    view: &CoverageView,
+    selections: impl IntoIterator<Item = (&'a Selected, bool)>,
+) -> Vec<std::rc::Rc<Projected>> {
+    // Every report starts with the whole view, even without any filters.
+    let mut distinct: Vec<(Option<&Selected>, bool)> = vec![(None, true)];
+    let order = selections
+        .into_iter()
+        .map(|(selected, summarized)| {
+            if let Some(index) = distinct.iter().position(|(ids, _)| *ids == Some(selected)) {
+                distinct[index].1 |= summarized;
+                index
+            } else {
+                let index = distinct.len();
+                distinct.push((Some(selected), summarized));
+                index
+            }
+        })
+        .collect::<Vec<_>>();
     std::thread::scope(|scope| {
-        let workers = selections
-            .iter()
-            .map(|&(selected, summarized)| {
+        let workers = distinct
+            .into_iter()
+            .map(|(selected, summarized)| {
                 scope.spawn(move || Projected::of(view, selected, summarized))
             })
             .collect::<Vec<_>>();
-        workers
+        let results = workers
             .into_iter()
             .map(|worker| {
-                worker
-                    .join()
-                    .expect("a projection is worked out without a panic")
+                std::rc::Rc::new(
+                    worker
+                        .join()
+                        .expect("a projection is worked out without a panic"),
+                )
             })
+            .collect::<Vec<_>>();
+        std::iter::once(0)
+            .chain(order)
+            .map(|index| results[index].clone())
             .collect()
     })
 }
 
+use crate::coverage_report::PhaseRow;
+
+fn phase_rows<'a>(
+    view: &'a CoverageView,
+    rows: &'a [PhaseRow<'a>],
+) -> impl Iterator<Item = PhaseRow<'a>> {
+    rows.iter().cloned().chain(view.phases.iter().map(|phase| {
+        PhaseRow {
+            phase: &phase.phase,
+            test: phase.test.clone(),
+            lines: phase.lines.len(),
+            vectors: phase
+                .decisions
+                .iter()
+                .map(|decision| decision.vectors.len())
+                .sum(),
+            events: [
+                phase.explicit_browser_events,
+                phase.inferred_browser_events,
+                phase.explicit_server_events,
+                phase.inferred_server_events,
+            ],
+        }
+    }))
+}
+
 fn projection_record(
+    rows: &[PhaseRow<'_>],
     (view_id, view, scope): (CoverageViewId, &CoverageView, &Option<ScopeProjection<'_>>),
     (selected, projected): (Option<&Selected>, &Projected),
     kind: Option<&str>,
@@ -1230,16 +1284,11 @@ fn projection_record(
         put_u64(&mut record, offset, usize_u64(value));
     }
 
-    let phases = view
-        .phases
-        .iter()
-        .filter(|phase| selected.is_none_or(|selected| selected.contains(phase.test.as_str())));
     let mut attribution = [0_usize; 4];
-    for phase in phases {
-        attribution[0] += phase.explicit_browser_events;
-        attribution[1] += phase.inferred_browser_events;
-        attribution[2] += phase.explicit_server_events;
-        attribution[3] += phase.inferred_server_events;
+    for phase in phase_rows(view, rows)
+        .filter(|phase| selected.is_none_or(|selected| selected.contains(phase.test.as_str())))
+    {
+        attribution = std::array::from_fn(|i| attribution[i] + phase.events[i]);
     }
     attribution
         .into_iter()
@@ -1377,6 +1426,7 @@ fn projection_record(
         .phases
         .iter()
         .map(|phase| phase.test.as_str())
+        .chain(rows.iter().map(|phase| phase.test.as_str()))
         .collect::<BTreeSet<_>>();
     let empty_tests = selected_tests
         .iter()
@@ -1639,7 +1689,7 @@ fn test_summary_record(
 
 fn phase_summary_record(
     view_id: CoverageViewId,
-    phase: &crate::coverage_report::PhaseResult,
+    phase: &PhaseRow<'_>,
     strings: &mut StringTable,
 ) -> [u8; PHASE_SUMMARY_RECORD_SIZE] {
     let mut record = [0_u8; PHASE_SUMMARY_RECORD_SIZE];
@@ -1663,18 +1713,8 @@ fn phase_summary_record(
         28,
         optional_string_id(phase.phase.caused_by_phase_id.as_deref(), strings),
     );
-    put_u64(&mut record, 32, usize_u64(phase.lines.len()));
-    put_u64(
-        &mut record,
-        40,
-        usize_u64(
-            phase
-                .decisions
-                .iter()
-                .map(|decision| decision.vectors.len())
-                .sum(),
-        ),
-    );
+    put_u64(&mut record, 32, usize_u64(phase.lines));
+    put_u64(&mut record, 40, usize_u64(phase.vectors));
     record
 }
 
@@ -2020,15 +2060,25 @@ fn coverage_model_record(
 pub fn coverage_index_sections(
     report: &CoverageReport,
 ) -> Result<Vec<QueryIndexSection>, CoverageIndexError> {
+    sections_with_phases(report, &Default::default())
+}
+
+pub(crate) fn sections_with_phases(
+    report: &CoverageReport,
+    phases: &crate::coverage_report::PhaseRows<'_>,
+) -> Result<Vec<QueryIndexSection>, CoverageIndexError> {
     let mut sections = sections_from(
         [
             (CoverageViewId::All, &report.view),
             (CoverageViewId::Passed, &report.filters.passed),
             (CoverageViewId::Failed, &report.filters.failed),
         ]
-        .map(Ok::<_, CoverageIndexError>),
+        .map(|(id, view)| {
+            Ok::<_, CoverageIndexError>((id, (view, phases[id as usize].as_slice())))
+        }),
         report.passed_is_whole,
-        Some(&report.view),
+        Some((&report.view, &phases[CoverageViewId::All as usize])),
+        |&(view, rows)| (view, rows),
     )?;
     sections.extend(mutation_sections(report.mutation.as_ref())?);
     Ok(sections)
@@ -2044,7 +2094,7 @@ where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
-    sections_from(views, false, None)
+    coverage_index_sections_with_whole_passed(views, false)
 }
 
 /// [`coverage_index_sections_from`], told whether the passed view is the
@@ -2064,7 +2114,7 @@ where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
-    sections_from(views, passed_is_whole, None)
+    sections_from(views, passed_is_whole, None, |view| (view.borrow(), &[]))
 }
 
 /// Where the whole view's own records lie in each section, as (start, end)
@@ -2170,13 +2220,22 @@ fn same_records(records: &[u8], (start, end): (usize, usize), at: usize, size: u
             .all(|(whole, passed)| whole[1..] == passed[1..])
 }
 
-fn sections_from<V, E>(
+pub(crate) fn sections_for_views<'r, E: From<CoverageIndexError>>(
+    views: impl IntoIterator<Item = Result<(CoverageViewId, crate::coverage_report::IndexView<'r>), E>>,
+    passed_is_whole: bool,
+) -> Result<Vec<QueryIndexSection>, E> {
+    sections_from(views, passed_is_whole, None, |built| {
+        (&built.view, &built.phases)
+    })
+}
+
+fn sections_from<'r, V, E>(
     views: impl IntoIterator<Item = Result<(CoverageViewId, V), E>>,
     passed_is_whole: bool,
-    whole_view: Option<&crate::coverage_report::CoverageView>,
+    whole_view: Option<(&CoverageView, &[PhaseRow<'r>])>,
+    parts: impl Fn(&V) -> (&CoverageView, &[PhaseRow<'r>]),
 ) -> Result<Vec<QueryIndexSection>, E>
 where
-    V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
     // A test fault stands in for a run past the format's limits, which no
@@ -2275,10 +2334,11 @@ where
             test_hits.len(),
             test_decisions.len(),
         ]);
-        let view = owned.borrow();
+        let (view, rows) = parts(&owned);
         let copied = blocks.as_ref().filter(|_| {
             id == CoverageViewId::Passed
-                && whole_view.is_some_and(|whole| copies_whole(whole, view))
+                && whole_view
+                    .is_some_and(|(whole, phases)| phases == rows && copies_whole(whole, view))
         });
         let mut recorded = WholeBlocks::default();
         check_view(view)?;
@@ -2297,18 +2357,15 @@ where
         let selections = projections(view);
         let mut projected = projected_all(
             view,
-            &std::iter::once((None, true))
-                .chain(
-                    selections
-                        .iter()
-                        .map(|(_, _, selected)| (Some(selected), true)),
-                )
-                .chain((!tested.is_empty()).then_some((Some(&tested), false)))
-                .collect::<Vec<_>>(),
+            selections
+                .iter()
+                .map(|(_, _, selected)| (selected, true))
+                .chain((!tested.is_empty()).then_some((&tested, false))),
         )
         .into_iter();
         let whole = projected.next().expect("the whole view is projected");
         projection_records.extend_from_slice(&projection_record(
+            rows,
             (id, view, &scope),
             (None, &whole),
             None,
@@ -2473,8 +2530,8 @@ where
                 PHASE_SUMMARY_RECORD_SIZE,
             );
         } else {
-            for phase in &view.phases {
-                phase_summaries.extend_from_slice(&phase_summary_record(id, phase, &mut strings));
+            for phase in phase_rows(view, rows) {
+                phase_summaries.extend_from_slice(&phase_summary_record(id, &phase, &mut strings));
             }
         }
         recorded.phases = (at, phase_summaries.len());
@@ -2725,11 +2782,11 @@ where
             },
             &mut strings,
         ));
-        for decision in &view.decisions {
+        for (decision, &missing) in view.decisions.iter().zip(&whole.missing) {
             decision_gaps.extend_from_slice(&decision_gap_record(
                 id,
                 decision,
-                None,
+                missing,
                 None,
                 None,
                 &mut strings,
@@ -2741,6 +2798,7 @@ where
         for (kind, runner, selected) in &selections {
             let projected = projected.next().expect("each selection is projected");
             projection_records.extend_from_slice(&projection_record(
+                rows,
                 (id, view, &scope),
                 (Some(selected), &projected),
                 kind.as_deref(),
@@ -2748,11 +2806,11 @@ where
                 &mut strings,
                 &mut relations,
             ));
-            for decision in &view.decisions {
+            for (decision, &missing) in view.decisions.iter().zip(&projected.missing) {
                 decision_gaps.extend_from_slice(&decision_gap_record(
                     id,
                     decision,
-                    Some(selected),
+                    missing,
                     kind.as_deref(),
                     runner.as_deref(),
                     &mut strings,
@@ -5521,7 +5579,7 @@ mod tests {
         }
         let selected = Selected::default();
         for filter in [None, Some(&selected)] {
-            let gaps = file_gaps(&report.view, filter);
+            let (gaps, _) = file_gaps(&report.view, filter);
             let (_, gap) = &gaps[0];
             assert_eq!(gap.uncovered_lines, 0);
             assert_eq!(gap.uncovered_statements, 0);
@@ -5532,7 +5590,7 @@ mod tests {
         // Actual missed obligations must still appear.
         report.view.lines[0].measured = true;
         report.view.points[0].measured = true;
-        let gaps = file_gaps(&report.view, None);
+        let (gaps, _) = file_gaps(&report.view, None);
         assert_eq!(gaps[0].1.uncovered_lines, 1);
         assert_eq!(gaps[0].1.uncovered_statements, 1);
     }
@@ -5650,6 +5708,26 @@ mod tests {
         }
         assert_eq!(shared_relations.values, text_relations.values);
         assert_eq!(shared_strings.strings, text_strings.strings);
+    }
+
+    #[test]
+    fn projections_share_only_identical_sets_of_tests() {
+        let report = report();
+        let first = Selected::from_iter(["a".to_owned(), "b".to_owned()]);
+        let same = Selected::from_iter(["b".to_owned(), "a".to_owned()]);
+        let other = Selected::from_iter(["a".to_owned(), "c".to_owned()]);
+        let projections = projected_all(
+            &report.view,
+            [(&first, false), (&other, true), (&same, true)],
+        );
+        assert_eq!(projections.len(), 4);
+        let whole = projected_all(&report.view, []);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].summary.as_ref(), Some(&report.view.summary));
+        assert!(std::rc::Rc::ptr_eq(&projections[1], &projections[3]));
+        assert!(projections[3].summary.is_some());
+        assert!(!std::rc::Rc::ptr_eq(&projections[0], &projections[1]));
+        assert!(!std::rc::Rc::ptr_eq(&projections[1], &projections[2]));
     }
 
     #[test]
@@ -6886,15 +6964,13 @@ mod tests {
             whole.filters.passed = whole.view.clone();
             whole.passed_is_whole = true;
             let copied = coverage_index_sections(&whole).unwrap();
-            let mut built = sections_from::<_, CoverageIndexError>(
+            let mut built = coverage_index_sections_from::<_, CoverageIndexError>(
                 [
                     (CoverageViewId::All, &whole.view),
                     (CoverageViewId::Passed, &whole.filters.passed),
                     (CoverageViewId::Failed, &whole.filters.failed),
                 ]
                 .map(Ok),
-                false,
-                None,
             )
             .unwrap();
             built.extend(mutation_sections(whole.mutation.as_ref()).unwrap());
@@ -6932,15 +7008,13 @@ mod tests {
             run.passed_is_whole = false;
             assert!(copies_whole(&run.view, &run.filters.passed));
             let copied = coverage_index_sections(&run).unwrap();
-            let mut built = sections_from::<_, CoverageIndexError>(
+            let mut built = coverage_index_sections_from::<_, CoverageIndexError>(
                 [
                     (CoverageViewId::All, &run.view),
                     (CoverageViewId::Passed, &run.filters.passed),
                     (CoverageViewId::Failed, &run.filters.failed),
                 ]
                 .map(Ok),
-                false,
-                None,
             )
             .unwrap();
             built.extend(mutation_sections(run.mutation.as_ref()).unwrap());
@@ -6974,15 +7048,13 @@ mod tests {
             run.filters.passed = run.view.clone();
             run.view.tests.push(failed);
             run.passed_is_whole = false;
-            let mut sections = sections_from::<_, CoverageIndexError>(
+            let mut sections = coverage_index_sections_from::<_, CoverageIndexError>(
                 [
                     (CoverageViewId::All, &run.view),
                     (CoverageViewId::Passed, &run.filters.passed),
                     (CoverageViewId::Failed, &run.filters.failed),
                 ]
                 .map(Ok),
-                false,
-                None,
             )
             .unwrap();
             sections.extend(mutation_sections(run.mutation.as_ref()).unwrap());
@@ -7124,15 +7196,13 @@ mod tests {
         run.view.tests.push(failed.clone());
         run.filters.failed.tests = vec![failed];
         run.passed_is_whole = false;
-        let mut built = sections_from::<_, CoverageIndexError>(
+        let mut built = coverage_index_sections_from::<_, CoverageIndexError>(
             [
                 (CoverageViewId::All, &run.view),
                 (CoverageViewId::Passed, &run.filters.passed),
                 (CoverageViewId::Failed, &run.filters.failed),
             ]
             .map(Ok),
-            false,
-            None,
         )
         .unwrap();
         built.extend(mutation_sections(run.mutation.as_ref()).unwrap());

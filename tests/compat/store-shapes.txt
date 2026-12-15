@@ -264,6 +264,13 @@ type EventColumns, read = closed {
 
 type EventId, read = string | uint
 
+type EventRuns, read = closed {
+  phases: [string]
+  data: [int]
+  decisions: [(string, [uint])]
+  logicals: [(string, [uint])]
+}
+
 type Execution, written = closed {
   test: TestSelector
   passed: boolean
@@ -436,6 +443,13 @@ type GitIntegrity, written and read = closed {
   branch?: string | null
   dirty: boolean
 }
+
+type InlineAttempt, read = closed {
+  scope: ExecutionScope
+  blocks: [ServerBlock]
+}
+
+type InlineScope, read = ExecutionScope | "previous"
 
 type InputManifest, written and read = closed {
   schemaVersion: uint
@@ -664,7 +678,7 @@ type RawTestResult, read = closed {
   phases?: [CoveragePhase]
   runtime?: [RuntimeSnapshot]
   browser?: [RuntimeSnapshot]
-  server?: [ServerRecord]
+  server?: [ServerRecordWire] | InlineAttempt
   span?: [int; 2] | null
   durationMs?: uint | null
 }
@@ -793,20 +807,34 @@ type RuntimeSnapshot, read = closed {
   hits?: [string]
   events?: [RuntimeEvent]
   eventColumns?: EventColumns | null
+  eventRuns?: EventRuns | null
   logicals?: [LogicalSnapshot]
   comparisons?: [ComparisonSnapshot]
   phaseId?: string | null
+}
+
+type ServerBlock, read = closed {
+  probes: [ServerProbe]
+  phases: [string | null]
+  rows: [(uint, int, [uint])]
+}
+
+type ServerProbe, read = closed {
+  type: string
+  vector?: McdcVector | null
+  id?: string | null
+  outcome?: string | null
 }
 
 type ServerRecord, written = closed {
   type: string
   vector?: McdcVector | null
   id?: string | null
+  outcome?: string | null
   timestampMs?: int | null
   phaseId?: string | null
   scope?: ExecutionScope | null
   request?: uint | null
-  outcome?: string | null
 }
 
 type ServerRecord, read = closed {
@@ -817,6 +845,18 @@ type ServerRecord, read = closed {
   timestampMs?: int | null
   phaseId?: string | null
   scope?: ExecutionScope | null
+  request?: uint | null
+  outcome?: string | null
+}
+
+type ServerRecordWire, read = closed {
+  type: string
+  meta?: RecordedDecision | null
+  vector?: McdcVector | null
+  id?: string | null
+  timestampMs?: int | null
+  phaseId?: string | null
+  scope?: InlineScope | null
   request?: uint | null
   outcome?: string | null
 }

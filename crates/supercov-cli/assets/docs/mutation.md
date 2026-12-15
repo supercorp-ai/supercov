@@ -57,7 +57,7 @@ switched on and records what the established tools record:
 | --- | --- |
 | `killed` | A test failed with the mutant in place |
 | `survived` | Every test that could kill it passed |
-| `timeout` | A test ran past its time limit with the mutant in place |
+| `timeout` | A test hit its time, evaluation or JVM heap limit with the mutant in place |
 | `no-coverage` | No test ran the mutated code |
 | `equivalent` | No test can tell it from the original, proven before running it; left out of the score |
 | `unviable` | The mutant does not compile (Rust and Go); counted apart and left out of the score |
@@ -832,7 +832,9 @@ does, one test at a time by the name the measured run recorded.
 - **Time limits**: the longer of the test's measured time and its baseline,
   × 1.5, at least 1 s; a mutant past it waits for a second round with × 3
   and 10 s, past which it is a `timeout`. A mutant whose code loops past a
-  million evaluations is stopped there.
+  million evaluations is stopped there. A loop that fills the JVM heap
+  before the timer fires also counts as a `timeout` once the same test
+  passes again without the mutant. The reason names the limit it hit.
 - **Several JVMs** (`SUPERCOV_STRONG_JVMS`, by default half the machine's
   processors, at most eight) share the pass; each works in a directory of
   its own made of links to the project's files, so the files one JVM's test

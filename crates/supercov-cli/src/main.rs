@@ -61,6 +61,7 @@ mod html_report;
 mod human_query;
 mod public_query;
 mod quality;
+mod run_pack;
 mod source_query;
 mod test_command;
 mod tests_query;
@@ -112,6 +113,7 @@ Compare, combine, and maintain:
   supercov merge [<id> <id> ...]       combine runs; with none, those on the current source
   supercov import <tracefile> --test <name>
                                        add line evidence measured where Supercov could not run
+  supercov runs pack <run> --for merge|query --output <archive.tgz>
   supercov runs clean [--keep N]       remove stored runs (all by default)
   supercov quality clean [--keep N]    remove saved assessments
 
@@ -408,6 +410,7 @@ fn main() -> ExitCode {
         Some("runs") => {
             let arguments: Vec<String> = arguments.collect();
             match arguments.split_first() {
+                Some((first, rest)) if first == "pack" => run_pack::command(rest),
                 Some((first, rest)) if first == "clean" => cleanup_command(rest.to_vec()),
                 _ => public_query_command("runs", arguments),
             }

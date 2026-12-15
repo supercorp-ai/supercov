@@ -369,6 +369,9 @@ enum ModelTargetKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ModelTarget {
+    // An explicit target, even the host triple, makes Cargo build host
+    // dependencies without the target's RUSTFLAGS.
+    implicit: bool,
     kind: ModelTargetKind,
     name: String,
     cargo_argument: String,
@@ -381,7 +384,7 @@ fn model_targets(
     host: &str,
     inputs: &CargoModelInputs,
 ) -> Result<Vec<ModelTarget>, RustCargoConfigurationError> {
-    let convert = |target: &str| {
+    let convert = |target: &str, implicit: bool| {
         let target = target.trim();
         if target.is_empty() {
             return Err(RustCargoConfigurationError::Invalid(
@@ -414,17 +417,20 @@ fn model_targets(
                 ))
             })?;
             return Ok(ModelTarget {
+                implicit,
                 kind: ModelTargetKind::Json,
                 name: name.to_owned(),
                 cargo_argument: cargo_argument.to_owned(),
             });
         }
         Ok(ModelTarget {
+            implicit,
             kind: ModelTargetKind::Tuple,
             name: target.to_owned(),
             cargo_argument: target.to_owned(),
         })
     };
+    let mut implicit = false;
     let targets = if !command_targets.is_empty() {
         command_targets
     } else if let Some(target) = inputs.environment("CARGO_BUILD_TARGET") {
@@ -444,11 +450,12 @@ fn model_targets(
             .map(str::to_owned)
             .collect()
     } else {
+        implicit = true;
         vec![host.to_owned()]
     };
     let targets = targets
         .iter()
-        .map(|target| convert(target))
+        .map(|target| convert(target, implicit))
         .collect::<Result<BTreeSet<_>, _>>()
         .map(BTreeSet::into_iter)
         .map(Iterator::collect::<Vec<_>>)?;
@@ -681,6 +688,7 @@ fn target_cfg(
         .command(execution_root)
         .args(["--print", "cfg", "--target"])
         .arg(&target_argument)
+        // fault-site: rust-cargo-configuration.target-cfg
         .launch_output()
         .map_err(|error| io_error(&compiler.rustc.resolve(execution_root), error))?;
     if !output.status.success() {
@@ -986,19 +994,35 @@ fn model_rustflags(
 /// The cfg values of the one target a test command builds for: what decides
 /// which `#[cfg(..)]` items the compiler leaves out. None when the command
 /// builds for several targets or they cannot be read, so nothing is assumed.
-pub(crate) fn active_target_cfg(root: &Path, invocation: &CargoTestInvocation) -> Option<Vec<Cfg>> {
+pub(crate) fn test_compilation(
+    root: &Path,
+    invocation: &CargoTestInvocation,
+) -> Option<(Vec<Cfg>, Option<Command>)> {
     let inputs = CargoModelInputs::ambient(root);
     let resolved = resolve_targets(root, root, invocation, &inputs).ok()?;
     let [target] = resolved.targets.as_slice() else {
         return None;
     };
-    target_cfg(
+    let cfg = target_cfg(
         &resolved.root,
         &resolved.execution_root,
         &resolved.compiler,
         target,
     )
-    .ok()
+    .ok()?;
+    // A shared library needs the same compiler and search path in every
+    // crate, including the host dependencies. Wrappers can choose a
+    // compiler per crate. Encoded flags override our space-separated
+    // RUSTFLAGS, which in turn cannot carry a path containing whitespace.
+    let native = target.implicit
+        && resolved.compiler.rustc_wrapper.is_none()
+        && resolved.compiler.rustc_workspace_wrapper.is_none()
+        && std::env::var_os("CARGO_ENCODED_RUSTFLAGS").is_none()
+        && root
+            .to_str()
+            .is_some_and(|s| !s.contains(char::is_whitespace));
+    let compiler = native.then(|| resolved.compiler.command(root));
+    Some((cfg, compiler))
 }
 
 fn resolve_targets(
@@ -2106,9 +2130,9 @@ mod tests {
     #[test]
     fn the_active_cfg_is_one_targets_and_two_targets_have_none() {
         let root = fixture();
-        assert!(active_target_cfg(&root, &invocation(&["test"])).is_some());
+        assert!(test_compilation(&root, &invocation(&["test"])).is_some());
         assert!(
-            active_target_cfg(
+            test_compilation(
                 &root,
                 &invocation(&[
                     "test",

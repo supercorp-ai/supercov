@@ -275,7 +275,7 @@ fn javascript_archive_entries(
         .map(|(_, path, _)| (*path).to_owned())
         .collect::<Vec<_>>();
     let mut results = parse_records_in_order(&records, |(bytes, path, line)| {
-        serde_json::from_slice::<RawTestResult>(bytes).map_err(|error| match line {
+        crate::coverage_report::javascript_view_result(bytes).map_err(|error| match line {
             None => format!("invalid {path}: {error}"),
             Some(line) => format!("invalid {path} record at line {line}: {error}"),
         })
@@ -509,6 +509,45 @@ const PLAYWRIGHT_CACHE_VARIABLE: &str = "PWTEST_CACHE_DIR";
 /// Beside the copies whose files it holds, and removed with them.
 pub fn playwright_transform_cache(root: &Path) -> PathBuf {
     crate::workspace::workspace_container(root).join("caches/playwright-transform")
+}
+
+// Node checks each entry against the module source and uses separate
+// directories for different runtimes. Charge at least one block per entry
+// so even empty files and old version directories consume the budget.
+// Inspect links themselves, never the trees they point to.
+fn node_cache_fits(path: &Path) -> bool {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let mut budget = 128 * 1024 * 1024_u64;
+    let mut directory = path.to_owned();
+    let mut pending = Vec::new();
+    loop {
+        // fault-site: javascript-run.node-cache-fits.read-dir
+        let Ok(entries) = crate::fault_fs::read_dir(directory) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok((entry, metadata)) =
+                entry.and_then(|e| e.metadata().map(|metadata| (e, metadata)))
+            else {
+                return false;
+            };
+            let Some(left) = budget.checked_sub(metadata.len().max(4096)) else {
+                return false;
+            };
+            budget = left;
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else if !metadata.is_file() {
+                return false;
+            }
+        }
+        match pending.pop() {
+            Some(next) => directory = next,
+            None => return true,
+        }
+    }
 }
 
 fn node_options(preload: &Path) -> String {
@@ -931,6 +970,20 @@ fn run_javascript(
     let compile_cache = workspace
         .join(".supercov/evidence")
         .join(format!("compile-cache-{run_id}"));
+    // Only the first copy's lock owns the retained cache. Take it into
+    // this run, leaving Vitest scripts and authored lengths run-local.
+    // Concurrent copies and mutation passes use their own scratch space.
+    let node_cache = compile_cache.join("node");
+    let retained = (cleanup.lock().copy() == 1 && request.strong.is_none())
+        .then(|| crate::workspace::workspace_container(&root).join("node-compile"));
+    if let Some(saved) = &retained {
+        if node_cache_fits(saved) {
+            let _ = std::fs::create_dir_all(&compile_cache);
+            let _ = std::fs::rename(saved, &node_cache);
+        } else {
+            let _ = crate::lifecycle::remove_scratch_tree_deferred(&root, saved);
+        }
+    }
     let mut overrides: BTreeMap<String, String> = BTreeMap::from([
         ("NODE_OPTIONS".into(), node_options(&frontend.preload_path)),
         (
@@ -1292,6 +1345,13 @@ fn run_javascript(
         }
         None => crate::docker_proxy::Journal::default(),
     };
+    // First stop containers and restore access to what they wrote in
+    // the copy. A cache moved out before then can remain owned by root.
+    if let Some(saved) = retained
+        && node_cache_fits(&node_cache)
+    {
+        let _ = std::fs::rename(node_cache, saved);
+    }
     let test_command_ms = execution
         .phases
         .iter()
@@ -1773,14 +1833,6 @@ fn run_javascript(
     // exclusions beside it: publication decompressed the archive it had just
     // been given to find the two.
     let manifest = recorded_inputs.manifest();
-    let entries = crate::source_capture::append_manifest(entries, &manifest);
-    let entries = crate::evidence_archive::canonicalize_entries(entries)
-        .map_err(|error| error.to_string())?;
-    let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
-    // The evidence is analysed as publication would analyse the archive --
-    // the same entries in its order, with the run's integrity record -- while
-    // the archive is compressed: publication read a gigabyte of it back and
-    // parsed it again only once it had been written.
     let analysis_request = crate::coverage_report::ArchiveReportRequest {
         archive_path: archive_path.clone(),
         run_id: run_id.clone(),
@@ -1789,20 +1841,8 @@ fn run_javascript(
         test_exit_code: crate::coverage_report::ExitCodeInput::Present(Some(execution.exit_code)),
         test_filter: None,
     };
-    let (raw, analysed) = std::thread::scope(|scope| {
-        let analysis = scope.spawn(|| {
-            crate::coverage_report::analyze_coverage_entries(
-                &analysis_request,
-                &entries,
-                Some(parsed),
-            )
-            .ok()
-        });
-        let raw = crate::evidence_archive::write_canonical_archive(&entries, &archive_path);
-        (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
-    });
-    std::thread::spawn(move || drop(entries));
-    let raw = raw.map_err(|error| error.to_string())?;
+    let (raw, archived) =
+        crate::lifecycle::archive_and_analyze(entries, manifest, parsed, &analysis_request)?;
     // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-3
     remove_stored_tree_deferred(&root, &workspace.join(".supercov/evidence"))
         .map_err(|error| error.to_string())?;
@@ -1896,18 +1936,9 @@ fn run_javascript(
         companions: (!companions.is_empty()).then_some(companions),
         ..metadata
     };
-    let run_directory = crate::lifecycle::publish_archived_run(
-        &root,
-        &metadata,
-        &archive_path,
-        crate::lifecycle::Archived {
-            report: analysed,
-            inputs: Some(manifest),
-            statement_exclusions,
-            parts: None,
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let run_directory = archived
+        .publish(&root, &metadata, &archive_path)
+        .map_err(|error| error.to_string())?;
     crate::run_store::write_outside_loads(&run_directory, &outside);
     let terminal_status = if execution.exit_code == 0 {
         RunStateStatus::Complete

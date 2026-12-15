@@ -89,8 +89,9 @@ jobs:
         run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
         timeout-minutes: 15
+      # This step also builds the test binaries. On a cold macOS runner
+      # that alone took nine minutes. Share the job's remaining time.
       - run: node scripts/quick-check.mjs --base "origin/${BASE}" --run
-        timeout-minutes: 20
         env:
           BASE: ${{ github.base_ref || inputs.base }}
           QUICK_CHECK_SUMMARY: ${{ runner.os == 'Linux' && '1' || '' }}

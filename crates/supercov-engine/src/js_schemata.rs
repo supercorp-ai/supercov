@@ -3747,7 +3747,26 @@ function classify(error) {
 }
 async function run(item, code) {
   const context = vm.createContext({});
-  vm.runInContext("globalThis.__logs = []", context);
+  // Three Counter/range mutants yield forever. Spreading them into an
+  // array can exhaust V8 before the VM deadline. Past a million yields
+  // keep running the same generator under that deadline without growing
+  // the array. A finite iterator must never have a truncated comparison.
+  vm.runInContext(`
+    globalThis.__logs = [];
+    {
+      const proto = Object.getPrototypeOf(Object.getPrototypeOf(function* () {}()));
+      const next = proto.next;
+      let yields = 0;
+      proto.next = function (...args) {
+        const step = next.apply(this, args);
+        if (!step.done && ++yields > 1e6) {
+          while (!next.call(this).done) {}
+          globalThis.__truncated = true;
+        }
+        return step;
+      };
+    }
+  `, context);
   context.console = { log: (...args) => context.__logs.push(args.map(String).join(" ")), error: (...args) => context.__logs.push("error " + args.map(String).join(" ")) };
   const synthetic = (values) => new vm.SyntheticModule(Object.keys(values), function () {
     for (const [key, value] of Object.entries(values)) this.setExport(key, value);
@@ -3769,6 +3788,8 @@ async function run(item, code) {
     await driver.evaluate({ timeout: 1500 });
   } catch (error) {
     return classify(error);
+  } finally {
+    if (context.__truncated) throw new Error("finite generator exceeded the parity fixture's yield budget");
   }
   return context.__outcome;
 }

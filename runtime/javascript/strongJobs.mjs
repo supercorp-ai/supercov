@@ -388,13 +388,14 @@ export function packageIsCommonJs(root) {
 // Resident runners (strongJestHost.mjs, strongMochaHost.mjs), each running one
 // job at a time. A host whose job passes its limit is stopped, and the next
 // job starts another.
-function residentHosts({ script, args, root, environment, log, asCommand = false }) {
+function residentHosts({ script, args, root, environment, log, asCommand = false, execArgv }) {
     const idle = [];
     const all = new Set();
     const host = () => new Promise((resolveHost, rejectHost) => {
         const child = fork(fileURLToPath(new URL(`./${script}`, import.meta.url)), [], {
             cwd: root,
             env: environment,
+            execArgv,
             stdio: ["ignore", "pipe", "pipe", "ipc"],
             detached: process.platform !== "win32",
         });
@@ -411,7 +412,10 @@ function residentHosts({ script, args, root, environment, log, asCommand = false
         child.stderr.on("data", keep);
         track(child);
         all.add(child);
-        child.once("exit", () => all.delete(child));
+        child.once("exit", () => {
+            all.delete(child);
+            rejectHost(new Error("the resident runner ended before it was ready"));
+        });
         child.on("message", function started(message) {
             if (message?.type === "started")
                 child.send({ type: "init", args: args ?? [] });
@@ -462,7 +466,7 @@ function residentHosts({ script, args, root, environment, log, asCommand = false
                             stop(child);
                         else
                             idle.push(child);
-                        settle({ timedOut: false, error: message.error, fallback: message.fallback, tainted: message.tainted });
+                        settle({ timedOut: message.runnerTimedOut === true, error: message.error, fallback: message.fallback, tainted: message.tainted });
                     }
                 };
                 const exited = () => settle({ timedOut: false, error: "the resident runner ended" });
@@ -648,12 +652,26 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     // (strongAvaHost.mjs).
     const avaArgs = residentAllowed ? avaArguments(withoutNpx(command, root)) : undefined;
     const avaHosts = residentHosts({ script: "strongAvaHost.mjs", args: avaArgs, root, environment: { ...environment, SUPERCOV_STRONG_PLAN: "" }, log: join(work, "ava-hosts.log"), asCommand: true });
+    // A native TypeScript flag applies both to the coordinator and to
+    // every isolated test child. Keep the original order of those flags.
+    // Loaders, test options, wrappers and rebuilds still need the command.
+    const nodeArgs = nodeTestFile && nodeTestWords(command, nodeTestFile, root);
+    const flags = nodeArgs?.slice(1, -1).filter(word => word !== "--test");
+    const nodeResident = residentAllowed && !environment.SUPERCOV_WASM_STRONG && nodeArgs?.[0] === "node" &&
+        flags.length === nodeArgs.length - 3 && flags.every(word =>
+            word === "--experimental-transform-types" || word === "--experimental-strip-types" ||
+            word === "--no-warnings" || word === "--enable-source-maps") &&
+        !process.execArgv.length && !environment.NODE_TEST_CONTEXT && !environment.NODE_V8_COVERAGE &&
+        (!environment.NODE_OPTIONS || environment.NODE_OPTIONS.startsWith("--enable-source-maps --import=" + new URL("./register.mjs", import.meta.url).href + " --require="));
+    const nodeHosts = residentHosts({ script: "strongNodeHost.mjs", root, environment, execArgv: flags, log: join(work, "node-test-hosts.log"), asCommand: true });
     const commonJs = packageIsCommonJs(root);
     const broken = new Set();
     const residentFor = (file) => {
         const runner = runnerOf.get(file);
         if (broken.has(runner))
             return undefined;
+        if (runner === "node:test" && nodeResident && !commandOnly.has(file))
+            return nodeHosts;
         if (runner === "jest" && jestArgs)
             return jestHosts;
         if (runner === "mocha" && mochaArgs && (/\.cjs$/.test(file) || (commonJs && /\.js$/.test(file))))
@@ -999,7 +1017,9 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                 // A resident runner's limit is tighter than a command's, which
                 // starts the runner and the browser within it: the job runs
                 // again as a command, with a command's limit.
-                const asCommand = Boolean(result.resident);
+                // Only AVA's API reports its own inactivity timeout. Keep that
+                // signal on the retry rather than losing it in a command exit.
+                const asCommand = result.resident && runnerOf.get(group.file) !== "ava";
                 const controlLimit = baselineLimit(group.file, chosen);
                 const limitAfter = (control) => 3 * Math.max(baseline.durationMs, control.durationMs) + aloneGraceMs;
                 const control = { mutant: null, file: group.file, tests: chosen, bail: false, limitMs: controlLimit, priority: -1, command: asCommand };
@@ -1191,6 +1211,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     esmHosts.close();
     vitestHosts.close();
     avaHosts.close();
+    nodeHosts.close();
     write({ summary: true, driver: "jobs", workers, ...profile, durationMs: Date.now() - started });
     return 0;
 }

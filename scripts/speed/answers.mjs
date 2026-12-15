@@ -12,7 +12,12 @@
 // are replaced by stable names, and lists are sorted after that. A change meant
 // not to change what Supercov measures leaves two runs' files equal byte for
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
-import { spawnSync } from 'node:child_process';
+import { allMutants } from './mutant-pages.mjs';
+import { eventsOfColumns } from '../../runtime/javascript/snapshots.mjs';
+import assert from 'node:assert/strict';
+import { constants as bufferConstants } from 'node:buffer';
+import { createHash } from 'node:crypto';
+import { execFile, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { join } from 'node:path';
@@ -24,10 +29,122 @@ const runDir = join(project, '.supercov/runs', run);
 
 function query(args) {
   const result = spawnSync(binary, ['runs', run, ...args, '--json'], { cwd: project, encoding: 'utf8', maxBuffer: 1 << 30 });
+  return answer(args, result);
+}
+
+function answer(args, result) {
   try {
     return JSON.parse(result.stdout);
   } catch {
     return { failed: args.join(' '), status: result.status, stderr: result.stderr.slice(0, 500) };
+  }
+}
+
+// Once the run and its mutant summary are stored, the individual
+// decision and test lookups are independent. Compare all of them, in
+// the same order, with up to four CLI processes reading the index.
+async function queryEach(view, keys) {
+  const values = {};
+  const work = keys.sort().values();
+  async function read() {
+    for (const key of work) {
+      const args = [view, key, '--limit', '0'];
+      values[key] = await new Promise((resolve, reject) => {
+        execFile(binary, ['runs', run, ...args, '--json'],
+          { cwd: project, encoding: 'utf8', maxBuffer: 1 << 30 }, (error, stdout, stderr) => {
+            if (error && typeof error.code !== 'number') return reject(error);
+            resolve(answer(args, { stdout, stderr, status: error?.code ?? 0 }));
+          });
+      });
+    }
+  }
+  await Promise.all(Array.from({ length: 4 }, read));
+  return values;
+}
+
+// Some node:test attempts exceed V8's maximum string length. Compare
+// every observation in order without ever turning the whole file into
+// a string. Each event starts with its type, including the scope header.
+function* batches(bytes, inline) {
+  let start = 0;
+  while (start < bytes.length) {
+    const boundary = bytes.indexOf(inline ? '},{"type":' : '\n', start + 1024 * 1024);
+    const end = boundary < 0 ? bytes.length : boundary + 1;
+    const text = bytes.subarray(start, end).toString();
+    yield inline ? JSON.parse('[' + text + ']') : text.trimEnd().split('\n').map(line => JSON.parse(line));
+    start = end + Number(inline);
+  }
+}
+
+// A compact result can also exceed V8's limit. The writer emits each
+// block separately, starting with its probes. Decode one at a time,
+// independently of the Rust reader.
+const compactField = ',"server":{"scope":';
+function* blockBatches(bytes) {
+  const marker = ',"blocks":[';
+  const at = bytes.indexOf(marker);
+  assert.ok(at > 0);
+  yield [{ type: 'inline-values', scope: JSON.parse(bytes.subarray(0, at)) }];
+  let start = at + marker.length;
+  while (start < bytes.length) {
+    const next = bytes.indexOf('},{"probes":[', start);
+    const end = next < 0 ? bytes.length : next + 1;
+    const { probes, phases, rows } = JSON.parse(bytes.subarray(start, end));
+    yield rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => {
+      assert.ok(probe in probes && phase in phases && Number.isSafeInteger(timestampMs));
+      return { ...probes[probe], timestampMs, ...(phases[phase] === null ? {} : { phaseId: phases[phase] }), scope: 'previous' };
+    }));
+    start = end + 1;
+  }
+}
+
+function largeAttempt(parts, inline) {
+  const hash = createHash('sha256');
+  let header;
+  let count = 0;
+  for (const events of parts) {
+    for (const event of events) {
+      if (!header) {
+        assert.equal(event.type, inline ? 'inline-values' : 'values');
+        header = { ...event, type: 'values' };
+        continue;
+      }
+      assert.equal(event.scope, inline ? 'previous' : undefined);
+      const { scope, timestampMs, ...record } = event;
+      hash.update(JSON.stringify(record).replaceAll(header.scope.attemptId, 'ATTEMPT') + '\n');
+      count++;
+    }
+  }
+  return { header, count, digest: hash.digest('hex') };
+}
+
+function largeEntry(entries, path, bytes) {
+  if (path.startsWith('server/attempts/')) {
+    entries.push({ path, text: JSON.stringify(largeAttempt(batches(bytes, false), false)) });
+    return;
+  }
+  assert.ok(path.endsWith('.mcdc.jsonl'));
+  let start = 0;
+  while (start < bytes.length) {
+    const end = bytes.indexOf(10, start);
+    assert.ok(end > start);
+    const line = bytes.subarray(start, end);
+    const compact = line.includes(compactField);
+    if (!compact && line.length <= bufferConstants.MAX_STRING_LENGTH) {
+      entries.push({ path, text: line.toString() });
+    } else {
+      const field = compact ? compactField : ',"server":[';
+      const at = line.indexOf(field);
+      const tail = compact ? ']}}' : ']}';
+      assert.ok(at > 0 && line.subarray(-tail.length).toString() === tail);
+      const result = JSON.parse(line.subarray(0, at).toString() + ',"server":[]}');
+      const data = line.subarray(at + field.length, -tail.length);
+      const attempt = largeAttempt(compact ? blockBatches(data) : batches(data, true), true);
+      assert.deepEqual(result.scope, attempt.header.scope);
+      entries.push({ path, text: JSON.stringify(result) });
+      entries.push({ path: `server/attempts/${result.scope.attemptId}.jsonl`, text: JSON.stringify(attempt) });
+    }
+    start = end + 1;
   }
 }
 
@@ -42,15 +159,17 @@ function archive() {
     at += 4;
     const header = JSON.parse(data.subarray(at, at + length).toString());
     at += length;
-    entries.push({ path: header.path, text: data.subarray(at, at + header.bytes).toString() });
+    const bytes = data.subarray(at, at + header.bytes);
+    if (bytes.length > bufferConstants.MAX_STRING_LENGTH ||
+        (header.path.endsWith('.mcdc.jsonl') && bytes.includes(compactField))) largeEntry(entries, header.path, bytes);
+    else entries.push({ path: header.path, text: bytes.toString() });
     at += header.bytes;
   }
   return entries;
 }
 
 const entries = archive();
-// Stable names for the random ids: an attempt by its test and retry, a worker
-// by its order, the run as RUN.
+// Stable names for the random ids: an attempt by its test and retry, the run as RUN.
 const names = new Map();
 names.set(run, 'RUN');
 for (const { text } of entries)
@@ -63,22 +182,32 @@ for (const { text } of entries)
 for (const { path, text } of entries)
   for (const match of `${path}\n${text}`.matchAll(/\b([0-9a-f]{24})-(\d+)-([0-9a-z]{11})\b/g))
     if (!names.has(match[0])) names.set(match[0], `ATTEMPT(${match[1]}#${match[2]})`);
-for (const { text } of entries)
-  for (const match of text.matchAll(/"workerId":"([^"]+)"/g))
-    if (!names.has(match[1])) names.set(match[1], `WORKER${names.size}`);
 const workspace = /\/\.supercov\/workspaces\/[^"\s]*/g;
 
+// Shared test and phase identifiers recur in millions of observations.
+// Normalize each spelling once after the name table is complete.
+const spellings = new Map();
 function scrub(value, key) {
   if (typeof value === 'string') {
+    // Pool assignment can vary between identical runs. Keep each event's
+    // test, attempt, phase and retry, independent of which worker wrote it.
+    if (key === 'workerId') return 'WORKER';
+    if (spellings.has(value)) return spellings.get(value);
     let text = value.replace(workspace, 'WORKSPACE').split(project).join('PROJECT');
     for (const [from, to] of names) if (text.includes(from)) text = text.split(from).join(to);
     text = text.replace(/run_[0-9a-f]{16}/g, 'RUN').replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, 'TIME');
     text = text.replace(/pid-\d+-[0-9a-z]+/g, 'PID');
+    spellings.set(value, text);
     return text;
   }
   if (Array.isArray(value)) {
     const items = value.map((item) => scrub(item, key));
     return items.map((item) => [JSON.stringify(item), item]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, item]) => item);
+  }
+  if (value?.eventRuns) {
+    const { events, ...rest } = eventsOfColumns(value);
+    return scrub({ ...rest, events: events.map(({ id, type, phaseId, environment, vector }) =>
+      ({ id, type, phase: phaseId ?? null, environment, vector })) }, key);
   }
   if (value && typeof value === 'object' && value.eventColumns && Array.isArray(value.eventColumns.id)) {
     // Columns as one row per event, so sorting keeps each event whole: a
@@ -98,6 +227,7 @@ function scrub(value, key) {
     const object = {};
     for (const name of Object.keys(value).sort()) {
       if (/^(timestampMs|startedAtMs|endedAtMs|durationMs|at|t|pid|ppid|generatedAt|createdAt|duration|elapsedMs|timings|span|sha256|bytes|size|mtime.*|.*Ms)$/.test(name)) continue;
+      if (name === 'child' && value.event === 'child-exit' && typeof value.child === 'number') continue;
       object[scrub(name)] = scrub(value[name], name);
     }
     return object;
@@ -108,7 +238,7 @@ function scrub(value, key) {
 const answers = {};
 // The mutants first: asking for them stores their summary, which the run's
 // summary then shows.
-answers.mutants = query(['mutants', '--limit', '0']);
+answers.mutants = allMutants(query);
 const summary = query([]);
 answers.summary = summary;
 for (const view of ['files', 'gaps', 'kinds', 'runners', 'scope']) answers[view] = query([view, '--limit', '0']);
@@ -139,7 +269,7 @@ if (!quick) files.forEach((file, index) => {
       answers.line[`${answer.location.file}:${answer.location.line}`] = answer;
   }
 });
-if (!quick) for (const location of [...decisionLines].sort()) answers.decision[location] = query(['decision', location, '--limit', '0']);
+if (!quick) answers.decision = await queryEach('decision', [...decisionLines]);
 // Every test the run holds, by id.
 const tests = new Set();
 for (const answer of Object.values(answers.line))
@@ -150,7 +280,7 @@ answers.test = {};
 // A large suite's tests are each in the evidence and in its lines' answers:
 // asked one by one only where there are a few hundred.
 if (!quick || tests.size <= 300)
-  for (const test of [...tests].sort()) answers.test[test] = query(['test', test, '--limit', '0']);
+  answers.test = await queryEach('test', [...tests]);
 
 // The evidence, entry by entry: a JSON Lines entry as its set of records.
 answers.evidence = {};
@@ -161,9 +291,46 @@ for (const { path, text } of entries) {
     .replace(/^execution\.host\..*\.jsonl$/, 'execution.host.jsonl')
     .replace(/^server\/background\/process-.*\.jsonl$/, 'server/background/process.jsonl')
     .replace(/^playwright-(worker|status)-.*\.mcdc\.jsonl$/, 'playwright-$1.mcdc.jsonl')
+    .replace(/^vitest-(worker|status)-.*\.mcdc\.jsonl$/, 'vitest-$1.mcdc.jsonl')
+    .replace(/^node-test-process-.*\.jsonl$/, 'node-test-process.jsonl')
     .replace(/^node_test-.*\.mcdc\.jsonl$/, 'node_test.mcdc.jsonl');
   if (/\.jsonl$/.test(path)) (answers.evidence[name] ??= []).push(...text.split('\n').filter(Boolean).map((line) => JSON.parse(line)));
   else (answers.evidence[name] ??= []).push(/\.json$/.test(path) ? JSON.parse(text) : text);
+}
+// Compare each event with its complete scope, in the order received.
+for (const entries of Object.values(answers.evidence)) {
+  for (const entry of entries) {
+    if (entry?.server?.[0]?.type === 'inline-values' && entry.server.length > 16384) {
+      const attempt = largeAttempt([entry.server], true);
+      assert.deepEqual(entry.scope, attempt.header.scope);
+      const path = scrub(`server/attempts/${entry.scope.attemptId}.jsonl`);
+      answers.evidence[path] = [attempt, ...(answers.evidence[path] ?? [])];
+      entry.server = [];
+      continue;
+    }
+    if (!Array.isArray(entry?.server)) continue;
+    // A local attempt transports its events once. Expand the two views
+    // older writers kept so the comparison checks every record of both,
+    // including the scope boundary and any later journal appends.
+    if (entry.server[0]?.type === 'inline-values') {
+      const [header, ...events] = entry.server;
+      header.type = 'values';
+      const path = scrub(`server/attempts/${header.scope.attemptId}.jsonl`);
+      const batch = events.map(({ scope, ...event }) => {
+        if (scope !== 'previous') throw new Error('unexpected scope in a local attempt');
+        return event;
+      });
+      answers.evidence[path] = [header, ...batch, ...(answers.evidence[path] ?? [])];
+    }
+    let previous;
+    for (const record of entry.server) {
+      if (record.scope === 'previous') {
+        if (!previous) throw new Error('missing previous scope');
+        record.scope = previous;
+      }
+      previous = record.scope;
+    }
+  }
 }
 writeFileSync(out, `${JSON.stringify(scrub(answers), null, 1)}\n`);
 console.log(`${out}: ${files.length} files, ${Object.keys(answers.line).length} lines, ${Object.keys(answers.decision).length} decisions, ${tests.size} tests, ${entries.length} evidence entries`);

@@ -155,14 +155,33 @@ export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOv
         ...(phases.length > 0 ? { phases } : {}),
         runtime: [],
         browser: [],
-        server: serverEvidenceSource
-            ? readScopedServerEvidence(scope, serverEvidenceSource)
-            : readScopedServerEvidence(scope),
+        server: Array.isArray(serverEvidenceSource) || serverEvidenceSource?.probes
+            ? serverEvidenceSource
+            : readScopedServerEvidence(scope, serverEvidenceSource),
     };
+    // Each attempt journal carries its own scope at every change of
+    // writer. Keep those boundaries when copying the events into the test.
+    // Only successive uses of the same object can refer back to it.
+    if (identity.runner === "node:test" && Array.isArray(payload.server)) {
+        let previous;
+        for (const record of payload.server) {
+            if (previous && record.scope === previous)
+                record.scope = "previous";
+            else
+                previous = record.scope;
+        }
+    }
     if (snapshot) {
         atomicWriteFileSync(resolve(process.cwd(), evidenceDirectory, `attempt-${scope.attemptId}`, "mcdc.json"), JSON.stringify(payload));
     } else {
-        appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), identity.runner.replace(/[^A-Za-z0-9_-]/g, "_"), payload);
+        // A node:test worker owns a test file. Journals are read in path
+        // order, and the first vectors read decide which witnesses a query
+        // shows. Order files independently of the workers' names, keeping
+        // the writer token and the observations in each file intact.
+        const prefix = identity.runner === "node:test" && testFile
+            ? "node_test-" + createHash("sha256").update(testFile).digest("hex").slice(0, 24)
+            : identity.runner.replace(/[^A-Za-z0-9_-]/g, "_");
+        appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), prefix, payload);
     }
 }
 

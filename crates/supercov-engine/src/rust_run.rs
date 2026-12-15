@@ -11,18 +11,16 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    evidence_archive::write_archive,
     integrity::{ExplicitIntegrityInputs, FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
-        ProjectLock, finalize_published_run, publish_run, recover_abandoned_runs,
-        remove_stored_tree_deferred,
+        ProjectLock, finalize_published_run, recover_abandoned_runs, remove_stored_tree_deferred,
     },
     run_store::{InstrumentedBuildCache, RawEvidenceMetadata, RunMetadata, RunTimings},
     rust_build_cache::{
         read_rust_build_cache, rust_build_cache_key, rust_target_directory, write_rust_build_cache,
     },
-    rust_project::{PreparedRustProject, prepare_rust_project_for},
-    rust_test_runner::run_prepared_rust_tests,
+    rust_project::{PreparedRustProject, prepare_with_compiler},
+    rust_test_runner::run_project_tests,
     workspace::{cached_workspace_path, prepare_cached_workspace, recover_cached_workspace},
 };
 
@@ -423,7 +421,12 @@ fn run_direct_rust_timed(
         }
         let target_directory = rust_target_directory(&root);
         let cache_started = Instant::now();
-        let cached = read_rust_build_cache(&workspace, &target_directory, &build_cache_key);
+        let cached = read_rust_build_cache(
+            &workspace,
+            &target_directory,
+            &build_cache_key,
+            build_only.is_none().then_some(command),
+        );
         let cache_read_ms = elapsed_ms(cache_started);
         let mut copy_ms = 0.0;
         let reused_build = cached.is_some();
@@ -460,16 +463,29 @@ fn run_direct_rust_timed(
             .map_err(|error| error.to_string())?;
             // The target the command builds for decides which `#[cfg]` items
             // exist; when it cannot be read, every item is measured.
-            let cfg = crate::rust_test_runner::cargo_invocation(&workspace, command)
+            let (cfg, compiler) = crate::rust_test_runner::cargo_invocation(&workspace, command)
                 .ok()
                 .and_then(|invocation| {
-                    crate::rust_cargo_configuration::active_target_cfg(&workspace, &invocation)
+                    crate::rust_cargo_configuration::test_compilation(&workspace, &invocation)
                 })
-                .map(|values| crate::rust_instrumenter::TargetCfg::new(&values));
-            prepare_rust_project_for(&workspace, roots.as_ref(), cfg.as_ref())
-                .map_err(|error| error.to_string())?
+                .map(|(values, compiler)| {
+                    (
+                        Some(crate::rust_instrumenter::TargetCfg::new(&values)),
+                        compiler,
+                    )
+                })
+                .unwrap_or_default();
+            prepare_with_compiler(
+                &workspace,
+                roots.as_ref(),
+                cfg.as_ref(),
+                compiler,
+                Some(&root),
+            )
+            .map_err(|error| error.to_string())?
         };
         project.target_directory = target_directory;
+        // fault-site: rust-run.target
         fs::create_dir_all(&project.target_directory).map_err(|error| error.to_string())?;
         let workspace_preparation_ms = elapsed_ms(workspace_started);
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
@@ -477,11 +493,12 @@ fn run_direct_rust_timed(
             let preparation = &project.preparation;
             let _ = writeln!(
                 diagnostics,
-                "[supercov] workspace timings cache-check={cache_read_ms:.1}ms copy={copy_ms:.1}ms metadata={:.1}ms discovery={:.1}ms instrument={:.1}ms runtime={:.1}ms",
+                "[supercov] workspace timings cache-check={cache_read_ms:.1}ms copy={copy_ms:.1}ms metadata={:.1}ms discovery={:.1}ms instrument={:.1}ms runtime={:.1}ms reused-files={}",
                 preparation.metadata_ms,
                 preparation.discovery_ms,
                 preparation.instrument_ms,
                 preparation.runtime_ms,
+                preparation.reused_files,
             );
         }
 
@@ -563,19 +580,18 @@ fn run_direct_rust_timed(
             supervision.timeout,
             supervision.termination_grace,
         );
-        let run = run_prepared_rust_tests(
+        let run = run_project_tests(
             &project,
             command,
-            &request.run_id,
-            &request.started_at,
+            request,
             rust_workers.as_ref(),
             &runner_environment,
             diagnostics,
         );
         // Past the deadline the tests that ran are the run, and it ends as
         // a supervised command that timed out does.
-        let run = match (run, deadline.passed()) {
-            (Ok(mut run), Some(milliseconds))
+        let (run, build_manifest) = match (run, deadline.passed()) {
+            (Ok((mut run, manifest)), Some(milliseconds))
                 if run.request.raw_results.iter().any(|raw| raw.role == "test") =>
             {
                 let _ = writeln!(
@@ -583,9 +599,9 @@ fn run_direct_rust_timed(
                     "[supercov] command timed out after {milliseconds} ms: the tests still running were stopped, and no other was started"
                 );
                 run.exit_code = supercov_contracts::COMMAND_TIMEOUT_EXIT_CODE;
-                run
+                (run, manifest)
             }
-            (Ok(run), None) => run,
+            (Ok(result), None) => result,
             // No test reported before the deadline: there is nothing to
             // publish, as for a supervised command.
             (_, Some(milliseconds)) => {
@@ -615,18 +631,23 @@ fn run_direct_rust_timed(
         {
             let _ = writeln!(diagnostics, "{line}");
         }
-        write_rust_build_cache(
-            &root,
-            &workspace,
-            &build_cache_key,
-            &request.started_at,
-            &project.source_files,
-            // The manifest the run reported: pruned to what the build
-            // compiled, so a reused build reuses the same denominator.
-            &run.request.manifest,
-            &project.probes,
-            &run.artifact_files,
-        )?;
+        // A harness filter can select another build of the same crate
+        // next time. Cache which files Cargo compiled, but let each run
+        // settle its own cfg gates from the processes that actually ran.
+        // On a cache hit the next read will verify the same inputs and
+        // binaries again, so leave their original fingerprints intact.
+        if !reused_build {
+            write_rust_build_cache(
+                &root,
+                &workspace,
+                &build_cache_key,
+                &request.started_at,
+                &project.source_files,
+                &build_manifest,
+                &project.probes,
+                &run.artifact_files,
+            )?;
+        }
 
         let publication_started = Instant::now();
         let archive_path = root
@@ -650,11 +671,30 @@ fn run_direct_rust_timed(
                 contents: serde_json::to_vec(&listed).expect("plain data serializes"),
             });
         }
-        let raw = write_archive(
-            crate::source_capture::append(entries, &source_inputs),
-            &archive_path,
-        )
-        .map_err(|error| error.to_string())?;
+        // A retry is still the same test. Count before moving the
+        // records into the analysis that runs beside compression.
+        let tests = run
+            .request
+            .raw_results
+            .iter()
+            .map(|result| result.test.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+        let analysis_request = crate::coverage_report::ArchiveReportRequest {
+            archive_path: archive_path.clone(),
+            run_id: request.run_id.clone(),
+            generated_at: request.started_at.clone(),
+            integrity: Some(serde_json::to_value(&integrity).expect("plain data serializes")),
+            test_exit_code: crate::coverage_report::ExitCodeInput::Present(Some(run.exit_code)),
+            test_filter: None,
+        };
+        let (raw, archived) = crate::lifecycle::archive_and_analyze(
+            entries,
+            source_inputs.manifest(),
+            crate::rust_test_runner::archived_results(run.request.raw_results),
+            &analysis_request,
+        )?;
+        // fault-site: rust-run.discard-evidence
         remove_stored_tree_deferred(
             &root,
             &workspace
@@ -703,21 +743,16 @@ fn run_direct_rust_timed(
             measured_as: None,
             metrics: None,
         };
-        let run_directory =
-            publish_run(&root, &metadata, &archive_path).map_err(|error| error.to_string())?;
+        let run_directory = archived
+            .publish(&root, &metadata, &archive_path)
+            .map_err(|error| error.to_string())?;
+        // fault-site: rust-run.finalize
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(RustRunOutcome::Run(Box::new(DirectRustRunResult {
             run_id: request.run_id.clone(),
             run_directory,
             exit_code: run.exit_code,
-            // Tests, not attempts: a retried test is still one test.
-            tests: run
-                .request
-                .raw_results
-                .iter()
-                .map(|result| result.test.as_str())
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
+            tests,
             artifacts: run.artifacts,
             recovered_runs,
             metadata,

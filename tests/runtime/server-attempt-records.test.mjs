@@ -97,12 +97,14 @@ test("an attempt's file removed while the server holds it is written again, not 
   }
 });
 
-test("a server keeps a few attempts' files open, opens each once, and opens one again after a failed write", () => {
+test("a server bounds open attempt files and retains every write across 40 attempts", () => {
   const root = mkdtempSync(resolve(tmpdir(), "supercov-attempt-descriptors-"));
   try {
     const out = child(
       root,
-      `const opened = [];
+      `const opened = [], appended = [];
+       const appendFileSync = fs.appendFileSync;
+       fs.appendFileSync = function (...args) { if (String(args[0]).includes("/attempts/")) appended.push(String(args[0]).split("/").pop()); return appendFileSync.apply(this, args); };
        const openSync = fs.openSync, writeSync = fs.writeSync, closeSync = fs.closeSync;
        let closes = 0, failNext = false;
        fs.openSync = function (...args) { const fd = openSync.apply(this, args); if (String(args[0]).includes("/attempts/")) opened.push(String(args[0]).split("/").pop()); return fd; };
@@ -115,17 +117,23 @@ test("a server keeps a few attempts' files open, opens each once, and opens one 
        // The second request of a39 finds its descriptor open, and writes through it.
        await serve("a39", 2, () => file.hit(2));
        // A write that fails: its descriptor is closed, and the file opened again.
-       failNext = true;
+       failNext = process.platform !== "win32";
        await serve("a39", 3, () => file.hit(3));
        await turn();
-       process.stdout.write(JSON.stringify({ opened, closes }));`,
+       process.stdout.write(JSON.stringify({ opened, appended, closes }));`,
     );
-    const { opened, closes } = JSON.parse(out);
-    const count = (name) => opened.filter((file) => file === name).length;
-    assert.equal(count("a39.jsonl"), 2, out);
-    assert.equal(count("a0.jsonl"), 2, out);
-    assert.equal(count("a20.jsonl"), 1, out);
-    assert.ok(closes >= 18, out);
+    const { opened, appended, closes } = JSON.parse(out);
+    if (process.platform === "win32") {
+      assert.deepEqual(opened, []);
+      assert.equal(appended.length, 52);
+      assert.equal(appended.filter((name) => name === "a39.jsonl").length, 3);
+    } else {
+      const count = (name) => opened.filter((file) => file === name).length;
+      assert.equal(count("a39.jsonl"), 2, out);
+      assert.equal(count("a0.jsonl"), 2, out);
+      assert.equal(count("a20.jsonl"), 1, out);
+      assert.ok(closes >= 18, out);
+    }
     const ids = readFileSync(attemptFile(root, "a39"), "utf8").trim().split("\n").slice(1).map((line) => JSON.parse(line).id);
     assert.deepEqual(ids, ["~p00000000000000aa.0", "~p00000000000000aa.2", "~p00000000000000aa.3"]);
     assert.equal(readdirSync(resolve(root, "run-records", "attempts")).length, 40);
