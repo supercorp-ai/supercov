@@ -3202,6 +3202,7 @@ mod tests {
             "test":"case", "runtime":[{
                 "hits":["last","first"], "decisions":[
                     {"id":"d","vectors":[vector,vector]},
+                    {"id":"unobserved","vectors":[]},
                     {"id":"e","vectors":[vector]}
                 ],
                 "events":[
