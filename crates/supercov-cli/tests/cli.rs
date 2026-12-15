@@ -8660,7 +8660,7 @@ fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
     let work = "  n++;\n".repeat(150);
     project.write(
         "src/value.js",
-        &format!("export function add(n) {{\n{work}  return n;\n}}\n"),
+        &format!("export function add(n) {{\n{work}  if (n % 2 === 0 && n < 214) {{\n    return n + 1;\n  }}\n  if (n === 277) {{\n    return -n;\n  }}\n  return n || 0;\n}}\n"),
     );
     project.write(
         "test/add.test.js",
@@ -8668,7 +8668,10 @@ fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
 import assert from 'node:assert/strict';
 import { add } from '../src/value.js';
 test('adds', () => {
-  for (let i = 0; i < 128; i++) assert.equal(add(i), i + 150);
+  for (let i = 0; i < 128; i++) {
+    const expected = i === 127 ? -277 : i + 150 + Number(i % 2 === 0 && i < 64);
+    assert.equal(add(i), expected);
+  }
 });
 "#,
     );
@@ -8701,14 +8704,44 @@ test('adds', () => {
         .flat_map(|block| block["rows"].as_array().unwrap())
         .map(|row| row[2].as_array().unwrap().len())
         .sum();
+    // Publication uses the already parsed records. Make the CLI read the
+    // archive itself, including both repeated probes and the single final
+    // hit, and check the rebuilt index against the original.
+    let index = project
+        .root
+        .join(".supercov/runs")
+        .join(id)
+        .join("query-index.v1.bin");
+    let original = std::fs::read(&index).unwrap();
+    std::fs::remove_file(&index).unwrap();
     let summary = project.supercov(&["runs", id, "--json"]).json();
     assert_eq!(summary["data"]["transport"]["scopedServerRecords"], events);
-    for place in ["src/value.js:2", "src/value.js:151"] {
+    let rebuilt = std::fs::read(&index).unwrap();
+    assert!(
+        original == rebuilt,
+        "the archived observations rebuilt a different index"
+    );
+    // The branch is taken in 32 of the first 64 phases. No later
+    // occurrence of those probes may stand in for the other 96 phases.
+    let reply = project
+        .supercov(&["runs", id, "decision", "src/value.js:152", "--json"])
+        .json();
+    let vectors = &reply["data"]["decisions"][0]["vectors"];
+    assert_eq!(vectors.as_array().map(Vec::len), Some(3), "{reply}");
+    for (place, count) in [
+        ("src/value.js:2", 128),
+        ("src/value.js:151", 128),
+        ("src/value.js:153", 32),
+        ("src/value.js:155", 96),
+        // Only the last assertion observes this hit, in the second block.
+        ("src/value.js:156", 1),
+        ("src/value.js:158", 95),
+    ] {
         let line = project
             .supercov(&["runs", id, "line", place, "--json"])
             .json();
         assert_eq!(line["data"]["totalTests"], 1, "{line}");
-        assert_eq!(line["data"]["totalPhases"], 128, "{line}");
+        assert_eq!(line["data"]["totalPhases"], count, "{line}");
     }
 }
 
