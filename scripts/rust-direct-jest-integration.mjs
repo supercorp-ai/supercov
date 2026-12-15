@@ -9,12 +9,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { babelCore, installFixture } from './install-fixture.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const binary = (process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`));
 const temporary = mkdtempSync(resolve(tmpdir(), 'supercov-rust-jest-'));
 const project = resolve(temporary, 'project');
-const windows = process.platform === 'win32';
 
 function rust(command, request) {
   const result = spawnSync(binary, [command], {
@@ -113,12 +113,7 @@ try {
       '',
     ].join('\n'),
   );
-  const install = spawnSync(windows ? 'npm.cmd' : 'npm', ['install', '--no-audit', '--no-fund', '--silent', 'jest@29', 'babel-jest@29', 'jest-environment-jsdom@29', '@babel/core@7', '@babel/plugin-transform-modules-commonjs@7', 'ts-jest@29', 'typescript@5'], {
-    cwd: project,
-    encoding: 'utf8',
-    shell: windows,
-  });
-  assert.equal(install.status, 0, `installing jest: ${install.stdout}\n${install.stderr}`);
+  installFixture(project, ['jest@29', 'babel-jest@29', 'jest-environment-jsdom@29', `@babel/core@${babelCore}`, '@babel/plugin-transform-modules-commonjs@7', 'ts-jest@29', 'typescript@5']);
 
   const run = rust('__run-js-direct', {
     root: project,

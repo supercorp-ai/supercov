@@ -26,6 +26,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from 'node:os';
 import { dirname, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { babelCore, installFixture } from './install-fixture.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`);
@@ -316,7 +317,6 @@ languages.ava = () => {
 // path, with tap's own frames listed after it: Supercov loaded libtap before
 // tap had told it which frames are tap's.
 languages.tap = () => {
-  const windows = process.platform === 'win32';
   for (const [version, files, args] of [
     ['21', {
       'package.json': '{ "name": "shop", "private": true, "type": "module" }\n',
@@ -324,14 +324,13 @@ languages.tap = () => {
       'test/crypto.test.js': 'import t from "tap";\nimport { seal } from "../src/crypto.js";\n\nt.test("refuses a short key", async (t) => {\n  const sealed = seal("ab", "x");\n  t.equal(sealed.body, "X");\n});\n\nt.test("compares", async (t) => {\n  t.equal(seal("abcd", "y").body, "Z");\n});\n',
     }, ['run', '--disable-coverage', '--reporter=base', 'test/crypto.test.js']],
     ['16', {
-      'package.json': '{ "name": "shop", "private": true }\n',
+      'package.json': `{ "name": "shop", "private": true, "overrides": { "@babel/core": "${babelCore}" } }\n`,
       'src/crypto.js': 'function seal(key, body) {\n  if (key.length < 4) {\n    throw new Error("key too short");\n  }\n  return { key, body: body.toUpperCase() };\n}\nmodule.exports = { seal };\n',
       'test/crypto.test.js': 'const t = require("tap");\nconst { seal } = require("../src/crypto.js");\n\nt.test("refuses a short key", async (t) => {\n  const sealed = seal("ab", "x");\n  t.equal(sealed.body, "X");\n});\n\nt.test("compares", async (t) => {\n  t.equal(seal("abcd", "y").body, "Z");\n});\n',
     }, ['--no-coverage', '--reporter=base', 'test/crypto.test.js']],
   ]) {
     const root = project({ ...files, '.gitignore': 'node_modules\n.supercov\n.tap\n.nyc_output\n' });
-    const install = spawnSync(windows ? 'npm.cmd' : 'npm', ['install', '--no-audit', '--no-fund', '--silent', `tap@${version}`], { cwd: root, encoding: 'utf8', shell: windows });
-    assert.equal(install.status, 0, `installing tap ${version}: ${install.stdout}\n${install.stderr}`);
+    installFixture(root, [`tap@${version}`]);
     const entry = JSON.parse(readFileSync(resolve(root, 'node_modules/tap/package.json'), 'utf8')).bin;
     compare(`tap ${version}`, root, process.execPath, [resolve(root, 'node_modules/tap', typeof entry === 'string' ? entry : entry.tap), ...args], {
       // How long the file and the run took; tap 16 writes zero-width
