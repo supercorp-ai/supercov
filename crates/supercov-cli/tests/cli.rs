@@ -8607,7 +8607,7 @@ fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
     let work = "  n++;\n".repeat(150);
     project.write(
         "src/value.js",
-        &format!("export function add(n) {{\n{work}  if (n % 2 === 0 && n < 214) {{\n    return n + 1;\n  }}\n  return n || 0;\n}}\n"),
+        &format!("export function add(n) {{\n{work}  if (n % 2 === 0 && n < 214) {{\n    return n + 1;\n  }}\n  if (n === 277) {{\n    return -n;\n  }}\n  return n || 0;\n}}\n"),
     );
     project.write(
         "test/add.test.js",
@@ -8616,7 +8616,7 @@ import assert from 'node:assert/strict';
 import { add } from '../src/value.js';
 test('adds', () => {
   for (let i = 0; i < 128; i++) {
-    const expected = i + 150 + Number(i % 2 === 0 && i < 64);
+    const expected = i === 127 ? -277 : i + 150 + Number(i % 2 === 0 && i < 64);
     assert.equal(add(i), expected);
   }
 });
@@ -8665,6 +8665,9 @@ test('adds', () => {
         ("src/value.js:151", 128),
         ("src/value.js:153", 32),
         ("src/value.js:155", 96),
+        // Only the last assertion observes this hit, in the second block.
+        ("src/value.js:156", 1),
+        ("src/value.js:158", 95),
     ] {
         let line = project
             .supercov(&["runs", id, "line", place, "--json"])
