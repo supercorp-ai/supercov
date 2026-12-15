@@ -21760,6 +21760,35 @@ fn a_run_whose_source_record_cannot_be_read_back_is_refused() {
     );
 }
 
+#[test]
+fn tests_affected_with_an_empty_manifest_lists_current_sources_as_new() {
+    let project = Project::cart("empty-affected-manifest");
+    project.measure(&[]);
+    rewrite_evidence(&project, |entries| {
+        let record = entries
+            .iter_mut()
+            .find(|entry| entry.path == "source-inputs.json")
+            .unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&record.contents).unwrap();
+        manifest["files"] = serde_json::json!({});
+        record.contents = serde_json::to_vec(&manifest).unwrap();
+    });
+    let answer = project
+        .supercov(&["runs", "latest", "tests", "affected", "--json"])
+        .json();
+    let data = &answer["data"];
+    assert_eq!(data["summary"]["tests"], 3);
+    assert_eq!(data["summary"]["changedFiles"], 0);
+    assert!(
+        data["newFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["file"] == "src/cart.js"),
+        "{data}"
+    );
+}
+
 /// `tests affected` answers from what a run recorded. A run without its
 /// per-test record, or without its source record, is refused, saying so;
 /// a merged run is answered by its parts, and refused when it no longer
