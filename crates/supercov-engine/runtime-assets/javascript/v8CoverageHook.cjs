@@ -48,7 +48,8 @@ if (!globalThis[PATCHED]) {
     const original = prototype.spawn;
     const runner = process.versions.node.startsWith("22.") && process.execArgv.includes("--test");
     prototype.spawn = function supercovSpawn(options) {
-        if (runner)
+        if (runner && /\.m?ts$/.test(options?.args?.at(-1)) &&
+            options.envPairs?.some(pair => pair.startsWith("NODE_TEST_CONTEXT=")))
             require("./nodeTypes.cjs").forWorker(options);
         const launched = Reflect.apply(original, this, arguments);
         const pair = Array.isArray(options?.envPairs)

@@ -116,3 +116,43 @@ test("an additional preload leaves TypeScript translation to the command", { ski
   assert.match(output, /pass 2/);
   assert.doesNotMatch(output, /shared TypeScript/);
 });
+
+test("workers check each translated file against the coordinator's index", { skip: !share }, t => {
+  const { write, run } = project(t);
+  write("test/a.test.mts", `
+    import { readdirSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
+    const file = readdirSync("scratch").find(name => name.startsWith("types-"));
+    const [, , entries] = JSON.parse(readFileSync("scratch/" + file));
+    for (const [url, [, hash]] of entries) {
+      if (url.endsWith("/b.test.mts")) writeFileSync("scratch/translated-" + hash, "throw Error('wrong file')");
+      if (url.endsWith("/c.test.mts")) unlinkSync("scratch/translated-" + hash);
+    }
+  `);
+  for (const name of ["b", "c", "d"])
+    write(`test/${name}.test.mts`, "export const n: number = 1;");
+  const result = run("strip");
+  const output = result.stdout + result.stderr;
+  assert.equal(result.status, 0, output);
+  assert.match(output, /pass 4/);
+  assert.equal(output.match(/shared TypeScript/g)?.length, 2, output);
+});
+
+test("native TypeScript keeps source locations and does not translate CommonJS as an ES module", { skip: !supported }, t => {
+  const { write, run } = project(t);
+  write("test/line.test.mts", `import assert from "node:assert/strict";
+enum State {
+  Done
+}
+assert.equal(State.Done, 0);
+assert.ok(new Error().stack.includes("line.test.mts:6:"));
+`);
+  write("test/entry.test.ts", 'import "./line.test.mts"; import "../value.mts";');
+  write("value.mts", "export const n: number = 1;");
+  write("test/common.test.cts", 'const assert = require("node:assert/strict"); const n: number = 1; assert.equal(n, 1);');
+  const result = run("transform");
+  const output = result.stdout + result.stderr;
+  assert.equal(result.status, 0, output);
+  assert.match(output, /pass 3/);
+  assert.doesNotMatch(output, /shared TypeScript .*common\.test\.cts/);
+  assert.equal(output.match(/shared TypeScript/g)?.length ?? 0, share ? 4 : 0, output);
+});

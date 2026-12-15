@@ -12,6 +12,15 @@ const directory = process.env.SUPERCOV_COMPILE_CACHE;
 const mode = process.features.typescript;
 const digest = data => createHash("sha256").update(data).digest("hex");
 const key = "SUPERCOV_NODE_TYPES";
+const write = (prefix, data) => {
+    const hash = digest(data);
+    writeFileSync(resolve(directory, prefix + hash), data, { flag: "wx", mode: 0o600 });
+    return hash;
+};
+const read = (prefix, hash) => {
+    const data = readFileSync(resolve(directory, prefix + hash));
+    return digest(data) === hash ? data : undefined;
+};
 
 function eligible() {
     // Later Node versions already reuse translations on warm runs. Leave
@@ -31,13 +40,16 @@ function eligible() {
 // Use the frontend's file list as a hint only. Bound speculative work and
 // leave unsupported syntax and unreadable files to Node at their actual load.
 function prepare() {
+    if (process.argv.length === 2 && /\.m?ts$/.test(process.argv[1]) && !/[?*{\[]/.test(process.argv[1]))
+        return;
     const root = resolve(__dirname, "../..");
     const { artifacts } = JSON.parse(readFileSync(resolve(__dirname, "../frontend-cache.json"), "utf8"));
     const files = artifacts.map(entry => entry.path).filter(file =>
-        /\.[m]?ts$/.test(file) && !/\.d\.m?ts$/.test(file) &&
+        /\.m?ts$/.test(file) && !/\.d\.m?ts$/.test(file) &&
         !/(^|\/)(?:node_modules|\.supercov|\.\.)(\/|$)/.test(file));
     if (files.length < 3 || files.length > 256)
         return;
+    mkdirSync(directory, { recursive: true });
     let remaining = 4 * 1024 * 1024;
     const translations = [];
     for (const file of files) {
@@ -50,9 +62,9 @@ function prepare() {
                 continue;
             remaining -= stat.size;
             const url = pathToFileURL(path).href;
-            const source = readFileSync(path, "utf8");
-            const js = Module.stripTypeScriptTypes(source, { mode, sourceUrl: url, sourceMap: mode === "transform" });
-            translations.push([url, [source, js]]);
+            const source = readFileSync(path);
+            const js = Module.stripTypeScriptTypes(source.toString("utf8"), { mode, sourceUrl: url, sourceMap: mode === "transform" });
+            translations.push([url, [digest(source), write("translated-", js)]]);
         }
         catch {
             // The test may never load this file.
@@ -61,17 +73,11 @@ function prepare() {
     if (!translations.length)
         return;
     const data = JSON.stringify([process.version, mode, translations]);
-    const hash = digest(data);
-    mkdirSync(directory, { recursive: true });
-    writeFileSync(resolve(directory, "types-" + hash), data, { flag: "wx", mode: 0o600 });
-    return key + "=" + hash;
+    return key + "=" + write("types-", data);
 }
 
 let prepared;
 exports.forWorker = function (options) {
-    if (!options?.args?.at(-1)?.match(/\.m?ts$/) ||
-        !options.envPairs?.some(pair => pair.startsWith("NODE_TEST_CONTEXT=")))
-        return;
     if (prepared === undefined) {
         prepared = null;
         try {
@@ -92,8 +98,10 @@ exports.reader = function () {
     if (!eligible() || !process.env.NODE_TEST_CONTEXT || !/^[a-f0-9]{64}$/.test(hash))
         return;
     try {
-        const data = readFileSync(resolve(directory, "types-" + hash));
-        if (digest(data) !== hash)
+        // The coordinator passes the digest of the small index. Read and
+        // authenticate only the translations this worker actually needs.
+        const data = read("types-", hash);
+        if (!data)
             return;
         const [version, compiledMode, entries] = JSON.parse(data);
         if (version !== process.version || compiledMode !== mode)
@@ -101,12 +109,22 @@ exports.reader = function () {
         const translations = new Map(entries);
         return (url, input) => {
             const pair = translations.get(url);
-            if (!pair || input.source == null || !process.sourceMapsEnabled ||
-                Buffer.from(input.source).toString("utf8") !== pair[0])
+            if (!pair || input.source == null || !process.sourceMapsEnabled)
+                return input;
+            let source;
+            try {
+                if (digest(input.source) !== pair[0])
+                    return input;
+                source = read("translated-", pair[1]);
+            }
+            catch {
+                return input;
+            }
+            if (!source)
                 return input;
             if (process.env.SUPERCOV_PHASE_TIMING === "1")
                 console.error("[supercov] shared TypeScript", url);
-            return { ...input, format: "module", source: pair[1] };
+            return { ...input, format: "module", source };
         };
     }
     catch {
