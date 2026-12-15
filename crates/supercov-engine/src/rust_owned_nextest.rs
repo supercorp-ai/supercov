@@ -598,9 +598,8 @@ fn nextest_runner_inner(arguments: Vec<OsString>) -> Result<i32, RustTestRunnerE
         RustRunnerInvocationIdentity::NextestAttempt(attempt) => attempt,
     };
     let attempts = root.join(ATTEMPTS_DIRECTORY);
-    let sequence = claim_sequence(&attempts)?;
-    let evidence = attempts.join(format!("{sequence:08}"));
-    fs::create_dir_all(&evidence).map_err(io_error)?;
+    let evidence = claim_attempt(&attempts, &attempt.runner_attempt_id)?;
+    let record_path = evidence.with_extension("json");
     let started = std::time::Instant::now();
     let status = command
         .envs(instrumented_stack_environment())
@@ -623,29 +622,32 @@ fn nextest_runner_inner(arguments: Vec<OsString>) -> Result<i32, RustTestRunnerE
         duration_ms: started.elapsed().as_millis() as u64,
     };
     fs::write(
-        attempts.join(format!("{sequence:08}.json")),
+        record_path,
         serde_json::to_vec(&record).expect("plain data serializes"),
     )
     .map_err(io_error)?;
     Ok(code)
 }
 
-/// Attempts run concurrently; each claims the next free sequence number by
-/// creating its marker exclusively.
-fn claim_sequence(directory: &Path) -> Result<usize, RustTestRunnerError> {
-    fs::create_dir_all(directory).map_err(io_error)?;
-    (0_usize..)
-        .find_map(|candidate| {
-            match fs::open_with(
-                fs::OpenOptions::new().write(true).create_new(true),
-                directory.join(format!("{candidate:08}.claim")),
-            ) {
-                Ok(_) => Some(Ok(candidate)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(io_error(error))),
+/// The coordinator created the parent before launching nextest. Spread
+/// attempts across it instead of searching from zero for every test. The
+/// hash only suggests a starting place. Exclusive directory creation keeps
+/// colliding attempts separate, and the record carries the full identity.
+fn claim_attempt(directory: &Path, id: &str) -> Result<PathBuf, RustTestRunnerError> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    let mut slot = hasher.finish();
+    loop {
+        let path = directory.join(format!("{slot:016x}"));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                slot = slot.wrapping_add(1);
             }
-        })
-        .expect("claims are tried until one is made or fails")
+            Err(error) => return Err(io_error(error)),
+        }
+    }
 }
 
 /// The child's exit code as nextest should see it: the code itself, or the
@@ -1018,9 +1020,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_claim_that_cannot_be_created_is_an_error_not_a_retry() {
-        // Nothing can create a file in procfs, so the first claim fails with
+        // Nothing can create a directory in procfs, so the first claim fails with
         // an error other than an existing claim.
-        let error = claim_sequence(Path::new("/proc/self")).unwrap_err();
+        let error = claim_attempt(Path::new("/proc/self"), "attempt").unwrap_err();
         assert!(matches!(error, RustTestRunnerError::Io(_)), "{error}");
     }
 

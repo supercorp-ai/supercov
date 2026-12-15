@@ -20147,6 +20147,71 @@ fn the_nextest_runner_missing_what_it_needs_says_so() {
     );
 }
 
+#[test]
+fn nextest_attempts_that_claim_the_same_slot_keep_both_records() {
+    let project = Project::empty("nextest-collision");
+    project.write(
+        "runner-plan.json",
+        r#"{"token":"t","targets":[{"target":"native","underlying":null}]}"#,
+    );
+    let attempts = project.root.join("attempts");
+    std::fs::create_dir(&attempts).unwrap();
+    let first = "2ae19189-240a-433a-a31d-acc411fe8e1f:fixture::integration$tests::same#1";
+    let retry = "2ae19189-240a-433a-a31d-acc411fe8e1f:fixture::integration$tests::same#2";
+    // Repeating the identity forces a collision. The coordinator needs
+    // both records to diagnose a duplicate instead of losing one.
+    // The retry has its own identity and should need only one mkdir,
+    // even with those two directories present.
+    for (number, identity, fault) in [
+        ("1", first, ""),
+        ("1", first, ""),
+        ("2", retry, "__nextest-runner/fs.create_dir@2"),
+    ] {
+        project
+            .supercov_with(
+                &[
+                    "__nextest-runner",
+                    project.root.to_str().unwrap(),
+                    "native",
+                    "rustc",
+                    "--version",
+                ],
+                &[
+                    ("NEXTEST", "1"),
+                    ("NEXTEST_RUN_ID", "2ae19189-240a-433a-a31d-acc411fe8e1f"),
+                    ("NEXTEST_VERSION", "0.9.140"),
+                    ("NEXTEST_EXECUTION_MODE", "process-per-test"),
+                    ("NEXTEST_BINARY_ID", "fixture::integration"),
+                    ("NEXTEST_TEST_NAME", "tests::same"),
+                    ("NEXTEST_ATTEMPT", number),
+                    ("NEXTEST_TOTAL_ATTEMPTS", "2"),
+                    ("SUPERCOV_TEST_FAULT", fault),
+                    ("NEXTEST_ATTEMPT_ID", identity),
+                    ("NEXTEST_STRESS_CURRENT", "none"),
+                    ("NEXTEST_STRESS_TOTAL", "none"),
+                ],
+            )
+            .exits(0);
+    }
+    let entries = std::fs::read_dir(&attempts)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 6);
+    let directories = entries.iter().filter(|p| p.is_dir()).collect::<Vec<_>>();
+    assert_eq!(directories.len(), 3);
+    let mut identities = Vec::new();
+    for directory in directories {
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.with_extension("json")).unwrap())
+                .unwrap();
+        identities.push(record["runner_attempt_id"].as_str().unwrap().to_owned());
+        assert_eq!(record["evidence"], directory.to_str().unwrap());
+    }
+    identities.sort();
+    assert_eq!(identities, [first, first, retry]);
+}
+
 /// `--exact-attribution` goes before the command, and the run is the
 /// command's as any other.
 #[test]
@@ -20449,9 +20514,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // An attempt's own start, the listing having passed.
                 "__nextest-runner/spawn#rust-owned-nextest.nextest-runner-inner",
                 "__nextest-runner/fs.read@1",
-                "__nextest-runner/fs.create_dir_all@1",
-                "__nextest-runner/fs.create_dir_all@2",
-                "__nextest-runner/fs.open_with@1",
+                "__nextest-runner/fs.create_dir@1",
                 "__nextest-runner/fs.write@1",
             ],
         );
