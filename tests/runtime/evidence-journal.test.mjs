@@ -261,3 +261,54 @@ test('large buffered journals preserve order and report a failed write', async t
   fs.mkdirSync(serverEvidencePath(blocked), { recursive: true });
   assert.throws(() => runtime.flushBufferedServerEvidence(blocked), { code: 'SUPERCOV_EVIDENCE_TRANSPORT_FAILED' });
 });
+
+test('repeated probes stay with the attempt that is active when they run', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-alternating-attempts-'));
+  const env = process.env;
+  const now = Date.now;
+  process.env = { ...env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' };
+  t.after(() => {
+    Date.now = now;
+    process.env = env;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const runtime = await import('../../runtime/javascript/runtime.mjs');
+  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const file = runtime.registerProbeV2({ key: 'overlap', points: 1, decisionWidths: [2] });
+  const [a, b] = ['first', 'second'].map(name => runnerExecutionScope({ runner: 'node:test', name }));
+  runtime.beginBufferedServerEvidence(a);
+  runtime.beginBufferedServerEvidence(b);
+  const reach = (scope, phaseId, time) => {
+    Date.now = () => time;
+    runtime.withCoverageCarrier({ version: 1, scope, phaseId }, () => {
+      file.hit(0);
+      file.end(0, 2, 1);
+    });
+  };
+  const observed = () => runtime.coverageSnapshot().decisions.find(d => d.id === '~doverlap.0');
+  reach(a, 'before', 21);
+  observed().vectors[0].values[0] = false;
+  reach(b, 'before', 32);
+  reach(a, 'after', 23);
+  reach(b, 'after', 34);
+  reach(a, 'before', 20);
+  const check = (scope, before, after) => {
+    const events = runtime.flushBufferedServerEvidence(scope, true).slice(1);
+    assert.deepEqual(events, [['before', before], ['after', after]].flatMap(([phaseId, timestampMs]) => [
+      { type: 'hit', id: '~poverlap.0', timestampMs, phaseId, scope },
+      { type: 'decision', id: '~doverlap.0', vector: { values: [true, null], outcome: true }, timestampMs, phaseId, scope },
+    ]));
+    events[1].vector.outcome = false;
+  };
+  check(a, 20, 23);
+  reach(b, 'before', 45);
+  check(b, 45, 34);
+  assert.deepEqual(observed().vectors, [{ values: [true, null], outcome: true }]);
+  runtime.resetCoverage();
+  assert.equal(observed(), undefined);
+  runtime.beginBufferedServerEvidence(a);
+  reach(a, 'before', 51);
+  reach(a, 'after', 52);
+  check(a, 51, 52);
+  assert.deepEqual(observed().vectors, [{ values: [true, null], outcome: true }]);
+});
