@@ -1526,28 +1526,29 @@ fn doctest_runtool_inner(arguments: &[String]) -> Result<i32, RustTestRunnerErro
                 &fs::read(package_dir.join("merged-order.json")).map_err(io_error)?,
             )?;
             let mut by_index = BTreeMap::new();
-            if let Ok(entries) = fs::read_dir(&children) {
-                for entry in entries.filter_map(Result::ok) {
-                    let path = entry.path();
-                    if path
-                        .extension()
-                        .is_some_and(|extension| extension == "json")
-                    {
-                        let child: ChildRecord =
-                            // fault-site: rust-owned-doctests.doctest-runtool-inner.read-2
-                            serde_json::from_slice(&fs::read(&path).map_err(io_error)?)?;
-                        by_index.insert(child.index, child);
-                    }
+            // The harness can legitimately spawn no children. Only an
+            // intact directory tells us that none ran.
+            // fault-site: rust-owned-doctests.list-children
+            let entries = fs::read_dir(&children).map_err(io_error)?;
+            for entry in entries {
+                let path = entry.map_err(io_error)?.path();
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+                {
+                    let child: ChildRecord =
+                        // fault-site: rust-owned-doctests.doctest-runtool-inner.read-2
+                        serde_json::from_slice(&fs::read(&path).map_err(io_error)?)?;
+                    by_index.insert(child.index, child);
                 }
             }
             let lines = if lines.is_empty() {
-                let selected: BTreeSet<String> = fs::read(package_dir.join("merged-selected.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                    .unwrap_or_default();
-                let manifest_dir = fs::read_to_string(package_dir.join("manifest-dir"))
-                    .map(PathBuf::from)
-                    .unwrap_or_default();
+                let selected: BTreeSet<String> = serde_json::from_slice(
+                    &fs::read(package_dir.join("merged-selected.json")).map_err(io_error)?,
+                )?;
+                let manifest_dir = PathBuf::from(
+                    fs::read_to_string(package_dir.join("manifest-dir")).map_err(io_error)?,
+                );
                 let ran = by_index.keys().copied().collect::<BTreeSet<_>>();
                 quiet_cases(&text, &order, &selected, &ran, &manifest_dir).unwrap_or_default()
             } else {

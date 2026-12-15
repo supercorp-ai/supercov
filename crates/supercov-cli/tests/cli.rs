@@ -19428,8 +19428,8 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
             .contains("test fault at fs (rust-owned-doctests.doctest-runtool-inner.write-record-2"),
         "{output}"
     );
-    // A merged harness whose children's records went missing reports its
-    // cases without evidence.
+    // Losing the records must not turn a successful example into one
+    // that passed without ever running its instrumented code.
     let order = r#"["src/lib.rs - a (line 1)"]"#;
     let (ran, record) = runtool(
         "children-gone",
@@ -19437,16 +19437,28 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
         "bin/harness",
         &[
             ("merged-order.json", order),
-            ("merged.sh", "rm -rf \"$SUPERCOV_DOCTEST_CHILD_DIR\"\n"),
+            ("merged.sh", "rmdir \"$SUPERCOV_DOCTEST_CHILD_DIR\"\n"),
             ("merged.out", "test src/lib.rs - a (line 1) ... ok\n"),
         ],
         "",
     );
-    ran.succeeds();
-    assert_eq!(
-        record,
-        serde_json::json!({"kind": "merged", "cases": [{"name": "src/lib.rs - a (line 1)", "status": "passed", "evidence": null}]})
-    );
+    ran.exits(101);
+    assert!(record.is_null());
+    // A quiet harness needs the wrapper's selection and source directory
+    // to tell ignored examples from compiled examples.
+    for (name, extra) in [
+        ("no-selection", None),
+        ("bad-selection", Some("not json")),
+        ("no-manifest", Some(order)),
+    ] {
+        let mut files = vec![("merged-order.json", order), ("merged.out", "")];
+        if let Some(selected) = extra {
+            files.push(("merged-selected.json", selected));
+        }
+        let (ran, record) = runtool(name, "merged", "bin/harness", &files, "");
+        ran.exits(101);
+        assert!(record.is_null());
+    }
     // A child ran for a case the harness never reported.
     let (ran, _) = runtool(
         "stray-child",
@@ -25936,6 +25948,16 @@ fn a_doctest_stand_ins_rustdoc_or_a_package_record_that_fails_is_named() {
             "2024",
             "__doctest-runner/fs.canonicalize@1".to_owned(),
             "canonicalize",
+        ),
+        (
+            "2024",
+            "__doctest-runner/fs.read_dir#rust-owned-doctests.list-children".to_owned(),
+            "rust-owned-doctests.list-children",
+        ),
+        (
+            "2024",
+            "__doctest-runner/fs.read_dir entry#rust-owned-doctests.list-children".to_owned(),
+            "rust-owned-doctests.list-children",
         ),
         // The merged harness's order, and a child's record, read back.
         (
