@@ -8531,7 +8531,8 @@ import assert from 'node:assert/strict';
 import { sign } from '../src/value.js';
 test('positive', t => {
   t.after(() => assert.equal(sign(0), 0));
-  assert.equal(sign(2), 1);
+  assert.equal(sign(2) + sign(3), 2);
+  assert.equal(sign(4), 1);
 });
 "#,
     );
@@ -8575,6 +8576,13 @@ test('positive', t => {
             summary["data"]["transport"]["scopedServerRecords"],
             server.len() - 1
         );
+        // The two positive assertions hit the same statement. Both of
+        // their phases count, including when a probe repeats in the first.
+        let line = project
+            .supercov(&["runs", id, "line", "src/value.js:2", "--json"])
+            .json();
+        assert_eq!(line["data"]["totalTests"], 1, "{line}");
+        assert_eq!(line["data"]["totalPhases"], 3, "{line}");
         let vectors = project
             .supercov(&["runs", id, "decision", "src/value.js:2", "--json"])
             .json();

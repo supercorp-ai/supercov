@@ -964,14 +964,17 @@ function serverLine(record, path) {
   }
   return JSON.stringify(line);
 }
+function serverProbeKey(record) {
+  const suffix = record.type === "decision" ? `${record.id}:${vectorKey(record.vector)}` : record.outcome !== void 0 ? `${record.id}\0${record.outcome}` : record.id;
+  return `${record.type}:${suffix}`;
+}
 function serverRecordKey(record) {
   var _a8;
-  const suffix = record.type === "decision" ? `${record.id}:${vectorKey(record.vector)}` : record.outcome !== void 0 ? `${record.id}\0${record.outcome}` : record.id;
   // Each request that names no test keeps its own first hits: the report
   // credits them to the test running when it came, and a later request's
   // work belongs to whichever test was running then.
   const request = record.request ? `request-${record.request}:` : "";
-  return `${request}${(_a8 = record.phaseId) != null ? _a8 : "unscoped"}:${record.type}:${suffix}`;
+  return `${request}${(_a8 = record.phaseId) != null ? _a8 : "unscoped"}:${serverProbeKey(record)}`;
 }
 // Notes, once per test attempt, that this process served a request naming
 // it. A request here that names no test is credited by time only among the
@@ -1007,8 +1010,30 @@ function beginBufferedServerEvidence(scope) {
       scope,
       directory: serverEvidenceDirectory(scope),
       path: serverEvidencePath(scope),
-      records: /* @__PURE__ */ new Map()
+      records: [{ type: "inline-values", scope }],
+      phases: new Map()
     });
+}
+// A large test can visit the same thousand probes in thousands of
+// assertion phases. Index each phase separately so the phase string
+// isn't copied into every key. An update stays at its original position
+// even when callbacks return to an earlier phase.
+function bufferServerRecord(buffer, record, scope) {
+  let phase = buffer.phases.get(record.phaseId);
+  if (!phase) {
+    phase = { hits: new Map(), other: new Map() };
+    buffer.phases.set(record.phaseId, phase);
+  }
+  const hit = record.type === "hit";
+  const index = hit ? phase.hits : phase.other;
+  const key = hit ? record.id : serverProbeKey(record);
+  let position = index.get(key);
+  if (position === void 0) {
+    position = buffer.records.length;
+    index.set(key, position);
+  }
+  if (scope !== buffer.scope) buffer.shared = true;
+  buffer.records[position] = scope === buffer.scope ? record : { ...record, scope };
 }
 function flushBufferedServerEvidence(scope, inline = false) {
   if (isBrowser)
@@ -1020,7 +1045,7 @@ function flushBufferedServerEvidence(scope, inline = false) {
     return void 0;
   state.serverBuffers.delete(key);
   const fs = getFs();
-  if (!fs || buffered.records.size === 0)
+  if (!fs || buffered.records.length === 1)
     return void 0;
   try {
     // A completed node:test attempt can carry its own events in the
@@ -1030,18 +1055,16 @@ function flushBufferedServerEvidence(scope, inline = false) {
     if (inline && buffered.scope === scope && !buffered.shared && !scopedPathsWritten.has(buffered.path) &&
         process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST !== "1" &&
         !fs.existsSync(buffered.path)) {
-      const records = [{ type: "inline-values", scope }];
-      for (const record of buffered.records.values()) {
-        record.scope = scope;
-        records.push(record);
-      }
-      return records;
+      for (let i = 1; i < buffered.records.length; ++i)
+        buffered.records[i].scope = scope;
+      return buffered.records;
     }
     makeEvidenceDirectory(fs, buffered.directory);
     // The writer declares its scope on the first line. The buffer
     // already holds it for the rest of the records.
     const lines = [];
-    for (const record of buffered.records.values()) {
+    for (let i = 1; i < buffered.records.length; ++i) {
+      const record = buffered.records[i];
       if (record.scope || !scopedPathsWritten.has(buffered.path))
         lines.push(serverLine(record.scope ? record : { ...record, scope: buffered.scope }, buffered.path));
       else
@@ -1788,8 +1811,7 @@ function appendServer(record) {
     if (scope && state.serverBuffers.size !== 0) {
       const buffer = state.serverBuffers.get(cachedAttemptKey(scope));
       if (buffer) {
-        if (scope !== buffer.scope) buffer.shared = true;
-        buffer.records.set(serverRecordKey(record), scope === buffer.scope ? record : { ...record, scope });
+        bufferServerRecord(buffer, record, scope);
         return;
       }
     }
@@ -3093,12 +3115,8 @@ function noteValue(epochs, type, id, outcome) {
   if (!known)
     workerEvidenceChanged();
   const phaseId = currentPhaseId();
-  appendServer(__spreadValues({
-    type,
-    id,
-    outcome,
-    timestampMs: Date.now()
-  }, phaseId ? { phaseId } : {}));
+  const timestampMs = Date.now();
+  appendServer(phaseId ? { type, id, outcome, timestampMs, phaseId } : { type, id, outcome, timestampMs });
 }
 function probePrimitive(value) {
   return value === null || typeof value !== "object" && typeof value !== "function" && typeof value !== "symbol";

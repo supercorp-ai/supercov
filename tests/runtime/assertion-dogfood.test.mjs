@@ -163,6 +163,42 @@ test('node:test keeps a local attempt inline and reads a shared journal in order
   assert.equal(readScopedServerEvidence(owner, inherited)[1].id, 'inherited');
 });
 
+test('buffered events keep their first position when an earlier assertion resumes', async () => {
+  const runtime = await import('../../runtime/javascript/runtime.mjs');
+  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const scope = runnerExecutionScope({ runner: 'node:test', name: 'resumed assertion' });
+  const phase = (phaseId, fn) => runtime.withCoverageCarrier({ version: 1, scope, phaseId }, fn);
+  const decide = value => {
+    const frame = runtime.mcdcBegin('choice', 2);
+    runtime.mcdcCondition(frame, 0, value);
+    runtime.mcdcEnd(frame, value);
+  };
+  runtime.beginBufferedServerEvidence(scope);
+  phase('first', () => {
+    runtime.coverageHit('decision:choice:T-:T');
+    decide(true);
+  });
+  phase('second', () => {
+    runtime.coverageHit('decision:choice:T-:T');
+    decide(true);
+  });
+  phase('first', () => {
+    decide(true);
+    decide(false);
+    runtime.coverageHit('end');
+  });
+  const records = runtime.flushBufferedServerEvidence(scope, true);
+  assert.deepEqual(records.slice(1).map(r => [r.phaseId, r.type, r.id, r.vector?.values]), [
+    ['first', 'hit', 'decision:choice:T-:T', undefined],
+    ['first', 'decision', 'choice', [true, null]],
+    ['second', 'hit', 'decision:choice:T-:T', undefined],
+    ['second', 'decision', 'choice', [true, null]],
+    ['first', 'decision', 'choice', [false, null]],
+    ['first', 'hit', 'end', undefined],
+  ]);
+  assert.ok(records.every(record => record.scope === scope));
+});
+
 test('ordinary Node events keep their arguments without loading the HTTP stacks', () => {
   const runtime = new URL('../../runtime/javascript/runtime.mjs', import.meta.url);
   const source = `
