@@ -444,6 +444,11 @@ type GitIntegrity, written and read = closed {
   dirty: boolean
 }
 
+type InlineAttempt, read = closed {
+  scope: ExecutionScope
+  blocks: [ServerBlock]
+}
+
 type InlineScope, read = ExecutionScope | "previous"
 
 type InputManifest, written and read = closed {
@@ -673,7 +678,7 @@ type RawTestResult, read = closed {
   phases?: [CoveragePhase]
   runtime?: [RuntimeSnapshot]
   browser?: [RuntimeSnapshot]
-  server?: [ServerRecordWire]
+  server?: [ServerRecordWire] | InlineAttempt
   span?: [int; 2] | null
   durationMs?: uint | null
 }
@@ -806,6 +811,19 @@ type RuntimeSnapshot, read = closed {
   logicals?: [LogicalSnapshot]
   comparisons?: [ComparisonSnapshot]
   phaseId?: string | null
+}
+
+type ServerBlock, read = closed {
+  probes: [ServerProbe]
+  phases: [string | null]
+  rows: [(uint, int, [uint])]
+}
+
+type ServerProbe, read = closed {
+  type: string
+  vector?: McdcVector | null
+  id?: string | null
+  outcome?: string | null
 }
 
 type ServerRecord, written = closed {

@@ -8597,6 +8597,68 @@ test('positive', t => {
     assert_eq!(measure("0"), measure("1"));
 }
 
+/// One test can have more observations than fit in a single event block.
+/// Every occurrence still names its own assertion after the run is read.
+#[test]
+fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
+    use supercov_engine::evidence_archive::read_archive;
+    let project = Project::empty("node-many-phases");
+    project.write("package.json", r#"{"type":"module"}"#);
+    let work = "  n++;\n".repeat(150);
+    project.write(
+        "src/value.js",
+        &format!("export function add(n) {{\n{work}  return n;\n}}\n"),
+    );
+    project.write(
+        "test/add.test.js",
+        r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import { add } from '../src/value.js';
+test('adds', () => {
+  for (let i = 0; i < 128; i++) assert.equal(add(i), i + 150);
+});
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov_with(
+            &["--", "node", "--test"],
+            &[("SUPERCOV_DURABLE_EVIDENCE_EACH_TEST", "0")],
+        )
+        .succeeds();
+    let run = project.supercov(&["runs", "--json"]).json();
+    let id = run["data"]["runs"][0]["id"].as_str().unwrap();
+    let entries = read_archive(
+        &project
+            .root
+            .join(".supercov/runs")
+            .join(id)
+            .join("evidence.raw.gz"),
+    )
+    .unwrap();
+    let result = entries
+        .iter()
+        .find(|e| e.path.ends_with(".mcdc.jsonl"))
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&result.contents).unwrap();
+    let blocks = record["server"]["blocks"].as_array().unwrap();
+    assert!(blocks.len() >= 2);
+    let events: usize = blocks
+        .iter()
+        .flat_map(|block| block["rows"].as_array().unwrap())
+        .map(|row| row[2].as_array().unwrap().len())
+        .sum();
+    let summary = project.supercov(&["runs", id, "--json"]).json();
+    assert_eq!(summary["data"]["transport"]["scopedServerRecords"], events);
+    for place in ["src/value.js:2", "src/value.js:151"] {
+        let line = project
+            .supercov(&["runs", id, "line", place, "--json"])
+            .json();
+        assert_eq!(line["data"]["totalTests"], 1, "{line}");
+        assert_eq!(line["data"]["totalPhases"], 128, "{line}");
+    }
+}
+
 /// Work started in one test can arrive after its result was written.
 /// It belongs to the original attempt even while another test runs.
 #[test]

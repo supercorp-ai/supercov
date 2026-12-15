@@ -65,16 +65,44 @@ async function queryEach(view, keys) {
 // Some node:test attempts exceed V8's maximum string length. Compare
 // every observation in order without ever turning the whole file into
 // a string. Each event starts with its type, including the scope header.
-function largeAttempt(bytes, inline) {
-  const hash = createHash('sha256');
-  let header;
-  let count = 0;
+function* batches(bytes, inline) {
   let start = 0;
   while (start < bytes.length) {
     const boundary = bytes.indexOf(inline ? '},{"type":' : '\n', start + 1024 * 1024);
     const end = boundary < 0 ? bytes.length : boundary + 1;
     const text = bytes.subarray(start, end).toString();
-    const events = inline ? JSON.parse('[' + text + ']') : text.trimEnd().split('\n').map(line => JSON.parse(line));
+    yield inline ? JSON.parse('[' + text + ']') : text.trimEnd().split('\n').map(line => JSON.parse(line));
+    start = end + Number(inline);
+  }
+}
+
+// A compact result can also exceed V8's limit. The writer emits each
+// block separately, starting with its probes. Decode one at a time,
+// independently of the Rust reader.
+const compactField = ',"server":{"scope":';
+function* blockBatches(bytes) {
+  const marker = ',"blocks":[';
+  const at = bytes.indexOf(marker);
+  assert.ok(at > 0);
+  yield [{ type: 'inline-values', scope: JSON.parse(bytes.subarray(0, at)) }];
+  let start = at + marker.length;
+  while (start < bytes.length) {
+    const next = bytes.indexOf('},{"probes":[', start);
+    const end = next < 0 ? bytes.length : next + 1;
+    const { probes, phases, rows } = JSON.parse(bytes.subarray(start, end));
+    yield rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => {
+      assert.ok(probe in probes && phase in phases && Number.isSafeInteger(timestampMs));
+      return { ...probes[probe], timestampMs, ...(phases[phase] === null ? {} : { phaseId: phases[phase] }), scope: 'previous' };
+    }));
+    start = end + 1;
+  }
+}
+
+function largeAttempt(parts, inline) {
+  const hash = createHash('sha256');
+  let header;
+  let count = 0;
+  for (const events of parts) {
     for (const event of events) {
       if (!header) {
         assert.equal(event.type, inline ? 'inline-values' : 'values');
@@ -86,14 +114,13 @@ function largeAttempt(bytes, inline) {
       hash.update(JSON.stringify(record).replaceAll(header.scope.attemptId, 'ATTEMPT') + '\n');
       count++;
     }
-    start = end + Number(inline);
   }
   return { header, count, digest: hash.digest('hex') };
 }
 
 function largeEntry(entries, path, bytes) {
   if (path.startsWith('server/attempts/')) {
-    entries.push({ path, text: JSON.stringify(largeAttempt(bytes, false)) });
+    entries.push({ path, text: JSON.stringify(largeAttempt(batches(bytes, false), false)) });
     return;
   }
   assert.ok(path.endsWith('.mcdc.jsonl'));
@@ -102,14 +129,17 @@ function largeEntry(entries, path, bytes) {
     const end = bytes.indexOf(10, start);
     assert.ok(end > start);
     const line = bytes.subarray(start, end);
-    if (line.length <= bufferConstants.MAX_STRING_LENGTH) {
+    const compact = line.includes(compactField);
+    if (!compact && line.length <= bufferConstants.MAX_STRING_LENGTH) {
       entries.push({ path, text: line.toString() });
     } else {
-      const field = ',"server":[';
+      const field = compact ? compactField : ',"server":[';
       const at = line.indexOf(field);
-      assert.ok(at > 0 && line.subarray(-2).toString() === ']}');
+      const tail = compact ? ']}}' : ']}';
+      assert.ok(at > 0 && line.subarray(-tail.length).toString() === tail);
       const result = JSON.parse(line.subarray(0, at).toString() + ',"server":[]}');
-      const attempt = largeAttempt(line.subarray(at + field.length, -2), true);
+      const data = line.subarray(at + field.length, -tail.length);
+      const attempt = largeAttempt(compact ? blockBatches(data) : batches(data, true), true);
       assert.deepEqual(result.scope, attempt.header.scope);
       entries.push({ path, text: JSON.stringify(result) });
       entries.push({ path: `server/attempts/${result.scope.attemptId}.jsonl`, text: JSON.stringify(attempt) });
@@ -130,7 +160,8 @@ function archive() {
     const header = JSON.parse(data.subarray(at, at + length).toString());
     at += length;
     const bytes = data.subarray(at, at + header.bytes);
-    if (bytes.length > bufferConstants.MAX_STRING_LENGTH) largeEntry(entries, header.path, bytes);
+    if (bytes.length > bufferConstants.MAX_STRING_LENGTH ||
+        (header.path.endsWith('.mcdc.jsonl') && bytes.includes(compactField))) largeEntry(entries, header.path, bytes);
     else entries.push({ path: header.path, text: bytes.toString() });
     at += header.bytes;
   }
@@ -269,6 +300,14 @@ for (const { path, text } of entries) {
 // Compare each event with its complete scope, in the order received.
 for (const entries of Object.values(answers.evidence)) {
   for (const entry of entries) {
+    if (entry?.server?.[0]?.type === 'inline-values' && entry.server.length > 16384) {
+      const attempt = largeAttempt([entry.server], true);
+      assert.deepEqual(entry.scope, attempt.header.scope);
+      const path = scrub(`server/attempts/${entry.scope.attemptId}.jsonl`);
+      answers.evidence[path] = [attempt, ...(answers.evidence[path] ?? [])];
+      entry.server = [];
+      continue;
+    }
     if (!Array.isArray(entry?.server)) continue;
     // A local attempt transports its events once. Expand the two views
     // older writers kept so the comparison checks every record of both,

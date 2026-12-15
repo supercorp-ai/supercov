@@ -122,6 +122,39 @@ export function atomicRenameSync(source, destination) {
     renameSync(source, destination);
     fsyncDirectory(dirname(destination));
 }
+// Local attempts name one scope throughout. An assertion-heavy test can
+// repeat a probe millions of times, so send its description once per
+// block. Adjacent events at the same time and in the same phase share
+// those two values, in their original order. Each block has its
+// own tables to bound both temporary strings and the lookup maps.
+function serverBlock(events, start, end) {
+    const probes = [], phases = [], rows = [];
+    const indexes = new Map(), phaseIds = new Map();
+    let row, previousPhase;
+    for (let i = start; i < end; i++) {
+        const probe = events.probes[i];
+        let id = indexes.get(probe);
+        if (id === undefined) {
+            id = probes.length;
+            indexes.set(probe, id);
+            probes.push(probe);
+        }
+        if (!row || events.phaseIds[i] !== previousPhase || events.times[i] !== row[1]) {
+            previousPhase = events.phaseIds[i];
+            let phase = phaseIds.get(previousPhase);
+            if (phase === undefined) {
+                phase = phases.length;
+                phaseIds.set(previousPhase, phase);
+                phases.push(previousPhase);
+            }
+            row = [phase, events.times[i], []];
+            rows.push(row);
+        }
+        row[2].push(id);
+    }
+    return { probes, phases, rows };
+}
+
 /**
  * Append one test's evidence to this writer's own journal.
  *
@@ -169,7 +202,7 @@ export function appendEvidenceRecord(directory, prefix, payload) {
     // V8's maximum string length. Keep one JSON line in this writer's
     // journal, with the terminating newline only after the last event.
     const batch = 16384;
-    if (Array.isArray(payload.server) && payload.server.length > batch) {
+    if (payload.server?.probes || (Array.isArray(payload.server) && payload.server.length > batch)) {
         const { server, ...rest } = payload;
         makeDirectory(directory);
         const descriptor = openSync(journal.path, "a", fileMode());
@@ -179,12 +212,22 @@ export function appendEvidenceRecord(directory, prefix, payload) {
         };
         try {
             const head = JSON.stringify(rest);
-            write(head.slice(0, -1) + (head === "{}" ? "" : ",") + '"server":[');
-            for (let at = 0; at < server.length; at += batch) {
-                const part = JSON.stringify(server.slice(at, at + batch));
-                write((at ? "," : "") + part.slice(1, -1));
+            write(head.slice(0, -1) + (head === "{}" ? "" : ",") + '"server":');
+            if (server.probes) {
+                write('{"scope":' + JSON.stringify(server.scope) + ',"blocks":[');
+                for (let at = 0; at < server.probes.length; at += batch) {
+                    const block = serverBlock(server, at, Math.min(at + batch, server.probes.length));
+                    write((at ? "," : "") + JSON.stringify(block));
+                }
+                write("]}}\n");
+            } else {
+                write("[");
+                for (let at = 0; at < server.length; at += batch) {
+                    const part = JSON.stringify(server.slice(at, at + batch));
+                    write((at ? "," : "") + part.slice(1, -1));
+                }
+                write("]}\n");
             }
-            write("]}\n");
             fsyncSync(descriptor);
         }
         finally {
