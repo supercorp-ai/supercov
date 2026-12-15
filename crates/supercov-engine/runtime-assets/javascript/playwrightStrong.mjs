@@ -299,12 +299,10 @@ export function stalledOn({ waits, newest, limitAt, quietSince, now }) {
 /**
  * When a mutant attempt may run to, past its limit, for the test's own waits
  * to end by their own timeouts: the latest of them, where every call the
- * test is waiting on started before `limitAt` and ends by a timeout of its
- * own after it, before `testTimeoutAt` (the test's own timeout, where it has
- * one) with time to fail. `undefined` where any of them could wait for ever,
- * or all end before the limit anyway. An `expect` that started late on a
- * loaded machine then fails by itself, as it does on an idle one, rather
- * than being stopped at the limit as a timeout.
+ * test is waiting on started before `limitAt` and has a timeout of its own.
+ * Playwright needs time after that deadline to report the failure, even
+ * when the matcher expires just before the mutant limit. Keep the test's
+ * own timeout and never extend a wait that could run forever.
  */
 export function ownEndPast({ waits, limitAt, testTimeoutAt }) {
     if (waits.size === 0)
@@ -315,7 +313,7 @@ export function ownEndPast({ waits, limitAt, testTimeoutAt }) {
             return undefined;
         end = Math.max(end, wait.deadline);
     }
-    if (end <= limitAt)
+    if (end + OWN_END_GRACE_MS <= limitAt)
         return undefined;
     if (testTimeoutAt !== undefined && end + OWN_END_GRACE_MS > testTimeoutAt)
         return undefined;
@@ -523,7 +521,9 @@ export function watchStall(testInfo, claimed, look, doubt, extend) {
         if (!watch.extended && ownEnd !== undefined && raise && extend && Date.now() < claimed.limitAt) {
             watch.extended = { untilAt: ownEnd + OWN_END_GRACE_MS };
             raise(watch.extended.untilAt - claimed.claimedAt);
-            extend(claimed.limitAt, () => {
+            // Restore the limit on early completion. Once a wait reaches
+            // its own deadline, keep the time to report its failure.
+            extend(Math.min(claimed.limitAt, ownEnd), () => {
                 watch.extended = undefined;
                 raise(claimed.limitAt - claimed.claimedAt);
             });

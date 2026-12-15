@@ -369,6 +369,13 @@ test("an attempt runs to its waits' own timeouts past the limit, where every one
   // Nothing to wait for, or all of it ends before the limit: the limit holds.
   assert.equal(ownEndPast({ waits: new Set(), ...at }), undefined);
   assert.equal(ownEndPast({ waits: new Set([wait(9_000)]), ...at }), undefined);
+  // The matcher can expire just before the mutant limit. Playwright
+  // still needs to return its result and report the assertion failure.
+  for (const end of [9_001, 9_999, 10_000, 10_001]) {
+    const waits = new Set([wait(end)]);
+    assert.equal(ownEndPast({ waits, ...at }), end);
+    assert.equal(ownEndPast({ waits, ...at, testTimeoutAt: end + 999 }), undefined);
+  }
   // One call could wait for ever: the limit holds.
   assert.equal(ownEndPast({ waits: new Set([wait(12_000), wait(Infinity)]), ...at }), undefined);
   // A call made after the limit is none of this.
@@ -399,4 +406,23 @@ test("a watch lets the waits run to their own end, and holds the limit again onc
   assert.equal(set[1], claim.limitAt - claim.claimedAt);
   assert.equal(watch.extended, undefined);
   watch.stop();
+});
+
+test("the watch gives a matcher expiring just before the limit time to report its failure", { timeout: 5000 }, async t => {
+  const now = Date.now();
+  const claim = { kind: "mutant", startedAt: now - 4_000, claimedAt: now - 4_000, baselineMs: 2_100, timeoutFactor: 1.5, limitAt: now + 4_150, testTimeoutMs: 30_000 };
+  const end = claim.limitAt - 40;
+  const waits = new Set([{ startedAt: end - 5_000, deadline: end }]);
+  const raised = [];
+  const info = { status: "passed", duration: 0, setTimeout: ms => raised.push(ms) };
+  const completed = Promise.withResolvers();
+  const watch = watchStall(info, claim, (limitAt, testTimeoutAt) => ({
+    ownEnd: ownEndPast({ waits, limitAt, testTimeoutAt }),
+  }), async () => assert.fail("not stalled"), (restoreBefore, restore) => completed.resolve({ restoreBefore, restore }));
+  t.after(() => watch.stop());
+  const { restoreBefore, restore } = await completed.promise;
+  assert.equal(restoreBefore, end);
+  assert.deepEqual(raised, [end + 1_000 - claim.claimedAt]);
+  restore();
+  assert.equal(raised[1], claim.limitAt - claim.claimedAt);
 });
