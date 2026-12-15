@@ -65,6 +65,7 @@ const mappings = [
     "nodeAssertAdapter.mjs",
     "nodeAssertStrict.mjs",
     "nodeTest.mjs",
+    "nodeTypes.cjs",
     "playwright.mjs",
     "playwrightCacheThread.mjs",
     "playwrightReporter.mjs",
