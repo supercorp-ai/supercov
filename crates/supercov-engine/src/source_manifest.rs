@@ -737,7 +737,11 @@ pub fn changed_files(recorded: &FileManifest, now: impl Fn(&str) -> Option<Strin
 /// its own tests, and a test in several of them is one test, affected where
 /// any of them says so -- as a test failed in either run is failed in the
 /// merge.
-fn affected_tests_of_merge(root: &Path, run: &StoredRun) -> Result<Value, String> {
+fn affected_tests_of_merge(
+    root: &Path,
+    run: &StoredRun,
+    current: &mut CurrentSources,
+) -> Result<Value, String> {
     let parents = run
         .metadata
         .parents
@@ -763,7 +767,7 @@ fn affected_tests_of_merge(root: &Path, run: &StoredRun) -> Result<Value, String
                 run.id
             ));
         };
-        let report = affected_tests(root, &stored)?;
+        let report = affected_in(root, &stored, current)?;
         for (rank, bucket) in BUCKETS.iter().enumerate() {
             for test in report[*bucket].as_array().into_iter().flatten() {
                 let key = (
@@ -871,11 +875,49 @@ fn affected_tests_of_merge(root: &Path, run: &StoredRun) -> Result<Value, String
 pub const DID_NOT_PASS: &str = "did not pass in the run";
 
 pub fn affected_tests(root: &Path, run: &StoredRun) -> Result<Value, String> {
+    // A merge can have many parts that measured the same files. Parse
+    // today's checkout once per query, comparing it with each part's own
+    // manifest and probes, including the parts of a nested merge.
+    affected_in(root, run, &mut CurrentSources::default())
+}
+
+#[derive(Default)]
+struct CurrentSources {
+    files: FileManifest,
+    rust: BTreeMap<String, RustFile>,
+}
+
+struct RustFile {
+    source: String,
+    outline: std::cell::OnceCell<crate::rust_reads::Outline>,
+}
+
+impl RustFile {
+    // The positions of embedded files refer to the very text parsed.
+    // Keep both together and only parse files the query needs.
+    fn get<'a>(files: &'a mut BTreeMap<String, Self>, root: &Path, file: &str) -> &'a Self {
+        files.entry(file.to_owned()).or_insert_with(|| Self {
+            source: fs::read_to_string(root.join(file)).unwrap_or_default(),
+            outline: std::cell::OnceCell::new(),
+        })
+    }
+
+    fn outline(&self) -> &crate::rust_reads::Outline {
+        self.outline
+            .get_or_init(|| crate::rust_reads::outline(&self.source).unwrap_or_default())
+    }
+}
+
+fn affected_in(
+    root: &Path,
+    run: &StoredRun,
+    current: &mut CurrentSources,
+) -> Result<Value, String> {
     // What each test ran is recorded when a run is published, beside the
     // code it ran, and a merge records nothing: its parts hold the records,
     // and a merge is answered from them when asked.
     if run.metadata.merged == Some(true) {
-        return affected_tests_of_merge(root, run);
+        return affected_tests_of_merge(root, run, current);
     }
     let stored = load_manifest(run)?;
     // fault-site: source-manifest.affected-tests.read-file
@@ -889,20 +931,23 @@ pub fn affected_tests(root: &Path, run: &StoredRun) -> Result<Value, String> {
     // fault-site: source-manifest.affected-tests.canonicalize-simplified
     let root = crate::workspace::canonicalize_simplified(root).map_err(|e| e.to_string())?;
     let manifest = &stored.manifest;
-    let now = manifest
-        .files
-        .keys()
-        .filter_map(|file| {
-            let path = root.join(file);
-            let canonical = crate::workspace::canonicalize_simplified(&path).ok()?;
-            if !canonical.starts_with(&root) || !canonical.is_file() {
-                return None;
-            }
-            // fault-site: source-manifest.affected-tests.read-to-string
-            let text = fs::read_to_string(canonical).ok()?;
-            Some((file.clone(), FileFingerprint::read(file, &text)))
-        })
-        .collect::<FileManifest>();
+    let now = &mut current.files;
+    for file in manifest.files.keys() {
+        if now.contains_key(file) {
+            continue;
+        }
+        let path = root.join(file);
+        let Ok(canonical) = crate::workspace::canonicalize_simplified(&path) else {
+            continue;
+        };
+        if !canonical.starts_with(&root) || !canonical.is_file() {
+            continue;
+        }
+        // fault-site: source-manifest.affected-tests.read-to-string
+        if let Ok(text) = fs::read_to_string(canonical) {
+            now.insert(file.clone(), FileFingerprint::read(file, &text));
+        }
+    }
     let changes = manifest
         .files
         .keys()
@@ -1043,7 +1088,9 @@ pub fn affected_tests(root: &Path, run: &StoredRun) -> Result<Value, String> {
     // change to the declaration that embeds it, and reaches the tests that
     // ran that declaration -- or, embedded in a constant or a table no probe
     // sits in, the tests that ran code in its file.
-    let embedded = embedded_files(&root, manifest, &now, &changes, |file| !helper(file));
+    let embedded = embedded_files(&root, manifest, now, &mut current.rust, &changes, |file| {
+        !helper(file)
+    });
     // Changed code no probe of the run measured: the build that ran the tests
     // never compiled it (another platform's, a feature left off) or ran it
     // only while compiling (a `const fn`). No test's record can say what it
@@ -1087,10 +1134,7 @@ pub fn affected_tests(root: &Path, run: &StoredRun) -> Result<Value, String> {
             else {
                 return None;
             };
-            let outline = fs::read_to_string(root.join(file))
-                .ok()
-                .and_then(|source| crate::rust_reads::outline(&source))
-                .unwrap_or_default();
+            let outline = RustFile::get(&mut current.rust, &root, file).outline();
             let tests = outline
                 .test_modules
                 .iter()
@@ -1692,6 +1736,7 @@ fn embedded_files(
     root: &Path,
     manifest: &InputManifest,
     now: &FileManifest,
+    rust: &mut BTreeMap<String, RustFile>,
     changes: &BTreeMap<&str, FileChange<'_>>,
     measured: impl Fn(&str) -> bool,
 ) -> BTreeMap<String, (String, usize, String)> {
@@ -1714,17 +1759,16 @@ fn embedded_files(
         .keys()
         .filter(|file| file.ends_with(".rs") && measured(file))
     {
-        let Ok(source) = fs::read_to_string(root.join(file)) else {
-            continue;
-        };
+        let input = RustFile::get(rust, root, file);
+        let source = &input.source;
         if !source.contains("include") {
             continue;
         }
         // A file that does not parse embeds nothing Supercov can read.
-        let outline = crate::rust_reads::outline(&source).unwrap_or_default();
+        let outline = input.outline();
         let directory = Path::new(file).parent().unwrap_or(Path::new(""));
         // A path that climbs out of the checkout names nothing in it.
-        let embeds = outline.embeds.into_iter().filter_map(|embed| {
+        let embeds = outline.embeds.iter().filter_map(|embed| {
             crate::test_loads::normal(&directory.join(&embed.path)).map(|path| (embed, path))
         });
         embeds.for_each(|(embed, path)| {

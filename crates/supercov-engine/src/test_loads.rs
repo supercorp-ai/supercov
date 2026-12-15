@@ -13,7 +13,7 @@
 use crate::fault_fs as fs;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::{Component, Path, PathBuf},
 };
 
@@ -76,6 +76,9 @@ pub struct Imports {
     rust: RefCell<BTreeMap<String, Option<crate::rust_reads::Outline>>>,
     /// What each file a test names by path names in turn, read once.
     named: RefCell<BTreeMap<String, Vec<String>>>,
+    /// Tests repeat the same literals from shared helpers. Most words
+    /// name nothing, so remember misses too, within this checkout.
+    paths: RefCell<HashMap<String, Option<std::fs::FileType>>>,
 }
 
 impl Imports {
@@ -115,6 +118,7 @@ impl Imports {
             ruby: RefCell::new(BTreeMap::new()),
             rust: RefCell::new(BTreeMap::new()),
             named: RefCell::new(BTreeMap::new()),
+            paths: RefCell::default(),
         }
     }
 
@@ -274,8 +278,16 @@ impl Imports {
             // The first base where the path is a file or a directory.
             let found = bases.iter().find_map(|base| {
                 let named = normal(&Path::new(base).join(path))?;
-                let full = self.root.join(&named);
-                (full.is_file() || full.is_dir()).then(|| (full.is_file(), named))
+                let mut paths = self.paths.borrow_mut();
+                let kind = paths.entry(named.clone()).or_insert_with(|| {
+                    self.root
+                        .join(&named)
+                        .metadata()
+                        .ok()
+                        .map(|info| info.file_type())
+                });
+                let is_file = kind.is_some_and(|kind| kind.is_file());
+                (is_file || kind.is_some_and(|kind| kind.is_dir())).then_some((is_file, named))
             });
             match found {
                 Some((true, file)) => files.push(file),

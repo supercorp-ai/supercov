@@ -14529,6 +14529,45 @@ fn a_rust_run_reads_a_data_file_as_a_helper_and_cargo_configuration_as_every_tes
 }
 
 #[test]
+fn merged_rust_queries_distinguish_embedded_and_runtime_files_across_edits() {
+    let project = Project::empty("rust-merged-files");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn page() -> &'static str {
+    include_str!("../page.txt")
+}
+#[test]
+fn reads_page() { assert_eq!(page(), "one"); }
+#[test]
+fn reads_file() { assert_eq!(std::fs::read_to_string("other.txt").unwrap(), "two"); }
+"#,
+    );
+    project.write("page.txt", "one");
+    project.write("other.txt", "two");
+    project.git(&["init", "-q"]);
+    let measure = || {
+        project
+            .supercov(&["--", "cargo", "test", "--lib"])
+            .succeeds();
+        project.latest()
+    };
+    let first = measure();
+    let second = measure();
+    project.supercov(&["merge", &first, &second]).succeeds();
+    let selected = || {
+        project
+            .supercov(&["runs", "latest", "tests", "affected", "--names"])
+            .succeeds()
+    };
+    project.write("page.txt", "new page");
+    assert_eq!(selected().trim(), "reads_page");
+    project.write("page.txt", "one");
+    project.write("other.txt", "new file");
+    assert_eq!(selected().trim(), "reads_file");
+}
+
+#[test]
 fn tests_affected_reads_formatting_other_runners_and_dependencies_apart() {
     let project = Project::cart("affected-shapes");
     project.write("vitest.config.js", "export default {};\n");
@@ -15240,6 +15279,33 @@ fn tests_affected_on_a_merge_counts_a_test_both_parents_ran_once() {
     );
     assert_eq!(json["data"]["summary"]["tests"], 3);
     assert_eq!(json["data"]["summary"]["unaffected"], 2);
+    // The parts share a checkout. A read past the last distinct file
+    // would mean we fingerprinted one of them again for the second part.
+    use supercov_engine::{run_store, source_manifest};
+    let inventory = run_store::discover_runs(&project.root).unwrap();
+    let mut files = std::collections::BTreeSet::new();
+    for id in [&first, &second] {
+        let run = run_store::select_run(&inventory, Some(id)).unwrap();
+        let stored = source_manifest::load_manifest(run).unwrap();
+        files.extend(stored.manifest.files.into_keys());
+    }
+    let next = format!(
+        "fs.read_to_string#source-manifest.affected-tests.read-to-string@{}",
+        files.len() + 1
+    );
+    let once = project.supercov_with(
+        &["runs", "latest", "tests", "affected", "--json"],
+        &[("SUPERCOV_TEST_FAULT", &next)],
+    );
+    assert!(
+        !fired_at(
+            &once.stderr(),
+            "source-manifest.affected-tests.read-to-string"
+        ),
+        "{}",
+        once.stderr()
+    );
+    assert_eq!(once.json()["data"], json["data"]);
     // The runs it was merged from are looked up in the store, listed again;
     // a store that cannot be listed cannot answer.
     let unlisted = project.supercov_with(
