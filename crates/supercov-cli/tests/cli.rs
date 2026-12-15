@@ -8657,10 +8657,11 @@ fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
     use supercov_engine::evidence_archive::read_archive;
     let project = Project::empty("node-many-phases");
     project.write("package.json", r#"{"type":"module"}"#);
+    // The last assertion comes after the 262,144-event block boundary.
     let work = "  n++;\n".repeat(150);
     project.write(
         "src/value.js",
-        &format!("export function add(n) {{\n{work}  if (n % 2 === 0 && n < 214) {{\n    return n + 1;\n  }}\n  if (n === 277) {{\n    return -n;\n  }}\n  return n || 0;\n}}\n"),
+        &format!("export function add(n) {{\n{work}  if (n % 2 === 0 && n < 214) {{\n    return n + 1;\n  }}\n  if (n === 1949) {{\n    return -n;\n  }}\n  return n || 0;\n}}\n"),
     );
     project.write(
         "test/add.test.js",
@@ -8668,8 +8669,8 @@ fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
 import assert from 'node:assert/strict';
 import { add } from '../src/value.js';
 test('adds', () => {
-  for (let i = 0; i < 128; i++) {
-    const expected = i === 127 ? -277 : i + 150 + Number(i % 2 === 0 && i < 64);
+  for (let i = 0; i < 1800; i++) {
+    const expected = i === 1799 ? -1949 : i + 150 + Number(i % 2 === 0 && i < 64);
     assert.equal(add(i), expected);
   }
 });
@@ -8713,6 +8714,36 @@ test('adds', () => {
         .join(id)
         .join("query-index.v1.bin");
     let original = std::fs::read(&index).unwrap();
+    // Publication and rebuilding both use phase summaries. Check them
+    // against the full report too, including every vector and line relation.
+    {
+        use supercov_engine::{coverage_index, query_index, run_store};
+        let inventory = run_store::discover_runs(&project.root).unwrap();
+        let stored = run_store::select_run(&inventory, Some(id)).unwrap();
+        let report = run_store::analyze_stored_run(stored).unwrap();
+        let sections = coverage_index::coverage_index_sections(&report).unwrap();
+        // A caller can also supply one full view at a time. It should
+        // produce the same coverage sections, before any mutation data.
+        use coverage_index::{CoverageIndexError, CoverageViewId};
+        let streamed = coverage_index::coverage_index_sections_with_whole_passed(
+            [
+                (CoverageViewId::All, &report.view),
+                (CoverageViewId::Passed, &report.filters.passed),
+                (CoverageViewId::Failed, &report.filters.failed),
+            ]
+            .map(Ok::<_, CoverageIndexError>),
+            report.passed_is_whole,
+        )
+        .unwrap();
+        assert!(!streamed.is_empty() && sections.starts_with(&streamed));
+        let identity = run_store::query_index_identity(stored).unwrap();
+        let full = index.with_file_name("full-report.bin");
+        query_index::write_query_index(&sections, &identity, &full).unwrap();
+        assert!(
+            original == std::fs::read(full).unwrap(),
+            "publication differs from the full report"
+        );
+    }
     std::fs::remove_file(&index).unwrap();
     let summary = project.supercov(&["runs", id, "--json"]).json();
     assert_eq!(summary["data"]["transport"]["scopedServerRecords"], events);
@@ -8722,20 +8753,22 @@ test('adds', () => {
         "the archived observations rebuilt a different index"
     );
     // The branch is taken in 32 of the first 64 phases. No later
-    // occurrence of those probes may stand in for the other 96 phases.
+    // occurrence of those probes may stand in for the other 1768 phases.
     let reply = project
         .supercov(&["runs", id, "decision", "src/value.js:152", "--json"])
         .json();
-    let vectors = &reply["data"]["decisions"][0]["vectors"];
-    assert_eq!(vectors.as_array().map(Vec::len), Some(3), "{reply}");
+    // The phase lists can push the second and third vectors onto later pages.
+    let decision = &reply["data"]["decisions"][0];
+    assert_eq!(decision["totals"]["vectorObservations"], 3, "{reply}");
+    assert_eq!(decision["covered"], true, "{reply}");
     for (place, count) in [
-        ("src/value.js:2", 128),
-        ("src/value.js:151", 128),
+        ("src/value.js:2", 1800),
+        ("src/value.js:151", 1800),
         ("src/value.js:153", 32),
-        ("src/value.js:155", 96),
+        ("src/value.js:155", 1768),
         // Only the last assertion observes this hit, in the second block.
         ("src/value.js:156", 1),
-        ("src/value.js:158", 95),
+        ("src/value.js:158", 1767),
     ] {
         let line = project
             .supercov(&["runs", id, "line", place, "--json"])

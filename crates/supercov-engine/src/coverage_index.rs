@@ -2060,16 +2060,25 @@ fn coverage_model_record(
 pub fn coverage_index_sections(
     report: &CoverageReport,
 ) -> Result<Vec<QueryIndexSection>, CoverageIndexError> {
+    sections_with_phases(report, &Default::default())
+}
+
+pub(crate) fn sections_with_phases(
+    report: &CoverageReport,
+    phases: &crate::coverage_report::PhaseRows<'_>,
+) -> Result<Vec<QueryIndexSection>, CoverageIndexError> {
     let mut sections = sections_from(
         [
             (CoverageViewId::All, &report.view),
             (CoverageViewId::Passed, &report.filters.passed),
             (CoverageViewId::Failed, &report.filters.failed),
         ]
-        .map(Ok::<_, CoverageIndexError>),
+        .map(|(id, view)| {
+            Ok::<_, CoverageIndexError>((id, (view, phases[id as usize].as_slice())))
+        }),
         report.passed_is_whole,
-        Some(&report.view),
-        |_| &[],
+        Some((&report.view, &phases[CoverageViewId::All as usize])),
+        |&(view, rows)| (view, rows),
     )?;
     sections.extend(mutation_sections(report.mutation.as_ref())?);
     Ok(sections)
@@ -2105,7 +2114,7 @@ where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
-    sections_from(views, passed_is_whole, None, |_| &[])
+    sections_from(views, passed_is_whole, None, |view| (view.borrow(), &[]))
 }
 
 /// Where the whole view's own records lie in each section, as (start, end)
@@ -2215,17 +2224,18 @@ pub(crate) fn sections_for_views<'r, E: From<CoverageIndexError>>(
     views: impl IntoIterator<Item = Result<(CoverageViewId, crate::coverage_report::IndexView<'r>), E>>,
     passed_is_whole: bool,
 ) -> Result<Vec<QueryIndexSection>, E> {
-    sections_from(views, passed_is_whole, None, |built| &built.phases)
+    sections_from(views, passed_is_whole, None, |built| {
+        (&built.view, &built.phases)
+    })
 }
 
 fn sections_from<'r, V, E>(
     views: impl IntoIterator<Item = Result<(CoverageViewId, V), E>>,
     passed_is_whole: bool,
-    whole_view: Option<&crate::coverage_report::CoverageView>,
-    compact: impl Fn(&V) -> &[PhaseRow<'r>],
+    whole_view: Option<(&CoverageView, &[PhaseRow<'r>])>,
+    parts: impl Fn(&V) -> (&CoverageView, &[PhaseRow<'r>]),
 ) -> Result<Vec<QueryIndexSection>, E>
 where
-    V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
     // A test fault stands in for a run past the format's limits, which no
@@ -2324,11 +2334,11 @@ where
             test_hits.len(),
             test_decisions.len(),
         ]);
-        let view = owned.borrow();
-        let rows = compact(&owned);
+        let (view, rows) = parts(&owned);
         let copied = blocks.as_ref().filter(|_| {
             id == CoverageViewId::Passed
-                && whole_view.is_some_and(|whole| copies_whole(whole, view))
+                && whole_view
+                    .is_some_and(|(whole, phases)| phases == rows && copies_whole(whole, view))
         });
         let mut recorded = WholeBlocks::default();
         check_view(view)?;
@@ -6954,16 +6964,13 @@ mod tests {
             whole.filters.passed = whole.view.clone();
             whole.passed_is_whole = true;
             let copied = coverage_index_sections(&whole).unwrap();
-            let mut built = sections_from::<_, CoverageIndexError>(
+            let mut built = coverage_index_sections_from::<_, CoverageIndexError>(
                 [
                     (CoverageViewId::All, &whole.view),
                     (CoverageViewId::Passed, &whole.filters.passed),
                     (CoverageViewId::Failed, &whole.filters.failed),
                 ]
                 .map(Ok),
-                false,
-                None,
-                |_| &[],
             )
             .unwrap();
             built.extend(mutation_sections(whole.mutation.as_ref()).unwrap());
@@ -7001,16 +7008,13 @@ mod tests {
             run.passed_is_whole = false;
             assert!(copies_whole(&run.view, &run.filters.passed));
             let copied = coverage_index_sections(&run).unwrap();
-            let mut built = sections_from::<_, CoverageIndexError>(
+            let mut built = coverage_index_sections_from::<_, CoverageIndexError>(
                 [
                     (CoverageViewId::All, &run.view),
                     (CoverageViewId::Passed, &run.filters.passed),
                     (CoverageViewId::Failed, &run.filters.failed),
                 ]
                 .map(Ok),
-                false,
-                None,
-                |_| &[],
             )
             .unwrap();
             built.extend(mutation_sections(run.mutation.as_ref()).unwrap());
@@ -7044,16 +7048,13 @@ mod tests {
             run.filters.passed = run.view.clone();
             run.view.tests.push(failed);
             run.passed_is_whole = false;
-            let mut sections = sections_from::<_, CoverageIndexError>(
+            let mut sections = coverage_index_sections_from::<_, CoverageIndexError>(
                 [
                     (CoverageViewId::All, &run.view),
                     (CoverageViewId::Passed, &run.filters.passed),
                     (CoverageViewId::Failed, &run.filters.failed),
                 ]
                 .map(Ok),
-                false,
-                None,
-                |_| &[],
             )
             .unwrap();
             sections.extend(mutation_sections(run.mutation.as_ref()).unwrap());
@@ -7195,16 +7196,13 @@ mod tests {
         run.view.tests.push(failed.clone());
         run.filters.failed.tests = vec![failed];
         run.passed_is_whole = false;
-        let mut built = sections_from::<_, CoverageIndexError>(
+        let mut built = coverage_index_sections_from::<_, CoverageIndexError>(
             [
                 (CoverageViewId::All, &run.view),
                 (CoverageViewId::Passed, &run.filters.passed),
                 (CoverageViewId::Failed, &run.filters.failed),
             ]
             .map(Ok),
-            false,
-            None,
-            |_| &[],
         )
         .unwrap();
         built.extend(mutation_sections(run.mutation.as_ref()).unwrap());
