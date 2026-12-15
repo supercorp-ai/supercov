@@ -122,6 +122,38 @@ export function atomicRenameSync(source, destination) {
     renameSync(source, destination);
     fsyncDirectory(dirname(destination));
 }
+// Local attempts name one scope throughout. An assertion-heavy test can
+// repeat a probe millions of times, so send its description once per
+// block and keep one ordered triple per occurrence. Each block has its
+// own tables to bound both temporary strings and the lookup maps.
+function serverBlock(events, start, end) {
+    const probes = [], phases = [], rows = [];
+    const hits = new Map(), other = new Map(), phaseIds = new Map();
+    for (let i = start; i < end; i++) {
+        const event = events[i];
+        const hit = event.type === "hit";
+        const table = hit ? hits : other;
+        const probe = hit ? undefined : event.type === "decision"
+            ? { type: event.type, id: event.id, vector: event.vector }
+            : { type: event.type, id: event.id, outcome: event.outcome };
+        const key = hit ? event.id : JSON.stringify(probe);
+        let id = table.get(key);
+        if (id === undefined) {
+            id = probes.length;
+            table.set(key, id);
+            probes.push(hit ? { type: "hit", id: key } : probe);
+        }
+        let phase = phaseIds.get(event.phaseId);
+        if (phase === undefined) {
+            phase = phases.length;
+            phaseIds.set(event.phaseId, phase);
+            phases.push(event.phaseId);
+        }
+        rows.push([id, phase, event.timestampMs]);
+    }
+    return { probes, phases, rows };
+}
+
 /**
  * Append one test's evidence to this writer's own journal.
  *
@@ -179,12 +211,24 @@ export function appendEvidenceRecord(directory, prefix, payload) {
         };
         try {
             const head = JSON.stringify(rest);
-            write(head.slice(0, -1) + (head === "{}" ? "" : ",") + '"server":[');
-            for (let at = 0; at < server.length; at += batch) {
-                const part = JSON.stringify(server.slice(at, at + batch));
-                write((at ? "," : "") + part.slice(1, -1));
+            write(head.slice(0, -1) + (head === "{}" ? "" : ",") + '"server":');
+            if (server[0].type === "inline-values" && server.every((event, i) =>
+                i === 0 || (event.scope === "previous" && event.request === undefined &&
+                    Number.isSafeInteger(event.timestampMs)))) {
+                write('{"scope":' + JSON.stringify(server[0].scope) + ',"blocks":[');
+                for (let at = 1; at < server.length; at += batch) {
+                    const block = serverBlock(server, at, Math.min(at + batch, server.length));
+                    write((at === 1 ? "" : ",") + JSON.stringify(block));
+                }
+                write("]}}\n");
+            } else {
+                write("[");
+                for (let at = 0; at < server.length; at += batch) {
+                    const part = JSON.stringify(server.slice(at, at + batch));
+                    write((at ? "," : "") + part.slice(1, -1));
+                }
+                write("]}\n");
             }
-            write("]}\n");
             fsyncSync(descriptor);
         }
         finally {

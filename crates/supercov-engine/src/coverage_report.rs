@@ -595,8 +595,9 @@ pub struct ExecutionScope {
 /// A server can report the same probe and value millions of times.
 /// Share only this immutable part. Every occurrence has its own clock,
 /// request, phase and scope and still serializes as a full record.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct ServerProbe {
     #[serde(rename = "type")]
     pub record_type: String,
@@ -839,6 +840,78 @@ pub struct TestResultRecord<S> {
     pub duration_ms: Option<u64>,
 }
 
+/// A large local Node result records each probe and phase once per
+/// block. Only the repeated names are shared. Each occurrence keeps its
+/// own time and position, even on a return to a previous phase.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct InlineAttempt {
+    scope: ExecutionScope,
+    blocks: Vec<ServerBlock>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct ServerBlock {
+    probes: Vec<ServerProbe>,
+    phases: Vec<Option<String>>,
+    rows: Vec<(usize, usize, i64)>,
+}
+
+impl InlineAttempt {
+    fn into_records(self) -> Result<Vec<ServerRecord>, &'static str> {
+        let scope = Some(std::sync::Arc::new(self.scope));
+        let mut records =
+            Vec::with_capacity(1 + self.blocks.iter().map(|b| b.rows.len()).sum::<usize>());
+        records.push(ServerRecord {
+            probe: ServerProbe {
+                record_type: "inline-values".into(),
+                vector: None,
+                id: None,
+                outcome: None,
+            }
+            .into(),
+            context: ServerContext {
+                scope: scope.clone(),
+                phase_id: None,
+                timestamp_ms: None,
+                request: None,
+            }
+            .into(),
+        });
+        for block in self.blocks {
+            let probes: Vec<_> = block.probes.into_iter().map(std::sync::Arc::new).collect();
+            let mut last = None;
+            let mut context = records[0].context.clone();
+            for (id, phase, time) in block.rows {
+                let probe = probes.get(id).ok_or("unknown inline server probe")?.clone();
+                if last != Some((phase, time)) {
+                    let phase_id = block
+                        .phases
+                        .get(phase)
+                        .ok_or("unknown inline server phase")?
+                        .clone();
+                    context = ServerContext {
+                        scope: scope.clone(),
+                        phase_id,
+                        timestamp_ms: Some(time),
+                        request: None,
+                    }
+                    .into();
+                    last = Some((phase, time));
+                }
+                records.push(ServerRecord {
+                    probe,
+                    context: context.clone(),
+                });
+            }
+        }
+        Ok(records)
+    }
+}
+
 // The JavaScript writer can also refer to the preceding scope within
 // one result. A standalone server journal never accepts that reference.
 #[cfg(test)]
@@ -855,7 +928,9 @@ fn inline_server_schema(generator: &mut schemars::SchemaGenerator) -> schemars::
         }
     }
     if generator.contract().is_deserialize() {
-        generator.subschema_for::<Vec<ServerRecordWire<InlineScope>>>()
+        schemars::json_schema!({
+            "anyOf": [generator.subschema_for::<Vec<ServerRecordWire<InlineScope>>>(), generator.subschema_for::<InlineAttempt>()]
+        })
     } else {
         generator.subschema_for::<Vec<ServerRecord>>()
     }
@@ -871,7 +946,12 @@ fn server_records<'de, D: serde::Deserializer<'de>>(
     impl<'de> serde::de::Visitor<'de> for Records {
         type Value = Vec<ServerRecord>;
         fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
-            out.write_str("an array of server records")
+            out.write_str("an array of server records or a local attempt")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            InlineAttempt::deserialize(serde::de::value::MapAccessDeserializer::new(map))?
+                .into_records()
+                .map_err(serde::de::Error::custom)
         }
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
             self,
@@ -926,7 +1006,7 @@ fn server_records<'de, D: serde::Deserializer<'de>>(
             Ok(records)
         }
     }
-    deserializer.deserialize_seq(Records)
+    deserializer.deserialize_any(Records)
 }
 
 /// Parse only for the initial JavaScript coverage view. The archive keeps
@@ -9103,6 +9183,49 @@ mod tests {
     }
 
     #[test]
+    fn inline_server_blocks_keep_order_and_validate_each_reference() {
+        let mut result = serde_json::to_value(raw("t", 0, "passed", &[])).unwrap();
+        let scope = serde_json::json!({
+            "version":1,"runId":"run","workerId":"w","testId":"t","testKey":"t","retry":0,"attemptId":"a"
+        });
+        let mut block = serde_json::json!({
+            "phases": [null, "assertion"],
+            "probes": [{"type":"hit","id":"a"}, {"type":"logical","id":"b","outcome":"RT"}],
+            "rows": [[0,0,9],[1,1,7],[0,1,7],[0,1,8]]
+        });
+        result["server"] = serde_json::json!({"scope":scope, "blocks":[block, block]});
+        let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
+        let mut events = vec![serde_json::json!({"type":"inline-values","scope":scope})];
+        for _ in 0..2 {
+            events.extend([
+                serde_json::json!({"type":"hit","id":"a","timestampMs":9,"scope":scope}),
+                serde_json::json!({"type":"logical","id":"b","outcome":"RT","timestampMs":7,"phaseId":"assertion","scope":scope}),
+                serde_json::json!({"type":"hit","id":"a","timestampMs":7,"phaseId":"assertion","scope":scope}),
+                serde_json::json!({"type":"hit","id":"a","timestampMs":8,"phaseId":"assertion","scope":scope}),
+            ]);
+        }
+        assert_eq!(
+            serde_json::to_value(&read.server).unwrap(),
+            serde_json::Value::Array(events)
+        );
+        for (row, message) in [
+            ([2, 0, 1], "unknown inline server probe"),
+            ([0, 2, 1], "unknown inline server phase"),
+        ] {
+            block["rows"][3] = serde_json::json!(row);
+            result["server"]["blocks"][1] = block.clone();
+            assert!(
+                serde_json::from_value::<RawTestResult>(result.clone())
+                    .unwrap_err()
+                    .to_string()
+                    .contains(message)
+            );
+        }
+        result["server"] = serde_json::json!({});
+        assert!(serde_json::from_value::<RawTestResult>(result).is_err());
+    }
+
+    #[test]
     fn server_records_share_equal_scopes_but_keep_changes_and_omissions() {
         let mut result = serde_json::to_value(raw("t", 0, "passed", &[])).unwrap();
         let scoped = |attempt: &str| {
@@ -9161,7 +9284,7 @@ mod tests {
         result["server"] = serde_json::json!([scoped("a"),{"id":"missing-kind"}]);
         let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
         assert!(error.to_string().contains("missing field `type`"));
-        result["server"] = serde_json::json!({});
+        result["server"] = serde_json::json!(42);
         let error = serde_json::from_value::<RawTestResult>(result).unwrap_err();
         assert!(error.to_string().contains("an array of server records"));
     }

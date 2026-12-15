@@ -102,6 +102,37 @@ test('large event lists stay in one complete result between ordinary records', a
   assert.deepEqual(records(directory), expected);
 });
 
+test('a large local attempt preserves every timestamp, phase and vector across blocks', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-local-block-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const { appendEvidenceRecord } = await import(atomic);
+  const scope = { attemptId: 'owner' };
+  const probes = [
+    { type: 'hit', id: 'hit "\nλ' },
+    { type: 'logical', id: 'logical', outcome: 'RF' },
+    { type: 'comparison', id: 'compare', outcome: 'lt' },
+    { type: 'decision', id: 'choice', vector: { values: [null, true], outcome: true } },
+    { type: 'decision', id: 'choice', vector: { values: [false, null], outcome: false } },
+  ];
+  const events = Array.from({ length: 33001 }, (_, i) => ({
+    ...probes[i % probes.length], timestampMs: 100 + (i % 7),
+    ...(i % 3 ? { phaseId: 'phase ' + (i % 5) } : {}), scope: 'previous',
+  }));
+  const server = [{ type: 'inline-values', scope }, ...events];
+  appendEvidenceRecord(directory, 'node_test', { server });
+  const shared = server.slice();
+  shared[17000] = { ...shared[17000], scope: { attemptId: 'peer' }, request: 3 };
+  appendEvidenceRecord(directory, 'node_test', { server: shared });
+  const [local, other] = records(directory);
+  assert.deepEqual(other.server, shared);
+  assert.deepEqual(local.server.scope, scope);
+  assert.equal(local.server.blocks.length, 3);
+  assert.deepEqual(local.server.blocks.flatMap(({ probes, phases, rows }) =>
+    rows.map(([probe, phase, timestampMs]) => ({
+      ...probes[probe], timestampMs, ...(phases[phase] === null ? {} : { phaseId: phases[phase] }), scope: 'previous',
+    }))), events);
+});
+
 test('large buffered journals preserve order and report a failed write', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-buffered-journal-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
