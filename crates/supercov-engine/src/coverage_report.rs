@@ -857,14 +857,20 @@ struct InlineAttempt {
 struct ServerBlock {
     probes: Vec<ServerProbe>,
     phases: Vec<Option<String>>,
-    rows: Vec<(usize, usize, i64)>,
+    rows: Vec<(usize, i64, Vec<usize>)>,
 }
 
 impl InlineAttempt {
     fn into_records(self) -> Result<Vec<ServerRecord>, &'static str> {
         let scope = Some(std::sync::Arc::new(self.scope));
-        let mut records =
-            Vec::with_capacity(1 + self.blocks.iter().map(|b| b.rows.len()).sum::<usize>());
+        let mut records = Vec::with_capacity(
+            1 + self
+                .blocks
+                .iter()
+                .flat_map(|b| &b.rows)
+                .map(|(_, _, ids)| ids.len())
+                .sum::<usize>(),
+        );
         records.push(ServerRecord {
             probe: ServerProbe {
                 record_type: "inline-values".into(),
@@ -883,29 +889,25 @@ impl InlineAttempt {
         });
         for block in self.blocks {
             let probes: Vec<_> = block.probes.into_iter().map(std::sync::Arc::new).collect();
-            let mut last = None;
-            let mut context = records[0].context.clone();
-            for (id, phase, time) in block.rows {
-                let probe = probes.get(id).ok_or("unknown inline server probe")?.clone();
-                if last != Some((phase, time)) {
-                    let phase_id = block
-                        .phases
-                        .get(phase)
-                        .ok_or("unknown inline server phase")?
-                        .clone();
-                    context = ServerContext {
-                        scope: scope.clone(),
-                        phase_id,
-                        timestamp_ms: Some(time),
-                        request: None,
-                    }
-                    .into();
-                    last = Some((phase, time));
-                }
-                records.push(ServerRecord {
-                    probe,
-                    context: context.clone(),
+            for (phase, time, ids) in block.rows {
+                let phase_id = block
+                    .phases
+                    .get(phase)
+                    .ok_or("unknown inline server phase")?
+                    .clone();
+                let context = std::sync::Arc::new(ServerContext {
+                    scope: scope.clone(),
+                    phase_id,
+                    timestamp_ms: Some(time),
+                    request: None,
                 });
+                for id in ids {
+                    let probe = probes.get(id).ok_or("unknown inline server probe")?.clone();
+                    records.push(ServerRecord {
+                        probe,
+                        context: context.clone(),
+                    });
+                }
             }
         }
         Ok(records)
@@ -9191,7 +9193,7 @@ mod tests {
         let mut block = serde_json::json!({
             "phases": [null, "assertion"],
             "probes": [{"type":"hit","id":"a"}, {"type":"logical","id":"b","outcome":"RT"}],
-            "rows": [[0,0,9],[1,1,7],[0,1,7],[0,1,8]]
+            "rows": [[0,9,[0]],[1,7,[1,0]],[1,8,[0]]]
         });
         result["server"] = serde_json::json!({"scope":scope, "blocks":[block, block]});
         let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
@@ -9209,10 +9211,10 @@ mod tests {
             serde_json::Value::Array(events)
         );
         for (row, message) in [
-            ([2, 0, 1], "unknown inline server probe"),
-            ([0, 2, 1], "unknown inline server phase"),
+            ((0, 1, [0, 2]), "unknown inline server probe"),
+            ((2, 1, [0, 0]), "unknown inline server phase"),
         ] {
-            block["rows"][3] = serde_json::json!(row);
+            block["rows"][2] = serde_json::json!(row);
             result["server"]["blocks"][1] = block.clone();
             assert!(
                 serde_json::from_value::<RawTestResult>(result.clone())

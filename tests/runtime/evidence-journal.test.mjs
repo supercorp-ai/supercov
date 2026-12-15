@@ -115,8 +115,8 @@ test('a large local attempt preserves every timestamp, phase and vector across b
     { type: 'decision', id: 'choice', vector: { values: [false, null], outcome: false } },
   ];
   const events = Array.from({ length: 33001 }, (_, i) => ({
-    ...probes[i % probes.length], timestampMs: 100 + (i % 7),
-    ...(i % 3 ? { phaseId: 'phase ' + (i % 5) } : {}), scope: 'previous',
+    ...probes[i % probes.length], timestampMs: 100 + (Math.floor(i / 10) % 7),
+    ...(i % 30 < 20 ? { phaseId: 'phase ' + (Math.floor(i / 5) % 5) } : {}), scope: 'previous',
   }));
   const server = [{ type: 'inline-values', scope }, ...events];
   appendEvidenceRecord(directory, 'node_test', { server });
@@ -127,10 +127,11 @@ test('a large local attempt preserves every timestamp, phase and vector across b
   assert.deepEqual(other.server, shared);
   assert.deepEqual(local.server.scope, scope);
   assert.equal(local.server.blocks.length, 3);
+  assert.ok(local.server.blocks[0].rows.some(([, , ids]) => ids.length > 1));
   assert.deepEqual(local.server.blocks.flatMap(({ probes, phases, rows }) =>
-    rows.map(([probe, phase, timestampMs]) => ({
+    rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => ({
       ...probes[probe], timestampMs, ...(phases[phase] === null ? {} : { phaseId: phases[phase] }), scope: 'previous',
-    }))), events);
+    })))), events);
 });
 
 test('large buffered journals preserve order and report a failed write', async t => {

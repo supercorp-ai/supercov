@@ -8645,7 +8645,8 @@ test('adds', () => {
     assert!(blocks.len() >= 2);
     let events: usize = blocks
         .iter()
-        .map(|block| block["rows"].as_array().unwrap().len())
+        .flat_map(|block| block["rows"].as_array().unwrap())
+        .map(|row| row[2].as_array().unwrap().len())
         .sum();
     let summary = project.supercov(&["runs", id, "--json"]).json();
     assert_eq!(summary["data"]["transport"]["scopedServerRecords"], events);

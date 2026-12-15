@@ -90,10 +90,10 @@ function* blockBatches(bytes) {
     const next = bytes.indexOf('},{"probes":[', start);
     const end = next < 0 ? bytes.length : next + 1;
     const { probes, phases, rows } = JSON.parse(bytes.subarray(start, end));
-    yield rows.map(([probe, phase, timestampMs]) => {
+    yield rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => {
       assert.ok(probe in probes && phase in phases && Number.isSafeInteger(timestampMs));
       return { ...probes[probe], timestampMs, ...(phases[phase] === null ? {} : { phaseId: phases[phase] }), scope: 'previous' };
-    });
+    }));
     start = end + 1;
   }
 }

@@ -124,11 +124,13 @@ export function atomicRenameSync(source, destination) {
 }
 // Local attempts name one scope throughout. An assertion-heavy test can
 // repeat a probe millions of times, so send its description once per
-// block and keep one ordered triple per occurrence. Each block has its
+// block. Adjacent events at the same time and in the same phase share
+// those two values, in their original order. Each block has its
 // own tables to bound both temporary strings and the lookup maps.
 function serverBlock(events, start, end) {
     const probes = [], phases = [], rows = [];
     const hits = new Map(), other = new Map(), phaseIds = new Map();
+    let row, previousPhase;
     for (let i = start; i < end; i++) {
         const event = events[i];
         const hit = event.type === "hit";
@@ -143,13 +145,18 @@ function serverBlock(events, start, end) {
             table.set(key, id);
             probes.push(hit ? { type: "hit", id: key } : probe);
         }
-        let phase = phaseIds.get(event.phaseId);
-        if (phase === undefined) {
-            phase = phases.length;
-            phaseIds.set(event.phaseId, phase);
-            phases.push(event.phaseId);
+        if (!row || event.phaseId !== previousPhase || event.timestampMs !== row[1]) {
+            previousPhase = event.phaseId;
+            let phase = phaseIds.get(previousPhase);
+            if (phase === undefined) {
+                phase = phases.length;
+                phaseIds.set(previousPhase, phase);
+                phases.push(previousPhase);
+            }
+            row = [phase, event.timestampMs, []];
+            rows.push(row);
         }
-        rows.push([id, phase, event.timestampMs]);
+        row[2].push(id);
     }
     return { probes, phases, rows };
 }

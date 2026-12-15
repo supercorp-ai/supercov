@@ -816,7 +816,7 @@ type RuntimeSnapshot, read = closed {
 type ServerBlock, read = closed {
   probes: [ServerProbe]
   phases: [string | null]
-  rows: [(uint, uint, int)]
+  rows: [(uint, int, [uint])]
 }
 
 type ServerProbe, read = closed {
