@@ -110,6 +110,11 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }} -p supercov
       - name: Build native binary against glibc ${{ matrix.glibc }}
         if: matrix.glibc
+        # Each nextest attempt starts a fresh CLI. Start mimalloc at 128 MiB
+        # instead of 1 GiB on Linux x64. Larger reports can still grow, and
+        # the tests themselves inherit no allocator settings.
+        env:
+          CFLAGS_x86_64_unknown_linux_gnu: -DMI_DEFAULT_ARENA_RESERVE=131072
         run: cargo zigbuild --release --target ${{ matrix.target }}.${{ matrix.glibc }} -p supercov
       - name: Build static musl binary
         if: matrix.musl
