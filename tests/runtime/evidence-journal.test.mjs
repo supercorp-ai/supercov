@@ -185,6 +185,49 @@ test('large Node attempts match durable journals when an earlier assertion resum
   assert.deepEqual(local, readScopedServerEvidence(scope, observe(false)).slice(1));
 });
 
+test('a returning assertion updates its original decisions even after adding a new vector', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-returning-phase-'));
+  const env = process.env;
+  process.env = { ...env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' };
+  t.after(() => {
+    process.env = env;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const runtime = await import('../../runtime/javascript/runtime.mjs');
+  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const scope = runnerExecutionScope({ runner: 'node:test', name: 'resumes' });
+  runtime.beginBufferedServerEvidence(scope);
+  const file = runtime.registerProbeV2({ key: 'resume', points: 0, decisionWidths: [2, 31] });
+  const visit = (phaseId, time, value) => {
+    Date.now = () => time;
+    runtime.withCoverageCarrier({ version: 1, scope, phaseId }, () => {
+      for (const index of [0, 1]) {
+        runtime.mcdcEndV2(file, index, value ? 2 : 1, value);
+        const frame = runtime.mcdcBegin('~dresume.' + index, file.decisionWidths[index]);
+        runtime.mcdcCondition(frame, 0, value);
+        runtime.mcdcEnd(frame, value);
+      }
+    });
+  };
+  const original = Date.now;
+  try {
+    visit('first', 10, true);
+    visit('second', 11, true);
+    visit('first', 12, false);
+    visit('second', 13, true);
+    visit('first', 14, false);
+    visit('third', 15, true);
+    visit('first', 16, true);
+  } finally { Date.now = original; }
+  const events = runtime.flushBufferedServerEvidence(scope, true).slice(1);
+  assert.deepEqual(events, [
+    ['first', 16, true], ['second', 13, true], ['first', 14, false], ['third', 15, true],
+  ].flatMap(([phaseId, timestampMs, outcome]) => [2, 31].map((width, i) => ({
+    type: 'decision', id: '~dresume.' + i, timestampMs, phaseId, scope,
+    vector: { outcome, values: [outcome, ...Array(width - 1).fill(null)] },
+  }))));
+});
+
 test('large buffered journals preserve order and report a failed write', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-buffered-journal-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -217,4 +260,55 @@ test('large buffered journals preserve order and report a failed write', async t
   const blocked = record('blocked', 1);
   fs.mkdirSync(serverEvidencePath(blocked), { recursive: true });
   assert.throws(() => runtime.flushBufferedServerEvidence(blocked), { code: 'SUPERCOV_EVIDENCE_TRANSPORT_FAILED' });
+});
+
+test('repeated probes stay with the attempt that is active when they run', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-alternating-attempts-'));
+  const env = process.env;
+  const now = Date.now;
+  process.env = { ...env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' };
+  t.after(() => {
+    Date.now = now;
+    process.env = env;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const runtime = await import('../../runtime/javascript/runtime.mjs');
+  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const file = runtime.registerProbeV2({ key: 'overlap', points: 1, decisionWidths: [2] });
+  const [a, b] = ['first', 'second'].map(name => runnerExecutionScope({ runner: 'node:test', name }));
+  runtime.beginBufferedServerEvidence(a);
+  runtime.beginBufferedServerEvidence(b);
+  const reach = (scope, phaseId, time) => {
+    Date.now = () => time;
+    runtime.withCoverageCarrier({ version: 1, scope, phaseId }, () => {
+      file.hit(0);
+      file.end(0, 2, 1);
+    });
+  };
+  const observed = () => runtime.coverageSnapshot().decisions.find(d => d.id === '~doverlap.0');
+  reach(a, 'before', 21);
+  observed().vectors[0].values[0] = false;
+  reach(b, 'before', 32);
+  reach(a, 'after', 23);
+  reach(b, 'after', 34);
+  reach(a, 'before', 20);
+  const check = (scope, before, after) => {
+    const events = runtime.flushBufferedServerEvidence(scope, true).slice(1);
+    assert.deepEqual(events, [['before', before], ['after', after]].flatMap(([phaseId, timestampMs]) => [
+      { type: 'hit', id: '~poverlap.0', timestampMs, phaseId, scope },
+      { type: 'decision', id: '~doverlap.0', vector: { values: [true, null], outcome: true }, timestampMs, phaseId, scope },
+    ]));
+    events[1].vector.outcome = false;
+  };
+  check(a, 20, 23);
+  reach(b, 'before', 45);
+  check(b, 45, 34);
+  assert.deepEqual(observed().vectors, [{ values: [true, null], outcome: true }]);
+  runtime.resetCoverage();
+  assert.equal(observed(), undefined);
+  runtime.beginBufferedServerEvidence(a);
+  reach(a, 'before', 51);
+  reach(a, 'after', 52);
+  check(a, 51, 52);
+  assert.deepEqual(observed().vectors, [{ values: [true, null], outcome: true }]);
 });

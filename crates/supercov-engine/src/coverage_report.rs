@@ -840,6 +840,11 @@ pub struct TestResultRecord<S> {
     pub duration_ms: Option<u64>,
 }
 
+// The local Node writer switches to probe tables at this many events.
+// A small result can share probes with other tests without repeating a
+// single one itself. Avoid building a second index for those tests.
+const SERVER_BLOCK_SIZE: usize = 16_384;
+
 /// A large local Node result records each probe and phase once per
 /// block. Only the repeated names are shared. Each occurrence keeps its
 /// own time and position, even on a return to a previous phase.
@@ -887,8 +892,20 @@ impl InlineAttempt {
             }
             .into(),
         });
+        let mut unique = crate::interned::FastSet::<std::sync::Arc<ServerProbe>>::default();
         for block in self.blocks {
-            let probes: Vec<_> = block.probes.into_iter().map(std::sync::Arc::new).collect();
+            let probes: Vec<_> = block
+                .probes
+                .into_iter()
+                .map(|probe| {
+                    if let Some(previous) = unique.get(&probe) {
+                        return previous.clone();
+                    }
+                    let shared = std::sync::Arc::new(probe);
+                    unique.insert(shared.clone());
+                    shared
+                })
+                .collect();
             for (phase, time, ids) in block.rows {
                 let phase_id = block
                     .phases
@@ -2758,6 +2775,10 @@ impl References {
 
     fn add(&mut self, obligation: usize, name: &str, ids: &mut Interner) {
         let number = self.number(name, ids);
+        self.add_number(obligation, number);
+    }
+
+    fn add_number(&mut self, obligation: usize, number: u32) {
         if self.by_obligation.len() <= obligation {
             self.by_obligation.resize_with(obligation + 1, Vec::new);
         }
@@ -3320,117 +3341,133 @@ fn build_view<'r>(
             }
         }
 
-        // A record's ids and vector are borrowed, not copied into an event
-        // of their own: a run's millions of server records each made four
-        // or five strings here.
+        // A shared probe describes one hit or one vector. Its entry in this
+        // result's test relation stays the same through all its assertions.
+        // Every occurrence still visits its own phase and time below. The
+        // records hold every probe alive until this lookup is discarded.
+        #[derive(Clone, Copy)]
+        enum Registration<'r> {
+            Hit(usize),
+            Decision(&'r str, &'r McdcVector, usize, usize),
+        }
+        let mut by_probe = FastMap::default();
+        let mut last_context = None;
+        let mut destination = None;
         for record in &raw.server {
             // A writer's note that it records values covers nothing.
             if record.record_type == SERVER_VALUES_RECORD {
                 continue;
             }
-            let (record_id, decision): (&str, Option<&McdcVector>) =
-                if record.record_type == "decision" {
-                    let decision = record.id.as_deref().ok_or_else(|| {
-                        ReportError::InvalidServerRecord("missing decision id".into())
-                    })?;
-                    let vector = record
-                        .vector
-                        .as_ref()
-                        .ok_or_else(|| ReportError::InvalidServerRecord("missing vector".into()))?;
-                    let Some(&slot) = decision_indexes.get(decision) else {
-                        continue;
-                    };
-                    let index = observation_index(
-                        &mut vector_indexes[slot],
-                        &mut vectors_by_decision[slot],
-                        vector,
-                    );
-                    let observations = &mut vectors_by_decision[slot];
-                    observations[index]
-                        .tests
-                        .push(tests_by_hit.number(&id, ids));
-                    tests_by_id
-                        .get_mut(&id)
-                        .expect("registered test")
-                        .decisions
-                        .entry(slot)
-                        .or_default()
-                        .insert(vector);
-                    tests_by_decision[slot].push(tests_by_hit.number(&id, ids));
-                    (decision, Some(vector))
-                } else if record.record_type == "hit" {
-                    let hit = record
-                        .id
-                        .as_ref()
-                        .ok_or_else(|| ReportError::InvalidServerRecord("missing hit id".into()))?;
-                    let number = hit_ids.number(hit, ids);
-                    tests_by_hit.add(number, &id, ids);
-                    tests_by_id
-                        .get_mut(&id)
-                        .expect("registered test")
-                        .hits
-                        .push(number);
-                    (hit.as_str(), None)
-                } else {
-                    return Err(ReportError::InvalidServerRecord(record.record_type.clone()));
-                };
-            let Some(timestamp_ms) = record.context.timestamp_ms else {
-                continue;
-            };
-            // node:test writes its own probes as server records. An absent
-            // phase there means no assertion was active, even if the next
-            // one starts in this millisecond. Keep time correlation for
-            // background requests that carried no test context.
-            let fallback = if raw.provenance.runner == "node:test" && record.context.scope.is_some()
-            {
-                &[][..]
+            let key = std::sync::Arc::as_ptr(&record.probe);
+            let registered = if let Some(&known) = by_probe.get(&key) {
+                known
             } else {
-                ordered_phases.as_slice()
+                let fresh =
+                    if record.record_type == "decision" {
+                        let decision = record.id.as_deref().ok_or_else(|| {
+                            ReportError::InvalidServerRecord("missing decision id".into())
+                        })?;
+                        let vector = record.vector.as_ref().ok_or_else(|| {
+                            ReportError::InvalidServerRecord("missing vector".into())
+                        })?;
+                        let Some(&slot) = decision_indexes.get(decision) else {
+                            continue;
+                        };
+                        let index = observation_index(
+                            &mut vector_indexes[slot],
+                            &mut vectors_by_decision[slot],
+                            vector,
+                        );
+                        let observations = &mut vectors_by_decision[slot];
+                        observations[index]
+                            .tests
+                            .push(tests_by_hit.number(&id, ids));
+                        tests_by_id
+                            .get_mut(&id)
+                            .expect("registered test")
+                            .decisions
+                            .entry(slot)
+                            .or_default()
+                            .insert(vector);
+                        tests_by_decision[slot].push(tests_by_hit.number(&id, ids));
+                        Registration::Decision(decision, vector, slot, index)
+                    } else if record.record_type == "hit" {
+                        let hit = record.id.as_ref().ok_or_else(|| {
+                            ReportError::InvalidServerRecord("missing hit id".into())
+                        })?;
+                        let number = hit_ids.number(hit, ids);
+                        tests_by_hit.add(number, &id, ids);
+                        tests_by_id
+                            .get_mut(&id)
+                            .expect("registered test")
+                            .hits
+                            .push(number);
+                        Registration::Hit(number)
+                    } else {
+                        return Err(ReportError::InvalidServerRecord(record.record_type.clone()));
+                    };
+                if raw.server.len() >= SERVER_BLOCK_SIZE {
+                    by_probe.insert(key, fresh);
+                }
+                fresh
             };
-            let explicit = record.context.phase_id.is_some();
-            let Some(phase_id) = record
-                .context
-                .phase_id
-                .as_deref()
-                .or_else(|| phase_at(fallback, timestamp_ms))
-            else {
+            // One row shares the exact scope, request, timestamp and phase.
+            // Keep each occurrence, looking up that destination once per row.
+            let context = std::sync::Arc::as_ptr(&record.context);
+            if last_context != Some(context) {
+                last_context = Some(context);
+                destination = (|| {
+                    let timestamp_ms = record.context.timestamp_ms?;
+                    // node:test writes its own probes as server records. An absent
+                    // phase there means no assertion was active, even if the next
+                    // one starts in this millisecond. Keep time correlation for
+                    // background requests that carried no test context.
+                    let fallback =
+                        if raw.provenance.runner == "node:test" && record.context.scope.is_some() {
+                            &[][..]
+                        } else {
+                            ordered_phases.as_slice()
+                        };
+                    let explicit = record.context.phase_id.is_some();
+                    let phase_id = record
+                        .context
+                        .phase_id
+                        .as_deref()
+                        .or_else(|| phase_at(fallback, timestamp_ms))?;
+                    let slot = *phases_by_id.get(phase_id)?;
+                    let number = phases_by_hit.number(phase_id, ids);
+                    let tagged = explicit.then(|| explicit_phases_by_hit.number(phase_id, ids));
+                    Some((slot, number, tagged))
+                })();
+            }
+            let Some((phase_slot, number, tagged)) = destination else {
                 continue;
             };
-            let Some(phase) = phases_by_id.get(phase_id).map(|&slot| &mut phases[slot]) else {
-                continue;
-            };
+            let phase = &mut phases[phase_slot];
             phase.server_events += 1;
-            if explicit {
+            if tagged.is_some() {
                 phase.explicit_events += 1;
                 phase.explicit_server_events += 1;
             } else {
                 phase.inferred_events += 1;
                 phase.inferred_server_events += 1;
             }
-            // A record is a hit or a decision, and only a decision carries a
-            // vector.
-            let Some(vector) = decision else {
-                let hit = hit_ids.number(record_id, ids);
-                phase.hits.push(hit);
-                phases_by_hit.add(hit, phase_id, ids);
-                if explicit {
-                    explicit_phases_by_hit.add(hit, phase_id, ids);
+            let (record_id, vector, slot, index) = match registered {
+                Registration::Hit(hit) => {
+                    phase.hits.push(hit);
+                    phases_by_hit.add_number(hit, number);
+                    if let Some(tag) = tagged {
+                        explicit_phases_by_hit.add_number(hit, tag);
+                    }
+                    continue;
                 }
-                continue;
+                Registration::Decision(id, vector, slot, index) => (id, vector, slot, index),
             };
             tree_slot(&mut phase.decisions, record_id).insert(vector);
-            let observation = observation_of(
-                (&decision_indexes, vector_indexes.as_slice()),
-                &mut vectors_by_decision,
-                record_id,
-                vector,
-            )
-            .expect("the record registered its vector above");
-            observation.phases.push(phases_by_hit.number(phase_id, ids));
-            if explicit {
-                observation
-                    .explicit_phases
-                    .push(explicit_phases_by_hit.number(phase_id, ids));
+            let observation = &mut vectors_by_decision[slot][index];
+            observation.phases.push(number);
+            if let Some(tag) = tagged {
+                observation.explicit_phases.push(tag);
             }
         }
     }
@@ -4799,15 +4836,19 @@ fn fold_server_values(raw_results: &mut [RawTestResult]) -> Result<(), ReportErr
     for raw in raw_results.iter_mut() {
         let mut comparisons = BTreeMap::<String, BTreeSet<String>>::new();
         let mut logicals = BTreeMap::<String, BTreeSet<(bool, bool)>>::new();
-        let mut kept = Vec::with_capacity(raw.server.len());
         let mut folded = false;
-        for record in std::mem::take(&mut raw.server) {
+        let mut outcomes = crate::interned::FastSet::default();
+        for record in &raw.server {
             let kind = record.record_type.as_str();
             if kind != "comparison" && kind != "logical" {
-                kept.push(record);
                 continue;
             }
             folded = true;
+            if raw.server.len() >= SERVER_BLOCK_SIZE
+                && !outcomes.insert(std::sync::Arc::as_ptr(&record.probe))
+            {
+                continue;
+            }
             let (Some(id), Some(outcome)) = (&record.id, &record.outcome) else {
                 return Err(ReportError::InvalidServerRecord(format!(
                     "{kind} without its id or outcome"
@@ -4833,13 +4874,13 @@ fn fold_server_values(raw_results: &mut [RawTestResult]) -> Result<(), ReportErr
                 .or_default()
                 .insert((right, truthy));
         }
-        kept.shrink_to_fit();
-        raw.server = kept;
         // A test whose server recorded no value keeps its snapshots as they
         // were.
         if !folded {
             continue;
         }
+        raw.server
+            .retain(|record| !matches!(record.record_type.as_str(), "comparison" | "logical"));
         raw.runtime.push(RuntimeSnapshot {
             logicals: logicals
                 .into_iter()
@@ -5133,7 +5174,14 @@ fn archive_request_from<D>(
     };
     let mut append = |parsed: Vec<RawTestResult>, into: &mut Vec<RawTestResult>| {
         for mut raw in parsed {
-            raw.server.iter_mut().for_each(&mut share);
+            // The writer's block table already interns its probes. Avoid
+            // hashing and retaining those same allocations again per event.
+            let small = raw.server.len() < SERVER_BLOCK_SIZE;
+            for record in &mut raw.server {
+                if small || std::sync::Arc::strong_count(&record.probe) == 1 {
+                    share(record);
+                }
+            }
             into.push(raw);
         }
     };
@@ -5623,8 +5671,14 @@ impl<'a> ProbePlaces<'a> {
         }
         let records = std::mem::take(&mut raw.server);
         raw.server.reserve(records.len());
+        // A small attempt usually has the same probes as other tests,
+        // allocated separately. Share by value across those tests. A large
+        // attempt already shares allocations within its own table. Resolve
+        // each once, keeping the input alive for the life of its key.
+        let large = records.len() >= SERVER_BLOCK_SIZE;
+        let mut local = FastMap::default();
         for record in records {
-            let probes = probes.entry(record.probe.clone()).or_insert_with(|| {
+            let resolve = || {
                 let mut probe = (*record.probe).clone();
                 let mut followers = &[][..];
                 if let Some(id) = probe.id.as_mut() {
@@ -5641,12 +5695,27 @@ impl<'a> ProbePlaces<'a> {
                             ..(*record.probe).clone()
                         })
                     }))
-                    .collect()
-            });
-            raw.server.extend(probes.iter().map(|probe| ServerRecord {
-                probe: probe.clone(),
-                ..record.clone()
-            }));
+                    .collect::<Vec<_>>()
+            };
+            let probes = if large {
+                &local
+                    .entry(std::sync::Arc::as_ptr(&record.probe))
+                    .or_insert_with(|| (record.probe.clone(), resolve()))
+                    .1
+            } else {
+                probes.entry(record.probe.clone()).or_insert_with(resolve)
+            };
+            if let [probe] = probes.as_slice() {
+                raw.server.push(ServerRecord {
+                    probe: probe.clone(),
+                    context: record.context,
+                });
+            } else {
+                raw.server.extend(probes.iter().map(|probe| ServerRecord {
+                    probe: probe.clone(),
+                    context: record.context.clone(),
+                }));
+            }
         }
         raw.server.shrink_to_fit();
     }
