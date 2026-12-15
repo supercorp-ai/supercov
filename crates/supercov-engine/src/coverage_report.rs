@@ -5185,7 +5185,18 @@ fn archive_request_from<D>(
             .filter(|record| record.record_type != SERVER_VALUES_RECORD)
             .count()
     };
+    // A completed Node attempt can transport the events directly in its
+    // result. Count them once, then use the same values header as the
+    // standalone journal. Later writes still join in their original order.
     let mut scoped_server_records = 0;
+    for raw in &mut raw_results {
+        if let [header, events @ ..] = raw.server.as_mut_slice()
+            && header.record_type == "inline-values"
+        {
+            scoped_server_records += events.len();
+            std::sync::Arc::make_mut(&mut header.probe).record_type = SERVER_VALUES_RECORD.into();
+        }
+    }
     let mut scoped_corrupt_records = 0;
     let mut scoped_corrupt_files = 0;
     // A file's records are together and share its scope: the result they

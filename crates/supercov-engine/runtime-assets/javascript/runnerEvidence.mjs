@@ -121,23 +121,7 @@ function inheritingScope() {
 }
 export function readScopedServerEvidence(scope, evidencePath = serverEvidencePath(scope)) {
     try {
-        const buffered = evidencePath?.records;
-        const text = readFileSync(buffered ? evidencePath.path : evidencePath, "utf8");
-        // Another process can write to the same attempt, even before the
-        // test itself flushes. Only reuse the buffer on an exact match.
-        // Keep the header and the order, as in the journal reader below.
-        if (buffered && evidencePath.scope === scope && evidencePath.text === text &&
-            text.startsWith(JSON.stringify({ type: "values", scope }) + "\n")) {
-            const records = [{ type: "values", scope }];
-            // The buffer has already been detached from the runtime. These
-            // are its own event objects, in the order it wrote them.
-            for (const event of buffered.values()) {
-                event.scope = scope;
-                records.push(event);
-            }
-            return records;
-        }
-        return text
+        return readFileSync(evidencePath, "utf8")
             .split("\n")
             .filter(Boolean)
             .map(inheritingScope())
@@ -171,9 +155,9 @@ export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOv
         ...(phases.length > 0 ? { phases } : {}),
         runtime: [],
         browser: [],
-        server: serverEvidenceSource
-            ? readScopedServerEvidence(scope, serverEvidenceSource)
-            : readScopedServerEvidence(scope),
+        server: Array.isArray(serverEvidenceSource)
+            ? serverEvidenceSource
+            : readScopedServerEvidence(scope, serverEvidenceSource),
     };
     // Each attempt journal carries its own scope at every change of
     // writer. Keep those boundaries when copying the events into the test.

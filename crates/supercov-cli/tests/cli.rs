@@ -8513,6 +8513,157 @@ fn a_second_run_restores_the_browser_runtime_the_bundled_modules_import() {
     assert!(file.contains("Lines not executed              0"), "{file}");
 }
 
+/// The normal record is self-contained. A durable run keeps its separate
+/// attempt journal, with the same observations and transport counts.
+#[test]
+fn node_test_stores_local_events_once_and_keeps_durable_journals() {
+    use supercov_engine::evidence_archive::read_archive;
+    let project = Project::empty("node-local-events");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/value.js",
+        "export function sign(n) {\n  if (n > 0) return 1;\n  return 0;\n}\n",
+    );
+    project.write(
+        "test/sign.test.js",
+        r#"import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { sign } from '../src/value.js';
+test('positive', t => {
+  t.after(() => assert.equal(sign(0), 0));
+  assert.equal(sign(2), 1);
+});
+"#,
+    );
+    project.git(&["init", "-q"]);
+    let measure = |durable: &str| {
+        project
+            .supercov_with(
+                &["--", "node", "--test"],
+                &[("SUPERCOV_DURABLE_EVIDENCE_EACH_TEST", durable)],
+            )
+            .succeeds();
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        let run = project.supercov(&["runs", "--json"]).json();
+        let id = run["data"]["runs"][0]["id"].as_str().unwrap();
+        let entries = read_archive(
+            &project
+                .root
+                .join(".supercov/runs")
+                .join(id)
+                .join("evidence.raw.gz"),
+        )
+        .unwrap();
+        let result = entries
+            .iter()
+            .find(|entry| entry.path.ends_with(".mcdc.jsonl"))
+            .unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&result.contents).unwrap();
+        let server = record["server"].as_array().unwrap();
+        assert_eq!(server[0]["scope"], record["scope"]);
+        assert!(server.len() > 2);
+        assert!(server[1..].iter().all(|event| event["scope"] == "previous"));
+        let file = format!(
+            "server/attempts/{}.jsonl",
+            record["scope"]["attemptId"].as_str().unwrap()
+        );
+        assert_eq!(
+            entries.iter().any(|entry| entry.path == file),
+            durable == "1"
+        );
+        assert_eq!(
+            summary["data"]["transport"]["scopedServerRecords"],
+            server.len() - 1
+        );
+        let vectors = project
+            .supercov(&["runs", id, "decision", "src/value.js:2", "--json"])
+            .json();
+        let decision = &vectors["data"]["decisions"][0];
+        assert_eq!(decision["vectors"].as_array().unwrap().len(), 2);
+        (
+            summary["data"]["coverage"].clone(),
+            server.len(),
+            decision["conditions"].clone(),
+        )
+    };
+    assert_eq!(measure("0"), measure("1"));
+}
+
+/// Work started in one test can arrive after its result was written.
+/// It belongs to the original attempt even while another test runs.
+#[test]
+fn node_test_joins_late_events_to_the_completed_attempt() {
+    let project = Project::empty("node-late-events");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/value.js",
+        "export function sign(n) {\n  if (n > 0) return 1;\n  return 0;\n}\n",
+    );
+    project.write(
+        "test/sign.test.js",
+        r#"import { test } from 'node:test';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import assert from 'node:assert/strict';
+import { sign } from '../src/value.js';
+let later;
+test('owner', () => {
+  assert.equal(sign(1), 1);
+  later = AsyncLocalStorage.bind(() => sign(0));
+});
+test('neighbour', () => assert.equal(later(), 0));
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "decision", "src/value.js:2", "--json"])
+        .json();
+    let decision = &reply["data"]["decisions"][0];
+    assert_eq!(
+        decision["vectors"].as_array().map(Vec::len),
+        Some(2),
+        "{reply}"
+    );
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/value.js:3", "--json"])
+        .json();
+    assert_eq!(line["data"]["totalTests"], 1, "{line}");
+    assert_eq!(line["data"]["tests"][0]["name"], "owner", "{line}");
+}
+
+/// Even when a test has no separate attempt journal, its last write
+/// must be complete before Supercov can publish a run.
+#[test]
+fn node_test_rejects_a_truncated_local_result() {
+    let project = Project::empty("node-torn-result");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write("src/value.js", "export function value() { return 1; }\n");
+    project.write(
+        "test/value.test.js",
+        r#"import { test } from 'node:test';
+import { readFileSync, readdirSync, truncateSync } from 'node:fs';
+import { join } from 'node:path';
+import { value } from '../src/value.js';
+test('local', () => { value(); });
+process.on('exit', () => {
+  const dir = process.env.SUPERCOV_EVIDENCE_DIR;
+  const path = join(dir, readdirSync(dir).find(name => name.endsWith('.mcdc.jsonl')));
+  const bytes = readFileSync(path);
+  if (JSON.parse(bytes).server[0].type === 'inline-values') truncateSync(path, bytes.length - 1);
+});
+"#,
+    );
+    project.git(&["init", "-q"]);
+    let run = project.supercov(&["--", "node", "--test"]);
+    assert_ne!(run.code(), 0);
+    assert!(
+        run.stderr()
+            .contains(".mcdc.jsonl does not end with a newline"),
+        "{}",
+        run.stderr()
+    );
+}
+
 /// Which process writes its journal first must not decide which vector
 /// appears on page one or which tests witness the condition.
 #[test]
@@ -21597,8 +21748,20 @@ fn a_javascript_run_whose_record_step_fails_says_so() {
         let project = Project::cart("js-records");
         project.write(".gitignore", "out/\nnode_modules/\n");
         project.commit("ignore");
-        let ran =
-            project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
+        // A local attempt can finish without a server directory. Use
+        // a durable journal when injecting the failure that removes it.
+        let durable = if fault.ends_with("remove-stored-tree-deferred-4") {
+            "1"
+        } else {
+            "0"
+        };
+        let ran = project.supercov_with(
+            &["--", "node", "--test"],
+            &[
+                ("SUPERCOV_TEST_FAULT", fault),
+                ("SUPERCOV_DURABLE_EVIDENCE_EACH_TEST", durable),
+            ],
+        );
         let stderr = ran.stderr();
         assert_eq!(ran.code(), 1, "{fault}: {stderr}");
         assert!(
