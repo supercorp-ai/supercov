@@ -1023,8 +1023,9 @@ function beginBufferedServerEvidence(scope) {
       other: new Map(),
       phases: new Map(),
       probes: [],
+      ids: [],
       times: [],
-      phaseIds: []
+      spans: []
     });
 }
 // A probe can be reached in thousands of assertions. Keep one description
@@ -1033,17 +1034,17 @@ function beginBufferedServerEvidence(scope) {
 function bufferServerRecord(buffer, type, id, value, timestampMs, phaseId, scope, decisionKey, hint) {
   let phase = buffer.phase;
   if (!phase || phase.id !== phaseId) {
-    if (phase) phase.end = buffer.probes.length;
+    if (phase) phase.end = buffer.ids.length;
     phase = buffer.phases.get(phaseId);
     if (!phase) {
-      phase = { id: phaseId, start: buffer.probes.length };
+      phase = { id: phaseId, start: buffer.ids.length };
       buffer.phases.set(phaseId, phase);
     } else if (!phase.positions) {
       // Only a phase that resumes needs a full index. Its first stretch
       // is contiguous, so we can recover every position on that return.
       phase.positions = new Map();
       for (let i = phase.start; i < phase.end; i++)
-        phase.positions.set(buffer.probes[i], i);
+        phase.positions.set(buffer.ids[i], i);
     }
     buffer.phase = phase;
   }
@@ -1055,13 +1056,16 @@ function bufferServerRecord(buffer, type, id, value, timestampMs, phaseId, scope
     if (hint) hint.entry = entry;
   }
   // In a phase's first stretch, only positions from that stretch qualify.
-  let position = phase.positions ? phase.positions.get(entry.probe) : entry.position;
+  let position = phase.positions ? phase.positions.get(entry.index) : entry.position;
   if (position === void 0 || position < phase.start) {
-    position = buffer.probes.length;
-    if (phase.positions) phase.positions.set(entry.probe, position);
+    position = buffer.ids.length;
+    if (phase.positions) phase.positions.set(entry.index, position);
     else entry.position = position;
-    buffer.probes.push(entry.probe);
-    buffer.phaseIds.push(phaseId);
+    buffer.ids.push(entry.index);
+    if (buffer.lastWritten !== phase) {
+      buffer.lastWritten = phase;
+      buffer.spans.push({ start: position, phaseId });
+    }
   }
   buffer.times[position] = timestampMs;
   if (scope !== buffer.scope && !buffer.scopes)
@@ -1087,14 +1091,18 @@ function serverEntry(buffer, type, id, value, decisionKey) {
     const probe = type === "hit" ? { type, id } : type === "decision"
       ? { type, id, vector: copyDecisionVector(value) }
       : { type, id, outcome: value };
-    entry = { probe, position: -1, token: buffer.token };
+    entry = { index: buffer.probes.length, position: -1, token: buffer.token };
+    buffer.probes.push(probe);
     table.set(key, entry);
   }
   return entry;
 }
 function bufferedRecord(buffer, position) {
-  const probe = buffer.probes[position];
-  const phaseId = buffer.phaseIds[position];
+  const probe = buffer.probes[buffer.ids[position]];
+  let span = buffer.readSpan || 0;
+  if (span + 1 < buffer.spans.length && buffer.spans[span + 1].start === position)
+    buffer.readSpan = ++span;
+  const phaseId = buffer.spans[span].phaseId;
   const record = { ...probe, timestampMs: buffer.times[position] };
   if (phaseId !== void 0) record.phaseId = phaseId;
   if (buffer.scopes && buffer.scopes[position]) record.scope = buffer.scopes[position];
@@ -1111,7 +1119,7 @@ function flushBufferedServerEvidence(scope, inline = false) {
   state.serverBuffers.delete(key);
   if (state.recentBuffer === buffered) state.recentBuffer = void 0;
   const fs = getFs();
-  if (!fs || buffered.probes.length === 0)
+  if (!fs || buffered.ids.length === 0)
     return void 0;
   try {
     // A completed node:test attempt can carry its own events in the
@@ -1121,11 +1129,11 @@ function flushBufferedServerEvidence(scope, inline = false) {
     if (inline && buffered.scope === scope && !buffered.scopes && !scopedPathsWritten.has(buffered.path) &&
         process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST !== "1" &&
         !fs.existsSync(buffered.path)) {
-      const { probes, times, phaseIds } = buffered;
-      if (probes.length >= 16384 && times.every(Number.isSafeInteger))
-        return { scope, probes, times, phaseIds };
+      const { probes, ids, times, spans } = buffered;
+      if (ids.length >= 16384 && times.every(Number.isSafeInteger))
+        return { scope, probes, ids, times, spans };
       const records = [{ type: "inline-values", scope }];
-      for (let i = 0; i < probes.length; ++i) {
+      for (let i = 0; i < ids.length; ++i) {
         const record = bufferedRecord(buffered, i);
         record.scope = scope;
         records.push(record);
@@ -1136,7 +1144,7 @@ function flushBufferedServerEvidence(scope, inline = false) {
     // The writer declares its scope on the first line. The buffer
     // already holds it for the rest of the records.
     const lines = [];
-    for (let i = 0; i < buffered.probes.length; ++i) {
+    for (let i = 0; i < buffered.ids.length; ++i) {
       const record = bufferedRecord(buffered, i);
       if (record.scope || !scopedPathsWritten.has(buffered.path))
         lines.push(serverLine(record.scope ? record : { ...record, scope: buffered.scope }, buffered.path));

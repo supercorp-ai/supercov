@@ -114,12 +114,22 @@ test('a large local attempt preserves every timestamp, phase and vector across b
     { type: 'decision', id: 'choice', vector: { values: [null, true], outcome: true } },
     { type: 'decision', id: 'choice', vector: { values: [false, null], outcome: false } },
   ];
-  const events = Array.from({ length: 33001 }, (_, i) => ({
-    ...probes[i % probes.length], timestampMs: 100 + (Math.floor(i / 10) % 7),
-    ...(i % 30 < 20 ? { phaseId: 'phase ' + (Math.floor(i / 5) % 5) } : {}), scope: 'previous',
+  const examples = probes.slice();
+  for (let i = probes.length; i < 16400; i++) {
+    const example = examples[i % examples.length];
+    probes.push({ ...example, id: example.id + i });
+  }
+  // Fill the first block with distinct probes, then the second with
+  // distinct phases of the same two probes. Both resume in the last block.
+  const ids = Array.from({ length: 33001 }, (_, i) => i < probes.length ? i : i % 2);
+  const events = ids.map((id, i) => ({
+    ...probes[id], timestampMs: 100 + (Math.floor(i / 10) % 7),
+    ...(i >= probes.length ? { phaseId: 'assertion ' + i }
+      : i % 30 < 20 ? { phaseId: 'phase ' + (Math.floor(i / 5) % 5) } : {}), scope: 'previous',
   }));
-  const server = { scope, probes: events.map((_, i) => probes[i % probes.length]),
-    times: events.map(e => e.timestampMs), phaseIds: events.map(e => e.phaseId) };
+  const server = { scope, probes, ids,
+    times: events.map(e => e.timestampMs), spans: events.flatMap((e, i) =>
+      i === 0 || e.phaseId !== events[i - 1].phaseId ? [{ start: i, phaseId: e.phaseId }] : []) };
   appendEvidenceRecord(directory, 'node_test', { server });
   const shared = [{ type: 'inline-values', scope }, ...events];
   shared[17000] = { ...shared[17000], scope: { attemptId: 'peer' }, request: 3 };
@@ -128,6 +138,9 @@ test('a large local attempt preserves every timestamp, phase and vector across b
   assert.deepEqual(other.server, shared);
   assert.deepEqual(local.server.scope, scope);
   assert.equal(local.server.blocks.length, 3);
+  assert.equal(local.server.blocks[0].probes.length, 16384);
+  assert.equal(local.server.blocks[1].phases.length, 16384);
+  assert.equal(local.server.blocks[2].probes.length, 2);
   assert.ok(local.server.blocks[0].rows.some(([, , ids]) => ids.length > 1));
   assert.deepEqual(local.server.blocks.flatMap(({ probes, phases, rows }) =>
     rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => ({
@@ -172,7 +185,7 @@ test('large Node attempts match durable journals when an earlier assertion resum
   const result = path.join(root, 'results');
   writeRunnerEvidence(identity, 'passed', scope, result, [], observe(true));
   const [record] = records(result);
-  assert.equal(record.server.blocks.length, 2);
+  assert.equal(record.server.blocks.length, 1);
   const local = record.server.blocks.flatMap(({ probes, phases, rows }) =>
     rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => ({
       ...probes[probe], timestampMs, phaseId: phases[phase], scope,

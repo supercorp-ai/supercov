@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     integrity::{ExplicitIntegrityInputs, FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
-        ProjectLock, finalize_published_run, publish_archived_run, recover_abandoned_runs,
-        remove_stored_tree_deferred,
+        ProjectLock, finalize_published_run, recover_abandoned_runs, remove_stored_tree_deferred,
     },
     run_store::{InstrumentedBuildCache, RawEvidenceMetadata, RunMetadata, RunTimings},
     rust_build_cache::{
@@ -744,7 +743,8 @@ fn run_direct_rust_timed(
             measured_as: None,
             metrics: None,
         };
-        let run_directory = publish_archived_run(&root, &metadata, &archive_path, archived)
+        let run_directory = archived
+            .publish(&root, &metadata, &archive_path)
             .map_err(|error| error.to_string())?;
         // fault-site: rust-run.finalize
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;

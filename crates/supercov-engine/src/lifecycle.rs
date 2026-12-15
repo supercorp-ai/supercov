@@ -966,7 +966,7 @@ pub fn publish_run(
     metadata: &RunMetadata,
     evidence_source: &Path,
 ) -> Result<PathBuf, LifecycleError> {
-    publish_run_with_fault(root, metadata, evidence_source, Archived::default(), None)
+    publish_run_with_fault(root, metadata, evidence_source, Prepared::default(), None)
 }
 
 /// What a frontend that still holds the run it archived hands publication,
@@ -1005,28 +1005,52 @@ pub(crate) fn archive_and_analyze(
     inputs: crate::source_manifest::InputManifest,
     parsed: crate::coverage_report::ParsedResults,
     request: &crate::coverage_report::ArchiveReportRequest,
-) -> Result<(crate::evidence_archive::EvidenceArchiveMetadata, Archived), String> {
+) -> Result<(crate::evidence_archive::EvidenceArchiveMetadata, Prepared), String> {
     let entries = crate::source_capture::append_manifest(entries, &inputs);
     let entries = crate::evidence_archive::canonicalize_entries(entries)
         .map_err(|error| error.to_string())?;
     let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
-    let (raw, report) = std::thread::scope(|scope| {
+    let (raw, analysis) = std::thread::scope(|scope| {
         let analysis = scope.spawn(|| {
-            crate::coverage_report::analyze_coverage_entries(request, &entries, Some(parsed)).ok()
+            crate::coverage_report::analyze_entries(request, &entries, Some(parsed), true).ok()
         });
         let raw = crate::evidence_archive::write_canonical_archive(&entries, &request.archive_path);
         (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
     });
     std::thread::spawn(move || drop(entries));
+    let (report, phases) = analysis
+        .map(|(report, phases)| (Some(report), phases))
+        .unwrap_or_default();
     Ok((
         raw.map_err(|error| error.to_string())?,
-        Archived {
-            report,
-            inputs: Some(inputs),
-            statement_exclusions,
-            parts: None,
+        Prepared {
+            phases,
+            archived: Archived {
+                report,
+                inputs: Some(inputs),
+                statement_exclusions,
+                parts: None,
+            },
         },
     ))
+}
+
+/// Keep the phase summaries with the analysis until the index is written.
+#[derive(Default)]
+pub(crate) struct Prepared {
+    archived: Archived,
+    phases: crate::coverage_report::PublishedPhases,
+}
+
+impl Prepared {
+    pub(crate) fn publish(
+        self,
+        root: &Path,
+        metadata: &RunMetadata,
+        evidence_source: &Path,
+    ) -> Result<PathBuf, LifecycleError> {
+        publish_run_with_fault(root, metadata, evidence_source, self, None)
+    }
 }
 
 /// `publish_run` for a frontend that holds what it archived; see `Archived`.
@@ -1036,7 +1060,11 @@ pub fn publish_archived_run(
     evidence_source: &Path,
     archived: Archived,
 ) -> Result<PathBuf, LifecycleError> {
-    publish_run_with_fault(root, metadata, evidence_source, archived, None)
+    Prepared {
+        archived,
+        phases: Default::default(),
+    }
+    .publish(root, metadata, evidence_source)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1052,7 +1080,7 @@ pub(crate) fn publish_run_with_fault(
     root: &Path,
     metadata: &RunMetadata,
     evidence_source: &Path,
-    archived: Archived,
+    Prepared { archived, phases }: Prepared,
     fault: Option<RunPublicationFault>,
 ) -> Result<PathBuf, LifecycleError> {
     // Every run says which release recorded it.
@@ -1084,7 +1112,12 @@ pub(crate) fn publish_run_with_fault(
         .filter(|_| metadata.merged != Some(true))
         .map(|report| {
             let report = std::sync::Arc::clone(report);
-            std::thread::spawn(move || crate::coverage_index::coverage_index_sections(&report))
+            std::thread::spawn(move || {
+                let rows = phases
+                    .each_ref()
+                    .map(|view| view.iter().map(|phase| phase.as_row()).collect());
+                crate::coverage_index::sections_with_phases(&report, &rows)
+            })
         });
     checked_id(&metadata.id)?;
     let destination = root.join(".supercov/runs").join(&metadata.id);
@@ -2431,7 +2464,7 @@ mod tests {
             &root,
             &metadata,
             &evidence,
-            Archived::default(),
+            Prepared::default(),
             Some(RunPublicationFault::DerivedWrites),
         )
         .unwrap();
@@ -2616,7 +2649,7 @@ mod tests {
             &root,
             &metadata(id, bytes),
             &evidence,
-            Archived::default(),
+            Prepared::default(),
             Some(RunPublicationFault::FinalRename),
         )
         .unwrap_err();

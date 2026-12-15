@@ -2060,6 +2060,13 @@ fn coverage_model_record(
 pub fn coverage_index_sections(
     report: &CoverageReport,
 ) -> Result<Vec<QueryIndexSection>, CoverageIndexError> {
+    sections_with_phases(report, &Default::default())
+}
+
+pub(crate) fn sections_with_phases(
+    report: &CoverageReport,
+    phases: &crate::coverage_report::PhaseRows<'_>,
+) -> Result<Vec<QueryIndexSection>, CoverageIndexError> {
     let mut sections = sections_from(
         [
             (CoverageViewId::All, &report.view),
@@ -2068,7 +2075,7 @@ pub fn coverage_index_sections(
         ]
         .map(Ok::<_, CoverageIndexError>),
         report.passed_is_whole,
-        Some(&report.view),
+        Some((&report.view, phases)),
         |_| &[],
     )?;
     sections.extend(mutation_sections(report.mutation.as_ref())?);
@@ -2221,7 +2228,7 @@ pub(crate) fn sections_for_views<'r, E: From<CoverageIndexError>>(
 fn sections_from<'r, V, E>(
     views: impl IntoIterator<Item = Result<(CoverageViewId, V), E>>,
     passed_is_whole: bool,
-    whole_view: Option<&crate::coverage_report::CoverageView>,
+    whole_view: Option<(&CoverageView, &crate::coverage_report::PhaseRows<'r>)>,
     compact: impl Fn(&V) -> &[PhaseRow<'r>],
 ) -> Result<Vec<QueryIndexSection>, E>
 where
@@ -2325,10 +2332,14 @@ where
             test_decisions.len(),
         ]);
         let view = owned.borrow();
-        let rows = compact(&owned);
+        let rows = whole_view.map_or_else(
+            || compact(&owned),
+            |(_, phases)| phases[id as usize].as_slice(),
+        );
         let copied = blocks.as_ref().filter(|_| {
             id == CoverageViewId::Passed
-                && whole_view.is_some_and(|whole| copies_whole(whole, view))
+                && whole_view
+                    .is_some_and(|(whole, phases)| phases[0] == rows && copies_whole(whole, view))
         });
         let mut recorded = WholeBlocks::default();
         check_view(view)?;

@@ -1936,9 +1936,9 @@ fn run_javascript(
         companions: (!companions.is_empty()).then_some(companions),
         ..metadata
     };
-    let run_directory =
-        crate::lifecycle::publish_archived_run(&root, &metadata, &archive_path, archived)
-            .map_err(|error| error.to_string())?;
+    let run_directory = archived
+        .publish(&root, &metadata, &archive_path)
+        .map_err(|error| error.to_string())?;
     crate::run_store::write_outside_loads(&run_directory, &outside);
     let terminal_status = if execution.exit_code == 0 {
         RunStateStatus::Complete

@@ -127,32 +127,47 @@ export function atomicRenameSync(source, destination) {
 // block. Adjacent events at the same time and in the same phase share
 // those two values, in their original order. Each block has its
 // own tables to bound both temporary strings and the lookup maps.
-function serverBlock(events, start, end) {
-    const probes = [], phases = [], rows = [];
-    const indexes = new Map(), phaseIds = new Map();
-    let row, previousPhase;
-    for (let i = start; i < end; i++) {
-        const probe = events.probes[i];
-        let id = indexes.get(probe);
-        if (id === undefined) {
-            id = probes.length;
-            indexes.set(probe, id);
-            probes.push(probe);
-        }
-        if (!row || events.phaseIds[i] !== previousPhase || events.times[i] !== row[1]) {
-            previousPhase = events.phaseIds[i];
-            let phase = phaseIds.get(previousPhase);
-            if (phase === undefined) {
-                phase = phases.length;
-                phaseIds.set(previousPhase, phase);
-                phases.push(previousPhase);
+function writeServerBlocks(events, write) {
+    // Limit both the number of different names and the total size of
+    // a block. Frequent assertions can share the same small table.
+    const indexes = new Uint32Array(events.probes.length);
+    let at = 0, span = 0;
+    while (at < events.ids.length) {
+        const probes = [], phases = [], rows = [];
+        const phaseIds = new Map();
+        const end = Math.min(at + 262144, events.ids.length);
+        const first = at;
+        let row, phase;
+        while (at < end && probes.length < 16384 && phases.length < 16384) {
+            if (span + 1 < events.spans.length && events.spans[span + 1].start === at) {
+                span++;
+                row = undefined;
             }
-            row = [phase, events.times[i], []];
-            rows.push(row);
+            if (!row) {
+                const name = events.spans[span].phaseId;
+                phase = phaseIds.get(name);
+                if (phase === undefined) {
+                    phase = phases.length;
+                    phaseIds.set(name, phase);
+                    phases.push(name);
+                }
+            }
+            if (!row || events.times[at] !== row[1]) {
+                row = [phase, events.times[at], []];
+                rows.push(row);
+            }
+            const probe = events.ids[at++];
+            let id = indexes[probe];
+            // Each stored index includes the block start and is one-based.
+            // A previous block can only have assigned values up to first.
+            if (id <= first) {
+                id = indexes[probe] = first + probes.length + 1;
+                probes.push(events.probes[probe]);
+            }
+            row[2].push(id - first - 1);
         }
-        row[2].push(id);
+        write((first ? "," : "") + JSON.stringify({ probes, phases, rows }));
     }
-    return { probes, phases, rows };
 }
 
 /**
@@ -215,10 +230,7 @@ export function appendEvidenceRecord(directory, prefix, payload) {
             write(head.slice(0, -1) + (head === "{}" ? "" : ",") + '"server":');
             if (server.probes) {
                 write('{"scope":' + JSON.stringify(server.scope) + ',"blocks":[');
-                for (let at = 0; at < server.probes.length; at += batch) {
-                    const block = serverBlock(server, at, Math.min(at + batch, server.probes.length));
-                    write((at ? "," : "") + JSON.stringify(block));
-                }
+                writeServerBlocks(server, write);
                 write("]}}\n");
             } else {
                 write("[");
