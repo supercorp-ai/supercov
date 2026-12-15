@@ -5613,14 +5613,7 @@ fn resolve_probe_places(
     });
 }
 
-// Keep the input allocation alive for as long as its address is a key.
-type ResolvedProbes = FastMap<
-    *const ServerProbe,
-    (
-        std::sync::Arc<ServerProbe>,
-        Vec<std::sync::Arc<ServerProbe>>,
-    ),
->;
+type ResolvedProbes = FastMap<std::sync::Arc<ServerProbe>, Vec<std::sync::Arc<ServerProbe>>>;
 
 // Keyed by a table's 16-hex key and a place: a hasher made for short keys,
 // as every hit, event and server record of a run is looked up here.
@@ -5678,29 +5671,40 @@ impl<'a> ProbePlaces<'a> {
         }
         let records = std::mem::take(&mut raw.server);
         raw.server.reserve(records.len());
+        // A small attempt usually has the same probes as other tests,
+        // allocated separately. Share by value across those tests. A large
+        // attempt already shares allocations within its own table. Resolve
+        // each once, keeping the input alive for the life of its key.
+        let large = records.len() >= SERVER_BLOCK_SIZE;
+        let mut local = FastMap::default();
         for record in records {
-            let (_, probes) = probes
-                .entry(std::sync::Arc::as_ptr(&record.probe))
-                .or_insert_with(|| {
-                    let mut probe = (*record.probe).clone();
-                    let mut followers = &[][..];
-                    if let Some(id) = probe.id.as_mut() {
-                        match probe.record_type.as_str() {
-                            "hit" => followers = places.resolve_point(id),
-                            "decision" => places.decision(id),
-                            _ => {}
-                        }
+            let resolve = || {
+                let mut probe = (*record.probe).clone();
+                let mut followers = &[][..];
+                if let Some(id) = probe.id.as_mut() {
+                    match probe.record_type.as_str() {
+                        "hit" => followers = places.resolve_point(id),
+                        "decision" => places.decision(id),
+                        _ => {}
                     }
-                    let resolved = std::iter::once(std::sync::Arc::new(probe))
-                        .chain(followers.iter().map(|id| {
-                            std::sync::Arc::new(ServerProbe {
-                                id: Some((*id).to_owned()),
-                                ..(*record.probe).clone()
-                            })
-                        }))
-                        .collect();
-                    (record.probe.clone(), resolved)
-                });
+                }
+                std::iter::once(std::sync::Arc::new(probe))
+                    .chain(followers.iter().map(|id| {
+                        std::sync::Arc::new(ServerProbe {
+                            id: Some((*id).to_owned()),
+                            ..(*record.probe).clone()
+                        })
+                    }))
+                    .collect::<Vec<_>>()
+            };
+            let probes = if large {
+                &local
+                    .entry(std::sync::Arc::as_ptr(&record.probe))
+                    .or_insert_with(|| (record.probe.clone(), resolve()))
+                    .1
+            } else {
+                probes.entry(record.probe.clone()).or_insert_with(resolve)
+            };
             if let [probe] = probes.as_slice() {
                 raw.server.push(ServerRecord {
                     probe: probe.clone(),
