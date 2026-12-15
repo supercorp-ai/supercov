@@ -3672,6 +3672,22 @@ fn choice() {
             &[("SUPERCOV_MUTANTS", "1")],
         )
         .succeeds();
+    // Make the line queries read the archived events. Rebuilding the index
+    // must keep each assertion and its short-circuit vectors with its test.
+    let bounds = || {
+        project
+            .supercov(&["runs", "latest", "test", "tests/check.rs::bounds", "--json"])
+            .succeeds()
+    };
+    let published = bounds();
+    let index = project
+        .root
+        .join(".supercov/runs")
+        .join(project.latest())
+        .join("query-index.v1.bin");
+    std::fs::remove_file(&index).unwrap();
+    assert_eq!(bounds(), published);
+    assert!(index.is_file());
     for (location, present, absent) in [
         ("src/lib.rs:3", "bounds", "choice"),
         ("src/other.rs:2", "choice", "bounds"),

@@ -265,7 +265,7 @@ pub(crate) fn run_nextest(
     let mut built_crates = BTreeSet::new();
     let mut remote_workers = false;
     let mut started_workers = Vec::new();
-    let mut results = Vec::with_capacity(records.len());
+    let mut pending = Vec::with_capacity(records.len());
     let snapshot = snapshot_reader(project);
     for record in records {
         let key = (record.binary_id.clone(), record.test_name.clone());
@@ -306,42 +306,53 @@ pub(crate) fn run_nextest(
                 .map_err(RustTestRunnerError::Io)?,
             );
         }
-        let evidence = snapshot(&record.evidence, &attempt_id)?;
-        results.push(RawTestResult {
-            duration_ms: Some(record.duration_ms),
-            span: None,
-            test_id: Some(test_id.clone()),
-            scope: Some(ExecutionScope {
-                version: 1,
-                run_id: run_id.into(),
-                worker_id: format!("nextest-{}", record.binary_id),
-                test_id: test_id.clone(),
-                test_key: test_id.clone(),
-                retry: record.attempt - 1,
-                attempt_id: attempt_id.clone(),
-            }),
-            test: test_id,
-            test_file: Some(artifact.source.clone()),
-            title: Some(record.test_name.clone()),
-            retry: Some(record.attempt - 1),
-            status: Some(if passed { "passed" } else { "failed" }.into()),
-            expected_status: Some("passed".into()),
-            flaky: passed && record.attempt > 1,
-            provenance: TestProvenance {
-                runner: "nextest".into(),
-                kind: artifact.kind.clone(),
-                project: Some(artifact.binary_name.clone()),
-                source: "supercov-owned-process-per-test".into(),
-                tags: Vec::new(),
-            },
-            role: "test".into(),
-            attribution: crate::coverage_report::ATTRIBUTION_EXACT.into(),
-            phases: evidence.phases,
-            runtime: vec![evidence.snapshot],
-            browser: Vec::new(),
-            server: Vec::new(),
-        });
+        pending.push((record, attempt_id, test_id, artifact, passed));
     }
+    // Each attempt now has its own complete evidence directory. Read
+    // them in parallel, keeping the order of the validated attempts.
+    let results = crate::threads::parallel_map(
+        &pending,
+        |(record, attempt_id, test_id, artifact, passed)| {
+            let evidence = snapshot(&record.evidence, attempt_id)?;
+            let passed = *passed;
+            Ok(RawTestResult {
+                duration_ms: Some(record.duration_ms),
+                span: None,
+                test_id: Some(test_id.clone()),
+                scope: Some(ExecutionScope {
+                    version: 1,
+                    run_id: run_id.into(),
+                    worker_id: format!("nextest-{}", record.binary_id),
+                    test_id: test_id.clone(),
+                    test_key: test_id.clone(),
+                    retry: record.attempt - 1,
+                    attempt_id: attempt_id.clone(),
+                }),
+                test: test_id.clone(),
+                test_file: Some(artifact.source.clone()),
+                title: Some(record.test_name.clone()),
+                retry: Some(record.attempt - 1),
+                status: Some(if passed { "passed" } else { "failed" }.into()),
+                expected_status: Some("passed".into()),
+                flaky: passed && record.attempt > 1,
+                provenance: TestProvenance {
+                    runner: "nextest".into(),
+                    kind: artifact.kind.clone(),
+                    project: Some(artifact.binary_name.clone()),
+                    source: "supercov-owned-process-per-test".into(),
+                    tags: Vec::new(),
+                },
+                role: "test".into(),
+                attribution: crate::coverage_report::ATTRIBUTION_EXACT.into(),
+                phases: evidence.phases,
+                runtime: vec![evidence.snapshot],
+                browser: Vec::new(),
+                server: Vec::new(),
+            })
+        },
+    )
+    .into_iter()
+    .collect::<Result<Vec<_>, RustTestRunnerError>>()?;
     // nextest stops early on a failure when asked to; then a listed test that
     // never ran is expected, and the exit code already says so.
     if exit_code == 0 {
