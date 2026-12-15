@@ -1011,6 +1011,7 @@ function beginBufferedServerEvidence(scope) {
       directory: serverEvidenceDirectory(scope),
       path: serverEvidencePath(scope),
       hits: new Map(),
+      decisions: new Map(),
       other: new Map(),
       phases: new Map(),
       probes: [],
@@ -1021,27 +1022,50 @@ function beginBufferedServerEvidence(scope) {
 // A probe can be reached in thousands of assertions. Keep one description
 // per attempt, with a separate time and phase at each insertion position.
 // Returning to a previous assertion updates its original position.
-function bufferServerRecord(buffer, record, scope) {
-  let phase = buffer.phases.get(record.phaseId);
-  if (!phase) {
-    phase = new Map();
-    buffer.phases.set(record.phaseId, phase);
+function bufferServerRecord(buffer, record, scope, decisionKey) {
+  let phase = buffer.phase;
+  if (!phase || phase.id !== record.phaseId) {
+    if (phase) phase.end = buffer.probes.length;
+    phase = buffer.phases.get(record.phaseId);
+    if (!phase) {
+      phase = { id: record.phaseId, start: buffer.probes.length };
+      buffer.phases.set(record.phaseId, phase);
+    } else if (!phase.positions) {
+      // Only a phase that resumes needs a full index. Its first stretch
+      // is contiguous, so we can recover every position on that return.
+      phase.positions = new Map();
+      for (let i = phase.start; i < phase.end; i++)
+        phase.positions.set(buffer.probes[i], i);
+    }
+    buffer.phase = phase;
   }
-  const hit = record.type === "hit";
-  const table = hit ? buffer.hits : buffer.other;
-  const key = hit ? record.id : serverProbeKey(record);
-  let probe = table.get(key);
-  if (probe === void 0) {
-    probe = hit ? { type: "hit", id: key } : record.type === "decision"
+  let table, key;
+  if (record.type === "hit") {
+    table = buffer.hits;
+    key = record.id;
+  } else if (record.type === "decision") {
+    table = buffer.decisions.get(record.id);
+    if (!table) buffer.decisions.set(record.id, table = new Map());
+    key = decisionKey;
+  } else {
+    table = buffer.other;
+    key = serverProbeKey(record);
+  }
+  let entry = table.get(key);
+  if (!entry) {
+    const probe = record.type === "hit" ? { type: "hit", id: record.id } : record.type === "decision"
       ? { type: record.type, id: record.id, vector: record.vector }
       : { type: record.type, id: record.id, outcome: record.outcome };
-    table.set(key, probe);
+    entry = { probe, position: -1 };
+    table.set(key, entry);
   }
-  let position = phase.get(probe);
-  if (position === void 0) {
+  // In a phase's first stretch, only positions from that stretch qualify.
+  let position = phase.positions ? phase.positions.get(entry.probe) : entry.position;
+  if (position === void 0 || position < phase.start) {
     position = buffer.probes.length;
-    phase.set(probe, position);
-    buffer.probes.push(probe);
+    if (phase.positions) phase.positions.set(entry.probe, position);
+    else entry.position = position;
+    buffer.probes.push(entry.probe);
     buffer.phaseIds.push(record.phaseId);
   }
   buffer.times[position] = record.timestampMs;
@@ -1803,10 +1827,10 @@ function appendServerHit(id, timestampMs, phaseId) {
 }
 // A decision's vector, as appendServer writes it: the record's own keys, in
 // their order.
-function appendServerDecision(record) {
+function appendServerDecision(record, decisionKey) {
   const target = scopedRecordTarget(record.phaseId);
   if (target === void 0) {
-    appendServer(record);
+    appendServer(record, decisionKey);
     return;
   }
   const other = persistedOf(target.scope).other;
@@ -1816,7 +1840,7 @@ function appendServerDecision(record) {
   enqueueScopedLine(target, `${JSON.stringify(record)}\n`);
   builtinSetAdd.call(other, key);
 }
-function appendServer(record) {
+function appendServer(record, decisionKey) {
   var _a8, _b;
   if (state.runtimeSnapshots) {
     // A snapshot holds its values itself.
@@ -1841,7 +1865,7 @@ function appendServer(record) {
     if (scope && state.serverBuffers.size !== 0) {
       const buffer = state.serverBuffers.get(cachedAttemptKey(scope));
       if (buffer) {
-        bufferServerRecord(buffer, record, scope);
+        bufferServerRecord(buffer, record, scope, decisionKey);
         return;
       }
     }
@@ -4088,7 +4112,7 @@ function recordDecision(decision, vector, encoded) {
   } else if (snapshot) {
     recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server", vector);
   } else {
-    appendServerDecision(phaseId ? { type: "decision", id: decision.id, vector, timestampMs, phaseId } : { type: "decision", id: decision.id, vector, timestampMs });
+    appendServerDecision(phaseId ? { type: "decision", id: decision.id, vector, timestampMs, phaseId } : { type: "decision", id: decision.id, vector, timestampMs }, key);
   }
 }
 const directRuntimeApi = {
