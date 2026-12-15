@@ -673,10 +673,10 @@ fn file_batches(
 
 type DoctestPlan = (Vec<String>, Vec<String>);
 
-/// A rustdoc invocation reads the crate, even for one test. For a large
-/// unfiltered run, spread the listing across workers by the last digit of
-/// the line number. Each worker needs at most nine skips. Skips match
-/// anywhere in a name, so verify their actual selections before launch.
+/// Split a full run by line suffix. Ten groups can leave a worker with
+/// three common digits while others get just two. Split each digit again
+/// unless a single-digit line needs the short suffix. The actual filters
+/// must still select every example exactly once.
 fn package_batches(
     names: &[String],
     passthrough: &[String],
@@ -686,11 +686,23 @@ fn package_batches(
     if parts < 2 {
         return None;
     }
-    let mut digits = (0..10)
-        .map(|digit| {
-            let skip = format!("{digit})");
-            let count = names.iter().filter(|name| name.contains(&skip)).count();
-            (skip, count)
+    let mut digits = Vec::new();
+    for last in 0..10 {
+        let short = format!("{last})");
+        if names
+            .iter()
+            .any(|name| name.ends_with(&format!(" {short}")))
+        {
+            digits.push(short);
+        } else {
+            digits.extend((0..10).map(|tens| format!("{tens}{short}")));
+        }
+    }
+    let mut digits = digits
+        .into_iter()
+        .filter_map(|skip| {
+            let count = names.iter().filter(|name| name.ends_with(&skip)).count();
+            (count > 0).then_some((skip, count))
         })
         .collect::<Vec<_>>();
     digits.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
@@ -1726,7 +1738,13 @@ mod tests {
         let same_digit = (1..=16)
             .map(|line| format!("lib.rs - f (line {line}1)"))
             .collect::<Vec<_>>();
-        assert!(package_batches(&same_digit, &[], 2).is_none());
+        let split = package_batches(&same_digit, &[], 2).unwrap();
+        assert_eq!(split[0].0.len(), 8);
+        assert_eq!(split[1].0.len(), 8);
+        let same_suffix = (1..=16)
+            .map(|line| format!("lib.rs - f (line {line}11)"))
+            .collect::<Vec<_>>();
+        assert!(package_batches(&same_suffix, &[], 2).is_none());
     }
 
     /// A file's doctests run in one rustdoc when its name selects exactly
