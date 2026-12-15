@@ -4310,12 +4310,6 @@ pub(crate) struct IndexView<'r> {
     pub phases: Vec<PhaseRow<'r>>,
 }
 
-impl std::borrow::Borrow<CoverageView> for IndexView<'_> {
-    fn borrow(&self) -> &CoverageView {
-        &self.view
-    }
-}
-
 pub fn coverage_views(
     request: &CoverageReportRequest,
     views: &[crate::coverage_index::CoverageViewId],

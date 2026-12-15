@@ -8722,6 +8722,20 @@ test('adds', () => {
         let stored = run_store::select_run(&inventory, Some(id)).unwrap();
         let report = run_store::analyze_stored_run(stored).unwrap();
         let sections = coverage_index::coverage_index_sections(&report).unwrap();
+        // A caller can also supply one full view at a time. It should
+        // produce the same coverage sections, before any mutation data.
+        use coverage_index::{CoverageIndexError, CoverageViewId};
+        let streamed = coverage_index::coverage_index_sections_with_whole_passed(
+            [
+                (CoverageViewId::All, &report.view),
+                (CoverageViewId::Passed, &report.filters.passed),
+                (CoverageViewId::Failed, &report.filters.failed),
+            ]
+            .map(Ok::<_, CoverageIndexError>),
+            report.passed_is_whole,
+        )
+        .unwrap();
+        assert!(!streamed.is_empty() && sections.starts_with(&streamed));
         let identity = run_store::query_index_identity(stored).unwrap();
         let full = index.with_file_name("full-report.bin");
         query_index::write_query_index(&sections, &identity, &full).unwrap();
