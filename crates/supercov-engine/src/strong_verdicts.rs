@@ -264,7 +264,9 @@ pub fn merged_verdicts(
         {
             Some(definite)
         } else if !survived {
-            not_reached().or_else(|| first_of("error"))
+            not_reached()
+                .or_else(|| first_of("error"))
+                .or_else(|| first_of("unplaceable"))
         } else {
             let whole = plan.tests.iter().filter(|test| {
                 test.file

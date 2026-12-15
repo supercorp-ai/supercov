@@ -28,6 +28,9 @@ if (process.platform === 'win32' || docker.status !== 0) {
   process.exit(0);
 }
 
+const pulled = run(repository, 'bash', ['scripts/pull-ci-image.sh', IMAGE]);
+assert.equal(pulled.status, 0, pulled.stderr);
+const image = pulled.stdout.trim();
 const name = `supercov-docker-exec-${process.pid}`;
 // The container runs as the user who owns the checkout, as a CI job's
 // own containers are told to, so what it writes in the copy is theirs.
@@ -50,8 +53,8 @@ test('a low score fails', () => {
   // A short container of the same image first, as an install is: Node runs
   // there and loads nothing measured, so nothing is missing from it.
   'run-in-container.sh': `set -e
-docker run --rm --user ${user} -e HOME=/tmp -v "$PWD":/workspace -w /workspace ${IMAGE} node -e "require('node:fs').readdirSync('.')"
-docker run -d --name ${name} --user ${user} -e HOME=/tmp -v "$PWD":/workspace -w /workspace ${IMAGE} sleep infinity >/dev/null
+docker run --rm --user ${user} -e HOME=/tmp -v "$PWD":/workspace -w /workspace ${image} node -e "require('node:fs').readdirSync('.')"
+docker run -d --name ${name} --user ${user} -e HOME=/tmp -v "$PWD":/workspace -w /workspace ${image} sleep infinity >/dev/null
 status=0
 docker exec ${name} node_modules/.bin/playwright test || status=$?
 docker rm -f ${name} >/dev/null
@@ -61,7 +64,7 @@ exit $status
   // what it writes -- the evidence, Playwright's test-results -- the run, as
   // the checkout's user, still reads and removes.
   'run-as-root.sh': `set -e
-docker run -d --name ${name} -v "$PWD":/workspace -w /workspace ${IMAGE} sleep infinity >/dev/null
+docker run -d --name ${name} -v "$PWD":/workspace -w /workspace ${image} sleep infinity >/dev/null
 status=0
 docker exec ${name} node_modules/.bin/playwright test || status=$?
 docker rm -f ${name} >/dev/null
@@ -70,7 +73,7 @@ exit $status
   // The project mounted read-only, as a sealed worker mounts it: the code
   // runs and records into Supercov's own directory, which stays writable.
   'run-read-only.sh': `set -e
-docker run -d --name ${name} --user ${user} -e HOME=/tmp -v "$PWD":/workspace:ro -w /workspace ${IMAGE} sleep infinity >/dev/null
+docker run -d --name ${name} --user ${user} -e HOME=/tmp -v "$PWD":/workspace:ro -w /workspace ${image} sleep infinity >/dev/null
 status=0
 docker exec ${name} node -e "import('./src/grade.js').then((m) => { if (m.grade(95) !== 'A') process.exit(3); })" || status=$?
 docker rm -f ${name} >/dev/null
@@ -80,7 +83,7 @@ exit $status
   // nothing -- a server that stopped at its first probe: the run says so,
   // whatever the tests did.
   'run-silent-server.sh': `set -e
-docker run -d --name ${name} --user ${user} -v "$PWD":/workspace -w /workspace ${IMAGE} sleep infinity >/dev/null
+docker run -d --name ${name} --user ${user} -v "$PWD":/workspace -w /workspace ${image} sleep infinity >/dev/null
 status=0
 node_modules/.bin/playwright test || status=$?
 docker rm -f ${name} >/dev/null
@@ -89,7 +92,7 @@ exit $status
   // The same container, given the settings, and a command in it that sends
   // nothing back: the run says so rather than reading as a run of nothing.
   'run-nothing.sh': `set -e
-docker run -d --name ${name} --user ${user} -v "$PWD":/workspace -w /workspace ${IMAGE} sleep infinity >/dev/null
+docker run -d --name ${name} --user ${user} -v "$PWD":/workspace -w /workspace ${image} sleep infinity >/dev/null
 docker exec ${name} true
 docker rm -f ${name} >/dev/null
 `,
@@ -100,8 +103,6 @@ try {
     mkdirSync(dirname(resolve(root, file)), { recursive: true });
     writeFileSync(resolve(root, file), text);
   }
-  const pulled = run(root, 'docker', ['pull', '-q', IMAGE]);
-  assert.equal(pulled.status, 0, pulled.stderr);
   const installed = run(root, 'npm', ['install', '--no-audit', '--no-fund', '--loglevel', 'error']);
   assert.equal(installed.status, 0, installed.stderr);
   assert.equal(run(root, 'git', ['init', '-q']).status, 0);

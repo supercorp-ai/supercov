@@ -110,7 +110,7 @@ test("each mutant runs against its candidates, file by file, and the first failu
         d: "error",
         whole: "killed",
         "second-file": "killed",
-        unplaceable: "error",
+        unplaceable: "unplaceable",
         elsewhere: "error",
         "partly-elsewhere": "error",
         nothing: "survived",
@@ -180,6 +180,20 @@ test("a job past its limit beside others runs again after a control before it is
     const status = Object.fromEntries(Object.entries(verdicts).map(([id, verdict]) => [id, verdict.status]));
     assert.deepEqual(status, { m0: "killed", m1: "survived", m2: "survived", m3: "survived", m4: "survived", m5: "survived", m6: "survived", m7: "killed" }, JSON.stringify({ summary, verdicts }));
     assert.ok(summary.controls >= 1, JSON.stringify(summary));
+});
+
+test("timed-out controls are retried and two timed-out copies switch to serial jobs", async () => {
+    const mutants = [mutant("survivor", ["a1"])];
+    const listed = [{ id: "survivor" }];
+    for (const workers of [1, 2]) {
+        const { verdicts, summary } = await pass({
+            tests, mutants, listed, workers, baselineGraceMs: 1_000,
+            rules: { "*": { a1: `hang-first-${workers}` } },
+            files: { "t/a.test.js": ["a1"] },
+        });
+        assert.equal(verdicts.survivor.status, "survived", JSON.stringify({ verdicts, summary }));
+        assert.deepEqual(summary.oneAtATime, workers === 2 ? ["t/a.test.js"] : []);
+    }
 });
 
 // The machine slows down once the baselines have run (other work on it):
@@ -556,4 +570,90 @@ test("a shell script's words are read only where it is one simple command, and q
     }
     assert.equal(shellQuoted("--test-concurrency=1"), "--test-concurrency=1");
     assert.equal(shellQuoted("it's"), "'it'\\''s'");
+});
+
+test("AVA's own timeout reaches the verdict even before the job deadline", async () => {
+    const root = mkdtempSync(join(tmpdir(), "supercov-ava-limit-"));
+    try {
+        symlinkSync(resolve(import.meta.dirname, "../../node_modules"), join(root, "node_modules"), "junction");
+        writeFileSync(join(root, "package.json"), '{"type":"module"}');
+        mkdirSync(join(root, ".supercov/frontend-evidence"), { recursive: true });
+        writeFileSync(join(root, ".supercov/frontend-evidence/mutants.json"), JSON.stringify({ files: { "src/a.js": [{ id: "hang" }] } }));
+        writeFileSync(join(root, "a.test.js"), `
+            import test from "ava";
+            import { writeFileSync } from "node:fs";
+            import { join } from "node:path";
+            test("a1", async t => {
+                if (process.env.SUPERCOV_ACTIVE_MUTANT !== "-")
+                    await new Promise(() => setInterval(() => {}, 1000));
+                writeFileSync(join(process.env.SUPERCOV_EVIDENCE_DIR, "a.mcdc.jsonl"), JSON.stringify({ testId: "a1", status: "passed", retry: 0 }));
+                t.pass();
+            });
+        `);
+        const resultsPath = join(root, "results.jsonl");
+        await drive({
+            root, resultsPath, workers: 1,
+            command: ["npx", "ava", "--no-worker-threads", "--timeout=5s"],
+            plan: { tests: [test_("a1", "a.test.js", 1, "ava")], mutants: [mutant("hang", ["a1"])] },
+        });
+        const records = readFileSync(resultsPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
+        assert.equal(records.find(record => record.id === "hang")?.status, "timeout", JSON.stringify(records));
+        const summary = records.find(record => record.summary);
+        assert.equal(summary.controls, 1);
+        assert.equal(summary.residentJobs, summary.jobs);
+    }
+    finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("node:test runs native TypeScript jobs in fresh processes with the command's flags", {
+    skip: !process.allowedNodeEnvironmentFlags.has("--experimental-transform-types"),
+}, async () => {
+    const root = mkdtempSync(join(tmpdir(), "supercov-native-ts-"));
+    try {
+        mkdirSync(join(root, ".supercov/frontend-evidence"), { recursive: true });
+        writeFileSync(join(root, ".supercov/frontend-evidence/mutants.json"), JSON.stringify({
+            files: { "src/a.js": [{ id: "kill" }, { id: "live" }] },
+        }));
+        writeFileSync(join(root, "a.test.mts"), `
+            import test from "node:test";
+            import { appendFileSync, writeFileSync } from "node:fs";
+            import { join } from "node:path";
+            enum Value { First, Second }
+            test("a1", () => {
+                const status = process.env.SUPERCOV_ACTIVE_MUTANT === "src/a.js#" + Value.First ? "failed" : "passed";
+                appendFileSync("jobs.jsonl", JSON.stringify([process.pid, process.execArgv]) + "\\n");
+                writeFileSync(join(process.env.SUPERCOV_EVIDENCE_DIR, "a.mcdc.jsonl"), JSON.stringify({ testId: "a1", status }));
+                if (status === "failed") throw Error("changed");
+            });
+        `);
+        const environment = { ...process.env };
+        delete environment.NODE_TEST_CONTEXT;
+        delete environment.NODE_OPTIONS;
+        delete environment.NODE_V8_COVERAGE;
+        const resultsPath = join(root, "results.jsonl");
+        const flags = ["--no-warnings", "--experimental-transform-types"];
+        const plan = join(root, "plan.json");
+        writeFileSync(plan, JSON.stringify({
+            tests: [test_("a1", "a.test.mts")], mutants: [mutant("kill", ["a1"]), mutant("live", ["a1"])],
+        }));
+        const driver = resolve(import.meta.dirname, "../../runtime/javascript/strongJobs.mjs");
+        const result = spawnSync(process.execPath, [driver, "--", "node", ...flags, "--test", "a.test.mts"], {
+            cwd: root, encoding: "utf8", timeout: 30000,
+            env: { ...environment, SUPERCOV_STRONG_PLAN: plan, SUPERCOV_STRONG_RESULTS: resultsPath },
+        });
+        assert.equal(result.status, 0, result.stderr);
+        const lines = name => readFileSync(join(root, name), "utf8").trim().split("\n").map(line => JSON.parse(line));
+        const records = lines("results.jsonl");
+        const summary = records.find(record => record.summary);
+        assert.equal(summary.residentJobs, summary.jobs);
+        assert.equal(records.find(record => record.id === "kill")?.killedBy, "a.test.mts > a1");
+        assert.equal(records.find(record => record.id === "live")?.status, "survived");
+        const jobs = lines("jobs.jsonl");
+        assert.equal(new Set(jobs.map(([pid]) => pid)).size, summary.jobs);
+        for (const [, args] of jobs) assert.deepEqual(args.filter(arg => flags.includes(arg)).sort(), [...flags].sort());
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
 });

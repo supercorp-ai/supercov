@@ -578,15 +578,8 @@ impl<'a> Planner<'_, 'a> {
         let kind = self.stack[index];
         match kind {
             AstKind::ParenthesizedExpression(_) | AstKind::ChainExpression(_) => return None,
-            AstKind::FunctionBody(body) => {
-                // A function declared at the top of a body is the
-                // function's; inside the switch's block it would be the
-                // block's, and clash with a `var` of its name.
-                let declares = body
-                    .statements
-                    .iter()
-                    .any(|statement| matches!(statement, Statement::FunctionDeclaration(_)));
-                return (!self.concise_body(index) && !declares).then_some(PlaceKind::FunctionBody);
+            AstKind::FunctionBody(_) => {
+                return (!self.concise_body(index)).then_some(PlaceKind::FunctionBody);
             }
             AstKind::SwitchCase(case) => {
                 let lexical = case.consequent.iter().any(|statement| {
@@ -1645,6 +1638,14 @@ impl<'a> VisitMut<'a> for Unplace<'a, '_> {
         {
             let mut inner = body.statements.pop().expect("one statement");
             body.statements = final_else(&mut inner, self.ast);
+        } else if body.span.end > self.cutoff
+            && body.statements.len() > 1
+            && is_switch_if(&body.statements[0], self.record)
+            && body.statements[0].span() == body.span
+        {
+            // A switch ahead of the body's own statements
+            // (`place_ahead_of_body`).
+            body.statements.remove(0);
         }
         walk_mut::walk_function_body(self, body);
     }
@@ -2180,6 +2181,18 @@ impl<'a> Switches<'_, 'a> {
     }
 
     fn place_body(&self, body: &mut FunctionBody<'a>, mutants: &[usize]) {
+        // A function declared at the top of a body is the function's: inside
+        // the switch's block it would be the block's, and clash with a `var`
+        // of its name. Such a body keeps its statements where they are, and
+        // the switch goes ahead of them, each branch returning once its body
+        // ends, as the function would.
+        if body
+            .statements
+            .iter()
+            .any(|statement| matches!(statement, Statement::FunctionDeclaration(_)))
+        {
+            return self.place_ahead_of_body(body, mutants);
+        }
         let branches = mutants
             .iter()
             .filter_map(|index| {
@@ -2201,6 +2214,31 @@ impl<'a> Switches<'_, 'a> {
         self.record_statements(&self.bodies, &printed, statements_bounds(&body.statements));
         let original = body.statements.take_in(self.ast.allocator);
         body.statements = self.ast.vec1(self.switch_if(body.span, branches, original));
+    }
+
+    /// `if (a === i) { h(); { <applied> } return } else {}` ahead of the
+    /// body's own statements, which stay as they are.
+    fn place_ahead_of_body(&self, body: &mut FunctionBody<'a>, mutants: &[usize]) {
+        let ast = self.ast;
+        let branches = mutants
+            .iter()
+            .filter_map(|index| {
+                self.applied(body, *index).map(|applied| {
+                    let mut branch =
+                        ast.vec1(ast.statement_block(Span::default(), applied.statements));
+                    branch.push(ast.statement_return(Span::default(), None));
+                    (*index, branch)
+                })
+            })
+            .collect::<Vec<_>>();
+        let switch = self.switch_if(body.span, branches, ast.vec());
+        let printed = crate::js_copy::print_any_statement(&switch);
+        let (start, end) = statements_bounds(&body.statements);
+        let mut edits = self.bodies.borrow_mut();
+        edits.open_statement(start, end, &printed);
+        edits.close_statement(end, start, "");
+        drop(edits);
+        body.statements.insert(0, switch);
     }
 
     fn place_case(&self, case: &mut SwitchCase<'a>, mutants: &[usize]) {
@@ -2617,9 +2655,10 @@ mod tests {
     }
 
     /// A body that declares a function at its top is not wrapped: the
-    /// function would become its block's.
+    /// function would become its block's. Its switch goes ahead of its
+    /// statements, which stay as they are.
     #[test]
-    fn a_body_declaring_a_function_is_not_wrapped() {
+    fn a_body_declaring_a_function_is_switched_ahead_of_its_statements() {
         let output = strong(
             "export function f() {\n  var g = 1;\n  function g() {}\n  return g + 1;\n}\n(h) = function () {};\n",
             "src/e.js",
@@ -2630,7 +2669,15 @@ mod tests {
             .iter()
             .find(|mutant| mutant.mutator == "BlockStatement" && mutant.original.contains("var g"))
             .unwrap();
-        assert!(body.unplaceable.is_some(), "{body:#?}");
+        assert!(body.unplaceable.is_none(), "{body:#?}");
+        // The author's statements stay the body's own.
+        assert!(
+            output
+                .code
+                .contains("\t\treturn;\n\t} else {}\n\tvar g = 1;\n\tfunction g() {}\n"),
+            "{}",
+            output.code
+        );
         assert!(
             output.code.contains("parenthesizedAssignmentValue"),
             "{}",
@@ -3431,9 +3478,13 @@ mod tests {
             "{placed:?}"
         );
         assert!(code.contains("const o = r.a === 0 ? (r.h(), {"), "{code}");
+        // `k + 5` is in the getter's body, not its parameters: its switch
+        // goes ahead of the body's statements (it declares `h`), so the
+        // literal is copied for the other four.
         for form in ["m({", "get g()", "set s({", "async a({", "*gen({"] {
-            assert_eq!(code.matches(form).count(), 6, "{form}: {code}");
+            assert_eq!(code.matches(form).count(), 5, "{form}: {code}");
         }
+        assert!(code.contains("get g() {\n\t\tif (r.a === 1) {"), "{code}");
         assert!(!code.contains("m: ") && !code.contains("s: "), "{code}");
 
         let driver = concat!(
@@ -3696,7 +3747,26 @@ function classify(error) {
 }
 async function run(item, code) {
   const context = vm.createContext({});
-  vm.runInContext("globalThis.__logs = []", context);
+  // Three Counter/range mutants yield forever. Spreading them into an
+  // array can exhaust V8 before the VM deadline. Past a million yields
+  // keep running the same generator under that deadline without growing
+  // the array. A finite iterator must never have a truncated comparison.
+  vm.runInContext(`
+    globalThis.__logs = [];
+    {
+      const proto = Object.getPrototypeOf(Object.getPrototypeOf(function* () {}()));
+      const next = proto.next;
+      let yields = 0;
+      proto.next = function (...args) {
+        const step = next.apply(this, args);
+        if (!step.done && ++yields > 1e6) {
+          while (!next.call(this).done) {}
+          globalThis.__truncated = true;
+        }
+        return step;
+      };
+    }
+  `, context);
   context.console = { log: (...args) => context.__logs.push(args.map(String).join(" ")), error: (...args) => context.__logs.push("error " + args.map(String).join(" ")) };
   const synthetic = (values) => new vm.SyntheticModule(Object.keys(values), function () {
     for (const [key, value] of Object.entries(values)) this.setExport(key, value);
@@ -3718,6 +3788,8 @@ async function run(item, code) {
     await driver.evaluate({ timeout: 1500 });
   } catch (error) {
     return classify(error);
+  } finally {
+    if (context.__truncated) throw new Error("finite generator exceeded the parity fixture's yield budget");
   }
   return context.__outcome;
 }

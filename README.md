@@ -1,4 +1,4 @@
-![Coverage, security and code quality for coding agents](https://raw.githubusercontent.com/supercorp-ai/supercov/main/supercov.jpg)
+![Supercov, a free, open-source CLI for code verification by coding agents. Codex adds a missing test for a 10 MB upload limit.](https://raw.githubusercontent.com/supercorp-ai/supercov/main/supercov.jpg)
 
 **Coverage, security and code quality for coding agents**
 

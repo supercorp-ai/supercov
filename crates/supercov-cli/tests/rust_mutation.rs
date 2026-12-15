@@ -375,7 +375,9 @@ fn an_interrupted_rust_pass_judges_nothing_it_cut_short_and_resumes() {
                 "#[test]\nfn b() {{\n",
                 "    std::thread::sleep(std::time::Duration::from_secs(2));\n",
                 "    if std::env::var_os(\"SUPERCOV_ACTIVE_MUTANT\").is_some() {{\n",
-                "        std::fs::write({started}, std::process::id().to_string()).unwrap();\n",
+                // Publish only a complete PID. An empty file is already visible during write.
+                "        std::fs::write({pending}, std::process::id().to_string()).unwrap();\n",
+                "        std::fs::rename({pending}, {started}).unwrap();\n",
                 "        let begun = std::time::Instant::now();\n",
                 "        while std::path::Path::new({hold}).exists() && begun.elapsed().as_secs() < 300 {{\n",
                 "            std::thread::sleep(std::time::Duration::from_millis(20));\n",
@@ -384,6 +386,7 @@ fn an_interrupted_rust_pass_judges_nothing_it_cut_short_and_resumes() {
                 "    assert!(!held::small(10));\n",
                 "}}\n",
             ),
+            pending = place("started.tmp"),
             started = place("started"),
             hold = place("hold"),
         ),
@@ -392,6 +395,33 @@ fn an_interrupted_rust_pass_judges_nothing_it_cut_short_and_resumes() {
     project.git(&["init", "-q"]);
     project.supercov(&["--", "cargo", "test"]).succeeds();
 
+    let ownership = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "mutants",
+            "test",
+            "--plan",
+            "--json",
+            "--plan-shards",
+            "2",
+        ])
+        .json();
+    project.write("shards.json", &ownership.to_string());
+    let remaining = || {
+        project
+            .supercov(&[
+                "runs",
+                "latest",
+                "mutants",
+                "test",
+                "--plan",
+                "--json",
+                "--shard-plan",
+                "shards.json",
+            ])
+            .json()
+    };
     project.write("hold", "");
     let pass = project
         .supercov_command(&["runs", "latest", "mutants", "test", "--json"])
@@ -439,6 +469,20 @@ fn an_interrupted_rust_pass_judges_nothing_it_cut_short_and_resumes() {
         "{listed}"
     );
 
+    // The interrupted candidate has no verdict. It and every other open
+    // mutant have one owner from the original common plan.
+    let pending = remaining();
+    let mut ids = std::collections::BTreeSet::new();
+    for row in pending["remainingShards"].as_array().unwrap() {
+        for mutant in row["mutants"].as_array().unwrap() {
+            let id = mutant.as_str().unwrap();
+            assert!(ids.insert(id));
+            assert_eq!(ownership["shardPlan"]["owners"][id], row["shard"]);
+        }
+    }
+    assert_eq!(ids.len(), pending["mutants"].as_array().unwrap().len());
+    assert!(!ids.is_empty());
+
     // The rest: `true` runs `b` alone, which kills it as it does `<=`.
     std::fs::remove_file(project.root.join("hold")).unwrap();
     let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
@@ -450,6 +494,7 @@ fn an_interrupted_rust_pass_judges_nothing_it_cut_short_and_resumes() {
         ),
         "{said}"
     );
+    assert_eq!(remaining()["remainingShards"], serde_json::json!([]));
     assert_eq!(reply["summary"]["killed"], 5, "{reply}\n{said}");
     let listed = project
         .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
@@ -756,4 +801,44 @@ fn a_merged_rust_run_s_shards_run_under_its_parts_cargo_command() {
         .collect::<std::collections::BTreeMap<_, _>>();
     assert_eq!(verdicts, fresh);
     assert!(fresh.values().any(|status| status == "killed"), "{fresh:?}");
+}
+
+#[test]
+fn comparison_reason_uses_a_stable_witness_when_several_relations_differ() {
+    let project = Project::empty("rust-comparison-reason");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"ordering\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub fn at_least(x: i32) -> bool { x >= 3 }
+#[test]
+fn above() { assert!(at_least(4)); }
+#[test]
+fn below() { assert!(!at_least(2)); }
+#[test]
+fn equal() { assert!(at_least(3)); }
+"#,
+    );
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--lib"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let mutant = reply["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_str().unwrap().ends_with(":BinaryOperator:<"))
+        .unwrap();
+    assert_eq!(mutant["status"], "infected");
+    assert_eq!(
+        mutant["weak"]["reason"],
+        "the operands were eq, where `<` gives the other value"
+    );
 }

@@ -1,6 +1,6 @@
 import fs, { appendFileSync, chmodSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, fsyncSync, renameSync, rmSync, statSync, writeFileSync, } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import Module, { syncBuiltinESMExports } from "node:module";
+import { syncBuiltinESMExports } from "node:module";
 import { threadId } from "node:worker_threads";
 import { basename, dirname, resolve, sep } from "node:path";
 import { Buffer } from "node:buffer";
@@ -122,6 +122,54 @@ export function atomicRenameSync(source, destination) {
     renameSync(source, destination);
     fsyncDirectory(dirname(destination));
 }
+// Local attempts name one scope throughout. An assertion-heavy test can
+// repeat a probe millions of times, so send its description once per
+// block. Adjacent events at the same time and in the same phase share
+// those two values, in their original order. Each block has its
+// own tables to bound both temporary strings and the lookup maps.
+function writeServerBlocks(events, write) {
+    // Limit both the number of different names and the total size of
+    // a block. Frequent assertions can share the same small table.
+    const indexes = new Uint32Array(events.probes.length);
+    let at = 0, span = 0;
+    while (at < events.ids.length) {
+        const probes = [], phases = [], rows = [];
+        const phaseIds = new Map();
+        const end = Math.min(at + 262144, events.ids.length);
+        const first = at;
+        let row, phase;
+        while (at < end && probes.length < 16384 && phases.length < 16384) {
+            if (span + 1 < events.spans.length && events.spans[span + 1].start === at) {
+                span++;
+                row = undefined;
+            }
+            if (!row) {
+                const name = events.spans[span].phaseId;
+                phase = phaseIds.get(name);
+                if (phase === undefined) {
+                    phase = phases.length;
+                    phaseIds.set(name, phase);
+                    phases.push(name);
+                }
+            }
+            if (!row || events.times[at] !== row[1]) {
+                row = [phase, events.times[at], []];
+                rows.push(row);
+            }
+            const probe = events.ids[at++];
+            let id = indexes[probe];
+            // Each stored index includes the block start and is one-based.
+            // A previous block can only have assigned values up to first.
+            if (id <= first) {
+                id = indexes[probe] = first + probes.length + 1;
+                probes.push(events.probes[probe]);
+            }
+            row[2].push(id - first - 1);
+        }
+        write((first ? "," : "") + JSON.stringify({ probes, phases, rows }));
+    }
+}
+
 /**
  * Append one test's evidence to this writer's own journal.
  *
@@ -140,7 +188,6 @@ export function atomicRenameSync(source, destination) {
  */
 const journals = new Map();
 export function appendEvidenceRecord(directory, prefix, payload) {
-    const line = `${JSON.stringify(payload)}\n`;
     // One journal per directory and writer: a process may write into more
     // than one evidence directory over its life (a strong pass's resident
     // Jest, one per job).
@@ -166,6 +213,43 @@ export function appendEvidenceRecord(directory, prefix, payload) {
     const append = process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1"
         ? appendJsonLineDurableSync
         : appendJsonLineSync;
+    // A single test with thousands of assertion phases can exceed
+    // V8's maximum string length. Keep one JSON line in this writer's
+    // journal, with the terminating newline only after the last event.
+    const batch = 16384;
+    if (payload.server?.probes || (Array.isArray(payload.server) && payload.server.length > batch)) {
+        const { server, ...rest } = payload;
+        makeDirectory(directory);
+        const descriptor = openSync(journal.path, "a", fileMode());
+        const write = text => {
+            writeFileSync(descriptor, text);
+            journal.size += Buffer.byteLength(text);
+        };
+        try {
+            const head = JSON.stringify(rest);
+            write(head.slice(0, -1) + (head === "{}" ? "" : ",") + '"server":');
+            if (server.probes) {
+                write('{"scope":' + JSON.stringify(server.scope) + ',"blocks":[');
+                writeServerBlocks(server, write);
+                write("]}}\n");
+            } else {
+                write("[");
+                for (let at = 0; at < server.length; at += batch) {
+                    const part = JSON.stringify(server.slice(at, at + batch));
+                    write((at ? "," : "") + part.slice(1, -1));
+                }
+                write("]}\n");
+            }
+            fsyncSync(descriptor);
+        }
+        finally {
+            closeSync(descriptor);
+        }
+        openToAll(journal.path);
+        fsyncDirectory(directory);
+        return;
+    }
+    const line = `${JSON.stringify(payload)}\n`;
     append(journal.path, line);
     journal.size += Buffer.byteLength(line);
 }
@@ -251,33 +335,19 @@ const MARK = "__supercov";
  * from what `directory` keeps. Once per process: every copy of the runtime
  * shares the one wrapper.
  */
-/**
- * Node's own compile cache for every module Node loads in this process --
- * its CommonJS and ES modules, the runtime's among them -- kept in `directory`
- * for the processes after it: a runner that starts a fresh process or worker
- * per test file compiled the same packages again in each. A command that set
- * NODE_COMPILE_CACHE keeps its own. Only how long compiling takes changes.
- * Not on Windows: there `node --test`'s child for a test file never finished
- * once the cache was on.
- */
-export function enableNodeCompileCache(directory) {
-    if (!directory || process.platform === "win32" || process.env.NODE_COMPILE_CACHE !== undefined ||
-        typeof Module.enableCompileCache !== "function")
-        return;
-    Module.enableCompileCache(resolve(directory, "node"));
-}
-export function installCompileCache(directory) {
+export function installCompileCache(directory, strong = false) {
     if (!directory || vm.runInThisContext[STATE])
         return;
     const original = vm.runInThisContext;
     const state = { directory, unsaved: [] };
     const cached = function runInThisContext(code, options) {
-        // The filename-only form and anything not instrumented go as they
-        // came.
-        if (typeof code !== "string" || (options !== undefined && (options === null || typeof options !== "object")) || !code.includes(MARK))
+        // A strong pass runs the test module itself once per mutant. Keep
+        // Vitest's Vite wrappers too, leaving ordinary vm calls alone.
+        if (typeof code !== "string" || (options !== undefined && (options === null || typeof options !== "object")) ||
+            !(code.includes(MARK) || (strong && code.startsWith("'use strict';async (__vite_ssr_exports__,"))))
             return Reflect.apply(original, this, arguments);
         const key = createHash("sha256")
-            .update(code)
+            .update(code, "utf16le")
             .update("\0")
             .update(JSON.stringify([options?.filename, options?.lineOffset, options?.columnOffset]))
             .digest("hex");
@@ -320,4 +390,45 @@ export function saveCompileCache() {
     catch {
         // A cache that cannot be written is compiled again next time.
     }
+}
+
+// During collection only, answer repeated module requests with the exact
+// temporary file that this project's Vitest server has already returned.
+export function useViteFiles(state) {
+    const table = state?.providedContext?.__supercov_vite_files__;
+    if (typeof table !== "string" || !state.rpc || state.ctx?.pool !== "forks" || state.ctx.invalidates?.length)
+        return;
+    let files;
+    try {
+        const catalogue = JSON.parse(readFileSync(table, "utf8"));
+        if (catalogue.pid !== process.ppid)
+            return;
+        files = new Map(catalogue.files);
+    }
+    catch {
+        return;
+    }
+    const rpc = state.rpc;
+    function fetch(id, mode) {
+        const file = files.get(mode + ":" + id);
+        if (!file || !existsSync(table) || !existsSync(file))
+            return rpc.fetch(id, mode);
+        return Promise.resolve({ id: file });
+    }
+    const collecting = new Proxy(rpc, {
+        get(target, name, receiver) {
+            // Hooks and tests may observe the event loop turn of a dynamic
+            // import. Restore the original RPC before running either.
+            if (name === "onCollected")
+                restore();
+            return name === "fetch" ? fetch : Reflect.get(target, name, receiver);
+        },
+    });
+    function restore() {
+        files.clear();
+        if (state.rpc === collecting)
+            state.rpc = rpc;
+    }
+    state.rpc = collecting;
+    return restore;
 }

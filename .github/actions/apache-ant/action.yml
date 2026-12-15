@@ -49,8 +49,10 @@ runs:
             || { echo "::error::Apache Ant could not be fetched"; echo "SUPERCOV_INFRA_FAILURE=Apache Ant could not be fetched" >> "$GITHUB_ENV"; exit 1; }
           zip="$kept/$name"
         fi
-        unzip -q -o "$zip" -d "$RUNNER_TEMP"
+        # The JDK is installed on every runner that uses this action.
+        (cd "$RUNNER_TEMP" && jar xf "$zip")
         home=$(basename "$zip" -bin.zip)
+        chmod +x "$RUNNER_TEMP/$home"/bin/*
         echo "ANT_HOME=$RUNNER_TEMP/$home" >> "$GITHUB_ENV"
         # JUnit 4 for <junit>, the platform for <junitlauncher>, and TestNG
         # 6.14.3, the last line whose jar carries its own Ant task: where the

@@ -2,7 +2,7 @@ import childProcess from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, statSync } from "node:fs";
 import Module, { syncBuiltinESMExports } from "node:module";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { types } from "node:util";
 // A child re-injected with the preload alone has its children's V8 coverage
@@ -142,6 +142,17 @@ function containsPath(parent, child) {
         return undefined;
     return local;
 }
+// A Windows host can mount its project into a Unix guest. Keep the
+// mount's leading slash and translate only the host-relative suffix.
+// A double slash can name a Windows network share.
+function unixGuest(root) {
+    return process.platform === "win32" && root.startsWith("/") && !root.startsWith("//");
+}
+function guestFileUrl(root, suffix = "") {
+    if (unixGuest(root))
+        return pathToFileURL(posix.resolve(root, suffix), { windows: false }).href;
+    return pathToFileURL(resolve(root, suffix)).href;
+}
 /**
  * Find a host-to-guest mount that makes the isolated project visible to a
  * remote executor. This deliberately recognizes data shape, not a provider or
@@ -166,7 +177,9 @@ export function discoverWorkspaceMapping(value, hostRoot, depth = 0) {
         if (local !== undefined) {
             return {
                 hostRoot: resolve(hostRoot),
-                guestRoot: local ? resolve(guestPath, local) : resolve(guestPath),
+                guestRoot: unixGuest(guestPath)
+                    ? posix.resolve(guestPath, local.split(sep).join("/"))
+                    : resolve(guestPath, local),
             };
         }
     }
@@ -225,7 +238,7 @@ function replaceRoot(value, mapping) {
     const guestRoot = mapping.guestRoot.replaceAll("\\", "/").replace(/\/$/, "");
     const normalized = value.replaceAll("\\", "/");
     const hostUrl = pathToFileURL(mapping.hostRoot).href.replace(/\/$/, "");
-    const guestUrl = pathToFileURL(mapping.guestRoot).href.replace(/\/$/, "");
+    const guestUrl = guestFileUrl(mapping.guestRoot).replace(/\/$/, "");
     if (normalized === hostRoot)
         return guestRoot;
     if (normalized.startsWith(`${hostRoot}/`))
@@ -251,7 +264,7 @@ export function guestCoverageEnvironment(mapping, coverageEnvironment = process.
         key,
         value === undefined ? value : replaceRoot(value, mapping),
     ]));
-    const registerUrl = pathToFileURL(resolve(mapping.guestRoot, ".supercov/node_modules/register.mjs")).href;
+    const registerUrl = guestFileUrl(mapping.guestRoot, ".supercov/node_modules/register.mjs");
     return {
         ...existingEnvironment,
         ...translated,

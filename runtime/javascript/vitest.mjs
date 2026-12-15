@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeEach } from "vitest";
 import { coverageSnapshot as localCoverageSnapshot, coverageSnapshotColumns as localCoverageSnapshotColumns, activateCoverageScope as localActivateCoverageScope, enableRuntimeSnapshotEvidence as localEnableRuntimeSnapshotEvidence, resetCoverage as localResetCoverage, takeNodeAssertionPhases as localTakeNodeAssertionPhases, } from "./runtime.mjs";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
 import { strongJob } from "./strongJob.mjs";
-import { appendEvidenceRecord, installCompileCache, saveCompileCache } from "./atomic.mjs";
+import { appendEvidenceRecord, installCompileCache, saveCompileCache, useViteFiles } from "./atomic.mjs";
 const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
 const emittedSetupFiles = new Set();
 const attempts = new Map();
@@ -32,6 +32,9 @@ runtime.enableRuntimeSnapshotEvidence();
 // it compiled, and leaves what it compiled for the ones after.
 installCompileCache(process.env["SUPERCOV_COMPILE_CACHE"]);
 afterAll(saveCompileCache);
+const restoreFetch = useViteFiles(globalThis.__vitest_worker__);
+if (restoreFetch)
+    afterAll(restoreFetch);
 function attemptStatus(state) {
     if (state === "pass")
         return "passed";
@@ -62,8 +65,8 @@ function writeEvidence(payload) {
 // there at the next test's start, or at the file's end, is that work.
 const fileWork = new Map();
 function writeFileWork(file, testFile, title) {
-    const snapshot = runtime.coverageSnapshotColumns();
-    if (!snapshot.hits.length && !snapshot.decisions.length)
+    const snapshot = runtime.coverageSnapshotColumns(true);
+    if (!snapshot.hits.length && !(snapshot.eventRuns ?? snapshot).decisions.length)
         return;
     const nth = (fileWork.get(file.id) ?? 0) + 1;
     fileWork.set(file.id, nth);
@@ -117,8 +120,8 @@ beforeEach((context) => {
     if (!emittedSetupFiles.has(testFile)) {
         emittedSetupFiles.add(testFile);
         // The snapshot as its evidence carries it, its events as columns.
-        const setupSnapshot = runtime.coverageSnapshotColumns();
-        if (setupSnapshot.hits.length || setupSnapshot.decisions.length) {
+        const setupSnapshot = runtime.coverageSnapshotColumns(true);
+        if (setupSnapshot.hits.length || (setupSnapshot.eventRuns ?? setupSnapshot).decisions.length) {
             writeEvidence({
                 testId: `vitest:${task.file.id}:setup`,
                 test: `${testFile} > module setup`,
@@ -191,7 +194,7 @@ afterEach((context) => {
         // Its events as columns, as Playwright's are written: a test's first
         // hits written as objects repeated every key and phase for each, and
         // serializing them was most of what a test's teardown cost.
-        runtime: [runtime.coverageSnapshotColumns()],
+        runtime: [runtime.coverageSnapshotColumns(true)],
         browser: [],
         server: [],
     };

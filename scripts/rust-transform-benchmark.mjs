@@ -3,6 +3,7 @@
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 const budget = JSON.parse(
   readFileSync(resolve("benchmarks/rust-transform-budget.json"), "utf8"),
@@ -123,11 +124,18 @@ function builtFromTag(version) {
 }
 
 /** The newest release tag's version (`v4.29.8` is `4.29.8`), or null. */
-function newestTag() {
-  const listed = spawnSync("git", ["ls-remote", "--tags", "--refs", "origin", "v*"], {
-    encoding: "utf8",
-  });
-  if (listed.status !== 0) return null;
+async function newestTag() {
+  let listed;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    listed = spawnSync("git", ["ls-remote", "--tags", "--refs", "origin", "v*"], {
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    if (listed.status === 0) break;
+    console.error(`[rust-transform] git ls-remote attempt ${attempt} failed: ${listed.error?.message ?? listed.stderr.trim()}`);
+    if (attempt === 3) return null;
+    await delay(1000 * attempt);
+  }
   const versions = listed.stdout
     .split("\n")
     .map((line) => /refs\/tags\/v(\d+)\.(\d+)\.(\d+)$/.exec(line.trim()))
@@ -138,12 +146,19 @@ function newestTag() {
   return newest ? newest.join(".") : null;
 }
 
-function released() {
+async function released() {
   if (process.env.SUPERCOV_BENCHMARK_REFERENCE)
     return {
       version: "the reference",
       binary: resolve(process.env.SUPERCOV_BENCHMARK_REFERENCE),
     };
+  // The CI reference is built from Git. It needs no registry lookup:
+  // npm may still be propagating a new version, or be unavailable.
+  if (process.env.SUPERCOV_BENCHMARK_REFERENCE_BUILD && process.env.SUPERCOV_BENCHMARK_REFERENCE_BUILT) {
+    const tagged = await newestTag();
+    if (!tagged) return null;
+    return { version: `${tagged} built the same way`, binary: builtFromTag(tagged) };
+  }
   const libc =
     process.platform !== "linux"
       ? ""
@@ -157,14 +172,6 @@ function released() {
   });
   const version = viewed.stdout?.trim();
   if (viewed.status !== 0 || !/^\d+\.\d+\.\d+$/.test(version)) return null;
-  if (process.env.SUPERCOV_BENCHMARK_REFERENCE_BUILD && process.env.SUPERCOV_BENCHMARK_REFERENCE_BUILT) {
-    // Built from its source, the last release is the newest tag: a release
-    // reaches npm minutes before its publish pushes the tag, and a run in
-    // between asked for a tag that was not there yet.
-    const tagged = newestTag();
-    if (!tagged) return null;
-    return { version: `${tagged} built the same way`, binary: builtFromTag(tagged) };
-  }
   const directory = resolve("target/benchmark-reference", version);
   const binary = resolve(directory, "package/bin", executable);
   if (!existsSync(binary)) {
@@ -184,7 +191,7 @@ function released() {
 
 if (failures.length > 0) {
   for (const failure of failures) console.error(`[rust-transform] ${failure}`);
-  const reference = released();
+  const reference = await released();
   if (!reference) {
     console.error(
       "[rust-transform] the last release could not be fetched to compare with; on battery or in low power mode this budget is not met by any build",

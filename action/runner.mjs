@@ -265,7 +265,9 @@ export async function uploadRun(name, directory) {
   const { ids, call } = artifactService();
   const id = directory.split(/[\\/]/).at(-1);
   const entries = readdirSync(directory, { withFileTypes: true })
-    .filter((each) => each.isFile())
+    // A merge reads the original evidence. Its inputs' query indexes
+    // are rebuilt on demand if a reviewer opens a part separately.
+    .filter((each) => each.isFile() && !['query-index.v1.bin', 'query-index.v1.bin.verified'].includes(each.name))
     .map((each) => ({ name: `${id}/${each.name}`, data: readFileSync(join(directory, each.name)) }));
   const archive = zip(entries);
   const created = await call('CreateArtifact', { ...ids, name, version: 4 });
