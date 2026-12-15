@@ -63,6 +63,7 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "nodeAssertAdapter.mjs",
     "nodeAssertStrict.mjs",
     "nodeTest.mjs",
+    "nodeTypes.cjs",
     "playwright.mjs",
     "playwrightCacheThread.mjs",
     "playwrightReporter.mjs",
@@ -2579,7 +2580,7 @@ mod tests {
             ("fs.read@2", "frontend-evidence/statement-exclusions.json:"),
             ("fs.read@3", "instrumentation-complete:"),
             ("fs.read@5", ".authored/src/example.mjs:"),
-            ("fs.read@40", "node_modules/strongJestHost.mjs:"),
+            ("fs.read@41", "node_modules/strongJestHost.mjs:"),
             // Read back to adapt: Playwright's runtime, the loader, a source.
             ("fs.read_to_string@1", "node_modules/playwright.mjs:"),
             ("fs.read_to_string@2", "node_modules/resolve-loader.mjs:"),
@@ -2588,8 +2589,8 @@ mod tests {
             ("fs.open_with@1", "-write-"),
             ("fs.write_all@1", "-write-"),
             ("fs.rename@1", "node_modules/package.json:"),
-            ("fs.rename@35", "node_modules/strongVitestHost.mjs:"),
-            ("fs.rename@36", "node_modules/tap.mjs:"),
+            ("fs.rename@36", "node_modules/strongVitestHost.mjs:"),
+            ("fs.rename@37", "node_modules/tap.mjs:"),
         ] {
             let (source_root, workspace, project) = frontend_fixture();
             let prepared = crate::fault::during(fault, || prepare_and_reload(&workspace, &project));

@@ -1310,6 +1310,7 @@ if (typeof Module.registerHooks === "function") {
     // `import` resolves only while code runs, so it always finds the hook.
     // Once anything else registers hooks of its own, ours stays where it is,
     // so the order of every hook is as registered.
+    const sharedTypes = process.env.SUPERCOV_NODE_TYPES && Module.createRequire(import.meta.url)("./nodeTypes.cjs").reader();
     const registerHooks = Module.registerHooks;
     let resolveHooks = registerHooks({ resolve: hooks.resolveSync });
     let resolveRegistered = true;
@@ -1323,7 +1324,10 @@ if (typeof Module.registerHooks === "function") {
     registerHooks({
         load(url, context, nextLoad) {
             resolveBack();
-            return hooks.loadSync(url, context, nextLoad);
+            const loaded = hooks.loadSync(url, context, nextLoad);
+            if (sharedTypes && resolveOffDuringRequire && loaded.format === "module-typescript")
+                return sharedTypes(url, loaded);
+            return loaded;
         },
     });
     Module.registerHooks = function (...args) {

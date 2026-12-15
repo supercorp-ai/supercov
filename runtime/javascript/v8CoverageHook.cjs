@@ -46,7 +46,11 @@ if (!globalThis[PATCHED]) {
     globalThis[PATCHED] = true;
     const prototype = childProcess.ChildProcess.prototype;
     const original = prototype.spawn;
+    const runner = process.versions.node.startsWith("22.") && process.execArgv.includes("--test");
     prototype.spawn = function supercovSpawn(options) {
+        if (runner && /\.m?ts$/.test(options?.args?.at(-1)) &&
+            options.envPairs?.some(pair => pair.startsWith("NODE_TEST_CONTEXT=")))
+            require("./nodeTypes.cjs").forWorker(options);
         const launched = Reflect.apply(original, this, arguments);
         const pair = Array.isArray(options?.envPairs)
             ? options.envPairs.findLast((entry) => typeof entry === "string" && entry.startsWith("NODE_V8_COVERAGE="))?.slice("NODE_V8_COVERAGE=".length)
