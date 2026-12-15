@@ -3108,25 +3108,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_unmarked_process_left_in_the_command_s_group_is_killed_at_the_grace_s_end() {
-        let root = std::env::temp_dir().join(format!(
-            "supercov-unmarked-left-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = scratch_directory("unmarked-left");
         let pid_file = root.join("pid");
         let spec = CommandSpec {
             program: "/bin/sh".into(),
             arguments: vec![
                 "-c".into(),
-                format!(
-                    "for name in $(env | sed -n 's/^\\(SUPERCOV_SUPERVISED_[^=]*\\)=.*/\\1/p'); do unset \"$name\"; done; perl -e '$SIG{{TERM}} = \"IGNORE\"; open(my $f, \">\", \"{}\"); print $f $$; close($f); sleep 30' & trap 'exit 0' TERM; while :; do sleep 0.1; done",
-                    pid_file.display(),
-                )
-                .into(),
+                r#"trap 'exit 0' TERM
+for name in $(env | sed -n 's/^\(SUPERCOV_SUPERVISED_[^=]*\)=.*/\1/p'); do unset "$name"; done
+perl -e '$SIG{TERM} = "IGNORE"; open(my $f, ">", "pid") or die $!; print $f $$; close($f); sleep 30' &
+wait"#.into(),
             ],
             cwd: root.clone(),
             environment: None,
@@ -3136,11 +3127,29 @@ mod tests {
         };
         let options = SupervisionOptions {
             diagnostic_interval: Duration::from_secs(60),
-            timeout: Some(Duration::from_millis(500)),
+            timeout: Some(Duration::from_secs(15)),
             termination_grace: Duration::from_millis(1_000),
         };
-        let result = supervise_command(&spec, options, &mut Vec::new()).unwrap();
-        assert!(result.timed_out);
+        // Ask the supervisor to stop only once the unmarked child ignores
+        // TERM. On a busy runner it might not even exist after 500 ms.
+        let supervisor = ProcessSupervisor::new().unwrap();
+        let result = thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    if std::fs::metadata(&pid_file).is_ok_and(|file| file.len() > 0) {
+                        RECEIVED_SIGNAL.store(libc::SIGTERM, Ordering::SeqCst);
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+            supervisor
+                .supervise(&spec, options, &mut Vec::new())
+                .unwrap()
+        });
+        drop(supervisor);
+        assert_eq!(result.interrupted_signal, Some(ForwardedSignal::Sigterm));
         let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
         assert!(!pid.trim().is_empty(), "the unmarked process never started");
         let state = || {
