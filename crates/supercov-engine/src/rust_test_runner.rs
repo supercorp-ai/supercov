@@ -71,6 +71,122 @@ pub(crate) fn archived_results(
         .collect()
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RustEventRuns<'a> {
+    hits: &'a [String],
+    comparisons: &'a [crate::coverage_report::ComparisonSnapshot],
+    event_runs: RustEventData<'a>,
+}
+
+#[derive(serde::Serialize, Default)]
+struct RustEventData<'a> {
+    phases: Vec<&'a str>,
+    decisions: Vec<(&'a str, Vec<u64>)>,
+    data: Vec<i64>,
+    logicals: [u8; 0],
+}
+
+// Use the existing event references. Preserve the sequence number of
+// each event, including jumps when assertions from two threads interleave.
+fn rust_event_runs(snapshot: &RuntimeSnapshot) -> Option<RustEventRuns<'_>> {
+    if !snapshot.logicals.is_empty() || snapshot.phase_id.is_some() {
+        return None;
+    }
+    let mut runs = RustEventData::default();
+    let mut vectors = FastMap::default();
+    let mut next = 0_i64;
+    for decision in &snapshot.decisions {
+        let mut keys = Vec::with_capacity(decision.vectors.len());
+        for v in &decision.vectors {
+            if v.values.len() > 30 {
+                return None;
+            }
+            // Invert coverage_report::snapshot_vector. The leading 1
+            // keeps trailing unevaluated operands in this ternary key.
+            let key = v.values.iter().rev().fold(1_u64, |n, bit| {
+                n * 3 + bit.map_or(0, |value| 1 + u64::from(value))
+            });
+            keys.push(key * 2 + u64::from(v.outcome));
+            vectors.insert((decision.id.as_str(), v), !next);
+            next += 1;
+        }
+        runs.decisions.push((&decision.id, keys));
+    }
+    let hits: FastMap<_, _> = snapshot
+        .hits
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i as i64))
+        .collect();
+    let mut phases = FastMap::default();
+    let mut previous = 0;
+    runs.data.reserve(4 * snapshot.events.len());
+    for event in &snapshot.events {
+        let id = event.id.as_str();
+        let reference = match (
+            event.event_type.as_str(),
+            &event.vector,
+            event.environment.as_str(),
+        ) {
+            ("hit", None, "server") => *hits.get(id)?,
+            ("decision", Some(v), "server") => *vectors.get(&(id, v))?,
+            _ => return None,
+        };
+        let phase = event.phase_id.as_deref().map_or(-1, |phase| {
+            *phases.entry(phase).or_insert_with(|| {
+                let at = runs.phases.len() as i64;
+                runs.phases.push(phase);
+                at
+            })
+        });
+        runs.data.extend([
+            event.timestamp_ms.checked_sub(previous)?,
+            phase,
+            1,
+            reference,
+        ]);
+        previous = event.timestamp_ms;
+    }
+    Some(RustEventRuns {
+        hits: &snapshot.hits,
+        comparisons: &snapshot.comparisons,
+        event_runs: runs,
+    })
+}
+
+fn rust_archive_result(raw: &RawTestResult) -> Vec<u8> {
+    let Some(runtime) = raw
+        .runtime
+        .iter()
+        .map(rust_event_runs)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return serde_json::to_vec(raw).expect("plain data serializes");
+    };
+    let result = crate::coverage_report::TestResultRecord {
+        runtime,
+        test_id: raw.test_id.clone(),
+        scope: raw.scope.clone(),
+        test: raw.test.clone(),
+        test_file: raw.test_file.clone(),
+        title: raw.title.clone(),
+        retry: raw.retry,
+        status: raw.status.clone(),
+        expected_status: raw.expected_status.clone(),
+        flaky: raw.flaky,
+        provenance: raw.provenance.clone(),
+        role: raw.role.clone(),
+        attribution: raw.attribution.clone(),
+        phases: raw.phases.clone(),
+        browser: raw.browser.clone(),
+        server: raw.server.clone(),
+        span: raw.span,
+        duration_ms: raw.duration_ms,
+    };
+    serde_json::to_vec(&result).expect("plain data serializes")
+}
+
 impl RustFrontendRun {
     pub fn archive_entries(&self) -> Vec<EvidenceArchiveEntry> {
         let model = PersistedCoverageModel::from_declaration(
@@ -95,9 +211,7 @@ impl RustFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        let records = crate::threads::parallel_map(&self.request.raw_results, |result| {
-            serde_json::to_vec(result).expect("plain data serializes")
-        });
+        let records = crate::threads::parallel_map(&self.request.raw_results, rust_archive_result);
         entries.extend(records.into_iter().enumerate().map(|(index, contents)| {
             EvidenceArchiveEntry {
                 path: result_path(index),
@@ -3079,6 +3193,69 @@ pub(crate) fn cargo_option_value(argument: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rust_event_sequences_round_trip_across_threads_and_long_decisions() {
+        use super::*;
+        let vector = serde_json::json!({"values":[true,null,false],"outcome":true});
+        let mut raw: RawTestResult = serde_json::from_value(serde_json::json!({
+            "test":"case", "runtime":[{
+                "hits":["last","first"], "decisions":[
+                    {"id":"d","vectors":[vector,vector]},
+                    {"id":"unobserved","vectors":[]},
+                    {"id":"e","vectors":[vector]}
+                ],
+                "events":[
+                    {"type":"hit","id":"first","timestampMs":7,"phaseId":"b","environment":"server"},
+                    {"type":"decision","id":"e","vector":vector,"timestampMs":3,"phaseId":"a","environment":"server"},
+                    {"type":"hit","id":"last","timestampMs":8,"phaseId":"b","environment":"server"}
+                ],
+                "comparisons":[{"id":"cmp","outcomes":["lt"]}]
+            }]
+        })).unwrap();
+        let verify = |raw: &RawTestResult, compact| {
+            let bytes = rust_archive_result(raw);
+            assert_eq!(
+                String::from_utf8_lossy(&bytes).contains("eventRuns"),
+                compact
+            );
+            assert_eq!(
+                serde_json::from_slice::<RawTestResult>(&bytes).unwrap(),
+                *raw
+            );
+        };
+        verify(&raw, true);
+        raw.runtime[0].events[0].phase_id = None;
+        verify(&raw, true);
+
+        // These shapes can be supplied by callers constructing a run.
+        // Fall back to the full record whenever a reference would lose data.
+        let fallback = |change: fn(&mut RuntimeSnapshot)| {
+            let mut other = raw.clone();
+            change(&mut other.runtime[0]);
+            verify(&other, false);
+        };
+        fallback(|s| s.phase_id = Some("setup".into()));
+        fallback(|s| {
+            s.logicals.push(crate::coverage_report::LogicalSnapshot {
+                id: "l".into(),
+                vectors: vec![],
+            })
+        });
+        fallback(|s| s.events[0].environment = "browser".into());
+        fallback(|s| s.events[0].id = "elsewhere".into());
+        fallback(|s| s.events[1].id = "unknown".into());
+        fallback(|s| {
+            s.events[0].timestamp_ms = i64::MAX;
+            s.events[1].timestamp_ms = i64::MIN;
+        });
+        raw.runtime[0].decisions[0].vectors[0]
+            .values
+            .resize(30, None);
+        verify(&raw, true);
+        raw.runtime[0].decisions[0].vectors[0].values.push(None);
+        verify(&raw, false);
+    }
 
     #[test]
     fn each_test_runner_error_says_what_failed() {
