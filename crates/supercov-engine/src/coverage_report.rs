@@ -9190,14 +9190,24 @@ mod tests {
         let scope = serde_json::json!({
             "version":1,"runId":"run","workerId":"w","testId":"t","testKey":"t","retry":0,"attemptId":"a"
         });
+        // A scope alone declares the writer. An empty block or row
+        // between observations must not change their order or timestamps.
+        result["server"] = serde_json::json!({"scope":scope, "blocks":[]});
+        let empty = javascript_view_result(&serde_json::to_vec(&result).unwrap()).unwrap();
+        let header = serde_json::json!({"type":"inline-values","scope":scope});
+        assert_eq!(
+            serde_json::to_value(empty.server).unwrap(),
+            serde_json::json!([header])
+        );
+        let empty_block = serde_json::json!({"probes":[], "phases":[], "rows":[]});
         let mut block = serde_json::json!({
             "phases": [null, "assertion"],
             "probes": [{"type":"hit","id":"a"}, {"type":"logical","id":"b","outcome":"RT"}],
-            "rows": [[0,9,[0]],[1,7,[1,0]],[1,8,[0]]]
+            "rows": [[0,9,[0]],[1,7,[1,0]],[1,8,[0]],[0,11,[]]]
         });
-        result["server"] = serde_json::json!({"scope":scope, "blocks":[block, block]});
+        result["server"] = serde_json::json!({"scope":scope, "blocks":[block, empty_block, block]});
         let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
-        let mut events = vec![serde_json::json!({"type":"inline-values","scope":scope})];
+        let mut events = vec![header];
         for _ in 0..2 {
             events.extend([
                 serde_json::json!({"type":"hit","id":"a","timestampMs":9,"scope":scope}),
@@ -9215,7 +9225,7 @@ mod tests {
             ((2, 1, [0, 0]), "unknown inline server phase"),
         ] {
             block["rows"][2] = serde_json::json!(row);
-            result["server"]["blocks"][1] = block.clone();
+            result["server"]["blocks"][2] = block.clone();
             assert!(
                 serde_json::from_value::<RawTestResult>(result.clone())
                     .unwrap_err()
