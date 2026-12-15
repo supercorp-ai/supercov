@@ -47,9 +47,10 @@ test('a failed resolution never reaches a mirror', (t) => {
   assert.equal(calls.length, 2);
 });
 
-test('an missing version fails immediately with the original error', (t) => {
-  const { calls, install } = attempts(t, { status: 1, stderr: 'npm error code ERESOLVE' });
-  assert.throws(install, /ERESOLVE/u);
+test('a missing version fails immediately with the original error', (t) => {
+  const stderr = 'npm error code ETARGET\nnpm error notarget No matching version found for @babel/helpers@^7.29.20.';
+  const { calls, install } = attempts(t, { status: 1, stderr });
+  assert.throws(install, (error) => error.message.includes(stderr));
   assert.equal(calls.length, 1);
 });
 
