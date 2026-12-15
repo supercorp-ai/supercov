@@ -8651,8 +8651,23 @@ test('adds', () => {
         .flat_map(|block| block["rows"].as_array().unwrap())
         .map(|row| row[2].as_array().unwrap().len())
         .sum();
+    // Publication uses the already parsed records. Make the CLI read the
+    // archive itself, including both repeated probes and the single final
+    // hit, and check the rebuilt index against the original.
+    let index = project
+        .root
+        .join(".supercov/runs")
+        .join(id)
+        .join("query-index.v1.bin");
+    let original = std::fs::read(&index).unwrap();
+    std::fs::remove_file(&index).unwrap();
     let summary = project.supercov(&["runs", id, "--json"]).json();
     assert_eq!(summary["data"]["transport"]["scopedServerRecords"], events);
+    let rebuilt = std::fs::read(&index).unwrap();
+    assert!(
+        original == rebuilt,
+        "the archived observations rebuilt a different index"
+    );
     // The branch is taken in 32 of the first 64 phases. No later
     // occurrence of those probes may stand in for the other 96 phases.
     let reply = project
