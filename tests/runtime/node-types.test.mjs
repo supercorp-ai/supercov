@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -32,7 +32,7 @@ function project(t) {
     };
     return spawnSync(process.execPath, args, { cwd: root, encoding: "utf8", env, timeout: 30000 });
   };
-  return { write, run };
+  return { write, run, root };
 }
 
 const supported = Number(process.versions.node.split(".")[0]) >= 22 && process.features.typescript;
@@ -155,4 +155,38 @@ assert.ok(new Error().stack.includes("line.test.mts:6:"));
   assert.match(output, /pass 3/);
   assert.doesNotMatch(output, /shared TypeScript .*common\.test\.cts/);
   assert.equal(output.match(/shared TypeScript/g)?.length ?? 0, share ? 4 : 0, output);
+});
+
+test("warm TypeScript workers reuse only unchanged inputs in the same mode", { skip: !share }, t => {
+  const { write, run, root } = project(t);
+  write("test/a.test.mts", 'import { n } from "../value.ts"; if (n !== 1) throw Error("wrong value");');
+  write("test/b.test.ts", "export const n: number = 1;");
+  write("value.ts", "export const n: number = 1;");
+  const scratch = resolve(root, "scratch");
+  const check = (mode, reused) => {
+    const result = run(mode);
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, 0, output);
+    assert.match(output, /pass 2/);
+    assert.equal(output.match(/reused TypeScript/g)?.length ?? 0, reused, output);
+    assert.equal(output.match(/shared TypeScript/g)?.length ?? 0, 3, output);
+    // As in the CLI, only the Node cache survives into the next run.
+    renameSync(resolve(scratch, "node"), resolve(root, "retained"));
+    rmSync(scratch, { recursive: true });
+    mkdirSync(scratch);
+    renameSync(resolve(root, "retained"), resolve(scratch, "node"));
+  };
+  check("strip", 0);
+  check("strip", 3);
+  const files = readdirSync(resolve(scratch, "node")).filter(f => f.startsWith("typescript-"))
+    .map(f => resolve(scratch, "node", f));
+  assert.equal(files.length, 3);
+  writeFileSync(files[0], readFileSync(files[1]));
+  writeFileSync(files[1], "throw Error('damaged translation')");
+  check("strip", 1);
+  check("transform", 0);
+  check("transform", 3);
+  writeFileSync(resolve(root, "value.ts"), "export const n: number = 2;");
+  writeFileSync(resolve(root, "test/a.test.mts"), 'import { n } from "../value.ts"; if (n !== 2) throw Error("wrong value");');
+  check("transform", 1);
 });

@@ -1,9 +1,9 @@
 "use strict";
-// On Node 22 every isolated TypeScript test process has to start the
+// On Node 22 each isolated TypeScript test process would start the
 // TypeScript compiler. Let the test runner do this once. Only the translation
 // is shared. Each worker still loads, instruments and executes its own files.
 const { createHash } = require("node:crypto");
-const { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } = require("node:fs");
+const { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } = require("node:fs");
 const Module = require("node:module");
 const { resolve, sep } = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -37,6 +37,37 @@ function eligible() {
         flags.filter(flag => flag.startsWith("--import")).length === 1;
 }
 
+// Only node/ travels between runs, under the workspace lock and size limit.
+// Bind the checksum to the full input key so even a valid translation moved
+// to another file falls back to Node. Keep the worker index run-local.
+function translate(url, source, inputHash) {
+    const id = digest(JSON.stringify([process.version, mode, url, inputHash]));
+    const path = resolve(directory, "node", "typescript-" + id);
+    try {
+        const stat = lstatSync(path);
+        if (stat.isFile() && stat.size <= 16 * 1024 * 1024) {
+            const data = readFileSync(path, "utf8");
+            const js = data.slice(64);
+            if (digest(id + js) === data.slice(0, 64)) {
+                if (process.env.SUPERCOV_PHASE_TIMING === "1")
+                    console.error("[supercov] reused TypeScript", url);
+                return js;
+            }
+        }
+    }
+    catch {
+        // Cold cache or unreadable entry.
+    }
+    const js = Module.stripTypeScriptTypes(source.toString("utf8"), { mode, sourceUrl: url, sourceMap: mode === "transform" });
+    try {
+        writeFileSync(path, digest(id + js) + js, { flag: "wx", mode: 0o600 });
+    }
+    catch {
+        // A concurrent compiler or a read-only cache cannot prevent sharing.
+    }
+    return js;
+}
+
 // Use the frontend's file list as a hint only. Bound speculative work and
 // leave unsupported syntax and unreadable files to Node at their actual load.
 function prepare() {
@@ -63,8 +94,9 @@ function prepare() {
             remaining -= stat.size;
             const url = pathToFileURL(path).href;
             const source = readFileSync(path);
-            const js = Module.stripTypeScriptTypes(source.toString("utf8"), { mode, sourceUrl: url, sourceMap: mode === "transform" });
-            translations.push([url, [digest(source), write("translated-", js)]]);
+            const inputHash = digest(source);
+            const js = translate(url, source, inputHash);
+            translations.push([url, [inputHash, write("translated-", js)]]);
         }
         catch {
             // The test may never load this file.
