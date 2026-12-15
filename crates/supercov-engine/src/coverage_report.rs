@@ -840,6 +840,11 @@ pub struct TestResultRecord<S> {
     pub duration_ms: Option<u64>,
 }
 
+// The local Node writer switches to probe tables at this many events.
+// A small result can share probes with other tests without repeating a
+// single one itself. Avoid building a second index for those tests.
+const SERVER_BLOCK_SIZE: usize = 16_384;
+
 /// A large local Node result records each probe and phase once per
 /// block. Only the repeated names are shared. Each occurrence keeps its
 /// own time and position, even on a return to a previous phase.
@@ -3401,7 +3406,7 @@ fn build_view<'r>(
                     } else {
                         return Err(ReportError::InvalidServerRecord(record.record_type.clone()));
                     };
-                if std::sync::Arc::strong_count(&record.probe) > 1 {
+                if raw.server.len() >= SERVER_BLOCK_SIZE {
                     by_probe.insert(key, fresh);
                 }
                 fresh
@@ -4839,7 +4844,7 @@ fn fold_server_values(raw_results: &mut [RawTestResult]) -> Result<(), ReportErr
                 continue;
             }
             folded = true;
-            if std::sync::Arc::strong_count(&record.probe) > 1
+            if raw.server.len() >= SERVER_BLOCK_SIZE
                 && !outcomes.insert(std::sync::Arc::as_ptr(&record.probe))
             {
                 continue;
@@ -5171,8 +5176,9 @@ fn archive_request_from<D>(
         for mut raw in parsed {
             // The writer's block table already interns its probes. Avoid
             // hashing and retaining those same allocations again per event.
+            let small = raw.server.len() < SERVER_BLOCK_SIZE;
             for record in &mut raw.server {
-                if std::sync::Arc::strong_count(&record.probe) == 1 {
+                if small || std::sync::Arc::strong_count(&record.probe) == 1 {
                     share(record);
                 }
             }
