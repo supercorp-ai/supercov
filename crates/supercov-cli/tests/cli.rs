@@ -25929,6 +25929,11 @@ fn a_doctest_stand_ins_rustdoc_or_a_package_record_that_fails_is_named() {
         ),
         (
             "2024",
+            format!("{stand_in}fs.create_dir_all#rust-owned-doctests.create-listing"),
+            "rust-owned-doctests.create-listing",
+        ),
+        (
+            "2024",
             format!("{stand_in}fs.read_dir#rust-owned-doctests.list-harnesses"),
             "rust-owned-doctests.list-harnesses",
         ),

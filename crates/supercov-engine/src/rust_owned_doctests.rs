@@ -1024,6 +1024,7 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
 
     // Even a package without a merged harness has an empty listing
     // directory. A failed read must never classify its examples as standalone.
+    // fault-site: rust-owned-doctests.create-listing
     fs::create_dir_all(package_dir.join("listed")).map_err(io_error)?;
 
     let command_for =
