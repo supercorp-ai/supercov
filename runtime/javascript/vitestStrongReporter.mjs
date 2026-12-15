@@ -197,6 +197,9 @@ let askStats = async () => undefined;
 // (vitestStrongSpawner.mjs's stand-ins ask as Vitest tells them the file),
 // and whether any copy got its assignment this way.
 let claimRun;
+// A continuous pass can read a failure as soon as the worker has written it.
+// The message carries no verdict. The usual file and baseline checks decide.
+let wakeOnFailure;
 let mainClaims = false;
 // The continuous pass learns each test file's project and environment from
 // Vitest's "start" to its worker.
@@ -355,6 +358,10 @@ function forkThroughSpawner(ahead) {
                 this.stderr.write(record.stderr);
             else if ("message" in record) {
                 const message = record.message;
+                if (message?.supercovStrongFailure === true) {
+                    wakeOnFailure?.();
+                    return;
+                }
                 // The kept "start" was answered already: the process's own
                 // answer lets the "run" go, or fails it.
                 if (this.pendingRun && message?.__vitest_worker_response__ && message.type === "started") {
@@ -418,7 +425,7 @@ function forkThroughSpawner(ahead) {
                     context: {
                         ...message.context,
                         files,
-                        providedContext: { ...provided, supercovStrong: { ...provided.supercovStrong, claim: claimed.index } },
+                        providedContext: { ...provided, supercovStrong: { ...provided.supercovStrong, claim: claimed.index, notifyFailure: Boolean(wakeOnFailure) } },
                     },
                 };
             }
@@ -765,7 +772,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
         if (!found)
             return { error: "the copy lists no such mutant: the source changed since the run" };
         if (found.entry.unplaceable)
-            return { error: `no switch could be placed (${found.entry.unplaceable})` };
+            return { error: `no switch could be placed (${found.entry.unplaceable})`, status: "unplaceable" };
         return { index: found.index };
     };
 
@@ -777,7 +784,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             continue;
         const switchOf = placed(mutant);
         if (switchOf.error) {
-            write({ id: mutant.id, status: "error", reason: switchOf.error, tests: 0, durationMs: 0 });
+            write({ id: mutant.id, status: switchOf.status ?? "error", reason: switchOf.error, tests: 0, durationMs: 0 });
             continue;
         }
         mutant = { ...mutant, index: switchOf.index };
@@ -802,7 +809,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
         }
         const files = [...byFile.values()].sort((a, b) => a.cost - b.cost);
         if (!files.length) {
-            write({ id: mutant.id, status: "survived", reason: "no-runnable-candidate", tests: 0, durationMs: 0 });
+            write({ id: mutant.id, status: "error", reason: "none of the mutant's candidate files could be run by Vitest", tests: 0, durationMs: 0 });
             continue;
         }
         pending.push({ mutant, files, ran: 0, started: 0 });
@@ -1355,12 +1362,16 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
     // that fails without the mutant too (it runs again without it).
     const usable = ({ job, group, claim }, outcome) => {
         if (baselineFailed.has(`${group.file}#file`)) {
-            job.unrun = group.file;
+            job.unrun = unfinishedBaseline(group.file);
             return false;
         }
         const firstFailed = outcome.tests.find((test) => test.failed);
         if (claim.wholeFile !== group.whole || (claim.unknownBaseline && firstFailed && baselineFailed.has(firstFailed.test))) {
             job.waiting.push(group);
+            return false;
+        }
+        if (allCandidatesFailed(job, group, baselineOrder.get(group.file), (id) => baselineFailed.has(id))) {
+            job.unrun = candidateFailure(group.file);
             return false;
         }
         return true;
@@ -1523,6 +1534,13 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             return `its copy of ${file} ran none of the tests it was to run${said}`;
         return `its copy of ${file} ran ${expected.length - missing.length} of the ${expected.length} tests it was to run${said}`;
     }
+    function allCandidatesFailed(job, group, baselineTests, failed) {
+        const planned = job.files.find((candidate) => candidate.file === group.file).tests;
+        const candidates = planned.length ? planned : baselineTests ?? [];
+        return candidates.length > 0 && candidates.every(failed);
+    }
+    const candidateFailure = (file) => `every candidate in ${file} failed without a mutant, so it could not test this one`;
+    const unfinishedBaseline = (file) => `${file} does not finish without a mutant, so it could not test this one`;
     async function runContinuous() {
         // Each file's baselines: `union` (its mutants' candidates together)
         // and `whole`, as mutants need them.
@@ -1560,13 +1578,20 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             const entry = baseOf(group.file)[shapeOf(group)];
             return entry.state === "known" && !entry.done;
         };
+        // Only a failed or incomplete baseline can rule out a file for
+        // mutants whose copies have not run. Successful baselines make
+        // files ready for nextOf without changing any chain.
+        let reviewBaselines = false;
         const recordShape = (file, shape, outcome) => {
             const entry = baseOf(file)[shape];
             if (!outcome.claimed && ++entry.tries < 3) {
                 entry.state = "waiting";
                 return;
             }
-            if (shape === "union" && (!outcome.done || outcome.hook || outcome.tests.some((test) => test.failed))) {
+            const failed = !outcome.done || outcome.hook || outcome.tests.some((test) => test.failed);
+            if (failed)
+                reviewBaselines = true;
+            if (shape === "union" && failed) {
                 // Recorded, and the file's copies run whole from now on.
                 entry.state = "known";
                 entry.done = false;
@@ -1606,15 +1631,12 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
         // A file's project and environment, learned from the "start" Vitest
         // sends its worker: work for a file runs only in a slot of the same.
         const classOf = new Map();
-        const slotOf = new Map();
         const classKeyOf = (start) => JSON.stringify([start?.context?.config?.name ?? "", start?.context?.environment ?? null, start?.context?.pool ?? ""]);
         observeRun = (filepath, start) => {
             const file = toRelative(root, String(filepath));
             const key = classKeyOf(start);
             if (!classOf.has(file))
                 classOf.set(file, key);
-            if (!slotOf.has(key))
-                slotOf.set(key, file);
         };
 
         // The baselines run in the same run as the mutants, first: each in a
@@ -1647,15 +1669,16 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
         // has decided as many as it could, where the costliest first spent a
         // large suite's whole budget on a few dozen of them. A worker with
         // no mutant waiting takes the next file of the one with the most
-        // work left (`besides`), so that long chains do not end the pass.
-        const order = [...pending].sort((a, b) => remainingOf(a) - remainingOf(b));
-        const besides = [...order].reverse();
-        const rankOf = new Map(order.map((job, rank) => [job, rank]));
-        const checks = [];
+        // work left, so that long chains do not end the pass.
+        // The initial estimate is fixed for this sort. A large plan can
+        // have millions of candidate tests across the same few files.
+        const order = pending.map((job) => ({ job, cost: remainingOf(job) }))
+            .sort((a, b) => a.cost - b.cost).map(({ job }) => job);
+        let first = 0;
+        const checks = new Set();
         const waiters = [];
         const runningCopies = new Map();
         let over = false;
-        let testTimeoutMs = BASELINE_TEST_TIMEOUT_MS;
         const hookMs = hookTimeoutOf(vitest);
         // A file whose own slot has not started yet has no known class: only
         // its own slots run its work.
@@ -1680,31 +1703,43 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             counts.mutants += 1;
             counts.files += job.copies ?? 0;
             finish(job, verdict);
+            while (first < order.length && order[first].done)
+                first += 1;
         };
         // A mutant with nothing left to run is decided.
         const conclude = (job) => {
             if (!idle(job))
                 return;
             job.chain = job.chain.filter((group) => {
-                if (!unusable(group))
-                    return true;
-                job.unrun = group.file;
-                return false;
+                if (unusable(group)) {
+                    job.unrun = unfinishedBaseline(group.file);
+                    return false;
+                }
+                const entry = baseOf(group.file)[shapeOf(group)];
+                if (entry.state === "known" && entry.failed?.size && allCandidatesFailed(job, group, entry.order, (id) => entry.failed.has(id))) {
+                    job.unrun = candidateFailure(group.file);
+                    return false;
+                }
+                return true;
             });
             if (job.chain.length)
                 return;
             if (job.unrun)
-                finishC(job, { status: "error", reason: `${job.unrun} does not finish without a mutant, so it could not test this one` });
+                finishC(job, { status: "error", reason: job.unrun });
             else
                 finishC(job, { status: "survived" });
+        };
+        const timeoutOf = (tests) => {
+            let budget = 1_000;
+            for (const id of tests)
+                budget = Math.max(budget, durationOf.get(id) ?? 1_000, baselineTestMs.get(id) ?? 0);
+            return Math.ceil((budget * TIMEOUT_FACTOR + TIMEOUT_CONSTANT_MS) * 2);
         };
         const claimOf = (job, group) => {
             const whole = shapeOf(group) === "whole";
             const failedBefore = baseOf(group.file)[shapeOf(group)].failed ?? new Set();
             const chosen = whole ? [] : group.tests.filter((id) => !failedBefore.has(id));
-            const timed = whole ? testsOf.get(group.file) ?? [] : chosen;
-            const budget = Math.max(...timed.map((id) => Math.max(durationOf.get(id) ?? 1_000, baselineTestMs.get(id) ?? 0)), 1_000);
-            const testTimeout = Math.ceil((budget * TIMEOUT_FACTOR + TIMEOUT_CONSTANT_MS) * 2);
+            const testTimeout = timeoutOf(whole ? testsOf.get(group.file) ?? [] : chosen);
             // A whole copy goes on past a test that fails without the mutant
             // too, as its file's whole baseline did.
             const continueAfter = whole ? [...failedBefore] : undefined;
@@ -1724,7 +1759,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
                 }
             }
             for (const check of checks) {
-                if (!check.result && !check.running && classOfFile(check.file) === cls) {
+                if (!check.running && classOfFile(check.file) === cls) {
                     check.running = true;
                     const budget = Math.max(...check.claim.tests.map((id) => durationOf.get(id) ?? 1_000), 1_000);
                     return { check, file: check.file, claim: { ...check.claim, testTimeout: Math.ceil(budget * TIMEOUT_FACTOR + TIMEOUT_CONSTANT_MS) } };
@@ -1738,7 +1773,8 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
                     job.started = Date.now();
                 return { job, group, file: group.file, claim: claimOf(job, group) };
             };
-            for (const job of order) {
+            for (let index = first; index < order.length; index++) {
+                const job = order[index];
                 if (!idle(job))
                     continue;
                 const group = nextOf(job);
@@ -1750,7 +1786,8 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             // next file beside it (the most work left first). Its verdict
             // is the same either way; a copy its mutant's kill makes moot is
             // stopped.
-            for (const job of besides) {
+            for (let index = order.length - 1; index >= first; index--) {
+                const job = order[index];
                 if (job.done || job.confirmingKills || !job.open)
                     continue;
                 const group = nextOf(job);
@@ -1765,9 +1802,16 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             for (const [file, entry] of base)
                 if ((entry.union.state === "waiting" || entry.whole.state === "waiting") && classOfFile(file) !== cls)
                     return true;
-            if (checks.some((check) => !check.result && !check.running && classOfFile(check.file) !== cls))
-                return true;
-            return order.some((job) => idle(job) && nextOf(job) && classOfFile(nextOf(job).file) !== cls);
+            for (const check of checks)
+                if (!check.running && classOfFile(check.file) !== cls)
+                    return true;
+            for (let index = first; index < order.length; index++) {
+                const job = order[index];
+                const group = idle(job) && nextOf(job);
+                if (group && classOfFile(group.file) !== cls)
+                    return true;
+            }
+            return false;
         };
         const assign = (item) => {
             const key = fileKeyOf.get(item.file) ?? keyOf(item.file);
@@ -1777,7 +1821,6 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             if (!index)
                 mkdirSync(`${directory}/${key}`, { recursive: true });
             writeFileSync(`${directory}/${key}/${index}.json`, JSON.stringify(item.claim));
-            testTimeoutMs = Math.max(testTimeoutMs, item.claim.testTimeout);
             if (item.job)
                 profile.mutantCopies += 1;
             else if (item.check)
@@ -1846,10 +1889,10 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             const ran = outcome.tests.map((test) => test.test);
             const chosen = claim.wholeFile ? [] : evidence.test ? ran.slice(0, ran.indexOf(evidence.test) + 1) : claim.tests;
             const key = confirmationKey(group.file, chosen, claim.wholeFile);
-            let check = checks.find((candidate) => candidate.key === key);
+            let check = confirmations.get(key);
             if (!check) {
                 check = { key, file: group.file, claim: { mutant: null, tests: chosen, wholeFile: claim.wholeFile }, tries: 0, result: undefined, baseline: claim.wholeFile };
-                checks.push(check);
+                checks.add(check);
                 confirmations.set(key, check);
             }
             job.confirmingKills += 1;
@@ -1893,7 +1936,6 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
                 profile.unevaluatedReruns += 1;
                 job.ran -= outcome.tests.length;
                 job.chain.unshift(group);
-                conclude(job);
                 return;
             }
             if (failed)
@@ -1916,8 +1958,6 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
                 kill(job, group, claim, outcome, { hook: true }, { status: "killed", killedBy: group.file, reason: `a hook failed: ${broke.message}` });
             else if (ranNone(claim, outcome, entry, group.file))
                 finishC(job, { status: "error", reason: ranNone(claim, outcome, entry, group.file) });
-            else
-                conclude(job);
         };
         // A kill once the tests up to it have run with no mutant: it stands
         // unless they fail that way too, which a test the copy left out
@@ -1929,7 +1969,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             // The whole file does not finish without the mutant: it cannot
             // test it.
             if (whole && !result.done) {
-                job.unrun = group.file;
+                job.unrun = unfinishedBaseline(group.file);
                 return;
             }
             const alsoWithout = evidence.test ? result.failed.has(evidence.test)
@@ -1962,8 +2002,11 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             // A run of the whole file with no mutant is its whole baseline.
             if (check.baseline && outcome.claimed)
                 recordShape(check.file, "whole", outcome);
-            for (const waiting of check.jobs ?? [])
+            checks.delete(check);
+            for (const waiting of check.jobs ?? []) {
                 settleKill(check.result, waiting);
+                conclude(waiting.job);
+            }
             check.jobs = [];
         };
         const ended = (entry, outcome) => {
@@ -2055,9 +2098,14 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
                     ended(entry, end);
                 }
             }
-            for (const job of pending)
-                conclude(job);
-            if (!over && pending.every((job) => job.done) && checks.every((check) => check.result) && runningCopies.size === 0)
+            // ended handles a mutant's own copies and confirmations. Only
+            // changes to baselines can also affect unrelated waiting jobs.
+            if (reviewBaselines) {
+                reviewBaselines = false;
+                for (const job of pending)
+                    conclude(job);
+            }
+            if (!over && first === order.length && !checks.size && runningCopies.size === 0)
                 over = true;
             dispatch();
         };
@@ -2084,7 +2132,16 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
                 break;
             slots.push(specOf.get(file));
         }
-        setTestTimeout(vitest, Math.max(testTimeoutMs, ...pending.flatMap((job) => job.files.map((group) => claimOf(job, group).testTimeout))));
+        // A maximum over the union is the same as the maximum over
+        // every copy. Spreading one argument per mutant and file can
+        // exceed the engine's argument limit on large plans.
+        let testTimeoutMs = BASELINE_TEST_TIMEOUT_MS;
+        for (const [file, entry] of base) {
+            testTimeoutMs = Math.max(testTimeoutMs, timeoutOf(entry.union.tests));
+            if (entry.whole.state === "waiting")
+                testTimeoutMs = Math.max(testTimeoutMs, timeoutOf(testsOf.get(file) ?? []));
+        }
+        setTestTimeout(vitest, testTimeoutMs);
         // A run's slots are bounded, and a slot a waiting copy gives
         // up uses one, so a run can run out of slots before the pass is over:
         // another run of the same slots goes on where it stopped, for as
@@ -2103,7 +2160,14 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
             });
             let cancelled = false;
             while (!settledRun) {
-                await Promise.race([ran, pause(CONTINUOUS_LOOK_MS)]);
+                let timer;
+                const changed = new Promise((resolve) => {
+                    wakeOnFailure = resolve;
+                    timer = setTimeout(resolve, CONTINUOUS_LOOK_MS);
+                });
+                await Promise.race([ran, changed]);
+                wakeOnFailure = undefined;
+                clearTimeout(timer);
                 look();
                 if (over && !cancelled) {
                     cancelled = true;
@@ -2138,7 +2202,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
                     open: job.open,
                     confirming: job.confirmingKills,
                     chain: job.chain.map((group) => ({ file: group.file, shape: shapeOf(group), baseline: baseOf(group.file)[shapeOf(group)].state, class: classOf.has(group.file) })),
-                    checks: checks.filter((check) => check.jobs?.some((waiting) => waiting.job === job)).map((check) => ({ file: check.file, running: check.running, tries: check.tries })),
+                    checks: [...checks].filter((check) => check.jobs?.some((waiting) => waiting.job === job)).map((check) => ({ file: check.file, running: check.running, tries: check.tries })),
                 });
             finishC(job, { status: "error", reason: "the pass ended before its files ran" });
         }
@@ -2154,7 +2218,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
         // was to test cannot be called a survivor.
         for (const job of pending) {
             for (const group of job.waiting.filter((group) => baselineFailed.has(`${group.file}#file`)))
-                job.unrun = group.file;
+                job.unrun = unfinishedBaseline(group.file);
             job.waiting = job.waiting.filter((group) => !baselineFailed.has(`${group.file}#file`));
         }
         // A stage whose work would not keep every worker busy for twice its
@@ -2316,7 +2380,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
                 job.waiting = nextBatch(job);
             }
             else if (job.unrun)
-                finish(job, { status: "error", reason: `${job.unrun} does not finish without a mutant, so it could not test this one` });
+                finish(job, { status: "error", reason: job.unrun });
             else
                 finish(job, { status: "survived" });
         }

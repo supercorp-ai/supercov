@@ -1656,6 +1656,9 @@ fn mutants_text(
             if let Some(reason) = supercov_engine::mutation_report::compiled_reason(mutant) {
                 lines.push(format!("  strong: {}: {reason}", strong_verdict(mutant)));
             }
+            if let Some(reason) = supercov_engine::mutation_report::accepted(mutant) {
+                lines.push(format!("  accepted in supercov.accepted.json: {reason}"));
+            }
             lines.push(format!("  id:  {}", mutant.id));
         });
     } else {

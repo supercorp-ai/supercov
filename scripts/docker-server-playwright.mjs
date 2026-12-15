@@ -13,6 +13,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
+import { fixtureDockerfile } from './docker-fixture-images.mjs';
 import { freePort } from './free-ports.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
@@ -121,7 +122,7 @@ try {
     const port = await freePort();
     for (const [file, text] of Object.entries({ ...shared(port, project), ...entry.files })) {
       mkdirSync(dirname(resolve(cwd, file)), { recursive: true });
-      writeFileSync(resolve(cwd, file), text);
+      writeFileSync(resolve(cwd, file), file === 'Dockerfile' ? fixtureDockerfile(text) : text);
     }
     const measured = run(cwd, binary, ['--', 'npx', 'playwright', 'test']);
     assert.equal(measured.status, 0, `${measured.stdout}${measured.stderr}`);

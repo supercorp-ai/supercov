@@ -348,14 +348,14 @@ test("remote launch mapping is provider-neutral and scopes reusable snapshots", 
   const mapping = discoverWorkspaceMapping(
     {
       arbitrary: {
-        hostPath: "/host/project",
+        hostPath: resolve("/host/project"),
         guestPath: "/guest/workspace",
       },
     },
-    "/host/project",
+    resolve("/host/project"),
   );
   assert.deepEqual(mapping, {
-    hostRoot: "/host/project",
+    hostRoot: resolve("/host/project"),
     guestRoot: "/guest/workspace",
   });
   const scoped = scopeCapabilityCache(
@@ -366,14 +366,28 @@ test("remote launch mapping is provider-neutral and scopes reusable snapshots", 
   assert.equal(scoped.value.unrelated, "unchanged");
   const environment = guestCoverageEnvironment(mapping, {
     SUPERCOV_RUN_ID: "run",
-    SUPERCOV_PROJECT_ROOT: "/host/project",
+    SUPERCOV_PROJECT_ROOT: resolve("/host/project"),
   });
   assert.equal(environment.SUPERCOV_PROJECT_ROOT, "/guest/workspace");
   assert.equal(environment.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST, "1");
-  assert.match(
-    environment.NODE_OPTIONS,
-    /\/guest\/workspace\/\.supercov\/node_modules\/register\.mjs/,
+  assert.ok(environment.NODE_OPTIONS.includes("--import=file:///guest/workspace/.supercov/node_modules/register.mjs"));
+  const nested = discoverWorkspaceMapping(
+    { hostPath: resolve("/host"), guestPath: "/guest mount" },
+    resolve("/host/project/src"),
   );
+  assert.equal(nested.guestRoot, "/guest mount/project/src");
+  const guest = guestCoverageEnvironment(nested, {
+    SUPERCOV_FILE: resolve(nested.hostRoot, "index.js"),
+    SUPERCOV_URL: pathToFileURL(resolve(nested.hostRoot, "index.js")).href,
+  });
+  assert.equal(guest.SUPERCOV_FILE, "/guest mount/project/src/index.js");
+  assert.equal(guest.SUPERCOV_URL, "file:///guest%20mount/project/src/index.js");
+  assert.ok(guest.NODE_OPTIONS.includes("--import=file:///guest%20mount/project/src/.supercov/node_modules/register.mjs"));
+  const samePlatform = discoverWorkspaceMapping(
+    { hostPath: resolve("/host"), guestPath: resolve("/native") },
+    resolve("/host/project"),
+  );
+  assert.equal(samePlatform.guestRoot, resolve("/native/project"));
 });
 
 test("capability proxies preserve frozen constructor and export properties", () => {
@@ -1562,6 +1576,32 @@ test("a registered file no module holds is collected, and the epochs' wrap clear
   assert.equal(epoch, 1);
 });
 
+test("Vitest strong workers reuse compiled code while evaluating each copy in isolation", () => {
+  const cacheUrl = new URL("../../runtime/javascript/atomic.mjs", import.meta.url).href;
+  const directory = mkdtempSync(resolve(tmpdir(), "supercov-switch-cache-"));
+  const script = `
+    import vm from "node:vm";
+    import { installCompileCache, saveCompileCache } from ${JSON.stringify(cacheUrl)};
+    installCompileCache(${JSON.stringify(directory)}, true);
+    const state = vm.runInThisContext[Symbol.for("supercov.compileCache")];
+    const wrapper = "'use strict';async (__vite_ssr_exports__,slot)=>{{let calls=0;return [slot.a, ++calls, '" + String.fromCharCode(Number(process.argv[2])) + "']}}";
+    const test = vm.runInThisContext(wrapper, { filename: "/project/test.ts", columnOffset: -51 });
+    const answer = await test({}, { a: Number(process.argv[1]) });
+    const compiled = state.unsaved.length;
+    saveCompileCache();
+    console.log(JSON.stringify({ answer, compiled }));
+  `;
+  try {
+    for (const [index, unit, compiled] of [[-1, 0xd800, 1], [0, 0xd800, 0], [1, 0xd801, 1]]) {
+      const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script, "--", String(index), String(unit)], { encoding: "utf8", timeout: 15000 });
+      assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+      assert.deepEqual(JSON.parse(ran.stdout), { answer: [index, 1, String.fromCharCode(unit)], compiled });
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 // Vitest compiles every instrumented module again in each test file's
 // worker. The first worker leaves what V8 compiled, the next starts from it
 // and gets the same results; text that is not instrumented, and the
@@ -1716,25 +1756,32 @@ test("the mutants' probes record whether Stryker's replacement would differ, run
 // Node's compile cache goes where the run keeps compiled code, and a
 // command's own NODE_COMPILE_CACHE is left alone.
 test("a process compiles into the run's cache unless the command named its own", () => {
-  const atomicUrl = new URL("../../runtime/javascript/atomic.mjs", import.meta.url).href;
+  const hook = resolve(import.meta.dirname, "../../runtime/javascript/v8CoverageHook.cjs");
   const directory = mkdtempSync(resolve(tmpdir(), "supercov-node-cache-"));
   const script = `
-    const { enableNodeCompileCache } = await import(${JSON.stringify(atomicUrl)});
     const module = await import("node:module");
-    enableNodeCompileCache(process.env.CACHE);
     console.log(JSON.stringify({ dir: module.getCompileCacheDir?.() ?? null, supported: typeof module.enableCompileCache === "function" }));
   `;
   const run = (env) => {
-    const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000, env: { ...process.env, NODE_COMPILE_CACHE: undefined, ...env } });
+    const ran = spawnSync(process.execPath, ["--require", hook, "--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000, env: { ...process.env, NODE_COMPILE_CACHE: undefined, ...env } });
     assert.equal(ran.status, 0, ran.stdout + ran.stderr);
     return JSON.parse(ran.stdout.trim().split("\n").at(-1));
   };
   try {
-    const ours = run({ CACHE: directory });
-    if (ours.supported)
+    const ours = run({ SUPERCOV_COMPILE_CACHE: directory });
+    if (process.platform === "win32")
+      assert.equal(ours.dir, null);
+    else if (ours.supported)
       assert.ok(ours.dir.startsWith(resolve(directory, "node")), ours.dir);
+    const container = run({ SUPERCOV_COMPILE_CACHE: directory, SUPERCOV_CONTAINER: "1" });
+    if (process.platform === "win32")
+      assert.equal(container.dir, null);
+    else if (container.supported)
+      assert.ok(container.dir.startsWith(resolve(directory, "container-node")), container.dir);
+    const native = run({ SUPERCOV_COMPILE_CACHE: directory, NODE_V8_COVERAGE: resolve(directory, "v8") });
+    assert.equal(native.dir, null);
     const theirs = resolve(directory, "theirs");
-    const kept = run({ CACHE: directory, NODE_COMPILE_CACHE: theirs });
+    const kept = run({ SUPERCOV_COMPILE_CACHE: directory, NODE_COMPILE_CACHE: theirs });
     if (kept.supported)
       assert.ok(kept.dir.startsWith(theirs), kept.dir);
   } finally {
@@ -1843,6 +1890,79 @@ test("a test's spy on Map, Set or Array methods sees none of the runtime's calls
   assert.deepEqual(counts, { mapSet: 0, mapGet: 0, mapHas: 0, setAdd: 0, setHas: 0, push: 0 });
   assert.ok(hits >= 4, `${hits}`);
   assert.equal(decisions, 1);
+});
+
+test("decision events distinguish width, outcome, phase and decision across both probe APIs", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { columnarEvents } = await import("../../runtime/javascript/snapshots.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+  const widths = [1, 2, 30, 31, 32];
+  const files = widths.map(width => runtime.registerProbeV2({ key: "vectors", points: 0, decisionWidths: [width, width] }));
+  for (const testId of ["one", "two"]) {
+    runtime.resetCoverage(testId);
+    for (const phaseId of ["p", "q", "p"]) {
+      runtime.withCoverageCarrier({ scope, phaseId }, () => {
+        for (const [i, width] of widths.entries()) {
+          for (const index of [0, 1]) {
+            for (const outcome of [true, false]) {
+              const frame = runtime.mcdcBegin("~dvectors." + index, width);
+              runtime.mcdcCondition(frame, 0, true);
+              if (index === 0) runtime.mcdcEnd(frame, outcome);
+              files[i].end(index, 2, outcome);
+              if (index === 1) runtime.mcdcEnd(frame, outcome);
+            }
+          }
+        }
+      });
+    }
+    const snapshot = runtime.coverageSnapshot();
+    assert.equal(snapshot.decisions.length, 2);
+    for (const [index, decision] of snapshot.decisions.entries()) {
+      assert.equal(decision.id, "~dvectors." + index);
+      assert.deepEqual(decision.vectors, widths.flatMap(width => [true, false].map(outcome => ({
+        values: [true, ...Array(width - 1).fill(null)], outcome,
+      }))));
+      for (const phase of ["p", "q"]) {
+        const events = snapshot.events.filter(event => event.id === decision.id && event.phaseId === phase);
+        assert.deepEqual(events.map(event => event.vector), decision.vectors);
+      }
+    }
+    assert.equal(snapshot.events.length, 40);
+    assert.deepEqual(runtime.coverageSnapshotColumns(), columnarEvents(snapshot));
+  }
+});
+
+test("hit positions and decision vectors stay local to each test across aliases and phases", async () => {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  const { columnarEvents } = await import("../../runtime/javascript/snapshots.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  const definition = { key: "shared", points: 3, pointAliases: [2, 0], decisionWidths: [2] };
+  const first = runtime.registerProbeV2(definition);
+  const second = runtime.registerProbeV2(definition);
+  const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+  for (const order of [[0, 1], [1, 0]]) {
+    runtime.resetCoverage("order-" + order[0]);
+    for (const phaseId of ["before", "after", "before"]) {
+      runtime.withCoverageCarrier({ scope, phaseId }, () => {
+        for (const index of order) first.hit(index);
+        second.hit(2);
+        runtime.coverageHit("~pshared.0");
+        first.end(0, 2, true);
+        second.end(0, 2, true);
+        second.end(0, 5, false);
+      });
+    }
+    const snapshot = runtime.coverageSnapshot();
+    assert.deepEqual(snapshot.hits, order.map(index => "~pshared." + index));
+    assert.deepEqual(snapshot.decisions, [{ id: "~dshared.0", vectors: [
+      { values: [true, null], outcome: true }, { values: [true, false], outcome: false },
+    ] }]);
+    assert.deepEqual(snapshot.events.map(event => event.phaseId), [
+      "before", "before", "before", "before", "after", "after", "after", "after",
+    ]);
+    assert.deepEqual(runtime.coverageSnapshotColumns(), columnarEvents(snapshot));
+  }
 });
 
 // Events are kept as columns, not an object each. What a snapshot-kept run
@@ -2039,4 +2159,41 @@ test("a module-level literal is read through a proxy that records which keys eac
   // A hit that throws reads on.
   const failing = trackV2({ hit: () => { throw new Error("no"); } }, 0, [], { a: 1 });
   assert.equal(failing.a, 1);
+});
+
+test("a forked worker publishes scoped evidence before sending its reply", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "supercov-ipc-"));
+  const runtime = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href;
+  const transport = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/transport.mjs")).href;
+  try {
+    const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+      import assert from "node:assert/strict";
+      import { readFileSync } from "node:fs";
+      import { serverEvidencePath } from ${JSON.stringify(transport)};
+      const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+      const path = serverEvidencePath(scope);
+      const reply = { value: 10 };
+      const callback = () => {};
+      // Inspect the file at the instant IPC hands off the reply. The
+      // parent can stop the worker before it gets its next microtask.
+      process.send = function(message, done) {
+        assert.equal(this, process);
+        assert.equal(message, reply);
+        assert.equal(done, callback);
+        const records = readFileSync(path, "utf8").trim().split("\\n").map(line => JSON.parse(line));
+        const hits = records.filter(record => record.type === "hit");
+        assert.deepEqual(hits.map(record => [record.id, record.phaseId]), [["double", "t-0:phase:0"]]);
+        return false;
+      };
+      const runtime = await import(${JSON.stringify(runtime)});
+      runtime.withCoverageCarrier({ version: 1, scope, phaseId: "t-0:phase:0" }, () => {
+        runtime.coverageHit("double");
+        assert.equal(process.send(reply, callback), false);
+        assert.equal(process.send(reply, callback), false);
+      });
+    `], { encoding: "utf8", env: { ...process.env, SUPERCOV_SERVER_EVIDENCE_ROOT: root } });
+    assert.equal(child.status, 0, child.stderr);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

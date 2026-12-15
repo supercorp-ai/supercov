@@ -494,6 +494,12 @@ test('the parts of a suite, each uploaded by its job, are reported as one run', 
     const second = await act(change, github.url, job({ INPUT_PART: 'two', INPUT_COMMAND: 'node --test test/total.test.js' }));
     assert.equal(second.status, 0, second.output);
     assert.deepEqual([...service.artifacts.keys()], ['supercov-part-one', 'supercov-part-two']);
+    for (const artifact of service.artifacts.values()) {
+      const names = unzip(artifact.data).map((entry) => entry.name.split('/').at(-1));
+      assert.ok(names.includes('evidence.raw.gz'));
+      assert.ok(!names.includes('query-index.v1.bin'));
+      assert.ok(!names.includes('query-index.v1.bin.verified'));
+    }
     // A part writes no comment; its summary is its own.
     assert.equal(github.comments.length, 0);
     assert.match(first.summary, /### Coverage \(one\)/);

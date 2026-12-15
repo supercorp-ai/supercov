@@ -61,6 +61,7 @@ mod html_report;
 mod human_query;
 mod public_query;
 mod quality;
+mod run_pack;
 mod source_query;
 mod test_command;
 mod tests_query;
@@ -112,6 +113,7 @@ Compare, combine, and maintain:
   supercov merge [<id> <id> ...]       combine runs; with none, those on the current source
   supercov import <tracefile> --test <name>
                                        add line evidence measured where Supercov could not run
+  supercov runs pack <run> --for merge|query --output <archive.tgz>
   supercov runs clean [--keep N]       remove stored runs (all by default)
   supercov quality clean [--keep N]    remove saved assessments
 
@@ -126,6 +128,8 @@ Settings, in the environment of the measured command (supercov docs cli says wha
   SUPERCOV_MUTANTS=1                   list mutants as the run measures, with their probes
   SUPERCOV_STRONG_WORKERS=<n>          forks a Python strong pass runs at once
   SUPERCOV_STRONG_TIMEOUT_FACTOR=<x>   a Playwright mutant's limit: x times its baseline + 5 s
+  SUPERCOV_STRONG_BASELINE_GRACE_MS=<ms>    extra time for a JavaScript control
+  SUPERCOV_STRONG_GRACE_MS=<ms>             extra time for a JavaScript mutant job
 
 Guides:
   supercov docs                        list bundled guides
@@ -141,6 +145,7 @@ const DOC_TOPICS: &[(&str, &str)] = &[
     ("agent-loop", include_str!("../assets/docs/agent-loop.md")),
     ("assertions", include_str!("../assets/docs/assertions.md")),
     ("mutation", include_str!("../assets/docs/mutation.md")),
+    ("ci-mutants", include_str!("../assets/docs/ci-mutants.md")),
     (
         "troubleshooting",
         include_str!("../assets/docs/troubleshooting.md"),
@@ -405,6 +410,7 @@ fn main() -> ExitCode {
         Some("runs") => {
             let arguments: Vec<String> = arguments.collect();
             match arguments.split_first() {
+                Some((first, rest)) if first == "pack" => run_pack::command(rest),
                 Some((first, rest)) if first == "clean" => cleanup_command(rest.to_vec()),
                 _ => public_query_command("runs", arguments),
             }
@@ -966,7 +972,9 @@ fn runs_on_this_source(root: &Path, allow_changed: bool) -> Result<Vec<Vec<Strin
     let mut current = inventory
         .runs
         .iter()
-        .filter(|run| run.metadata.merged != Some(true))
+        // A shard derived from a merged baseline still carries its parents.
+        // Its own strong verdicts have never been combined by a merge.
+        .filter(|run| run.metadata.merged != Some(true) || run.metadata.measured_as.is_some())
         .filter(|run| {
             // Said like any other run left out: a source that cannot be
             // fingerprinted now (its last measured file deleted) is still a
@@ -3421,7 +3429,9 @@ fn execute_coverage_query(
     // The strong verdicts a pass saved: the mutants listing shows each, and
     // the summary their score.
     if matches!(request.command.as_str(), "mutants" | "summary") {
-        let shown = mutants_test_command::read_shown(run);
+        let mut shown = mutants_test_command::read_shown(run);
+        // What the project's accepted file accepts, where it can be read.
+        warnings.extend(mutants_test_command::mark_accepted(root, run, &mut shown));
         if !shown.is_empty() {
             request.mutants.strong = Some(shown);
         }
@@ -3752,6 +3762,7 @@ fn execute_coverage_query(
 }
 
 fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
+    let latest_summary = command == "runs" && arguments.as_slice() == ["latest"];
     // `tests without-evidence` reads the run's index like any other query;
     // `tests affected` compares the run with the working tree.
     if command == "runs"
@@ -3912,6 +3923,12 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
             if soundness_violated(&output) {
                 ExitCode::from(1)
             } else {
+                if latest_summary {
+                    let cli = launcher_command();
+                    println!(
+                        "Mutation testing for changed lines: {cli} mutants --diff main (CI guide: {cli} docs ci-mutants)"
+                    );
+                }
                 ExitCode::SUCCESS
             }
         }

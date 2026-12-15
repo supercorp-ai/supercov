@@ -17,6 +17,40 @@ use flate2::{Compress, Compression, FlushCompress, Status, bufread::GzDecoder};
 use serde::{Deserialize, Serialize};
 use supercov_contracts::{EVIDENCE_ARCHIVE_MAGIC, EVIDENCE_ARCHIVE_SCHEMA_VERSION};
 
+/// A byte-aligned piece of raw DEFLATE, ready to splice into a gzip
+/// stream. Keep the uncompressed length and CRC so the writer need not
+/// inflate unchanged payloads to frame them or finish the gzip trailer.
+pub(crate) struct PackedEntry {
+    deflated: Vec<u8>,
+    len: usize,
+    crc: crc32fast::Hasher,
+}
+
+impl PackedEntry {
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(bytes);
+        let mut deflated = deflate_piece(bytes, false);
+        deflated.shrink_to_fit();
+        Self {
+            deflated,
+            len: bytes.len(),
+            crc,
+        }
+    }
+
+    pub(crate) fn unpack(&self) -> Vec<u8> {
+        // A sync-flush left the stream open. Supply an empty final block
+        // when reading this piece in isolation.
+        let mut bytes = Vec::with_capacity(self.len);
+        let stream = self.deflated.as_slice().chain(&[3u8, 0][..]);
+        flate2::read::DeflateDecoder::new(stream)
+            .read_to_end(&mut bytes)
+            .expect("our own deflate stream");
+        bytes
+    }
+}
+
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const MAX_ENTRY_HEADER_BYTES: usize = 64 * 1024;
 
@@ -360,18 +394,42 @@ pub(crate) fn canonicalize_entries(
     Ok(entries)
 }
 
+#[cfg(test)]
 fn write_framed_with_magic<W: Write>(
     entries: &[EvidenceArchiveEntry],
     output: W,
     magic: &str,
 ) -> Result<(W, u64), EvidenceArchiveError> {
+    write_framed_resolving(
+        entries,
+        output,
+        magic,
+        original_contents,
+        |_, _| unreachable!(),
+    )
+}
+
+fn original_contents(_: &EvidenceArchiveEntry) -> Option<PackedEntry> {
+    None
+}
+
+fn write_framed_resolving<W: Write>(
+    entries: &[EvidenceArchiveEntry],
+    output: W,
+    magic: &str,
+    mut contents: impl FnMut(&EvidenceArchiveEntry) -> Option<PackedEntry>,
+    splice: impl Fn(&mut W, PackedEntry) -> io::Result<()>,
+) -> Result<(W, u64), EvidenceArchiveError> {
     let mut writer = CountingWriter::new(output);
     writer.write_all(magic.as_bytes())?;
     for entry in entries {
+        let payload = contents(entry);
         let header = EntryHeader {
             path: entry.path.clone(),
             // Lossless: `usize` is 64 bits on every target Supercov builds for.
-            bytes: entry.contents.len() as u64,
+            bytes: payload
+                .as_ref()
+                .map_or(entry.contents.len(), |piece| piece.len) as u64,
         };
         let mut encoded = serde_json::to_vec(&header).expect("plain data serializes");
         encoded.push(b'\n');
@@ -379,7 +437,12 @@ fn write_framed_with_magic<W: Write>(
             .expect("an entry header, a path and a size, is shorter than 4 GiB");
         writer.write_all(&header_size.to_be_bytes())?;
         writer.write_all(&encoded)?;
-        writer.write_all(&entry.contents)?;
+        if let Some(piece) = payload {
+            writer.written += header.bytes;
+            splice(&mut writer.inner, piece)?;
+        } else {
+            writer.write_all(&entry.contents)?;
+        }
     }
     // Flushing is the caller's: an archive's compressor flushes as it
     // finishes, and a flush here as well only wrote a sync marker first.
@@ -404,30 +467,16 @@ pub fn write_archive(
     entries: Vec<EvidenceArchiveEntry>,
     destination: &Path,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
-    let paths = entries
-        .iter()
-        .map(|entry| entry.path.as_str())
-        .collect::<BTreeSet<_>>();
-    if !paths.contains("frontend.json") {
-        return Err(EvidenceArchiveError::MissingFrontend);
-    }
-    if !paths.contains("coverage-model.json") {
-        return Err(EvidenceArchiveError::MissingCoverageModel);
-    }
-    write_archive_version(
-        entries,
-        destination,
-        EVIDENCE_ARCHIVE_SCHEMA_VERSION,
-        EVIDENCE_ARCHIVE_MAGIC,
-        None,
-    )
+    write_archive_resolving(entries, destination, None, original_contents)
 }
 
-#[cfg(test)]
-pub(crate) fn write_archive_with_fault(
+/// Resolve the payload only when its path is next in canonical order.
+/// A merge can keep large entries compressed up to this point.
+pub(crate) fn write_archive_resolving(
     entries: Vec<EvidenceArchiveEntry>,
     destination: &Path,
-    fault: EvidenceArchiveWriteFault,
+    fault: Option<EvidenceArchiveWriteFault>,
+    contents: impl FnMut(&EvidenceArchiveEntry) -> Option<PackedEntry>,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
     let paths = entries
         .iter()
@@ -439,13 +488,23 @@ pub(crate) fn write_archive_with_fault(
     if !paths.contains("coverage-model.json") {
         return Err(EvidenceArchiveError::MissingCoverageModel);
     }
-    write_archive_version(
-        entries,
+    write_entries(
+        &canonicalize_entries(entries)?,
         destination,
         EVIDENCE_ARCHIVE_SCHEMA_VERSION,
         EVIDENCE_ARCHIVE_MAGIC,
-        Some(fault),
+        fault,
+        contents,
     )
+}
+
+#[cfg(test)]
+pub(crate) fn write_archive_with_fault(
+    entries: Vec<EvidenceArchiveEntry>,
+    destination: &Path,
+    fault: EvidenceArchiveWriteFault,
+) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
+    write_archive_resolving(entries, destination, Some(fault), original_contents)
 }
 
 /// `write_archive` for entries `canonicalize_entries` already put in order,
@@ -471,18 +530,8 @@ pub(crate) fn write_canonical_archive(
         EVIDENCE_ARCHIVE_SCHEMA_VERSION,
         EVIDENCE_ARCHIVE_MAGIC,
         None,
+        original_contents,
     )
-}
-
-fn write_archive_version(
-    entries: Vec<EvidenceArchiveEntry>,
-    destination: &Path,
-    schema_version: u32,
-    magic: &str,
-    fault: Option<EvidenceArchiveWriteFault>,
-) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
-    let entries = canonicalize_entries(entries)?;
-    write_entries(&entries, destination, schema_version, magic, fault)
 }
 
 fn write_entries(
@@ -491,6 +540,7 @@ fn write_entries(
     schema_version: u32,
     magic: &str,
     fault: Option<EvidenceArchiveWriteFault>,
+    contents: impl FnMut(&EvidenceArchiveEntry) -> Option<PackedEntry>,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
     let parent = destination
         .parent()
@@ -501,6 +551,7 @@ fn write_entries(
     let (temporary, file) = loop {
         let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temporary = temporary_path(destination, sequence)?;
+        // fault-site: evidence-archive.write-entries.open-with
         match fs::open_with(OpenOptions::new().write(true).create_new(true), &temporary) {
             Ok(file) => break (temporary, file),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -517,7 +568,8 @@ fn write_entries(
         // one core, compressing was most of a large run's evidence step.
         // See `ParallelGzip`.
         let gzip = ParallelGzip::new(buffered);
-        let (gzip, uncompressed_bytes) = write_framed_with_magic(entries, gzip, magic)?;
+        let (gzip, uncompressed_bytes) =
+            write_framed_resolving(entries, gzip, magic, contents, ParallelGzip::splice)?;
         // Finishing flushed the buffer, so nothing is left in it.
         let (faulting, _) = gzip.finish()?.into_parts();
         let file = faulting.inner;
@@ -825,6 +877,23 @@ impl<W: Write> ParallelGzip<W> {
         })
     }
 
+    /// The frame header just written precedes this payload. Flush it at a
+    /// block boundary, then append the already compressed blocks in order.
+    fn splice(&mut self, piece: PackedEntry) -> io::Result<()> {
+        // Small entries compress better batched with their neighbours.
+        if piece.len < 64 * 1024 {
+            return self.write_all(&piece.unpack());
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        self.compress(&pending, false)?;
+        pending.clear();
+        self.pending = pending;
+        self.inner.write_all(&piece.deflated)?;
+        self.crc.combine(&piece.crc);
+        self.total += piece.len as u64;
+        Ok(())
+    }
+
     fn finish(mut self) -> io::Result<W> {
         let pending = std::mem::take(&mut self.pending);
         if pending.is_empty() {
@@ -843,16 +912,27 @@ impl<W: Write> ParallelGzip<W> {
 
 impl<W: Write> Write for ParallelGzip<W> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.pending.extend_from_slice(buffer);
-        self.total += buffer.len() as u64;
         let batch = self.piece * self.threads;
-        // A piece is held back so that the last one, which ends the stream,
-        // is never empty while there was input.
-        while self.pending.len() > batch {
-            let pending = std::mem::take(&mut self.pending);
-            self.compress(&pending[..batch], false)?;
-            self.pending = pending[batch..].to_vec();
+        let mut rest = buffer;
+        // Hold one batch for the final block. Large entries can then be
+        // compressed straight from the caller's slice without copying their
+        // remaining bytes into a fresh buffer after every batch.
+        if !self.pending.is_empty() && rest.len() > batch - self.pending.len() {
+            let (fill, tail) = rest.split_at(batch - self.pending.len());
+            self.pending.extend_from_slice(fill);
+            let mut pending = std::mem::take(&mut self.pending);
+            self.compress(&pending, false)?;
+            pending.clear();
+            self.pending = pending;
+            rest = tail;
         }
+        while rest.len() > batch {
+            let (piece, tail) = rest.split_at(batch);
+            self.compress(piece, false)?;
+            rest = tail;
+        }
+        self.pending.extend_from_slice(rest);
+        self.total += buffer.len() as u64;
         Ok(buffer.len())
     }
 
@@ -1890,6 +1970,20 @@ mod tests {
     }
 
     #[test]
+    fn large_writes_cross_multiple_compression_batches() {
+        let input = noise(257, 42);
+        let mut gzip = ParallelGzip::with_pieces(GZIP_HEADER.to_vec(), 16, 2);
+        gzip.write_all(&input[..32]).unwrap();
+        gzip.write_all(&input[32..]).unwrap();
+        let compressed = gzip.finish().unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(compressed.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, input);
+    }
+
+    #[test]
     fn a_parallel_gzip_is_one_member_any_gzip_reader_reads_whole() {
         // Pieces of varied bytes, a few more than a batch, and the small and
         // empty inputs at the edges.
@@ -1938,6 +2032,29 @@ mod tests {
             )
         };
         let filled = |error: io::Error| assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        // A packed entry flushes the header and then writes its own
+        // deflate blocks. Neither write may hide a full disk.
+        for left in [0, 1] {
+            let gzip = ParallelGzip::new(Failing {
+                input: b"",
+                left,
+                failed: false,
+            });
+            let entry = EvidenceArchiveEntry {
+                path: "test.jsonl".into(),
+                contents: Vec::new(),
+            };
+            let error = write_framed_resolving(
+                &[entry],
+                gzip,
+                "header",
+                |_| Some(PackedEntry::new(&vec![0; 65536])),
+                ParallelGzip::splice,
+            )
+            .err()
+            .unwrap();
+            assert!(matches!(error, EvidenceArchiveError::Io(_)));
+        }
         // More than a batch written: the batch is compressed then, and fails.
         let mut gzip = ParallelGzip::with_pieces(full(0), 16, 2);
         filled(gzip.write_all(&noise(40, 3)).unwrap_err());

@@ -584,6 +584,15 @@ mod tests {
         assert!(!unplaced);
     }
 
+    #[test]
+    fn the_same_line_in_another_file_does_not_trigger_a_named_fault() {
+        const HERE: &std::panic::Location<'static> = std::panic::Location::caller();
+        static OTHER: super::Site = ("test", "elsewhere.rs", HERE.line());
+        let mut faults = super::parse("t#fault.named-for-a-test");
+        faults[0].place = Some(super::Named::Site(&OTHER));
+        assert_eq!(super::take(&faults, "t", Some((HERE, "op"))), Some(None));
+    }
+
     /// A name no site has stops the test that wrote it.
     #[test]
     #[should_panic(expected = "no fault site is named `fault.nowhere`")]

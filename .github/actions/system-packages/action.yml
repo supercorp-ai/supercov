@@ -33,12 +33,18 @@ runs:
         # other sources (packages.microsoft.com and the like) are set aside
         # for this job. One of them answering 403 failed `apt-get update`,
         # and with it all six attempts, on 2026-11-27. Ubuntu's own sources
-        # name its archives, or the mirror list the image keeps for them.
+        # name its archives, the mirror list the image keeps for them, or
+        # Ubuntu's archive keyring. On 2026-12-09 the image's ubuntu.sources
+        # named none of the first two: it was set aside with the rest, apt
+        # had no Ubuntu source, and every attempt failed to find a package.
+        # It is kept by its name too.
         sudo mkdir -p /etc/apt/sources.list.d.supercov-aside
         for source in /etc/apt/sources.list.d/*; do
           [ -f "$source" ] || continue
-          grep -qE 'ubuntu\.com|apt-mirrors\.txt' "$source" && continue
+          [ "$(basename "$source")" = ubuntu.sources ] && continue
+          grep -qE 'ubuntu\.com|apt-mirrors\.txt|ubuntu-archive-keyring' "$source" && continue
           echo "set aside for this job: $source"
+          sed 's/^/  /' "$source"
           sudo mv "$source" /etc/apt/sources.list.d.supercov-aside/
         done
         # Kept where the cache is; and a connection that stops sending is

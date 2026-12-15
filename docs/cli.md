@@ -512,7 +512,7 @@ one line, then up to 25 not-infected and not-reached mutants (or those
 their status and why, and the command that lists the rest. Once `mutants test`
 gave verdicts, a second line has the mutation score, with how many mutants it
 is over (or, with none, why there is no score), and every verdict counted
-(killed, timed out, survived, no coverage, unviable, error, not run for want
+(killed, timed out, survived, no coverage, unviable, unplaceable, error, not run for want
 of a driver, survived so far, and those with none yet), and the table lists
 the survivors: the mutants that survived or that no test covers, then those
 weak mutation shows no test can kill, each with its weak status, its strong
@@ -547,6 +547,7 @@ gave one:
 | `survived` | `Survived` | `SURVIVED` |
 | `no-coverage` | `NoCoverage` | `NO_COVERAGE` |
 | `unviable` | `CompileError` | `NON_VIABLE` |
+| `unplaceable` | `Ignored` | `NOT_STARTED` |
 | `error` | `RuntimeError` | `NOT_STARTED` |
 | not run: no driver for its language | `Pending` | `NOT_STARTED` |
 | `equivalent` | `Ignored` | left out |
@@ -596,7 +597,7 @@ could not be switched on. The pass's summary ends with the mutants the tests
 let survive (`file:line`, the mutator and the change, the first ten and how
 many more). `mutants` then shows each mutant's verdict beside its weak status,
 and the mutation score with the verdicts' counts; `mutants --status survived`
-(or `killed`, `timeout`, `no-coverage`, `error`, `unviable`) lists the mutants
+(or `killed`, `timeout`, `no-coverage`, `error`, `unviable`, `unplaceable`) lists the mutants
 with that verdict, and `--format markdown` lists the survivors under the
 mutation score. A Playwright mutant with many candidates that lived through
 its first tier, with the rest of its candidates not run yet, is
@@ -632,8 +633,7 @@ many in a line per runner (`12 mutant(s) not run: no strong driver for
 phpunit`). See `docs/design/strong-mutation.md`,
 `docs/design/python-mutants.md` and `docs/design/mutation-drivers.md`.
 
-- `--shard k/n` runs one of n shares of the mutants, of about the same cost
-  (the copies and tests each mutant runs), for parallel jobs; each
+- `--shard k/n` assigns each mutant to a parallel job by its ID. Each
   job's run holds its share's verdicts, `merge` keeps them all in the merged
   run, and a later `supercov mutants` keeps each verdict nothing changed could
   move from whichever earlier run holds it (see
@@ -646,6 +646,17 @@ phpunit`). See `docs/design/strong-mutation.md`,
   passed: a failed test is no candidate, and the shard says which it leaves
   out. A run whose command failed otherwise (no test failed, or no exit
   status) is not, and the shard measures, saying what kept that run out.
+- Save one shared plan with `supercov mutants --plan --json --plan-shards 12 > plan.json`.
+  Give each job that file and pass `--shard-plan plan.json --shard k/12`, replacing
+  `k` with its job number. The planner assigns the longest estimated mutants
+  first. Add `--cost-history path/to/strong-mutation.json` when creating the
+  plan to use measured durations for matching IDs. Every job must use the
+  same file and diff filters.
+- After merging the jobs that finished, run
+  `supercov runs latest mutants test --plan --json --shard-plan plan.json`
+  with the original filters. Each entry in `remainingShards` names a shard,
+  its pending mutants and the command arguments to complete it. Run those
+  commands in sequence when updating one stored run.
 - `--critical <glob>` (repeatable): every mutant there must be killed or
   accepted, or the command fails.
 - `--fail-on survived,timeout,no-coverage,error`: fail on any asked mutant with
@@ -655,7 +666,11 @@ phpunit`). See `docs/design/strong-mutation.md`,
   With its `anchor` (in `--json`'s `gate.failing`), an entry finds its mutant
   after lines above its function move its id. An accepted mutant still runs,
   shows as accepted, and never fails the command; an entry whose mutant is
-  killed or gone is listed as stale.
+  killed or gone is listed as stale (`gate.staleAccepted`), and one that names
+  no mutant of the run in `gate.goneAccepted` too. `runs <run-id> mutants`
+  shows the acceptance too, merged runs included: `--json` gives an accepted
+  verdict its reason (`strong.accepted`), and `--format markdown` folds the
+  accepted survivors apart from those the tests leave alive.
 - A second `mutants test` over the same run runs only what has no verdict yet.
   The pass saves each verdict as it comes: one that stops early (a test worker
   that never ended, Ctrl-C, a killed job) keeps what it decided, and the next
@@ -1360,6 +1375,20 @@ itsdangerous, java-classmate), where file order managed 11; without an
 assessment, name alone managed 8 and 12. After a project's first
 assessment, each commit cost under a cent.
 
+## Transfer a stored run
+
+Pack a run for its next job, then extract the archive at the project root.
+
+```sh
+supercov runs pack latest --for merge --output worker.tgz
+tar xzf worker.tgz
+```
+
+Choose `--for merge` for worker uploads. It keeps the original evidence,
+nested parts and saved mutation results. Choose `--for query` to include
+the stored query index for a reviewer. Both modes can rebuild the index from
+evidence. The output must be a new file outside the selected run.
+
 ## Combine shards
 
 ```sh supercov
@@ -1698,6 +1727,8 @@ terminal or offline environment after the package has been downloaded.
 | `SUPERCOV_MUTANTS` | Set to `1` to measure a run with the probes that record the values its mutants' verdicts read, and list its mutants as it runs (see [Mutants](#mutants)); a plain run lists none and places no probe |
 | `SUPERCOV_STRONG_WORKERS` | How many test processes a JavaScript or Python strong pass runs at once (default: about one per CPU) |
 | `SUPERCOV_STRONG_TIMEOUT_FACTOR` | A Playwright strong pass's time limit for a test run with a mutant: this many times the test's baseline, + 5 s (default `1.5`; `--timeout-factor` overrides it) |
+| `SUPERCOV_STRONG_BASELINE_GRACE_MS` | JavaScript jobs driver's grace period for runs without a mutant, in milliseconds (default `60000`) |
+| `SUPERCOV_STRONG_GRACE_MS` | JavaScript jobs driver's grace period when judging mutant jobs, in milliseconds (default `10000`) |
 | `SUPERCOV_COMMAND_TIMEOUT_MS` | Stop the test command after this many milliseconds: what is still running is asked to stop, then made to five seconds later, what ran is recorded, and Supercov exits `124`. No deadline by default |
 
 Examples:

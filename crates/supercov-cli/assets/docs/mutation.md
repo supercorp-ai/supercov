@@ -57,10 +57,11 @@ switched on and records what the established tools record:
 | --- | --- |
 | `killed` | A test failed with the mutant in place |
 | `survived` | Every test that could kill it passed |
-| `timeout` | A test ran past its time limit with the mutant in place |
+| `timeout` | A test hit its time, evaluation or JVM heap limit with the mutant in place |
 | `no-coverage` | No test ran the mutated code |
 | `equivalent` | No test can tell it from the original, proven before running it; left out of the score |
 | `unviable` | The mutant does not compile (Rust and Go); counted apart and left out of the score |
+| `unplaceable` | No switch could be placed for it in the pass's build (JavaScript), so it was not run; counted apart and left out of the score |
 | `error` | The pass could not give it a verdict, with the reason; left out of the score |
 
 The mutation score is `(killed + timeout) / (killed + timeout + survived +
@@ -198,26 +199,15 @@ mutants the tests let survive.
   verdict a pass reached, whatever the two measurements recorded: a test
   whose path depends on the time, or that failed in one of them, moves no
   verdict.
-- **A baseline of the checkout.** Where no run of the command can be read or
-  continued, a run of the checkout as it is that holds the tests the command
-  runs is: a merge of a suite measured in parts on several machines (a
-  weekly baseline restored into `.supercov/runs`), or a run of the whole
-  suite. The pass's run is made from it with those tests' records alone, as
-  measuring them would record, and nothing is measured (`not measuring: run
-  r4 of this checkout holds the tests the command runs (18 test(s) in 6 of
-  its 61 test file(s)); this pass saves its verdicts into run r9, made from
-  it with those tests alone`). The command's tests are every test of a merge
-  whose runs were each measured with the command itself, and otherwise those
-  of the test files the command names, by path or by the end of one
-  (`tests/e2e/billing.spec.ts`, `billing.spec.ts`), anywhere in its words,
-  where the run holds every one of them that any run holds; a command that
-  names none is measured. The baseline must be of the checkout
-  as it is, by its fingerprint: on a pull request, whose checkout differs, the
-  command is measured, so narrow it to the specs `tests affected --files`
-  names; the change's own mutants are run only by tests that ran changed
-  code, which those are. A test that failed in the baseline is no candidate.
-  It needs a merged run made by this release, which keeps what its runs
-  answer with.
+- **A baseline of the checkout.** A shard prefers a compatible merge that
+  covers more of the command's tests than a single part does. Without a run
+  of the command, it can reuse an unchanged checkout's baseline, such as a
+  weekly merge restored into `.supercov/runs`. It keeps all tests from a
+  merge of the same command, or only the test files the command names (by
+  path or suffix) if the baseline holds them all. Failed tests are excluded
+  from its candidates. If no compatible baseline covers the command, Supercov
+  measures it. A changed checkout can use `tests affected --files` to choose
+  which specs to measure.
 - **After an edit.** A new commit runs only the mutants whose verdict could
   have changed. `supercov mutants` measures the checkout again and keeps an
   earlier run's verdict for each mutant where nothing it depends on changed;
@@ -418,8 +408,13 @@ Some mutants no test can tell apart from the original. Accept them in
 
 An accepted mutant still runs, is shown as accepted, and never fails the
 command. An entry whose mutant is killed or no longer exists is listed as
-stale. A mutant with no verdict in this pass, such as one in another job's
-share, is not judged.
+stale; one that names no mutant of the run at all, such as an id written
+against other source, is also in `gate.goneAccepted`. A mutant with no
+verdict in this pass, such as one in another job's share, is not judged.
+`runs <run-id> mutants` reads the file too, on a merged run as on any other:
+its `--json` gives each accepted verdict its reason (`strong.accepted`), and
+its `--format markdown` folds the accepted survivors apart from what the
+tests leave alive.
 
 A mutant's id is its file, its span, its mutator and what it becomes, so
 lines added above its function change it. Give an entry the mutant's
@@ -470,15 +465,18 @@ ended:
     key: mutants-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 ```
 
+Run `supercov docs ci-mutants` for a workflow that measures the suite once,
+uploads the baseline, and merges the shard artifacts.
+
 The cache key names the round, so each round saves its own; a round restores
 the latest one saved for its commit, or else the latest one saved.
 
 `supercov mutants --shard k/n -- <command>` is `supercov -- <command>` with
 the mutants' probes on, then `runs latest mutants test --shard k/n`, keeping
 earlier verdicts as after an edit. On a checkout unchanged since a run it
-restored, it measures nothing, as below. Name the command after `--`: without it,
-`supercov mutants` takes the latest run's, which after a merge is the merge.
-Every job must measure the same commit with the same dependencies, as for any
+restored, it measures nothing, as below. Give the command after `--` when
+the merged runs' commands differ. Every job must use the same commit and
+dependencies, as for any
 merge ([CLI reference](cli.md#combine-shards)).
 
 - **The shares.** Every job deals the same split, whatever its own
@@ -685,6 +683,11 @@ no mutants shows none of this.
   own) is named in the progress lines, with what it costs (`"e2e/buy.spec.ts"
   has a serial describe, and 1 of the 6 invocations runs it: its 37 mutant(s)
   wait about 12m00s there, the others about 1m00s`).
+- For a switched workspace built by TypeScript 5.6 or newer, Supercov
+  invokes `tsc` with `--noCheck` so compiler inference across the mutation
+  switches cannot prevent emission. The measured command still checks
+  types as configured. An explicit `--noCheck` argument, including
+  `--noCheck false`, takes precedence.
 - **Jest and Mocha** run in resident runners, as StrykerJS's do; `node:test`,
   AVA, node-tap, `bun:test` and Vitest Browser Mode run one test file per
   start of the command, with the mutant on from its start.
@@ -694,14 +697,20 @@ no mutants shows none of this.
   server, with another mutant or none. Its first baseline runs as two copies
   at once, and where they end differently its jobs run one at a time, and
   the pass names it (`[supercov] tests/api.test.ts does not run beside a copy
-  of itself ...`). Giving such a test a free port makes it fast again. Two
+  of itself ...`). If both copies time out, the driver retries the baseline
+  alone. For node:test, the measured starting point includes the child
+  process's wall time through exit, including cleanup and open handles.
+  Giving the test a free port lets it run in parallel again. Two
   copies without a mutant that share a server can both pass, as either
   server answers alike; such a file is not caught, and only its own free
   port makes its verdicts sound.
   A job past its limit runs again beside its tests without the mutant (a
   control), under the same load, its limit 3× the slower of the control and
   its baseline, and 10 s; the pass no longer waits for the machine to empty
-  first, which kept it half idle where some jobs take minutes.
+  first, which kept it half idle where some jobs take minutes. Set
+  `SUPERCOV_STRONG_BASELINE_GRACE_MS` (default 60000) and
+  `SUPERCOV_STRONG_GRACE_MS` (default 10000) to tune the job driver's two
+  grace periods in milliseconds.
 - Rust compiled to wasm and loaded by these tests is mutated too:
   the command builds the wasm with the mutants switched in, and each wasm
   instance, in Node or in a Playwright page, runs the test's mutant.
@@ -823,7 +832,9 @@ does, one test at a time by the name the measured run recorded.
 - **Time limits**: the longer of the test's measured time and its baseline,
   × 1.5, at least 1 s; a mutant past it waits for a second round with × 3
   and 10 s, past which it is a `timeout`. A mutant whose code loops past a
-  million evaluations is stopped there.
+  million evaluations is stopped there. A loop that fills the JVM heap
+  before the timer fires also counts as a `timeout` once the same test
+  passes again without the mutant. The reason names the limit it hit.
 - **Several JVMs** (`SUPERCOV_STRONG_JVMS`, by default half the machine's
   processors, at most eight) share the pass; each works in a directory of
   its own made of links to the project's files, so the files one JVM's test

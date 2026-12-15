@@ -10,6 +10,7 @@ const mappings = [
   ["docs/agent-loop.md", "crates/supercov-cli/assets/docs/agent-loop.md"],
   ["docs/assertions.md", "crates/supercov-cli/assets/docs/assertions.md"],
   ["docs/mutation.md", "crates/supercov-cli/assets/docs/mutation.md"],
+  ["docs/ci-mutants.md", "crates/supercov-cli/assets/docs/ci-mutants.md"],
   ["docs/quality.md", "crates/supercov-cli/assets/docs/quality.md"],
   ["docs/security.md", "crates/supercov-cli/assets/docs/security.md"],
   ["docs/troubleshooting.md", "crates/supercov-cli/assets/docs/troubleshooting.md"],
@@ -64,6 +65,7 @@ const mappings = [
     "nodeAssertAdapter.mjs",
     "nodeAssertStrict.mjs",
     "nodeTest.mjs",
+    "nodeTypes.cjs",
     "playwright.mjs",
     "playwrightCacheThread.mjs",
     "playwrightReporter.mjs",
@@ -97,6 +99,7 @@ const mappings = [
     "vitestStrong.mjs",
     "vitestStrongReporter.mjs",
     "vitestStrongSpawner.mjs",
+    "strongNodeHost.mjs",
   ]),
   ...runtimeFiles("python", [
     "sitecustomize.py",

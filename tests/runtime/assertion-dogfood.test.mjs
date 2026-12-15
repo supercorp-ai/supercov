@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
@@ -67,6 +67,8 @@ test('async connection ownership, shared HTTP requests and teardown keep exact a
     const row = records.find(r => r.test === id);
     assert.equal(row.status, 'passed');
     assert.equal(row.phases.length, 4, 'includes t.after assertion');
+    assert.deepEqual(row.server[0].scope, row.scope);
+    assert.ok(row.server.some(event => event.scope === 'previous'));
     const hits = row.server.filter(r => r.type === 'hit').map(r => r.id).sort();
     assert.deepEqual(hits, ['message-' + id, 'request-' + id, 'teardown-' + id]);
     assert.ok(row.phases.every(p => p.id.startsWith(row.scope.attemptId + ':')));
@@ -112,5 +114,117 @@ test('isolated runtime copies retain their own WebSocket connection context', t 
     peer.emit('close');
   `;
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+test('node:test keeps a local attempt inline and reads a shared journal in order', async t => {
+  const directory = mkdtempSync(resolve(tmpdir(), 'supercov-node-journal-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const previous = process.env.SUPERCOV_SERVER_EVIDENCE_ROOT;
+  process.env.SUPERCOV_SERVER_EVIDENCE_ROOT = directory;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SUPERCOV_SERVER_EVIDENCE_ROOT;
+    else process.env.SUPERCOV_SERVER_EVIDENCE_ROOT = previous;
+  });
+  const runtime = await import('../../runtime/javascript/runtime.mjs');
+  const { readScopedServerEvidence, runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const scope = runnerExecutionScope({ runner: 'node:test', name: 'journal' });
+  const flush = id => {
+    runtime.beginBufferedServerEvidence(scope);
+    runtime.withCoverageCarrier({ version: 1, scope }, () => runtime.coverageHit(id));
+    return runtime.flushBufferedServerEvidence(scope, true);
+  };
+  const id = 'a "quoted" id}\nwith a newline';
+  const { serverEvidencePath } = await import('../../runtime/javascript/transport.mjs');
+  const path = serverEvidencePath(scope);
+  const local = flush(id);
+  assert.deepEqual(local.map(r => r.type), ['inline-values', 'hit']);
+  assert.equal(local[1].id, id);
+  assert.deepEqual(local[1].scope, scope);
+  assert.equal(existsSync(path), false);
+
+  const other = { ...scope, workerId: 'peer' };
+  const peer = [{ type: 'values', scope: other }, { type: 'hit', id: 'peer' }];
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, peer.map(r => JSON.stringify(r)).join('\n') + '\n');
+  assert.equal(flush('later'), path);
+  const shared = readScopedServerEvidence(scope, path);
+  assert.deepEqual(shared.map(r => r.id), [undefined, 'peer', undefined, 'later']);
+  assert.deepEqual(shared[1].scope, other);
+  assert.deepEqual(shared[3].scope, scope);
+
+  // An inherited carrier can name the same attempt through a new
+  // scope object. It still goes through the journal writer.
+  const owner = runnerExecutionScope({ runner: 'node:test', name: 'inherited' });
+  runtime.beginBufferedServerEvidence(owner);
+  runtime.withCoverageCarrier({ version: 1, scope: { ...owner } }, () => runtime.coverageHit('inherited'));
+  const inherited = runtime.flushBufferedServerEvidence(owner, true);
+  assert.equal(inherited, serverEvidencePath(owner));
+  assert.equal(readScopedServerEvidence(owner, inherited)[1].id, 'inherited');
+});
+
+test('buffered events keep their first position when an earlier assertion resumes', async () => {
+  const runtime = await import('../../runtime/javascript/runtime.mjs');
+  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const scope = runnerExecutionScope({ runner: 'node:test', name: 'resumed assertion' });
+  const phase = (phaseId, fn) => runtime.withCoverageCarrier({ version: 1, scope, phaseId }, fn);
+  const decide = value => {
+    const frame = runtime.mcdcBegin('choice', 2);
+    runtime.mcdcCondition(frame, 0, value);
+    runtime.mcdcEnd(frame, value);
+  };
+  runtime.beginBufferedServerEvidence(scope);
+  phase('first', () => {
+    runtime.coverageHit('decision:choice:T-:T');
+    decide(true);
+  });
+  phase('second', () => {
+    runtime.coverageHit('decision:choice:T-:T');
+    decide(true);
+  });
+  phase('first', () => {
+    decide(true);
+    decide(false);
+    runtime.coverageHit('end');
+  });
+  const records = runtime.flushBufferedServerEvidence(scope, true);
+  assert.deepEqual(records.slice(1).map(r => [r.phaseId, r.type, r.id, r.vector?.values]), [
+    ['first', 'hit', 'decision:choice:T-:T', undefined],
+    ['first', 'decision', 'choice', [true, null]],
+    ['second', 'hit', 'decision:choice:T-:T', undefined],
+    ['second', 'decision', 'choice', [true, null]],
+    ['first', 'decision', 'choice', [false, null]],
+    ['first', 'hit', 'end', undefined],
+  ]);
+  assert.ok(records.every(record => record.scope === scope));
+});
+
+test('ordinary Node events keep their arguments without loading the HTTP stacks', () => {
+  const runtime = new URL('../../runtime/javascript/runtime.mjs', import.meta.url);
+  const source = `
+    import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
+    const load = process.getBuiltinModule;
+    const requested = new Set();
+    process.getBuiltinModule = name => {
+      requested.add(name);
+      return load(name);
+    };
+    await import(${JSON.stringify(runtime.href)});
+    const target = new EventEmitter();
+    const key = Symbol('data');
+    target.once(key, function (...args) {
+      assert.equal(this, target);
+      assert.deepEqual(args, [1, undefined, 'three']);
+    });
+    assert.equal(target.emit(key, 1, undefined, 'three'), true);
+    assert.equal(target.emit(key), false);
+    assert.ok(!requested.has('node:http'));
+    assert.ok(!requested.has('node:https'));
+    const server = load('node:https').createServer();
+    assert.equal(server.emit('upgrade', { headers: {} }, new EventEmitter()), false);
+    assert.ok(requested.has('node:https'));
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });

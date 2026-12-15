@@ -17,7 +17,7 @@
 //   job of the file holds it: a server that cannot listen).
 // A test id may also carry a second rule after a comma: "slow,subset-fail".
 import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 const suite = JSON.parse(readFileSync(process.env.FAKE_SUITE, "utf8"));
 const job = JSON.parse(readFileSync(process.env.SUPERCOV_STRONG_JOB, "utf8"));
@@ -113,7 +113,10 @@ for (const [file, chosen] of Object.entries(job.files)) {
                 portTaken = true;
             }
         }
-        if (rule === "hang")
+        // The first one or two controls stall, then the isolated retry passes.
+        const firstControls = rule.match(/^hang-first-([12])$/)?.[1];
+        const controlNumber = Number(basename(dirname(process.env.SUPERCOV_STRONG_JOB)));
+        if (rule === "hang" || (firstControls && mutant === "-" && controlNumber <= Number(firstControls)))
             await new Promise(() => setInterval(() => { }, 1000));
         if (rule === "crash")
             process.exit(3);

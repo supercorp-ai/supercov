@@ -215,7 +215,12 @@ var storageKey = "__supercov_coverage_" + testId;
 var phaseStorageKey = "__supercov_phase";
 var pendingDefaults = /* @__PURE__ */ new Map();
 function vectorKey(vector) {
-  return vector.values.map((value) => value === null ? "-" : value ? "T" : "F").join("") + ":" + (vector.outcome ? "T" : "F");
+  let key = "";
+  for (let index = 0; index < vector.values.length; index += 1) {
+    const value = vector.values[index];
+    key += value === null ? "-" : value ? "T" : "F";
+  }
+  return key + (vector.outcome ? ":T" : ":F");
 }
 function getFs() {
   if (isBrowser || typeof process === "undefined")
@@ -230,13 +235,33 @@ function getFs() {
 function emptyEventLog() {
   return { type: [], id: [], vector: [], timestampMs: [], phaseId: [], environment: [] };
 }
-// The events as they were recorded, each the object hitEvent or
-// decisionEvent built, in their key order.
-function eventObjects(log) {
+// One slot per point, shared by aliases, repeated evaluations of a file and
+// calls by id. Slots keep neither a file nor an old snapshot alive.
+function pointSlot(into, id) {
+  let slot = builtinMapGet.call(into.points, id);
+  if (slot === void 0) {
+    slot = { id, epoch: 0, reset: void 0, position: -1, phase: void 0 };
+    builtinMapSet.call(into.points, id, slot);
+  }
+  return slot;
+}
+function includePoint(into, slot) {
+  if (slot.reset !== into.reset) {
+    slot.reset = into.reset;
+    slot.position = into.hits.length;
+    slot.phase = void 0;
+    into.hits[slot.position] = slot.id;
+  }
+}
+// Snapshot hits already carry their position. A restored browser event
+// can also name an id absent from the hit list.
+function eventObjects(log, hits) {
   const events = new Array(log.id.length);
   for (let position = 0; position < events.length; position += 1) {
     const phaseId = log.phaseId[position];
-    events[position] = log.type[position] === "hit" ? hitEvent(log.id[position], log.timestampMs[position], phaseId, log.environment[position]) : decisionEvent(log.id[position], log.vector[position], log.timestampMs[position], phaseId, log.environment[position]);
+    const raw = log.id[position];
+    const id = typeof raw === "number" ? hits[raw] : raw;
+    events[position] = log.type[position] === "hit" ? hitEvent(id, log.timestampMs[position], phaseId, log.environment[position]) : decisionEvent(id, log.vector[position], log.timestampMs[position], phaseId, log.environment[position]);
   }
   return events;
 }
@@ -244,7 +269,9 @@ function createState() {
   var _a8, _b, _c, _d;
   const state2 = {
     decisions: /* @__PURE__ */ new Map(),
-    hits: /* @__PURE__ */ new Set(),
+    hits: [],
+    points: /* @__PURE__ */ new Map(),
+    reset: {},
     // The events as columns, one entry per event: a first hit of every point
     // of every test was an object of its own, millions on a large suite,
     // turned into columns again for the evidence (eventColumns).
@@ -264,7 +291,6 @@ function createState() {
     // The events already recorded, by phase: a hit by its id, anything else
     // by its type and what tells it apart (eventSeen).
     eventKeys: /* @__PURE__ */ new Map(),
-    bufferedAttempts: /* @__PURE__ */ new Set(),
     serverBuffers: /* @__PURE__ */ new Map(),
     // The records written for each attempt, by attempt (attemptKey): a hit's
     // by its phase and then its id, any other by its serverRecordKey. One key
@@ -305,7 +331,7 @@ function createState() {
       });
     }
     for (const id of (_c = stored.hits) != null ? _c : [])
-      state2.hits.add(id);
+      includePoint(state2, pointSlot(state2, id));
     for (const event of (_d = stored.events) != null ? _d : [])
       recordEvent(state2, event.type, event.id, event.vector, event.timestampMs, event.phaseId, event.environment);
   } catch (e) {
@@ -397,6 +423,8 @@ function activateProbeV2Key(key, force = false) {
             vectors.clear();
         }
       }
+      for (const slot of state.points.values())
+        slot.epoch = 0;
       for (const outcomes of state.comparisons.values()) {
         for (const outcome of outcomes.keys())
           outcomes.set(outcome, 0);
@@ -469,6 +497,10 @@ function resolveProbeV2Epoch() {
 // checked `fast` first. What sets the epoch while not fast restores it before
 // instrumented code runs, or does not set it.
 function withProbeV2Context(context, callback) {
+  // A request can schedule its continuation before the first instrumented
+  // module registers. A hook enabled at registration can miss that pending
+  // promise, leaving its probes on the caller's epoch when it resumes.
+  installProbeV2AsyncHook();
   if (!state.probeV2Clock.fast)
     return callback();
   const previous = state.probeV2Clock.e;
@@ -515,10 +547,17 @@ runtimeGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__ = (browserTestId, browserPhase
   state.probeV2Clock.fast = true;
   activateProbeV2Key(`browser\0${browserTestId}\0${browserPhaseId != null ? browserPhaseId : "unscoped"}`);
 };
+// A server can reach a cached vector in a later assertion or attempt.
+// Snapshots and journals own their data, so neither can change that vector.
+function copyDecisionVector(vector) {
+  return { values: vector.values.slice(), outcome: vector.outcome };
+}
 function decisionSnapshot() {
   return [...state.decisions.values()].map((decision) => ({
     id: decision.id,
-    vectors: [...decision.vectors.values()]
+    vectors: isBrowser || state.runtimeSnapshots
+      ? [...decision.vectors.values()]
+      : Array.from(decision.vectors.values(), copyDecisionVector)
   }));
 }
 function logicalSnapshot() {
@@ -537,23 +576,86 @@ function coverageSnapshot() {
   const snapshot = {
     decisions: decisionSnapshot(),
     hits: [...state.hits],
-    events: eventObjects(state.eventLog),
+    events: eventObjects(state.eventLog, state.hits),
     logicals: logicalSnapshot()
   };
   if (state.comparisons.size)
     snapshot.comparisons = comparisonSnapshot();
   return snapshot;
 }
+// A Vitest worker has one environment. Consecutive events often have
+// the same millisecond and phase too. Write those once per run, retaining
+// the order and every individual hit and decision, including clock jumps.
+function snapshotEventRuns(log) {
+  const vectors = new Map();
+  const decisions = [];
+  for (const decision of state.decisions.values()) {
+    const keys = [];
+    for (const [key, vector] of decision.vectors) {
+      // Wider vectors have a text key. Keep their full columns.
+      if (typeof key !== "number")
+        return;
+      keys.push(key);
+      builtinMapSet.call(vectors, vector, -1 - vectors.size);
+    }
+    decisions.push([decision.id, keys]);
+  }
+  const logicals = [];
+  for (const [id, observations] of state.logicals) {
+    const keys = [];
+    for (const value of observations.values())
+      keys.push((value.right ? 2 : 0) + (value.truthy ? 1 : 0));
+    logicals.push([id, keys]);
+  }
+  const phases = new Map();
+  const data = [];
+  let timestamp = 0;
+  let phase;
+  let count;
+  for (let position = 0; position < log.id.length; position += 1) {
+    if (log.environment[position] !== "server")
+      return;
+    const time = log.timestampMs[position];
+    const current = log.phaseId[position] || void 0;
+    if (position === 0 || time !== timestamp || current !== phase) {
+      let at = -1;
+      if (current !== void 0) {
+        at = builtinMapGet.call(phases, current);
+        if (at === void 0) {
+          at = phases.size;
+          builtinMapSet.call(phases, current, at);
+        }
+      }
+      if (!Number.isSafeInteger(time - timestamp))
+        return;
+      data.push(time - timestamp, at, 0);
+      count = data.length - 1;
+      timestamp = time;
+      phase = current;
+    }
+    const id = log.type[position] === "hit" ? log.id[position] : builtinMapGet.call(vectors, log.vector[position]);
+    if (typeof id !== "number")
+      return;
+    data[count] += 1;
+    data.push(id);
+  }
+  return { phases: [...phases.keys()], data, decisions, logicals };
+}
 // coverageSnapshot as snapshots.mjs's columnarEvents gives it, built from the
 // columns the events are kept in rather than from an object per event.
-function coverageSnapshotColumns() {
+function coverageSnapshotColumns(groupEvents = false) {
   const log = state.eventLog;
-  const decisions = decisionSnapshot();
   const hits = [...state.hits];
-  const logicals = logicalSnapshot();
   // The comparisons go with the columns as with the objects: a snapshot
   // without them reads as if no comparison ran.
   const comparisons = state.comparisons.size ? { comparisons: comparisonSnapshot() } : {};
+  if (groupEvents && log.id.length) {
+    const eventRuns = snapshotEventRuns(log);
+    if (eventRuns)
+      return { hits, ...comparisons, eventRuns };
+  }
+  const decisions = decisionSnapshot();
+  const logicals = logicalSnapshot();
   if (log.id.length === 0)
     return { decisions, hits, events: [], logicals, ...comparisons };
   const tables = { types: /* @__PURE__ */ new Map(), phases: /* @__PURE__ */ new Map(), environments: /* @__PURE__ */ new Map() };
@@ -565,17 +667,12 @@ function coverageSnapshotColumns() {
     }
     return found;
   };
-  // An event that is one of the hits names it by its position in `hits`
-  // (snapshots.mjs's columnarEvents says why).
-  const hitAt = /* @__PURE__ */ new Map();
-  for (let position = 0; position < hits.length; position += 1)
-    hitAt.set(hits[position], position);
   const columns = { id: [], type: [], phase: [], environment: [], t: [], vector: {} };
   let previous = 0;
   for (let position = 0; position < log.id.length; position += 1) {
     const id = log.id[position];
-    const at = hitAt.get(id);
-    columns.id.push(at === void 0 ? id : at);
+    const slot = typeof id === "number" ? void 0 : builtinMapGet.call(state.points, id);
+    columns.id.push(slot !== void 0 && slot.reset === state.reset ? slot.position : id);
     const phaseId = log.phaseId[position];
     columns.type.push(index(tables.types, log.type[position]));
     // An event built without a phase -- phaseId falsy -- has none.
@@ -601,7 +698,8 @@ function coverageSnapshotColumns() {
 }
 function resetCoverage(testId2) {
   state.decisions.clear();
-  state.hits.clear();
+  state.hits = [];
+  state.reset = {};
   state.eventLog = emptyEventLog();
   state.logicals.clear();
   state.comparisons.clear();
@@ -781,7 +879,7 @@ var persistBrowserListenersInstalled = false;
 // How much evidence the document holds. Every part of it only grows until a
 // reset, so the same size twice is the same evidence.
 function evidenceSize() {
-  let size = state.hits.size + state.eventLog.id.length;
+  let size = state.hits.length + state.eventLog.id.length;
   for (const decision of state.decisions.values())
     size += decision.vectors.size;
   for (const vectors of state.logicals.values())
@@ -873,14 +971,17 @@ function serverLine(record, path) {
   }
   return JSON.stringify(line);
 }
+function serverProbeKey(record) {
+  const suffix = record.type === "decision" ? `${record.id}:${vectorKey(record.vector)}` : record.outcome !== void 0 ? `${record.id}\0${record.outcome}` : record.id;
+  return `${record.type}:${suffix}`;
+}
 function serverRecordKey(record) {
   var _a8;
-  const suffix = record.type === "decision" ? `${record.id}:${vectorKey(record.vector)}` : record.outcome !== void 0 ? `${record.id}\0${record.outcome}` : record.id;
   // Each request that names no test keeps its own first hits: the report
   // credits them to the test running when it came, and a later request's
   // work belongs to whichever test was running then.
   const request = record.request ? `request-${record.request}:` : "";
-  return `${request}${(_a8 = record.phaseId) != null ? _a8 : "unscoped"}:${record.type}:${suffix}`;
+  return `${request}${(_a8 = record.phaseId) != null ? _a8 : "unscoped"}:${serverProbeKey(record)}`;
 }
 // Notes, once per test attempt, that this process served a request naming
 // it. A request here that names no test is credited by time only among the
@@ -911,34 +1012,156 @@ function beginBufferedServerEvidence(scope) {
     return;
   switchWasmOwner(scope);
   const key = attemptKey(scope);
-  state.bufferedAttempts.add(key);
   if (!state.serverBuffers.has(key))
     state.serverBuffers.set(key, {
       scope,
       directory: serverEvidenceDirectory(scope),
       path: serverEvidencePath(scope),
-      records: /* @__PURE__ */ new Map()
+      token: {},
+      hits: new Map(),
+      decisions: new Map(),
+      other: new Map(),
+      phases: new Map(),
+      probes: [],
+      ids: [],
+      times: [],
+      spans: []
     });
 }
-function flushBufferedServerEvidence(scope) {
+// A probe can be reached in thousands of assertions. Keep one description
+// per attempt, with a separate time and phase at each insertion position.
+// Returning to a previous assertion updates its original position.
+function bufferServerRecord(buffer, type, id, value, timestampMs, phaseId, scope, decisionKey, hint) {
+  let phase = buffer.phase;
+  if (!phase || phase.id !== phaseId) {
+    if (phase) phase.end = buffer.ids.length;
+    phase = buffer.phases.get(phaseId);
+    if (!phase) {
+      phase = { id: phaseId, start: buffer.ids.length };
+      buffer.phases.set(phaseId, phase);
+    } else if (!phase.positions) {
+      // Only a phase that resumes needs a full index. Its first stretch
+      // is contiguous, so we can recover every position on that return.
+      phase.positions = new Map();
+      for (let i = phase.start; i < phase.end; i++)
+        phase.positions.set(buffer.ids[i], i);
+    }
+    buffer.phase = phase;
+  }
+  // A probe can alternate between concurrent tests. Its last position is
+  // usable only within this buffer. The token keeps no old attempt alive.
+  let entry = hint && hint.entry;
+  if (!entry || entry.token !== buffer.token) {
+    entry = serverEntry(buffer, type, id, value, decisionKey);
+    if (hint) hint.entry = entry;
+  }
+  // In a phase's first stretch, only positions from that stretch qualify.
+  let position = phase.positions ? phase.positions.get(entry.index) : entry.position;
+  if (position === void 0 || position < phase.start) {
+    position = buffer.ids.length;
+    if (phase.positions) phase.positions.set(entry.index, position);
+    else entry.position = position;
+    buffer.ids.push(entry.index);
+    if (buffer.lastWritten !== phase) {
+      buffer.lastWritten = phase;
+      buffer.spans.push({ start: position, phaseId });
+    }
+  }
+  buffer.times[position] = timestampMs;
+  if (scope !== buffer.scope && !buffer.scopes)
+    buffer.scopes = [];
+  if (buffer.scopes)
+    buffer.scopes[position] = scope === buffer.scope ? void 0 : scope;
+}
+function serverEntry(buffer, type, id, value, decisionKey) {
+  let table, key;
+  if (type === "hit") {
+    table = buffer.hits;
+    key = id;
+  } else if (type === "decision") {
+    table = buffer.decisions.get(id);
+    if (!table) buffer.decisions.set(id, table = new Map());
+    key = decisionKey;
+  } else {
+    table = buffer.other;
+    key = type + ":" + id + "\0" + value;
+  }
+  let entry = table.get(key);
+  if (!entry) {
+    const probe = type === "hit" ? { type, id } : type === "decision"
+      ? { type, id, vector: copyDecisionVector(value) }
+      : { type, id, outcome: value };
+    entry = { index: buffer.probes.length, position: -1, token: buffer.token };
+    buffer.probes.push(probe);
+    table.set(key, entry);
+  }
+  return entry;
+}
+function bufferedRecord(buffer, position) {
+  const probe = buffer.probes[buffer.ids[position]];
+  let span = buffer.readSpan || 0;
+  if (span + 1 < buffer.spans.length && buffer.spans[span + 1].start === position)
+    buffer.readSpan = ++span;
+  const phaseId = buffer.spans[span].phaseId;
+  const record = { ...probe, timestampMs: buffer.times[position] };
+  if (phaseId !== void 0) record.phaseId = phaseId;
+  if (buffer.scopes && buffer.scopes[position]) record.scope = buffer.scopes[position];
+  return record;
+}
+function flushBufferedServerEvidence(scope, inline = false) {
   if (isBrowser)
     return void 0;
   switchWasmOwner(void 0);
   const key = attemptKey(scope);
-  state.bufferedAttempts.delete(key);
   const buffered = state.serverBuffers.get(key);
   if (!buffered)
     return void 0;
   state.serverBuffers.delete(key);
+  if (state.recentBuffer === buffered) state.recentBuffer = void 0;
   const fs = getFs();
-  if (!fs || buffered.records.size === 0)
+  if (!fs || buffered.ids.length === 0)
     return void 0;
   try {
+    // A completed node:test attempt can carry its own events in the
+    // result's single append. If another writer has already started a
+    // journal, preserve its order. A later writer will start with its own
+    // scope and the report joins it after the inline events.
+    if (inline && buffered.scope === scope && !buffered.scopes && !scopedPathsWritten.has(buffered.path) &&
+        process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST !== "1" &&
+        !fs.existsSync(buffered.path)) {
+      const { probes, ids, times, spans } = buffered;
+      if (ids.length >= 16384 && times.every(Number.isSafeInteger))
+        return { scope, probes, ids, times, spans };
+      const records = [{ type: "inline-values", scope }];
+      for (let i = 0; i < ids.length; ++i) {
+        const record = bufferedRecord(buffered, i);
+        record.scope = scope;
+        records.push(record);
+      }
+      return records;
+    }
     makeEvidenceDirectory(fs, buffered.directory);
-    fs.appendFileSync(buffered.path, [...buffered.records.values()].map((record) => serverLine(record, buffered.path)).join("\n") + "\n");
+    // The writer declares its scope on the first line. The buffer
+    // already holds it for the rest of the records.
+    const lines = [];
+    for (let i = 0; i < buffered.ids.length; ++i) {
+      const record = bufferedRecord(buffered, i);
+      if (record.scope || !scopedPathsWritten.has(buffered.path))
+        lines.push(serverLine(record.scope ? record : { ...record, scope: buffered.scope }, buffered.path));
+      else
+        lines.push(JSON.stringify(record));
+      // Shared attempts and exit flushes still use JSON Lines. Never
+      // join an entire large test into a single JavaScript string.
+      if (lines.length === 16384) {
+        fs.appendFileSync(buffered.path, lines.join("\n") + "\n");
+        lines.length = 0;
+      }
+    }
+    if (lines.length)
+      fs.appendFileSync(buffered.path, lines.join("\n") + "\n");
     return buffered.path;
-  } catch (e) {
-    return void 0;
+  } catch (cause) {
+    throw serverTransportError(scope.runId, cause);
   }
 }
 function enableRuntimeSnapshotEvidence() {
@@ -1422,6 +1645,17 @@ function serverTransportError(runId, cause) {
   failure.cause = cause;
   return failure;
 }
+// A parent may finish the request and stop its forked worker as soon
+// as it receives a reply, before the queued microtask runs. Publish the
+// worker's pending records before IPC makes its work visible.
+if (!isBrowser && typeof process !== "undefined" && typeof process.send === "function") {
+  process.send = new Proxy(process.send, {
+    apply(send, receiver, args) {
+      flushServerAppends();
+      return Reflect.apply(send, receiver, args);
+    }
+  });
+}
 function flushServerAppends() {
   const pending = state.pendingServerAppends;
   if (pending.size === 0 && state.pendingBackgroundAppends.size === 0)
@@ -1576,120 +1810,78 @@ function plainHit(record) {
 function persistedKey(record) {
   return plainHit(record) ? record.id : serverRecordKey(record);
 }
-// Where a record of the current request goes, when it names its test and
-// phase and its attempt's file already has its first line: what appendServer
-// works out with an object or two per record, a server's first hits and
-// decision vectors in every phase of every test, a Next server's page
-// thousands. Anything else -- no test, no phase, a buffered attempt, a
-// snapshot-kept run, an attempt file's first line -- goes through
-// appendServer.
-function scopedRecordTarget(phaseId) {
-  if (!phaseId || state.runtimeSnapshots)
-    return void 0;
-  const scope = currentRequestContext().scope;
-  if (scope === void 0 || !scope.runId || !getFs())
-    return void 0;
-  if (state.bufferedAttempts.size !== 0 && state.bufferedAttempts.has(cachedAttemptKey(scope)))
-    return void 0;
-  const location = scopedEvidenceLocation(scope);
-  return scopedPathsWritten.has(location.path) ? { scope, location } : void 0;
-}
-function enqueueScopedLine(target, line) {
+// A buffered attempt owns its destination. Resolve that ownership once
+// for this occurrence, before making a record or looking up any files.
+// A later callback can carry another scope, even within the same phase.
+function appendServer(type, id, value, timestampMs, decisionKey, hint) {
+  const context = carriedRequestContext();
+  const phaseId = currentPhaseId(context);
+  const scope = context ? context.scope : runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__;
+  const runId = scope && scope.runId != null ? scope.runId : typeof process !== "undefined" ? process.env["SUPERCOV_RUN_ID"] : void 0;
+  if (!runId) return;
   try {
-    enqueueServerAppend(target.location.directory, target.location.path, line, target.scope.runId);
-  } catch (cause) {
-    if (cause instanceof Error && cause.code === "SUPERCOV_EVIDENCE_TRANSPORT_FAILED")
-      throw cause;
-    throw serverTransportError(target.scope.runId, cause);
-  }
-}
-// A first hit, written as appendServer writes `{ type: "hit", id, timestampMs,
-// phaseId }`: the same line, byte for byte.
-function appendServerHit(id, timestampMs, phaseId) {
-  const target = scopedRecordTarget(phaseId);
-  if (target === void 0) {
-    appendServer(phaseId ? { type: "hit", id, timestampMs, phaseId } : { type: "hit", id, timestampMs });
-    return;
-  }
-  const ids = persistedHitsOf(persistedOf(target.scope), phaseId);
-  if (builtinSetHas.call(ids, id))
-    return;
-  enqueueScopedLine(target, `{"type":"hit","id":${JSON.stringify(id)},"timestampMs":${JSON.stringify(timestampMs)},"phaseId":${JSON.stringify(phaseId)}}\n`);
-  builtinSetAdd.call(ids, id);
-}
-// A decision's vector, as appendServer writes it: the record's own keys, in
-// their order.
-function appendServerDecision(record) {
-  const target = scopedRecordTarget(record.phaseId);
-  if (target === void 0) {
-    appendServer(record);
-    return;
-  }
-  const other = persistedOf(target.scope).other;
-  const key = serverRecordKey(record);
-  if (builtinSetHas.call(other, key))
-    return;
-  enqueueScopedLine(target, `${JSON.stringify(record)}\n`);
-  builtinSetAdd.call(other, key);
-}
-function appendServer(record) {
-  var _a8, _b, _c, _d;
-  if (state.runtimeSnapshots) {
-    // A snapshot holds its values itself.
-    if (record.type !== "hit" && record.type !== "decision")
-      return;
-    const timestampMs = (_a8 = record.timestampMs) != null ? _a8 : Date.now();
-    if (record.type === "decision")
-      recordBrowserEvent("decision", record.id, record.vector, timestampMs, record.phaseId, "server");
-    else
-      recordBrowserEvent("hit", record.id, void 0, timestampMs, record.phaseId, "server");
-    return;
-  }
-  const fs = getFs();
-  if (!fs)
-    return;
-  const context = currentRequestContext();
-  const scope = context.scope;
-  const runId = (_b = scope == null ? void 0 : scope.runId) != null ? _b : typeof process !== "undefined" ? process.env["SUPERCOV_RUN_ID"] : void 0;
-  if (!runId)
-    return;
-  try {
-    const location = scope ? scopedEvidenceLocation(scope) : void 0;
-    const directory = location == null ? void 0 : location.directory;
-    const path = location == null ? void 0 : location.path;
-    // Work done while handling a request that named no test -- a webhook a
-    // mock server sends -- says so, with the request's number.
-    const stored = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore();
-    const unscopedRequest = !scope && stored && stored.request && !answered(stored) ? { request: stored.request } : {};
-    const serialized = __spreadValues(__spreadValues(__spreadValues({}, record), scope ? { scope } : {}), unscopedRequest);
-    if (scope && state.bufferedAttempts.has(attemptKey(scope))) {
-      const key = attemptKey(scope);
-      const buffered = (_c = state.serverBuffers.get(key)) != null ? _c : {
-        scope,
-        directory,
-        path,
-        records: /* @__PURE__ */ new Map()
-      };
-      buffered.records.set(serverRecordKey(serialized), serialized);
-      state.serverBuffers.set(key, buffered);
-      return;
+    if (scope && state.serverBuffers.size !== 0) {
+      let buffer = state.recentBuffer;
+      if (!buffer || buffer.scope !== scope)
+        state.recentBuffer = buffer = state.serverBuffers.get(cachedAttemptKey(scope));
+      if (buffer) {
+        bufferServerRecord(buffer, type, id, value, timestampMs, phaseId, scope, decisionKey, hint);
+        return;
+      }
     }
-    const persisted = scope && serialized.phaseId ? persistedRecordsOf(scope, serialized) : void 0;
-    const recordKey = persisted !== void 0 ? persistedKey(serialized) : void 0;
-    if (persisted !== void 0 && builtinSetHas.call(persisted, recordKey))
-      return;
-    if (!path) {
-      appendDurableBackgroundRecord(fs, runId, serialized);
-      return;
-    }
-    enqueueServerAppend(directory, path, serverLine(serialized, path) + "\n", runId);
-    if (persisted !== void 0)
-      builtinSetAdd.call(persisted, recordKey);
+    writeServerObservation(type, id, value, timestampMs, phaseId, scope, runId);
   } catch (cause) {
     if (cause instanceof Error && cause.code === "SUPERCOV_EVIDENCE_TRANSPORT_FAILED")
       throw cause;
     throw serverTransportError(runId, cause);
   }
+}
+function writeServerObservation(type, id, value, timestampMs, phaseId, scope, runId) {
+  const fs = getFs();
+  if (!fs) return;
+  const location = scope ? scopedEvidenceLocation(scope) : void 0;
+  const directory = location == null ? void 0 : location.directory;
+  const path = location == null ? void 0 : location.path;
+  // A scoped journal already has its header. Write a first hit directly
+  // with the same keys, in the same order as the general writer.
+  const scoped = phaseId && scope && scope.runId && scopedPathsWritten.has(path);
+  if (scoped && type === "hit") {
+    const ids = persistedHitsOf(persistedOf(scope), phaseId);
+    if (builtinSetHas.call(ids, id))
+      return;
+    enqueueServerAppend(directory, path, `{"type":"hit","id":${JSON.stringify(id)},"timestampMs":${JSON.stringify(timestampMs)},"phaseId":${JSON.stringify(phaseId)}}\n`, runId);
+    builtinSetAdd.call(ids, id);
+    return;
+  }
+  const record = type === "hit" ? { type, id, timestampMs } : type === "decision"
+    ? { type, id, vector: value, timestampMs }
+    : { type, id, outcome: value, timestampMs };
+  if (phaseId) record.phaseId = phaseId;
+  if (scoped && type === "decision") {
+    const other = persistedOf(scope).other;
+    const key = serverRecordKey(record);
+    if (builtinSetHas.call(other, key))
+      return;
+    enqueueServerAppend(directory, path, `${JSON.stringify(record)}\n`, runId);
+    builtinSetAdd.call(other, key);
+    return;
+  }
+  // Work done while handling a request that named no test -- a webhook a
+  // mock server sends -- says so, with the request's number.
+  const stored = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore();
+  const unscopedRequest = !scope && stored && stored.request && !answered(stored) ? { request: stored.request } : {};
+  const serialized = __spreadValues(__spreadValues(__spreadValues({}, record), scope ? { scope } : {}), unscopedRequest);
+  const persisted = scope && serialized.phaseId ? persistedRecordsOf(scope, serialized) : void 0;
+  const recordKey = persisted !== void 0 ? persistedKey(serialized) : void 0;
+  if (persisted !== void 0 && builtinSetHas.call(persisted, recordKey))
+    return;
+  if (!path) {
+    appendDurableBackgroundRecord(fs, runId, serialized);
+    return;
+  }
+  enqueueServerAppend(directory, path, serverLine(serialized, path) + "\n", runId);
+  if (persisted !== void 0)
+    builtinSetAdd.call(persisted, recordKey);
 }
 // The context a parent process gave this one, in SUPERCOV_CONTEXT: read on
 // every first hit, and fixed for the process's life. Supercov only ever gives
@@ -1709,16 +1901,21 @@ function environmentRequestContext() {
   decodedEnvironmentCarrier = { env, context };
   return context;
 }
-function currentRequestContext() {
+function carriedRequestContext() {
   const stored = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore();
   if (stored !== void 0) {
     if ((stored.scope || stored.phaseId) && !answered(stored))
       return stored;
-    return runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__ ? { scope: runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__ } : {};
+    return void 0;
   }
   const environment = environmentRequestContext();
   if ((environment == null ? void 0 : environment.scope) || (environment == null ? void 0 : environment.phaseId))
     return environment;
+}
+function currentRequestContext() {
+  const carried = carriedRequestContext();
+  if (carried)
+    return carried;
   return runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__ ? { scope: runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__ } : {};
 }
 function activateCoverageScope(scope) {
@@ -1941,6 +2138,8 @@ function enterCoverageCarrier(carrier) {
   if (!serverPhaseStorage)
     return () => {
     };
+  // An in-place assertion can start async work before registration too.
+  installProbeV2AsyncHook();
   const previousStore = serverPhaseStorage.getStore();
   const previousEpoch = state.probeV2Clock.e;
   const fast = state.probeV2Clock.fast;
@@ -2153,7 +2352,7 @@ installServerChildPropagation();
 function phaseBelongsToAttempt(phaseId, attemptId) {
   return typeof phaseId === "string" && typeof attemptId === "string" && attemptId.length > 0 && phaseId.startsWith(`${attemptId}:`);
 }
-function currentPhaseId() {
+function currentPhaseId(context) {
   if (runtimeGlobal.__SUPERCOV_PHASE_ID__)
     return runtimeGlobal.__SUPERCOV_PHASE_ID__;
   if (!isBrowser) {
@@ -2165,7 +2364,10 @@ function currentPhaseId() {
     // Where the process knows which test is running, only that test's phases
     // are honoured; a server process, which learns its test from the request,
     // keeps the carried phase.
-    const context = currentRequestContext();
+    // The fallback active scope carries no phase. A hit outside a request
+    // need not build a context object just to read an absent field.
+    if (!context)
+      return void 0;
     const active = runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__;
     if (context.phaseId && active && !phaseBelongsToAttempt(context.phaseId, active.attemptId))
       return void 0;
@@ -2315,13 +2517,25 @@ function noteSupport(scope) {
 }
 function installNodeRequestPropagation() {
   if (isBrowser || patchedEmitterInstances.has(runtimeInstance) || typeof process === "undefined") return;
-  const builtin = (name) => typeof process.getBuiltinModule === "function" ? process.getBuiltinModule(name) : void 0;
-  const events = builtin("node:events");
-  const http = builtin("node:http");
-  const https = builtin("node:https");
+  const getBuiltin = process.getBuiltinModule;
+  if (typeof getBuiltin !== "function") return;
+  const events = getBuiltin("node:events");
   const EventEmitter = events && events.EventEmitter;
-  const Server = http && http.Server;
-  const SecureServer = https && https.Server;
+  // Install both hooks before application code loads, but only initialize
+  // the HTTP and TLS stacks in workers that actually emit requests.
+  let Server, SecureServer;
+  const isServer = (emitter) => {
+    if (!Server) {
+      const module = getBuiltin("node:http");
+      Server = module && module.Server;
+    }
+    if (Server && emitter instanceof Server) return true;
+    if (!SecureServer) {
+      const module = getBuiltin("node:https");
+      SecureServer = module && module.Server;
+    }
+    return SecureServer && emitter instanceof SecureServer;
+  };
   if (!EventEmitter) return;
   const original = EventEmitter.prototype.emit;
   // The test a request is for, worked out once, from whichever sees it first.
@@ -2363,25 +2577,25 @@ function installNodeRequestPropagation() {
   // the request's events -- a page rendered as the response went out --
   // was credited to no test. Nothing hides this channel.
   try {
-    const channels = builtin("node:diagnostics_channel");
+    const channels = getBuiltin("node:diagnostics_channel");
     if (channels && typeof channels.subscribe === "function")
       channels.subscribe("http.server.request.start", (message) => {
         if (message && message.request)
           owningRequest(message.server, message.request, message.response);
       });
   } catch {}
-  EventEmitter.prototype.emit = function(event, ...args) {
+  EventEmitter.prototype.emit = function(event) {
     let context = emitterCoverageContexts.get(this);
-    if ((event === "request" || event === "upgrade") &&
-        ((Server && this instanceof Server) || (SecureServer && this instanceof SecureServer))) {
-      const owner = owningRequest(this, args[0], args[1]);
+    if ((event === "request" || event === "upgrade") && isServer(this)) {
+      const owner = owningRequest(this, arguments[1], arguments[2]);
       if (owner) context = owner;
     }
-    const invoke = () => Reflect.apply(original, this, [event, ...args]);
     try {
-      if (context && context.request && !context.scope)
+      if (!context) return Reflect.apply(original, this, arguments);
+      const invoke = () => Reflect.apply(original, this, arguments);
+      if (context.request && !context.scope)
         return serverPhaseStorage.run(context, () => withProbeV2Context(context, invoke));
-      return context ? withCoverageCarrier({ version: 1, ...context }, invoke) : invoke();
+      return withCoverageCarrier({ version: 1, ...context }, invoke);
     } finally {
       if (event === "close") emitterCoverageContexts.delete(this);
     }
@@ -2435,14 +2649,17 @@ function withRequestPhase(handler, event) {
 // Whether `event` was already recorded, recording it if not. Kept per phase,
 // so a first hit looks up its id alone: one key joining the phase, the type
 // and the id was built and hashed for every first hit of every test.
-function eventSeen(seen, type, id, vector, phaseId) {
+function eventSeen(seen, type, id, vector, phaseId, decisionKey) {
   const phase = phaseId != null ? phaseId : "unscoped";
   let keys = builtinMapGet.call(seen, phase);
   if (keys === void 0) {
     keys = /* @__PURE__ */ new Set();
     builtinMapSet.call(seen, phase, keys);
   }
-  const key = type === "hit" ? id : `${type}\0${type === "decision" ? `${id}:${vectorKey(vector)}` : id}`;
+  // A Node snapshot gives every decision and distinct vector its own
+  // object. Its identity already includes both the decision and outcome.
+  // Restored browser events have separate objects and compare by value.
+  const key = type === "hit" ? id : typeof decisionKey === "object" ? decisionKey : `${type}\0${type === "decision" ? `${id}:${decisionKey === void 0 ? vectorKey(vector) : decisionKey}` : id}`;
   if (builtinSetHas.call(keys, key))
     return true;
   builtinSetAdd.call(keys, key);
@@ -2456,20 +2673,22 @@ function phaseEventKey(phaseId) {
 // An event's fields into the columns, unless it was recorded already; what
 // hitEvent or decisionEvent would build of them is what coverageSnapshot
 // gives back.
-function recordEvent(into, type, id, vector, timestampMs, phaseId, environment) {
-  if (eventSeen(into.eventKeys, type, id, vector, phaseEventKey(phaseId)))
+function recordEvent(into, type, id, vector, timestampMs, phaseId, environment, decisionKey) {
+  if (eventSeen(into.eventKeys, type, id, vector, phaseEventKey(phaseId), decisionKey))
     return false;
-  const log = into.eventLog;
+  appendEvent(into.eventLog, type, id, vector, timestampMs, phaseId, environment);
+  return true;
+}
+function appendEvent(log, type, id, vector, timestampMs, phaseId, environment) {
   log.type[log.type.length] = type;
   log.id[log.id.length] = id;
   log.vector[log.vector.length] = vector;
   log.timestampMs[log.timestampMs.length] = timestampMs;
   log.phaseId[log.phaseId.length] = phaseId;
   log.environment[log.environment.length] = environment;
-  return true;
 }
-function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment) {
-  if (!recordEvent(state, type, id, vector, timestampMs, phaseId, environment))
+function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment, decisionKey) {
+  if (!recordEvent(state, type, id, vector, timestampMs, phaseId, environment, decisionKey))
     return false;
   workerEvidenceChanged();
   return true;
@@ -2479,16 +2698,10 @@ function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment)
 // each built and serialized its record before the transport dropped it as a
 // repeat.
 function coverageHit(id) {
+  const slot = pointSlot(state, id);
   const clock = state.probeV2Clock;
-  if (clock.fast && state.hitEpochs !== void 0 && builtinMapGet.call(state.hitEpochs, id) === clock.e)
+  if (clock.fast && slot.epoch === clock.e)
     return;
-  recordCoverageHit(id);
-}
-// resetCoverage forces a fresh epoch, so a hit skipped above was recorded in
-// this epoch after the last reset and is in state.hits already.
-function recordCoverageHit(id) {
-  builtinSetAdd.call(state.hits, id);
-  const clock = state.probeV2Clock;
   let epoch = clock.e;
   if (!clock.fast) {
     const previousEpoch = clock.e;
@@ -2498,22 +2711,33 @@ function recordCoverageHit(id) {
   } else if (epoch !== epoch) {
     epoch = resolveProbeV2Epoch();
   }
-  if (!state.hitEpochs)
-    state.hitEpochs = /* @__PURE__ */ new Map();
-  if (builtinMapGet.call(state.hitEpochs, id) === epoch)
+  recordPoint(slot, epoch);
+}
+function recordPoint(slot, epoch) {
+  if (slot.epoch === epoch)
     return;
-  builtinMapSet.call(state.hitEpochs, id, epoch);
+  slot.epoch = epoch;
+  includePoint(state, slot);
+  const id = slot.id;
   const timestampMs = Date.now();
-  const phaseId = currentPhaseId();
+  if (!isBrowser && !state.runtimeSnapshots)
+    return appendServer("hit", id, void 0, timestampMs, void 0, slot);
+  const phaseId = currentPhaseId(isBrowser ? void 0 : carriedRequestContext());
   if (isBrowser) {
     if (recordBrowserEvent("hit", id, void 0, timestampMs, phaseId, "browser"))
       persistBrowser();
-  } else if (state.runtimeSnapshots) {
-    // What appendServer does with a snapshot-kept run's record, without the
-    // record: an object built per first hit only to be read once.
-    recordBrowserEvent("hit", id, void 0, timestampMs, phaseId, "server");
   } else {
-    appendServerHit(id, timestampMs, phaseId);
+    // Most points are reached in just one phase of a test. Keep that phase
+    // on the point and use the per-phase sets only for additional phases.
+    const phase = phaseId || "unscoped";
+    if (slot.phase === phase)
+      return;
+    if (slot.phase === void 0)
+      slot.phase = phase;
+    else if (eventSeen(state.eventKeys, "hit", id, void 0, phase))
+      return;
+    appendEvent(state.eventLog, "hit", slot.position, void 0, timestampMs, phaseId, "server");
+    workerEvidenceChanged();
   }
 }
 // A first hit's event, built as one literal in the order the spread helpers
@@ -2559,6 +2783,7 @@ function registerProbeV2(definition) {
     key: definition.key,
     pointCount,
     pointNames: [],
+    pointSlots: [],
     pointAliases: probeAliases(definition.pointAliases),
     decisionNames: [],
     decisionAliases: probeAliases(definition.decisionAliases),
@@ -2570,6 +2795,7 @@ function registerProbeV2(definition) {
     // the global on every evaluation, and under Vitest's jsdom environment
     // each read is a getter call, most of a canvas app's measured unit time.
     decisionEpochs: definition.decisionWidths.map((width) => width <= 6 ? new Uint32Array(2 * 3 ** width) : /* @__PURE__ */ new Map()),
+    bufferedVectors: [],
     pendingDefaults: new Uint32Array(definition.defaultCount || 0),
     // A selection's outcomes -- short falsy, short truthy, right falsy, right
     // truthy -- are four consecutive points per site from the first index.
@@ -2616,7 +2842,7 @@ function registerProbeV2(definition) {
       if (seen !== void 0 && seen.size === void 0 && seen[encoded * 2 + (outcome ? 1 : 0)] === clock.e)
         return;
     }
-    recordMcdcEndV2(file, decisionIndex, encoded, outcome);
+    recordMcdcEndV2Apart(file, decisionIndex, encoded, outcome);
   };
   if (isBrowser) {
     state.probeV2Clock.fast = true;
@@ -2671,9 +2897,13 @@ function coverageHitV2(file, index) {
 // hits as calls, 2 s of one worker's time.
 var recordCoverageHitV2Apart = typeof Proxy === "function" ? new Proxy(recordCoverageHitV2, {}) : recordCoverageHitV2;
 function recordCoverageHitV2(file, index) {
-  const id = probePointName(file, index);
-  if (!id)
-    return;
+  let slot = file.pointSlots[index];
+  if (slot === void 0) {
+    const id = probePointName(file, index);
+    if (!id)
+      return;
+    slot = file.pointSlots[index] = pointSlot(state, id);
+  }
   const fallbackEpoch = !file.clock.fast;
   const previousEpoch = file.clock.e;
   if (fallbackEpoch)
@@ -2685,12 +2915,10 @@ function recordCoverageHitV2(file, index) {
     if (file.hitEpochs[index] === epoch)
       return;
     file.hitEpochs[index] = epoch;
-    // New in this context for this file: recordCoverageHit makes the check
-    // coverageHit would, across files and aliases, without a second lookup.
-    recordCoverageHit(id);
+    recordPoint(slot, epoch);
     const selections = file.selectionPoints;
     if (selections !== void 0 && index >= selections[0] && index < selections[0] + 4 * selections[1])
-      recordLogicalOutcome(id, index - selections[0] & 3);
+      recordLogicalOutcome(slot.id, index - selections[0] & 3);
   } finally {
     if (fallbackEpoch)
       file.clock.e = previousEpoch;
@@ -2721,6 +2949,8 @@ function mcdcEndV2(file, decisionIndex, encoded, value) {
   }
   return recordMcdcEndV2(file, decisionIndex, encoded, value);
 }
+// Keep the recorder out of the hot probe's inlining budget, as for hits.
+var recordMcdcEndV2Apart = typeof Proxy === "function" ? new Proxy(recordMcdcEndV2, {}) : recordMcdcEndV2;
 function recordMcdcEndV2(file, decisionIndex, encoded, value) {
   const id = probeDecisionName(file, decisionIndex);
   if (!id || !Number.isSafeInteger(encoded) || encoded < 0)
@@ -2749,10 +2979,32 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
         return value;
       builtinMapSet.call(seen, vectorIndex, epoch);
     }
-    if (!builtinMapHas.call(state.decisions, id))
-      builtinMapSet.call(state.decisions, id, { id, vectors: /* @__PURE__ */ new Map() });
-    const vector = decodeProbeV2Vector(file.decisionWidths[decisionIndex], encoded, outcome);
-    return vector ? mcdcEnd({ id, values: vector.values }, value) : value;
+    const width = file.decisionWidths[decisionIndex];
+    // A short decision has a bounded set of vector indices. Keep its
+    // decoded values across phases, registering them again after a reset.
+    let hints;
+    if (!isBrowser && !state.runtimeSnapshots && width <= 6) {
+      hints = file.bufferedVectors[decisionIndex];
+      if (!hints) file.bufferedVectors[decisionIndex] = hints = [];
+      const hint = hints[vectorIndex];
+      if (hint && hint.reset === state.reset) {
+        appendServer("decision", id, hint.vector, Date.now(), hint.key, hint);
+        return value;
+      }
+    }
+    let decision = builtinMapGet.call(state.decisions, id);
+    if (decision === void 0) {
+      decision = { id, vectors: /* @__PURE__ */ new Map() };
+      builtinMapSet.call(state.decisions, id, decision);
+    }
+    const vector = decodeProbeV2Vector(width, encoded, outcome);
+    if (vector) {
+      const key = width <= 30 ? vectorOffsets[width] + vectorIndex : void 0;
+      if (hints)
+        hints[vectorIndex] = { vector, key, reset: state.reset, entry: void 0 };
+      recordDecision(decision, vector, key);
+    }
+    return value;
   } finally {
     if (fallbackEpoch)
       file.clock.e = previousEpoch;
@@ -2919,13 +3171,7 @@ function noteValue(epochs, type, id, outcome) {
   epochs.set(outcome, epoch);
   if (!known)
     workerEvidenceChanged();
-  const phaseId = currentPhaseId();
-  appendServer(__spreadValues({
-    type,
-    id,
-    outcome,
-    timestampMs: Date.now()
-  }, phaseId ? { phaseId } : {}));
+  appendServer(type, id, outcome, Date.now());
 }
 function probePrimitive(value) {
   return value === null || typeof value !== "object" && typeof value !== "function" && typeof value !== "symbol";
@@ -3830,24 +4076,45 @@ function mcdcCondition(frame, index, value) {
   frame.values[index] = Boolean(value);
   return value;
 }
+// A leading ternary 1 preserves unevaluated trailing conditions. The
+// outcome is the low bit. Through width 30 the whole key is exact in a
+// Number. Wider vectors, browser storage and server logs keep text keys.
+var vectorOffsets = Array.from({ length: 31 }, (_, width) => 2 * 3 ** width);
+function snapshotVectorKey(vector) {
+  const values = vector.values;
+  if (values.length > 30)
+    return vectorKey(vector);
+  let encoded = 1;
+  for (let index = values.length - 1; index >= 0; index -= 1) {
+    const value = values[index];
+    encoded = encoded * 3 + (value === null ? 0 : value ? 2 : 1);
+  }
+  return encoded * 2 + (vector.outcome ? 1 : 0);
+}
 function mcdcEnd(frame, value) {
   const decision = builtinMapGet.call(state.decisions, frame.id);
-  if (!decision)
-    return value;
-  const vector = { values: frame.values, outcome: Boolean(value) };
-  const key = vectorKey(vector);
-  builtinMapSet.call(decision.vectors, key, vector);
-  const timestampMs = Date.now();
-  const phaseId = currentPhaseId();
-  if (isBrowser) {
-    if (recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "browser"))
-      persistBrowser();
-  } else if (state.runtimeSnapshots) {
-    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server");
-  } else {
-    appendServerDecision(phaseId ? { type: "decision", id: decision.id, vector, timestampMs, phaseId } : { type: "decision", id: decision.id, vector, timestampMs });
-  }
+  if (decision)
+    recordDecision(decision, { values: frame.values, outcome: Boolean(value) });
   return value;
+}
+function recordDecision(decision, vector, encoded) {
+  const snapshot = !isBrowser && state.runtimeSnapshots;
+  const key = isBrowser ? vectorKey(vector) : encoded === void 0 ? snapshotVectorKey(vector) : encoded;
+  const known = snapshot && builtinMapGet.call(decision.vectors, key);
+  if (known)
+    vector = known;
+  else
+    builtinMapSet.call(decision.vectors, key, vector);
+  const timestampMs = Date.now();
+  if (!isBrowser && !snapshot)
+    return appendServer("decision", decision.id, vector, timestampMs, key);
+  const phaseId = currentPhaseId(isBrowser ? void 0 : carriedRequestContext());
+  if (isBrowser) {
+    if (recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "browser", key))
+      persistBrowser();
+  } else {
+    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server", vector);
+  }
 }
 const directRuntimeApi = {
   activateCoverageScope,

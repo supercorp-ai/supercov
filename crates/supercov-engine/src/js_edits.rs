@@ -45,7 +45,7 @@
 //! - `statement(at, text)`: a statement of Supercov's before the author's
 //!   text at `at`. In a `Wrap` stage it is in the wrap's block.
 //! - `probe(at, text, place, after)`: a statement point's probe, which the
-//!   merge of adjacent probes may drop with the `;` at `after`.
+//!   merge of adjacent probes may drop, and the boundary at `after`.
 //! - `open(at, text)` and `close(start, end, text)`: text around the
 //!   author's text from `start` to `end`. The close gives its open the
 //!   extent; an open with no close goes first at its offset. The stage
@@ -223,7 +223,7 @@ struct Edit {
     sequence: u32,
     piece: Piece,
     /// The statement point a probe is for: the merge of adjacent probes may
-    /// drop it, and with it the `;` it needed before it.
+    /// drop it.
     place: Option<usize>,
     /// Where the author's text a replacement stands for ends.
     end: u32,
@@ -318,8 +318,10 @@ impl Edits {
     /// before it.
     pub(crate) fn probe(&mut self, at: u32, text: String, place: usize, after: Option<u32>) {
         if let Some(end) = after {
-            self.push(end, Group::Terminate, Piece::Inserted(";".into()))
-                .place = Some(place);
+            // The boundary still matters when adjacent probes merge.
+            // A wrapper can turn the next statement into a call on the
+            // previous value: `let s = ''\nx ||= []` becomes `let s = ''\n((…))`.
+            self.terminate(end);
         }
         self.push(at, Group::Statement, Piece::Statement(text))
             .place = Some(place);
@@ -834,6 +836,22 @@ fn authored_bounds(statement: &Statement<'_>) -> Option<(u32, u32)> {
 
 /// Whether the author's statement leaves out the `;` its grammar ends in.
 pub(crate) fn unterminated(statement: &Statement<'_>, source: &str) -> bool {
+    // A statement that ends with a body of one statement ends as that body
+    // does: `} else f(x)` and `if (c) return x` leave the `;` out, and a `(`
+    // after them would call what they end with.
+    let body = match statement {
+        Statement::IfStatement(node) => Some(node.alternate.as_ref().unwrap_or(&node.consequent)),
+        Statement::ForStatement(node) => Some(&node.body),
+        Statement::ForInStatement(node) => Some(&node.body),
+        Statement::ForOfStatement(node) => Some(&node.body),
+        Statement::WhileStatement(node) => Some(&node.body),
+        Statement::LabeledStatement(node) => Some(&node.body),
+        Statement::WithStatement(node) => Some(&node.body),
+        _ => None,
+    };
+    if let Some(body) = body {
+        return unterminated(body, source);
+    }
     let kind = match statement {
         Statement::ExpressionStatement(node) => AstKind::ExpressionStatement(node),
         Statement::VariableDeclaration(node) => AstKind::VariableDeclaration(node),
