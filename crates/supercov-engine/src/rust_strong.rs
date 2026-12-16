@@ -157,7 +157,8 @@ struct PlannedTest {
     id: String,
     name: String,
     runner: String,
-    /// A doctest's package (in the plan, its file).
+    file: Option<String>,
+    /// A doctest's package.
     project: Option<String>,
     runnable: bool,
 }
@@ -390,7 +391,7 @@ fn pass(
     // A doctest runs by its package, the one whose manifest is nearest its
     // file.
     for test in &mut tests {
-        test.project = match (&test.runner[..], &test.project) {
+        test.project = match (&test.runner[..], &test.file) {
             ("rustdoc", Some(file)) => package_of(&root, file),
             _ => None,
         };
@@ -582,6 +583,7 @@ fn pass(
         launcher: &built.launcher,
         target_libdir: &built.target_libdir,
         by_source: by_id,
+        lines: &built.lines,
         doctest: DoctestCommand::new(&invocation, &built.project, &places.switched_target),
         nextest: match invocation.kind {
             RustCargoCommandKind::NextestRun => Some(Nextest::prepare(
@@ -762,6 +764,7 @@ fn pass(
                         .iter()
                         .map(|artifact| (artifact.source.clone(), artifact))
                         .collect(),
+                    lines: &alone_build.lines,
                     doctest: DoctestCommand::new(
                         &invocation,
                         &alone_build.project,
@@ -976,7 +979,8 @@ fn planned_tests(plan: &Value) -> Vec<PlannedTest> {
                 .unwrap_or_default()
                 .to_owned(),
             runner: test["runner"].as_str().unwrap_or_default().to_owned(),
-            project: test["file"].as_str().map(str::to_owned),
+            file: test["file"].as_str().map(str::to_owned),
+            project: None,
             runnable: test["runnable"].as_bool().unwrap_or(true),
         })
         .collect()
@@ -1124,8 +1128,51 @@ fn keep_unchanged_times(copy: &Path, before: &HashMap<PathBuf, (u64, std::time::
     }
 }
 
+/// Changes to line numbers after each source line, by workspace file.
+/// A switch keeps its original expression and inserts one copy per mutant.
+/// Only those copies can add newlines. A separate build replaces the
+/// original instead, so a multiline function body may also lose lines.
+type LineChanges = BTreeMap<String, Vec<(usize, isize)>>;
+
+fn switched_lines(file: &crate::rust_schemata::SwitchedFile) -> Vec<(usize, isize)> {
+    let mut changes = Vec::new();
+    let mut at = 0;
+    let mut line = 1;
+    for (_, range) in &file.replacements {
+        line += file.code[at..range.start].matches('\n').count();
+        let added = file.code[range.clone()].matches('\n').count();
+        if added != 0 {
+            changes.push((line, added as isize));
+        }
+        at = range.end;
+    }
+    changes
+}
+
+impl PlannedTest {
+    /// rustdoc sees the generated line. Public test ids keep the source line.
+    fn example_name(&self, changes: &LineChanges) -> String {
+        let shifted = || {
+            let offsets = changes.get(self.file.as_ref()?)?;
+            let (item, suffix) = self.name.rsplit_once(" (line ")?;
+            let line = suffix.strip_suffix(')')?.parse::<usize>().ok()?;
+            let delta = offsets
+                .iter()
+                .filter(|(at, _)| *at < line)
+                .map(|(_, delta)| delta)
+                .sum();
+            Some(format!(
+                "{item} (line {})",
+                line.saturating_add_signed(delta)
+            ))
+        };
+        shifted().unwrap_or_else(|| self.name.clone())
+    }
+}
+
 /// A build of the project and how to run its tests.
 struct Built {
+    lines: LineChanges,
     project: crate::rust_project::PreparedRustProject,
     artifacts: Vec<Artifact>,
     launcher: crate::rust_test_runner::ArtifactLauncher,
@@ -1467,6 +1514,11 @@ fn build_switched(
                     crate::rust_test_runner::rustc_target_libdir(&prepared.project, invocation)
                         .map_err(|error| error.to_string())?;
                 return Ok(Built {
+                    lines: prepared
+                        .switched
+                        .iter()
+                        .map(|(path, file)| (path.clone(), switched_lines(file)))
+                        .collect(),
                     project: prepared.project,
                     artifacts,
                     launcher,
@@ -1916,7 +1968,11 @@ fn build_alone(
             .with_environment(runner_environment);
             let target_libdir = crate::rust_test_runner::rustc_target_libdir(&project, invocation)
                 .map_err(|error| error.to_string())?;
+            let line = 1 + source[..range.start].matches('\n').count();
+            let delta = job.mutant.replacement.matches('\n').count() as isize
+                - source[range].matches('\n').count() as isize;
             Ok(Ok(Built {
+                lines: BTreeMap::from([(job.file.clone(), vec![(line, delta)])]),
                 project,
                 artifacts,
                 launcher,
@@ -1934,6 +1990,7 @@ struct TestRunner<'b> {
     launcher: &'b crate::rust_test_runner::ArtifactLauncher,
     target_libdir: &'b Path,
     by_source: BTreeMap<String, &'b Artifact>,
+    lines: &'b LineChanges,
     doctest: DoctestCommand,
     /// For a `cargo nextest run` command, how nextest runs a test of this
     /// build, with its configuration.
@@ -2284,12 +2341,14 @@ impl TestRunner<'_> {
                 .run(first, mutant, hit_limit, limit)
                 .map(|ran| (ran, None));
         }
-        let names = members
+        let examples = members
             .iter()
-            .map(|test| tests[*test].name.as_str())
-            .collect::<Vec<_>>();
-        let package = first.project.clone().unwrap_or_default();
-        Some(self.run_doctests(&package, &names, mutant, limit))
+            .map(|test| (tests[*test].example_name(self.lines), &tests[*test].id))
+            .collect::<BTreeMap<_, _>>();
+        let names = examples.keys().map(String::as_str).collect::<Vec<_>>();
+        let package = first.project.as_deref().unwrap_or_default();
+        let (ran, failed) = self.run_doctests(package, &names, mutant, limit);
+        Some((ran, failed.map(|name| examples[&name].clone())))
     }
 
     /// Runs doctests of one package together, with `mutant` active.
@@ -3260,9 +3319,9 @@ mod tests {
         );
         let mut plan: Value =
             serde_json::from_slice(&std::fs::read(&request.plan).unwrap()).unwrap();
-        let name = "src/lib.rs - a (line 1)";
+        let name = "src/examples.rs - a (line 1)";
         plan["tests"] =
-            json!([{"id": name, "file": "src/lib.rs", "name": name, "runner": "rustdoc"}]);
+            json!([{"id": name, "file": "src/examples.rs", "name": name, "runner": "rustdoc"}]);
         plan["mutants"].as_array_mut().unwrap().truncate(1);
         plan["mutants"][0]["candidates"] = json!([{"test": 0}]);
         std::fs::write(&request.plan, serde_json::to_vec(&plan).unwrap()).unwrap();
@@ -3270,17 +3329,17 @@ mod tests {
             ("exit 1", "exit 1"),
             ("echo 'other: test'", "exit 1"),
             (
-                "echo 'src/lib.rs - a (line 1): test'",
+                "echo 'src/examples.rs - a (line 1): test'",
                 "echo 'test other ... FAILED'; exit 1",
             ),
             (
-                "echo 'src/lib.rs - a (line 1): test'",
-                "echo 'test src/lib.rs - a (line 1) ... ignored'",
+                "echo 'src/examples.rs - a (line 1): test'",
+                "echo 'test src/examples.rs - a (line 1) ... ignored'",
             ),
-            ("echo 'src/lib.rs - a (line 1): test'", "exit 0"),
+            ("echo 'src/examples.rs - a (line 1): test'", "exit 0"),
             (
-                "echo 'src/lib.rs - a (line 1): test'",
-                "echo 'test src/lib.rs - a (line 1) ... ok'; exit 1",
+                "echo 'src/examples.rs - a (line 1): test'",
+                "echo 'test src/examples.rs - a (line 1) ... ok'; exit 1",
             ),
         ]
         .into_iter()

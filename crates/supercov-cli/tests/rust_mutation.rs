@@ -944,3 +944,54 @@ pub fn double_other() {}
         "{divided}"
     );
 }
+
+/// A multiline switch above an example adds lines. Replacing an opaque
+/// return in its own build removes a line. Both must keep the original id.
+#[test]
+fn rustdoc_handles_a_multiline_switch_above_an_example() {
+    let project = Project::empty("rust-doc-multiline");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"example\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub fn before(n: u32) -> u32 {
+    n
+        + 2
+}
+#[test]
+fn earlier() { assert_eq!(before(3), 5); }
+pub fn sequence() -> impl Iterator<Item = u32> {
+    let n = 7;
+    std::iter::once(n)
+}
+/// ```
+/// assert_eq!(example::sequence().next(), Some(7));
+/// assert_eq!(example::double(2), 4);
+/// ```
+pub fn double(n: u32) -> u32 {
+    n
+        * 2
+}
+"#,
+    );
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(reply["summary"]["error"], 0, "{reply}");
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let empty = strong_of(&listed, "src/lib.rs:8:5-9:23:FnValue:::std::iter::empty()");
+    assert_eq!(
+        empty["killedBy"], "src/lib.rs - double (line 11)",
+        "{empty}"
+    );
+    let divided = strong_of(&listed, "src/lib.rs:17:9-17:10:BinaryOperator:/");
+    assert_eq!(
+        divided["killedBy"], "src/lib.rs - double (line 11)",
+        "{divided}"
+    );
+}
