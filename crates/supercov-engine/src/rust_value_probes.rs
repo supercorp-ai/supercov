@@ -29,7 +29,7 @@
 
 use ra_ap_syntax::{
     AstNode, SyntaxKind, SyntaxNode, TextRange,
-    ast::{self, ArithOp, BinaryOp, CmpOp, HasGenericArgs, HasName, UnaryOp},
+    ast::{self, ArithOp, BinaryOp, CmpOp, HasAttrs, HasGenericArgs, HasName, UnaryOp},
 };
 
 use crate::rust_mutants::{arithmetic_code, binary_replacements, value_site};
@@ -90,8 +90,14 @@ pub(crate) fn place(
         if let Some(binary) = ast::BinExpr::cast(node.clone()) {
             // A file that parses has every operator's operands and token.
             let (_, operator) = binary.op_details().expect("an operator");
+            let lhs = binary.lhs().expect("a left operand");
+            // The shift count cannot tell the probe how wide the shifted
+            // value is. Leave this case to strong mutation.
+            if is_shift(&binary) && needs_context(&lhs) {
+                continue;
+            }
             let (Some(left), Some(right)) = (
-                operand(runtime, &binary.lhs().expect("a left operand")),
+                operand(runtime, &lhs),
                 operand(runtime, &binary.rhs().expect("a right operand")),
             ) else {
                 continue;
@@ -223,26 +229,35 @@ fn operand(runtime: &str, expression: &ast::Expr) -> Option<String> {
                     .replacen("num(&(", "num(&(-", 1),
             )
         }
-        // Arithmetic of literals alone takes its type from where it stands
+        // Arithmetic without a known width takes its type from where it stands
         // (`n < 1 << 83`, `n` a `u128`): evaluated apart, it is an `i32`,
         // and may overflow where the original does not.
-        _ if pure(expression) && !literals_only(expression) => {
+        _ if pure(expression) && !needs_context(expression) => {
             Some(format!("{runtime}::num(&({}))", expression.syntax().text()))
         }
         _ => None,
     }
 }
 
-/// Whether `expression` is literals and the operators and parentheses
-/// around them, with no operand that gives it a type of its own.
-fn literals_only(expression: &ast::Expr) -> bool {
+fn is_shift(binary: &ast::BinExpr) -> bool {
+    matches!(
+        binary.op_kind(),
+        Some(BinaryOp::ArithOp(ArithOp::Shl | ArithOp::Shr))
+    )
+}
+
+/// Whether an operand may take its type from its surrounding expression.
+/// A shift takes its result type solely from the left operand.
+fn needs_context(expression: &ast::Expr) -> bool {
     match expression {
-        ast::Expr::Literal(_) => true,
-        ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|inner| literals_only(&inner)),
-        ast::Expr::PrefixExpr(prefix) => prefix.expr().is_some_and(|inner| literals_only(&inner)),
+        ast::Expr::Literal(lit) => {
+            !matches!(lit.kind(), ast::LiteralKind::IntNumber(n) if n.suffix().is_some())
+        }
+        ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|inner| needs_context(&inner)),
+        ast::Expr::PrefixExpr(prefix) => prefix.expr().is_some_and(|inner| needs_context(&inner)),
         ast::Expr::BinExpr(binary) => {
-            binary.lhs().is_some_and(|inner| literals_only(&inner))
-                && binary.rhs().is_some_and(|inner| literals_only(&inner))
+            binary.lhs().is_some_and(|inner| needs_context(&inner))
+                && (is_shift(binary) || binary.rhs().is_some_and(|inner| needs_context(&inner)))
         }
         _ => false,
     }
@@ -340,11 +355,11 @@ fn returns(
         .filter(|child| child.kind() == SyntaxKind::ATTR)
         .last()
         .map_or_else(
-            || usize::from(list.syntax().text_range().start()) + 1,
-            |attribute| usize::from(attribute.text_range().end()),
+            || list.syntax().text_range().start() + ra_ap_syntax::TextSize::new(1),
+            |attribute| attribute.text_range().end(),
         );
     edits.push(ValueEdit::At {
-        offset: entry,
+        offset: entry.into(),
         text: format!(
             " let __supercov_unwound = {runtime}::Unwound({});",
             outcomes[5]
@@ -357,7 +372,20 @@ fn returns(
         outer: true,
     };
     if let Some(tail) = list.tail_expr() {
-        edits.push(wrap(&tail));
+        // An outer cfg can remove the last expression and make an earlier
+        // block the value of the function. Observe the block Rust compiles.
+        // Wrapping the last expression alone lets cfg remove the probe's
+        // argument and leaves the call behind.
+        if tail.attrs().next().is_some() {
+            edits.push(ValueEdit::Wrap {
+                range: TextRange::new(entry, tail.syntax().text_range().end()),
+                prefix: format!("{runtime}::returned::<{ty}>({{ "),
+                suffix: format!(" }}, {table})"),
+                outer: true,
+            });
+        } else {
+            edits.push(wrap(&tail));
+        }
     }
     let owner = function.syntax().clone();
     for value in body
