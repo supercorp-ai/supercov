@@ -7629,13 +7629,21 @@ mod tests {
     /// another view, another file) still decodes the next.
     #[test]
     fn no_single_byte_of_a_signed_index_makes_a_reader_panic() {
+        use crate::query_index::QUERY_INDEX_PAGE_SIZE;
+        use sha2::{Digest, Sha256};
+
         for report in [report(), scoped_report(), phased_report(), empty_report()] {
             let sections = coverage_index_sections(&report).unwrap();
-            {
-                let (_root, container) = index_of(&report, &|_| {});
-                read_everything(&CoverageIndex::new(&container).unwrap()).unwrap();
-            }
-            // Each section is swept on a thread of its own.
+            let directory = root();
+            let path = directory.join("query-index.v1.bin");
+            write_query_index(&sections, &identity(), &path).unwrap();
+            let container = QueryIndex::open(&path, &identity()).unwrap();
+            read_everything(&CoverageIndex::new(&container).unwrap()).unwrap();
+            let pristine = fs::read(&path).unwrap();
+
+            // Build the projections only once. Each section worker changes
+            // one byte and signs its page without spawning more workers for
+            // every unchanged projection and page.
             let refused = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|scope| {
                 for section in &sections {
@@ -7643,20 +7651,31 @@ mod tests {
                     if size == 0 || section.count == 0 || section.kind == SECTION_STRING_BYTES {
                         continue;
                     }
-                    let (report, refused) = (&report, &refused);
+                    let descriptor = container.descriptor(section.kind).unwrap();
+                    let (pristine, refused) = (&pristine, &refused);
                     scope.spawn(move || {
+                        let directory = root();
+                        let path = directory.join("query-index.v1.bin");
                         let records = (section.count as usize).min(3);
                         for (offset, value) in (0..size * records)
                             .flat_map(|offset| [(offset, 0xffu8), (offset, 0x01)])
                         {
-                            let (kind, original) = (section.kind, section.bytes[offset]);
-                            let (_root, container) =
-                                index_of(report, &move |s: &mut Vec<QueryIndexSection>| {
-                                    let section =
-                                        s.iter_mut().find(|section| section.kind == kind).unwrap();
-                                    section.bytes[offset] =
-                                        if original == value { 0 } else { value };
-                                });
+                            let mut bytes = pristine.clone();
+                            let start = descriptor.offset as usize;
+                            let page = offset / QUERY_INDEX_PAGE_SIZE;
+                            let first = start + page * QUERY_INDEX_PAGE_SIZE;
+                            let end =
+                                (first + QUERY_INDEX_PAGE_SIZE).min(start + section.bytes.len());
+                            let digest = descriptor.digests_offset as usize + page * 32;
+                            bytes[start + offset] = if section.bytes[offset] == value {
+                                0
+                            } else {
+                                value
+                            };
+                            let signature = Sha256::digest(&bytes[first..end]);
+                            bytes[digest..digest + 32].copy_from_slice(&signature);
+                            fs::write(&path, &bytes).unwrap();
+                            let container = QueryIndex::open(&path, &identity()).unwrap();
                             // The queries above the readers are swept over the first
                             // record's bytes only: every one of them over every byte
                             // took minutes, and they read what the readers read.
@@ -7666,6 +7685,7 @@ mod tests {
                                 Ok(index) => read_each(&index),
                                 Err(_) => 1,
                             };
+                            container.verify_all().unwrap();
                             refused.fetch_add(counted, std::sync::atomic::Ordering::Relaxed);
                         }
                     });
