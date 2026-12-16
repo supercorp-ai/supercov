@@ -957,3 +957,53 @@ fn selected_value() {
         }
     }
 }
+
+/// The shift count has no say in the width of the shifted value. A
+/// separate evaluation of either operand as i32 panics for a shift of 40.
+#[test]
+fn rust_value_probes_keep_the_width_of_a_shift() {
+    let project = Project::empty("rust-shift-width");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"masks\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub fn mask(n: u8) -> u64 {
+    (1 << n) - 1
+}
+pub fn low(n: u8) -> u64 {
+    (1 >> n) + 1
+}
+pub fn wide(n: u64) -> u64 {
+    (1u64 << n) + (2 + n)
+}
+#[test]
+fn shifts() {
+    assert_eq!(mask(40), (1u64 << 40) - 1);
+    assert_eq!(low(40), 1);
+    assert_eq!(wide(40), (1u64 << 40) + 42);
+}
+"#,
+    );
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--lib"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let tested = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(tested["summary"]["error"], 0, "{tested}");
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    for id in [
+        "src/lib.rs:2:8-2:10:BinaryOperator:>>",
+        "src/lib.rs:5:8-5:10:BinaryOperator:<<",
+    ] {
+        let shift = strong_of(&listed, id);
+        assert_eq!(shift["status"], "killed", "{shift}");
+    }
+}

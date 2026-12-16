@@ -90,8 +90,14 @@ pub(crate) fn place(
         if let Some(binary) = ast::BinExpr::cast(node.clone()) {
             // A file that parses has every operator's operands and token.
             let (_, operator) = binary.op_details().expect("an operator");
+            let lhs = binary.lhs().expect("a left operand");
+            // The shift count cannot tell the probe how wide the shifted
+            // value is. Leave this case to strong mutation.
+            if is_shift(&binary) && needs_context(&lhs) {
+                continue;
+            }
             let (Some(left), Some(right)) = (
-                operand(runtime, &binary.lhs().expect("a left operand")),
+                operand(runtime, &lhs),
                 operand(runtime, &binary.rhs().expect("a right operand")),
             ) else {
                 continue;
@@ -223,26 +229,35 @@ fn operand(runtime: &str, expression: &ast::Expr) -> Option<String> {
                     .replacen("num(&(", "num(&(-", 1),
             )
         }
-        // Arithmetic of literals alone takes its type from where it stands
+        // Arithmetic without a known width takes its type from where it stands
         // (`n < 1 << 83`, `n` a `u128`): evaluated apart, it is an `i32`,
         // and may overflow where the original does not.
-        _ if pure(expression) && !literals_only(expression) => {
+        _ if pure(expression) && !needs_context(expression) => {
             Some(format!("{runtime}::num(&({}))", expression.syntax().text()))
         }
         _ => None,
     }
 }
 
-/// Whether `expression` is literals and the operators and parentheses
-/// around them, with no operand that gives it a type of its own.
-fn literals_only(expression: &ast::Expr) -> bool {
+fn is_shift(binary: &ast::BinExpr) -> bool {
+    matches!(
+        binary.op_kind(),
+        Some(BinaryOp::ArithOp(ArithOp::Shl | ArithOp::Shr))
+    )
+}
+
+/// Whether an operand may take its type from its surrounding expression.
+/// A shift takes its result type solely from the left operand.
+fn needs_context(expression: &ast::Expr) -> bool {
     match expression {
-        ast::Expr::Literal(_) => true,
-        ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|inner| literals_only(&inner)),
-        ast::Expr::PrefixExpr(prefix) => prefix.expr().is_some_and(|inner| literals_only(&inner)),
+        ast::Expr::Literal(lit) => {
+            !matches!(lit.kind(), ast::LiteralKind::IntNumber(n) if n.suffix().is_some())
+        }
+        ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|inner| needs_context(&inner)),
+        ast::Expr::PrefixExpr(prefix) => prefix.expr().is_some_and(|inner| needs_context(&inner)),
         ast::Expr::BinExpr(binary) => {
-            binary.lhs().is_some_and(|inner| literals_only(&inner))
-                && binary.rhs().is_some_and(|inner| literals_only(&inner))
+            binary.lhs().is_some_and(|inner| needs_context(&inner))
+                && (is_shift(binary) || binary.rhs().is_some_and(|inner| needs_context(&inner)))
         }
         _ => false,
     }
