@@ -3646,17 +3646,27 @@ fn run_language(
     // The driver's time limit for an attempt goes with the plan it runs.
     let mut written = serde_json::to_value(&pass_plan).expect("plain data serializes");
     written["timeoutFactor"] = json!(factor);
-    if language == supercov_engine::mutant_list::JAVASCRIPT {
-        for (index, mutant) in pass_plan.mutants.iter().enumerate() {
-            if let Some(test) = schedule
-                .killers
-                .get(&mutant.id)
-                .and_then(|name| killer(&plan.tests, name))
-            {
-                written["mutants"][index]["previousKiller"] = json!(plan.tests[test].id);
+    // A pass has at least one mutant for this driver. Resolve hints
+    // against this plan, after tiers and prior progress narrowed it.
+    pass_plan
+        .mutants
+        .iter()
+        .enumerate()
+        .for_each(|(index, mutant)| match language {
+            supercov_engine::mutant_list::JAVASCRIPT => {
+                if let Some(test) = schedule
+                    .killers
+                    .get(&mutant.id)
+                    .and_then(|name| killer(&plan.tests, name))
+                {
+                    written["mutants"][index]["previousKiller"] = json!(plan.tests[test].id);
+                }
             }
-        }
-    }
+            supercov_engine::mutant_list::RUST if schedule.timed_out.contains(&mutant.id) => {
+                written["mutants"][index]["previousTimeout"] = json!(true);
+            }
+            _ => {}
+        });
     if !file_wall_ms.is_empty() {
         written["fileWallMs"] = json!(file_wall_ms);
     }
@@ -3666,11 +3676,6 @@ fn run_language(
     // (Another language's decided mutant is in no Rust file's list, and is
     // left as it is.)
     if language == supercov_engine::mutant_list::RUST {
-        for (index, mutant) in pass_plan.mutants.iter().enumerate() {
-            if schedule.timed_out.contains(&mutant.id) {
-                written["mutants"][index]["previousTimeout"] = json!(true);
-            }
-        }
         written["decided"] = serde_json::to_value(
             plan.mutants
                 .iter()
@@ -3983,15 +3988,17 @@ fn carry_over(
                 }
                 Err(why) => {
                     if !refused.contains_key(&id)
-                        && let Some(then) = matched.get(&id)
-                        && let Some(verdict) = document.mutants.get(then)
+                        && let Some(verdict) =
+                            matched.get(&id).and_then(|then| document.mutants.get(then))
                     {
-                        if verdict.status == "timeout" && verdict.tests == 1 {
-                            carried.schedule.timed_out.insert(id.clone());
-                        } else if verdict.status == "killed"
-                            && let Some(name) = &verdict.killed_by
-                        {
-                            carried.schedule.killers.insert(id.clone(), name.clone());
+                        match (verdict.status.as_str(), verdict.tests, &verdict.killed_by) {
+                            ("timeout", 1, _) => {
+                                carried.schedule.timed_out.insert(id.clone());
+                            }
+                            ("killed", _, Some(name)) => {
+                                carried.schedule.killers.insert(id.clone(), name.clone());
+                            }
+                            _ => {}
                         }
                     }
                     refused.entry(id).or_insert(why);

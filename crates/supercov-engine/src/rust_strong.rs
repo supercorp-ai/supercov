@@ -686,19 +686,19 @@ fn pass(
     for (at, first) in slow {
         let job = &jobs[at];
         let named = format!("{}#{}", job.file, job.ordinal);
-        let mut next = Some(first);
-        while let Some(again) = next {
-            next = count(judge_alone(
-                job,
-                &again,
-                &tests,
-                &runner,
-                &runner,
-                &usable,
-                &baselines,
-                Some(&named),
-                &results,
-            ));
+        let mut again = first;
+        while let Some(later) = count(judge_alone(
+            job,
+            &again,
+            &tests,
+            &runner,
+            &runner,
+            &usable,
+            &baselines,
+            Some(&named),
+            &results,
+        )) {
+            again = later;
         }
     }
 
@@ -3639,13 +3639,19 @@ mod tests {
         plan["tests"].as_array_mut().unwrap().push(json!({
             "id": "src/lib.rs - a (line 1)", "file": "src/lib.rs", "name": "src/lib.rs - a (line 1)", "runner": "rustdoc"
         }));
+        // A prior timeout cannot force a skipped candidate to run, a
+        // doctest out of its group, or a mutant without tests to run.
+        plan["tests"].as_array_mut().unwrap().push(json!({
+            "id": "tests/t.rs::skipped", "runner": "rust-libtest", "runnable": false
+        }));
         // Body to 0: `err`; to 1: `out`; `+` to `-`: the doctest; `*`: none.
         for (mutant, candidates) in plan["mutants"].as_array_mut().unwrap().iter_mut().zip([
             vec![0],
-            vec![1],
+            vec![3, 1],
             vec![2],
             vec![],
         ]) {
+            mutant["previousTimeout"] = json!(true);
             mutant["candidates"] = json!(
                 candidates
                     .iter()
@@ -3666,6 +3672,10 @@ mod tests {
             status("src/lib.rs:5:5-5:10:FnValue:1"),
             "timeout",
             "{found:?}"
+        );
+        assert_eq!(
+            found["src/lib.rs:5:5-5:10:FnValue:1"]["killedBy"],
+            "tests/t.rs::out"
         );
         let doctest = &found["src/lib.rs:5:7-5:8:BinaryOperator:-"];
         assert_eq!(doctest["status"], "timeout", "{found:?}");
