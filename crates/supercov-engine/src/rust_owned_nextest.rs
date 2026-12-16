@@ -306,11 +306,20 @@ pub(crate) fn run_nextest(
     };
     #[cfg(unix)]
     let runner_configuration = match &local {
-        Some(runner) => runner_configuration_arguments(
-            &root.join("runner"),
-            runner.directory.path(),
-            &runner_plan,
-        )?,
+        Some(runner) => {
+            // The listing already checked the target names and UTF-8 paths.
+            // A native runner needs only the address of this run's socket.
+            let argv =
+                serde_json::json!([root.join("runner"), runner.directory.path().join("control")]);
+            runner_plan
+                .targets
+                .iter()
+                .flat_map(|target| {
+                    let triple = serde_json::Value::from(target.target.as_str());
+                    ["--config".into(), format!("target.{triple}.runner={argv}")]
+                })
+                .collect()
+        }
         None => runner_configuration,
     };
     let mut run_arguments = invocation.arguments[..command + 2].to_vec();
@@ -524,17 +533,26 @@ struct LocalRunner {
 
 #[cfg(unix)]
 impl LocalRunner {
+    fn socket_io<T>(
+        site: &str,
+        call: impl FnOnce() -> std::io::Result<T>,
+    ) -> Result<T, RustTestRunnerError> {
+        crate::fault::io(site, std::io::ErrorKind::Other, call).map_err(io_error)
+    }
+
     fn install(root: &Path) -> Result<Self, RustTestRunnerError> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // Unix socket paths have a small system limit. The checkout and
         // evidence paths can easily be longer than the limit.
-        let directory = tempfile::Builder::new()
-            .prefix("supercov-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .map_err(io_error)?;
-        let listener = std::os::unix::net::UnixListener::bind(directory.path().join("control"))
-            .map_err(io_error)?;
+        let directory = Self::socket_io("nextest-socket-directory", || {
+            tempfile::Builder::new()
+                .prefix("supercov-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")
+        })?;
+        let listener = Self::socket_io("nextest-socket-bind", || {
+            std::os::unix::net::UnixListener::bind(directory.path().join("control"))
+        })?;
         let mut options = std::fs::OpenOptions::new();
         options.create_new(true).write(true).mode(0o700);
         // The socket needs a short path, but /tmp need not be executable.
@@ -558,14 +576,16 @@ impl LocalRunner {
         use std::os::unix::ffi::OsStrExt;
         let incomplete = || RustTestRunnerError::Context("incomplete nextest identity".into());
         let body = input.strip_suffix(&[0, 0]).ok_or_else(incomplete)?;
-        let mut fields = body
-            .split(|b| *b == 0)
-            .map(|part| std::ffi::OsStr::from_bytes(part).to_owned());
-        let mut values = Vec::new();
-        while let Some(key) = fields.next() {
-            values.push((key, fields.next().ok_or_else(incomplete)?));
+        let fields = body.split(|b| *b == 0).collect::<Vec<_>>();
+        let (pairs, rest) = fields.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(incomplete());
         }
-        Ok(values)
+        let owned = |field: &[u8]| std::ffi::OsStr::from_bytes(field).to_owned();
+        Ok(pairs
+            .iter()
+            .map(|[key, value]| (owned(key), owned(value)))
+            .collect())
     }
 
     fn serve(
@@ -583,19 +603,22 @@ impl LocalRunner {
             PollFd::new(&listener, PollFlags::IN),
         ];
         loop {
-            rustix::io::retry_on_intr(|| poll(&mut fds, None)).map_err(io_error)?;
+            Self::socket_io("nextest-socket-poll", || {
+                rustix::io::retry_on_intr(|| poll(&mut fds, None)).map_err(Into::into)
+            })?;
             if !fds[0].revents().is_empty() {
                 break;
             }
-            let (mut client, _) = listener.accept().map_err(io_error)?;
-            client
-                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .map_err(io_error)?;
+            let (mut client, _) = Self::socket_io("nextest-socket-accept", || listener.accept())?;
+            Self::socket_io("nextest-socket-timeout", || {
+                client.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            })?;
             let mut input = Vec::new();
-            Read::by_ref(&mut client)
-                .take(4 * 1024 * 1024)
-                .read_to_end(&mut input)
-                .map_err(io_error)?;
+            Self::socket_io("nextest-socket-read", || {
+                Read::by_ref(&mut client)
+                    .take(4 * 1024 * 1024)
+                    .read_to_end(&mut input)
+            })?;
             let environment = Self::environment(&input)?;
             let identity =
                 crate::rust_runner_attempt::classify_rust_runner_environment_from(environment)
@@ -604,20 +627,19 @@ impl LocalRunner {
             if let Some(attempt) = PendingAttempt::claim(root, identity)? {
                 reply.extend_from_slice(attempt.evidence.as_os_str().as_bytes());
                 reply.push(0);
-                for (key, value) in
-                    crate::rust_runtime::evidence_environment(token, &attempt.evidence)
-                {
-                    reply.extend_from_slice(key.as_bytes());
-                    reply.push(0);
-                    reply.extend_from_slice(value.as_os_str().as_bytes());
-                    reply.push(0);
-                }
+                // Both environment variables point to this attempt's directory.
+                let [(general, _), (specific, _)] =
+                    crate::rust_runtime::evidence_environment(token, &attempt.evidence);
+                reply.extend_from_slice(general.as_bytes());
+                reply.push(0);
+                reply.extend_from_slice(specific.as_bytes());
+                reply.push(0);
                 records.push(attempt);
             } else {
                 // A listing receives no evidence environment.
                 reply.push(0);
             }
-            client.write_all(&reply).map_err(io_error)?;
+            Self::socket_io("nextest-socket-write", || client.write_all(&reply))?;
         }
         records
             .into_iter()
@@ -643,7 +665,8 @@ impl LocalRunner {
     ) -> Result<(std::process::ExitStatus, Vec<AttemptRecord>), RustTestRunnerError> {
         // Closing the peer wakes the coordinator even if the socket path
         // was removed or the child could not be started.
-        let (stop, peer) = std::os::unix::net::UnixStream::pair().map_err(io_error)?;
+        let (stop, peer) =
+            Self::socket_io("nextest-socket-pair", std::os::unix::net::UnixStream::pair)?;
         std::thread::scope(|scope| {
             let controller = scope.spawn(|| Self::serve(self.listener, root, token, &stop));
             let status = crate::child_signal_guard::status(command);

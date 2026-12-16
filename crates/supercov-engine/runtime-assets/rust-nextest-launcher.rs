@@ -18,9 +18,7 @@ fn run() -> io::Result<i32> {
         a.next()
             .ok_or_else(|| io::Error::other("missing nextest runner argument"))
     };
-    let _marker = next(&mut args)?;
-    let socket = PathBuf::from(next(&mut args)?).join("control");
-    let _target = next(&mut args)?;
+    let socket = next(&mut args)?;
     let mut command = Command::new(next(&mut args)?);
     command.args(args);
     let mut request = Vec::new();
@@ -52,26 +50,24 @@ fn run() -> io::Result<i32> {
     stream.shutdown(Shutdown::Write)?;
     let mut reply = String::new();
     stream.read_to_string(&mut reply)?;
-    let mut fields = reply.split_terminator('\0');
-    let destination = fields
-        .next()
-        .ok_or_else(|| io::Error::other("no nextest runner context"))?;
-    let evidence = PathBuf::from(destination);
-    while let Some(key) = fields.next() {
-        let value = fields
-            .next()
-            .ok_or_else(|| io::Error::other("incomplete nextest runner context"))?;
-        command.env(key, value);
-    }
-    if !destination.is_empty() && env::var_os("RUST_MIN_STACK").is_none() {
-        command.env("RUST_MIN_STACK", "16777216");
-    }
+    let fields = reply.split('\0').collect::<Vec<_>>();
+    let evidence = match fields.as_slice() {
+        ["", ""] => None, // A listing.
+        [directory, general, specific, ""] if !directory.is_empty() => {
+            command.env(general, directory).env(specific, directory);
+            if env::var_os("RUST_MIN_STACK").is_none() {
+                command.env("RUST_MIN_STACK", "16777216");
+            }
+            Some(PathBuf::from(directory))
+        }
+        _ => return Err(io::Error::other("incomplete nextest runner context")),
+    };
     let start = std::time::Instant::now();
     let status = command.status()?;
     let code = status
         .code()
         .unwrap_or_else(|| status.signal().map_or(1, |s| 128 + s));
-    if !destination.is_empty() {
+    if let Some(evidence) = evidence {
         let elapsed = start.elapsed().as_millis() as u64;
         let mut result = [0; 12];
         result[..4].copy_from_slice(&code.to_le_bytes());
