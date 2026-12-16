@@ -297,6 +297,21 @@ for (const { path, text } of entries) {
   if (/\.jsonl$/.test(path)) (answers.evidence[name] ??= []).push(...text.split('\n').filter(Boolean).map((line) => JSON.parse(line)));
   else (answers.evidence[name] ??= []).push(/\.json$/.test(path) ? JSON.parse(text) : text);
 }
+// A worker's journal has a new random name every run. Compare its
+// association by file and contents. Keep every original observation in
+// the run-wide comparison too, including journals with no known owner.
+const journals = new Map(entries.filter(({ path }) => path.startsWith('server/background/'))
+  .map(({ path, text }) => [path, text]));
+for (const timing of answers.evidence['node-test-process.jsonl'] ?? []) {
+  if (timing.background === undefined) continue;
+  const path = `server/background/${timing.background}`;
+  assert.ok(journals.has(path), `missing or multiply claimed journal for ${timing.file}`);
+  const records = journals.get(path).split('\n').filter(Boolean).map(line => JSON.parse(line));
+  journals.delete(path);
+  const digest = createHash('sha256').update(JSON.stringify(scrub(records))).digest('hex');
+  (answers.nodeTestJournals ??= []).push([timing.file, digest]);
+  delete timing.background;
+}
 // Compare each event with its complete scope, in the order received.
 for (const entries of Object.values(answers.evidence)) {
   for (const entry of entries) {
