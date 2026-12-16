@@ -9627,9 +9627,11 @@ fn typescript_tests_compiled_into_another_directory_run_and_are_measured() {
 fn a_command_that_builds_typescript_builds_the_switched_copy_once() {
     let project = Project::empty("tsc-build-strong");
     let builds = project.root.join("builds.log");
+    // The test script rebuilds, but node --test never invokes that script.
+    // Mistaking the flag for it would leave a build in every concurrent job.
     project.write(
         "package.json",
-        r#"{ "name": "tsc-build-strong", "exports": "./dist/names.js", "scripts": { "build": "node count.js && tsc -p ." } }"#,
+        r#"{ "name": "tsc-build-strong", "exports": "./dist/names.js", "scripts": { "build": "node count.js && tsc -p .", "test": "npm run build && node --test" } }"#,
     );
     let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules");
     std::os::unix::fs::symlink(

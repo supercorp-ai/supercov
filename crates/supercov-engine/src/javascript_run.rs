@@ -2327,10 +2327,9 @@ fn builds(
             if crate::project_discovery::names_a_build(word) {
                 return true;
             }
-            match scripts
-                .get(word.trim_start_matches('-'))
-                .and_then(serde_json::Value::as_str)
-            {
+            // Flags such as node --test do not invoke the package's test
+            // script. That script may rebuild the files these jobs read.
+            match scripts.get(word).and_then(serde_json::Value::as_str) {
                 Some(script) if seen.insert(word.to_owned()) => builds(script, scripts, seen),
                 _ => false,
             }
