@@ -1135,27 +1135,28 @@ fn keep_unchanged_times(copy: &Path, before: &HashMap<PathBuf, (u64, std::time::
 type LineChanges = BTreeMap<String, Vec<(usize, isize)>>;
 
 fn switched_lines(file: &crate::rust_schemata::SwitchedFile) -> Vec<(usize, isize)> {
-    let mut changes = Vec::new();
     let mut at = 0;
     let mut line = 1;
-    for (_, range) in &file.replacements {
-        line += file.code[at..range.start].matches('\n').count();
-        let added = file.code[range.clone()].matches('\n').count();
-        if added != 0 {
-            changes.push((line, added as isize));
-        }
-        at = range.end;
-    }
-    changes
+    file.replacements
+        .iter()
+        .filter_map(|(_, range)| {
+            line += file.code[at..range.start].matches('\n').count();
+            let added = file.code[range.clone()].matches('\n').count();
+            at = range.end;
+            (added != 0).then_some((line, added as isize))
+        })
+        .collect()
 }
 
 impl PlannedTest {
     /// rustdoc sees the generated line. Public test ids keep the source line.
     fn example_name(&self, changes: &LineChanges) -> String {
         let shifted = || {
-            let offsets = changes.get(self.file.as_ref()?)?;
+            let offsets = self.file.as_ref().and_then(|path| changes.get(path))?;
             let (item, suffix) = self.name.rsplit_once(" (line ")?;
-            let line = suffix.strip_suffix(')')?.parse::<usize>().ok()?;
+            let line = suffix
+                .strip_suffix(')')
+                .and_then(|n| n.parse::<usize>().ok())?;
             let delta = offsets
                 .iter()
                 .filter(|(at, _)| *at < line)
@@ -2258,11 +2259,12 @@ impl DoctestCommand {
             .collect::<Option<Vec<_>>>()?;
         let mut filters = BTreeSet::new();
         let mut skips = BTreeSet::new();
-        for name in &selected {
-            let (filter, excluded) = isolate(name, all, &selected)?;
-            filters.insert(filter);
-            skips.extend(excluded);
-        }
+        selected.iter().try_for_each(|name| {
+            isolate(name, all, &selected).map(|(filter, excluded)| {
+                filters.insert(filter);
+                skips.extend(excluded);
+            })
+        })?;
         let mut command = self.command(package);
         for skip in skips {
             command.arg(format!("--skip={skip}"));
@@ -3301,6 +3303,16 @@ mod tests {
         path.display().to_string()
     }
 
+    /// A recorded name with no numeric location needs no translation.
+    #[test]
+    fn rustdoc_keeps_names_without_a_source_line() {
+        let lines = BTreeMap::from([("lib.rs".to_owned(), vec![(1, 2)])]);
+        for name in ["example", "example (line unknown)"] {
+            let plan = json!({"tests": [{"file": "lib.rs", "name": name, "runner": "rustdoc"}]});
+            assert_eq!(planned_tests(&plan)[0].example_name(&lines), name);
+        }
+    }
+
     /// A broken listing, or a test harness that runs something other than
     /// the named example, can prove neither a kill nor a survivor.
     #[cfg(unix)]
@@ -3328,6 +3340,12 @@ mod tests {
         for (index, (list, run)) in [
             ("exit 1", "exit 1"),
             ("echo 'other: test'", "exit 1"),
+            // Every word in the first name occurs in the second, and
+            // every exclusion that skips the second also skips the first.
+            (
+                "echo 'src/examples.rs - a (line 1): test'; echo 'src/examples.rs - (line 1): test'",
+                "exit 1",
+            ),
             (
                 "echo 'src/examples.rs - a (line 1): test'",
                 "echo 'test other ... FAILED'; exit 1",
