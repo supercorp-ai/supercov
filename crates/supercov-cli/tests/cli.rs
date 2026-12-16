@@ -20650,14 +20650,36 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
         &["spawn#rust-test-runner.list-tests@2 => rust-test-runner.list-tests"],
     );
     if nextest_installed() {
+        #[cfg(unix)]
+        each_step_of_a_run_fails_in(
+            share,
+            "own-step-nextest-native",
+            small_crate,
+            &["--", "cargo", "nextest", "run"],
+            &[
+                "fs.open_with#rust-owned-nextest.open-launcher => rust-owned-nextest.open-launcher",
+                "fs.write_all#rust-owned-nextest.write-launcher => rust-owned-nextest.write-launcher",
+                "fs.read#rust-owned-nextest.read-exit => rust-owned-nextest.read-exit",
+                "spawn#child-signal-guard.status => child-signal-guard.status",
+            ],
+        );
         // Nextest's runner fails the attempt, and nextest exits 100.
         each_step_of_a_run_fails_in(
             share,
             "own-step-nextest",
-            small_crate,
+            |project| {
+                small_crate(project);
+                #[cfg(unix)]
+                project.write(
+                    ".cargo/config.toml",
+                    "[target.'cfg(unix)']\nrunner = \"env\"\n",
+                );
+            },
             &["--", "cargo", "nextest", "run"],
             &[
                 "fs.write#rust-owned-nextest.write-plan => rust-owned-nextest.write-plan",
+                "fs.write#rust-owned-nextest.write-graph => rust-owned-nextest.write-graph",
+                "fs.write#rust-owned-nextest.write-binaries => rust-owned-nextest.write-binaries",
                 // The attempts' directory, Supercov's own path, Cargo's
                 // runner configuration resolved, the attempts listed and
                 // read, an attempt's evidence listed.
@@ -23380,6 +23402,93 @@ fn a_nextest_run_from_a_supercov_whose_path_is_not_utf_8_says_so() {
         said.contains("the Supercov executable path is not UTF-8") && !said.contains("panicked"),
         "{said}"
     );
+}
+
+/// A build script that always runs exposes a second Cargo build even when
+/// rustc could reuse its files. The retry must run the same binary as the
+/// first attempt, with the chosen package, feature and test filter.
+#[test]
+fn nextest_runs_the_build_it_listed() {
+    if !nextest_installed() {
+        return;
+    }
+    let project = Project::empty("nextest-single-build");
+    let log = Project::empty("nextest-build-count");
+    let count = log.root.join("count");
+    project.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['chosen','other']\nresolver='2'\n",
+    );
+    project.write(
+        "other/Cargo.toml",
+        "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    project.write(
+        "other/src/lib.rs",
+        "compile_error!(\"unselected package\");\n",
+    );
+    project.write(
+        "chosen/Cargo.toml",
+        "[package]\nname='chosen'\nversion='0.1.0'\nedition='2021'\n[features]\nactive=[]\n",
+    );
+    project.write(
+        "chosen/build.rs",
+        r#"fn main() {
+    use std::io::Write;
+    println!("cargo:rerun-if-changed=absent");
+    let mut out = std::fs::OpenOptions::new().create(true).append(true)
+        .open(std::env::var_os("BUILD_LOG").unwrap()).unwrap();
+    writeln!(out,"build").unwrap();
+}
+"#,
+    );
+    project.write(
+        "chosen/src/lib.rs",
+        r#"#[cfg(feature="active")]
+pub fn double(n:u32) -> u32 { n*2 }
+"#,
+    );
+    project.write(
+        "chosen/tests/one.rs",
+        r#"#[test]
+fn selected() {
+    assert_eq!(chosen::double(2),4);
+    assert_eq!(std::env::var("NEXTEST_ATTEMPT").unwrap(),"2");
+}
+#[test]
+fn skipped() { panic!("filtered out") }
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov_with(
+        &[
+            "--",
+            "cargo",
+            "nextest",
+            "run",
+            "-p",
+            "chosen",
+            "-Factive",
+            "--config",
+            "net.offline=true",
+            "--offline",
+            "--test=one",
+            "--retries",
+            "1",
+            "--test-threads=1",
+            "-E",
+            "test(=selected)",
+        ],
+        &[("BUILD_LOG", count.to_str().unwrap())],
+    );
+    ran.succeeds();
+    assert!(
+        ran.stderr().contains("failed on attempt 1"),
+        "{}",
+        ran.stderr()
+    );
+    assert_eq!(log.read("count"), "build\n");
 }
 
 /// A nextest run refuses an option it cannot tell the selected tests from,
