@@ -580,6 +580,7 @@ fn run_direct_rust_timed(
             supervision.timeout,
             supervision.termination_grace,
         );
+        let mut events = crate::coverage_report::AttemptEvents::default();
         let run = run_project_tests(
             &project,
             command,
@@ -587,6 +588,7 @@ fn run_direct_rust_timed(
             rust_workers.as_ref(),
             &runner_environment,
             diagnostics,
+            &mut events,
         );
         // Past the deadline the tests that ran are the run, and it ends as
         // a supervised command that timed out does.
@@ -654,7 +656,7 @@ fn run_direct_rust_timed(
             .join(".supercov/work")
             .join(&request.run_id)
             .join("evidence.raw.gz");
-        let mut entries = run.archive_entries();
+        let mut entries = run.entries_with_events(&events);
         if mutants {
             let listed = crate::mutant_list::list_rust_run(
                 &root,
@@ -692,6 +694,7 @@ fn run_direct_rust_timed(
             entries,
             source_inputs.manifest(),
             crate::rust_test_runner::archived_results(run.request.raw_results),
+            events,
             &analysis_request,
         )?;
         // fault-site: rust-run.discard-evidence

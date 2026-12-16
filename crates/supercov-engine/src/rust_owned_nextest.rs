@@ -109,6 +109,7 @@ pub(crate) fn run_nextest(
     run_id: &str,
     rust_workers: Option<&crate::rust_worker::CargoTestWorkers>,
     diagnostics: &mut dyn Write,
+    events: &mut crate::coverage_report::AttemptEvents,
 ) -> Result<NextestOutcome, RustTestRunnerError> {
     // fault-site: rust-owned-nextest.attempts
     fs::create_dir_all(root.join(ATTEMPTS_DIRECTORY)).map_err(io_error)?;
@@ -313,46 +314,56 @@ pub(crate) fn run_nextest(
     let results = crate::threads::parallel_map(
         &pending,
         |(record, attempt_id, test_id, artifact, passed)| {
-            let evidence = snapshot(&record.evidence, attempt_id)?;
+            let (evidence, references) = snapshot(&record.evidence, attempt_id)?;
             let passed = *passed;
-            Ok(RawTestResult {
-                duration_ms: Some(record.duration_ms),
-                span: None,
-                test_id: Some(test_id.clone()),
-                scope: Some(ExecutionScope {
-                    version: 1,
-                    run_id: run_id.into(),
-                    worker_id: format!("nextest-{}", record.binary_id),
-                    test_id: test_id.clone(),
-                    test_key: test_id.clone(),
-                    retry: record.attempt - 1,
-                    attempt_id: attempt_id.clone(),
-                }),
-                test: test_id.clone(),
-                test_file: Some(artifact.source.clone()),
-                title: Some(record.test_name.clone()),
-                retry: Some(record.attempt - 1),
-                status: Some(if passed { "passed" } else { "failed" }.into()),
-                expected_status: Some("passed".into()),
-                flaky: passed && record.attempt > 1,
-                provenance: TestProvenance {
-                    runner: "nextest".into(),
-                    kind: artifact.kind.clone(),
-                    project: Some(artifact.binary_name.clone()),
-                    source: "supercov-owned-process-per-test".into(),
-                    tags: Vec::new(),
+            Ok((
+                RawTestResult {
+                    duration_ms: Some(record.duration_ms),
+                    span: None,
+                    test_id: Some(test_id.clone()),
+                    scope: Some(ExecutionScope {
+                        version: 1,
+                        run_id: run_id.into(),
+                        worker_id: format!("nextest-{}", record.binary_id),
+                        test_id: test_id.clone(),
+                        test_key: test_id.clone(),
+                        retry: record.attempt - 1,
+                        attempt_id: attempt_id.clone(),
+                    }),
+                    test: test_id.clone(),
+                    test_file: Some(artifact.source.clone()),
+                    title: Some(record.test_name.clone()),
+                    retry: Some(record.attempt - 1),
+                    status: Some(if passed { "passed" } else { "failed" }.into()),
+                    expected_status: Some("passed".into()),
+                    flaky: passed && record.attempt > 1,
+                    provenance: TestProvenance {
+                        runner: "nextest".into(),
+                        kind: artifact.kind.clone(),
+                        project: Some(artifact.binary_name.clone()),
+                        source: "supercov-owned-process-per-test".into(),
+                        tags: Vec::new(),
+                    },
+                    role: "test".into(),
+                    attribution: crate::coverage_report::ATTRIBUTION_EXACT.into(),
+                    phases: evidence.phases,
+                    runtime: vec![evidence.snapshot],
+                    browser: Vec::new(),
+                    server: Vec::new(),
                 },
-                role: "test".into(),
-                attribution: crate::coverage_report::ATTRIBUTION_EXACT.into(),
-                phases: evidence.phases,
-                runtime: vec![evidence.snapshot],
-                browser: Vec::new(),
-                server: Vec::new(),
-            })
+                references,
+            ))
         },
     )
     .into_iter()
     .collect::<Result<Vec<_>, RustTestRunnerError>>()?;
+    let results = results
+        .into_iter()
+        .map(|(raw, references)| {
+            events.keep(&raw, references);
+            raw
+        })
+        .collect();
     // nextest stops early on a failure when asked to; then a listed test that
     // never ran is expected, and the exit code already says so.
     if exit_code == 0 {
@@ -1265,6 +1276,7 @@ exit "$(cat "$fake/$step.status" 2>/dev/null || echo 0)"
                 "run",
                 None,
                 diagnostics,
+                &mut Default::default(),
             )
         }
     }
