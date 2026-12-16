@@ -3294,7 +3294,7 @@ fn build_view<'r>(
                 phase.server_events += group.len();
                 phase.explicit_server_events += group.len();
                 phase.explicit_events += group.len();
-                for &EventRef { reference, .. } in group {
+                group.iter().for_each(|&EventRef { reference, .. }| {
                     if reference >= 0 {
                         let hit = test_hits[start + reference as usize];
                         phase.hits.push(hit);
@@ -3309,7 +3309,7 @@ fn build_view<'r>(
                             observation.explicit_phases.push(number);
                         }
                     }
-                }
+                });
             }
             // Vitest's runtime snapshot comes from the test's own realm. Its
             // probes know the active assertion, including when there is none.
@@ -4470,7 +4470,10 @@ pub(crate) struct AttemptEvents(FastMap<ExecutionScope, Vec<EventRef>>);
 impl AttemptEvents {
     pub(crate) fn keep(&mut self, raw: &RawTestResult, events: Vec<EventRef>) {
         let key = raw.scope.as_ref().expect("owned attempt has a scope");
-        assert!(self.0.insert(key.clone(), events).is_none());
+        assert!(
+            self.0.insert(key.clone(), events).is_none(),
+            "duplicate native attempt"
+        );
     }
     pub(crate) fn of(&self, raw: &RawTestResult) -> &[EventRef] {
         if self.0.is_empty() {
@@ -9242,12 +9245,7 @@ mod tests {
         test
     }
 
-    /// A settled manifest can omit an observed decision. Its vectors
-    /// retain their positions in the attempt even when no report decision
-    /// can claim them. A fresh measurement normally has no such omission.
-    #[test]
-    fn settling_a_decision_preserves_later_assertion_references() {
-        let manifest = manifest_of(vec![decision_meta("kept", "src/lib.rs")], vec![]);
+    fn scoped_attempt() -> RawTestResult {
         let mut test = phase_snapshot();
         test.runtime[0].phase_id = None;
         test.scope = Some(ExecutionScope {
@@ -9259,6 +9257,27 @@ mod tests {
             retry: 0,
             attempt_id: "a".into(),
         });
+        test
+    }
+
+    // Only the native runner supplies this table. It must never silently
+    // replace one attempt's assertion references with another's.
+    #[test]
+    #[should_panic(expected = "duplicate native attempt")]
+    fn two_records_cannot_claim_the_same_native_attempt() {
+        let test = scoped_attempt();
+        let mut events = AttemptEvents::default();
+        events.keep(&test, vec![]);
+        events.keep(&test, vec![]);
+    }
+
+    /// A settled manifest can omit an observed decision. Its vectors
+    /// retain their positions in the attempt even when no report decision
+    /// can claim them. A fresh measurement normally has no such omission.
+    #[test]
+    fn settling_a_decision_preserves_later_assertion_references() {
+        let manifest = manifest_of(vec![decision_meta("kept", "src/lib.rs")], vec![]);
+        let mut test = scoped_attempt();
         let mut expanded = test.clone();
         let mut events = AttemptEvents::default();
         for (index, id) in ["absent", "kept"].iter().enumerate() {

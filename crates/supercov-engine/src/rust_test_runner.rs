@@ -122,15 +122,17 @@ fn rust_event_runs<'a>(
     if !witnessed.is_empty() {
         let mut previous = 0;
         runs.data.reserve(4 * witnessed.len());
-        for group in witnessed.chunk_by(|a, b| a.phase == b.phase) {
-            let at = runs.phases.len() as i64;
-            runs.phases.push(&phases[group[0].phase].id);
-            for event in group {
-                runs.data
-                    .extend([event.sequence - previous, at, 1, event.reference]);
-                previous = event.sequence;
-            }
-        }
+        witnessed
+            .chunk_by(|a, b| a.phase == b.phase)
+            .for_each(|group| {
+                let at = runs.phases.len() as i64;
+                runs.phases.push(&phases[group[0].phase].id);
+                runs.data.extend(group.iter().flat_map(|event| {
+                    let delta = event.sequence - previous;
+                    previous = event.sequence;
+                    [delta, at, 1, event.reference]
+                }));
+            });
         return Some(RustEventRuns {
             hits: &snapshot.hits,
             comparisons: &snapshot.comparisons,
@@ -186,7 +188,8 @@ fn rust_archive_result(raw: &RawTestResult, witnessed: &[EventRef]) -> Vec<u8> {
         .map(|snapshot| rust_event_runs(snapshot, &raw.phases, witnessed))
         .collect::<Option<Vec<_>>>()
     else {
-        debug_assert!(witnessed.is_empty());
+        // Native attempts with a wide vector already have their events
+        // expanded by dense_regions. Public callers always supply full events.
         return serde_json::to_vec(raw).expect("plain data serializes");
     };
     let result = crate::coverage_report::TestResultRecord {
@@ -5477,6 +5480,27 @@ mod tests {
             report.view.summary.lines.percentage, 100.0,
             "declined obligations must not read as uncovered"
         );
+        // A filter can select no test even though the same compiled
+        // project just produced assertion records.
+        let empty = run_prepared_rust_tests(
+            &project,
+            &[
+                "cargo".into(),
+                "test".into(),
+                "--lib".into(),
+                "--".into(),
+                "--exact".into(),
+                "no_such_test".into(),
+            ],
+            "rust-fixture-filtered",
+            "2026-08-26T00:00:00.000Z",
+            None,
+            &[],
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(empty.exit_code, 0);
+        assert!(empty.request.raw_results.is_empty());
         fs::remove_dir_all(&root).ok();
     }
 
