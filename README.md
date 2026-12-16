@@ -12,7 +12,7 @@ Paste this to your coding agent to start:
 Measure code quality with npx supercov.
 ```
 
-Scoring needs a [TypeSafe AI](https://typesafe.ai) API key, and your coding agent will usually ask you for it. It costs about a cent per megabyte of source. Coverage needs no account, config file, import, custom reporter, or hosted service. Supercov is local, free, open source, and MIT licensed.
+Scoring needs a [TypeSafe AI](https://typesafe.ai) API key. Set it locally in `TYPESAFE_API_KEY`. It costs about a cent per megabyte of source. Coverage needs no account, config file, import, custom reporter, or hosted service. Supercov is local, free, open source, and MIT licensed.
 
 [Website](https://supercov.com) · [Documentation](https://supercov.com/docs) · [npm](https://www.npmjs.com/package/supercov) · [GitHub](https://github.com/supercorp-ai/supercov) · [Discord](https://discord.gg/CudcAH53yF)
 
@@ -215,6 +215,8 @@ gemini extensions install https://github.com/supercorp-ai/supercov
 ```
 
 For Cursor, GitHub Copilot and other agents that read skills: `npx skills add supercorp-ai/supercov`.
+
+The [plugin and skills](plugins/supercov/README.md) ask once per repository before sending code to TypeSafe for security or quality scans. If the agent cannot recall your answer, it asks again. Direct CLI and CI runs are unchanged.
 
 The Claude Code plugin and the Gemini CLI extension also add five commands you can type:
 

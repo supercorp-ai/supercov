@@ -9,8 +9,11 @@ arithmetic, so every part of a score is a claim you can check against the file.
 
 ## Set your key
 
-Assessing needs a TypeSafe AI API key, and your coding agent will usually ask
-you for it. Get one at [typesafe.ai](https://typesafe.ai).
+Get a TypeSafe AI API key at [typesafe.ai](https://typesafe.ai) and set it
+locally. Never paste the key into chat. Before sending code, the plugin
+and skills ask for permission for this repository. The agent asks again
+if it cannot recall your answer or the destination or scope changes.
+Supercov does not save the answer. Direct CLI and CI runs are unchanged.
 
 Supercov looks for it in `TYPESAFE_API_KEY`:
 
