@@ -595,21 +595,28 @@ fn split_test_args(arguments: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// A substring filter and skips that select `name` alone among `names`:
+/// A substring filter for `name` and skips safe for all selected examples:
 /// libtest matches filters and skips as substrings, and every piece reaching
 /// it is whitespace-free, so a piece of the name is the filter and every
-/// other doctest it also matches is skipped by a piece of its own the name
-/// lacks. None when some other doctest has no such piece.
-fn isolate(name: &str, names: &[String]) -> Option<(String, Vec<String>)> {
+/// unselected doctest it also matches is skipped by a piece of its own all
+/// selected names lack. None when some other doctest has no such piece.
+pub(crate) fn isolate(
+    name: &str,
+    names: &[String],
+    selected: &[&str],
+) -> Option<(String, Vec<String>)> {
     let mut best: Option<(String, Vec<String>)> = None;
     for token in name.split_whitespace() {
         let mut skips = Vec::new();
         let mut isolated = true;
         for other in names
             .iter()
-            .filter(|other| other.as_str() != name && other.contains(token))
+            .filter(|other| !selected.contains(&other.as_str()) && other.contains(token))
         {
-            match other.split_whitespace().find(|piece| !name.contains(piece)) {
+            match other
+                .split_whitespace()
+                .find(|piece| selected.iter().all(|n| !n.contains(piece)))
+            {
                 Some(piece) => skips.push(piece.to_owned()),
                 None => {
                     isolated = false;
@@ -808,7 +815,7 @@ fn batch_launcher(package: &Path) -> Result<PathBuf, RustTestRunnerError> {
 }
 
 /// The lines libtest prints for each test, as `(name, status)`.
-fn harness_lines(text: &str) -> Vec<(String, String)> {
+pub(crate) fn harness_lines(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|line| {
             let rest = line.strip_prefix("test ")?;
@@ -929,7 +936,7 @@ fn without_test_mode(name: &str) -> &str {
 }
 
 /// The names `--list --format terse` prints.
-fn listed_names(text: &str) -> Vec<String> {
+pub(crate) fn listed_names(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|line| line.strip_suffix(": test"))
         .map(str::to_owned)
@@ -1220,7 +1227,7 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
         (plans, singles)
     };
     for name in &singles {
-        let Some((filter, skips)) = isolate(name, &all_names) else {
+        let Some((filter, skips)) = isolate(name, &all_names, &[name]) else {
             return fail_package(
                 &package_dir,
                 format!("doctest {name} cannot be told apart from another doctest by a filter"),
@@ -1975,7 +1982,7 @@ mod tests {
             "src/other.rs - render (line 3)".to_owned(),
         ];
         for name in &names {
-            let (filter, skips) = isolate(name, &names).expect("isolated");
+            let (filter, skips) = isolate(name, &names, &[name]).expect("isolated");
             assert!(name.contains(&filter));
             for other in names.iter().filter(|other| other != &name) {
                 let selected =
@@ -1985,7 +1992,7 @@ mod tests {
             assert!(!skips.iter().any(|skip| name.contains(skip)));
         }
         let twins = vec!["a b".to_owned(), "b a".to_owned()];
-        assert_eq!(isolate("a b", &twins), None);
+        assert_eq!(isolate("a b", &twins, &["a b"]), None);
     }
 
     #[test]
@@ -2565,7 +2572,7 @@ mod tests {
     #[test]
     fn nothing_given_is_nothing_read() {
         assert_eq!(parse_rustdoc_arguments(&[]), RustdocArguments::default());
-        assert_eq!(isolate("", &[]), None);
+        assert_eq!(isolate("", &[], &[""]), None);
         let order = ["src/lib.rs - a (line 1)".to_owned()];
         for summary in [
             "test result: ok. 0 failed; 0 ignored",

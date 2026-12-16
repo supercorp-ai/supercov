@@ -157,7 +157,8 @@ struct PlannedTest {
     id: String,
     name: String,
     runner: String,
-    /// A doctest's package (in the plan, its file).
+    file: Option<String>,
+    /// A doctest's package.
     project: Option<String>,
     runnable: bool,
 }
@@ -390,7 +391,7 @@ fn pass(
     // A doctest runs by its package, the one whose manifest is nearest its
     // file.
     for test in &mut tests {
-        test.project = match (&test.runner[..], &test.project) {
+        test.project = match (&test.runner[..], &test.file) {
             ("rustdoc", Some(file)) => package_of(&root, file),
             _ => None,
         };
@@ -582,6 +583,7 @@ fn pass(
         launcher: &built.launcher,
         target_libdir: &built.target_libdir,
         by_source: by_id,
+        lines: &built.lines,
         doctest: DoctestCommand::new(&invocation, &built.project, &places.switched_target),
         nextest: match invocation.kind {
             RustCargoCommandKind::NextestRun => Some(Nextest::prepare(
@@ -762,6 +764,7 @@ fn pass(
                         .iter()
                         .map(|artifact| (artifact.source.clone(), artifact))
                         .collect(),
+                    lines: &alone_build.lines,
                     doctest: DoctestCommand::new(
                         &invocation,
                         &alone_build.project,
@@ -976,7 +979,8 @@ fn planned_tests(plan: &Value) -> Vec<PlannedTest> {
                 .unwrap_or_default()
                 .to_owned(),
             runner: test["runner"].as_str().unwrap_or_default().to_owned(),
-            project: test["file"].as_str().map(str::to_owned),
+            file: test["file"].as_str().map(str::to_owned),
+            project: None,
             runnable: test["runnable"].as_bool().unwrap_or(true),
         })
         .collect()
@@ -1124,8 +1128,52 @@ fn keep_unchanged_times(copy: &Path, before: &HashMap<PathBuf, (u64, std::time::
     }
 }
 
+/// Changes to line numbers after each source line, by workspace file.
+/// A switch keeps its original expression and inserts one copy per mutant.
+/// Only those copies can add newlines. A separate build replaces the
+/// original instead, so a multiline function body may also lose lines.
+type LineChanges = BTreeMap<String, Vec<(usize, isize)>>;
+
+fn switched_lines(file: &crate::rust_schemata::SwitchedFile) -> Vec<(usize, isize)> {
+    let mut at = 0;
+    let mut line = 1;
+    file.replacements
+        .iter()
+        .filter_map(|(_, range)| {
+            line += file.code[at..range.start].matches('\n').count();
+            let added = file.code[range.clone()].matches('\n').count();
+            at = range.end;
+            (added != 0).then_some((line, added as isize))
+        })
+        .collect()
+}
+
+impl PlannedTest {
+    /// rustdoc sees the generated line. Public test ids keep the source line.
+    fn example_name(&self, changes: &LineChanges) -> String {
+        let shifted = || {
+            let offsets = self.file.as_ref().and_then(|path| changes.get(path))?;
+            let (item, suffix) = self.name.rsplit_once(" (line ")?;
+            let line = suffix
+                .strip_suffix(')')
+                .and_then(|n| n.parse::<usize>().ok())?;
+            let delta = offsets
+                .iter()
+                .filter(|(at, _)| *at < line)
+                .map(|(_, delta)| delta)
+                .sum();
+            Some(format!(
+                "{item} (line {})",
+                line.saturating_add_signed(delta)
+            ))
+        };
+        shifted().unwrap_or_else(|| self.name.clone())
+    }
+}
+
 /// A build of the project and how to run its tests.
 struct Built {
+    lines: LineChanges,
     project: crate::rust_project::PreparedRustProject,
     artifacts: Vec<Artifact>,
     launcher: crate::rust_test_runner::ArtifactLauncher,
@@ -1467,6 +1515,11 @@ fn build_switched(
                     crate::rust_test_runner::rustc_target_libdir(&prepared.project, invocation)
                         .map_err(|error| error.to_string())?;
                 return Ok(Built {
+                    lines: prepared
+                        .switched
+                        .iter()
+                        .map(|(path, file)| (path.clone(), switched_lines(file)))
+                        .collect(),
                     project: prepared.project,
                     artifacts,
                     launcher,
@@ -1916,7 +1969,11 @@ fn build_alone(
             .with_environment(runner_environment);
             let target_libdir = crate::rust_test_runner::rustc_target_libdir(&project, invocation)
                 .map_err(|error| error.to_string())?;
+            let line = 1 + source[..range.start].matches('\n').count();
+            let delta = job.mutant.replacement.matches('\n').count() as isize
+                - source[range].matches('\n').count() as isize;
             Ok(Ok(Built {
+                lines: BTreeMap::from([(job.file.clone(), vec![(line, delta)])]),
                 project,
                 artifacts,
                 launcher,
@@ -1934,6 +1991,7 @@ struct TestRunner<'b> {
     launcher: &'b crate::rust_test_runner::ArtifactLauncher,
     target_libdir: &'b Path,
     by_source: BTreeMap<String, &'b Artifact>,
+    lines: &'b LineChanges,
     doctest: DoctestCommand,
     /// For a `cargo nextest run` command, how nextest runs a test of this
     /// build, with its configuration.
@@ -2099,6 +2157,8 @@ struct DoctestCommand {
     workspace: PathBuf,
     target: PathBuf,
     rustflags: String,
+    /// All examples in this build, including ones outside the plan.
+    listings: Mutex<BTreeMap<String, Vec<String>>>,
 }
 
 impl DoctestCommand {
@@ -2150,21 +2210,67 @@ impl DoctestCommand {
             workspace: project.workspace_root.clone(),
             target: target.to_path_buf(),
             rustflags: crate::rust_test_runner::capped_rustflags(project, invocation),
+            listings: Mutex::default(),
         }
     }
 
-    fn command(&self, package: &str, names: &[&str]) -> Command {
+    fn command(&self, package: &str) -> Command {
         let mut command = Command::new(&self.program);
         command
             .args(&self.arguments)
-            // rustdoc's names do not match `--exact`; each is whole, from
-            // its file's path to its line, and matches only itself.
             .args(["-p", package, "--"])
-            .args(names)
             .current_dir(&self.workspace)
             .env("CARGO_TARGET_DIR", &self.target)
             .env("RUSTFLAGS", &self.rustflags);
         command
+    }
+
+    /// rustdoc splits every argument on whitespace. A full name therefore
+    /// includes the filter "-" and selects every example in the package.
+    /// Use the same substring and exclusion rules as the measured run.
+    fn select(
+        &self,
+        package: &str,
+        names: &[&str],
+        limit: Duration,
+        stop: &Stop,
+    ) -> Option<Command> {
+        use crate::rust_owned_doctests::{isolate, listed_names};
+        let mut listings = self.listings.lock().expect("doctest listings");
+        let all = match listings.entry(package.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let (ran, listing, _) = timed(self.command(package).arg("--list"), limit, stop);
+                if ran.outcome != Outcome::Passed {
+                    return None;
+                }
+                entry.insert(listed_names(&listing))
+            }
+        };
+        // The plan uses forward slashes even on Windows. Filters must use
+        // the names rustdoc actually listed on this platform.
+        let selected = names
+            .iter()
+            .map(|name| {
+                all.iter()
+                    .find(|item| item.replace('\\', "/") == *name)
+                    .map(String::as_str)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut filters = BTreeSet::new();
+        let mut skips = BTreeSet::new();
+        selected.iter().try_for_each(|name| {
+            isolate(name, all, &selected).map(|(filter, excluded)| {
+                filters.insert(filter);
+                skips.extend(excluded);
+            })
+        })?;
+        let mut command = self.command(package);
+        for skip in skips {
+            command.arg(format!("--skip={skip}"));
+        }
+        command.arg("--").args(filters);
+        Some(command)
     }
 }
 
@@ -2237,12 +2343,14 @@ impl TestRunner<'_> {
                 .run(first, mutant, hit_limit, limit)
                 .map(|ran| (ran, None));
         }
-        let names = members
+        let examples = members
             .iter()
-            .map(|test| tests[*test].name.as_str())
-            .collect::<Vec<_>>();
-        let package = first.project.clone().unwrap_or_default();
-        Some(self.run_doctests(&package, &names, mutant, limit))
+            .map(|test| (tests[*test].example_name(self.lines), &tests[*test].id))
+            .collect::<BTreeMap<_, _>>();
+        let names = examples.keys().map(String::as_str).collect::<Vec<_>>();
+        let package = first.project.as_deref().unwrap_or_default();
+        let (ran, failed) = self.run_doctests(package, &names, mutant, limit);
+        Some((ran, failed.map(|name| examples[&name].clone())))
     }
 
     /// Runs doctests of one package together, with `mutant` active.
@@ -2253,21 +2361,47 @@ impl TestRunner<'_> {
         mutant: Option<&str>,
         limit: Duration,
     ) -> (Ran, Option<String>) {
-        let mut command = self.doctest.command(package, names);
+        let start = Instant::now();
+        let Some(mut command) = self.doctest.select(package, names, limit, &self.stop) else {
+            return (
+                Ran {
+                    outcome: Outcome::Unstarted,
+                    duration: start.elapsed(),
+                },
+                None,
+            );
+        };
         command.env(HIT_LIMIT_ENV, hit_limit().to_string());
         match mutant {
             Some(named) => command.env(ACTIVE_MUTANT_ENV, named),
             None => command.env_remove(ACTIVE_MUTANT_ENV),
         };
         command.env(crate::strong_driver::STRONG_RESULTS, &self.results);
-        let (ran, stdout, _) = timed(&mut command, limit, &self.stop);
-        // rustdoc writes the path with the platform's separator; the plan's
-        // doctest ids use `/` everywhere, and a kill names its test by its id.
-        let failed = stdout.lines().find_map(|line| {
-            line.strip_prefix("test ")
-                .and_then(|rest| rest.strip_suffix(" ... FAILED"))
-                .map(|name| name.replace('\\', "/"))
-        });
+        let (mut ran, stdout, _) = timed(
+            &mut command,
+            limit.saturating_sub(start.elapsed()),
+            &self.stop,
+        );
+        ran.duration = start.elapsed();
+        // A missing test or a failure outside the selected examples says
+        // nothing about the mutant. Check the names rustdoc actually ran.
+        let mut pending = names.iter().copied().collect::<BTreeSet<_>>();
+        let mut failed = None;
+        for (name, status) in crate::rust_owned_doctests::harness_lines(&stdout) {
+            let name = name.replace('\\', "/");
+            if !pending.remove(name.as_str()) || status == "skipped" {
+                ran.outcome = Outcome::Unstarted;
+                break;
+            }
+            if status == "failed" {
+                failed.get_or_insert(name);
+            }
+        }
+        if matches!(ran.outcome, Outcome::Passed | Outcome::Failed)
+            && (!pending.is_empty() || (ran.outcome == Outcome::Failed) != failed.is_some())
+        {
+            ran.outcome = Outcome::Unstarted;
+        }
         (ran, failed)
     }
 }
@@ -3167,6 +3301,85 @@ mod tests {
         std::fs::write(path, format!("#!/bin/sh\nunset NEXTEST_PROFILE\n{body}")).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path.display().to_string()
+    }
+
+    /// A recorded name with no numeric location needs no translation.
+    #[test]
+    fn rustdoc_keeps_names_without_a_source_line() {
+        let lines = BTreeMap::from([("lib.rs".to_owned(), vec![(1, 2)])]);
+        for name in ["example", "example (line unknown)"] {
+            let plan = json!({"tests": [{"file": "lib.rs", "name": name, "runner": "rustdoc"}]});
+            assert_eq!(planned_tests(&plan)[0].example_name(&lines), name);
+        }
+    }
+
+    /// A broken listing, or a test harness that runs something other than
+    /// the named example, can prove neither a kill nor a survivor.
+    #[cfg(unix)]
+    #[test]
+    fn rustdoc_must_run_the_selected_examples() {
+        let (root, mut request) = crate_with(
+            "doctest-selection",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+                ),
+                ("src/lib.rs", "pub fn a(v: u32) -> u32 { v + 1 }\n"),
+            ],
+            &["src/lib.rs"],
+        );
+        let mut plan: Value =
+            serde_json::from_slice(&std::fs::read(&request.plan).unwrap()).unwrap();
+        let name = "src/examples.rs - a (line 1)";
+        plan["tests"] =
+            json!([{"id": name, "file": "src/examples.rs", "name": name, "runner": "rustdoc"}]);
+        plan["mutants"].as_array_mut().unwrap().truncate(1);
+        plan["mutants"][0]["candidates"] = json!([{"test": 0}]);
+        std::fs::write(&request.plan, serde_json::to_vec(&plan).unwrap()).unwrap();
+        for (index, (list, run)) in [
+            ("exit 1", "exit 1"),
+            ("echo 'other: test'", "exit 1"),
+            // Every word in the first name occurs in the second, and
+            // every exclusion that skips the second also skips the first.
+            (
+                "echo 'src/examples.rs - a (line 1): test'; echo 'src/examples.rs - (line 1): test'",
+                "exit 1",
+            ),
+            (
+                "echo 'src/examples.rs - a (line 1): test'",
+                "echo 'test other ... FAILED'; exit 1",
+            ),
+            (
+                "echo 'src/examples.rs - a (line 1): test'",
+                "echo 'test src/examples.rs - a (line 1) ... ignored'",
+            ),
+            ("echo 'src/examples.rs - a (line 1): test'", "exit 0"),
+            (
+                "echo 'src/examples.rs - a (line 1): test'",
+                "echo 'test src/examples.rs - a (line 1) ... ok'; exit 1",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            request.command[0] = script(
+                &root.join("bin/doc/cargo"),
+                &format!(
+                    "case \" $* \" in\n*' --list '*) {list};;\n*' --doc '*) {run};;\n*) exec cargo \"$@\";;\nesac\n"
+                ),
+            );
+            request.results = root.join(format!("doc-{index}.jsonl"));
+            assert_eq!(run_strong_rust(&request, &mut Vec::new()), Ok(0));
+            let found = verdicts(&request);
+            assert_eq!(found.len(), 1);
+            assert_eq!(
+                found.values().next().unwrap()["status"],
+                "error",
+                "{index}: {found:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// `cargo`, except that a `--no-run` build whose copy holds `marker`
