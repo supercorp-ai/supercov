@@ -1428,7 +1428,7 @@ struct LineAggregate {
     /// Numbers of the relation each is drawn from, in no order.
     tests: Vec<u32>,
     phases: Vec<u32>,
-    explicit_phases: Vec<u32>,
+    has_action: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2816,11 +2816,6 @@ impl References {
         number
     }
 
-    fn add(&mut self, obligation: usize, name: &str, ids: &mut Interner) {
-        let number = self.number(name, ids);
-        self.add_number(obligation, number);
-    }
-
     fn add_number(&mut self, obligation: usize, number: u32) {
         if self.by_obligation.len() <= obligation {
             self.by_obligation.resize_with(obligation + 1, Vec::new);
@@ -2932,10 +2927,9 @@ impl<'t> TestTraits<'t> {
 fn confidence_from(
     tests: &Reached,
     phases: &Reached,
-    explicit: &Reached,
+    has_action: bool,
     test_traits: &[TestTraits<'_>],
     phase_kinds: &[&str],
-    explicit_kinds: &[&str],
 ) -> CoverageConfidence {
     let has_test = !tests.numbers.is_empty();
     let mut setup_roles = true;
@@ -2957,10 +2951,6 @@ fn confidence_from(
         setup_phases &= kind == "setup";
         background_phases &= kind == "background";
     }
-    let has_action = explicit
-        .numbers
-        .iter()
-        .any(|number| explicit_kinds[*number as usize] == "action");
     let level = if tests.names.is_empty() {
         "unexecuted"
     } else if has_action {
@@ -3117,6 +3107,7 @@ fn create_coverage_view_with_model(
         coverage_model,
         ids,
         None,
+        &AttemptEvents::default(),
     )
 }
 
@@ -3130,6 +3121,7 @@ fn build_view<'r>(
     coverage_model: &CoverageModelDeclaration,
     ids: &mut Interner,
     mut rows: Option<&mut Vec<PhaseRow<'r>>>,
+    events: &AttemptEvents,
 ) -> Result<CoverageView, ReportError> {
     let settled;
     let manifest = match whole_files_unmeasured(manifest) {
@@ -3168,7 +3160,19 @@ fn build_view<'r>(
     let mut phases_by_id = FastMap::<&str, usize>::default();
     let mut phases = Vec::with_capacity(phase_count);
     let mut phases_by_hit = References::default();
-    let mut explicit_phases_by_hit = References::default();
+    // A hit's explicit phases use the same numbers as all its phases.
+    // Confidence only asks whether one of them is an action. Resolve that
+    // after ingesting every declaration, including repeated phase ids.
+    let mut explicit_hits = Vec::<Vec<u32>>::new();
+    let mut tag_hit = |hit: usize, number: u32| {
+        if explicit_hits.len() <= hit {
+            explicit_hits.resize_with(hit + 1, Vec::new);
+        }
+        let tagged = &mut explicit_hits[hit];
+        if tagged.last() != Some(&number) {
+            tagged.push(number);
+        }
+    };
 
     for raw in raw_results {
         let id = ids.id(raw_test_id(raw));
@@ -3241,15 +3245,22 @@ fn build_view<'r>(
             }
         }
 
+        let test_number = tests_by_hit.number(&id, ids);
         let snapshots = raw
             .runtime
             .iter()
             .map(|snapshot| (snapshot, false))
             .chain(raw.browser.iter().map(|snapshot| (snapshot, true)));
         for (snapshot, browser) in snapshots {
+            let witnessed = events.of(raw);
+            let packed = !witnessed.is_empty();
+            let mut observed = Vec::new();
             for decision in &snapshot.decisions {
                 // Code the manifest does not measure, as a hit of it is.
                 let Some(&slot) = decision_indexes.get(decision.id.as_str()) else {
+                    if packed {
+                        observed.extend(decision.vectors.iter().map(|v| (&decision.id, v, None)));
+                    }
                     continue;
                 };
                 for vector in &decision.vectors {
@@ -3258,27 +3269,47 @@ fn build_view<'r>(
                         &mut vectors_by_decision[slot],
                         vector,
                     );
+                    if packed {
+                        observed.push((&decision.id, vector, Some((slot, observation_index))));
+                    }
                     let observations = &mut vectors_by_decision[slot];
-                    observations[observation_index]
-                        .tests
-                        .push(tests_by_hit.number(&id, ids));
-                    tests_by_id
-                        .get_mut(&id)
-                        .expect("registered test")
-                        .decisions
-                        .entry(slot)
-                        .or_default()
-                        .insert(vector);
+                    observations[observation_index].tests.push(test_number);
+                    test.decisions.entry(slot).or_default().insert(vector);
                 }
                 if !decision.vectors.is_empty() {
-                    tests_by_decision[slot].push(tests_by_hit.number(&id, ids));
+                    tests_by_decision[slot].push(test_number);
                 }
             }
-            let test_hits = &mut tests_by_id.get_mut(&id).expect("registered test").hits;
+            let test_hits = &mut test.hits;
+            let start = test_hits.len();
             for hit in &snapshot.hits {
                 let hit = hit_ids.number(hit, ids);
-                tests_by_hit.add(hit, &id, ids);
+                tests_by_hit.add_number(hit, test_number);
                 test_hits.push(hit);
+            }
+            for group in witnessed.chunk_by(|a, b| a.phase == b.phase) {
+                let key = raw.phases[group[0].phase].id.as_str();
+                let phase = &mut phases[phases_by_id[key]];
+                let number = phases_by_hit.number(key, ids);
+                phase.server_events += group.len();
+                phase.explicit_server_events += group.len();
+                phase.explicit_events += group.len();
+                group.iter().for_each(|&EventRef { reference, .. }| {
+                    if reference >= 0 {
+                        let hit = test_hits[start + reference as usize];
+                        phase.hits.push(hit);
+                        phases_by_hit.add_number(hit, number);
+                        tag_hit(hit, number);
+                    } else {
+                        let (key, vector, place) = observed[(!reference) as usize];
+                        phase.decisions.insert(key, vector);
+                        if let Some((slot, at)) = place {
+                            let observation = &mut vectors_by_decision[slot][at];
+                            observation.phases.push(number);
+                            observation.explicit_phases.push(number);
+                        }
+                    }
+                });
             }
             // Vitest's runtime snapshot comes from the test's own realm. Its
             // probes know the active assertion, including when there is none.
@@ -3288,14 +3319,26 @@ fn build_view<'r>(
             } else {
                 ordered_phases.as_slice()
             };
+            // An assertion can witness thousands of consecutive events.
+            // No phase declaration changes while reading one snapshot.
+            let mut last_phase = None;
             for event in &snapshot.events {
                 let explicit = event.phase_id.is_some();
                 let Some(phase_id) = correlate_event(event, fallback_phases) else {
                     continue;
                 };
-                let Some(phase) = phases_by_id.get(phase_id).map(|&slot| &mut phases[slot]) else {
-                    continue;
+                let (slot, number) = match last_phase {
+                    Some((previous, destination)) if previous == phase_id => destination,
+                    _ => {
+                        let Some(&slot) = phases_by_id.get(phase_id) else {
+                            continue;
+                        };
+                        let destination = (slot, phases_by_hit.number(phase_id, ids));
+                        last_phase = Some((phase_id, destination));
+                        destination
+                    }
                 };
+                let phase = &mut phases[slot];
                 if event.environment == "browser" {
                     phase.browser_events += 1;
                     if explicit {
@@ -3319,9 +3362,9 @@ fn build_view<'r>(
                 if event.event_type == "hit" {
                     let hit = hit_ids.number(&event.id, ids);
                     phase.hits.push(hit);
-                    phases_by_hit.add(hit, phase_id, ids);
+                    phases_by_hit.add_number(hit, number);
                     if explicit {
-                        explicit_phases_by_hit.add(hit, phase_id, ids);
+                        tag_hit(hit, number);
                     }
                 } else if event.event_type == "decision" {
                     let vector = event
@@ -3336,11 +3379,9 @@ fn build_view<'r>(
                         vector,
                     );
                     if let Some(observation) = observation {
-                        observation.phases.push(phases_by_hit.number(phase_id, ids));
+                        observation.phases.push(number);
                         if explicit {
-                            observation
-                                .explicit_phases
-                                .push(explicit_phases_by_hit.number(phase_id, ids));
+                            observation.explicit_phases.push(number);
                         }
                     }
                 } else {
@@ -3367,11 +3408,12 @@ fn build_view<'r>(
                     phase.explicit_server_events += observed;
                 }
                 phase.explicit_events += observed;
+                let number = phases_by_hit.number(phase_id, ids);
                 for hit in &snapshot.hits {
                     let hit = hit_ids.number(hit, ids);
                     phase.hits.push(hit);
-                    phases_by_hit.add(hit, phase_id, ids);
-                    explicit_phases_by_hit.add(hit, phase_id, ids);
+                    phases_by_hit.add_number(hit, number);
+                    tag_hit(hit, number);
                 }
                 for decision in &snapshot.decisions {
                     let id = &decision.id;
@@ -3384,10 +3426,8 @@ fn build_view<'r>(
                             vector,
                         );
                         if let Some(observation) = observation {
-                            observation.phases.push(phases_by_hit.number(phase_id, ids));
-                            observation
-                                .explicit_phases
-                                .push(explicit_phases_by_hit.number(phase_id, ids));
+                            observation.phases.push(number);
+                            observation.explicit_phases.push(number);
                         }
                     }
                 }
@@ -3432,29 +3472,17 @@ fn build_view<'r>(
                             vector,
                         );
                         let observations = &mut vectors_by_decision[slot];
-                        observations[index]
-                            .tests
-                            .push(tests_by_hit.number(&id, ids));
-                        tests_by_id
-                            .get_mut(&id)
-                            .expect("registered test")
-                            .decisions
-                            .entry(slot)
-                            .or_default()
-                            .insert(vector);
-                        tests_by_decision[slot].push(tests_by_hit.number(&id, ids));
+                        observations[index].tests.push(test_number);
+                        test.decisions.entry(slot).or_default().insert(vector);
+                        tests_by_decision[slot].push(test_number);
                         Registration::Decision(decision, vector, slot, index)
                     } else if record.record_type == "hit" {
                         let hit = record.id.as_ref().ok_or_else(|| {
                             ReportError::InvalidServerRecord("missing hit id".into())
                         })?;
                         let number = hit_ids.number(hit, ids);
-                        tests_by_hit.add(number, &id, ids);
-                        tests_by_id
-                            .get_mut(&id)
-                            .expect("registered test")
-                            .hits
-                            .push(number);
+                        tests_by_hit.add_number(number, test_number);
+                        test.hits.push(number);
                         Registration::Hit(number)
                     } else {
                         return Err(ReportError::InvalidServerRecord(record.record_type.clone()));
@@ -3489,7 +3517,7 @@ fn build_view<'r>(
                         .or_else(|| phase_at(fallback, timestamp_ms))?;
                     let slot = *phases_by_id.get(phase_id)?;
                     let number = phases_by_hit.number(phase_id, ids);
-                    let tagged = explicit.then(|| explicit_phases_by_hit.number(phase_id, ids));
+                    let tagged = explicit.then_some(number);
                     Some((slot, number, tagged))
                 })();
             }
@@ -3510,7 +3538,7 @@ fn build_view<'r>(
                     phase.hits.push(hit);
                     phases_by_hit.add_number(hit, number);
                     if let Some(tag) = tagged {
-                        explicit_phases_by_hit.add_number(hit, tag);
+                        tag_hit(hit, tag);
                     }
                     continue;
                 }
@@ -3535,7 +3563,6 @@ fn build_view<'r>(
     // Points and alternatives still need every phase number for confidence.
     let tests_by_hit = tests_by_hit.into_relation(true);
     let phases_by_hit = phases_by_hit.into_relation(rows.is_none());
-    let explicit_phases_by_hit = explicit_phases_by_hit.into_relation(false);
     // A frontend may decline one outcome of a branch (a block that can never
     // be entered, a rescue that can never be reached) or the whole branch;
     // a branch whose every outcome is declined is declined itself.
@@ -3572,25 +3599,28 @@ fn build_view<'r>(
         .iter()
         .map(|(role, runner, kind)| TestTraits::of(role, runner, kind))
         .collect::<Vec<_>>();
-    let phase_kind = |relation: &Relation| {
-        relation
-            .names
-            .iter()
-            .map(|name| phases[phases_by_id[name.as_str()]].phase.kind.as_str())
-            .collect::<Vec<_>>()
-    };
-    let phase_kinds = phase_kind(&phases_by_hit);
-    let explicit_kinds = phase_kind(&explicit_phases_by_hit);
+    let phase_kinds = phases_by_hit
+        .names
+        .iter()
+        .map(|name| phases[phases_by_id[name.as_str()]].phase.kind.as_str())
+        .collect::<Vec<_>>();
     drop(phases_by_id);
-    let confidence = |tests: &Reached, phases: &Reached, explicit: &Reached| {
-        confidence_from(
-            tests,
-            phases,
-            explicit,
-            &test_traits,
-            &phase_kinds,
-            &explicit_kinds,
-        )
+    let has_action = |numbers: &[u32]| {
+        numbers
+            .iter()
+            .any(|number| phase_kinds[*number as usize] == "action")
+    };
+    let actions = explicit_hits
+        .into_iter()
+        .map(|numbers| has_action(&numbers))
+        .collect::<Vec<_>>();
+    let action_at = |hit: Option<usize>| {
+        hit.and_then(|number| actions.get(number))
+            .copied()
+            .unwrap_or(false)
+    };
+    let confidence = |tests: &Reached, phases: &Reached, action| {
+        confidence_from(tests, phases, action, &test_traits, &phase_kinds)
     };
     // A decision's two outcomes are branch outcomes. Python, Ruby and Rust
     // declare them as a branch of their own, `<decision>:outcome`; for a
@@ -3664,8 +3694,7 @@ fn build_view<'r>(
     // stages that read what was gathered above and nothing another stage
     // writes, so they run side by side: one after another they were most of
     // a large run's analysis, on one core.
-    let (tests_by_hit, phases_by_hit, explicit_phases_by_hit) =
-        (&tests_by_hit, &phases_by_hit, &explicit_phases_by_hit);
+    let (tests_by_hit, phases_by_hit) = (&tests_by_hit, &phases_by_hit);
     let (declined, declared_branches, hit_ids) = (&declined, &declared_branches, &hit_ids);
     let hit_ranks = &hit_ranks;
     let decision_indexes = &decision_indexes;
@@ -3687,24 +3716,23 @@ fn build_view<'r>(
                 let alternatives = [true, false]
                     .into_iter()
                     .map(|outcome| {
-                        let (mut tests, mut phases, mut explicit) =
-                            (Vec::new(), Vec::new(), Vec::new());
+                        let (mut tests, mut phases) = (Vec::new(), Vec::new());
+                        let mut action = false;
                         for observation in mutable
                             .iter()
                             .filter(|observation| observation.vector.outcome == outcome)
                         {
                             tests.extend(&observation.tests);
                             phases.extend(&observation.phases);
-                            explicit.extend(&observation.explicit_phases);
+                            action |= has_action(&observation.explicit_phases);
                         }
                         let tests = tests_by_hit.reached(tests);
                         let phases = phases_by_hit.reached_with(phases, details);
-                        let explicit = explicit_phases_by_hit.reached_with(explicit, false);
                         AlternativeResult {
                             id: format!("{outcome_id}:{outcome}"),
                             label: outcome.to_string(),
                             covered: !tests.names.is_empty(),
-                            confidence: confidence(&tests, &phases, &explicit),
+                            confidence: confidence(&tests, &phases, action),
                             tests: tests.names,
                             phases: phases.names,
                         }
@@ -3732,16 +3760,17 @@ fn build_view<'r>(
             }
             let mut observations = Vec::with_capacity(mutable.len());
             let mut observed_phases = Vec::new();
-            let mut observed_explicit = Vec::new();
+            let mut observed_action = false;
             for observation in mutable {
                 let tests = tests_by_hit.reached(observation.tests);
                 let phases = phases_by_hit.reached(observation.phases);
-                let explicit = explicit_phases_by_hit.reached(observation.explicit_phases);
+                let explicit = phases_by_hit.reached(observation.explicit_phases);
                 observed_phases.extend(&phases.numbers);
-                observed_explicit.extend(&explicit.numbers);
+                let action = has_action(&explicit.numbers);
+                observed_action |= action;
                 observations.push(VectorObservation {
                     vector: observation.vector,
-                    confidence: confidence(&tests, &phases, &explicit),
+                    confidence: confidence(&tests, &phases, action),
                     tests: tests.names,
                     phases: phases.names,
                     explicit_phases: explicit.names,
@@ -3789,7 +3818,7 @@ fn build_view<'r>(
             let decision_confidence = confidence(
                 &decision_tests,
                 &phases_by_hit.reached_with(observed_phases, false),
-                &explicit_phases_by_hit.reached_with(observed_explicit, false),
+                observed_action,
             );
             decisions.push(DecisionResult {
                 executed: !vectors.is_empty(),
@@ -3815,11 +3844,11 @@ fn build_view<'r>(
                 let hit = *hit;
                 let tests = tests_by_hit.of(hit);
                 let phases = phases_by_hit.of(hit);
-                let explicit = explicit_phases_by_hit.of(hit);
+                let action = action_at(hit);
                 PointResult {
                     measured: !declined.contains(&meta.id),
                     covered: !tests.numbers.is_empty(),
-                    confidence: confidence(tests, phases, explicit),
+                    confidence: confidence(tests, phases, action),
                     meta,
                     tests: tests.names.clone(),
                     phases: phases.names.clone(),
@@ -3842,14 +3871,14 @@ fn build_view<'r>(
                         let hit = hit_ids.numbers.get(alternative.id.as_str()).copied();
                         let tests = tests_by_hit.of(hit);
                         let phases = phases_by_hit.of(hit);
-                        let explicit = explicit_phases_by_hit.of(hit);
+                        let action = action_at(hit);
                         AlternativeResult {
                             id: alternative.id.clone(),
                             label: alternative.label.clone(),
                             covered: !tests.numbers.is_empty(),
                             tests: tests.names.clone(),
                             phases: phases.names.clone(),
-                            confidence: confidence(tests, phases, explicit),
+                            confidence: confidence(tests, phases, action),
                         }
                     })
                     .collect::<Vec<_>>();
@@ -3890,9 +3919,7 @@ fn build_view<'r>(
             aggregate.covered |= !tests_by_hit.of(*hit).numbers.is_empty();
             aggregate.tests.extend(&tests_by_hit.of(*hit).numbers);
             aggregate.phases.extend(&phases_by_hit.of(*hit).numbers);
-            aggregate
-                .explicit_phases
-                .extend(&explicit_phases_by_hit.of(*hit).numbers);
+            aggregate.has_action |= action_at(*hit);
         }
         line_aggregates
             .into_iter()
@@ -3902,11 +3929,10 @@ fn build_view<'r>(
                     measured,
                     tests,
                     phases,
-                    explicit_phases,
+                    has_action: action,
                 } = aggregate;
                 let tests = tests_by_hit.reached(tests);
                 let phases = phases_by_hit.reached(phases);
-                let explicit = explicit_phases_by_hit.reached_with(explicit_phases, false);
                 let traits = tests
                     .numbers
                     .iter()
@@ -3925,7 +3951,7 @@ fn build_view<'r>(
                     line: location.1,
                     covered,
                     measured,
-                    confidence: confidence(&tests, &phases, &explicit),
+                    confidence: confidence(&tests, &phases, action),
                     tests: tests.names,
                     runners: runners.iter().map(|runner| (*runner).to_owned()).collect(),
                     exclusive_kind: (kinds.len() == 1)
@@ -4354,6 +4380,7 @@ pub(crate) fn views_with_phases<'r>(
             &coverage_model,
             &mut Interner::default(),
             for_index.then_some(&mut phases),
+            &AttemptEvents::default(),
         )?;
         view.integrity.clone_from(&request.integrity);
         view.transport.clone_from(&transport);
@@ -4422,7 +4449,43 @@ pub fn analyze_coverage_view(
 pub fn analyze_coverage_results(
     request: &CoverageReportRequest,
 ) -> Result<CoverageReport, ReportError> {
-    analyze_views(request, None)
+    analyze_views(request, None, &AttemptEvents::default())
+}
+
+/// One assertion event. Nonnegative references index hits. The complement
+/// of a negative reference indexes the decision vectors in snapshot order,
+/// as in the archive's eventRuns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EventRef {
+    pub phase: usize,
+    pub sequence: i64,
+    pub reference: i64,
+}
+
+/// Only used between a native test run and publication. Public reports and
+/// archive readers get ordinary events. A Rust attempt has a single snapshot.
+#[derive(Default)]
+pub(crate) struct AttemptEvents(FastMap<ExecutionScope, Vec<EventRef>>);
+
+impl AttemptEvents {
+    pub(crate) fn keep(&mut self, raw: &RawTestResult, events: Vec<EventRef>) {
+        let key = raw.scope.as_ref().expect("owned attempt has a scope");
+        assert!(
+            self.0.insert(key.clone(), events).is_none(),
+            "duplicate native attempt"
+        );
+    }
+    pub(crate) fn of(&self, raw: &RawTestResult) -> &[EventRef] {
+        if self.0.is_empty() {
+            return &[];
+        }
+        &self.0[raw.scope.as_ref().expect("native attempt has a scope")]
+    }
+    pub(crate) fn take(&mut self, raw: &RawTestResult) -> Vec<EventRef> {
+        self.0
+            .remove(raw.scope.as_ref().expect("native attempt has a scope"))
+            .expect("events stored with attempt")
+    }
 }
 
 pub(crate) type PhaseRows<'a> = [Vec<PhaseRow<'a>>; 3];
@@ -4430,6 +4493,7 @@ pub(crate) type PhaseRows<'a> = [Vec<PhaseRow<'a>>; 3];
 fn analyze_views<'a>(
     request: &'a CoverageReportRequest,
     rows: Option<&mut PhaseRows<'a>>,
+    events: &AttemptEvents,
 ) -> Result<CoverageReport, ReportError> {
     let compact = rows.is_some();
     check_results(request)?;
@@ -4451,6 +4515,7 @@ fn analyze_views<'a>(
             coverage_model,
             &mut Interner::default(),
             compact.then_some(&mut phases),
+            events,
         )?;
         Ok::<_, ReportError>((view, phases))
     };
@@ -4970,7 +5035,14 @@ pub fn analyze_coverage_archive(
     request: &ArchiveReportRequest,
 ) -> Result<CoverageReport, ReportError> {
     let (_, normalized, transport, _, mutation) = archive_request(request)?;
-    finish_archive_analysis(normalized, transport, mutation, false).map(|(report, _)| report)
+    finish_archive_analysis(
+        normalized,
+        transport,
+        mutation,
+        false,
+        &AttemptEvents::default(),
+    )
+    .map(|(report, _)| report)
 }
 
 /// One view of a stored run's evidence (`analyze_coverage_view`), with what
@@ -5006,22 +5078,24 @@ fn finish_archive_analysis(
     transport: TransportStats,
     mutation: Option<crate::coverage_index::MutationResults>,
     for_index: bool,
+    events: &AttemptEvents,
 ) -> Result<(CoverageReport, PublishedPhases), ReportError> {
     let mut rows = PhaseRows::default();
-    let report = analyze_views(&normalized, for_index.then_some(&mut rows)).map(|mut report| {
-        report.mutation = mutation;
-        report.view.transport = Some(transport.clone());
-        report.filters.passed.transport = Some(transport.clone());
-        report.filters.failed.transport = Some(transport);
-        // Publication writes the index beside the archive copy. Keep the
-        // declarations it needs without retaining the raw observations.
-        let phases = rows.map(|rows| {
-            rows.into_iter()
-                .map(|row| row.with_phase(row.phase.clone()))
-                .collect()
+    let report =
+        analyze_views(&normalized, for_index.then_some(&mut rows), events).map(|mut report| {
+            report.mutation = mutation;
+            report.view.transport = Some(transport.clone());
+            report.filters.passed.transport = Some(transport.clone());
+            report.filters.failed.transport = Some(transport);
+            // Publication writes the index beside the archive copy. Keep the
+            // declarations it needs without retaining the raw observations.
+            let phases = rows.map(|rows| {
+                rows.into_iter()
+                    .map(|row| row.with_phase(row.phase.clone()))
+                    .collect()
+            });
+            (report, phases)
         });
-        (report, phases)
-    });
     // Every test's records, gigabytes of small allocations on a large run:
     // the views hold what they need, and freeing the rest is nobody's wait.
     // It took 2 to 5 s of a 1,100-test run's re-index.
@@ -5155,7 +5229,8 @@ pub fn analyze_coverage_entries(
     entries: &[EvidenceArchiveEntry],
     parsed: Option<ParsedResults>,
 ) -> Result<CoverageReport, ReportError> {
-    analyze_entries(request, entries, parsed, false).map(|(report, _)| report)
+    analyze_entries(request, entries, parsed, false, &AttemptEvents::default())
+        .map(|(report, _)| report)
 }
 
 /// At publication the index takes the detailed phase relations. The report
@@ -5166,6 +5241,7 @@ pub(crate) fn analyze_entries(
     entries: &[EvidenceArchiveEntry],
     parsed: Option<ParsedResults>,
     for_index: bool,
+    events: &AttemptEvents,
 ) -> Result<(CoverageReport, PublishedPhases), ReportError> {
     // A parsed result is taken by path in archive_request_from. Only the
     // compressor needs its bytes, which can total hundreds of megabytes.
@@ -5186,7 +5262,7 @@ pub(crate) fn analyze_entries(
         .map(|(frontend, normalized, transport, digest, mutation, _)| {
             (frontend, normalized, transport, digest, mutation)
         })?;
-    finish_archive_analysis(normalized, transport, mutation, for_index)
+    finish_archive_analysis(normalized, transport, mutation, for_index, events)
 }
 
 /// The results of a run's `mcdc.json` and `.mcdc.jsonl` entries, by path, as
@@ -6437,7 +6513,8 @@ mod tests {
         let mut direct = HashMap::<String, BTreeSet<String>>::new();
         for (obligation, name) in arrivals {
             let hit = hits.number(obligation, &mut ids);
-            numbered.add(hit, name, &mut ids);
+            let number = numbered.number(name, &mut ids);
+            numbered.add_number(hit, number);
             direct
                 .entry(obligation.to_owned())
                 .or_default()
@@ -9166,6 +9243,94 @@ mod tests {
         }];
         test.runtime[0].phase_id = Some("test:call".into());
         test
+    }
+
+    fn scoped_attempt() -> RawTestResult {
+        let mut test = phase_snapshot();
+        test.runtime[0].phase_id = None;
+        test.scope = Some(ExecutionScope {
+            version: 1,
+            run_id: "run".into(),
+            worker_id: "one".into(),
+            test_id: "test".into(),
+            test_key: "test".into(),
+            retry: 0,
+            attempt_id: "a".into(),
+        });
+        test
+    }
+
+    // Only the native runner supplies this table. It must never silently
+    // replace one attempt's assertion references with another's.
+    #[test]
+    #[should_panic(expected = "duplicate native attempt")]
+    fn two_records_cannot_claim_the_same_native_attempt() {
+        let test = scoped_attempt();
+        let mut events = AttemptEvents::default();
+        events.keep(&test, vec![]);
+        events.keep(&test, vec![]);
+    }
+
+    /// A settled manifest can omit an observed decision. Its vectors
+    /// retain their positions in the attempt even when no report decision
+    /// can claim them. A fresh measurement normally has no such omission.
+    #[test]
+    fn settling_a_decision_preserves_later_assertion_references() {
+        let manifest = manifest_of(vec![decision_meta("kept", "src/lib.rs")], vec![]);
+        let mut test = scoped_attempt();
+        let mut expanded = test.clone();
+        let mut events = AttemptEvents::default();
+        for (index, id) in ["absent", "kept"].iter().enumerate() {
+            let yes = index == 1;
+            let vector = McdcVector {
+                values: vec![Some(yes)],
+                outcome: yes,
+            };
+            test.runtime[0].decisions.push(DecisionSnapshot {
+                id: (*id).into(),
+                vectors: vec![vector.clone()],
+            });
+            expanded.runtime[0].events.push(RuntimeEvent {
+                event_type: "decision".into(),
+                id: (*id).into(),
+                vector: Some(vector),
+                timestamp_ms: index as i64,
+                phase_id: Some(test.phases[0].id.clone()),
+                environment: "server".into(),
+            });
+        }
+        expanded.runtime[0]
+            .decisions
+            .clone_from(&test.runtime[0].decisions);
+        events.keep(
+            &test,
+            vec![
+                EventRef {
+                    phase: 0,
+                    sequence: 0,
+                    reference: -1,
+                },
+                EventRef {
+                    phase: 0,
+                    sequence: 1,
+                    reference: -2,
+                },
+            ],
+        );
+        let observed = build_view(
+            &manifest,
+            &[&test],
+            "time",
+            &javascript_coverage_model(),
+            &mut Interner::default(),
+            None,
+            &events,
+        )
+        .unwrap();
+        let expected = create_coverage_view(&manifest, &[expanded], "time").unwrap();
+        assert_eq!(observed, expected);
+        assert_eq!(observed.phases[0].explicit_server_events, 2);
+        assert!(observed.decisions[0].vector_observations[0].vector.outcome);
     }
 
     #[test]

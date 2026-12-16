@@ -1004,6 +1004,7 @@ pub(crate) fn archive_and_analyze(
     entries: Vec<crate::evidence_archive::EvidenceArchiveEntry>,
     inputs: crate::source_manifest::InputManifest,
     parsed: crate::coverage_report::ParsedResults,
+    events: crate::coverage_report::AttemptEvents,
     request: &crate::coverage_report::ArchiveReportRequest,
 ) -> Result<(crate::evidence_archive::EvidenceArchiveMetadata, Prepared), String> {
     let entries = crate::source_capture::append_manifest(entries, &inputs);
@@ -1012,7 +1013,8 @@ pub(crate) fn archive_and_analyze(
     let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
     let (raw, analysis) = std::thread::scope(|scope| {
         let analysis = scope.spawn(|| {
-            crate::coverage_report::analyze_entries(request, &entries, Some(parsed), true).ok()
+            crate::coverage_report::analyze_entries(request, &entries, Some(parsed), true, &events)
+                .ok()
         });
         let raw = crate::evidence_archive::write_canonical_archive(&entries, &request.archive_path);
         (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))

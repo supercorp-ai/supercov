@@ -3699,6 +3699,86 @@ fn choice() {
     }
 }
 
+#[test]
+fn rust_assertion_events_round_trip_on_both_sides_of_the_vector_limit() {
+    use supercov_engine::{coverage_report::RawTestResult, evidence_archive::read_archive};
+
+    let project = Project::empty("rust-assertion-width");
+    small_crate(&project);
+    let mut source = String::new();
+    let mut tests = String::new();
+    for width in [30, 31] {
+        let condition = (0..width)
+            .map(|bit| format!("n != {bit}"))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        source.push_str(&format!(
+            "pub fn all_{width}(n: u32) -> bool {{ {condition} }}\n"
+        ));
+        tests.push_str(&format!("#[test] fn check_{width}() {{ assert!(w::all_{width}(99)); assert!(!w::all_{width}(1)); }}\n"));
+    }
+    project.write("src/lib.rs", &source);
+    project.write("tests/check.rs", &tests);
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--test", "check"])
+        .succeeds();
+
+    let directory = project.root.join(".supercov/runs").join(project.latest());
+    let entries = read_archive(&directory.join("evidence.raw.gz")).unwrap();
+    let mut checked = Vec::new();
+    for entry in entries.iter().filter(|e| e.path.ends_with("/mcdc.json")) {
+        let raw: RawTestResult = serde_json::from_slice(&entry.contents).unwrap();
+        let width = if raw.test.ends_with("check_30") {
+            30
+        } else {
+            31
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&entry.contents).contains("eventRuns"),
+            width == 30
+        );
+        let events = raw.runtime[0]
+            .events
+            .iter()
+            .filter(|e| e.event_type == "decision")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 2);
+        assert_eq!(raw.phases.len(), 2);
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(event.phase_id.as_ref(), Some(&raw.phases[i].id));
+            let vector = event.vector.as_ref().unwrap();
+            assert_eq!(vector.values.len(), width);
+            assert_eq!(vector.outcome, i == 0);
+            if i == 0 {
+                assert!(vector.values.iter().all(|v| *v == Some(true)));
+            } else {
+                assert_eq!(vector.values[..2], [Some(true), Some(false)]);
+                assert!(vector.values[2..].iter().all(Option::is_none));
+            }
+        }
+        checked.push(raw.test);
+    }
+    checked.sort();
+    assert_eq!(
+        checked,
+        ["tests/check.rs::check_30", "tests/check.rs::check_31"]
+    );
+    let queries = || {
+        checked
+            .iter()
+            .map(|test| {
+                project
+                    .supercov(&["runs", "latest", "test", test, "--json"])
+                    .succeeds()
+            })
+            .collect::<Vec<_>>()
+    };
+    let published = queries();
+    std::fs::remove_file(directory.join("query-index.v1.bin")).unwrap();
+    assert_eq!(published, queries());
+}
+
 /// A test can invoke Cargo again on the measured crate without inheriting
 /// the outer build's flags. Its program still writes into that test's region.
 #[test]

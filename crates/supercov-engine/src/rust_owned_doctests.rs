@@ -254,7 +254,7 @@ pub(crate) fn run_doctests(
     run_id: &str,
     diagnostics: &mut dyn Write,
     overall_exit: &mut i32,
-) -> Result<Vec<RawTestResult>, RustTestRunnerError> {
+) -> Result<Vec<(RawTestResult, Vec<crate::coverage_report::EventRef>)>, RustTestRunnerError> {
     // fault-site: rust-owned-doctests.packages
     fs::create_dir_all(root.join("packages")).map_err(io_error)?;
     let program = std::env::current_exe()
@@ -383,41 +383,44 @@ pub(crate) fn run_doctests(
             // identities use `/` everywhere, as the libtest path does.
             let name = case.name.replace('\\', "/");
             let attempt_id = format!("{run_id}:doctest:{index:08}");
-            let recorded = snapshot(&evidence, &attempt_id)?;
-            results.push(RawTestResult {
-                duration_ms: None,
-                span: None,
-                test_id: Some(name.clone()),
-                scope: Some(ExecutionScope {
-                    version: 1,
-                    run_id: run_id.into(),
-                    worker_id: format!("doctest-{index:04}"),
-                    test_id: name.clone(),
-                    test_key: name.clone(),
-                    retry: 0,
-                    attempt_id: attempt_id.clone(),
-                }),
-                test: name.clone(),
-                test_file: Some(test_file),
-                title: Some(name),
-                retry: Some(0),
-                status: Some(case.status.clone()),
-                expected_status: Some("passed".into()),
-                flaky: false,
-                provenance: TestProvenance {
-                    runner: "rustdoc".into(),
-                    kind: "doctest".into(),
-                    project: Some(package.package.clone()),
-                    source: "supercov-owned-process-per-test".into(),
-                    tags: Vec::new(),
+            let (recorded, references) = snapshot(&evidence, &attempt_id)?;
+            results.push((
+                RawTestResult {
+                    duration_ms: None,
+                    span: None,
+                    test_id: Some(name.clone()),
+                    scope: Some(ExecutionScope {
+                        version: 1,
+                        run_id: run_id.into(),
+                        worker_id: format!("doctest-{index:04}"),
+                        test_id: name.clone(),
+                        test_key: name.clone(),
+                        retry: 0,
+                        attempt_id: attempt_id.clone(),
+                    }),
+                    test: name.clone(),
+                    test_file: Some(test_file),
+                    title: Some(name),
+                    retry: Some(0),
+                    status: Some(case.status.clone()),
+                    expected_status: Some("passed".into()),
+                    flaky: false,
+                    provenance: TestProvenance {
+                        runner: "rustdoc".into(),
+                        kind: "doctest".into(),
+                        project: Some(package.package.clone()),
+                        source: "supercov-owned-process-per-test".into(),
+                        tags: Vec::new(),
+                    },
+                    role: "test".into(),
+                    attribution: crate::coverage_report::ATTRIBUTION_EXACT.into(),
+                    phases: recorded.phases,
+                    runtime: vec![recorded.snapshot],
+                    browser: Vec::new(),
+                    server: Vec::new(),
                 },
-                role: "test".into(),
-                attribution: crate::coverage_report::ATTRIBUTION_EXACT.into(),
-                phases: recorded.phases,
-                runtime: vec![recorded.snapshot],
-                browser: Vec::new(),
-                server: Vec::new(),
-            });
+                references,
+            ));
             index += 1;
         }
     }
@@ -2439,7 +2442,11 @@ mod tests {
             &mut exit,
         );
         fs::remove_dir_all(&root).ok();
-        (results, String::from_utf8(diagnostics).unwrap(), exit)
+        (
+            results.map(|rs| rs.into_iter().map(|(raw, _)| raw).collect()),
+            String::from_utf8(diagnostics).unwrap(),
+            exit,
+        )
     }
 
     #[cfg(unix)]
