@@ -27512,6 +27512,82 @@ fn a_copied_source_that_cannot_be_pruned_stays_in_the_copy() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn node_test_background_work_belongs_to_the_worker_file() {
+    let project = Project::empty("node-worker-file");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(".gitignore", ".supercov/\n");
+    project.write("src/fee.js", "export function fee(n) { return n * 2; }\n");
+    for (name, body) in [
+        (
+            "load",
+            "const result = fee(3); test('checks', () => assert.equal(result, 6)); test('other', () => {});",
+        ),
+        (
+            "direct",
+            "test('direct', () => assert.equal(fee(3), 6)); test('sibling', () => {});",
+        ),
+        ("unrelated", "test('unrelated', () => {});"),
+    ] {
+        project.write(&format!("test/{name}.test.js"),
+            &format!("import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {{ fee }} from '../src/fee.js';\n{body}\n"));
+    }
+    project
+        .supercov_with(&["--", "node", "--test"], &[("SUPERCOV_MUTANTS", "1")])
+        .succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
+        .json();
+    let mutant = reply["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["mutator"] == "ArithmeticOperator")
+        .unwrap_or_else(|| panic!("{reply}"));
+    let mut names = mutant["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| {
+            reply["tests"][candidate["test"].as_u64().unwrap() as usize]["name"]
+                .as_str()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["checks", "direct", "other", "sibling"], "{mutant}");
+    let result = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(result["summary"]["error"], 0, "{result}");
+    assert!(
+        result["summary"]["killed"].as_u64().unwrap() > 0,
+        "{result}"
+    );
+    // The test runner's environment reaches commands the worker spawns.
+    // The nested process has its own background writer, not the file's.
+    project.write(
+        "child.js",
+        "import 'node:test'; import { fee } from './src/fee.js'; fee(4);\n",
+    );
+    project.write("test/unrelated.test.js",
+        "import test from 'node:test'; import { execFileSync } from 'node:child_process'; test('unrelated', () => execFileSync(process.execPath, ['child.js']));\n");
+    project
+        .supercov_with(&["--", "node", "--test"], &[("SUPERCOV_MUTANTS", "1")])
+        .succeeds();
+    let broad = project
+        .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
+        .json();
+    let same = broad["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == mutant["id"])
+        .unwrap();
+    assert_eq!(same["candidates"].as_array().unwrap().len(), 5, "{broad}");
+}
+
 /// `mutants test --plan`: a mutant no test infected is decided without
 /// running, one no test reached has no coverage, and an infected one runs
 /// against the tests that infected it, and no other.

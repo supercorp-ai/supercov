@@ -38,6 +38,13 @@ function enableNodeCompileCache(directory) {
 }
 enableNodeCompileCache(process.env.SUPERCOV_COMPILE_CACHE);
 
+// NODE_TEST_CONTEXT alone is inherited by commands a test launches.
+// Only the isolated child Node launched for this file owns its background work.
+if (process.env.SUPERCOV_NODE_TEST_PARENT) {
+    if (process.env.SUPERCOV_NODE_TEST_PARENT === String(process.ppid))
+        process[Symbol.for("supercov.nodeTestEntry")] = process.argv[1];
+    delete process.env.SUPERCOV_NODE_TEST_PARENT;
+}
 const PATCHED = Symbol.for("supercov.v8CoverageSpawn");
 // Every child starts through `ChildProcess.prototype.spawn`, Node's test
 // runner's too, whose `spawn` was taken before `child_process` was patched
@@ -46,11 +53,14 @@ if (!globalThis[PATCHED]) {
     globalThis[PATCHED] = true;
     const prototype = childProcess.ChildProcess.prototype;
     const original = prototype.spawn;
+    const isolated = process.execArgv.includes("--test") && !process.env.NODE_TEST_CONTEXT;
     const runner = process.versions.node.startsWith("22.") && process.execArgv.includes("--test");
     prototype.spawn = function supercovSpawn(options) {
         if (runner && /\.m?ts$/.test(options?.args?.at(-1)) &&
             options.envPairs?.some(pair => pair.startsWith("NODE_TEST_CONTEXT=")))
             require("./nodeTypes.cjs").forWorker(options);
+        if (isolated && options?.envPairs?.includes("NODE_TEST_CONTEXT=child-v8"))
+            options.envPairs.push(`SUPERCOV_NODE_TEST_PARENT=${process.pid}`);
         const launched = Reflect.apply(original, this, arguments);
         const pair = Array.isArray(options?.envPairs)
             ? options.envPairs.findLast((entry) => typeof entry === "string" && entry.startsWith("NODE_V8_COVERAGE="))?.slice("NODE_V8_COVERAGE=".length)

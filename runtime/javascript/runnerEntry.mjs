@@ -133,7 +133,9 @@ export async function adaptRunnerEntry(entrypoint) {
     // counting for the run, as it always did.
     if (process.env.NODE_TEST_CONTEXT === "child-v8" && process.env.SUPERCOV_EVIDENCE_DIR && !process.env.SUPERCOV_STRONG && entrypoint) {
         const { writeNodeTestProcessTime } = await import("./runnerEvidence.mjs");
-        process.once("exit", () => writeNodeTestProcessTime(entrypoint, performance.now()));
+        const { flushBufferedBackgroundEvidence } = await import("./runtime.mjs");
+        const runId = process.env.SUPERCOV_RUN_ID;
+        process.once("exit", () => writeNodeTestProcessTime(entrypoint, performance.now(), flushBufferedBackgroundEvidence(runId)));
     }
     if (process.env.NODE_TEST_CONTEXT && process.env.SUPERCOV_EVIDENCE_DIR && entrypoint && !namesNodeTest(entrypoint))
         await recordNodeTestTopLevel(entrypoint);
