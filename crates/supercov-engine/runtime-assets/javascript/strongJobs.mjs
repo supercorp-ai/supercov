@@ -37,7 +37,7 @@
 // path) runs one job at a time from then on, and the pass says so.
 import { fork, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { availableParallelism, constants, cpus } from "node:os";
+import { availableParallelism, constants, cpus, freemem, totalmem } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -74,40 +74,96 @@ export function stopStarted() {
         stop(child);
 }
 
-function parallelism() {
-    const given = Number(process.env.SUPERCOV_STRONG_WORKERS);
+function parallelism(environment) {
+    const given = Number(environment.SUPERCOV_STRONG_WORKERS);
     if (Number.isSafeInteger(given) && given > 0)
         return given;
     const available = typeof availableParallelism === "function" ? availableParallelism() : cpus().length;
     return Math.max(1, available - 1);
 }
 
-// At most `size` jobs at once: the lowest `priority` first, and first come
-// first served among equals.
-export function slots(size) {
-    let free = size;
+// A test waiting on a timer or another process may hold its slot for
+// seconds. Use idle CPU only while such jobs run, up to one more per job.
+// A smaller CPU set than the host's makes its idle time unreliable.
+function availableCapacity(size) {
+    const processors = cpus();
+    let elapsed = 0, idle = 0;
+    for (const { times } of processors) {
+        elapsed += times.user + times.nice + times.sys + times.idle + times.irq;
+        idle += times.idle;
+    }
+    const room = Math.min(process.availableMemory(), freemem());
+    return { elapsed, idle, enough: processors.length === size + 1 && room >= Math.max(2 ** 30, totalmem() / 4) };
+}
+
+// Lowest priority number first, first come first served among equals.
+// Without load samples the limit stays fixed, including for serial jobs.
+export function slots(size, sample) {
+    let limit = size;
+    const active = new Set();
     const waiting = [];
-    return async function run(work, priority = 0) {
-        if (free > 0)
-            free -= 1;
+    let timer, previous;
+    function activate(job) {
+        job.begun = performance.now();
+        active.add(job);
+        run.peak = Math.max(run.peak, active.size);
+    }
+    function admit() {
+        while (waiting.length && active.size < limit) {
+            const job = waiting.shift();
+            activate(job);
+            job.resolve();
+        }
+    }
+    function adjust() {
+        const next = sample(size);
+        const idle = (next.idle - previous.idle) / (next.elapsed - previous.elapsed);
+        previous = next;
+        const now = performance.now();
+        let slow = 0;
+        for (const job of active)
+            if (now - job.begun >= 1000)
+                slow += 1;
+        if (!slow || !next.enough || !waiting.length)
+            limit = size;
+        else {
+            const step = idle > 0.2 ? 1 : idle < 0.04 ? -1 : 0;
+            limit = Math.max(size, Math.min(size * 2, size + slow, limit + step));
+        }
+        // Never interrupt a running test when the limit drops.
+        admit();
+    }
+    async function run(work, priority = 0) {
+        const job = { priority };
+        if (sample && !timer) {
+            previous = sample(size);
+            timer = setInterval(adjust, 250);
+            timer.unref();
+        }
+        if (active.size < limit)
+            activate(job);
         else {
             await new Promise((resolve) => {
-                // After every waiting job of its priority or a lower one.
-                const at = waiting.findIndex((other) => other.priority > priority);
-                waiting.splice(at < 0 ? waiting.length : at, 0, { priority, resolve });
+                job.resolve = resolve;
+                const at = waiting.findIndex(other => other.priority > priority);
+                waiting.splice(at < 0 ? waiting.length : at, 0, job);
             });
         }
         try {
             return await work();
         }
         finally {
-            const next = waiting.shift();
-            if (next)
-                next.resolve();
-            else
-                free += 1;
+            active.delete(job);
+            admit();
+            if (timer && !active.size) {
+                clearInterval(timer);
+                timer = undefined;
+                limit = size;
+            }
         }
-    };
+    }
+    run.peak = 0;
+    return run;
 }
 
 // Every file under `directory`, recursively.
@@ -579,7 +635,8 @@ export function buildOnce(build, { root, environment, log }) {
     });
 }
 
-export async function drive({ command, build, plan, resultsPath, root = process.cwd(), workers = parallelism(), environment = process.env, graceMs = 10_000, baselineGraceMs = 60_000, aloneGraceMs = graceMs }) {
+export async function drive({ command, build, plan, resultsPath, root = process.cwd(), workers: requested, environment = process.env, graceMs = 10_000, baselineGraceMs = 60_000, aloneGraceMs = graceMs }) {
+    const workers = requested ?? parallelism(environment);
     const started = Date.now();
     // Once the pass is told to stop (`stopped-at` beside the results), its
     // jobs are stopped under their tests: one that ends then says nothing of
@@ -701,7 +758,10 @@ export async function drive({ command, build, plan, resultsPath, root = process.
             writeFileSync(join(wasmTools, name), WASM_OUT, { mode: 0o755 });
     }
     const wasmOutUsed = () => existsSync(join(wasmTools, "used"));
-    const parallel = slots(workers);
+    const adaptive = nodeResident && !rebuilds && workers > 1 && requested === undefined &&
+        !environment.SUPERCOV_STRONG_WORKERS && typeof process.availableMemory === "function" &&
+        known.every(file => residentFor(file) === nodeHosts);
+    const parallel = slots(workers, adaptive ? availableCapacity : undefined);
     const serial = slots(1);
     const run = !rebuilds ? parallel : async (work, priority) => {
         if (wasmOutUsed())
@@ -1250,7 +1310,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     vitestHosts.close();
     avaHosts.close();
     nodeHosts.close();
-    write({ summary: true, driver: "jobs", workers, ...profile, durationMs: Date.now() - started });
+    write({ summary: true, driver: "jobs", workers, peakWorkers: Math.max(parallel.peak, serial.peak), ...profile, durationMs: Date.now() - started });
     return 0;
 }
 
