@@ -306,6 +306,63 @@ fn a_rust_run_lists_cargo_mutants_mutants_and_runs_them_from_one_build() {
     assert_eq!(returned, "infected", "{probed}");
 }
 
+/// A prior timeout schedules a fresh attempt. A baseline, then an isolated
+/// control, must both pass before that attempt can decide the mutant.
+#[test]
+fn an_earlier_timeout_runs_again_and_can_now_be_killed() {
+    let project = Project::empty("rust-timeout-history");
+    let log = Project::empty("rust-timeout-controls");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write("src/lib.rs", "pub fn inc(x: u32) -> u32 {\n    x + 1\n}\n");
+    project.write(".gitignore", "target\n.supercov\n");
+    project.write(
+        "tests/t.rs",
+        &format!(
+            r#"#[test]
+fn check() {{
+    if std::env::var_os("SUPERCOV_ACTIVE_MUTANT").is_none() {{
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).create(true).open({:?}).unwrap();
+        f.write_all(b"c").unwrap();
+    }}
+    let pair = [mini::inc(1), mini::inc(2)];
+    assert_eq!(pair, [2, 3]);
+}}
+"#,
+            log.root.join("controls")
+        ),
+    );
+    project.git(&["init", "-q"]);
+    project.commit("count increments");
+    let pass = |limit| {
+        project
+            .supercov_with(
+                &["mutants", "--json", "--", "cargo", "test"],
+                &[("SUPERCOV_MUTANT_HIT_LIMIT", limit)],
+            )
+            .json()
+    };
+    let before = pass("1");
+    let timeouts = before["summary"]["timeout"].as_u64().unwrap();
+    assert!(timeouts > 0, "{before}");
+    project.edit("tests/t.rs", "mini::inc(2)", "mini::inc(3)");
+    project.edit("tests/t.rs", "[2, 3]", "[2, 4]");
+    project.commit("exercise a different input");
+    log.write("controls", "");
+    let after = pass("0");
+    assert_eq!(after["summary"]["timeout"], 0, "{after}");
+    assert_eq!(after["summary"]["error"], 0, "{after}");
+    assert!(
+        after["summary"]["killed"].as_u64().unwrap() >= timeouts,
+        "{after}"
+    );
+    // One measurement, one shared baseline and a new control per timeout.
+    assert_eq!(log.read("controls").len() as u64, 2 + timeouts, "{after}");
+}
+
 /// Under `cargo nextest run` each test runs through nextest with the
 /// project's configuration: a test that needs what a setup script exports
 /// passes its baseline and kills the mutants it tells apart.

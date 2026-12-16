@@ -1448,6 +1448,7 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
         first_tier,
         &killers,
         &same_code.duplicates,
+        &carried.schedule,
         &file_wall_ms,
     )?;
     let verdicts = read_saved(run);
@@ -3342,6 +3343,7 @@ fn execute(
     first_tier: supercov_engine::strong_tiers::Sizing,
     killers: &supercov_engine::strong_tiers::Killers,
     duplicates: &std::collections::BTreeMap<String, String>,
+    schedule: &Schedule,
     file_wall_ms: &std::collections::BTreeMap<String, u64>,
 ) -> Result<Executed, Stop> {
     // Decided without running.
@@ -3514,6 +3516,7 @@ fn execute(
                         budget,
                         factor,
                         round_tiers,
+                        schedule,
                         file_wall_ms,
                     );
                     let (mut verdicts, passes, mut passed) = read_results(&results);
@@ -3625,6 +3628,7 @@ fn run_language(
     budget: Option<Budget>,
     factor: f64,
     tiers: &Tiers,
+    schedule: &Schedule,
     file_wall_ms: &std::collections::BTreeMap<String, u64>,
 ) -> Result<i32, String> {
     let plan_path = work.join("plan.json");
@@ -3642,6 +3646,27 @@ fn run_language(
     // The driver's time limit for an attempt goes with the plan it runs.
     let mut written = serde_json::to_value(&pass_plan).expect("plain data serializes");
     written["timeoutFactor"] = json!(factor);
+    // A pass has at least one mutant for this driver. Resolve hints
+    // against this plan, after tiers and prior progress narrowed it.
+    pass_plan
+        .mutants
+        .iter()
+        .enumerate()
+        .for_each(|(index, mutant)| match language {
+            supercov_engine::mutant_list::JAVASCRIPT => {
+                if let Some(test) = schedule
+                    .killers
+                    .get(&mutant.id)
+                    .and_then(|name| killer(&plan.tests, name))
+                {
+                    written["mutants"][index]["previousKiller"] = json!(plan.tests[test].id);
+                }
+            }
+            supercov_engine::mutant_list::RUST if schedule.timed_out.contains(&mutant.id) => {
+                written["mutants"][index]["previousTimeout"] = json!(true);
+            }
+            _ => {}
+        });
     if !file_wall_ms.is_empty() {
         written["fileWallMs"] = json!(file_wall_ms);
     }
@@ -3764,10 +3789,19 @@ fn summary(
     })
 }
 
+#[derive(Debug, Default)]
+struct Schedule {
+    killers: std::collections::BTreeMap<String, String>,
+    timed_out: std::collections::BTreeSet<String>,
+}
+
 /// What `carry_over` kept of earlier runs' verdicts, and why it kept no
 /// more.
 #[derive(Debug, Default)]
 struct Carried {
+    // A previous attempt can suggest which file to try first, or which
+    // Rust case to schedule alone. It never grants a verdict or a pass.
+    schedule: Schedule,
     /// The verdicts kept from each earlier run, newest run first.
     from: Vec<KeptFrom>,
     /// Whether every run kept from was measured on the files as they are.
@@ -3953,6 +3987,20 @@ fn carry_over(
                     kept.insert(id, verdict);
                 }
                 Err(why) => {
+                    if !refused.contains_key(&id)
+                        && let Some(verdict) =
+                            matched.get(&id).and_then(|then| document.mutants.get(then))
+                    {
+                        match (verdict.status.as_str(), verdict.tests, &verdict.killed_by) {
+                            ("timeout", 1, _) => {
+                                carried.schedule.timed_out.insert(id.clone());
+                            }
+                            ("killed", _, Some(name)) => {
+                                carried.schedule.killers.insert(id.clone(), name.clone());
+                            }
+                            _ => {}
+                        }
+                    }
                     refused.entry(id).or_insert(why);
                 }
             }

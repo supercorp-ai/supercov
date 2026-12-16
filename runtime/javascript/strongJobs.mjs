@@ -1087,6 +1087,10 @@ export async function drive({ command, build, plan, resultsPath, root = process.
         let ran = 0;
         let unjudged;
         const left = [...groups];
+        // An earlier killer only orders a file this pass will already
+        // run. A miss continues the same batches and controls.
+        const hinted = mutant.previousKiller;
+        const first = hinted === undefined ? -1 : left.findIndex(group => group.tests.includes(hinted));
         // Its first file alone, as most killed mutants die in it; then the
         // rest in batches of 4, 16, ... side by side, the likeliest first: a
         // survivor needs them all, and one after another its files were the
@@ -1095,17 +1099,32 @@ export async function drive({ command, build, plan, resultsPath, root = process.
             const batch = [];
             while (batch.length < size && left.length > 0) {
                 // Ties go to the cheapest, as the groups are sorted by cost.
-                const at = left.reduce((best, group, index) => (promise(group) > promise(left[best]) ? index : best), 0);
+                const at = stage === 0 && first >= 0
+                    ? first
+                    : left.reduce((best, group, index) => (promise(group) > promise(left[best]) ? index : best), 0);
                 batch.push(...left.splice(at, 1));
             }
-            const verdicts = await Promise.all(batch.map(async (group) => {
-                const verdict = await tryFile(mutant, group, stage);
-                const seen = killsOf.get(group.file) ?? { ran: 0, kills: 0 };
-                seen.ran += 1;
-                if (verdict.status === "killed" || verdict.status === "timeout")
-                    seen.kills += 1;
-                killsOf.set(group.file, seen);
-                return verdict;
+            // Keep the workers busy across mutants. For a wide batch, stop
+            // handing out files after a kill. Finish all earlier files so
+            // the first kill in batch order still wins, even on a timeout.
+            const verdicts = [];
+            const queue = batch.entries();
+            let killed = false;
+            const width = Math.min(batch.length, Math.ceil(workers / remaining));
+            await Promise.all(Array.from({ length: width }, async () => {
+                for (const [index, group] of queue) {
+                    if (killed)
+                        break;
+                    const verdict = await tryFile(mutant, group, stage);
+                    const seen = killsOf.get(group.file) ?? { ran: 0, kills: 0 };
+                    seen.ran += 1;
+                    if (verdict.status === "killed" || verdict.status === "timeout")
+                        seen.kills += 1;
+                    killsOf.set(group.file, seen);
+                    verdicts[index] = verdict;
+                    if (verdict.status === "killed")
+                        killed = true;
+                }
             }));
             ran += verdicts.reduce((sum, verdict) => sum + verdict.tests, 0);
             // A kill decides it, then a timeout. A file that could not test
@@ -1201,10 +1220,13 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     // way at once, enough to keep every worker busy while some wait on a
     // file's baseline; a mutant that starts later picks its first file from
     // what the pass learned.
+    let remaining = pending.length;
     const queue = pending.values();
     await Promise.all(Array.from({ length: Math.min(pending.length, 8 * workers) }, async () => {
-        for (const task of queue)
+        for (const task of queue) {
             await runMutant(...task);
+            remaining -= 1;
+        }
     }));
     jestHosts.close();
     mochaHosts.close();

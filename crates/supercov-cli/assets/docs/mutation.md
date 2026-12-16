@@ -691,6 +691,12 @@ no mutants shows none of this.
 - **Jest and Mocha** run in resident runners, as StrykerJS's do; `node:test`,
   AVA, node-tap, `bun:test` and Vitest Browser Mode run one test file per
   start of the command, with the mutant on from its start.
+  When an edit invalidates a kill, the pass tries the previous killer's
+  file first if that test is still a candidate. If the file passes,
+  the other candidates still run. The old kill supplies no verdict.
+  Even on a first pass, a confirmed kill stops further files in that
+  batch from starting. Any earlier files still running finish so the
+  first failure in the chosen order gets credit.
   Jobs run side by side, several of one test file at once. A test file that
   does not run beside a copy of itself as it does alone (a server on a fixed
   port, a fixed temporary path) would let one job's tests reach another's
@@ -781,7 +787,10 @@ for mutants, are not read.
 - **Time limits** are cargo-mutants': a test's baseline × 5, at least 20 s.
   A test past its limit beside other tests runs again alone, after a run of
   it without the mutant sets its limit, so a busier machine makes no
-  timeout.
+  timeout. If a switched mutant timed out on its first test in an earlier
+  run, the current first test can start in isolation. It still gets a
+  baseline, a fresh run without the mutant and the full time limit. A
+  later test that times out gets its own fresh control.
 - **Stopping**: `--budget` and a signal stop the pass at once, its test
   processes with it; nothing a stop cut short is judged, and each candidate a
   mutant already passed is kept for the next pass.

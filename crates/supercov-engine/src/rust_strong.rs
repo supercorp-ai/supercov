@@ -145,6 +145,7 @@ struct Job {
     /// is switched into the build only to find whether it compiles, and
     /// runs nothing.
     check_only: bool,
+    previous_timeout: bool,
     /// How many of its candidates passed with it in earlier passes, which
     /// this one does not run again (`passedBefore` in `plan.json`).
     passed_before: usize,
@@ -332,8 +333,8 @@ enum Ended {
     Slow(Slow),
 }
 
-/// A mutant to judge again alone: the tests whose process ran past its
-/// limit (one libtest case, or a package's doctests), and the candidates it
+/// A mutant to judge alone: the tests to control (a predicted slow case
+/// or the group whose process ran past its limit), and the candidates it
 /// already passed, which it does not run again.
 struct Slow {
     tests: Vec<usize>,
@@ -642,6 +643,24 @@ fn pass(
         std::iter::from_fn(|| switchable.get(next.fetch_add(1, Ordering::Relaxed))).for_each(
             |at| {
                 let job = &jobs[*at];
+                // A timeout on the first attempt predicts another slow
+                // mutant, even if a different test is cheapest now. Run
+                // today's first libtest case alone with its usual baseline,
+                // fresh control and full limit. No old result counts.
+                if job.previous_timeout
+                    && let Some(&first) = job.candidates.first()
+                    && tests[first].runner != "rustdoc"
+                    && usable(first)
+                {
+                    slow.lock().expect("slow").push((
+                        *at,
+                        Slow {
+                            tests: vec![first],
+                            passed: Vec::new(),
+                        },
+                    ));
+                    return;
+                }
                 let named = format!("{}#{}", job.file, job.ordinal);
                 let ended = run_job(
                     job,
@@ -660,16 +679,17 @@ fn pass(
         );
     });
 
-    // Each mutant whose test ran past its limit beside others, again alone,
-    // one at a time.
+    // Judge slow mutants one at a time. If a later candidate also runs
+    // past its limit, it needs its own fresh control.
     let mut slow = slow.into_inner().expect("slow");
     slow.sort_by_key(|(at, _)| *at);
-    for (at, again) in &slow {
-        let job = &jobs[*at];
+    for (at, first) in slow {
+        let job = &jobs[at];
         let named = format!("{}#{}", job.file, job.ordinal);
-        let ended = judge_alone(
+        let mut again = first;
+        while let Some(later) = count(judge_alone(
             job,
-            again,
+            &again,
             &tests,
             &runner,
             &runner,
@@ -677,8 +697,9 @@ fn pass(
             &baselines,
             Some(&named),
             &results,
-        );
-        count(ended);
+        )) {
+            again = later;
+        }
     }
 
     let switched_tests = phase.elapsed();
@@ -769,8 +790,9 @@ fn pass(
                 );
                 // Its build holds it with no switch: its tests run again
                 // without it in the switched build.
-                if let Some(again) = count(ended) {
-                    count(judge_alone(
+                let mut next = count(ended);
+                while let Some(again) = next {
+                    next = count(judge_alone(
                         job,
                         &again,
                         &tests,
@@ -893,6 +915,7 @@ fn planned_jobs(
             mutant: mutant.clone(),
             candidates,
             check_only,
+            previous_timeout: planned["previousTimeout"] == true,
             passed_before: planned["passedBefore"].as_u64().unwrap_or(0) as usize,
         });
     }
@@ -2607,8 +2630,7 @@ impl<'r> Baselines<'r> {
     }
 }
 
-/// Judges again, alone, a mutant whose test ran past its limit beside the
-/// pass's other tests: that test (or package's doctests) runs again without
+/// Judges a slow mutant alone: its test (or package's doctests) runs without
 /// the mutant first, in `plain`, and its limit is then 5 times the slower of
 /// that run and its baseline, at least 20 s; then the mutant runs, in `mutated`,
 /// against the candidates it has not passed. Only a test past that limit is
@@ -2643,7 +2665,7 @@ fn judge_alone(
                 again.passed.len(),
                 started,
                 Some(format!(
-                    "{} ran past its limit with the mutant, and did not pass without it when run again",
+                    "{} did not pass without it when run again",
                     tests[again.tests[0]].id
                 )),
             );
@@ -2678,7 +2700,7 @@ fn judge_alone(
 /// Runs one mutant against its candidates and writes its verdict: in the
 /// switched build with `ordinal` active, or in a build of its own (`None`).
 /// Judged `again` (`judge_alone`), it skips the candidates it passed and a
-/// test past its limit is a `timeout`; otherwise such a test leaves it
+/// controlled test past its limit is a `timeout`; another slow test leaves it
 /// [`Ended::Slow`].
 #[allow(clippy::too_many_arguments)]
 fn run_job(
@@ -2739,9 +2761,8 @@ fn run_job(
             // the next pass, which runs it against the candidates it has not
             // passed.
             Outcome::Stopped => return Some(Ended::Stopped),
-            // Past its limit, beside other tests: the limit may be the
-            // machine's load. It is judged again alone.
-            Outcome::TimedOut if again.is_none() => {
+            // Only a timeout on the group just controlled is conclusive.
+            Outcome::TimedOut if again.is_none_or(|slow| slow.tests != members) => {
                 return Some(Ended::Slow(Slow {
                     tests: members,
                     passed: passed.clone(),
@@ -3618,13 +3639,19 @@ mod tests {
         plan["tests"].as_array_mut().unwrap().push(json!({
             "id": "src/lib.rs - a (line 1)", "file": "src/lib.rs", "name": "src/lib.rs - a (line 1)", "runner": "rustdoc"
         }));
+        // A prior timeout cannot force a skipped candidate to run, a
+        // doctest out of its group, or a mutant without tests to run.
+        plan["tests"].as_array_mut().unwrap().push(json!({
+            "id": "tests/t.rs::skipped", "runner": "rust-libtest", "runnable": false
+        }));
         // Body to 0: `err`; to 1: `out`; `+` to `-`: the doctest; `*`: none.
         for (mutant, candidates) in plan["mutants"].as_array_mut().unwrap().iter_mut().zip([
             vec![0],
-            vec![1],
+            vec![3, 1],
             vec![2],
             vec![],
         ]) {
+            mutant["previousTimeout"] = json!(true);
             mutant["candidates"] = json!(
                 candidates
                     .iter()
@@ -3645,6 +3672,10 @@ mod tests {
             status("src/lib.rs:5:5-5:10:FnValue:1"),
             "timeout",
             "{found:?}"
+        );
+        assert_eq!(
+            found["src/lib.rs:5:5-5:10:FnValue:1"]["killedBy"],
+            "tests/t.rs::out"
         );
         let doctest = &found["src/lib.rs:5:7-5:8:BinaryOperator:-"];
         assert_eq!(doctest["status"], "timeout", "{found:?}");
@@ -4355,6 +4386,43 @@ mod tests {
                 .values()
                 .any(|record| record["status"] == "survived" && record["tests"] == 0)
         );
+        // A predicted timeout passes its first test (k). The next (one)
+        // times out once. It needs its own control before it can decide
+        // the mutant, and k must not run a second time with the mutant.
+        one["mutants"][0]["previousTimeout"] = json!(true);
+        one["mutants"][0]["candidates"] = json!([{"test": 1}, {"test": 0}]);
+        std::fs::write(&request.plan, serde_json::to_vec(&one).unwrap()).unwrap();
+        request.results = root.join("later-timeout.jsonl");
+        let plain = request.command[0].clone();
+        request.command[0] = script(
+            &root.join("bin/later/cargo"),
+            r#"if [ "$1 $2" = "nextest run" ]; then
+    case "$*" in *'test(=one)'*) name=one ;; *) name=k ;; esac
+    log="$0.attempts"
+    if [ -z "$SUPERCOV_ACTIVE_MUTANT" ]; then
+        echo "plain $name" >> "$log"
+    else
+        echo "mutant $name" >> "$log"
+        if [ "$name" = one ] && [ "$(grep -c 'plain one' "$log")" = 1 ]; then
+            echo '   TIMEOUT [ 1.000s] one' >&2
+            exit 100
+        fi
+    fi
+fi
+exec cargo "$@"
+"#,
+        );
+        assert_eq!(run_strong_rust(&request, &mut Vec::new()), Ok(0));
+        let found = verdicts(&request);
+        let later = &found["src/lib.rs:2:7-2:8:BinaryOperator:-"];
+        assert_eq!(later["status"], "killed", "{found:?}");
+        assert_eq!(later["tests"], 2, "{found:?}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("bin/later/cargo.attempts")).unwrap(),
+            "plain k\nplain k\nmutant k\nplain one\nmutant one\nplain one\nmutant one\n"
+        );
+        request.command[0] = plain;
+        std::fs::write(&request.plan, serde_json::to_vec(&plan).unwrap()).unwrap();
         // A listing that is not JSON, a binary nextest names without a path
         // or with one that is gone, and a `cargo` that is gone.
         for (case, body, expected) in [

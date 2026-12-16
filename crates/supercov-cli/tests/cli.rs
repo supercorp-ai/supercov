@@ -28932,6 +28932,64 @@ fn a_shard_s_run_that_cannot_be_made_from_a_restored_one_stops_the_command() {
     );
 }
 
+#[test]
+fn the_previous_killer_orders_a_current_file_but_cannot_supply_a_verdict() {
+    let project = Project::empty("mutant-file-order");
+    project.write("package.json", r#"{ "type": "module" }"#);
+    project.write(".gitignore", ".supercov\n");
+    project.write("src/inc.js", "export function inc(x) { return x + 1; }\n");
+    let file = |name: &str, check: &str, delay: &str| {
+        project.write(
+            &format!("test/{name}.test.js"),
+            &format!(
+                "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {{ inc }} from '../src/inc.js';\ntest('{name}', async () => {{ {delay} {check} }});\n"
+            ),
+        );
+    };
+    let weak = "assert.equal(typeof inc(3), 'number');";
+    let exact = "assert.equal(inc(3), 4);";
+    let delay = "await new Promise(resolve => setTimeout(resolve, 65));";
+    let pass = |message| {
+        project.commit(message);
+        let run = project
+            .supercov(&["mutants", "--json", "--", "node", "--test"])
+            .json();
+        assert_eq!(run["summary"]["error"], 0, "{run}");
+        let saved: serde_json::Value = serde_json::from_str(&project.read(&format!(
+            ".supercov/runs/{}/strong-mutation.json",
+            run["run"].as_str().unwrap()
+        )))
+        .unwrap();
+        let (_, verdict) = saved["mutants"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| id.contains("ArithmeticOperator"))
+            .unwrap_or_else(|| panic!("{saved}"));
+        verdict.clone()
+    };
+    project.git(&["init", "-q"]);
+    file("early", weak, "");
+    file("late", exact, delay);
+    let first = pass("only the slower test checks the sum");
+    assert_eq!(first["killedBy"], "late", "{first}");
+    // Both files now kill the mutant. The earlier killer runs first, even
+    // though its test takes longer and both files have changed.
+    file("early", exact, "");
+    file("late", "assert.equal(inc(4), 5);", delay);
+    let both = pass("both tests check the sum");
+    assert_eq!(both["killedBy"], "late", "{both}");
+    assert_eq!(both["tests"], 1, "{both}");
+    file("late", weak, delay);
+    let other = pass("the earlier killer now misses");
+    assert_eq!(other["killedBy"], "early", "{other}");
+    assert_eq!(other["tests"], 2, "{other}");
+    file("early", weak, "");
+    let last = pass("neither test checks the sum");
+    assert_eq!(last["status"], "survived", "{last}");
+    assert_eq!(last["tests"], 2, "{last}");
+}
+
 /// Verdicts carried forward across commits are those a fresh pass reaches.
 /// A project measured and passed whole on its first commit, then one commit
 /// after another, each touching code, tests, helpers or configuration in its
