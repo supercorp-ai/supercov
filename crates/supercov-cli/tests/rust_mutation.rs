@@ -899,3 +899,48 @@ fn equal() { assert!(at_least(3)); }
         "the operands were eq, where `<` gives the other value"
     );
 }
+
+/// Naming one example in full used to run every doctest in its package.
+/// `double_other (line 11)` shares both "double" and "1)" with the first
+/// example. It must never get a chance to kill a mutant of `double`.
+#[test]
+fn rustdoc_runs_only_the_examples_that_reached_each_mutant() {
+    let project = Project::empty("rust-doc-selection");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"example\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"/// ```
+/// assert_eq!(example::double(2), 4);
+/// ```
+/// ```
+/// assert!(example::double(3) > 0);
+/// ```
+pub fn double(n: u32) -> u32 {
+    n * 2
+}
+
+/// ```
+/// assert!(std::env::var_os("SUPERCOV_ACTIVE_MUTANT").is_none());
+/// ```
+pub fn double_other() {}
+"#,
+    );
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(reply["summary"]["error"], 0, "{reply}");
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let sum = strong_of(&listed, "src/lib.rs:8:7-8:8:BinaryOperator:+");
+    assert_eq!(sum["status"], "survived", "{sum}");
+    let divided = strong_of(&listed, "src/lib.rs:8:7-8:8:BinaryOperator:/");
+    assert_eq!(
+        divided["killedBy"], "src/lib.rs - double (line 1)",
+        "{divided}"
+    );
+}
