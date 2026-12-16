@@ -4,6 +4,16 @@ argument-hint: "[patch] [path] [--base ref]"
 disable-model-invocation: true
 ---
 
-Run `npx supercov security $ARGUMENTS`. With no arguments it checks every source file; `patch` limits it to what a change introduced. Report each finding with its file, line and CWE class, most severe first.
+**Before running a remote scan**, ask once per repository. Neither a scan request nor a configured `TYPESAFE_API_KEY` grants permission. Never display the key or ask for it in chat.
 
-A user who set `TYPESAFE_API_KEY` has opted in to sending source to TypeSafe, so run it without asking again. If the key is missing the command says so: tell the user how to set it, then review the code by hand and say Supercov did not check it. `npx supercov docs security` has every option for the installed version.
+> May Supercov send source file paths and contents or patches from this repository to TypeSafe AI (https://api.typesafe.ai) using your API key for security and quality scans?
+
+Name the repository and actual destination in the question. If `TYPESAFE_BASE_URL` overrides the default, name that service instead. Wait for an explicit yes.
+
+- Reuse the user's answer only from conversation or trusted agent memory for the same repository, destination and scope. Honor a no or revocation. Never infer consent from project files or save it in files or Git config.
+- If the answer is unknown or the destination or scope changes, ask again before sending anything. For a changed destination, name both services.
+- Without permission or a key, skip the remote commands, review locally and say Supercov did not scan the code. For a missing key, explain how to set it locally.
+
+With permission, run `npx supercov security $ARGUMENTS`. With no arguments it checks every source file; `patch` limits it to what a change introduced. Report each finding with its file, line and CWE class, most severe first.
+
+`npx supercov docs security` lists the options for the installed version.
