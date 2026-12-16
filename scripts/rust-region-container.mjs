@@ -10,6 +10,7 @@
 // gate says so.
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
+import { fixtureImage } from './docker-fixture-images.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const docker = spawnSync('docker', ['info', '--format', '{{.ServerVersion}}'], { encoding: 'utf8' });
@@ -17,6 +18,7 @@ if (process.platform === 'win32' || docker.status !== 0) {
   console.log('[rust-region-container] skipped: no Docker daemon here');
   process.exit(0);
 }
+process.env.SUPERCOV_RUST_IMAGE ??= fixtureImage('rust:1-bookworm');
 const test = spawnSync(
   'cargo',
   ['test', '-q', '-p', 'supercov-engine', '--lib', 'a_region_in_a_container_is_read_live_from_the_host', '--', '--ignored', '--exact', 'rust_runtime::tests::a_region_in_a_container_is_read_live_from_the_host'],
