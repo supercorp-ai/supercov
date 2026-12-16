@@ -76,6 +76,45 @@ struct AttemptRecord {
     duration_ms: u64,
 }
 
+/// Claim a unique location before running any test. The coordinator and
+/// a user-configured target runner validate and record attempts identically.
+struct PendingAttempt {
+    identity: crate::rust_runner_attempt::NextestAttemptIdentity,
+    evidence: PathBuf,
+}
+
+impl PendingAttempt {
+    fn claim(
+        root: &Path,
+        identity: RustRunnerInvocationIdentity,
+    ) -> Result<Option<Self>, RustTestRunnerError> {
+        match identity {
+            RustRunnerInvocationIdentity::CargoSingleAttempt => Err(RustTestRunnerError::Context(
+                "the nextest runner was invoked without nextest's identity".into(),
+            )),
+            RustRunnerInvocationIdentity::NextestList(_) => Ok(None),
+            RustRunnerInvocationIdentity::NextestAttempt(identity) => {
+                let evidence =
+                    claim_attempt(&root.join(ATTEMPTS_DIRECTORY), &identity.runner_attempt_id)?;
+                Ok(Some(Self { identity, evidence }))
+            }
+        }
+    }
+
+    fn finish(self, exit_code: i32, duration_ms: u64) -> AttemptRecord {
+        AttemptRecord {
+            binary_id: self.identity.invocation.binary_id,
+            test_name: self.identity.test_name,
+            attempt: self.identity.retry + 1,
+            total_attempts: self.identity.total_attempts,
+            runner_attempt_id: self.identity.runner_attempt_id,
+            exit_code,
+            evidence: self.evidence,
+            duration_ms,
+        }
+    }
+}
+
 /// A test binary nextest listed, joined to the Cargo target it was built from.
 #[derive(Debug, Clone)]
 struct NextestArtifact {
@@ -150,7 +189,8 @@ pub(crate) fn run_nextest(
     // Read only when it is a release new enough to run test by test.
     let version = parse_nextest_version_output(&version.stdout)
         .map_err(|error| RustTestRunnerError::Context(error.to_string()))?;
-    if crate::rust_runner_attempt::newer_than_checked(&version) {
+    let newer = crate::rust_runner_attempt::newer_than_checked(&version);
+    if newer {
         writeln!(
             diagnostics,
             "[supercov] cargo-nextest {version} is newer than the releases Supercov is tested with; it runs as they do, and a test it does not name to its runner stops the run"
@@ -207,7 +247,30 @@ pub(crate) fn run_nextest(
         TestListSummary::parse_json(String::from_utf8_lossy(&listed.stdout)).map_err(|error| {
             RustTestRunnerError::CargoJson(format!("invalid nextest test listing: {error}"))
         })?;
-    let metadata = cargo(&cargo_metadata_arguments(invocation))
+    // Let nextest build and select packages in its own workspace first.
+    // Reuse only this listing, never a build from a previous run. For the
+    // supported native case the graph nextest needs is Cargo metadata with
+    // all features and the selected platform. It is also our source map from
+    // package IDs to test files.
+    let reuse = catalog
+        .rust_build_meta
+        .platforms
+        .as_ref()
+        .filter(|platforms| platforms.targets.is_empty())
+        .filter(|_| !newer)
+        .zip(listing.reuse_options);
+    let mut metadata_arguments = listing.metadata_arguments;
+    if let Some((platforms, _)) = &reuse {
+        metadata_arguments.extend([
+            "--all-features".into(),
+            "--filter-platform".into(),
+            platforms.host.platform.triple.clone(),
+        ]);
+        metadata_arguments.extend(runner_configuration.iter().cloned());
+    } else {
+        metadata_arguments.push("--no-deps".into());
+    }
+    let metadata = cargo(&metadata_arguments)
         // fault-site: rust-owned-nextest.run-nextest.launch-output-3
         .launch_output()
         .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
@@ -217,10 +280,10 @@ pub(crate) fn run_nextest(
             &metadata.stderr,
         )));
     }
-    let metadata: CargoMetadataOutput =
-        serde_json::from_slice(&metadata.stdout).map_err(|error| {
-            RustTestRunnerError::CargoJson(format!("invalid Cargo metadata: {error}"))
-        })?;
+    let graph = metadata.stdout;
+    let metadata: CargoMetadataOutput = serde_json::from_slice(&graph).map_err(|error| {
+        RustTestRunnerError::CargoJson(format!("invalid Cargo metadata: {error}"))
+    })?;
     let artifacts = nextest_artifacts(
         &project.workspace_root,
         &project.target_directory,
@@ -230,15 +293,82 @@ pub(crate) fn run_nextest(
 
     // The run itself, streaming nextest's own output.
     let command = invocation.command_position();
+    #[cfg(unix)]
+    let local = if reuse.is_some()
+        && runner_plan
+            .targets
+            .iter()
+            .all(|target| target.underlying.is_none())
+    {
+        Some(LocalRunner::install(root)?)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let runner_configuration = match &local {
+        Some(runner) => {
+            // The listing already checked the target names and UTF-8 paths.
+            // A native runner needs only the address of this run's socket.
+            let argv =
+                serde_json::json!([root.join("runner"), runner.directory.path().join("control")]);
+            runner_plan
+                .targets
+                .iter()
+                .flat_map(|target| {
+                    let triple = serde_json::Value::from(target.target.as_str());
+                    ["--config".into(), format!("target.{triple}.runner={argv}")]
+                })
+                .collect()
+        }
+        None => runner_configuration,
+    };
     let mut run_arguments = invocation.arguments[..command + 2].to_vec();
     run_arguments.extend(runner_configuration.iter().cloned());
-    run_arguments.extend(invocation.arguments[command + 2..].iter().cloned());
+    if let Some((_, options)) = reuse {
+        let binaries = nextest_metadata::BinaryListSummary {
+            rust_build_meta: catalog.rust_build_meta.clone(),
+            rust_binaries: catalog
+                .rust_suites
+                .iter()
+                .map(|(id, suite)| (id.clone(), suite.binary.clone()))
+                .collect(),
+        };
+        let graph_path = root.join("graph.json");
+        let binary_path = root.join("binaries.json");
+        // fault-site: rust-owned-nextest.write-graph
+        fs::write(&graph_path, graph).map_err(io_error)?;
+        // fault-site: rust-owned-nextest.write-binaries
+        fs::write(
+            &binary_path,
+            serde_json::to_vec(&binaries).expect("plain data serializes"),
+        )
+        .map_err(io_error)?;
+        run_arguments.extend([
+            "--cargo-metadata".into(),
+            graph_path.to_string_lossy().into_owned(),
+            "--binaries-metadata".into(),
+            binary_path.to_string_lossy().into_owned(),
+        ]);
+        run_arguments.extend(options);
+    } else {
+        run_arguments.extend(invocation.arguments[command + 2..].iter().cloned());
+    }
     if !invocation.runner_arguments.is_empty() {
         run_arguments.push("--".into());
         run_arguments.extend(invocation.runner_arguments.iter().cloned());
     }
-    let status = crate::child_signal_guard::status(&mut cargo(&run_arguments))
-        .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
+    let standard = || {
+        let status = crate::child_signal_guard::status(&mut cargo(&run_arguments))
+            .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
+        Ok::<_, RustTestRunnerError>((status, read_attempts(&root.join(ATTEMPTS_DIRECTORY))?))
+    };
+    #[cfg(unix)]
+    let (status, mut records) = match local {
+        Some(runner) => runner.run(root, &runner_plan.token, &mut cargo(&run_arguments))?,
+        None => standard()?,
+    };
+    #[cfg(not(unix))]
+    let (status, mut records) = standard()?;
     let exit_code = status.code().unwrap_or(1);
 
     // Every attempt the runner recorded, checked against the listing.
@@ -253,7 +383,7 @@ pub(crate) fn run_nextest(
                 .map(move |(name, _)| (binary_id.to_string(), name.to_string()))
         })
         .collect::<BTreeSet<_>>();
-    let mut records = read_attempts(&root.join(ATTEMPTS_DIRECTORY))?;
+
     records.sort_by(|left, right| {
         (&left.binary_id, &left.test_name, left.attempt).cmp(&(
             &right.binary_id,
@@ -390,6 +520,164 @@ pub(crate) fn run_nextest(
             .collect(),
         exit_code,
     })
+}
+
+/// A single coordinator handles nextest's identity checks. Test binaries
+/// still run in separate processes, launched by the target runner, and wait
+/// for their own children. No project code runs in the coordinator.
+#[cfg(unix)]
+struct LocalRunner {
+    directory: tempfile::TempDir,
+    listener: std::os::unix::net::UnixListener,
+}
+
+#[cfg(unix)]
+impl LocalRunner {
+    fn socket_io<T>(
+        site: &str,
+        call: impl FnOnce() -> std::io::Result<T>,
+    ) -> Result<T, RustTestRunnerError> {
+        crate::fault::io(site, std::io::ErrorKind::Other, call).map_err(io_error)
+    }
+
+    fn install(root: &Path) -> Result<Self, RustTestRunnerError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Unix socket paths have a small system limit. The checkout and
+        // evidence paths can easily be longer than the limit.
+        let directory = Self::socket_io("nextest-socket-directory", || {
+            tempfile::Builder::new()
+                .prefix("supercov-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")
+        })?;
+        let listener = Self::socket_io("nextest-socket-bind", || {
+            std::os::unix::net::UnixListener::bind(directory.path().join("control"))
+        })?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true).mode(0o700);
+        // The socket needs a short path, but /tmp need not be executable.
+        // fault-site: rust-owned-nextest.open-launcher
+        let mut helper = fs::open_with(&options, root.join("runner")).map_err(io_error)?;
+        // fault-site: rust-owned-nextest.write-launcher
+        fs::write_all(
+            &mut helper,
+            include_bytes!(concat!(env!("OUT_DIR"), "/nextest-launcher")),
+        )
+        .map_err(io_error)?;
+        Ok(Self {
+            directory,
+            listener,
+        })
+    }
+
+    // A final empty field distinguishes a complete request from a
+    // launcher interrupted while sending its identity.
+    fn environment(input: &[u8]) -> Result<Vec<(OsString, OsString)>, RustTestRunnerError> {
+        use std::os::unix::ffi::OsStrExt;
+        let incomplete = || RustTestRunnerError::Context("incomplete nextest identity".into());
+        let body = input.strip_suffix(&[0, 0]).ok_or_else(incomplete)?;
+        let fields = body.split(|b| *b == 0).collect::<Vec<_>>();
+        let (pairs, rest) = fields.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(incomplete());
+        }
+        let owned = |field: &[u8]| std::ffi::OsStr::from_bytes(field).to_owned();
+        Ok(pairs
+            .iter()
+            .map(|[key, value]| (owned(key), owned(value)))
+            .collect())
+    }
+
+    fn serve(
+        listener: std::os::unix::net::UnixListener,
+        root: &Path,
+        token: &str,
+        stop: &std::os::unix::net::UnixStream,
+    ) -> Result<Vec<AttemptRecord>, RustTestRunnerError> {
+        use rustix::event::{PollFd, PollFlags, poll};
+        use std::io::Read;
+        use std::os::unix::ffi::OsStrExt;
+        let mut records = Vec::new();
+        let mut fds = [
+            PollFd::new(stop, PollFlags::IN),
+            PollFd::new(&listener, PollFlags::IN),
+        ];
+        loop {
+            Self::socket_io("nextest-socket-poll", || {
+                rustix::io::retry_on_intr(|| poll(&mut fds, None)).map_err(Into::into)
+            })?;
+            if !fds[0].revents().is_empty() {
+                break;
+            }
+            let (mut client, _) = Self::socket_io("nextest-socket-accept", || listener.accept())?;
+            Self::socket_io("nextest-socket-timeout", || {
+                client.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            })?;
+            let mut input = Vec::new();
+            Self::socket_io("nextest-socket-read", || {
+                Read::by_ref(&mut client)
+                    .take(4 * 1024 * 1024)
+                    .read_to_end(&mut input)
+            })?;
+            let environment = Self::environment(&input)?;
+            let identity =
+                crate::rust_runner_attempt::classify_rust_runner_environment_from(environment)
+                    .map_err(|error| RustTestRunnerError::Context(error.to_string()))?;
+            let mut reply = Vec::new();
+            if let Some(attempt) = PendingAttempt::claim(root, identity)? {
+                reply.extend_from_slice(attempt.evidence.as_os_str().as_bytes());
+                reply.push(0);
+                // Both environment variables point to this attempt's directory.
+                let [(general, _), (specific, _)] =
+                    crate::rust_runtime::evidence_environment(token, &attempt.evidence);
+                reply.extend_from_slice(general.as_bytes());
+                reply.push(0);
+                reply.extend_from_slice(specific.as_bytes());
+                reply.push(0);
+                records.push(attempt);
+            } else {
+                // A listing receives no evidence environment.
+                reply.push(0);
+            }
+            Self::socket_io("nextest-socket-write", || client.write_all(&reply))?;
+        }
+        records
+            .into_iter()
+            .map(|attempt| {
+                // fault-site: rust-owned-nextest.read-exit
+                let bytes = fs::read(attempt.evidence.with_extension("exit")).map_err(io_error)?;
+                let data: [u8; 12] = bytes.try_into().map_err(|_| {
+                    RustTestRunnerError::Context("incomplete nextest exit record".into())
+                })?;
+                Ok(attempt.finish(
+                    i32::from_le_bytes(data[..4].try_into().unwrap()),
+                    u64::from_le_bytes(data[4..].try_into().unwrap()),
+                ))
+            })
+            .collect()
+    }
+
+    fn run(
+        self,
+        root: &Path,
+        token: &str,
+        command: &mut Command,
+    ) -> Result<(std::process::ExitStatus, Vec<AttemptRecord>), RustTestRunnerError> {
+        // Closing the peer wakes the coordinator even if the socket path
+        // was removed or the child could not be started.
+        let (stop, peer) =
+            Self::socket_io("nextest-socket-pair", std::os::unix::net::UnixStream::pair)?;
+        std::thread::scope(|scope| {
+            let controller = scope.spawn(|| Self::serve(self.listener, root, token, &stop));
+            let status = crate::child_signal_guard::status(command);
+            drop(peer);
+            let records = controller.join().expect("nextest coordinator")?;
+            Ok((
+                status.map_err(|error| RustTestRunnerError::Launch(error.to_string()))?,
+                records,
+            ))
+        })
+    }
 }
 
 /// `--config target.<triple>.runner=[...]` for every target of the plan: this
@@ -605,44 +893,25 @@ fn nextest_runner_inner(arguments: Vec<OsString>) -> Result<i32, RustTestRunnerE
     command.args(&rest);
     let identity = classify_rust_runner_environment()
         .map_err(|error| RustTestRunnerError::Context(error.to_string()))?;
-    let attempt = match identity {
-        RustRunnerInvocationIdentity::NextestList(_) => {
-            let status = command
-                .launch_status()
-                .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
-            return Ok(exit_code(&status));
-        }
-        RustRunnerInvocationIdentity::CargoSingleAttempt => {
-            return Err(RustTestRunnerError::Context(
-                "the nextest runner was invoked without nextest's identity".into(),
-            ));
-        }
-        RustRunnerInvocationIdentity::NextestAttempt(attempt) => attempt,
+    let Some(attempt) = PendingAttempt::claim(&root, identity)? else {
+        let status = command
+            .launch_status()
+            .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
+        return Ok(exit_code(&status));
     };
-    let attempts = root.join(ATTEMPTS_DIRECTORY);
-    let evidence = claim_attempt(&attempts, &attempt.runner_attempt_id)?;
-    let record_path = evidence.with_extension("json");
+    let record_path = attempt.evidence.with_extension("json");
     let started = std::time::Instant::now();
     let status = command
         .envs(instrumented_stack_environment())
         .envs(crate::rust_runtime::evidence_environment(
             &plan.token,
-            &evidence,
+            &attempt.evidence,
         ))
         // fault-site: rust-owned-nextest.nextest-runner-inner
         .launch_status()
         .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
     let code = exit_code(&status);
-    let record = AttemptRecord {
-        binary_id: attempt.invocation.binary_id,
-        test_name: attempt.test_name,
-        attempt: attempt.retry + 1,
-        total_attempts: attempt.total_attempts,
-        runner_attempt_id: attempt.runner_attempt_id,
-        exit_code: code,
-        evidence,
-        duration_ms: started.elapsed().as_millis() as u64,
-    };
+    let record = attempt.finish(code, started.elapsed().as_millis() as u64);
     fs::write(
         record_path,
         serde_json::to_vec(&record).expect("plain data serializes"),
@@ -707,53 +976,6 @@ pub(crate) struct CargoMetadataTarget {
     pub(crate) name: String,
     pub(crate) kind: Vec<String>,
     pub(crate) src_path: PathBuf,
-}
-
-/// The `cargo metadata` command for the workspace a test command selects:
-/// its toolchain override and the options that choose the manifest, the
-/// configuration and how Cargo may resolve.
-/// Past a listing of the same invocation, which refuses an option with no
-/// value.
-pub(crate) fn cargo_metadata_arguments(
-    invocation: &crate::rust_test_runner::CargoTestInvocation,
-) -> Vec<String> {
-    let command = invocation.command_position();
-    let mut arguments = invocation.arguments[..command]
-        .iter()
-        .filter(|argument| argument.starts_with('+'))
-        .cloned()
-        .collect::<Vec<_>>();
-    arguments.extend([
-        "metadata".into(),
-        "--format-version=1".into(),
-        "--no-deps".into(),
-    ]);
-    // Past `nextest run`: only a nextest run asks for its metadata.
-    let mut index = command + 2;
-    while index < invocation.arguments.len() {
-        let argument = &invocation.arguments[index];
-        let name = argument
-            .split_once('=')
-            .map_or(argument.as_str(), |(name, _)| name);
-        let takes_value = match name {
-            "--manifest-path" | "--config" | "-Z" => Some(!argument.contains('=')),
-            "--frozen" | "--locked" | "--offline" | "--ignore-rust-version" => Some(false),
-            _ => None,
-        };
-        if let Some(takes_value) = takes_value {
-            arguments.push(argument.clone());
-            if takes_value {
-                index += 1;
-                let value = invocation
-                    .arguments
-                    .get(index)
-                    .expect("the listing refused an option with no value");
-                arguments.push(value.clone());
-            }
-        }
-        index += 1;
-    }
-    arguments
 }
 
 #[cfg(test)]
@@ -1048,6 +1270,83 @@ mod tests {
         assert!(matches!(error, RustTestRunnerError::Io(_)), "{error}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn nextest_launcher_refuses_incomplete_context_before_assigning_evidence() {
+        use std::os::unix::net::UnixStream;
+        for (request, expected) in [
+            (b"NEXTEST\0".as_slice(), "incomplete nextest identity"),
+            (b"NEXTEST\0\0", "incomplete nextest identity"),
+            (b"NEXTEST\x002\0\0", "NEXTEST must equal 1"),
+            (b"other\x001\0\0", "without nextest's identity"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let runner = LocalRunner::install(root.path()).unwrap();
+            let (stop, _peer) = UnixStream::pair().unwrap();
+            let mut client = UnixStream::connect(runner.directory.path().join("control")).unwrap();
+            client.write_all(request).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let error = LocalRunner::serve(runner.listener, root.path(), "token", &stop)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nextest_launcher_checks_the_complete_exit_record() {
+        let root = tempfile::tempdir().unwrap();
+        let runner = LocalRunner::install(root.path()).unwrap();
+        let socket = runner.directory.path().join("control");
+        fs::create_dir(root.path().join(ATTEMPTS_DIRECTORY)).unwrap();
+        let (stop, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::scope(|scope| {
+            let controller =
+                scope.spawn(|| LocalRunner::serve(runner.listener, root.path(), "token", &stop));
+            use std::io::Read;
+            let mut client = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            let mut fields = [
+                "NEXTEST",
+                "1",
+                "NEXTEST_RUN_ID",
+                "01234567-89ab-cdef-0123-456789abcdef",
+                "NEXTEST_VERSION",
+                "0.9.140",
+                "NEXTEST_EXECUTION_MODE",
+                "process-per-test",
+                "NEXTEST_BINARY_ID",
+                "example",
+                "NEXTEST_TEST_NAME",
+                "test",
+                "NEXTEST_ATTEMPT",
+                "1",
+                "NEXTEST_TOTAL_ATTEMPTS",
+                "1",
+                "NEXTEST_ATTEMPT_ID",
+                "01234567-89ab-cdef-0123-456789abcdef:example",
+                "NEXTEST_STRESS_CURRENT",
+                "none",
+                "NEXTEST_STRESS_TOTAL",
+                "none",
+            ]
+            .join("\0");
+            fields.push_str("\0\0");
+            client.write_all(fields.as_bytes()).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            let directory = Path::new(reply.split_once('\0').unwrap().0);
+            fs::write(directory.with_extension("exit"), [1, 2]).unwrap();
+            drop(peer);
+            let error = controller.join().unwrap().err().unwrap();
+            assert!(
+                error.to_string().contains("incomplete nextest exit record"),
+                "{error}"
+            );
+        });
+    }
+
     #[test]
     fn metadata_keeps_the_options_that_choose_the_workspace() {
         let invocation = CargoTestInvocation {
@@ -1071,12 +1370,13 @@ mod tests {
             runner_arguments: Vec::new(),
         };
         assert_eq!(
-            cargo_metadata_arguments(&invocation),
+            nextest_list_invocation(&invocation)
+                .unwrap()
+                .metadata_arguments,
             [
                 "+nightly",
                 "metadata",
                 "--format-version=1",
-                "--no-deps",
                 "--manifest-path",
                 "member/Cargo.toml",
                 "--config=net.offline=true",
@@ -1158,6 +1458,14 @@ exit "$(cat "$fake/$step.status" 2>/dev/null || echo 0)"
                 project,
                 cargo,
             };
+            // The fake emits the external runner's JSON attempt records.
+            // Keep it on that protocol even on a native Unix host.
+            fs::create_dir_all(fixture.root.join(".cargo")).unwrap();
+            fs::write(
+                fixture.root.join(".cargo/config.toml"),
+                "[target.'cfg(unix)']\nrunner = \"env\"\n",
+            )
+            .unwrap();
             fixture.answer(
                 "version",
                 "cargo-nextest 0.9.140\nrelease: 0.9.140\nhost: x86_64-unknown-linux-gnu\n",
@@ -1199,6 +1507,13 @@ exit "$(cat "$fake/$step.status" 2>/dev/null || echo 0)"
                 &serde_json::json!({
                     "rust-build-meta": {
                         "target-directory": self.project.target_directory,
+                        "platforms": {
+                            "host": {
+                                "platform": {"triple": "x86_64-unknown-linux-gnu", "target-features": "unknown"},
+                                "libdir": {"status": "available", "path": "/lib"}
+                            },
+                            "targets": []
+                        },
                         "base-output-directories": [],
                         "non-test-binaries": {},
                         "linked-paths": [],
@@ -1325,6 +1640,12 @@ exit "$(cat "$fake/$step.status" 2>/dev/null || echo 0)"
             .unwrap();
         assert!(list.ends_with("-- --exact"), "{list}");
         assert!(run.ends_with("-- --exact"), "{run}");
+        assert!(run.contains("--binaries-metadata"), "{run}");
+        assert!(run.contains("--cargo-metadata"), "{run}");
+        assert!(
+            calls.contains("--all-features --filter-platform x86_64-unknown-linux-gnu"),
+            "{calls}"
+        );
     }
 
     #[cfg(unix)]
@@ -1429,6 +1750,7 @@ exit "$(cat "$fake/$step.status" 2>/dev/null || echo 0)"
         fake.runs(&[("tests::alpha", 1, 0)], 0);
         let (outcome, diagnostics) = fake.run(&["nextest", "run"]);
         assert_eq!(outcome.unwrap().results.len(), 1);
+        assert!(!fake.calls().contains("--binaries-metadata"));
         assert!(
             diagnostics
                 .contains("cargo-nextest 9.0.0 is newer than the releases Supercov is tested with"),

@@ -133,11 +133,11 @@ fn name_fault_sites(crate_root: &Path) {
 
 // Use the same target and linker as the CLI, including the release
 // linker for the oldest supported glibc. The launcher uses only std.
-fn build_doctest_launcher(source: &Path) {
+fn build_launcher(source: &Path, name: &str) {
     if std::env::var_os("CARGO_CFG_UNIX").is_none() {
         return;
     }
-    let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("doctest-launcher");
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(name);
     let mut command = std::process::Command::new(std::env::var_os("RUSTC").unwrap());
     if let Some(linker) = std::env::var_os("RUSTC_LINKER") {
         let mut flag = std::ffi::OsString::from("linker=");
@@ -156,8 +156,8 @@ fn build_doctest_launcher(source: &Path) {
         .arg("-o")
         .arg(output)
         .status()
-        .expect("compile doctest launcher");
-    assert!(status.success(), "could not build the doctest launcher");
+        .expect("compile test launcher");
+    assert!(status.success(), "could not build {name}");
 }
 
 fn main() {
@@ -175,8 +175,10 @@ fn main() {
     compile_kotlin_grammar(&crate_root);
     name_fault_sites(&crate_root);
     let launcher = crate_root.join("runtime-assets/rust-doctest-launcher.rs");
-    build_doctest_launcher(&launcher);
-    let mut files = vec![launcher];
+    build_launcher(&launcher, "doctest-launcher");
+    let nextest = crate_root.join("runtime-assets/rust-nextest-launcher.rs");
+    build_launcher(&nextest, "nextest-launcher");
+    let mut files = vec![launcher, nextest];
     collect_files(&crate_root.join("src"), &mut files);
     collect_files(&runtime_root, &mut files);
     collect_files(&python_runtime_root, &mut files);

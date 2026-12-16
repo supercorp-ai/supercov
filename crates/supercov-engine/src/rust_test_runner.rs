@@ -508,6 +508,11 @@ pub(crate) struct RustCargoExecutionSelection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NextestListInvocation {
     pub arguments: Vec<String>,
+    /// The run consumes these once its build options have been applied
+    /// by the listing. None keeps the original build and platform settings.
+    pub reuse_options: Option<Vec<String>>,
+    /// Resolve packages with the toolchain and Cargo settings used by list.
+    pub metadata_arguments: Vec<String>,
     pub runner_arguments: Vec<String>,
 }
 
@@ -573,11 +578,24 @@ fn nextest_unsupported_run_option(argument: &str) -> Option<bool> {
     }
 }
 
-fn nextest_shared_option(argument: &str) -> Option<bool> {
+/// A list builds the binaries. A run reusing them must omit Cargo build
+/// arguments, but still needs every nextest filter and configuration option.
+/// Options that change the metadata source or platform require the original
+/// run command so nextest resolves that configuration itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextestOption {
+    Build,
+    Both,
+    Resolve,
+    Run,
+}
+
+fn nextest_shared_option(argument: &str) -> Option<(NextestOption, bool)> {
+    use NextestOption::*;
     let name = argument.split_once('=').map_or(argument, |(name, _)| name);
+    let separate = !argument.contains('=');
     match name {
-        "--color"
-        | "-p"
+        "-p"
         | "--package"
         | "--exclude"
         | "--bin"
@@ -588,28 +606,8 @@ fn nextest_shared_option(argument: &str) -> Option<bool> {
         | "--features"
         | "--build-jobs"
         | "--cargo-profile"
-        | "--target"
-        | "--target-dir"
-        | "--cargo-message-format"
-        | "--config"
-        | "--timings"
-        | "-Z"
-        | "--run-ignored"
-        | "--partition"
-        | "--platform-filter"
-        | "-E"
-        | "--filterset"
-        | "--filter-expr"
-        | "--manifest-path"
-        | "--config-file"
-        | "--user-config-file"
-        | "--tool-config-file"
-        | "-P"
-        | "--profile" => Some(!argument.contains('=')),
-        "--no-pager"
-        | "-v"
-        | "--verbose"
-        | "--workspace"
+        | "--cargo-message-format" => Some((Build, separate)),
+        "--workspace"
         | "--all"
         | "--lib"
         | "--bins"
@@ -621,30 +619,31 @@ fn nextest_shared_option(argument: &str) -> Option<bool> {
         | "--no-default-features"
         | "-r"
         | "--release"
-        | "--unit-graph"
         | "--frozen"
         | "--locked"
         | "--offline"
         | "--cargo-quiet"
         | "--cargo-verbose"
-        | "--ignore-rust-version"
-        | "--future-incompat-report"
+        | "--future-incompat-report" => Some((Build, false)),
+        "--target" | "--target-dir" | "-Z" | "--manifest-path" => Some((Resolve, separate)),
+        "--timings" | "--unit-graph" | "--ignore-rust-version" => Some((Resolve, false)),
+        "--color" | "--config" | "--run-ignored" | "--partition" | "--platform-filter" | "-E"
+        | "--filterset" | "--filter-expr" | "--config-file" | "--user-config-file"
+        | "--tool-config-file" | "-P" | "--profile" => Some((Both, separate)),
+        "--no-pager"
+        | "-v"
+        | "--verbose"
         | "--ignore-default-filter"
-        | "--override-version-check" => Some(false),
-        // The short options alone, or with `=`, are matched above: what
-        // reaches here carries its value attached (`-pfoo`).
-        _ if ["-p", "-F", "-E", "-P", "-Z"]
-            .iter()
-            .any(|short| argument.starts_with(short)) =>
-        {
-            Some(false)
-        }
-        // `-vv`, `-vvv`: a lone `-` is no verbosity.
+        | "--override-version-check" => Some((Both, false)),
+        // With a value attached, the next argument belongs to another option.
+        _ if name.starts_with("-p") || name.starts_with("-F") => Some((Build, false)),
+        _ if name.starts_with("-E") || name.starts_with("-P") => Some((Both, false)),
+        _ if name.starts_with("-Z") => Some((Resolve, false)),
         _ if argument.len() > 2
             && argument.starts_with('-')
             && argument[1..].bytes().all(|byte| byte == b'v') =>
         {
-            Some(false)
+            Some((Both, false))
         }
         _ => None,
     }
@@ -661,10 +660,19 @@ pub(crate) fn nextest_list_invocation(
     let command = invocation.command_position();
     let mut arguments = invocation.arguments[..command].to_vec();
     arguments.extend(["nextest".into(), "list".into()]);
+    let mut metadata_arguments = arguments[..command]
+        .iter()
+        .filter(|argument| argument.starts_with('+'))
+        .cloned()
+        .collect::<Vec<_>>();
+    metadata_arguments.extend(["metadata".into(), "--format-version=1".into()]);
+    let mut reuse_options = Some(Vec::new());
     let mut index = command + 2;
     while index < invocation.arguments.len() {
         let argument = &invocation.arguments[index];
+        let start = index;
         if argument == "--" {
+            reuse_options = None;
             arguments.extend(invocation.arguments[index..].iter().cloned());
             break;
         }
@@ -678,38 +686,60 @@ pub(crate) fn nextest_list_invocation(
                 "nextest option {argument} cannot yet be assigned exact selected-test identity"
             )));
         }
-        if let Some(takes_value) = nextest_run_only_option(argument) {
-            if takes_value {
-                index += 1;
-                if index == invocation.arguments.len() {
-                    return Err(RustTestRunnerError::UnsupportedCommand(format!(
-                        "nextest option {argument} has no value"
-                    )));
-                }
-            }
-        } else if let Some(takes_value) = nextest_shared_option(argument) {
-            arguments.push(argument.clone());
-            if takes_value {
-                index += 1;
-                let value = invocation.arguments.get(index).ok_or_else(|| {
-                    RustTestRunnerError::UnsupportedCommand(format!(
-                        "nextest option {argument} has no value"
-                    ))
-                })?;
-                arguments.push(value.clone());
-            }
+        let (kind, takes_value) = if let Some(value) = nextest_run_only_option(argument) {
+            (NextestOption::Run, value)
+        } else if let Some(option) = nextest_shared_option(argument) {
+            option
         } else if argument.starts_with('-') {
             return Err(RustTestRunnerError::UnsupportedCommand(format!(
                 "the pinned nextest run contract does not recognize option {argument}"
             )));
         } else {
-            arguments.push(argument.clone());
+            (NextestOption::Both, false)
+        };
+        if takes_value {
+            index += 1;
+            if index == invocation.arguments.len() {
+                return Err(RustTestRunnerError::UnsupportedCommand(format!(
+                    "nextest option {argument} has no value"
+                )));
+            }
+        }
+        let words = &invocation.arguments[start..=index];
+        // Project whole options here so that a value looking like a flag
+        // never becomes a Cargo setting.
+        let name = argument
+            .split_once('=')
+            .map_or(argument.as_str(), |(name, _)| name);
+        match name {
+            "--manifest-path"
+            | "--config"
+            | "--locked"
+            | "--frozen"
+            | "--offline"
+            | "--ignore-rust-version" => metadata_arguments.extend_from_slice(words),
+            _ if name.starts_with("-Z") => metadata_arguments.extend_from_slice(words),
+            _ => {}
+        }
+        if kind != NextestOption::Run {
+            arguments.extend_from_slice(words);
+        }
+        match kind {
+            NextestOption::Resolve => reuse_options = None,
+            NextestOption::Build => {}
+            NextestOption::Both | NextestOption::Run => {
+                if let Some(options) = &mut reuse_options {
+                    options.extend_from_slice(words);
+                }
+            }
         }
         index += 1;
     }
     arguments.extend(["--message-format".into(), "json".into()]);
     Ok(NextestListInvocation {
         arguments,
+        reuse_options,
+        metadata_arguments,
         runner_arguments: invocation.runner_arguments.clone(),
     })
 }
@@ -4608,6 +4638,14 @@ mod tests {
         assert_eq!(
             nextest_list_invocation(&invocation).unwrap(),
             NextestListInvocation {
+                metadata_arguments: ["+1.95.0", "metadata", "--format-version=1"]
+                    .map(String::from)
+                    .to_vec(),
+                reuse_options: Some(
+                    ["--retries", "2", "-E", "test(/flaky/)"]
+                        .map(String::from)
+                        .to_vec()
+                ),
                 arguments: vec![
                     "+1.95.0".into(),
                     "nextest".into(),
@@ -4643,6 +4681,21 @@ mod tests {
         assert_eq!(
             nextest_list_invocation(&invocation).unwrap(),
             NextestListInvocation {
+                metadata_arguments: ["metadata", "--format-version=1"]
+                    .map(String::from)
+                    .to_vec(),
+                reuse_options: Some(
+                    [
+                        "--partition",
+                        "hash:1/2",
+                        "--test-threads=8",
+                        "--failure-output",
+                        "final",
+                        "name"
+                    ]
+                    .map(String::from)
+                    .to_vec()
+                ),
                 arguments: vec![
                     "nextest".into(),
                     "list".into(),
@@ -4795,7 +4848,11 @@ mod tests {
             ("name", None, None),
         ] {
             assert_eq!(nextest_run_only_option(argument), run_only, "{argument}");
-            assert_eq!(nextest_shared_option(argument), shared, "{argument}");
+            assert_eq!(
+                nextest_shared_option(argument).map(|(_, separate)| separate),
+                shared,
+                "{argument}"
+            );
         }
         assert_eq!(nextest_unsupported_run_option("--no-run"), Some(false));
     }
@@ -4863,6 +4920,10 @@ mod tests {
         assert_eq!(
             nextest_list_invocation(&invocation).unwrap(),
             NextestListInvocation {
+                metadata_arguments: ["metadata", "--format-version=1"]
+                    .map(String::from)
+                    .to_vec(),
+                reuse_options: None,
                 arguments: vec![
                     "nextest".to_owned(),
                     "list".to_owned(),
@@ -4880,6 +4941,79 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[test]
+    fn nextest_build_switches_are_consumed_once_and_filter_values_are_opaque() {
+        let mut invocation = CargoTestInvocation {
+            program: "cargo".into(),
+            kind: RustCargoCommandKind::NextestRun,
+            arguments: [
+                "nextest",
+                "run",
+                "-pfixture",
+                "-Ffast",
+                "--frozen",
+                "--locked",
+                "--offline",
+                "--config",
+                "net.offline=true",
+                "--config=build.jobs=2",
+                "--release",
+                "--lib",
+                "-Pci",
+                "-Etest(real)",
+                "--failure-output=final",
+                "--filterset",
+                "--config",
+            ]
+            .map(String::from)
+            .to_vec(),
+            runner_arguments: Vec::new(),
+        };
+        let list = nextest_list_invocation(&invocation).unwrap();
+        assert_eq!(
+            list.metadata_arguments,
+            [
+                "metadata",
+                "--format-version=1",
+                "--frozen",
+                "--locked",
+                "--offline",
+                "--config",
+                "net.offline=true",
+                "--config=build.jobs=2"
+            ]
+        );
+        assert_eq!(
+            list.reuse_options.unwrap(),
+            [
+                "--config",
+                "net.offline=true",
+                "--config=build.jobs=2",
+                "-Pci",
+                "-Etest(real)",
+                "--failure-output=final",
+                "--filterset",
+                "--config"
+            ]
+        );
+        for option in [
+            "--manifest-path=member/Cargo.toml",
+            "--target=wasm32-wasip1",
+            "--target-dir=/build",
+            "-Zunstable-options",
+            "--timings",
+        ] {
+            invocation.arguments.push(option.into());
+            invocation.arguments.push("--fail-fast".into());
+            let list = nextest_list_invocation(&invocation).unwrap();
+            assert!(list.reuse_options.is_none(), "{option}");
+            assert!(list.arguments.contains(&option.to_owned()));
+            invocation
+                .arguments
+                .truncate(invocation.arguments.len() - 2);
+        }
     }
 
     #[test]
