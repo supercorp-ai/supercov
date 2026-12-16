@@ -1079,10 +1079,6 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     // file, and the cheapest file is often not the one that kills.
     const killsOf = new Map();
     const localKills = new Map();
-    const promise = (group) => {
-        const seen = killsOf.get(group.file) ?? { ran: 0, kills: 0 };
-        return (seen.kills + 1) / (seen.ran + 2) / (group.cost + JOB_START_MS);
-    };
     async function runMutant(mutant, groups, elsewhere) {
         const begun = Date.now();
         let ran = 0;
@@ -1095,7 +1091,15 @@ export async function drive({ command, build, plan, resultsPath, root = process.
         const nearby = key ? localKills.get(key) ?? new Map() : undefined;
         if (nearby)
             localKills.set(key, nearby);
-        const score = (group) => (1 + (nearby?.get(group.file) ?? 0)) * promise(group);
+        // Give nearby kills a discount on the fixed job startup estimate.
+        // Never discount the file's measured test time. A slow integration
+        // test can otherwise crowd out a fast unit test after enough kills.
+        const score = (group) => {
+            const seen = killsOf.get(group.file) ?? { ran: 0, kills: 0 };
+            const chance = (seen.kills + 1) / (seen.ran + 2);
+            const startup = JOB_START_MS / (1 + (nearby?.get(group.file) ?? 0));
+            return chance / (group.cost + startup);
+        };
 
         // An earlier killer only orders a file this pass will already
         // run. A miss continues the same batches and controls.

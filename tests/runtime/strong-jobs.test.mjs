@@ -151,26 +151,26 @@ test("a mutant runs the file likeliest to kill it first, as the pass learns", as
 
 test("a kill in the same function can put its file first without deciding the next mutant", async () => {
     // One worker starts eight mutants before it knows which files kill.
-    // The first file kills more often overall. The other caught a change
-    // in the function we are about to test.
+    // The next eight keep it busy while the first group finishes.
     const mutants = [
-        mutant("near", ["c1"], { function: "parse" }),
-        ...Array.from({ length: 7 }, (_, i) => mutant("far" + i, ["a1"], { function: "format" })),
+        ...Array.from({ length: 3 }, (_, i) => mutant("parse" + i, ["c1"], { function: "parse" })),
+        ...Array.from({ length: 5 }, (_, i) => mutant("format" + i, ["a1"], { function: "format" })),
+        ...Array.from({ length: 8 }, (_, i) => mutant("slow" + i, ["b1"], { function: "parse" })),
         mutant("local", ["a1", "c1"], { function: "parse" }),
         mutant("different", ["a1", "c1"], { function: "format" }),
         mutant("previous", ["a1", "c1"], { function: "parse", previousKiller: "a1" }),
         mutant("miss", ["a1", "c1"], { function: "parse" }),
         mutant("alive", ["a1", "c1"], { function: "parse" }),
+        mutant("cost", ["a1", "b1"], { function: "parse" }),
     ];
     const { verdicts, summary } = await pass({
-        tests, mutants, files, workers: 1,
+        tests: tests.map((t) => t.id === "b1" ? { ...t, durationMs: 900 } : t),
+        mutants, files, workers: 1,
         listed: mutants.map(({ id }) => ({ id })),
-        rules: {
-            "*": { a1: "fail", c1: "fail" },
-            "src/a.js#11": { c1: "pass" },
-            "src/a.js#12": { a1: "pass", c1: "pass" },
-            "-": { a1: "pass", c1: "pass" },
-        },
+        rules: Object.fromEntries(mutants.map(({ id }, index) => [
+            "src/a.js#" + index,
+            id === "alive" ? {} : id === "miss" ? { a1: "fail" } : { a1: "fail", b1: "fail", c1: "fail" },
+        ])),
     });
     assert.equal(verdicts.local.killedBy, "t/c.test.js > c1");
     assert.equal(verdicts.different.killedBy, "t/a.test.js > a1");
@@ -179,7 +179,9 @@ test("a kill in the same function can put its file first without deciding the ne
     assert.equal(verdicts.miss.tests, 2);
     assert.equal(verdicts.alive.status, "survived");
     assert.equal(verdicts.alive.tests, 2);
-    assert.equal(summary.baselines, 2);
+    // Even many kills cannot make a much slower file a better first try.
+    assert.equal(verdicts.cost.killedBy, "t/a.test.js > a1");
+    assert.equal(summary.baselines, 3);
 });
 
 test("a previous killer orders only a current file and a miss leaves every other file to run", async () => {
