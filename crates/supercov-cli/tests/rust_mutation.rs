@@ -860,6 +860,114 @@ fn a_merged_rust_run_s_shards_run_under_its_parts_cargo_command() {
     assert!(fresh.values().any(|status| status == "killed"), "{fresh:?}");
 }
 
+/// Only one of the two expressions survives cfg expansion. The return
+/// probe must see its value whichever expression the compiler kept.
+#[test]
+fn rust_return_probes_follow_the_compiled_tail() {
+    let project = Project::empty("rust-cfg-tail");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"tails\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nalternate = []\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub fn selected(n: Option<u32>) -> bool {
+    #![allow(unused_variables)]
+    #[cfg(not(feature = "alternate"))]
+    match n {
+        Some(_) => false,
+        None => true,
+    }
+    #[cfg(feature = "alternate")]
+    n.is_some()
+}
+#[test]
+fn selected_value() {
+    assert_eq!(selected(Some(3)), cfg!(feature = "alternate"));
+}
+"#,
+    );
+    for alternate in [false, true] {
+        let mut args = vec!["--", "cargo", "test", "--lib"];
+        if alternate {
+            args.extend(["--features", "alternate"]);
+        }
+        project
+            .supercov_with(&args, &[("SUPERCOV_MUTANTS", "1")])
+            .succeeds();
+        let reply = project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+            .json();
+        for value in [true, false] {
+            let suffix = format!(":FnValue:{value}");
+            let mutant = reply["data"]["mutants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"].as_str().unwrap().ends_with(&suffix))
+                .unwrap_or_else(|| panic!("no {suffix} in {reply}"));
+            if alternate == value {
+                // A matching return alone cannot rule out side effects.
+                assert_eq!(mutant["weak"]["code"], "returned-same", "{mutant}");
+                assert_eq!(mutant["status"], "unknown", "{mutant}");
+            } else {
+                assert_eq!(mutant["status"], "infected", "{mutant}");
+                assert_eq!(mutant["weak"]["code"], "returned-other", "{mutant}");
+            }
+        }
+    }
+}
+
+/// The shift count has no say in the width of the shifted value. A
+/// separate evaluation of either operand as i32 panics for a shift of 40.
+#[test]
+fn rust_value_probes_keep_the_width_of_a_shift() {
+    let project = Project::empty("rust-shift-width");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"masks\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub fn mask(n: u8) -> u64 {
+    (1 << n) - 1
+}
+pub fn low(n: u8) -> u64 {
+    (1 >> n) + 1
+}
+pub fn wide(n: u64) -> u64 {
+    (1u64 << n) + (2 + n)
+}
+#[test]
+fn shifts() {
+    assert_eq!(mask(40), (1u64 << 40) - 1);
+    assert_eq!(low(40), 1);
+    assert_eq!(wide(40), (1u64 << 40) + 42);
+}
+"#,
+    );
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--lib"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let tested = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(tested["summary"]["error"], 0, "{tested}");
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    for id in [
+        "src/lib.rs:2:8-2:10:BinaryOperator:>>",
+        "src/lib.rs:5:8-5:10:BinaryOperator:<<",
+    ] {
+        let shift = strong_of(&listed, id);
+        assert_eq!(shift["status"], "killed", "{shift}");
+    }
+}
+
 #[test]
 fn comparison_reason_uses_a_stable_witness_when_several_relations_differ() {
     let project = Project::empty("rust-comparison-reason");
