@@ -149,6 +149,39 @@ test("a mutant runs the file likeliest to kill it first, as the pass learns", as
     assert.equal(summary.jobs, 2 + 8 * 2 + 12, JSON.stringify(summary));
 });
 
+test("a kill in the same function can put its file first without deciding the next mutant", async () => {
+    // One worker starts eight mutants before it knows which files kill.
+    // The first file kills more often overall. The other caught a change
+    // in the function we are about to test.
+    const mutants = [
+        mutant("near", ["c1"], { function: "parse" }),
+        ...Array.from({ length: 7 }, (_, i) => mutant("far" + i, ["a1"], { function: "format" })),
+        mutant("local", ["a1", "c1"], { function: "parse" }),
+        mutant("different", ["a1", "c1"], { function: "format" }),
+        mutant("previous", ["a1", "c1"], { function: "parse", previousKiller: "a1" }),
+        mutant("miss", ["a1", "c1"], { function: "parse" }),
+        mutant("alive", ["a1", "c1"], { function: "parse" }),
+    ];
+    const { verdicts, summary } = await pass({
+        tests, mutants, files, workers: 1,
+        listed: mutants.map(({ id }) => ({ id })),
+        rules: {
+            "*": { a1: "fail", c1: "fail" },
+            "src/a.js#11": { c1: "pass" },
+            "src/a.js#12": { a1: "pass", c1: "pass" },
+            "-": { a1: "pass", c1: "pass" },
+        },
+    });
+    assert.equal(verdicts.local.killedBy, "t/c.test.js > c1");
+    assert.equal(verdicts.different.killedBy, "t/a.test.js > a1");
+    assert.equal(verdicts.previous.killedBy, "t/a.test.js > a1");
+    assert.equal(verdicts.miss.killedBy, "t/a.test.js > a1");
+    assert.equal(verdicts.miss.tests, 2);
+    assert.equal(verdicts.alive.status, "survived");
+    assert.equal(verdicts.alive.tests, 2);
+    assert.equal(summary.baselines, 2);
+});
+
 test("a previous killer orders only a current file and a miss leaves every other file to run", async () => {
     const mutants = ["again", "changed", "survives", "gone"].map(id => mutant(id, ["a1", "b1"], { previousKiller: id === "gone" ? "c1" : "b1" }));
     const { verdicts, summary } = await pass({

@@ -1078,6 +1078,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
     // Vitest driver orders its copies. Most killed mutants die in their first
     // file, and the cheapest file is often not the one that kills.
     const killsOf = new Map();
+    const localKills = new Map();
     const promise = (group) => {
         const seen = killsOf.get(group.file) ?? { ran: 0, kills: 0 };
         return (seen.kills + 1) / (seen.ran + 2) / (group.cost + JOB_START_MS);
@@ -1087,6 +1088,15 @@ export async function drive({ command, build, plan, resultsPath, root = process.
         let ran = 0;
         let unjudged;
         const left = [...groups];
+        // A file that caught other changes in this function gets an
+        // earlier turn. Only a fresh kill counts. A timeout or an earlier
+        // run's verdict tells us nothing about the next mutant here.
+        const key = mutant.function && `${mutant.file}\0${mutant.function}`;
+        const nearby = key ? localKills.get(key) ?? new Map() : undefined;
+        if (nearby)
+            localKills.set(key, nearby);
+        const score = (group) => (1 + (nearby?.get(group.file) ?? 0)) * promise(group);
+
         // An earlier killer only orders a file this pass will already
         // run. A miss continues the same batches and controls.
         const hinted = mutant.previousKiller;
@@ -1101,7 +1111,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                 // Ties go to the cheapest, as the groups are sorted by cost.
                 const at = stage === 0 && first >= 0
                     ? first
-                    : left.reduce((best, group, index) => (promise(group) > promise(left[best]) ? index : best), 0);
+                    : left.reduce((best, group, index) => (score(group) > score(left[best]) ? index : best), 0);
                 batch.push(...left.splice(at, 1));
             }
             // Keep the workers busy across mutants. For a wide batch, stop
@@ -1121,6 +1131,8 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                     if (verdict.status === "killed" || verdict.status === "timeout")
                         seen.kills += 1;
                     killsOf.set(group.file, seen);
+                    if (nearby && verdict.status === "killed")
+                        nearby.set(group.file, (nearby.get(group.file) ?? 0) + 1);
                     verdicts[index] = verdict;
                     if (verdict.status === "killed")
                         killed = true;
