@@ -149,6 +149,28 @@ test("a mutant runs the file likeliest to kill it first, as the pass learns", as
     assert.equal(summary.jobs, 2 + 8 * 2 + 12, JSON.stringify(summary));
 });
 
+test("a previous killer orders only a current file and a miss leaves every other file to run", async () => {
+    const mutants = ["again", "changed", "survives", "gone"].map(id => mutant(id, ["a1", "b1"], { previousKiller: id === "gone" ? "c1" : "b1" }));
+    const { verdicts, summary } = await pass({
+        tests, mutants, files, workers: 1,
+        listed: mutants.map(({ id }) => ({ id })),
+        rules: {
+            "src/a.js#0": { a1: "fail", b1: "fail" },
+            "src/a.js#1": { a1: "fail" },
+            "src/a.js#3": { a1: "fail", c1: "fail" },
+        },
+    });
+    assert.equal(verdicts.again.killedBy, "t/b.test.js > b1");
+    assert.equal(verdicts.again.tests, 1);
+    assert.equal(verdicts.changed.killedBy, "t/a.test.js > a1");
+    assert.equal(verdicts.changed.tests, 2);
+    assert.equal(verdicts.survives.status, "survived");
+    assert.equal(verdicts.survives.tests, 2);
+    assert.equal(verdicts.gone.killedBy, "t/a.test.js > a1");
+    assert.equal(verdicts.gone.tests, 1);
+    assert.equal(summary.baselines, 2);
+});
+
 // A job of a mutant's later batch waits behind every first file's.
 test("jobs wait their turn by priority, first come first served among equals", async () => {
     const run = slots(1);

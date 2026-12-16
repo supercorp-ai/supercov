@@ -1087,6 +1087,10 @@ export async function drive({ command, build, plan, resultsPath, root = process.
         let ran = 0;
         let unjudged;
         const left = [...groups];
+        // An earlier killer only orders a file this pass will already
+        // run. A miss continues the same batches and controls.
+        const hinted = mutant.previousKiller;
+        const first = hinted === undefined ? -1 : left.findIndex(group => group.tests.includes(hinted));
         // Its first file alone, as most killed mutants die in it; then the
         // rest in batches of 4, 16, ... side by side, the likeliest first: a
         // survivor needs them all, and one after another its files were the
@@ -1095,7 +1099,9 @@ export async function drive({ command, build, plan, resultsPath, root = process.
             const batch = [];
             while (batch.length < size && left.length > 0) {
                 // Ties go to the cheapest, as the groups are sorted by cost.
-                const at = left.reduce((best, group, index) => (promise(group) > promise(left[best]) ? index : best), 0);
+                const at = stage === 0 && first >= 0
+                    ? first
+                    : left.reduce((best, group, index) => (promise(group) > promise(left[best]) ? index : best), 0);
                 batch.push(...left.splice(at, 1));
             }
             const verdicts = await Promise.all(batch.map(async (group) => {
