@@ -1,5 +1,63 @@
 # Changelog
 
+## 5.2.2
+
+**Changed**
+
+- When code runs while a `node --test` worker loads its modules, Supercov
+  can now identify which test file ran it. Mutation runs keep every candidate
+  in that file and in any other file with a reason to run. When the evidence
+  is ambiguous, Supercov keeps the broader selection. On Commander, this
+  change cut median mutation time by 28% for `option.js` and 10% for
+  `command.js`. All 1,886 mutant verdicts matched in every paired run.
+- JavaScript mutation runs try files that caught other changes in the same
+  function first. After an edit, they can start with the file that caught
+  the same mutant last time. Supercov checks the mutant again against the
+  current tests and stops starting files once a test catches it.
+- A mutation run with `node --test` can start more files while slow tests
+  leave CPU and memory free. Each file still runs in a fresh process.
+  Set `SUPERCOV_STRONG_WORKERS` to keep a fixed limit.
+- Repeat `node --test` coverage runs on Node 22 reuse TypeScript translations
+  for unchanged files. Each worker still loads and measures its own code.
+- Native `cargo nextest run` coverage reuses the test binaries built during
+  discovery. On Unix, a smaller launcher starts each test in its own process
+  when the project has no custom runner. On Linux x64 with glibc, the prebuilt
+  CLI reserves less address space at startup. Compared with 5.2.1, warm
+  nextest coverage runs on Linux took 43% less time on Clap’s builder
+  tests and 29% less on Serde JSON across six pairs each.
+- Large nextest suites spend less time starting tests and collecting coverage.
+  Each attempt gets its own directory without searching through earlier
+  attempts. Supercov reads completed attempts in parallel and keeps retries
+  separate.
+- Rust coverage runs use less time and memory to report tests with many
+  assertions. Smaller archives store hits and decision vectors by number
+  and preserve their order within each assertion.
+- Rust mutation runs can start a previously slow mutant in isolation and
+  check it again against the current tests.
+- Supercov appears as **Test Coverage by Supercov** in Claude. The plugin
+  description now covers security and code quality reviews alongside
+  missing tests and mutation testing. The install name stays `supercov`.
+- The plugin and standalone skills ask before sending code for security or
+  quality scans. The agent can reuse your answer for the same repository,
+  destination and scope. Supercov does not store it.
+
+**Fixed**
+
+- Rust mutation runs select just the doctests that reached each mutant.
+  Passing a full example name to rustdoc could run the entire package and
+  credit a failure from an unrelated example. Supercov checks which examples
+  ran before reporting a kill or a survivor. In a benchmark on Bytes, this
+  fix cut combined mutation time across four shards by 83%.
+- A mutation command such as `npm run build && node --test` now builds once
+  even if the package's `test` script includes a build. Parallel jobs could
+  rebuild the package under each other and report false kills.
+- Rust mutation runs now build functions where `#[cfg]` chooses which
+  expression returns the value. Supercov records the value of the expression
+  the compiler kept.
+- Rust mutation runs preserve the width of shifts such as `(1 << n) - 1`.
+  Recording a value could previously panic when the shift count reached 32
+  even though the original function used a 64-bit integer.
+
 ## 5.2.1
 
 **Changed**
