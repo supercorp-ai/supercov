@@ -290,6 +290,56 @@ pub struct ArchivePlan {
     pub file_wall_ms: BTreeMap<String, u64>,
 }
 
+impl crate::coverage_report::NodeTestProcesses {
+    /// Isolated node:test files have separate module caches. Keep every
+    /// candidate in a file with a background hit or any other reason to
+    /// run. Leave weak verdicts, attribution and read selection untouched.
+    fn restrict_background(&self, plan: &mut StrongPlan) {
+        if self.files_by_point.is_empty() {
+            return;
+        }
+        let file = |candidate: &Candidate| {
+            plan.tests[candidate.test]
+                .file
+                .as_deref()
+                .unwrap_or_default()
+        };
+        for mutant in &mut plan.mutants {
+            if mutant.narrowed.is_some()
+                || !mutant
+                    .candidates
+                    .iter()
+                    .any(|c| c.reason == CandidateReason::Unattributed)
+            {
+                continue;
+            }
+            let Some(owners) = mutant
+                .function
+                .as_ref()
+                .or(mutant.statement.as_ref())
+                .and_then(|point| self.files_by_point.get(point))
+            else {
+                continue;
+            };
+            let mut keep = owners
+                .iter()
+                .chain(&mutant.whole_files)
+                .map(String::as_str)
+                .collect::<HashSet<_>>();
+            keep.extend(
+                mutant
+                    .candidates
+                    .iter()
+                    .filter(|c| c.reason != CandidateReason::Unattributed)
+                    .map(file),
+            );
+            if mutant.candidates.iter().any(|c| keep.contains(file(c))) {
+                mutant.candidates.retain(|c| keep.contains(file(c)));
+            }
+        }
+    }
+}
+
 /// The plan for a stored run's archive. A run measured without its mutants
 /// (a plain coverage run) has them listed from the sources under `root`, as
 /// they were measured, and kept beside the archive for every later query.
@@ -297,13 +347,17 @@ pub fn plan_for_archive(
     request: &ArchiveReportRequest,
     root: &std::path::Path,
 ) -> Result<ArchivePlan, ReportError> {
-    let (raw_results, listed, points, file_wall_ms) =
+    let (raw_results, listed, points, workers) =
         crate::coverage_report::archive_tests_and_mutants(request)?;
     let (listed, changed) = listed_or_list(request, root, listed, &points)?;
+    let mut plan = listed.and_then(|listed| plan(&raw_results, listed));
+    if let Some(plan) = &mut plan {
+        workers.restrict_background(plan);
+    }
     Ok(ArchivePlan {
-        plan: listed.and_then(|listed| plan(&raw_results, listed)),
+        plan,
         changed,
-        file_wall_ms,
+        file_wall_ms: workers.wall_ms,
     })
 }
 
@@ -1529,6 +1583,52 @@ mod tests {
             },
             tests_without_values: without_values.iter().map(|id| (*id).to_owned()).collect(),
         }
+    }
+
+    #[test]
+    fn background_selection_preserves_read_plans_and_uncertain_candidates() {
+        let raw = [
+            record("a", "test", Some("a.js"), &[]),
+            record("b", "test", Some("b.js"), &[]),
+            record("bg", "background", None, &["p"]),
+        ];
+        let item = mutant(serde_json::json!({"id":"point", "statement":"p"}));
+        let original = plan(&raw, listed(vec![item], &[])).unwrap();
+        assert_eq!(original.mutants[0].candidates.len(), 2);
+        let mut workers = crate::coverage_report::NodeTestProcesses::default();
+        for (point, file) in [("other", "a.js"), ("p", "skipped.js")] {
+            workers
+                .files_by_point
+                .insert(point.into(), [file.to_string()].into());
+            let mut selected = original.clone();
+            workers.restrict_background(&mut selected);
+            assert_eq!(selected, original);
+        }
+        workers
+            .files_by_point
+            .insert("p".into(), ["a.js".to_string()].into());
+        let mut empty = plan(&raw, listed(Vec::new(), &[])).unwrap();
+        workers.restrict_background(&mut empty);
+        assert!(empty.mutants.is_empty());
+        assert_eq!(empty.tests, original.tests);
+        let mut selected = original.clone();
+        selected.mutants[0].narrowed = Some(Narrowed {
+            from: 2,
+            to: 2,
+            escaped: true,
+        });
+        workers.restrict_background(&mut selected);
+        assert_eq!(selected.mutants[0].candidates.len(), 2);
+        selected.mutants[0].narrowed = None;
+        selected.mutants[0].whole_files = vec!["b.js".into()];
+        workers.restrict_background(&mut selected);
+        assert_eq!(selected.mutants[0].candidates.len(), 2);
+        selected.mutants[0].whole_files.clear();
+        workers.restrict_background(&mut selected);
+        assert_eq!(
+            candidates(&selected, "point"),
+            [("a".into(), CandidateReason::Unattributed)]
+        );
     }
 
     /// Each mutant's candidates as the names of their tests and why.

@@ -5118,7 +5118,7 @@ pub fn archive_request(
     ),
     ReportError,
 > {
-    archive_request_from(request, None, false, |visit| {
+    archive_request_from(request, None, None, |visit| {
         crate::evidence_archive::read_archive_each(
             Path::new(&request.archive_path),
             |_| true,
@@ -5137,36 +5137,15 @@ pub fn archive_request(
 pub(crate) fn archive_tests_and_mutants(
     request: &ArchiveReportRequest,
 ) -> Result<ArchiveTestsAndMutants, ReportError> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct ProcessTime {
-        file: String,
-        duration_ms: u64,
-    }
-    let mut file_wall_ms = BTreeMap::<String, u64>::new();
-    let (_, normalized, _, _, _, listed) = archive_request_from(request, None, true, |visit| {
-        crate::evidence_archive::read_archive_each(
-            Path::new(&request.archive_path),
-            |_| true,
-            |entry| {
-                let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
-                if name
-                    .strip_suffix(".jsonl")
-                    .is_some_and(|stem| stem.starts_with("node-test-process-"))
-                {
-                    for line in entry.contents.split(|byte| *byte == b'\n') {
-                        if let Ok(timing) = serde_json::from_slice::<ProcessTime>(line) {
-                            let wall = file_wall_ms.entry(timing.file).or_default();
-                            *wall = (*wall).max(timing.duration_ms);
-                        }
-                    }
-                    Ok(())
-                } else {
-                    visit(entry)
-                }
-            },
-        )
-    })?;
+    let mut workers = NodeTestProcesses::default();
+    let (_, normalized, _, _, _, listed) =
+        archive_request_from(request, None, Some(&mut workers), |visit| {
+            crate::evidence_archive::read_archive_each(
+                Path::new(&request.archive_path),
+                |_| true,
+                visit,
+            )
+        })?;
     // Each measured file's point ids: what its sources must give again for
     // mutants listed from them to be the run's.
     let mut points = BTreeMap::<String, BTreeSet<String>>::new();
@@ -5197,7 +5176,7 @@ pub(crate) fn archive_tests_and_mutants(
             );
         }
     }
-    Ok((normalized.raw_results, listed, points, file_wall_ms))
+    Ok((normalized.raw_results, listed, points, workers))
 }
 
 /// A run's tests, its mutants where it listed them, and each measured file's
@@ -5206,8 +5185,111 @@ pub(crate) type ArchiveTestsAndMutants = (
     Vec<RawTestResult>,
     Option<crate::js_mutant_links::MutantsFile>,
     BTreeMap<String, BTreeSet<String>>,
-    BTreeMap<String, u64>,
+    NodeTestProcesses,
 );
+
+/// Timing and the files that reached each point outside a test. Only used
+/// for selection. None of this work is credited to a particular test.
+#[derive(Default)]
+pub(crate) struct NodeTestProcesses {
+    pub wall_ms: BTreeMap<String, u64>,
+    pub files_by_point: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl NodeTestProcesses {
+    fn read(
+        &mut self,
+        entries: &[EvidenceArchiveEntry],
+        results: &[RawTestResult],
+        writers: &BTreeMap<&str, Vec<&EvidenceArchiveEntry>>,
+        processes: &[Vec<ServerRecord>],
+        tables: &BTreeMap<String, ProbeTableIds>,
+    ) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ProcessTime {
+            file: String,
+            duration_ms: u64,
+            background: Option<String>,
+        }
+        let mut files = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        let mut ambiguous = false;
+        for entry in entries {
+            let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+            let Some(token) = name
+                .strip_prefix("node-test-process-")
+                .and_then(|s| s.strip_suffix(".jsonl"))
+            else {
+                continue;
+            };
+            for timing in entry
+                .contents
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice::<ProcessTime>(line).ok())
+            {
+                let wall = self.wall_ms.entry(timing.file.clone()).or_default();
+                *wall = (*wall).max(timing.duration_ms);
+                if let Some(writer) = timing.background {
+                    ambiguous |= owners
+                        .insert(format!("server/background/{writer}"), timing.file.clone())
+                        .is_some();
+                }
+                ambiguous |= files
+                    .insert(format!("node:test-{token}"), timing.file)
+                    .is_some();
+            }
+        }
+
+        // Match the exact worker token on every attempt. A test registered
+        // from an imported file, a separate server or a merged run without
+        // its original writer names must keep the ordinary broad selection.
+        if ambiguous || owners.is_empty() {
+            return;
+        }
+        let mut tested = BTreeSet::new();
+        for raw in results {
+            let Some(file) = raw.scope.as_ref().and_then(|s| files.get(&s.worker_id)) else {
+                return;
+            };
+            if raw.provenance.runner != "node:test" || raw.test_file.as_ref() != Some(file) {
+                return;
+            }
+            if raw.role == "test" {
+                tested.insert(file);
+            }
+        }
+        let places = probe_places(tables);
+        let mut by_point = BTreeMap::<String, BTreeSet<String>>::new();
+        for (paths, records) in writers.values().zip(processes) {
+            let [path] = paths.as_slice() else { return };
+            let Some(file) = owners.get(&path.path).filter(|file| tested.contains(*file)) else {
+                return;
+            };
+            for record in records {
+                if record.context.request.is_some()
+                    || record.context.scope.is_some()
+                    || record.record_type == "served"
+                {
+                    return;
+                }
+                if record.record_type == "hit" {
+                    let Some(mut id) = record.id.clone() else {
+                        return;
+                    };
+                    for follower in places.resolve_point(&mut id) {
+                        by_point
+                            .entry((*follower).to_owned())
+                            .or_default()
+                            .insert(file.clone());
+                    }
+                    by_point.entry(id).or_default().insert(file.clone());
+                }
+            }
+        }
+        self.files_by_point = by_point;
+    }
+}
 
 /// The file beside a run's evidence archive that holds the mutants
 /// `supercov mutants` listed from its sources, when the run itself listed
@@ -5247,7 +5329,7 @@ pub(crate) fn analyze_entries(
     // compressor needs its bytes, which can total hundreds of megabytes.
     let parsed_results = parsed.is_some();
     let (_, normalized, transport, (), mutation) =
-        archive_request_from(request, parsed, false, |visit| {
+        archive_request_from(request, parsed, None, |visit| {
             entries.iter().try_for_each(|entry| {
                 if parsed_results && (is_mcdc_result(&entry.path) || is_mcdc_journal(&entry.path)) {
                     visit(EvidenceArchiveEntry {
@@ -5289,7 +5371,7 @@ fn file_background_under_its_own_kind(raw_results: &mut [RawTestResult]) {
 fn archive_request_from<D>(
     request: &ArchiveReportRequest,
     mut parsed: Option<ParsedResults>,
-    keep_listed: bool,
+    planning: Option<&mut NodeTestProcesses>,
     read: impl FnOnce(
         &mut dyn FnMut(
             EvidenceArchiveEntry,
@@ -5555,8 +5637,8 @@ fn archive_request_from<D>(
     let mut background_corrupt_files = 0;
     let mut background_server_records = 0;
     let mut processes = Vec::new();
-    for files in writers.into_values() {
-        let parsed = parse_server_json_lines::<ServerRecord>(files.into_iter());
+    for files in writers.values() {
+        let parsed = parse_server_json_lines::<ServerRecord>(files.iter().copied());
         background_corrupt_records += parsed.corrupt_records;
         background_corrupt_files += parsed.corrupt_files;
         // Transport counts records as received. Attribution can move a
@@ -5574,6 +5656,19 @@ fn archive_request_from<D>(
     // The run declares its background runner whenever a process wrote
     // background evidence, so the runner stays though everything in it was
     // credited to a test or was only a note of what a server served.
+    let keep_listed = planning.is_some();
+    if let Some(planning) = planning {
+        planning.read(
+            &entries,
+            &raw_results,
+            &writers,
+            &processes,
+            &manifest.probe_tables,
+        );
+        if background_corrupt_records + background_corrupt_files != 0 {
+            planning.files_by_point.clear();
+        }
+    }
     let had_background = !processes.is_empty();
     let background_records = credit_by_time(&mut raw_results, processes);
     if had_background {
@@ -5706,19 +5801,8 @@ fn archive_request_from<D>(
     Ok((frontend, normalized, transport, digest, mutation, kept))
 }
 
-/// Evidence that names a probe by its module's table and place -- a module
-/// ships the table's key, not its ids -- named by the id at that place, so
-/// nothing after this reads a place. A name of no table this run has is
-/// left as it is: an id the manifest does not know, as a module from an
-/// earlier run would have given.
-fn resolve_probe_places(
-    raw_results: &mut [RawTestResult],
-    tables: &BTreeMap<String, ProbeTableIds>,
-) {
-    if tables.is_empty() {
-        return;
-    }
-    let places = ProbePlaces {
+fn probe_places(tables: &BTreeMap<String, ProbeTableIds>) -> ProbePlaces<'_> {
+    ProbePlaces {
         tables: tables
             .iter()
             .map(|(key, table)| (key.as_str(), table))
@@ -5737,7 +5821,22 @@ fn resolve_probe_places(
                 (key.as_str(), followers)
             })
             .collect(),
-    };
+    }
+}
+
+/// Evidence that names a probe by its module's table and place -- a module
+/// ships the table's key, not its ids -- named by the id at that place, so
+/// nothing after this reads a place. A name of no table this run has is
+/// left as it is: an id the manifest does not know, as a module from an
+/// earlier run would have given.
+fn resolve_probe_places(
+    raw_results: &mut [RawTestResult],
+    tables: &BTreeMap<String, ProbeTableIds>,
+) {
+    if tables.is_empty() {
+        return;
+    }
+    let places = probe_places(tables);
     // Each result is its own, and the tables are only read: on every core,
     // a chunk of results at a time, the next chunk to whichever is free.
     let threads = std::thread::available_parallelism()
@@ -6603,6 +6702,123 @@ mod tests {
             browser: vec![],
             server: vec![],
         }
+    }
+
+    #[test]
+    fn node_test_worker_selection_requires_unambiguous_background_evidence() {
+        let timing = EvidenceArchiveEntry {
+            path: "node-test-process-123-token.jsonl".into(),
+            contents: br#"{"file":"tests/app.test.js","durationMs":77,"background":"a-0.jsonl"}"#
+                .to_vec(),
+        };
+        let writer = EvidenceArchiveEntry {
+            path: "server/background/a-0.jsonl".into(),
+            contents: vec![],
+        };
+        let mut attempt = raw("test", 0, "passed", &[]);
+        attempt.scope = Some(ExecutionScope {
+            version: 1,
+            run_id: "r".into(),
+            worker_id: "node:test-123-token".into(),
+            test_id: "test".into(),
+            test_key: "test".into(),
+            retry: 0,
+            attempt_id: "one".into(),
+        });
+        let hit: ServerRecord = serde_json::from_str(r#"{"type":"hit","id":"~pk.0"}"#).unwrap();
+        // A worker can exit before it writes a test or its first hit.
+        // Partial records must never suffice to narrow a plan.
+        let mut incomplete = timing.clone();
+        incomplete.contents = b"{".to_vec();
+        let writer_map = BTreeMap::from([("a", vec![&writer])]);
+        let timings = std::slice::from_ref(&timing);
+        let attempts = std::slice::from_ref(&attempt);
+        let hits = [vec![hit.clone()]];
+        let mut workers = NodeTestProcesses::default();
+        workers.read(&[], attempts, &writer_map, &hits, &BTreeMap::new());
+        workers.read(
+            &[incomplete],
+            attempts,
+            &writer_map,
+            &hits,
+            &BTreeMap::new(),
+        );
+        assert!(workers.wall_ms.is_empty());
+        assert!(workers.files_by_point.is_empty());
+        workers.read(timings, &[], &writer_map, &hits, &BTreeMap::new());
+        assert_eq!(workers.wall_ms["tests/app.test.js"], 77);
+        assert!(workers.files_by_point.is_empty());
+        workers.read(timings, attempts, &BTreeMap::new(), &[], &BTreeMap::new());
+        assert!(workers.files_by_point.is_empty());
+        workers.read(timings, attempts, &writer_map, &[vec![]], &BTreeMap::new());
+        assert!(workers.files_by_point.is_empty());
+
+        let check =
+            |attempt: &RawTestResult, timings: usize, paths: usize, record: ServerRecord| {
+                let mut workers = NodeTestProcesses::default();
+                workers.read(
+                    &vec![timing.clone(); timings],
+                    std::slice::from_ref(attempt),
+                    &BTreeMap::from([("a", vec![&writer; paths])]),
+                    &[vec![hit.clone(), record]],
+                    &BTreeMap::from([(
+                        "k".into(),
+                        ProbeTableIds {
+                            points: vec!["leader".into(), "follower".into()],
+                            follows: vec![[1, 0]],
+                            decisions: vec![],
+                        },
+                    )]),
+                );
+                assert_eq!(workers.wall_ms["tests/app.test.js"], 77);
+                workers.files_by_point
+            };
+        let valid = check(&attempt, 1, 1, hit.clone());
+        assert_eq!(
+            valid["leader"],
+            BTreeSet::from(["tests/app.test.js".to_string()])
+        );
+        assert_eq!(valid["leader"], valid["follower"]);
+        assert!(check(&attempt, 2, 1, hit.clone()).is_empty());
+        assert!(check(&attempt, 1, 2, hit.clone()).is_empty());
+        for context in [
+            ServerContext {
+                request: Some(1),
+                ..(*hit.context).clone()
+            },
+            ServerContext {
+                scope: attempt.scope.clone().map(Into::into),
+                ..(*hit.context).clone()
+            },
+        ] {
+            assert!(
+                check(
+                    &attempt,
+                    1,
+                    1,
+                    ServerRecord {
+                        context: context.into(),
+                        ..hit.clone()
+                    }
+                )
+                .is_empty()
+            );
+        }
+        for kind in ["served", "hit"] {
+            let mut invalid = hit.clone();
+            let probe = std::sync::Arc::make_mut(&mut invalid.probe);
+            probe.record_type = kind.into();
+            probe.id = None;
+            assert!(check(&attempt, 1, 1, invalid).is_empty());
+        }
+        attempt.role = "setup".into();
+        assert!(check(&attempt, 1, 1, hit.clone()).is_empty());
+        attempt.test_file = Some("tests/imported.test.js".into());
+        assert!(check(&attempt, 1, 1, hit.clone()).is_empty());
+        attempt.provenance.runner = "vitest".into();
+        assert!(check(&attempt, 1, 1, hit.clone()).is_empty());
+        attempt.scope = None;
+        assert!(check(&attempt, 1, 1, hit.clone()).is_empty());
     }
 
     /// A server process names a selection's outcome by the place of the

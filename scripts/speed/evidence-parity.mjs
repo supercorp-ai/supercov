@@ -113,6 +113,20 @@ rmSync(directory, { recursive: true, force: true });
 function differing(a, b) {
   return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(key => a[key] !== b[key]);
 }
+// Older releases have no file-to-journal links. Check the new links
+// across both recordings and against the base whenever it recorded them.
+// All journal records themselves must agree across all four runs.
+const links = {};
+for (const [key, run] of Object.entries(runs)) {
+  const { nodeTestJournals, ...views } = run.answers;
+  run.answers = views;
+  links[key] = nodeTestJournals;
+  console.log(`${key}: Node worker journals ${nodeTestJournals ?? 'unavailable'}`);
+}
+assert.equal(links['base-1'], links['base-2'], 'base worker journals differ');
+assert.equal(links['new-1'], links['new-2'], 'candidate worker journals differ');
+if (links['base-1']) assert.equal(links['base-1'], links['new-1'], 'worker journals changed');
+if (name === 'commander') assert.ok(links['new-1'], 'expected isolated Commander workers');
 const rows = [];
 let failed = false;
 const copied = Object.keys(runs['base-1'].copies).length;
