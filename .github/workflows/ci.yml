@@ -168,8 +168,9 @@ jobs:
           engine=$(cargo test --locked -p supercov-engine --lib --no-run --message-format=json |
             jq -r 'select(.executable != null) | .executable')
           test -x "$engine"
+          image=$(bash scripts/pull-ci-image.sh ubuntu:24.04)
           docker run --rm --network=none --cap-drop=ALL --memory=512m --memory-swap=512m \
-            --user "$(id -u):$(id -g)" -v "$engine:/engine:ro" ubuntu:24.04 \
+            --user "$(id -u):$(id -g)" -v "$engine:/engine:ro" "$image" \
             /engine --ignored --exact run_merge::tests::independent_jobs_under_a_memory_limit |
             tee "$RUNNER_TEMP/merge-memory.log"
           grep -F '1 passed' "$RUNNER_TEMP/merge-memory.log"

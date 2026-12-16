@@ -128,7 +128,7 @@ try {
   assert.match(summary, /Lines +[\d.]+% \([1-9]\d*\//u, `${summary}\n${sealed.stderr}`);
   const silent = run(root, binary, ['--', 'sh', 'run-silent-server.sh']);
   assert.equal(silent.status, 0, `${silent.stdout}${silent.stderr}`);
-  assert.match(silent.stderr, /warning: no coverage came back from node:\d+-bookworm-slim, which ran/u, silent.stderr);
+  assert.ok(silent.stderr.includes(`warning: no coverage came back from ${image}, which ran`), silent.stderr);
   assert.doesNotMatch(silent.stderr, /no test came back/u, silent.stderr);
   const nothing = run(root, binary, ['--', 'sh', 'run-nothing.sh']);
   assert.equal(nothing.status, 0, `${nothing.stdout}${nothing.stderr}`);

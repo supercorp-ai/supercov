@@ -647,7 +647,9 @@ jobs:
       # musl through Docker from the host: JavaScript actions cannot run inside
       # an Alpine container on arm64 runners, and the image brings its own Node.
       - if: ${{ matrix.image }}
-        run: docker run --rm -e SUPERCOV_EXPECTED_NATIVE=${{ matrix.native }} -v "$PWD:/work" -w /work ${{ matrix.image }} node scripts/released-binary-smoke.mjs
+        run: |
+          image=$(bash scripts/pull-ci-image.sh "${{ matrix.image }}")
+          docker run --rm -e SUPERCOV_EXPECTED_NATIVE=${{ matrix.native }} -v "$PWD:/work" -w /work "$image" node scripts/released-binary-smoke.mjs
       # A failure here ends this commit's other runs too: no waiting on them.
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure

@@ -126,9 +126,10 @@ jobs:
         if: matrix.musl
         shell: bash
         run: |
+          image=$(bash scripts/pull-ci-image.sh node:24-alpine)
           git archive HEAD | docker run --rm -i \
             --mount "type=bind,source=$PWD/target/${{ matrix.target }}/release/${{ matrix.executable }},target=/supercov,readonly" \
-            node:24-alpine sh -ec '
+            "$image" sh -ec '
               mkdir /workspace
               tar -xf - -C /workspace
               cd /workspace
