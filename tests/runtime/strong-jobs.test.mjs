@@ -234,6 +234,75 @@ test("jobs wait their turn by priority, first come first served among equals", a
     release();
     await Promise.all([first, ...queued]);
     assert.deepEqual(order, ["c", "e", "d", "b"]);
+    assert.equal(run.peak, 1);
+});
+
+test("an idle CPU admits a waiting job only alongside a long job with memory to spare", async (t) => {
+    let now = 0, idle = 0, elapsed = 0, enough = true;
+    let tick, polls = 0;
+    t.mock.method(performance, "now", () => now);
+    t.mock.method(globalThis, "setInterval", (callback, ms) => {
+        assert.equal(ms, 250);
+        tick = callback;
+        return { unref() {} };
+    });
+    t.mock.method(globalThis, "clearInterval", () => { tick = undefined; });
+    const run = slots(2, () => {
+        polls++;
+        return { elapsed, idle, enough };
+    });
+    const step = async (ms, free) => {
+        now += ms;
+        elapsed += 100;
+        idle += free;
+        tick();
+        await Promise.resolve();
+    };
+    const seen = [], finish = [];
+    const tasks = [0, 1, 2, 3, 4, 5, 6, 7].map(n => run(() => {
+        seen.push(n);
+        return new Promise(resolve => { finish[n] = resolve; });
+    }, n === 5 ? 0 : 1));
+    await step(750, 75);
+    assert.deepEqual(seen, [0, 1]);
+    enough = false;
+    await step(250, 80);
+    enough = true;
+    await step(250, 15);
+    assert.deepEqual(seen, [0, 1]);
+    await step(250, 50);
+    assert.deepEqual(seen, [0, 1, 5]);
+    await step(250, 50);
+    await step(1000, 75);
+    assert.deepEqual(seen, [0, 1, 5, 2]);
+    // With four still running the next job must wait for two to finish.
+    await step(250, 1);
+    finish[2]();
+    await tasks[2];
+    assert.deepEqual(seen, [0, 1, 5, 2]);
+    finish[5]();
+    await tasks[5];
+    assert.deepEqual(seen, [0, 1, 5, 2, 3]);
+    enough = false;
+    await step(250, 95);
+    finish[3]();
+    await tasks[3];
+    assert.equal(seen.length, 5);
+    finish[0]();
+    finish[1]();
+    await Promise.all([tasks[0], tasks[1]]);
+    assert.deepEqual(seen, [0, 1, 5, 2, 3, 4, 6]);
+    finish[4]();
+    await tasks[4];
+    finish[6]();
+    finish[7]();
+    await Promise.all(tasks);
+    assert.equal(tick, undefined);
+    assert.equal(run.peak, 4);
+    const before = polls;
+    await assert.rejects(run(() => { throw Error("failed"); }), /failed/);
+    assert.equal(tick, undefined);
+    assert.equal(polls, before + 1);
 });
 
 // Every job holds a lock the others wait on (Cargo's on the build directory

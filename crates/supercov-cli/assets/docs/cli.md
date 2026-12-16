@@ -1725,7 +1725,7 @@ terminal or offline environment after the package has been downloaded.
 | `SUPERCOV_RUN_ID_FILE` | A file to write the recorded run's id to, for a script to query that run rather than `latest` |
 | `SUPERCOV_KEEP_WORKSPACE` | Set to `1` to leave the instrumented copy of the project in `.supercov/workspaces/` after the run, to inspect what the command ran |
 | `SUPERCOV_MUTANTS` | Set to `1` to measure a run with the probes that record the values its mutants' verdicts read, and list its mutants as it runs (see [Mutants](#mutants)); a plain run lists none and places no probe |
-| `SUPERCOV_STRONG_WORKERS` | How many test processes a JavaScript or Python strong pass runs at once (default: about one per CPU) |
+| `SUPERCOV_STRONG_WORKERS` | Limit simultaneous test jobs in a JavaScript or Python strong pass. The default is about one per CPU. With plain `node --test`, Supercov can start extra jobs while long tests leave CPU and memory free. Setting this limit disables that adjustment. |
 | `SUPERCOV_STRONG_TIMEOUT_FACTOR` | A Playwright strong pass's time limit for a test run with a mutant: this many times the test's baseline, + 5 s (default `1.5`; `--timeout-factor` overrides it) |
 | `SUPERCOV_STRONG_BASELINE_GRACE_MS` | JavaScript jobs driver's grace period for runs without a mutant, in milliseconds (default `60000`) |
 | `SUPERCOV_STRONG_GRACE_MS` | JavaScript jobs driver's grace period when judging mutant jobs, in milliseconds (default `10000`) |
