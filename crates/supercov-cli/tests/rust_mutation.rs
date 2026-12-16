@@ -860,46 +860,6 @@ fn a_merged_rust_run_s_shards_run_under_its_parts_cargo_command() {
     assert!(fresh.values().any(|status| status == "killed"), "{fresh:?}");
 }
 
-#[test]
-fn comparison_reason_uses_a_stable_witness_when_several_relations_differ() {
-    let project = Project::empty("rust-comparison-reason");
-    project.write(
-        "Cargo.toml",
-        "[package]\nname = \"ordering\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    );
-    project.write(
-        "src/lib.rs",
-        r#"pub fn at_least(x: i32) -> bool { x >= 3 }
-#[test]
-fn above() { assert!(at_least(4)); }
-#[test]
-fn below() { assert!(!at_least(2)); }
-#[test]
-fn equal() { assert!(at_least(3)); }
-"#,
-    );
-    project
-        .supercov_with(
-            &["--", "cargo", "test", "--lib"],
-            &[("SUPERCOV_MUTANTS", "1")],
-        )
-        .succeeds();
-    let reply = project
-        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
-        .json();
-    let mutant = reply["data"]["mutants"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["id"].as_str().unwrap().ends_with(":BinaryOperator:<"))
-        .unwrap();
-    assert_eq!(mutant["status"], "infected");
-    assert_eq!(
-        mutant["weak"]["reason"],
-        "the operands were eq, where `<` gives the other value"
-    );
-}
-
 /// Only one of the two expressions survives cfg expansion. The return
 /// probe must see its value whichever expression the compiler kept.
 #[test]
@@ -1006,4 +966,44 @@ fn shifts() {
         let shift = strong_of(&listed, id);
         assert_eq!(shift["status"], "killed", "{shift}");
     }
+}
+
+#[test]
+fn comparison_reason_uses_a_stable_witness_when_several_relations_differ() {
+    let project = Project::empty("rust-comparison-reason");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"ordering\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub fn at_least(x: i32) -> bool { x >= 3 }
+#[test]
+fn above() { assert!(at_least(4)); }
+#[test]
+fn below() { assert!(!at_least(2)); }
+#[test]
+fn equal() { assert!(at_least(3)); }
+"#,
+    );
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--lib"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let mutant = reply["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_str().unwrap().ends_with(":BinaryOperator:<"))
+        .unwrap();
+    assert_eq!(mutant["status"], "infected");
+    assert_eq!(
+        mutant["weak"]["reason"],
+        "the operands were eq, where `<` gives the other value"
+    );
 }
