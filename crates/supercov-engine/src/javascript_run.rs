@@ -1841,8 +1841,13 @@ fn run_javascript(
         test_exit_code: crate::coverage_report::ExitCodeInput::Present(Some(execution.exit_code)),
         test_filter: None,
     };
-    let (raw, archived) =
-        crate::lifecycle::archive_and_analyze(entries, manifest, parsed, &analysis_request)?;
+    let (raw, archived) = crate::lifecycle::archive_and_analyze(
+        entries,
+        manifest,
+        parsed,
+        Default::default(),
+        &analysis_request,
+    )?;
     // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-3
     remove_stored_tree_deferred(&root, &workspace.join(".supercov/evidence"))
         .map_err(|error| error.to_string())?;

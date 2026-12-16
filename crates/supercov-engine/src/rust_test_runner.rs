@@ -34,9 +34,9 @@ use supercov_contracts::{
 use crate::{
     coverage_analysis::McdcVector,
     coverage_report::{
-        CoverageManifest, CoverageModelDeclaration, CoveragePhase, CoverageReportRequest,
-        DecisionSnapshot, ExecutionScope, ExitCodeInput, PersistedCoverageModel, RawTestResult,
-        RuntimeEvent, RuntimeSnapshot, TestProvenance,
+        AttemptEvents, CoverageManifest, CoverageModelDeclaration, CoveragePhase,
+        CoverageReportRequest, DecisionSnapshot, EventRef, ExecutionScope, ExitCodeInput,
+        PersistedCoverageModel, RawTestResult, RuntimeEvent, RuntimeSnapshot, TestProvenance,
     },
     evidence_archive::EvidenceArchiveEntry,
     rust_project::PreparedRustProject,
@@ -89,7 +89,11 @@ struct RustEventData<'a> {
 
 // Use the existing event references. Preserve the sequence number of
 // each event, including jumps when assertions from two threads interleave.
-fn rust_event_runs(snapshot: &RuntimeSnapshot) -> Option<RustEventRuns<'_>> {
+fn rust_event_runs<'a>(
+    snapshot: &'a RuntimeSnapshot,
+    phases: &'a [CoveragePhase],
+    witnessed: &[EventRef],
+) -> Option<RustEventRuns<'a>> {
     if !snapshot.logicals.is_empty() || snapshot.phase_id.is_some() {
         return None;
     }
@@ -108,10 +112,32 @@ fn rust_event_runs(snapshot: &RuntimeSnapshot) -> Option<RustEventRuns<'_>> {
                 n * 3 + bit.map_or(0, |value| 1 + u64::from(value))
             });
             keys.push(key * 2 + u64::from(v.outcome));
-            vectors.insert((decision.id.as_str(), v), !next);
+            if witnessed.is_empty() {
+                vectors.insert((decision.id.as_str(), v), !next);
+            }
             next += 1;
         }
         runs.decisions.push((&decision.id, keys));
+    }
+    if !witnessed.is_empty() {
+        let mut previous = 0;
+        runs.data.reserve(4 * witnessed.len());
+        witnessed
+            .chunk_by(|a, b| a.phase == b.phase)
+            .for_each(|group| {
+                let at = runs.phases.len() as i64;
+                runs.phases.push(&phases[group[0].phase].id);
+                runs.data.extend(group.iter().flat_map(|event| {
+                    let delta = event.sequence - previous;
+                    previous = event.sequence;
+                    [delta, at, 1, event.reference]
+                }));
+            });
+        return Some(RustEventRuns {
+            hits: &snapshot.hits,
+            comparisons: &snapshot.comparisons,
+            event_runs: runs,
+        });
     }
     let hits: FastMap<_, _> = snapshot
         .hits
@@ -155,13 +181,15 @@ fn rust_event_runs(snapshot: &RuntimeSnapshot) -> Option<RustEventRuns<'_>> {
     })
 }
 
-fn rust_archive_result(raw: &RawTestResult) -> Vec<u8> {
+fn rust_archive_result(raw: &RawTestResult, witnessed: &[EventRef]) -> Vec<u8> {
     let Some(runtime) = raw
         .runtime
         .iter()
-        .map(rust_event_runs)
+        .map(|snapshot| rust_event_runs(snapshot, &raw.phases, witnessed))
         .collect::<Option<Vec<_>>>()
     else {
+        // Native attempts with a wide vector already have their events
+        // expanded by dense_regions. Public callers always supply full events.
         return serde_json::to_vec(raw).expect("plain data serializes");
     };
     let result = crate::coverage_report::TestResultRecord {
@@ -189,6 +217,10 @@ fn rust_archive_result(raw: &RawTestResult) -> Vec<u8> {
 
 impl RustFrontendRun {
     pub fn archive_entries(&self) -> Vec<EvidenceArchiveEntry> {
+        self.entries_with_events(&AttemptEvents::default())
+    }
+
+    pub(crate) fn entries_with_events(&self, events: &AttemptEvents) -> Vec<EvidenceArchiveEntry> {
         let model = PersistedCoverageModel::from_declaration(
             self.request
                 .coverage_model
@@ -211,7 +243,9 @@ impl RustFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        let records = crate::threads::parallel_map(&self.request.raw_results, rust_archive_result);
+        let records = crate::threads::parallel_map(&self.request.raw_results, |raw| {
+            rust_archive_result(raw, events.of(raw))
+        });
         entries.extend(records.into_iter().enumerate().map(|(index, contents)| {
             EvidenceArchiveEntry {
                 path: result_path(index),
@@ -1477,14 +1511,6 @@ pub(crate) struct RustEvidence {
     pub(crate) phases: Vec<CoveragePhase>,
 }
 
-/// One record a thread wrote, waiting to learn whether an assertion follows.
-struct PendingRecord {
-    event_type: &'static str,
-    id: String,
-    vector: Option<McdcVector>,
-    sequence: i64,
-}
-
 /// The manifest and the probe layout stay fixed while a batch of tests
 /// is read. Share their lookups, keeping observations local to each attempt.
 pub(crate) struct EvidenceIndex<'a> {
@@ -1521,7 +1547,7 @@ impl<'a> EvidenceIndex<'a> {
 
 pub(crate) fn snapshot_reader(
     project: &PreparedRustProject,
-) -> impl Fn(&Path, &str) -> Result<RustEvidence, RustTestRunnerError> + '_ {
+) -> impl Fn(&Path, &str) -> Result<(RustEvidence, Vec<EventRef>), RustTestRunnerError> + '_ {
     let index = EvidenceIndex::new(&project.manifest);
     let probes = &project.probes;
     move |directory, attempt| {
@@ -1533,7 +1559,7 @@ pub(crate) fn snapshot_reader(
             .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?
             .into_iter()
             .map(|(_, observations)| observations);
-        snapshot_regions(&index, regions, attempt)
+        dense_regions(&index, regions, attempt)
     }
 }
 
@@ -1555,8 +1581,9 @@ fn manifest_alternatives(manifest: &CoverageManifest) -> FastSet<&str> {
 /// excluded by cfg. Read every record in order on both fresh and reused
 /// builds so assertion positions agree. Once the gates are settled, drop
 /// the hits and events for alternatives no selected binary compiled.
-fn drop_settled_alternatives<'a>(
-    snapshots: impl IntoIterator<Item = &'a mut RuntimeSnapshot>,
+fn drop_settled_alternatives(
+    results: &mut [RawTestResult],
+    events: &mut AttemptEvents,
     measured: &CoverageManifest,
     settled: &CoverageManifest,
 ) {
@@ -1569,12 +1596,46 @@ fn drop_settled_alternatives<'a>(
     if dropped.is_empty() {
         return;
     }
-    for snapshot in snapshots {
-        snapshot.hits.retain(|id| !dropped.contains(id));
-        snapshot
-            .events
-            .retain(|event| event.event_type != "hit" || !dropped.contains(&event.id));
+    for raw in results {
+        let mut witnessed = events.take(raw);
+        retain_measured(&mut raw.runtime[0], &mut witnessed, &dropped);
+        events.keep(raw, witnessed);
     }
+}
+
+// Settling a cfg gate may remove an earlier hit. Remap every surviving
+// reference while the original positions are known. Decision references
+// point into a separate table.
+fn retain_measured(
+    snapshot: &mut RuntimeSnapshot,
+    witnessed: &mut Vec<EventRef>,
+    dropped: &BTreeSet<String>,
+) {
+    if !witnessed.is_empty() {
+        let mut kept = 0;
+        let mut numbers = Vec::new();
+        snapshot.hits.retain(|id| {
+            let include = !dropped.contains(id);
+            numbers.push(include.then_some(kept));
+            kept += i64::from(include);
+            include
+        });
+        witnessed.retain_mut(|EventRef { reference, .. }| {
+            if *reference < 0 {
+                return true;
+            }
+            if let Some(new) = numbers[*reference as usize] {
+                *reference = new;
+                return true;
+            }
+            false
+        });
+    } else {
+        snapshot.hits.retain(|id| !dropped.contains(id));
+    }
+    snapshot
+        .events
+        .retain(|event| event.event_type != "hit" || !dropped.contains(&event.id));
 }
 
 /// Each region retains its record order. The attempt names its assertion
@@ -1584,6 +1645,46 @@ pub(crate) fn snapshot_regions(
     regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry>>,
     attempt: &str,
 ) -> Result<RustEvidence, RustTestRunnerError> {
+    let (mut evidence, events) = dense_regions(index, regions, attempt)?;
+    expand_events(&mut evidence.snapshot, &evidence.phases, events);
+    Ok(evidence)
+}
+
+fn expand_events(snapshot: &mut RuntimeSnapshot, phases: &[CoveragePhase], events: Vec<EventRef>) {
+    let vectors = snapshot
+        .decisions
+        .iter()
+        .flat_map(|d| d.vectors.iter().map(|v| (&d.id, v)))
+        .collect::<Vec<_>>();
+    snapshot.events.extend(events.into_iter().map(
+        |EventRef {
+             phase: at,
+             sequence: timestamp_ms,
+             reference,
+         }| {
+            let (id, vector, event_type) = if reference < 0 {
+                let (id, v) = vectors[(!reference) as usize];
+                (id.clone(), Some(v.clone()), "decision")
+            } else {
+                (snapshot.hits[reference as usize].clone(), None, "hit")
+            };
+            RuntimeEvent {
+                event_type: event_type.into(),
+                environment: "server".into(),
+                phase_id: Some(phases[at].id.clone()),
+                timestamp_ms,
+                id,
+                vector,
+            }
+        },
+    ));
+}
+
+fn dense_regions(
+    index: &EvidenceIndex<'_>,
+    regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry>>,
+    attempt: &str,
+) -> Result<(RustEvidence, Vec<EventRef>), RustTestRunnerError> {
     let EvidenceIndex {
         points,
         asserting,
@@ -1594,19 +1695,20 @@ pub(crate) fn snapshot_regions(
     // including observations from other regions of this attempt.
     let mut hits = Vec::new();
     let mut values = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut vectors = BTreeMap::<String, BTreeSet<(Vec<Option<bool>>, bool)>>::new();
+    let mut vectors = Vec::new();
     // Records a thread wrote since its last assertion. An assertion witnesses
     // its own thread's records and no other's: a test that spawns threads
     // interleaves them in one file.
-    let mut pending = BTreeMap::<u64, Vec<PendingRecord>>::new();
-    let mut events = Vec::new();
+    let mut pending = BTreeMap::<u64, Vec<i64>>::new();
+    let mut rows = Vec::new();
     let mut phases = Vec::new();
     // Records carry no clock. The order they were written in is what matters,
     // and a sequence number preserves exactly that.
-    let mut sequence = 0_i64;
+    let mut references = vec![0_i64];
     for observations in regions {
         for entry in observations {
-            sequence += 1;
+            let sequence = references.len() as i64;
+            references.push(0);
             let thread = entry.thread;
             match entry.observation {
                 // A value probe's outcome is a value the weak report reads,
@@ -1624,13 +1726,8 @@ pub(crate) fn snapshot_regions(
                     if !points.contains(id.as_str()) && !alternatives.contains(id.as_str()) {
                         return Err(RustTestRunnerError::UnknownProbe(id));
                     }
-                    hits.push(id.clone());
-                    pending.entry(thread).or_default().push(PendingRecord {
-                        event_type: "hit",
-                        id,
-                        vector: None,
-                        sequence,
-                    });
+                    hits.push((id, sequence));
+                    pending.entry(thread).or_default().push(sequence);
                 }
                 RustProbeObservation::Decision {
                     id,
@@ -1647,21 +1744,11 @@ pub(crate) fn snapshot_regions(
                             actual: values.len(),
                         });
                     }
-                    hits.push(format!(
-                        "{}:outcome:{}",
-                        meta.id,
-                        if outcome { "true" } else { "false" }
-                    ));
-                    vectors
-                        .entry(meta.id.clone())
-                        .or_default()
-                        .insert((values.clone(), outcome));
-                    pending.entry(thread).or_default().push(PendingRecord {
-                        event_type: "decision",
-                        id,
-                        vector: Some(McdcVector { values, outcome }),
-                        sequence,
-                    });
+                    // Outcome hits enter the test's set. The assertion
+                    // witnesses the vector, not a second hit event.
+                    hits.push((format!("{}:outcome:{}", meta.id, outcome), 0));
+                    vectors.push((id, values, outcome, sequence));
+                    pending.entry(thread).or_default().push(sequence);
                 }
                 RustProbeObservation::Assertion { id } => {
                     // The marker names the statement that asserts: a point
@@ -1672,7 +1759,7 @@ pub(crate) fn snapshot_regions(
                     let witnessed = pending.remove(&thread).unwrap_or_default();
                     let phase_id = format!("{attempt}:assertion:{sequence}");
                     phases.push(CoveragePhase {
-                        id: phase_id.clone(),
+                        id: phase_id,
                         kind: "assertion".into(),
                         operation: format!(
                             "Rust assertion at {}:{}:{}",
@@ -1680,58 +1767,84 @@ pub(crate) fn snapshot_regions(
                         ),
                         source: Some(point.source.clone()),
                         caused_by_phase_id: None,
-                        started_at_ms: witnessed.first().map_or(sequence, |record| record.sequence),
+                        started_at_ms: witnessed.first().copied().unwrap_or(sequence),
                         ended_at_ms: Some(sequence),
                         // Reaching the marker is the proof: a failing
                         // assertion panics before it.
                         status: Some("passed".into()),
                         error: None,
                     });
-                    for record in witnessed {
-                        events.push(RuntimeEvent {
-                            event_type: record.event_type.into(),
-                            id: record.id,
-                            vector: record.vector,
-                            timestamp_ms: record.sequence,
-                            phase_id: Some(phase_id.clone()),
-                            environment: "server".into(),
-                        });
-                    }
+                    rows.extend(witnessed.into_iter().map(|r| (phases.len() - 1, r)));
                 }
             }
         }
     }
-    hits.sort_unstable();
-    hits.dedup();
-    let mut decision_snapshots = Vec::new();
-    for (id, observed) in vectors {
-        decision_snapshots.push(DecisionSnapshot {
-            id,
-            vectors: observed
-                .into_iter()
-                .map(|(values, outcome)| McdcVector { values, outcome })
-                .collect(),
-        });
+    // Number hits and vectors as we produce the snapshot in lexical
+    // order. Every occurrence has a position, including repeated hits in
+    // different regions. Slot zero is unused by real sequence numbers.
+    hits.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut distinct = Vec::with_capacity(hits.len());
+    for (id, sequence) in hits {
+        if distinct.last() != Some(&id) {
+            distinct.push(id);
+        }
+        references[sequence as usize] = (distinct.len() - 1) as i64;
     }
-    Ok(RustEvidence {
-        snapshot: RuntimeSnapshot {
-            decisions: decision_snapshots,
-            hits,
-            events,
-            logicals: Vec::new(),
-            comparisons: values
-                .into_iter()
-                .map(
-                    |(id, outcomes)| crate::coverage_report::ComparisonSnapshot {
-                        id,
-                        outcomes: outcomes.into_iter().collect(),
-                    },
-                )
-                .collect(),
-            ..Default::default()
-        },
-        phases,
-    })
+    vectors.sort_unstable();
+    let mut decision_snapshots = Vec::<DecisionSnapshot>::new();
+    let mut count = 0_i64;
+    for (id, values, outcome, sequence) in vectors {
+        if decision_snapshots.last().is_none_or(|d| d.id != id) {
+            decision_snapshots.push(DecisionSnapshot {
+                id,
+                vectors: Vec::new(),
+            });
+        }
+        let current = &mut decision_snapshots
+            .last_mut()
+            .expect("decision inserted")
+            .vectors;
+        let vector = McdcVector { values, outcome };
+        if current.last() != Some(&vector) {
+            current.push(vector);
+            count += 1;
+        }
+        references[sequence as usize] = -count;
+    }
+    let mut witnessed = rows
+        .into_iter()
+        .map(|(phase, sequence)| EventRef {
+            phase,
+            sequence,
+            reference: references[sequence as usize],
+        })
+        .collect();
+    let mut snapshot = RuntimeSnapshot {
+        decisions: decision_snapshots,
+        hits: distinct,
+        logicals: Vec::new(),
+        comparisons: values
+            .into_iter()
+            .map(
+                |(id, outcomes)| crate::coverage_report::ComparisonSnapshot {
+                    id,
+                    outcomes: outcomes.into_iter().collect(),
+                },
+            )
+            .collect(),
+        ..Default::default()
+    };
+    // A wide vector does not fit the archive's ternary key. In that case
+    // write ordinary events for this attempt as before.
+    if snapshot
+        .decisions
+        .iter()
+        .flat_map(|d| &d.vectors)
+        .any(|v| v.values.len() > 30)
+    {
+        expand_events(&mut snapshot, &phases, std::mem::take(&mut witnessed));
+    }
+    Ok((RustEvidence { snapshot, phases }, witnessed))
 }
 
 pub(crate) fn rust_coverage_model() -> CoverageModelDeclaration {
@@ -2608,7 +2721,8 @@ pub fn run_prepared_rust_tests(
     runner_environment: &[(String, String)],
     diagnostics: &mut dyn Write,
 ) -> Result<RustFrontendRun, RustTestRunnerError> {
-    run_project_tests(
+    let mut events = AttemptEvents::default();
+    let (mut run, _) = run_project_tests(
         project,
         command,
         &crate::rust_run::DirectRustRunRequest {
@@ -2620,8 +2734,13 @@ pub fn run_prepared_rust_tests(
         rust_workers,
         runner_environment,
         diagnostics,
-    )
-    .map(|(run, _)| run)
+        &mut events,
+    )?;
+    for raw in &mut run.request.raw_results {
+        let references = events.take(raw);
+        expand_events(&mut raw.runtime[0], &raw.phases, references);
+    }
+    Ok(run)
 }
 
 // Keep the build's manifest from before cfg settlement. Two selections
@@ -2633,6 +2752,7 @@ pub(crate) fn run_project_tests(
     rust_workers: Option<&crate::rust_worker::CargoTestWorkers>,
     runner_environment: &[(String, String)],
     diagnostics: &mut dyn Write,
+    events: &mut AttemptEvents,
 ) -> Result<(RustFrontendRun, CoverageManifest), RustTestRunnerError> {
     let run_id = request.run_id.as_str();
     let generated_at = request.started_at.as_str();
@@ -2673,6 +2793,7 @@ pub(crate) fn run_project_tests(
             run_id,
             rust_workers,
             diagnostics,
+            events,
         )?;
         let mut project = project.clone();
         let unmeasured_workers = note_unrun_workers(
@@ -2687,14 +2808,7 @@ pub(crate) fn run_project_tests(
         let manifest = settle_cfg_gates(&project, &evidence_root, diagnostics)?;
         let measured = &project.manifest;
         let mut outcome = outcome;
-        drop_settled_alternatives(
-            outcome
-                .results
-                .iter_mut()
-                .flat_map(|result| &mut result.runtime),
-            measured,
-            &manifest,
-        );
+        drop_settled_alternatives(&mut outcome.results, events, measured, &manifest);
         report_unmeasured_workers(&unmeasured_workers, diagnostics);
         let run = RustFrontendRun {
             declaration: FrontendRunDeclaration {
@@ -3028,8 +3142,8 @@ pub(crate) fn run_project_tests(
         if exit != 0 {
             overall_exit = exit;
         }
-        let evidence = evidence?;
-        results.push(RawTestResult {
+        let (evidence, references) = evidence?;
+        let raw = RawTestResult {
             duration_ms: Some(duration_ms),
             span: None,
             test_id: Some(test_id.clone()),
@@ -3071,7 +3185,9 @@ pub(crate) fn run_project_tests(
             runtime: vec![evidence.snapshot],
             browser: Vec::new(),
             server: Vec::new(),
-        });
+        };
+        events.keep(&raw, references);
+        results.push(raw);
     }
     // A nextest run has returned above: this is `cargo test`. Past the
     // run's deadline its doctests are not started either.
@@ -3096,12 +3212,11 @@ pub(crate) fn run_project_tests(
     let measured = &project.manifest;
     let ran_libtests = !results.is_empty();
     let ran_doctests = !doctest_results.is_empty();
-    results.extend(doctest_results);
-    drop_settled_alternatives(
-        results.iter_mut().flat_map(|result| &mut result.runtime),
-        measured,
-        &manifest,
-    );
+    for (raw, references) in doctest_results {
+        events.keep(&raw, references);
+        results.push(raw);
+    }
+    drop_settled_alternatives(&mut results, events, measured, &manifest);
     let mut runners = Vec::new();
     if ran_libtests || !ran_doctests {
         runners.push(rust_runner_declaration("rust-libtest"));
@@ -3214,7 +3329,7 @@ mod tests {
             }]
         })).unwrap();
         let verify = |raw: &RawTestResult, compact| {
-            let bytes = rust_archive_result(raw);
+            let bytes = rust_archive_result(raw, &[]);
             assert_eq!(
                 String::from_utf8_lossy(&bytes).contains("eventRuns"),
                 compact
@@ -5034,9 +5149,21 @@ mod tests {
             ..Default::default()
         };
         // Nothing settled away: nothing to look at.
-        drop_settled_alternatives(std::iter::empty(), &measured, &measured);
-        drop_settled_alternatives(std::iter::empty(), &measured, &settled);
-        drop_settled_alternatives([&mut snapshot], &measured, &settled);
+        drop_settled_alternatives(&mut [], &mut Default::default(), &measured, &measured);
+        drop_settled_alternatives(&mut [], &mut Default::default(), &measured, &settled);
+        snapshot.hits.insert(0, "0:missed".into());
+        let row = |sequence, reference| EventRef {
+            phase: 0,
+            sequence,
+            reference,
+        };
+        let mut refs = vec![row(1, 0), row(2, 1), row(3, -1), row(4, 2)];
+        retain_measured(
+            &mut snapshot,
+            &mut refs,
+            &BTreeSet::from(["0:missed".into(), "b:missed".into()]),
+        );
+        assert_eq!(refs, [row(2, 0), row(3, -1)]);
         assert_eq!(snapshot.hits, ["a:missed"]);
         assert_eq!(
             snapshot
@@ -5353,6 +5480,27 @@ mod tests {
             report.view.summary.lines.percentage, 100.0,
             "declined obligations must not read as uncovered"
         );
+        // A filter can select no test even though the same compiled
+        // project just produced assertion records.
+        let empty = run_prepared_rust_tests(
+            &project,
+            &[
+                "cargo".into(),
+                "test".into(),
+                "--lib".into(),
+                "--".into(),
+                "--exact".into(),
+                "no_such_test".into(),
+            ],
+            "rust-fixture-filtered",
+            "2026-08-26T00:00:00.000Z",
+            None,
+            &[],
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(empty.exit_code, 0);
+        assert!(empty.request.raw_results.is_empty());
         fs::remove_dir_all(&root).ok();
     }
 
