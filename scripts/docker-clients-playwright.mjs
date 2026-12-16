@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { fixtureDockerfile } from './docker-fixture-images.mjs';
+import { fixtureDockerfile, fixtureImage } from './docker-fixture-images.mjs';
 import { freePort } from './free-ports.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
@@ -112,7 +112,11 @@ try {
     const installed = run(cwd, 'npm', ['install', '--no-audit', '--no-fund', '--loglevel', 'error']);
     assert.equal(installed.status, 0, installed.stderr);
     assert.equal(run(cwd, 'git', ['init', '-q']).status, 0);
-    const measured = run(cwd, binary, ['--', 'npx', 'playwright', 'test']);
+    // Testcontainers 11.7.1 also starts its own cleanup container.
+    const env = entry.client === 'testcontainers' && process.env.GITHUB_ACTIONS
+      ? { RYUK_CONTAINER_IMAGE: fixtureImage('testcontainers/ryuk:0.14.0') }
+      : {};
+    const measured = run(cwd, binary, ['--', 'npx', 'playwright', 'test'], env);
     assert.equal(measured.status, 0, `${entry.client}\n${measured.stdout}${measured.stderr}`);
     assert.match(measured.stderr, /Go server coverage: 3 test\(s\)/u, `${entry.client}\n${measured.stderr}`);
     const id = JSON.parse(run(cwd, binary, ['runs', '--json']).stdout).data.runs[0].id;

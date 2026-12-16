@@ -552,6 +552,13 @@ jobs:
           timer="$GITHUB_WORKSPACE/scripts/ci-time-test.sh"
           host=$(rustc -vV | sed -n 's/^host: //p')
           command="${{ steps.tests.outputs.command }}"
+          # The ignored test also runs directly, outside the JS gate.
+          # Slice zero lists tests to skip, not the tests it runs.
+          if [[ "$RUNNER_OS" == Linux && "$command" != *" --skip "* &&
+                "$command" == *a_region_in_a_container_is_read_live_from_the_host* ]]; then
+            SUPERCOV_RUST_IMAGE=$(bash scripts/pull-ci-image.sh rust:1-bookworm)
+            export SUPERCOV_RUST_IMAGE
+          fi
           # A failing test still leaves a run to merge; the merge says it failed.
           "$RUNNER_TEMP/self/supercov" -- cargo test --config "target.$host.runner=\"$timer\"" ${command#cargo test } 2>&1 | tee "$log"
           echo "exit ${PIPESTATUS[0]}" | tee -a "$log"

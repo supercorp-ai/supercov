@@ -13,7 +13,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
-import { fixtureDockerfile } from './docker-fixture-images.mjs';
+import { fixtureDockerfile, fixtureImage } from './docker-fixture-images.mjs';
 import { freePort } from './free-ports.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
@@ -29,9 +29,10 @@ if (process.platform === 'win32' || docker.status !== 0) {
   process.exit(0);
 }
 
+const alpine = fixtureImage('alpine:3.22');
 const shared = (port, project) => ({
   'package.json': '{ "name": "docker-server", "private": true, "type": "module" }\n',
-  'compose.yaml': `name: ${project}\nservices:\n  api:\n    build: .\n    ports:\n      - "127.0.0.1:${port}:8080"\n  cache:\n    image: alpine:3.22\n    command: ["sleep", "600"]\n`,
+  'compose.yaml': `name: ${project}\nservices:\n  api:\n    build: .\n    ports:\n      - "127.0.0.1:${port}:8080"\n  cache:\n    image: ${alpine}\n    command: ["sleep", "600"]\n`,
   'playwright.config.js': `export default {
   testDir: 'tests',
   workers: 1,
@@ -186,7 +187,7 @@ try {
     } catch {
       // What a container left that this user cannot remove: removed by a
       // container, so the next gate starts clean (the assertion above names it).
-      spawnSync('docker', ['run', '--rm', '-v', `${root}:${root}`, 'alpine:3.22', 'rm', '-rf', root], { stdio: 'ignore' });
+      spawnSync('docker', ['run', '--rm', '-v', `${root}:${root}`, alpine, 'rm', '-rf', root], { stdio: 'ignore' });
       rmSync(root, { recursive: true, force: true });
     }
   }
