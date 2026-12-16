@@ -37,6 +37,9 @@
 - Supercov appears as **Test Coverage by Supercov** in Claude. The plugin
   description now covers security and code quality reviews alongside
   missing tests and mutation testing. The install name stays `supercov`.
+- The plugin and standalone skills ask before sending code for security or
+  quality scans. The agent can reuse your answer for the same repository,
+  destination and scope. Supercov does not store it.
 
 **Fixed**
 
