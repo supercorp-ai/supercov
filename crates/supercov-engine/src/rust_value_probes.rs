@@ -29,7 +29,7 @@
 
 use ra_ap_syntax::{
     AstNode, SyntaxKind, SyntaxNode, TextRange,
-    ast::{self, ArithOp, BinaryOp, CmpOp, HasGenericArgs, HasName, UnaryOp},
+    ast::{self, ArithOp, BinaryOp, CmpOp, HasAttrs, HasGenericArgs, HasName, UnaryOp},
 };
 
 use crate::rust_mutants::{arithmetic_code, binary_replacements, value_site};
@@ -340,11 +340,11 @@ fn returns(
         .filter(|child| child.kind() == SyntaxKind::ATTR)
         .last()
         .map_or_else(
-            || usize::from(list.syntax().text_range().start()) + 1,
-            |attribute| usize::from(attribute.text_range().end()),
+            || list.syntax().text_range().start() + ra_ap_syntax::TextSize::new(1),
+            |attribute| attribute.text_range().end(),
         );
     edits.push(ValueEdit::At {
-        offset: entry,
+        offset: entry.into(),
         text: format!(
             " let __supercov_unwound = {runtime}::Unwound({});",
             outcomes[5]
@@ -357,7 +357,20 @@ fn returns(
         outer: true,
     };
     if let Some(tail) = list.tail_expr() {
-        edits.push(wrap(&tail));
+        // An outer cfg can remove the last expression and make an earlier
+        // block the value of the function. Observe the block Rust compiles.
+        // Wrapping the last expression alone lets cfg remove the probe's
+        // argument and leaves the call behind.
+        if tail.attrs().next().is_some() {
+            edits.push(ValueEdit::Wrap {
+                range: TextRange::new(entry, tail.syntax().text_range().end()),
+                prefix: format!("{runtime}::returned::<{ty}>({{ "),
+                suffix: format!(" }}, {table})"),
+                outer: true,
+            });
+        } else {
+            edits.push(wrap(&tail));
+        }
     }
     let owner = function.syntax().clone();
     for value in body
