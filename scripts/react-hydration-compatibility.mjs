@@ -34,6 +34,8 @@ const args = ['test', '--', '--config', 'vitest.hydration.config.ts'];
 run('npm', args);
 run(binary, ['--', 'npm', ...args], {
   ...process.env,
+  // On a timeout, show the last Vite dependency scan and browser action.
+  DEBUG: [process.env.DEBUG, 'vite:deps*,vitest:browser*,pw:api'].filter(Boolean).join(','),
   SUPERCOV_VERBOSE: '1',
   SUPERCOV_DIAGNOSTIC_INTERVAL_MS: '15000',
 });
