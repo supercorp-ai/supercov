@@ -6726,6 +6726,33 @@ mod tests {
             attempt_id: "one".into(),
         });
         let hit: ServerRecord = serde_json::from_str(r#"{"type":"hit","id":"~pk.0"}"#).unwrap();
+        // A worker can exit before it writes a test or its first hit.
+        // Partial records must never suffice to narrow a plan.
+        let mut incomplete = timing.clone();
+        incomplete.contents = b"{".to_vec();
+        let writer_map = BTreeMap::from([("a", vec![&writer])]);
+        let timings = std::slice::from_ref(&timing);
+        let attempts = std::slice::from_ref(&attempt);
+        let hits = [vec![hit.clone()]];
+        let mut workers = NodeTestProcesses::default();
+        workers.read(&[], attempts, &writer_map, &hits, &BTreeMap::new());
+        workers.read(
+            &[incomplete],
+            attempts,
+            &writer_map,
+            &hits,
+            &BTreeMap::new(),
+        );
+        assert!(workers.wall_ms.is_empty());
+        assert!(workers.files_by_point.is_empty());
+        workers.read(timings, &[], &writer_map, &hits, &BTreeMap::new());
+        assert_eq!(workers.wall_ms["tests/app.test.js"], 77);
+        assert!(workers.files_by_point.is_empty());
+        workers.read(timings, attempts, &BTreeMap::new(), &[], &BTreeMap::new());
+        assert!(workers.files_by_point.is_empty());
+        workers.read(timings, attempts, &writer_map, &[vec![]], &BTreeMap::new());
+        assert!(workers.files_by_point.is_empty());
+
         let check =
             |attempt: &RawTestResult, timings: usize, paths: usize, record: ServerRecord| {
                 let mut workers = NodeTestProcesses::default();

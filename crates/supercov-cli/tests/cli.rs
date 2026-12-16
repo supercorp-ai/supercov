@@ -27557,6 +27557,33 @@ fn node_test_background_work_belongs_to_the_worker_file() {
         .collect::<Vec<_>>();
     names.sort();
     assert_eq!(names, ["checks", "direct", "other", "sibling"], "{mutant}");
+    // A torn final record could hide a second hit. Even if the other
+    // records are intact, the worker selection must stay broad.
+    let mut original = Vec::new();
+    rewrite_evidence(&project, |entries| {
+        original.clone_from(entries);
+        let journal = entries
+            .iter_mut()
+            .find(|e| e.path.starts_with("server/background/") && e.path.ends_with(".jsonl"))
+            .unwrap();
+        journal.contents.extend_from_slice(b"\n{\n");
+    });
+    let damaged = project
+        .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
+        .json();
+    let fallback = damaged["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == mutant["id"])
+        .unwrap_or_else(|| panic!("{damaged}"));
+    assert_eq!(
+        fallback["candidates"].as_array().unwrap().len(),
+        5,
+        "{damaged}"
+    );
+
+    rewrite_evidence(&project, |entries| *entries = original);
     let result = project
         .supercov(&["runs", "latest", "mutants", "test", "--json"])
         .json();

@@ -1607,6 +1607,10 @@ mod tests {
         workers
             .files_by_point
             .insert("p".into(), ["a.js".to_string()].into());
+        let mut empty = plan(&raw, listed(Vec::new(), &[])).unwrap();
+        workers.restrict_background(&mut empty);
+        assert!(empty.mutants.is_empty());
+        assert_eq!(empty.tests, original.tests);
         let mut selected = original.clone();
         selected.mutants[0].narrowed = Some(Narrowed {
             from: 2,
