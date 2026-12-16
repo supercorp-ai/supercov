@@ -9,7 +9,7 @@
     {
       "name": "supercov",
       "source": "./plugins/supercov",
-      "description": "Find untested code and write missing tests. See code coverage per test in Vitest, Jest, pytest, Playwright, Go, Rust and Java. Run mutation testing."
+      "description": "Review PRs for security and code quality. Find untested code, write missing tests and run mutation testing. See code coverage per test in Vitest, Jest, pytest, Playwright, Go, Rust and Java."
     }
   ]
 }
