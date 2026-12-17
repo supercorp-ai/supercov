@@ -159,9 +159,8 @@ pub struct RunMetadata {
     /// of tests that ran against those as they were then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_across: Option<Vec<String>>,
-    /// The Supercov release that recorded the run. A run of another release
-    /// was instrumented differently and cannot be merged with this one's;
-    /// the version is what says so. Absent in runs recorded before 4.7.0.
+    /// The Supercov release that published the run, for diagnostics.
+    /// Merge compatibility follows the recorded fingerprints. Absent before 4.7.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_by: Option<String>,
     /// The runs one command published beside this one: the runs of servers

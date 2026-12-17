@@ -9,7 +9,8 @@
 //! group and the child dies with its parent.
 //!
 //! While a guard is installed, SIGHUP, SIGINT and SIGTERM first send SIGTERM
-//! to every registered child, then let the signal take its default action, so
+//! to every registered child. During libtest the first signal is deferred
+//! through publication. Otherwise it takes its default action immediately, so
 //! the runner exits exactly as it did before. The handler touches nothing but
 //! a fixed table of atomics and `kill(2)`, both of which are safe inside a
 //! signal handler.
@@ -248,15 +249,67 @@ mod windows_job {
 /// `Command::output()`, with the child registered while it runs: stdin
 /// closed, stdout and stderr captured, exactly as `output()` does.
 pub fn output(command: &mut Command) -> io::Result<Output> {
-    let child = command
+    let child = piped(command)?;
+    let _registered = register(&child);
+    child.wait_with_output()
+}
+
+fn piped(command: &mut Command) -> io::Result<Child> {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // fault-site: child-signal-guard.output
-        .start()?;
-    let _registered = register(&child);
-    child.wait_with_output()
+        .start()
 }
+/// A process the pass starts leads a process group of its own.
+#[cfg(unix)]
+pub(crate) fn process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+pub(crate) fn process_group(_command: &mut Command) {}
+
+/// Ends `child`, every process of its group, and every process descended
+/// from it in a group of its own (a test's `wrangler dev` and its
+/// `workerd`), listed before any is ended, while they are still its.
+#[cfg(unix)]
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
+    let descendants = crate::process_supervision::descendant_process_tree(child.id());
+    kill_group(child);
+    // The child is among them, ended again with its group: harmless.
+    descendants.iter().for_each(|process| {
+        // SAFETY: kill(2) of a pid and of the group it may lead; a process
+        // gone since the listing makes it fail harmlessly.
+        unsafe {
+            libc::kill(-(process.pid as i32), libc::SIGKILL);
+            libc::kill(process.pid as i32, libc::SIGKILL);
+        }
+    });
+}
+
+#[cfg(not(unix))]
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
+    kill_group(child);
+}
+
+/// Ends `child` and every process of its group.
+#[cfg(unix)]
+fn kill_group(child: &mut std::process::Child) {
+    // SAFETY: kill(2) with a negative pid signals a process group: the
+    // child's own, made for it at its start.
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(child: &mut std::process::Child) {
+    let _ = child.kill();
+}
+
 /// Everything `source` gives until it ends or fails, each piece handed to
 /// `each` as it comes. A pipe that fails part way ends what was read there.
 fn read_all(mut source: impl std::io::Read, mut each: impl FnMut(&[u8])) -> Vec<u8> {
@@ -277,19 +330,50 @@ fn read_all(mut source: impl std::io::Read, mut each: impl FnMut(&[u8])) -> Vec<
 /// output while it runs, and the run still reads all of it. A line of the
 /// child's standard output that `keep` refuses is recorded and not shown.
 pub fn output_streamed(command: &mut Command, keep: fn(&[u8]) -> bool) -> io::Result<Output> {
+    test_output(command, Some(keep), None).map(|(output, _)| output)
+}
+
+// A deadline or cancellation may arrive after launch but before the
+// guard can see the new group.
+fn register_case(child: &mut Child) -> RegisteredChild {
+    let registration = register_group(child);
+    if stopping_cases() {
+        kill_tree(child);
+    }
+    registration
+}
+
+/// A libtest case in a group of its own. The flag says whether its
+/// allowance ran out, including when a descendant held the pipes open.
+pub(crate) fn test_output(
+    command: &mut Command,
+    stream: Option<fn(&[u8]) -> bool>,
+    limit: Option<Duration>,
+) -> io::Result<(Output, bool)> {
     use std::io::Write;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()?;
-    let _registered = register(&child);
+    process_group(command);
+    let mut child = piped(command)?;
+    let _registered = register_case(&mut child);
+    if stream.is_none() && limit.is_none() {
+        return child.wait_with_output().map(|output| (output, false));
+    }
+    let keep = stream.unwrap_or(|_| false);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let (stdout, stderr) = std::thread::scope(|scope| {
+    let (stdout, stderr, status, timed_out) = std::thread::scope(|scope| {
+        let started = std::time::Instant::now();
+        #[cfg(windows)]
+        let job = limit.and_then(|_| {
+            let job = crate::process_supervision::JobHandle::new().ok()?;
+            job.assign(&child).ok()?;
+            Some(job)
+        });
         let out = scope.spawn(move || {
             let mut line = Vec::new();
             let recorded = read_all(stdout.expect("piped above"), |chunk| {
+                if stream.is_none() {
+                    return;
+                }
                 // A chunk is never empty: a read of nothing ends the pipe.
                 chunk.iter().for_each(|byte| {
                     line.push(*byte);
@@ -308,20 +392,49 @@ pub fn output_streamed(command: &mut Command, keep: fn(&[u8]) -> bool) -> io::Re
         });
         let err = scope.spawn(move || {
             read_all(stderr.expect("piped above"), |chunk| {
-                let _ = io::stderr().lock().write_all(chunk);
+                if stream.is_some() {
+                    let _ = io::stderr().lock().write_all(chunk);
+                }
             })
         });
-        (
+        // Keep the leader unreaped while a descendant holds either pipe.
+        // Its pid cannot be reused while it is a target for termination.
+        let mut timed_out = false;
+        if let Some(limit) = limit {
+            loop {
+                // Only Ok(None) calls for another poll. The blocking reap
+                // below collects the status or propagates a wait failure.
+                if out.is_finished() && err.is_finished() && !matches!(child.try_wait(), Ok(None)) {
+                    break;
+                }
+                if started.elapsed() >= limit {
+                    timed_out = true;
+                    #[cfg(windows)]
+                    if let Some(job) = job {
+                        job.terminate();
+                    }
+                    kill_tree(&mut child);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let status = child.reap()?;
+        Ok::<_, io::Error>((
             out.join().unwrap_or_default(),
             err.join().unwrap_or_default(),
-        )
-    });
-    let status = child.reap()?;
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+            status,
+            timed_out,
+        ))
+    })?;
+    Ok((
+        Output {
+            status,
+            stdout,
+            stderr,
+        },
+        timed_out,
+    ))
 }
 
 /// `Command::status()`, with the child registered while it runs.
@@ -332,8 +445,50 @@ pub fn status(command: &mut Command) -> io::Result<ExitStatus> {
     child.wait()
 }
 
+// Zero outside the owned libtest loop, -1 while it can save partial
+// results, otherwise the signal to re-deliver after releasing the run lock.
+static CANCELLATION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub(crate) fn allow_cancellation() {
+    CANCELLATION.store(-1, Ordering::SeqCst);
+}
+
+pub(crate) fn cancelled() -> Option<i32> {
+    let signal = CANCELLATION.load(Ordering::SeqCst);
+    (signal > 0).then_some(signal)
+}
+
+// Checked both before scheduling and after registration. A stop in
+// between cannot leave an unsupervised child.
+pub(crate) fn stopping_cases() -> bool {
+    deadline_passed() || cancelled().is_some()
+}
+
+pub(crate) fn finish_cases() {
+    let _ = CANCELLATION.compare_exchange(-1, 0, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+pub(crate) fn resume_cancellation() {
+    #[cfg(unix)]
+    if let Some(signal) = cancelled() {
+        CANCELLATION.store(0, Ordering::SeqCst);
+        // SAFETY: restore and redeliver the original termination signal.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+    }
+}
+
 #[cfg(unix)]
 extern "C" fn on_signal(signal: libc::c_int) {
+    if CANCELLATION
+        .compare_exchange(-1, signal, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        signal_registered_children(libc::SIGKILL);
+        return;
+    }
     signal_registered_children(libc::SIGTERM);
     // The default action, delivered once this handler returns: the runner
     // dies of the signal exactly as it did before the guard existed.
@@ -492,15 +647,46 @@ mod tests {
         assert_eq!(output.status.code(), Some(3));
         assert_eq!(output.stdout, b"kept\ndropped\ntail");
         assert_eq!(output.stderr, b"err\n");
-        assert!(output_streamed(&mut Command::new("/no/such/program"), |_| true).is_err());
+        assert!(test_output(&mut Command::new("/no/such/program"), Some(|_| true), None).is_err());
         // A child whose end cannot be waited for is an error, though it ran.
         assert!(
-            crate::fault::during("wait", || output_streamed(
+            crate::fault::during("wait", || test_output(
                 Command::new("sh").args(["-c", "echo ran"]),
-                |_| true
+                Some(|_| true),
+                None
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_case_deadline_covers_inherited_pipes_and_shutdown_after_closing_them() {
+        let _serial = serial();
+        let (quiet, expired) = test_output(
+            Command::new("sh").args(["-c", "echo quiet >&2"]),
+            None,
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+        assert_eq!(quiet.stderr, b"quiet\n");
+        assert!(!expired);
+        for script in [
+            "sleep 30 & exit 0",
+            "exec 1>&-; sleep 30",
+            "exec 1>&- 2>&-; sleep 30",
+        ] {
+            let start = Instant::now();
+            let (_, expired) = test_output(
+                Command::new("sh").args(["-c", script]),
+                None,
+                Some(Duration::from_millis(300)),
+            )
+            .unwrap();
+            assert!(
+                expired && start.elapsed() < Duration::from_secs(15),
+                "{script}"
+            );
+        }
     }
 
     /// Past its deadline a child that ignores SIGTERM is killed once the
@@ -509,6 +695,9 @@ mod tests {
     fn a_deadline_kills_what_ignores_it_and_starts_nothing_after() {
         let _serial = serial();
         let started = Instant::now();
+        let mut command = Command::new("sleep");
+        process_group(command.arg("30"));
+        let mut late = piped(&mut command).unwrap();
         let deadline =
             Deadline::start(Some(Duration::from_millis(200)), Duration::from_millis(200));
         let stubborn =
@@ -521,6 +710,10 @@ mod tests {
         assert_eq!(stubborn.status.code(), None, "killed by a signal");
         assert!(deadline_passed());
         assert_eq!(deadline.passed(), Some(200));
+        // The child was launched before the deadline but registered
+        // after it, so it missed both signals from the deadline itself.
+        let _registered = register_case(&mut late);
+        assert!(exits_within(&mut late, Duration::from_secs(5)));
         let refused = output(&mut Command::new("true")).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
         drop(deadline);

@@ -124,6 +124,10 @@ Settings, in the environment of the measured command (supercov docs cli says wha
   SUPERCOV_RUN_ID_FILE=<file>          write the recorded run's id to a file
   SUPERCOV_SOURCE_TOOLS=<names>        run these linters on your files, not the copy
   SUPERCOV_KEEP_WORKSPACE=1            keep the instrumented copy after the run
+  SUPERCOV_TEST_TIMEOUT_MS=<ms>        fail a Rust libtest case after this long
+  SUPERCOV_DIAGNOSTIC_INTERVAL_MS=<ms> print progress at this interval (60000)
+  SUPERCOV_DURABLE_EVIDENCE_EACH_TEST=1  sync the JavaScript journal after each test
+  SUPERCOV_MUTANT_TIMEOUT_MS=<ms>      Rust test time per mutant (600000)
   SUPERCOV_COMMAND_TIMEOUT_MS=<ms>     stop the test command after this long
   SUPERCOV_MUTANTS=1                   list mutants as the run measures, with their probes
   SUPERCOV_STRONG_WORKERS=<n>          forks a Python strong pass runs at once
@@ -969,6 +973,7 @@ fn runs_on_this_source(root: &Path, allow_changed: bool) -> Result<Vec<Vec<Strin
             })
             .clone()
     };
+    let mut unsupported = std::collections::BTreeSet::new();
     let mut current = inventory
         .runs
         .iter()
@@ -988,15 +993,13 @@ fn runs_on_this_source(root: &Path, allow_changed: bool) -> Result<Vec<Vec<Strin
                 return false;
             };
             let recorded = &run.metadata.integrity;
-            // A run of another release reads as current -- its checkout
-            // has not moved -- but cannot be merged with this release's.
-            if recorded.fingerprint.instrumenter != current.fingerprint.instrumenter {
-                outdated.push((
-                    *run,
-                    supercov_engine::run_merge::recorded_by_another_release(run),
-                    true,
-                ));
-                return false;
+            // The checkout and the declared contract must still match.
+            // Compare instrumenter builds between the inputs in merge_runs:
+            // a newer reader did not instrument any of their code.
+            if recorded.schema_version != current.schema_version
+                || recorded.instrumenter_version != current.instrumenter_version
+            {
+                unsupported.insert(run.id.as_str());
             }
             if !compare_run_integrity(Some(recorded), &current).stale {
                 return true;
@@ -1151,6 +1154,16 @@ fn runs_on_this_source(root: &Path, allow_changed: bool) -> Result<Vec<Vec<Strin
     };
     let replaced = superseded(&mut current.iter().copied());
     current.retain(|run| !replaced.contains(&run.id));
+    if let Some(run) = current
+        .iter()
+        .find(|run| unsupported.contains(run.id.as_str()))
+    {
+        return Err(format!(
+            "Cannot merge run {} ({}): the coverage schema or instrumenter contract changed. Record all parts with the same Supercov build.",
+            run.id,
+            supercov_engine::run_merge::recorded_by_another_release(run)
+        ));
+    }
     // Not one whose command has been measured again since, here or in a
     // run left out beside it.
     let replaced = superseded(
@@ -1188,7 +1201,9 @@ fn runs_on_this_source(root: &Path, allow_changed: bool) -> Result<Vec<Vec<Strin
             let fingerprint = &run.metadata.integrity.fingerprint;
             (
                 fingerprint.dependencies.clone(),
-                fingerprint.instrumenter.clone(),
+                // Keep a suite together so incompatible parts are refused
+                // instead of publishing a separate total for each build.
+                frontend_of(&run.metadata.integrity.instrumenter_version),
                 fingerprint.source_files,
                 run.metadata.source_roots.clone(),
             )
@@ -1280,7 +1295,10 @@ fn stale_run_warning(run: &str, reasons: &[String], changed: &[String]) -> Strin
             }
         )
     };
-    format!("[supercov] stale run {run}: {}{named}", reasons.join(", "))
+    format!(
+        "[supercov] stale run {run}: {}{named}. Results describe the saved run. Rerun coverage to check the current checkout.",
+        reasons.join(", ")
+    )
 }
 
 /// The warning for a file the run's tests loaded from the checkout,
@@ -3465,11 +3483,7 @@ fn execute_coverage_query(
                     .cloned()
                     .collect::<Vec<_>>();
                 warnings.push(if mine.is_empty() {
-                    format!(
-                        "[supercov] stale run {}: {}",
-                        run.id,
-                        comparison.reasons.join(", ")
-                    )
+                    stale_run_warning(&run.id, &comparison.reasons, &[])
                 } else {
                     format!(
                         "[supercov] stale run {}: {} changed since the run",

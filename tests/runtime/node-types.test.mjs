@@ -26,7 +26,7 @@ function project(t) {
       NODE_TEST_CONTEXT: undefined,
       NODE_COMPILE_CACHE: undefined,
       NODE_V8_COVERAGE: undefined,
-      NODE_OPTIONS: `--enable-source-maps --import=${pathToFileURL(resolve(preload, "register.mjs"))} --require="${resolve(preload, "v8CoverageHook.cjs")}"`,
+      NODE_OPTIONS: `--enable-source-maps --import=${pathToFileURL(resolve(preload, "register.mjs"))} --require=${JSON.stringify(resolve(preload, "v8CoverageHook.cjs"))}`,
       SUPERCOV_COMPILE_CACHE: resolve(root, "scratch"),
       SUPERCOV_PHASE_TIMING: "1",
     };

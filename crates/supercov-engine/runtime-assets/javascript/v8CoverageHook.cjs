@@ -45,6 +45,25 @@ if (process.env.SUPERCOV_NODE_TEST_PARENT) {
         process[Symbol.for("supercov.nodeTestEntry")] = process.argv[1];
     delete process.env.SUPERCOV_NODE_TEST_PARENT;
 }
+// Node 24 and 25 copy NODE_OPTIONS onto test workers' command lines. The
+// worker already inherits our preloads through its environment. A second
+// copy in execArgv changes programs that inspect or forward Node's flags.
+function keepWorkerArguments(options) {
+    const inherited = options.envPairs.findLast(pair => pair.startsWith("NODE_OPTIONS="));
+    // Match the trio written by own_node_options. The import is a URL,
+    // the require a path quoted when it contains spaces.
+    const own = /--enable-source-maps (--import=file:\S+\/\.supercov\/node_modules\/register\.mjs) --require=("(?:\\.|[^"\\])*v8CoverageHook\.cjs"|\S+v8CoverageHook\.cjs)/.exec(inherited);
+    if (!own || !options.args.includes(own[1]))
+        return;
+    const path = own[2].startsWith('"') ? own[2].slice(1, -1).replace(/\\(.)/g, "$1") : own[2];
+    const hook = "--require=" + path;
+    if (!options.args.includes(hook))
+        return;
+    const user = inherited.slice("NODE_OPTIONS=".length, own.index) + inherited.slice(own.index + own[0].length);
+    const maps = /(?:^|\s)"?--enable[-_]source[-_]maps\b/.test(user) ||
+        process.execArgv.some(arg => /^--enable[-_]source[-_]maps\b/.test(arg));
+    options.args = options.args.filter(arg => arg !== own[1] && arg !== hook && (maps || arg !== "--enable-source-maps"));
+}
 const PATCHED = Symbol.for("supercov.v8CoverageSpawn");
 // Every child starts through `ChildProcess.prototype.spawn`, Node's test
 // runner's too, whose `spawn` was taken before `child_process` was patched
@@ -59,8 +78,10 @@ if (!globalThis[PATCHED]) {
         if (runner && /\.m?ts$/.test(options?.args?.at(-1)) &&
             options.envPairs?.some(pair => pair.startsWith("NODE_TEST_CONTEXT=")))
             require("./nodeTypes.cjs").forWorker(options);
-        if (isolated && options?.envPairs?.includes("NODE_TEST_CONTEXT=child-v8"))
+        if (isolated && options?.envPairs?.includes("NODE_TEST_CONTEXT=child-v8")) {
+            keepWorkerArguments(options);
             options.envPairs.push(`SUPERCOV_NODE_TEST_PARENT=${process.pid}`);
+        }
         const launched = Reflect.apply(original, this, arguments);
         const pair = Array.isArray(options?.envPairs)
             ? options.envPairs.findLast((entry) => typeof entry === "string" && entry.startsWith("NODE_V8_COVERAGE="))?.slice("NODE_V8_COVERAGE=".length)

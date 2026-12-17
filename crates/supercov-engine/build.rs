@@ -6,6 +6,9 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
+#[path = "build/recording.rs"]
+mod recording;
+
 fn collect_files(path: &Path, files: &mut Vec<PathBuf>) {
     if path.is_file() {
         files.push(path.to_owned());
@@ -167,36 +170,46 @@ fn main() {
     // to a repository checkout that a packaged build does not have.
     let crate_root =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
-    let runtime_root = crate_root.join("runtime-assets/javascript");
-    let python_runtime_root = crate_root.join("runtime-assets/python");
-    let ruby_runtime_root = crate_root.join("runtime-assets/ruby");
-    let go_runtime_root = crate_root.join("runtime-assets/go");
-    let jvm_runtime_root = crate_root.join("runtime-assets/jvm");
     compile_kotlin_grammar(&crate_root);
     name_fault_sites(&crate_root);
     let launcher = crate_root.join("runtime-assets/rust-doctest-launcher.rs");
     build_launcher(&launcher, "doctest-launcher");
     let nextest = crate_root.join("runtime-assets/rust-nextest-launcher.rs");
     build_launcher(&nextest, "nextest-launcher");
-    let mut files = vec![launcher, nextest];
-    collect_files(&crate_root.join("src"), &mut files);
-    collect_files(&runtime_root, &mut files);
-    collect_files(&python_runtime_root, &mut files);
-    collect_files(&ruby_runtime_root, &mut files);
-    collect_files(&go_runtime_root, &mut files);
-    collect_files(&jvm_runtime_root, &mut files);
-    collect_files(&crate_root.join(KOTLIN_GRAMMAR), &mut files);
-    files.extend([crate_root.join("build.rs"), crate_root.join("Cargo.toml")]);
-    files.sort();
-    files.dedup();
-
-    for path in &files {
+    let mut files = vec![crate_root.join("build.rs"), crate_root.join("Cargo.toml")];
+    for directory in ["src", "runtime-assets", KOTLIN_GRAMMAR] {
+        let path = crate_root.join(directory);
         println!("cargo:rerun-if-changed={}", path.display());
+        collect_files(&path, &mut files);
     }
+    files.sort();
+    // Cached Rust builds still require the complete engine identity.
     println!(
         "cargo:rustc-env=SUPERCOV_ENGINE_SOURCE_SHA256={}",
         digest_files(&files, &crate_root)
     );
+    let mut domains = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for file in files {
+        let relative = file
+            .strip_prefix(&crate_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        domains
+            .entry(recording::domain(&relative))
+            .or_default()
+            .push(file);
+    }
+    println!(
+        "cargo:rustc-env=SUPERCOV_SHARED_SOURCE_SHA256={}",
+        digest_files(&domains["SHARED"], &crate_root)
+    );
+    for frontend in recording::FRONTENDS {
+        println!(
+            "cargo:rustc-env=SUPERCOV_{frontend}_FRONTEND_SOURCE_SHA256={}",
+            digest_files(&domains[frontend], &crate_root)
+        );
+    }
     // What a run's query index is made of: the analysis of its stored
     // evidence and the index written from it. The evidence was normalised
     // when the run was measured, so instrumenters, runtimes, frontends,
@@ -217,74 +230,5 @@ fn main() {
     println!(
         "cargo:rustc-env=SUPERCOV_ANALYSIS_SOURCE_SHA256={}",
         digest_files(&analysis, &crate_root)
-    );
-    let javascript_frontend = [
-        crate_root.join("src/js_instrumenter.rs"),
-        crate_root.join("src/typescript_imports.rs"),
-        crate_root.join("src/javascript_frontend.rs"),
-        crate_root.join("src/probe_v2.rs"),
-        crate_root.join("Cargo.toml"),
-    ];
-    let mut javascript_frontend = javascript_frontend.to_vec();
-    collect_files(&runtime_root, &mut javascript_frontend);
-    javascript_frontend.sort();
-    javascript_frontend.dedup();
-    println!(
-        "cargo:rustc-env=SUPERCOV_JS_FRONTEND_SOURCE_SHA256={}",
-        digest_files(&javascript_frontend, &crate_root)
-    );
-    let mut python_frontend = vec![
-        crate_root.join("src/python_instrumenter.rs"),
-        crate_root.join("src/python_evidence.rs"),
-        crate_root.join("src/python_project.rs"),
-        crate_root.join("Cargo.toml"),
-    ];
-    collect_files(&python_runtime_root, &mut python_frontend);
-    python_frontend.sort();
-    python_frontend.dedup();
-    println!(
-        "cargo:rustc-env=SUPERCOV_PYTHON_FRONTEND_SOURCE_SHA256={}",
-        digest_files(&python_frontend, &crate_root)
-    );
-    let mut ruby_frontend = vec![
-        crate_root.join("src/ruby_instrumenter.rs"),
-        crate_root.join("src/ruby_evidence.rs"),
-        crate_root.join("src/ruby_project.rs"),
-        crate_root.join("Cargo.toml"),
-    ];
-    collect_files(&ruby_runtime_root, &mut ruby_frontend);
-    ruby_frontend.sort();
-    ruby_frontend.dedup();
-    println!(
-        "cargo:rustc-env=SUPERCOV_RUBY_FRONTEND_SOURCE_SHA256={}",
-        digest_files(&ruby_frontend, &crate_root)
-    );
-    let mut go_frontend = vec![
-        crate_root.join("src/go_instrumenter.rs"),
-        crate_root.join("src/go_project.rs"),
-        crate_root.join("src/go_test_harness.rs"),
-        crate_root.join("src/owned_evidence.rs"),
-        crate_root.join("Cargo.toml"),
-    ];
-    collect_files(&go_runtime_root, &mut go_frontend);
-    go_frontend.sort();
-    go_frontend.dedup();
-    println!(
-        "cargo:rustc-env=SUPERCOV_GO_FRONTEND_SOURCE_SHA256={}",
-        digest_files(&go_frontend, &crate_root)
-    );
-    let mut jvm_frontend = vec![
-        crate_root.join("src/jvm_instrumenter.rs"),
-        crate_root.join("src/jvm_project.rs"),
-        crate_root.join("src/owned_evidence.rs"),
-        crate_root.join("Cargo.toml"),
-    ];
-    collect_files(&jvm_runtime_root, &mut jvm_frontend);
-    collect_files(&crate_root.join(KOTLIN_GRAMMAR), &mut jvm_frontend);
-    jvm_frontend.sort();
-    jvm_frontend.dedup();
-    println!(
-        "cargo:rustc-env=SUPERCOV_JVM_FRONTEND_SOURCE_SHA256={}",
-        digest_files(&jvm_frontend, &crate_root)
     );
 }

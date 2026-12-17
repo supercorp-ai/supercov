@@ -1397,8 +1397,10 @@ npx supercov merge
 ```
 
 Merge creates a new run. The inputs must describe the same source,
-configuration, toolchain, schema, and coverage denominator. Supercov rejects an
-incompatible merge rather than publishing a misleading aggregate.
+configuration, toolchain, schema, and coverage denominator. A newer CLI can
+merge older shards. The shards must agree on instrumentation, even across
+releases. Pin one version for all recording jobs or resolve it once before
+the jobs start. If only the merge job upgraded, reuse the existing shards.
 
 With no run named, `merge` takes the runs recorded on the source as it is now,
 leaving out runs that are themselves a merge. It prints the runs it took. This
@@ -1725,11 +1727,22 @@ terminal or offline environment after the package has been downloaded.
 | `SUPERCOV_RUN_ID_FILE` | A file to write the recorded run's id to, for a script to query that run rather than `latest` |
 | `SUPERCOV_KEEP_WORKSPACE` | Set to `1` to leave the instrumented copy of the project in `.supercov/workspaces/` after the run, to inspect what the command ran |
 | `SUPERCOV_MUTANTS` | Set to `1` to measure a run with the probes that record the values its mutants' verdicts read, and list its mutants as it runs (see [Mutants](#mutants)); a plain run lists none and places no probe |
-| `SUPERCOV_STRONG_WORKERS` | Limit simultaneous test jobs in a JavaScript or Python strong pass. The default is about one per CPU. With plain `node --test`, Supercov can start extra jobs while long tests leave CPU and memory free. Setting this limit disables that adjustment. |
+| `SUPERCOV_STRONG_WORKERS` | Limit simultaneous test jobs in a JavaScript or Python strong pass. The default is about one per CPU. With plain `node --test`, Supercov can use a spare CPU and start more jobs while long tests leave CPU and memory free. Setting this limit disables that adjustment. |
 | `SUPERCOV_STRONG_TIMEOUT_FACTOR` | A Playwright strong pass's time limit for a test run with a mutant: this many times the test's baseline, + 5 s (default `1.5`; `--timeout-factor` overrides it) |
 | `SUPERCOV_STRONG_BASELINE_GRACE_MS` | JavaScript jobs driver's grace period for runs without a mutant, in milliseconds (default `60000`) |
 | `SUPERCOV_STRONG_GRACE_MS` | JavaScript jobs driver's grace period when judging mutant jobs, in milliseconds (default `10000`) |
+| `SUPERCOV_TEST_TIMEOUT_MS` | Positive milliseconds per Rust libtest case under `cargo test`. On expiry Supercov names the case, stops its process tree, records a failure and continues. Unset by default. Rustdoc and nextest manage their own tests |
+| `SUPERCOV_DIAGNOSTIC_INTERVAL_MS` | Positive milliseconds between progress reports on stderr, default `60000`. During Rust libtest execution each report shows completed and total cases, active names and elapsed times |
+| `SUPERCOV_DURABLE_EVIDENCE_EACH_TEST=1` | Flush the JavaScript evidence journal to disk after each test. This can add a disk sync per test. Rust records evidence in per-process files independently of this setting |
+| `SUPERCOV_MUTANT_TIMEOUT_MS` | Positive milliseconds of Rust execution per mutant per pass, default `600000`. See [Rust mutation testing](mutation.md) |
 | `SUPERCOV_COMMAND_TIMEOUT_MS` | Stop the test command after this many milliseconds: what is still running is asked to stop, then made to five seconds later, what ran is recorded, and Supercov exits `124`. No deadline by default |
+
+On macOS and Linux, cancelling a Rust libtest run with Ctrl-C, SIGHUP or
+SIGTERM stops the active cases and the queue. Supercov saves the partial
+run in `.supercov/runs` before exiting by the signal. Inspect it with
+`supercov runs latest`. Its nonzero test exit code marks the interruption.
+Allow time to publish the run before forcing the process to exit. A second
+signal, SIGKILL or losing the machine can prevent publication.
 
 Examples:
 

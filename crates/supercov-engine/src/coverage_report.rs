@@ -5244,7 +5244,9 @@ impl NodeTestProcesses {
         // Match the exact worker token on every attempt. A test registered
         // from an imported file, a separate server or a merged run without
         // its original writer names must keep the ordinary broad selection.
-        if ambiguous || owners.is_empty() {
+        // Every reported journal must be present. Otherwise a single
+        // intact writer could make a second worker look unrelated.
+        if ambiguous || owners.len() != writers.len() {
             return;
         }
         let mut tested = BTreeSet::new();
@@ -5285,6 +5287,9 @@ impl NodeTestProcesses {
                     }
                     by_point.entry(id).or_default().insert(file.clone());
                 }
+            }
+            if records.is_empty() {
+                return;
             }
         }
         self.files_by_point = by_point;
@@ -5665,7 +5670,7 @@ fn archive_request_from<D>(
             &processes,
             &manifest.probe_tables,
         );
-        if background_corrupt_records + background_corrupt_files != 0 {
+        if background_corrupt_records + scoped_corrupt_records != 0 {
             planning.files_by_point.clear();
         }
     }
@@ -6735,6 +6740,8 @@ mod tests {
         let attempts = std::slice::from_ref(&attempt);
         let hits = [vec![hit.clone()]];
         let mut workers = NodeTestProcesses::default();
+        workers.read(&[], &[], &BTreeMap::new(), &[], &BTreeMap::new());
+        assert!(workers.files_by_point.is_empty());
         workers.read(&[], attempts, &writer_map, &hits, &BTreeMap::new());
         workers.read(
             &[incomplete],
