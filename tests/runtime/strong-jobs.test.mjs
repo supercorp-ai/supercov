@@ -237,8 +237,8 @@ test("jobs wait their turn by priority, first come first served among equals", a
     assert.equal(run.peak, 1);
 });
 
-test("an idle CPU admits a waiting job only alongside a long job with memory to spare", async (t) => {
-    let now = 0, idle = 0, elapsed = 0, enough = true;
+test("the spare CPU admits one job, then only long jobs allow more with memory to spare", async (t) => {
+    let now = 0, idle = 0, elapsed = 0, spare = 0;
     let tick, polls = 0;
     t.mock.method(performance, "now", () => now);
     t.mock.method(globalThis, "setInterval", (callback, ms) => {
@@ -249,7 +249,7 @@ test("an idle CPU admits a waiting job only alongside a long job with memory to 
     t.mock.method(globalThis, "clearInterval", () => { tick = undefined; });
     const run = slots(2, () => {
         polls++;
-        return { elapsed, idle, enough };
+        return { elapsed, idle, spare };
     });
     const step = async (ms, free) => {
         now += ms;
@@ -263,14 +263,15 @@ test("an idle CPU admits a waiting job only alongside a long job with memory to 
         seen.push(n);
         return new Promise(resolve => { finish[n] = resolve; });
     }, n === 5 ? 0 : 1));
-    await step(750, 75);
+    await step(250, 12);
     assert.deepEqual(seen, [0, 1]);
-    enough = false;
+    spare = -1;
     await step(250, 80);
-    enough = true;
+    spare = 0;
     await step(250, 15);
-    assert.deepEqual(seen, [0, 1]);
-    await step(250, 50);
+    await step(249, 80);
+    assert.deepEqual(seen, [0, 1, 5]);
+    await step(250, 20);
     assert.deepEqual(seen, [0, 1, 5]);
     await step(250, 50);
     await step(1000, 75);
@@ -283,7 +284,7 @@ test("an idle CPU admits a waiting job only alongside a long job with memory to 
     finish[5]();
     await tasks[5];
     assert.deepEqual(seen, [0, 1, 5, 2, 3]);
-    enough = false;
+    spare = -1;
     await step(250, 95);
     finish[3]();
     await tasks[3];
@@ -303,6 +304,32 @@ test("an idle CPU admits a waiting job only alongside a long job with memory to 
     await assert.rejects(run(() => { throw Error("failed"); }), /failed/);
     assert.equal(tick, undefined);
     assert.equal(polls, before + 1);
+});
+
+test("long jobs can overlap only within the CPU, memory and extra job limits", async (t) => {
+    let now = 0, tick;
+    t.mock.method(performance, "now", () => now);
+    t.mock.method(globalThis, "setInterval", (callback) => {
+        tick = callback;
+        return { unref() {} };
+    });
+    t.mock.method(globalThis, "clearInterval", () => { tick = undefined; });
+    for (const [size, gib, peak] of [[3, 0.9, 6], [3, 2, 8], [2, 16, 8], [8, 32, 22]]) {
+        const run = slots(size, () => ({ elapsed: now, idle: now, spare: gib * 2 ** 30 }));
+        let release;
+        const held = new Promise(resolve => { release = resolve; });
+        const tasks = Array.from({ length: 24 }, () => run(() => held));
+        for (let i = 0; i < 32; ++i) {
+            now += 250;
+            tick();
+            await Promise.resolve();
+            assert.ok(run.peak <= size + i + 1);
+        }
+        assert.equal(run.peak, peak);
+        release();
+        await Promise.all(tasks);
+        assert.equal(tick, undefined);
+    }
 });
 
 // Every job holds a lock the others wait on (Cargo's on the build directory

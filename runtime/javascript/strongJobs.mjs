@@ -82,9 +82,8 @@ function parallelism(environment) {
     return Math.max(1, available - 1);
 }
 
-// A test waiting on a timer or another process may hold its slot for
-// seconds. Use idle CPU only while such jobs run, up to one more per job.
 // A smaller CPU set than the host's makes its idle time unreliable.
+// Keep at least a GiB or a quarter of the machine's memory free.
 function availableCapacity(size) {
     const processors = cpus();
     let elapsed = 0, idle = 0;
@@ -93,7 +92,8 @@ function availableCapacity(size) {
         idle += times.idle;
     }
     const room = Math.min(process.availableMemory(), freemem());
-    return { elapsed, idle, enough: processors.length === size + 1 && room >= Math.max(2 ** 30, totalmem() / 4) };
+    const spare = processors.length === size + 1 ? room - Math.max(2 ** 30, totalmem() / 4) : -1;
+    return { elapsed, idle, spare };
 }
 
 // Lowest priority number first, first come first served among equals.
@@ -124,11 +124,15 @@ export function slots(size, sample) {
         for (const job of active)
             if (now - job.begun >= 1000)
                 slow += 1;
-        if (!slow || !next.enough || !waiting.length)
+        if (!(next.spare >= 0) || !waiting.length)
             limit = size;
         else {
-            const step = idle > 0.2 ? 1 : idle < 0.04 ? -1 : 0;
-            limit = Math.max(size, Math.min(size * 2, size + slow, limit + step));
+            // Try the CPU normally left for the coordinator first. Beyond
+            // that, admit one extra job per long job, at most one per poll.
+            // Up to six slots beyond twice the default can use a GiB each.
+            const step = idle > (limit === size ? 0.12 : 0.2) ? 1 : idle < 0.04 ? -1 : 0;
+            const extra = Math.min(6, size * 2, Math.floor(next.spare / 2 ** 30));
+            limit = Math.max(size, Math.min(size * 2 + extra, size + 1 + slow, limit + step));
         }
         // Never interrupt a running test when the limit drops.
         admit();
