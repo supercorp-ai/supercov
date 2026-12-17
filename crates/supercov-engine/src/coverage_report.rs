@@ -5246,7 +5246,7 @@ impl NodeTestProcesses {
         // its original writer names must keep the ordinary broad selection.
         // Every reported journal must be present. Otherwise a single
         // intact writer could make a second worker look unrelated.
-        if ambiguous || owners.is_empty() || owners.len() != writers.len() {
+        if ambiguous || owners.len() != writers.len() {
             return;
         }
         let mut tested = BTreeSet::new();
@@ -5264,9 +5264,6 @@ impl NodeTestProcesses {
         let places = probe_places(tables);
         let mut by_point = BTreeMap::<String, BTreeSet<String>>::new();
         for (paths, records) in writers.values().zip(processes) {
-            if records.is_empty() {
-                return;
-            }
             let [path] = paths.as_slice() else { return };
             let Some(file) = owners.get(&path.path).filter(|file| tested.contains(*file)) else {
                 return;
@@ -5290,6 +5287,9 @@ impl NodeTestProcesses {
                     }
                     by_point.entry(id).or_default().insert(file.clone());
                 }
+            }
+            if records.is_empty() {
+                return;
             }
         }
         self.files_by_point = by_point;
@@ -6740,6 +6740,8 @@ mod tests {
         let attempts = std::slice::from_ref(&attempt);
         let hits = [vec![hit.clone()]];
         let mut workers = NodeTestProcesses::default();
+        workers.read(&[], &[], &BTreeMap::new(), &[], &BTreeMap::new());
+        assert!(workers.files_by_point.is_empty());
         workers.read(&[], attempts, &writer_map, &hits, &BTreeMap::new());
         workers.read(
             &[incomplete],
