@@ -1,8 +1,10 @@
 //! Atomic, integrity-checked merging of independently executed run shards.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    rc::Rc,
 };
 
 use serde_json::Value;
@@ -598,17 +600,27 @@ fn merged_mutants(
     const NAME: &str = "mutants.json";
     let mut listed = Vec::new();
     let mut unlisted = Vec::new();
+    // Shards often list the same mutants. Share the decoded file only on
+    // exact byte equality. Each shard still has its own hashes and owners.
+    let mut decoded = BTreeMap::new();
     let mut first_file = None;
     for index in std::iter::once(base).chain((0..archives.len()).filter(|index| *index != base)) {
         let entry = archives[index].iter().find(|entry| entry.path == NAME);
         let file = entry
             .map(|entry| {
-                serde_json::from_slice::<MutantsFile>(&entry.contents).map_err(|error| {
-                    format!(
-                        "Cannot merge coverage run {}: its {NAME} cannot be read: {error}",
-                        inputs[index].id
-                    )
-                })
+                decoded
+                    .entry(entry.contents.as_slice())
+                    .or_insert_with(|| {
+                        serde_json::from_slice::<MutantsFile>(&entry.contents).map(Rc::new)
+                    })
+                    .as_ref()
+                    .map(Rc::clone)
+                    .map_err(|error| {
+                        format!(
+                            "Cannot merge coverage run {}: its {NAME} cannot be read: {error}",
+                            inputs[index].id
+                        )
+                    })
             })
             .transpose()?;
         if first_file.is_none() {
@@ -1005,11 +1017,11 @@ fn manifest_by_kind(
     Ok(serde_json::to_vec(&merged).expect("a manifest serializes"))
 }
 
-fn settle_unrun_workers(manifests: &[Option<&[u8]>]) -> (Vec<Option<Vec<u8>>>, BTreeSet<String>) {
-    let parsed = manifests
-        .iter()
-        .map(|manifest| manifest.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()))
-        .collect::<Vec<_>>();
+type ManifestBytes<'a> = Option<Cow<'a, [u8]>>;
+
+fn settle_unrun_workers<'a>(
+    manifests: &[Option<&'a [u8]>],
+) -> (Vec<ManifestBytes<'a>>, BTreeSet<String>) {
     let unrun = |manifest: &Value| {
         manifest["limitations"]
             .as_array()
@@ -1020,40 +1032,52 @@ fn settle_unrun_workers(manifests: &[Option<&[u8]>]) -> (Vec<Option<Vec<u8>>>, B
             .map(str::to_owned)
             .collect::<BTreeSet<_>>()
     };
-    let notes = parsed.iter().flatten().map(unrun).collect::<Vec<_>>();
+    // The intersection depends only on distinct manifests. Drop each
+    // decoded tree before reading the next, even when every shard differs.
+    let notes = manifests
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .map(|manifest| unrun(&manifest))
+        .collect::<Vec<_>>();
     let shared = notes.iter().skip(1).fold(
         notes.first().cloned().unwrap_or_default(),
         |shared, next| shared.intersection(next).cloned().collect(),
     );
-    let raw = manifests
-        .iter()
-        .map(|manifest| manifest.map(<[u8]>::to_vec));
+    let raw = manifests.iter().map(|manifest| manifest.map(Cow::Borrowed));
     if notes.iter().all(|note| *note == shared) {
         return (raw.collect(), shared);
     }
     let settled = raw
-        .zip(parsed)
-        .map(|(raw, parsed)| match parsed {
-            Some(mut manifest) => {
-                if let Some(limitations) = manifest
-                    .get_mut("limitations")
-                    .and_then(Value::as_array_mut)
-                {
-                    limitations.retain(|limitation| {
-                        limitation["id"]
-                            .as_str()
-                            .is_none_or(|id| !id.starts_with(UNRUN_WORKER) || shared.contains(id))
-                    });
-                    // As a run with none writes it: no list at all.
-                    if limitations.is_empty() {
-                        manifest
-                            .as_object_mut()
-                            .map(|fields| fields.remove("limitations"));
+        .map(|raw| {
+            match raw
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+            {
+                Some(mut manifest) => {
+                    if let Some(limitations) = manifest
+                        .get_mut("limitations")
+                        .and_then(Value::as_array_mut)
+                    {
+                        limitations.retain(|limitation| {
+                            limitation["id"].as_str().is_none_or(|id| {
+                                !id.starts_with(UNRUN_WORKER) || shared.contains(id)
+                            })
+                        });
+                        // As a run with none writes it: no list at all.
+                        if limitations.is_empty() {
+                            manifest
+                                .as_object_mut()
+                                .map(|fields| fields.remove("limitations"));
+                        }
                     }
+                    serde_json::to_vec(&manifest).ok().map(Cow::Owned)
                 }
-                serde_json::to_vec(&manifest).ok()
+                None => raw,
             }
-            None => raw,
         })
         .collect();
     (settled, shared)
@@ -1531,16 +1555,12 @@ pub fn merge_runs(
         // is (`keep_part`): taken now, so no run's archive is read again.
         let answered = inputs
             .iter()
-            .zip(&archives)
-            .map(|(input, archive)| {
+            .zip(archives)
+            .map(|(input, mut archive)| {
+                archive.retain(|entry| answers_with(input, &entry.path));
                 archive
-                    .iter()
-                    .filter(|entry| answers_with(input, &entry.path))
-                    .cloned()
-                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        drop(archives);
         let archive_path = work.join("evidence.raw.gz");
         let raw = crate::evidence_archive::write_archive_resolving(
             entries,
@@ -2716,18 +2736,20 @@ mod tests {
         assert_eq!(
             settled,
             [
-                Some(b"{}".to_vec()),
-                Some(br#"{"points":[]}"#.to_vec()),
+                Some(Cow::Owned(b"{}".to_vec())),
+                Some(Cow::Owned(br#"{"points":[]}"#.to_vec())),
                 None,
-                Some(b"not json".to_vec()),
+                Some(Cow::Borrowed(b"not json".as_slice())),
             ]
         );
         let (settled, shared) = settle_unrun_workers(&[Some(noted.as_bytes()); 2]);
         assert_eq!(shared, BTreeSet::from([format!("{UNRUN_WORKER}a.rs")]));
-        assert_eq!(
-            settled,
-            [Some(noted.clone().into_bytes()), Some(noted.into_bytes())]
-        );
+        assert_eq!(settled.len(), 2);
+        for manifest in settled {
+            assert!(
+                matches!(manifest, Some(Cow::Borrowed(bytes)) if std::ptr::eq(bytes, noted.as_bytes()))
+            );
+        }
     }
 
     /// Every way two runs can fail to merge is said by name, and a second
