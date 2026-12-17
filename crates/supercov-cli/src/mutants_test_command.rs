@@ -1370,6 +1370,20 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
         }
     }
     settle_progress(&mut progress, &saved);
+    // A shard: the k-th of n shares, each mutant in one, decided or not.
+    if let Some(share) = &share {
+        plan.mutants.retain(|mutant| share.contains(&mutant.id));
+    }
+    // An error leaves its progress, but settles nothing. Retry only
+    // mutants this pass owns, preserving errors on other files and shards.
+    for mutant in &plan.mutants {
+        if saved
+            .get(&mutant.id)
+            .is_some_and(|verdict| !supercov_engine::strong_verdicts::settles(verdict))
+        {
+            saved.remove(&mutant.id);
+        }
+    }
     // A second pass over the same run runs only what has no verdict.
     plan.mutants
         .retain(|mutant| !saved.contains_key(&mutant.id));
@@ -1385,10 +1399,6 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
         && let Some(line) = resumed_line(&resumed)
     {
         eprintln!("{line}");
-    }
-    // A shard: the k-th of n shares, each mutant in one, decided or not.
-    if let Some(share) = &share {
-        plan.mutants.retain(|mutant| share.contains(&mutant.id));
     }
     // The cheapest first: a pass cut short has decided as many as it could.
     plan.cheapest_first();

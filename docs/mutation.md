@@ -791,6 +791,13 @@ for mutants, are not read.
   run, the current first test can start in isolation. It still gets a
   baseline, a fresh run without the mutant and the full time limit. A
   later test that times out gets its own fresh control.
+- Each mutant also gets ten minutes of test execution per pass across
+  all candidates and retries. This bounds the search for constants that
+  can reach many tests. Builds, shared baselines and unmutated controls
+  run separately. Set `SUPERCOV_MUTANT_TIMEOUT_MS` to a positive number
+  of milliseconds to change the allowance. Exhausting it records a
+  retryable `error`. The next pass keeps the tests already passed.
+  Use `--budget` to bound the entire pass.
 - **Stopping**: `--budget` and a signal stop the pass at once, its test
   processes with it; nothing a stop cut short is judged, and each candidate a
   mutant already passed is kept for the next pass.
