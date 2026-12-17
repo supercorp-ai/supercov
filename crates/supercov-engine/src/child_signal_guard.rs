@@ -333,6 +333,16 @@ pub fn output_streamed(command: &mut Command, keep: fn(&[u8]) -> bool) -> io::Re
     test_output(command, Some(keep), None).map(|(output, _)| output)
 }
 
+// A deadline or cancellation may arrive after launch but before the
+// guard can see the new group.
+fn register_case(child: &mut Child) -> RegisteredChild {
+    let registration = register_group(child);
+    if stopping_cases() {
+        kill_tree(child);
+    }
+    registration
+}
+
 /// A libtest case in a group of its own. The flag says whether its
 /// allowance ran out, including when a descendant held the pipes open.
 pub(crate) fn test_output(
@@ -343,11 +353,7 @@ pub(crate) fn test_output(
     use std::io::Write;
     process_group(command);
     let mut child = piped(command)?;
-    let _registered = register_group(&child);
-    // Cancellation may have arrived between start and registration.
-    if stopping_cases() {
-        kill_tree(&mut child);
-    }
+    let _registered = register_case(&mut child);
     if stream.is_none() && limit.is_none() {
         return child.wait_with_output().map(|output| (output, false));
     }
@@ -396,7 +402,9 @@ pub(crate) fn test_output(
         let mut timed_out = false;
         if let Some(limit) = limit {
             loop {
-                if out.is_finished() && err.is_finished() && child.try_wait()?.is_some() {
+                // Only Ok(None) calls for another poll. The blocking reap
+                // below collects the status or propagates a wait failure.
+                if out.is_finished() && err.is_finished() && !matches!(child.try_wait(), Ok(None)) {
                     break;
                 }
                 if started.elapsed() >= limit {
@@ -654,6 +662,14 @@ mod tests {
     #[test]
     fn a_case_deadline_covers_inherited_pipes_and_shutdown_after_closing_them() {
         let _serial = serial();
+        let (quiet, expired) = test_output(
+            Command::new("sh").args(["-c", "echo quiet >&2"]),
+            None,
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+        assert_eq!(quiet.stderr, b"quiet\n");
+        assert!(!expired);
         for script in [
             "sleep 30 & exit 0",
             "exec 1>&-; sleep 30",
@@ -679,6 +695,9 @@ mod tests {
     fn a_deadline_kills_what_ignores_it_and_starts_nothing_after() {
         let _serial = serial();
         let started = Instant::now();
+        let mut command = Command::new("sleep");
+        process_group(command.arg("30"));
+        let mut late = piped(&mut command).unwrap();
         let deadline =
             Deadline::start(Some(Duration::from_millis(200)), Duration::from_millis(200));
         let stubborn =
@@ -691,6 +710,10 @@ mod tests {
         assert_eq!(stubborn.status.code(), None, "killed by a signal");
         assert!(deadline_passed());
         assert_eq!(deadline.passed(), Some(200));
+        // The child was launched before the deadline but registered
+        // after it, so it missed both signals from the deadline itself.
+        let _registered = register_case(&mut late);
+        assert!(exits_within(&mut late, Duration::from_secs(5)));
         let refused = output(&mut Command::new("true")).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
         drop(deadline);

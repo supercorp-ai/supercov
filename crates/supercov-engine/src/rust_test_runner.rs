@@ -3026,7 +3026,7 @@ pub(crate) fn run_project_tests(
     // Each child runs just one test. Apply libtest's concurrency setting
     // here, where the independent test processes are actually scheduled.
     let requested = libtest_selection.test_threads;
-    let workers = libtest_parallelism(requested).min(tasks.len().max(1));
+    let workers = libtest_parallelism(requested).min(tasks.len());
     schedule(&mut tasks, workers, &request.root);
     let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
     let next = AtomicUsize::new(0);

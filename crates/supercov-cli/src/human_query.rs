@@ -1768,13 +1768,12 @@ fn gap_line_rows(
         .iter()
         .partition(|gap| gap.obligations.is_empty());
     for (limits_only, rows) in [(false, gaps), (true, limits)] {
-        if rows.is_empty() {
-            continue;
+        if !rows.is_empty() {
+            if limits_only {
+                lines.extend([String::new(), "Measurement limits".into()]);
+            }
+            lines.push(" LINE  STATUS        SOURCE".into());
         }
-        if limits_only {
-            lines.extend([String::new(), "Measurement limits".into()]);
-        }
-        lines.push(" LINE  STATUS        SOURCE".into());
         for gap in rows {
             let label = if limits_only && gap.state == "part" {
                 "LIMITATION"

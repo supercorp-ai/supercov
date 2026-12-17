@@ -1131,6 +1131,12 @@ pub fn period() -> u64 { PERIOD }
         )
         .succeeds();
     let command = ["runs", "latest", "mutants", "test", "--json"];
+    let invalid = project.supercov_with(&command, &[("SUPERCOV_MUTANT_TIMEOUT_MS", "0")]);
+    let said = format!("{} {}", invalid.stdout(), invalid.stderr());
+    assert!(
+        said.contains("SUPERCOV_MUTANT_TIMEOUT_MS must be a positive integer"),
+        "{said}"
+    );
     let result = project.supercov_with(&command, &[("SUPERCOV_MUTANT_TIMEOUT_MS", "250")]);
     let list = || {
         project
