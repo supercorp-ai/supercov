@@ -306,6 +306,44 @@ fn a_rust_run_lists_cargo_mutants_mutants_and_runs_them_from_one_build() {
     assert_eq!(returned, "infected", "{probed}");
 }
 
+/// The mutation turns a fast assertion into a slow failure. If its parallel
+/// attempt is stopped, the isolated run still has time to reach the assertion.
+#[test]
+fn a_rust_mutant_that_delays_a_failure_is_killed_by_the_assertion() {
+    let project = Project::empty("rust-delayed-failure");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write("src/lib.rs", "pub fn inc(x: u32) -> u32 {\n    x + 1\n}\n");
+    project.write(
+        "tests/t.rs",
+        r#"#[test]
+fn check() {
+    let got = mini::inc(3);
+    if got == 2 {
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+    }
+    assert_eq!(got, 4);
+}
+"#,
+    );
+    project.write(".gitignore", "target\n.supercov\n");
+    project.git(&["init", "-q"]);
+    project.commit("count increments");
+    let reply = project
+        .supercov(&["mutants", "--json", "--", "cargo", "test"])
+        .json();
+    assert_eq!(reply["summary"]["timeout"], 0, "{reply}");
+    assert_eq!(reply["summary"]["error"], 0, "{reply}");
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let subtract = strong_of(&listed, "src/lib.rs:2:7-2:8:BinaryOperator:-");
+    assert_eq!(subtract["status"], "killed", "{listed}");
+    assert_eq!(subtract["killedBy"], "tests/t.rs::check", "{listed}");
+}
+
 /// A prior timeout schedules a fresh attempt. A baseline, then an isolated
 /// control, must both pass before that attempt can decide the mutant.
 #[test]

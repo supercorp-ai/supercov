@@ -322,6 +322,18 @@ fn limit(baseline: Duration) -> Duration {
     (baseline * 5).max(Duration::from_secs(20))
 }
 
+/// A short parallel attempt only schedules a fresh control. Leave room
+/// for both full attempts when the mutant's shared allowance is tight.
+/// Rustdoc runs several tests together and also builds the examples.
+fn parallel_limit(baseline: Duration, runner: &str, remaining: Duration) -> Duration {
+    let full = limit(baseline);
+    if runner != "rustdoc" && baseline < Duration::from_millis(100) && remaining >= full * 2 {
+        Duration::from_secs(2)
+    } else {
+        full
+    }
+}
+
 /// How a mutant's run against its candidates ended.
 enum Ended {
     /// Its verdict is written: which.
@@ -625,12 +637,11 @@ fn pass(
                 .of(test)
                 .is_some_and(|ran| ran.outcome == Outcome::Passed)
     };
-    let limit_of = |test: usize| {
-        limit(
-            baselines
-                .of(test)
-                .map_or(Duration::from_secs(10), |ran| ran.duration),
-        )
+    let baseline = |test: usize| {
+        baselines
+            .of(test)
+            .expect("a usable test passed its baseline")
+            .duration
     };
 
     // The switched mutants, side by side.
@@ -678,7 +689,9 @@ fn pass(
                     &tests,
                     &runner,
                     &usable,
-                    &limit_of,
+                    &|test, remaining| {
+                        parallel_limit(baseline(test), &tests[test].runner, remaining)
+                    },
                     Some(&named),
                     &results,
                     None,
@@ -796,7 +809,7 @@ fn pass(
                     &tests,
                     &alone_runner,
                     &usable,
-                    &limit_of,
+                    &|test, _| limit(baseline(test)),
                     None,
                     &results,
                     None,
@@ -2771,7 +2784,7 @@ fn judge_alone(
     }
     // The run without the mutant, shared among the tests that ran in it.
     let share = duration / again.tests.len() as u32;
-    let limit_of = |test: usize| {
+    let limit_of = |test: usize, _: Duration| {
         let baseline = baselines
             .of(test)
             .map_or(Duration::from_secs(10), |ran| ran.duration);
@@ -2805,7 +2818,7 @@ fn run_job(
     tests: &[PlannedTest],
     runner: &TestRunner<'_>,
     usable: &dyn Fn(usize) -> bool,
-    limit_of: &dyn Fn(usize) -> Duration,
+    limit_of: &dyn Fn(usize, Duration) -> Duration,
     ordinal: Option<&str>,
     results: &Results,
     again: Option<&Slow>,
@@ -2842,7 +2855,10 @@ fn run_job(
             return None;
         }
         any_usable = true;
-        let limit = members.iter().map(|test| limit_of(*test)).sum::<Duration>();
+        let limit = members
+            .iter()
+            .map(|test| limit_of(*test, remaining))
+            .sum::<Duration>();
         let (outcome, failed) =
             runner.attempt(tests, &members, ordinal, hit_limit(), limit.min(remaining))?;
         remaining = remaining.saturating_sub(outcome.duration);
@@ -2984,6 +3000,32 @@ fn attempts(candidates: Vec<usize>, tests: &[PlannedTest]) -> Vec<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Check the exact timing boundaries without relying on process startup
+    // times on a busy runner. The integration cases check the final verdicts.
+    #[test]
+    fn only_a_fast_individual_case_with_time_to_retry_moves_to_isolation_early() {
+        let fast = Duration::from_millis(99);
+        let room = Duration::from_secs(40);
+        let full = Duration::from_secs(20);
+        assert_eq!(
+            parallel_limit(fast, "libtest", room),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            parallel_limit(fast, "libtest", room - Duration::from_millis(1)),
+            full
+        );
+        assert_eq!(
+            parallel_limit(Duration::from_millis(100), "libtest", room),
+            full
+        );
+        assert_eq!(parallel_limit(fast, "rustdoc", room), full);
+        assert_eq!(
+            parallel_limit(Duration::from_secs(6), "libtest", room),
+            Duration::from_secs(30)
+        );
+    }
 
     fn invocation(command: &[&str]) -> CargoTestInvocation {
         crate::rust_test_runner::cargo_invocation(
