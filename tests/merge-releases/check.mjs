@@ -87,8 +87,9 @@ fn negative() {
   assert.deepEqual(query(merged).coverage, expected);
   for (const [line, test] of [[3, 'positive'], [5, 'negative']]) {
     const owners = (id) => query(id, 'line', 'src/lib.rs:' + line).tests.map((entry) => entry.name);
-    assert.deepEqual(owners(merged), owners(whole));
-    assert.deepEqual(owners(merged), [test]);
+    const recorded = owners(whole);
+    assert.deepEqual(recorded, [`src/lib.rs::${test}`]);
+    assert.deepEqual(owners(merged), recorded);
   }
   console.log('5.2.2 shards match the whole Rust suite, including per-test attribution. Incompatible 5.2.3 shard refused.', expected);
 } finally {
