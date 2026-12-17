@@ -1397,8 +1397,10 @@ npx supercov merge
 ```
 
 Merge creates a new run. The inputs must describe the same source,
-configuration, toolchain, schema, and coverage denominator. Supercov rejects an
-incompatible merge rather than publishing a misleading aggregate.
+configuration, toolchain, schema, and coverage denominator. A newer CLI can
+merge older shards. The shards must agree on instrumentation, even across
+releases. Pin one version for all recording jobs or resolve it once before
+the jobs start. If only the merge job upgraded, reuse the existing shards.
 
 With no run named, `merge` takes the runs recorded on the source as it is now,
 leaving out runs that are themselves a merge. It prints the runs it took. This
