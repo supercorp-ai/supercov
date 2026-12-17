@@ -171,7 +171,7 @@ fn newest_of(fixture: &str) -> &'static Recording {
         .unwrap()
 }
 
-/// Runs `check` on every recording checked here at once, and reports every
+/// Runs `check` on every recording checked here and reports every
 /// one that failed rather than the first.
 fn each_recording(check: impl Fn(&Recording) + Sync) {
     each_of(
@@ -183,10 +183,26 @@ fn each_recording(check: impl Fn(&Recording) + Sync) {
     );
 }
 
-/// Runs `check` on each of `checked` at once, and reports every one that
-/// failed rather than the first.
+/// Each recording starts a succession of CLI processes. Starting every
+/// release together put 146 of them beside the browser tests on four CPUs.
+/// Bound each batch and collect failures across all of them.
 fn each_of(checked: Vec<&'static Recording>, check: impl Fn(&Recording) + Sync) {
-    let failures = std::thread::scope(|scope| {
+    let width = std::thread::available_parallelism().map_or(1, usize::from);
+    let failures = checked
+        .chunks(width)
+        .flat_map(|batch| check_batch(batch, &check))
+        .collect::<Vec<_>>();
+    assert!(
+        failures.is_empty(),
+        "{} of {} recordings failed:\n{}",
+        failures.len(),
+        checked.len(),
+        failures.join("\n\n")
+    );
+}
+
+fn check_batch(checked: &[&Recording], check: &(impl Fn(&Recording) + Sync)) -> Vec<String> {
+    std::thread::scope(|scope| {
         let handles = checked
             .iter()
             .copied()
@@ -205,14 +221,7 @@ fn each_of(checked: Vec<&'static Recording>, check: impl Fn(&Recording) + Sync) 
                 })
             })
             .collect::<Vec<_>>()
-    });
-    assert!(
-        failures.is_empty(),
-        "{} of {} recordings failed:\n{}",
-        failures.len(),
-        checked.len(),
-        failures.join("\n\n")
-    );
+    })
 }
 
 /// Deliberate changes in what a recorded run reads as, each from the release

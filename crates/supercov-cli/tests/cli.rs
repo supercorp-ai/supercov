@@ -32786,6 +32786,20 @@ fn a_playwright_test_takes_a_mutant_first_and_a_cold_failure_runs_again() {
     );
 }
 
+// The verdict comes before optional diagnostics such as "past a stall".
+// A harness may prefix the reporter line with the slot that emitted it.
+#[cfg(unix)]
+fn playwright_passing_titles(log: &str, mutant: &str) -> Vec<String> {
+    let prefix = format!("[supercov] {mutant}: \"");
+    log.lines()
+        .filter_map(|line| {
+            let (_, attempt) = line.split_once(&prefix)?;
+            let (title, _) = attempt.rsplit_once("\" lives")?;
+            Some(title.to_owned())
+        })
+        .collect()
+}
+
 /// A pass its budget stopped keeps, for each mutant it left open, the
 /// candidates that already passed with it, and the next pass resumes there:
 /// in a spec file with a serial describe of six tests that each wait for
@@ -32918,17 +32932,6 @@ fn a_playwright_pass_resumes_where_its_budget_stopped_it() {
     let loaded = on_line(1);
     assert_eq!(loaded.len(), 1, "{plan}");
     let loaded = loaded[0]["id"].as_str().unwrap().to_owned();
-    // Each attempt's line: `<mutant>: "<test>" lives`, with the command's
-    // output (SUPERCOV_VERBOSE).
-    let lives = |said: &str| {
-        said.lines()
-            .filter_map(|line| line.split("[supercov] ").nth(1))
-            .filter(|line| {
-                line.starts_with(&format!("{loaded}: \"")) && line.contains("\" lives (")
-            })
-            .map(|line| line.split('"').nth(1).unwrap().to_owned())
-            .collect::<Vec<_>>()
-    };
     let mut log = String::new();
     let mut ran = Vec::new();
     let mut resumed_from = std::collections::BTreeSet::new();
@@ -32990,7 +32993,7 @@ fn a_playwright_pass_resumes_where_its_budget_stopped_it() {
             }
         }
         log.push_str(&format!("--- saved\n{}\n", saved()));
-        let lived = lives(&said);
+        let lived = playwright_passing_titles(&said, &loaded);
         // No candidate it passed before runs again.
         for title in &lived {
             assert!(!before.contains(title), "{title} ran again\n{log}");
@@ -33206,14 +33209,15 @@ fn a_playwright_mutant_runs_its_first_tier_before_the_rest() {
         "is ready, after a while",
         "{log}"
     );
-    // The flag's tier ran before the rest: 32 candidates let it live before
-    // the slow test ran with it.
-    let flag_id = flag["id"].as_str().unwrap();
-    let lived = log
-        .lines()
-        .filter(|line| line.contains(&format!("{flag_id}: \"")) && line.contains("\" lives ("))
-        .count();
-    assert_eq!(lived, 33, "{log}");
+    // All 32 first-tier candidates and the remaining quick test passed
+    // with the flag changed before the slow test caught it.
+    let mut lived = playwright_passing_titles(&log, flag["id"].as_str().unwrap());
+    lived.sort();
+    let mut expected = (1..=33)
+        .map(|step| format!("loads {step}"))
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(lived, expected, "{log}");
     // A pass that stopped after the survivor's first tier: what it passed
     // is kept, and no verdict.
     let mut document: serde_json::Value =
@@ -33386,11 +33390,13 @@ fn a_playwright_pass_with_serial_files_stops_at_its_budget() {
     );
     // Two slots, each a `playwright test` of its own share with its own
     // server; each lists its share first, as a harness that shares tests out
-    // does.
+    // does. Start both without waiting for a verdict. Otherwise the second
+    // process group can still be starting when the budget expires, long
+    // after the command began. The next test checks the order of the slots.
     project.write(
         "harness.mjs",
         &format!(
-            "import {{ spawn, spawnSync }} from \"node:child_process\";\n// Like a harness that tears its slots down itself: a termination does not\n// end it, and each slot is in a process group of its own.\nprocess.on(\"SIGTERM\", () => console.log(\"[harness] told to stop; waiting for the slots\"));\nconst slots = [[{}, \"tests/serial.spec.js\"], [{}, \"tests/zz-other.spec.js\"]];\n// The second slot starts first, and the first (the one given the serial file)\n// once the second has run a mutant: what the second takes of the serial file\n// is then the same however fast either starts.\nlet release;\nconst secondRan = new Promise((resolve) => {{\n  release = resolve;\n  setTimeout(resolve, 60_000);\n  // Measuring, nothing waits.\n  if (!process.env.SUPERCOV_STRONG_PLAN) resolve();\n}});\nconst run = ([port, file], at) => {{\n  const env = {{ ...process.env, SLOT_PORT: String(port) }};\n  const listed = spawnSync(\"npx\", [\"playwright\", \"test\", \"--list\", file], {{ env, encoding: \"utf8\" }});\n  for (const line of listed.stdout.split(\"\\n\")) if (line.includes(\".spec.js\")) console.log(`[list ${{at + 1}}] ${{line}}`);\n  return new Promise((done) => {{\n    const child = spawn(\"npx\", [\"playwright\", \"test\", file], {{ env, detached: true }});\n    const say = (chunk) => {{\n      for (const line of String(chunk).split(\"\\n\")) {{\n        if (!line.trim()) continue;\n        console.log(`[slot ${{at + 1}}] ${{line}}`);\n        if (at === 1 && line.includes('\" lives (')) release();\n      }}\n    }};\n    child.stdout.on(\"data\", say);\n    child.stderr.on(\"data\", say);\n    child.on(\"close\", (code) => {{\n      release();\n      done(code ?? 1);\n    }});\n  }});\n}};\nconst codes = await Promise.all([secondRan.then(() => run(slots[0], 0)), run(slots[1], 1)]);\nprocess.exit(Math.max(...codes));\n",
+            "import {{ spawn, spawnSync }} from \"node:child_process\";\n// Like a harness that tears its slots down itself: a termination does not\n// end it, and each slot is in a process group of its own.\nprocess.on(\"SIGTERM\", () => console.log(\"[harness] told to stop; waiting for the slots\"));\nconst slots = [[{}, \"tests/serial.spec.js\"], [{}, \"tests/zz-other.spec.js\"]];\nconst run = ([port, file], at) => {{\n  const env = {{ ...process.env, SLOT_PORT: String(port) }};\n  const listed = spawnSync(\"npx\", [\"playwright\", \"test\", \"--list\", file], {{ env, encoding: \"utf8\" }});\n  for (const line of listed.stdout.split(\"\\n\")) if (line.includes(\".spec.js\")) console.log(`[list ${{at + 1}}] ${{line}}`);\n  return new Promise((done) => {{\n    const child = spawn(\"npx\", [\"playwright\", \"test\", file], {{ env, detached: true }});\n    const say = (chunk) => {{\n      for (const line of String(chunk).split(\"\\n\")) {{\n        if (!line.trim()) continue;\n        console.log(`[slot ${{at + 1}}] ${{line}}`);\n      }}\n    }};\n    child.stdout.on(\"data\", say);\n    child.stderr.on(\"data\", say);\n    child.on(\"close\", (code) => {{\n      done(code ?? 1);\n    }});\n  }});\n}};\nconst codes = await Promise.all(slots.map(run));\nprocess.exit(Math.max(...codes));\n",
             ports[0], ports[1]
         ),
     );
@@ -33424,6 +33430,13 @@ fn a_playwright_pass_with_serial_files_stops_at_its_budget() {
     let took = started.elapsed();
     let said = format!("{}\n{}", out.stdout(), out.stderr());
     eprintln!("budget {budget} s; the command took {took:?}");
+    assert_eq!(out.code(), 0, "{said}");
+    for port in &ports {
+        assert!(
+            std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port.number())).is_err(),
+            "a server still listens on {port}\n{said}"
+        );
+    }
     assert!(
         took < std::time::Duration::from_secs(budget + 15),
         "took {took:?}\n{said}"
@@ -33501,7 +33514,7 @@ fn a_playwright_serial_file_is_spread_over_the_harness_s_slots() {
     project.write(
         "harness.mjs",
         &format!(
-            "import {{ spawn, spawnSync }} from \"node:child_process\";\nconst slots = [[{}, \"tests/serial.spec.js\"], [{}, \"tests/zz-other.spec.js\"]];\n// The second slot starts first, and the first (the one given the serial file)\n// once the second has run a mutant: what the second takes of the serial file\n// is then the same however fast either starts.\nlet release;\nconst secondRan = new Promise((resolve) => {{\n  release = resolve;\n  setTimeout(resolve, 60_000);\n  // Measuring, nothing waits.\n  if (!process.env.SUPERCOV_STRONG_PLAN) resolve();\n}});\nconst run = ([port, file], at) => {{\n  const env = {{ ...process.env, SLOT_PORT: String(port) }};\n  const listed = spawnSync(\"npx\", [\"playwright\", \"test\", \"--list\", file], {{ env, encoding: \"utf8\" }});\n  for (const line of listed.stdout.split(\"\\n\")) if (line.includes(\".spec.js\")) console.log(`[list ${{at + 1}}] ${{line}}`);\n  return new Promise((done) => {{\n    const child = spawn(\"npx\", [\"playwright\", \"test\", file], {{ env }});\n    const say = (chunk) => {{\n      for (const line of String(chunk).split(\"\\n\")) {{\n        if (!line.trim()) continue;\n        console.log(`[slot ${{at + 1}}] ${{line}}`);\n        if (at === 1 && line.includes('\" lives (')) release();\n      }}\n    }};\n    child.stdout.on(\"data\", say);\n    child.stderr.on(\"data\", say);\n    child.on(\"close\", (code) => {{\n      release();\n      done(code ?? 1);\n    }});\n  }});\n}};\nconst codes = await Promise.all([secondRan.then(() => run(slots[0], 0)), run(slots[1], 1)]);\nprocess.exit(Math.max(...codes));\n",
+            "import {{ spawn, spawnSync }} from \"node:child_process\";\nconst slots = [[{}, \"tests/serial.spec.js\"], [{}, \"tests/zz-other.spec.js\"]];\n// The second slot starts first, and the first (the one given the serial file)\n// once the second has run a mutant: what the second takes of the serial file\n// is then the same however fast either starts.\nlet release;\nconst secondRan = new Promise((resolve) => {{\n  release = resolve;\n  setTimeout(resolve, 60_000);\n  // Measuring, nothing waits.\n  if (!process.env.SUPERCOV_STRONG_PLAN) resolve();\n}});\nconst run = ([port, file], at) => {{\n  const env = {{ ...process.env, SLOT_PORT: String(port) }};\n  const listed = spawnSync(\"npx\", [\"playwright\", \"test\", \"--list\", file], {{ env, encoding: \"utf8\" }});\n  for (const line of listed.stdout.split(\"\\n\")) if (line.includes(\".spec.js\")) console.log(`[list ${{at + 1}}] ${{line}}`);\n  return new Promise((done) => {{\n    const child = spawn(\"npx\", [\"playwright\", \"test\", file], {{ env }});\n    const say = (chunk) => {{\n      for (const line of String(chunk).split(\"\\n\")) {{\n        if (!line.trim()) continue;\n        console.log(`[slot ${{at + 1}}] ${{line}}`);\n        if (at === 1 && line.includes('\" lives')) release();\n      }}\n    }};\n    child.stdout.on(\"data\", say);\n    child.stderr.on(\"data\", say);\n    child.on(\"close\", (code) => {{\n      release();\n      done(code ?? 1);\n    }});\n  }});\n}};\nconst codes = await Promise.all([secondRan.then(() => run(slots[0], 0)), run(slots[1], 1)]);\nprocess.exit(Math.max(...codes));\n",
             ports[0], ports[1]
         ),
     );
@@ -33575,12 +33588,7 @@ fn a_playwright_serial_file_is_spread_over_the_harness_s_slots() {
         let id = mutant["id"].as_str().unwrap();
         assert_eq!(mutant["strong"]["status"], "survived", "{context}");
         assert_eq!(mutant["strong"]["tests"], 5, "{context}");
-        let mut ran = said
-            .lines()
-            .filter_map(|line| line.split("[supercov] ").nth(1))
-            .filter(|line| line.starts_with(&format!("{id}: \"")) && line.contains("\" lives ("))
-            .map(|line| line.split('"').nth(1).unwrap().to_owned())
-            .collect::<Vec<_>>();
+        let mut ran = playwright_passing_titles(&said, id);
         ran.sort();
         assert_eq!(
             ran,
