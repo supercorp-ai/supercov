@@ -3721,7 +3721,10 @@ function probeArrayCall(site, receiver, name, arrow, args, pure) {
     for (let index = 1; index < args.length; index++) observed.push(args[index]);
     const result = Reflect.apply(builtin, receiver, observed);
     try {
-      if (name === "filter") recordProbeOutcome(site, result.length !== length ? "differs" : "same");
+      // Removing filter or slice gives back the receiver. A copy can be
+      // changed independently even when every element was kept. A custom
+      // species can return the receiver itself and have side effects.
+      if (name === "filter") recordProbeOutcome(site, result !== receiver ? "differs" : "unknown");
       else if (name === "some" || name === "every") {
         // some stops at its first truthy outcome, every at its first falsy
         // one; the other method's value follows from the outcomes seen,
@@ -3760,7 +3763,7 @@ function probeArrayCall(site, receiver, name, arrow, args, pure) {
   }
   const result = Reflect.apply(builtin, receiver, args);
   try {
-    recordProbeOutcome(site, result.length !== length ? "differs" : "same");
+    recordProbeOutcome(site, result !== receiver ? "differs" : "unknown");
   } catch {
   }
   return result;

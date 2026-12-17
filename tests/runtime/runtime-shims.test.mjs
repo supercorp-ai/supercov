@@ -1707,9 +1707,15 @@ test("the mutants' probes record whether Stryker's replacement would differ, run
   assert.equal(calls, 3);
   assert.equal(methodV2("h", [2], "every").every(above1), true);
   assert.equal(methodV2("i", [], "every").every(above1), true);
-  // filter and sort removal, by what the call changed.
+  // Removing filter loses the copy even when the predicate keeps every item.
   assert.deepEqual(methodV2("j", [1, 2, 3], "filter", "j-arrow").filter((x) => (x > 1 ? x : undefined)), [2, 3]);
   assert.deepEqual(methodV2("k", [1, 2, 3], "filter").filter(Boolean), [1, 2, 3]);
+  const empty = [];
+  assert.notEqual(methodV2("copy", empty, "slice").slice(), empty);
+  const reused = [1];
+  reused.constructor = { [Symbol.species]: function () { return reused; } };
+  assert.equal(methodV2("shared", reused, "slice").slice(), reused);
+  assert.equal(methodV2("shared-filter", reused, "filter").filter(Boolean), reused);
   const sorted = [1, 2];
   assert.equal(methodV2("l", sorted, "sort").sort(), sorted);
   // Strings, Math and dates, against the built-in counterpart.
@@ -1742,7 +1748,10 @@ test("the mutants' probes record whether Stryker's replacement would differ, run
     i: ["differs"],
     j: ["differs"],
     "j-arrow": ["defined", "undefined"],
-    k: ["same"],
+    k: ["differs"],
+    copy: ["differs"],
+    shared: ["unknown"],
+    "shared-filter": ["unknown"],
     l: ["same"],
     m: ["differs"],
     n: ["same"],
