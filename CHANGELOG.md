@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.2.4
+
+**Fixed**
+
+- If Supercov upgrades between test jobs and the merge job, `supercov merge`
+  can now combine compatible shards without rerunning the tests. For example,
+  5.2.4 can merge a suite recorded entirely with 5.2.2.
+- Changes to another language's runtime files or to report formatting no
+  longer invalidate compatible shards. If two shards use incompatible
+  instrumentation, the merge stops and names both runs and their versions.
+  Use the same Supercov version for all jobs that record shards.
+
 ## 5.2.3
 
 **Added**
