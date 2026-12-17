@@ -318,6 +318,11 @@ fn run_direct_rust_timed(
     // a value that is no number of milliseconds is refused here.
     let supervision = crate::process_supervision::SupervisionOptions::from_environment()
         .map_err(|error| error.to_string())?;
+    let timeout = crate::process_supervision::positive_milliseconds(
+        std::env::var("SUPERCOV_TEST_TIMEOUT_MS").ok().as_deref(),
+        "SUPERCOV_TEST_TIMEOUT_MS",
+    )
+    .map_err(|error| error.to_string())?;
     // The shared probe runtime maps its evidence file and hooks thread and
     // process creation on macOS, Linux and Windows; on any other host every
     // probe is a no-op, so a run there would report zero coverage without a
@@ -587,12 +592,17 @@ fn run_direct_rust_timed(
             request,
             rust_workers.as_ref(),
             &runner_environment,
+            crate::rust_test_runner::CaseOptions {
+                interval: supervision.diagnostic_interval,
+                timeout,
+                publish_on_cancel: true,
+            },
             diagnostics,
             &mut events,
         );
         // Past the deadline the tests that ran are the run, and it ends as
         // a supervised command that timed out does.
-        let (run, build_manifest) = match (run, deadline.passed()) {
+        let (mut run, build_manifest) = match (run, deadline.passed()) {
             (Ok((mut run, manifest)), Some(milliseconds))
                 if run.request.raw_results.iter().any(|raw| raw.role == "test") =>
             {
@@ -615,6 +625,14 @@ fn run_direct_rust_timed(
             (Err(error), None) => return Err(error.to_string()),
         };
         drop(deadline);
+        if let Some(signal) = crate::child_signal_guard::cancelled() {
+            run.exit_code = 128 + signal;
+            let _ = writeln!(
+                diagnostics,
+                "[supercov] interrupted, saving partial Rust coverage for {}",
+                request.run_id
+            );
+        }
         // A snapshot a test accepted, a report: they stayed in the copy, and
         // the project had the old ones or none.
         let outputs = crate::workspace::sync_outputs_of(
@@ -773,6 +791,7 @@ fn run_direct_rust_timed(
         );
     }
     let release = lock.release().map_err(|error| error.to_string());
+    crate::child_signal_guard::resume_cancellation();
     match (result, release) {
         (Ok(result), Ok(())) => Ok(result),
         (Err(error), _) => Err(error),

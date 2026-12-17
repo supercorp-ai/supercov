@@ -5702,10 +5702,9 @@ fn the_file_view_counts_and_labels_lines_as_the_summary_and_line_view_do() {
         "{lcov}"
     );
 
-    // The `with` line ran; only its body is outside measurement. Both views
-    // call it partial, and the body, which nothing recorded, not measured.
+    // The line ran. Its only gap is a measurement limit.
     assert!(
-        file.contains("    3  PARTIAL       with (scope) {"),
+        file.contains("    3  LIMITATION    with (scope) {"),
         "{file}"
     );
     assert!(!file.contains("NOT MEASURED"), "{file}");
@@ -11066,25 +11065,23 @@ fn a_run_of_another_release_is_named_for_what_it_is() {
     metadata["recordedBy"] = serde_json::json!("4.5.0");
     project.write(&path, &serde_json::to_string_pretty(&metadata).unwrap());
 
-    let refused = project.supercov(&["merge", &older, &newer]);
-    assert_eq!(refused.code(), 2, "{}", refused.stdout());
-    contains_all(
-        &refused.stderr(),
-        &[
-            &format!(
-                "Cannot merge run {older}: it was recorded by Supercov 4.5.0, which instruments differently"
-            ),
-            "Measure it again to merge it.",
-        ],
-    );
-    let left = project.supercov(&["merge"]);
-    assert!(
-        left.stdout().contains(&format!(
-            "left out {older} (node --test test/cart.test.js): it was recorded by Supercov 4.5.0"
-        )),
-        "{}",
-        left.stdout()
-    );
+    for args in [
+        vec!["merge", &older, &newer],
+        vec!["merge"],
+        vec!["merge", "--allow-changed"],
+    ] {
+        let refused = project.supercov(&args).exits(2);
+        contains_all(
+            &refused,
+            &[
+                &format!("{older} (Supercov 4.5.0)"),
+                &format!("{newer} (Supercov {})", env!("CARGO_PKG_VERSION")),
+                "incompatible instrumenter",
+                "Record all parts with the same Supercov build.",
+            ],
+        );
+        assert_eq!(project.latest(), newer);
+    }
 
     // A run from before runs said which release made them: older than the
     // first that did, on the day it ran.
@@ -11093,12 +11090,53 @@ fn a_run_of_another_release_is_named_for_what_it_is() {
     project.write(&path, &serde_json::to_string_pretty(&metadata).unwrap());
     let refused = project.supercov(&["merge", &older, &newer]);
     assert!(
-        refused.stderr().contains(&format!(
-            "it was recorded on {day} by a Supercov older than 4.7.0"
-        )),
+        refused
+            .stderr()
+            .contains(&format!("a Supercov older than 4.7.0 on {day}")),
         "{}",
         refused.stderr()
     );
+
+    for (field, value) in [
+        ("schemaVersion", serde_json::json!(900)),
+        ("instrumenterVersion", serde_json::json!("future")),
+    ] {
+        let mut changed = metadata.clone();
+        changed["integrity"][field] = value;
+        project.write(&path, &changed.to_string());
+        let refused = project.supercov(&["merge"]).exits(2);
+        contains_all(
+            &refused,
+            &[
+                &format!("Cannot merge run {older}"),
+                "coverage schema or instrumenter contract changed",
+            ],
+        );
+    }
+
+    // Only the reader changed. Give both shards the same earlier
+    // instrumenter, then compare automatic selection with an explicit merge.
+    project.write(&path, &metadata.to_string());
+    let mut other = recorded;
+    other["integrity"]["fingerprint"]["instrumenter"] =
+        metadata["integrity"]["fingerprint"]["instrumenter"].clone();
+    other["recordedBy"] = serde_json::json!("4.6.0");
+    project.write(
+        &format!(".supercov/runs/{newer}/run.json"),
+        &other.to_string(),
+    );
+    let automatic = project.supercov(&["merge"]).succeeds();
+    contains_all(
+        &automatic,
+        &["merging 2 runs", &older, &newer, "merged run run_"],
+    );
+    let merged = project.latest();
+    let explicit = project.supercov(&["merge", &newer, &older]).succeeds();
+    assert!(explicit.contains("merged run run_"), "{explicit}");
+    let diff = project
+        .supercov(&["diff", &merged, &project.latest()])
+        .succeeds();
+    assert!(diff.contains("Nothing was gained or lost."), "{diff}");
 }
 
 #[test]
@@ -11778,8 +11816,7 @@ fn runs_of_two_languages_are_refused_for_what_they_are() {
         )),
         "{refused}"
     );
-    // A run whose archive cannot be read for its language is refused as
-    // another build's, the most it can be said to be.
+    // When the declaration cannot be read, the fingerprint still differs.
     let unread = project
         .supercov_with(
             &["merge", &javascript, &python],
@@ -11789,7 +11826,7 @@ fn runs_of_two_languages_are_refused_for_what_they_are() {
             )],
         )
         .exits(2);
-    assert!(unread.contains("recorded by another build"), "{unread}");
+    assert!(unread.contains("incompatible instrumenter"), "{unread}");
 }
 
 #[cfg(unix)]
@@ -16072,6 +16109,11 @@ fn a_file_query_warns_of_staleness_only_for_what_it_reads() {
     );
     let dependency = file(&project);
     assert!(
+        dependency.stderr().contains("Rerun coverage"),
+        "{}",
+        dependency.stderr()
+    );
+    assert!(
         dependency
             .stderr()
             .contains("dependencies or lockfile changed"),
@@ -17648,7 +17690,7 @@ fn a_run_left_out_of_a_merge_or_read_stale_says_what_moved() {
     let files = project.supercov(&["runs", "latest", "files"]);
     assert!(
         files.stderr().contains(&format!(
-            "[supercov] stale run {older}: test/build configuration changed\n"
+            "[supercov] stale run {older}: test/build configuration changed. Results describe the saved run. Rerun coverage to check the current checkout.\n"
         )),
         "{}",
         files.stderr()
@@ -17670,7 +17712,7 @@ fn a_run_left_out_of_a_merge_or_read_stale_says_what_moved() {
     let files = project.supercov(&["runs", "latest", "files"]);
     assert!(
         files.stderr().contains(&format!(
-            "stale run {run}: instrumented source changed; changed since the run: src/cart.js\n"
+            "stale run {run}: instrumented source changed; changed since the run: src/cart.js. Results describe the saved run. Rerun coverage to check the current checkout.\n"
         )),
         "{}",
         files.stderr()
@@ -23772,6 +23814,121 @@ fn each_language_refuses_a_missing_source_root_and_an_unreadable_timeout_or_inte
     }
 }
 
+#[test]
+fn rust_libtest_deadlines_name_the_case_and_leave_the_queue_running() {
+    let project = Project::empty("rust-case-deadline");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn before() -> u32 { 1 }
+pub fn after() -> u32 { 2 }
+#[test] fn a_before() { assert_eq!(before(), 1); }
+#[test] fn b_slow() {
+    eprintln!("case started");
+    std::thread::sleep(std::time::Duration::from_secs(30));
+}
+#[test] fn c_after() { assert_eq!(after(), 2); }
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let args = ["--", "cargo", "test", "--lib", "--", "--test-threads=1"];
+    let bad = project.supercov_with(&args, &[("SUPERCOV_TEST_TIMEOUT_MS", "0")]);
+    assert!(
+        bad.stderr()
+            .contains("SUPERCOV_TEST_TIMEOUT_MS must be a positive integer"),
+        "{}",
+        bad.stderr()
+    );
+    for uncaptured in [false, true] {
+        let mut command = args.to_vec();
+        if uncaptured {
+            command.push("--nocapture");
+        }
+        let result = project.supercov_with(
+            &command,
+            &[
+                ("SUPERCOV_DIAGNOSTIC_INTERVAL_MS", "100"),
+                ("SUPERCOV_TEST_TIMEOUT_MS", "1500"),
+            ],
+        );
+        assert_eq!(result.code(), 1, "{}", result.stderr());
+        contains_all(
+            &result.exits(1),
+            &[
+                "libtest 1/3 done, running src/lib.rs::b_slow (",
+                "src/lib.rs::b_slow timed out after SUPERCOV_TEST_TIMEOUT_MS=1500",
+                "b_slow ... FAILED",
+                "c_after ... ok",
+            ],
+        );
+        let line = project
+            .supercov(&["runs", "latest", "line", "src/lib.rs:2"])
+            .succeeds();
+        assert!(line.contains("::c_after"), "{line}");
+    }
+}
+
+#[test]
+fn rust_twin_lookups_keep_separate_match_and_predicate_evidence() {
+    let project = Project::empty("rust-twin-lookup");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub struct Row { pub key: Option<u32> }
+pub struct Entry { pub key: u32 }
+fn entries() -> impl Iterator<Item=Entry> {
+    [Entry { key: 1 }, Entry { key: 2 }].into_iter()
+}
+pub fn first(r: &Row) -> Option<Entry> {
+    match r.key {
+        Some(id) => entries().find(|a| a.key == id),
+        None => None,
+    }
+}
+pub fn second(r: &Row) -> Option<Entry> {
+    match r.key {
+        Some(id) => entries().find(|a| a.key == id),
+        None => None,
+    }
+}
+macro_rules! json { ($($t:tt)*) => { true } }
+pub fn example(v: bool) -> bool {
+    json!({ "ok": v && true })
+}
+#[test] fn a() {
+    assert!(first(&Row { key: Some(2) }).is_some());
+    assert!(first(&Row { key: None }).is_none());
+    assert!(example(true));
+}
+#[test] fn b() {
+    assert!(second(&Row { key: Some(2) }).is_some());
+    assert!(second(&Row { key: None }).is_none());
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    let file = project
+        .supercov(&["runs", "latest", "file", "src/lib.rs"])
+        .succeeds();
+    assert!(file.contains("Branch outcomes not taken       0"), "{file}");
+    for (line, yes, no) in [
+        ("src/lib.rs:8", "::a", "::b"),
+        ("src/lib.rs:14", "::b", "::a"),
+    ] {
+        let detail = project
+            .supercov(&["runs", "latest", "line", line])
+            .succeeds();
+        assert!(detail.contains(yes) && !detail.contains(no), "{detail}");
+    }
+    contains_all(&file, &["Measurement limits", "20  LIMITATION    json!"]);
+    assert!(!file.contains("PARTIAL"), "{file}");
+}
+
 /// A Rust run keeps `SUPERCOV_COMMAND_TIMEOUT_MS` as every supervised command
 /// does: past it, the test still running is stopped, no other starts, and
 /// the run ends 124, saying why. One well inside it runs as it would.
@@ -23840,7 +23997,7 @@ fn a_rust_run_told_to_stop_takes_its_test_with_it() {
     );
     project.write(
         "src/lib.rs",
-        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn waits() {\n        let marker = std::env::var(\"SUPERCOV_TEST_MARKER\").unwrap();\n        std::fs::write(marker, std::process::id().to_string()).unwrap();\n        std::thread::sleep(std::time::Duration::from_secs(120));\n    }\n}\n",
+        "pub fn done() -> u32 { 7 }\n#[test] fn first() { assert_eq!(done(), 7); }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn waits() {\n        let marker = std::env::var(\"SUPERCOV_TEST_MARKER\").unwrap();\n        std::fs::write(marker, std::process::id().to_string()).unwrap();\n        std::thread::sleep(std::time::Duration::from_secs(120));\n    }\n}\n",
     );
     project.write(".gitignore", "target/\n");
     project.git(&["init", "-q"]);
@@ -23849,6 +24006,7 @@ fn a_rust_run_told_to_stop_takes_its_test_with_it() {
     let _ = std::fs::remove_file(&marker);
     let mut supercov = project
         .supercov_command(&["--", "cargo", "test", "-q"])
+        .env("RUST_TEST_THREADS", "1")
         .env("SUPERCOV_TEST_MARKER", &marker)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -23875,6 +24033,12 @@ fn a_rust_run_told_to_stop_takes_its_test_with_it() {
         probed != 0
     });
     let _ = std::fs::remove_file(&marker);
+    let run = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(run["data"]["testExitCode"], 143, "{run}");
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:1"])
+        .succeeds();
+    assert!(line.contains("::first"), "{line}");
     assert!(gone, "test process {test} outlived the run");
 }
 

@@ -606,7 +606,8 @@ fn diffs_with_the_newest_and_merges_only_with_its_own_release(
                 .supercov(&["merge", installed.id("shard-1"), newest_id])
                 .exits(2);
             assert!(
-                refused.contains("instruments differently") && refused.contains("Measure it again"),
+                refused.contains("incompatible instrumenter")
+                    && refused.contains("same Supercov build"),
                 "{refused}"
             );
         }

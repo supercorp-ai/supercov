@@ -17,11 +17,8 @@ use std::{
     io::Write,
     path::{Component, Path, PathBuf},
     process::{Command, Output},
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Instant,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
@@ -353,14 +350,13 @@ struct TestArtifact {
     package_directory: PathBuf,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ProcessTask {
     ordinal: usize,
     artifact_index: usize,
     test_index: usize,
     artifact: TestArtifact,
     test: String,
-    context_id: u64,
     directory: PathBuf,
 }
 
@@ -368,6 +364,7 @@ struct ProcessTask {
 struct ProcessOutcome {
     task: ProcessTask,
     output: Output,
+    exit: i32,
     /// How long the test's process ran, launch to exit: what a CI splitter
     /// balances parts by.
     duration_ms: u64,
@@ -2763,6 +2760,11 @@ pub fn run_prepared_rust_tests(
         },
         rust_workers,
         runner_environment,
+        CaseOptions {
+            interval: crate::process_supervision::SupervisionOptions::default().diagnostic_interval,
+            timeout: None,
+            publish_on_cancel: false,
+        },
         diagnostics,
         &mut events,
     )?;
@@ -2773,14 +2775,97 @@ pub fn run_prepared_rust_tests(
     Ok(run)
 }
 
+pub(crate) struct CaseOptions {
+    pub interval: Duration,
+    pub timeout: Option<Duration>,
+    pub publish_on_cancel: bool,
+}
+
+enum Activity {
+    Started(usize, Instant),
+    Finished(usize, std::io::Result<(Output, bool)>, Duration),
+}
+
+// Receive on the caller's thread, where the diagnostics writer lives. A
+// steady stream of short tests must not postpone the next progress line.
+fn progress(
+    activity: std::sync::mpsc::Receiver<Activity>,
+    tasks: &[ProcessTask],
+    options: &CaseOptions,
+    diagnostics: &mut dyn Write,
+) -> Result<Vec<ProcessOutcome>, RustTestRunnerError> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut running = BTreeMap::<usize, Instant>::new();
+    let mut outcomes = Vec::with_capacity(tasks.len());
+    let mut last = Instant::now();
+    let name = |index: usize| format!("{}::{}", tasks[index].artifact.source, tasks[index].test);
+    loop {
+        if last.elapsed() >= options.interval {
+            let active = running
+                .iter()
+                .map(|(&index, started)| {
+                    format!(
+                        "{} ({})",
+                        name(index),
+                        crate::process_supervision::format_duration(started.elapsed().as_millis())
+                    )
+                })
+                .collect::<Vec<_>>();
+            let _ = writeln!(
+                diagnostics,
+                "[supercov] libtest {}/{} done, running {}",
+                outcomes.len(),
+                tasks.len(),
+                active.join(", ")
+            );
+            last = Instant::now();
+        }
+        match activity.recv_timeout(options.interval.saturating_sub(last.elapsed())) {
+            Ok(Activity::Started(index, started)) => {
+                running.insert(index, started);
+            }
+            Ok(Activity::Finished(index, result, duration)) => {
+                running.remove(&index);
+                let (output, timed_out) =
+                    result.map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
+                if timed_out {
+                    let ms = options
+                        .timeout
+                        .expect("only a configured limit expires")
+                        .as_millis();
+                    let _ = writeln!(
+                        diagnostics,
+                        "[supercov] {} timed out after SUPERCOV_TEST_TIMEOUT_MS={ms}, continuing with the remaining tests",
+                        name(index)
+                    );
+                }
+                outcomes.push(ProcessOutcome {
+                    task: tasks[index].clone(),
+                    exit: if timed_out {
+                        1
+                    } else {
+                        output.status.code().unwrap_or(1)
+                    },
+                    output,
+                    duration_ms: duration.as_millis() as u64,
+                });
+            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(outcomes),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 // Keep the build's manifest from before cfg settlement. Two selections
 // of one build can exercise different configurations of the same crate.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_project_tests(
     project: &PreparedRustProject,
     command: &[String],
     request: &crate::rust_run::DirectRustRunRequest,
     rust_workers: Option<&crate::rust_worker::CargoTestWorkers>,
     runner_environment: &[(String, String)],
+    options: CaseOptions,
     diagnostics: &mut dyn Write,
     events: &mut AttemptEvents,
 ) -> Result<(RustFrontendRun, CoverageManifest), RustTestRunnerError> {
@@ -2921,7 +3006,7 @@ pub(crate) fn run_project_tests(
             )?;
             unasked.push((artifact, all.len()));
         }
-        let contexts = preflight_rust_test_contexts(tests.clone())
+        preflight_rust_test_contexts(tests.clone())
             .map_err(|error| RustTestRunnerError::Context(error.to_string()))?;
         for (test_index, test) in tests.into_iter().enumerate() {
             let directory = evidence_root.join(format!("{artifact_index:04}-{test_index:08}"));
@@ -2933,7 +3018,6 @@ pub(crate) fn run_project_tests(
                 artifact_index,
                 test_index,
                 artifact: artifact.clone(),
-                context_id: contexts[&test],
                 test,
                 directory,
             });
@@ -2942,13 +3026,10 @@ pub(crate) fn run_project_tests(
     // Each child runs just one test. Apply libtest's concurrency setting
     // here, where the independent test processes are actually scheduled.
     let requested = libtest_selection.test_threads;
-    let workers = libtest_parallelism(requested).min(tasks.len().max(1));
+    let workers = libtest_parallelism(requested).min(tasks.len());
     schedule(&mut tasks, workers, &request.root);
     let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
     let next = AtomicUsize::new(0);
-    let outcomes = Mutex::new(Vec::<Result<ProcessOutcome, String>>::with_capacity(
-        tasks.len(),
-    ));
     // Asked to run without capture, each test does, and what it writes is
     // shown as it writes it: a test that starts a server and prints while it
     // waits is seen waiting.
@@ -2956,96 +3037,84 @@ pub(crate) fn run_project_tests(
         .runner_arguments
         .iter()
         .any(|argument| matches!(argument.as_str(), "--nocapture" | "--no-capture"));
-    std::thread::scope(|scope| {
-        (0..workers).for_each(|_| {
-            scope.spawn(|| {
-                loop {
-                    // Past the run's deadline no other test is started.
-                    if crate::child_signal_guard::deadline_passed() {
-                        break;
-                    }
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(task) = tasks.get(index) else { break };
-                    let run = |command: &mut Command| {
-                        // Each libtest process starts its own scratch-file counters at
-                        // zero. Keep simultaneous native cases from deleting one
-                        // another's files, including files used by their children.
-                        // Integration tests can start the same Worker from different
-                        // packages. They must see the same locks before rebuilding
-                        // a bundle that another test's wrangler is watching.
-                        let worker_suite =
-                            rust_workers.is_some() && task.artifact.kind == "integration";
-                        let _scratch = (workers > 1 && launcher.runner.is_none() && !worker_suite)
-                            .then(|| test_scratch_directory(command))
-                            .transpose()?;
-                        if uncaptured {
-                            crate::child_signal_guard::output_streamed(
-                                command.arg("--nocapture"),
-                                shown_without_capture,
-                            )
-                        } else {
-                            crate::child_signal_guard::output(command)
-                        }
-                    };
-                    let started = Instant::now();
-                    let result = run(launcher
-                        .command(&task.artifact.executable, Some(&task.directory))
-                        // No --nocapture unless asked: libtest's in-memory capture is what
-                        // plain `cargo test` gives users, and it re-emits a
-                        // failing test's output, which `.output()` still
-                        // receives. Streaming instead turns every print in a
-                        // hot loop into an unbuffered stderr syscall: bytes'
-                        // advance_bytes_mut_remaining_capacity prints per
-                        // iteration, and --nocapture alone cost 6.9s of its
-                        // 14.4s (baseline 8.0s streamed vs 1.0s captured).
-                        .args(["--exact", &task.test])
-                        .args(&thread_argument)
-                        .args(&ignored_mode)
-                        .args(coloured_results.then_some("--color=always"))
-                        .current_dir(&task.artifact.package_directory)
-                        .envs(instrumented_stack_environment())
-                        .env(crate::rust_runtime::RUN_ID_ENV, run_id)
-                        .envs(dynamic_library_environment(
-                            &target_libdir,
-                            &task.artifact.executable,
-                        ))
-                        .envs(crate::rust_runtime::evidence_environment(
-                            &project.probes.token,
-                            &task.directory,
-                        ))
-                        .envs(
-                            rust_workers
-                                .iter()
-                                .flat_map(|workers| workers.environment()),
-                        ))
-                    .map(|output| ProcessOutcome {
-                        task: ProcessTask {
-                            ordinal: task.ordinal,
-                            artifact_index: task.artifact_index,
-                            test_index: task.test_index,
-                            artifact: task.artifact.clone(),
-                            test: task.test.clone(),
-                            context_id: task.context_id,
-                            directory: task.directory.clone(),
-                        },
-                        output,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                    })
-                    .map_err(|error| error.to_string());
-                    outcomes
-                        .lock()
-                        .expect("Rust test result lock poisoned")
-                        .push(result);
+    if options.publish_on_cancel {
+        crate::child_signal_guard::allow_cancellation();
+    }
+    let outcomes = std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let launch = |send: std::sync::mpsc::Sender<Activity>| {
+            loop {
+                // Past the run's deadline no other test is started.
+                if crate::child_signal_guard::stopping_cases() {
+                    break;
                 }
-            });
-        });
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(task) = tasks.get(index) else { break };
+                let run = |command: &mut Command| {
+                    // Each libtest process starts its own scratch-file counters at
+                    // zero. Keep simultaneous native cases from deleting one
+                    // another's files, including files used by their children.
+                    // Integration tests can start the same Worker from different
+                    // packages. They must see the same locks before rebuilding
+                    // a bundle that another test's wrangler is watching.
+                    let worker_suite =
+                        rust_workers.is_some() && task.artifact.kind == "integration";
+                    let _scratch = (workers > 1 && launcher.runner.is_none() && !worker_suite)
+                        .then(|| test_scratch_directory(command))
+                        .transpose()?;
+                    if uncaptured {
+                        command.arg("--nocapture");
+                    }
+                    crate::child_signal_guard::test_output(
+                        command,
+                        uncaptured.then_some(shown_without_capture),
+                        options.timeout,
+                    )
+                };
+                let started = Instant::now();
+                let _ = send.send(Activity::Started(index, started));
+                let result = run(launcher
+                    .command(&task.artifact.executable, Some(&task.directory))
+                    // No --nocapture unless asked: libtest's in-memory capture is what
+                    // plain `cargo test` gives users, and it re-emits a
+                    // failing test's output, which `.output()` still
+                    // receives. Streaming instead turns every print in a
+                    // hot loop into an unbuffered stderr syscall: bytes'
+                    // advance_bytes_mut_remaining_capacity prints per
+                    // iteration, and --nocapture alone cost 6.9s of its
+                    // 14.4s (baseline 8.0s streamed vs 1.0s captured).
+                    .args(["--exact", &task.test])
+                    .args(&thread_argument)
+                    .args(&ignored_mode)
+                    .args(coloured_results.then_some("--color=always"))
+                    .current_dir(&task.artifact.package_directory)
+                    .envs(instrumented_stack_environment())
+                    .env(crate::rust_runtime::RUN_ID_ENV, run_id)
+                    .envs(dynamic_library_environment(
+                        &target_libdir,
+                        &task.artifact.executable,
+                    ))
+                    .envs(crate::rust_runtime::evidence_environment(
+                        &project.probes.token,
+                        &task.directory,
+                    ))
+                    .envs(
+                        rust_workers
+                            .iter()
+                            .flat_map(|workers| workers.environment()),
+                    ));
+                let _ = send.send(Activity::Finished(index, result, started.elapsed()));
+            }
+        };
+        for _ in 0..workers {
+            let sender = send.clone();
+            scope.spawn(move || launch(sender));
+        }
+        drop(send);
+        progress(receive, &tasks, &options, diagnostics)
     });
-    let mut outcomes = outcomes
-        .into_inner()
-        .expect("Rust test result lock poisoned")
-        .into_iter()
-        .map(|result| result.map_err(RustTestRunnerError::Launch))
-        .collect::<Result<Vec<_>, _>>()?;
+    crate::child_signal_guard::finish_cases();
+    let mut outcomes = outcomes?;
     outcomes.sort_by_key(|outcome| outcome.task.ordinal);
     // What each test's Worker ran, as region files of its own evidence; and
     // the crates `wrangler dev` built for them, whose files count though the
@@ -3117,7 +3186,7 @@ pub(crate) fn run_project_tests(
             .map(
                 |(outcome, (stdout, stderr))| crate::rust_libtest_report::CaseOutput {
                     name: &outcome.task.test,
-                    exit: outcome.output.status.code().unwrap_or(1),
+                    exit: outcome.exit,
                     stdout,
                     stderr,
                 },
@@ -3140,8 +3209,12 @@ pub(crate) fn run_project_tests(
         .into_iter()
         .map(|(_, report)| report)
         .collect::<Vec<_>>();
-    crate::rust_libtest_report::write_reports(diagnostics, &reports)
-        .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
+    // A cancelling supervisor can close the pipes as it sends the signal.
+    // Publishing the partial run must not depend on printing its report.
+    if crate::child_signal_guard::cancelled().is_none() {
+        crate::rust_libtest_report::write_reports(diagnostics, &reports)
+            .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
+    }
     // Each completed process has its own directory. Read them together,
     // consuming the results (including errors) in libtest order. Assign
     // attempt ids from the original tasks, even for an interrupted run.
@@ -3166,7 +3239,7 @@ pub(crate) fn run_project_tests(
         let worker_id = format!("artifact-{artifact_index:04}");
         let output = outcome.output;
         let duration_ms = outcome.duration_ms;
-        let exit = output.status.code().unwrap_or(1);
+        let exit = outcome.exit;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let skipped = libtest_skipped(exit, &stdout);
         if exit != 0 {
@@ -3221,7 +3294,7 @@ pub(crate) fn run_project_tests(
     }
     // A nextest run has returned above: this is `cargo test`. Past the
     // run's deadline its doctests are not started either.
-    let doctest_results = if selection.run_doctests && !crate::child_signal_guard::deadline_passed()
+    let doctest_results = if selection.run_doctests && !crate::child_signal_guard::stopping_cases()
     {
         crate::rust_owned_doctests::run_doctests(
             project,

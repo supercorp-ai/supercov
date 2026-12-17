@@ -1763,27 +1763,43 @@ fn gap_line_rows(
     data: &supercov_engine::coverage_query::CoverageFileDetailData,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    for gap in &data.gap_lines {
-        lines.push(format!(
-            "{:>5}  {:<12}  {}",
-            gap.line,
-            state_label(&gap.state),
-            gap.source.as_deref().unwrap_or("(source unavailable)")
-        ));
-        let needs = file_gap_needs(&gap.state, &gap.obligations);
-        for need in needs {
-            lines.push(format!("       Unobserved: {need}"));
+    let (limits, gaps): (Vec<_>, Vec<_>) = data
+        .gap_lines
+        .iter()
+        .partition(|gap| gap.obligations.is_empty());
+    for (limits_only, rows) in [(false, gaps), (true, limits)] {
+        if !rows.is_empty() {
+            if limits_only {
+                lines.extend([String::new(), "Measurement limits".into()]);
+            }
+            lines.push(" LINE  STATUS        SOURCE".into());
         }
-        for limitation in &gap.limitations {
-            lines.push(format!("       Cannot measure: {}", limitation.reason));
-        }
-        if gap.state == "part" {
-            let selector = format!("{}:{}", data.file, gap.line);
+        for gap in rows {
+            let label = if limits_only && gap.state == "part" {
+                "LIMITATION"
+            } else {
+                state_label(&gap.state)
+            };
             lines.push(format!(
-                "       Inspect: {} {}",
-                coverage_command(&data.run, request, "line"),
-                shell_quote(&selector)
+                "{:>5}  {:<12}  {}",
+                gap.line,
+                label,
+                gap.source.as_deref().unwrap_or("(source unavailable)")
             ));
+            for need in file_gap_needs(&gap.state, &gap.obligations) {
+                lines.push(format!("       Unobserved: {need}"));
+            }
+            for limitation in &gap.limitations {
+                lines.push(format!("       Cannot measure: {}", limitation.reason));
+            }
+            if label == "PARTIAL" {
+                let selector = format!("{}:{}", data.file, gap.line);
+                lines.push(format!(
+                    "       Inspect: {} {}",
+                    coverage_command(&data.run, request, "line"),
+                    shell_quote(&selector)
+                ));
+            }
         }
     }
     lines
@@ -2346,7 +2362,6 @@ fn render_coverage(request: &IndexedQueryRequest, output: &IndexedQueryOutput) -
                 .collect::<Vec<_>>();
                 lines.push(String::new());
                 lines.push(format!("{}  {}", file.file, named.join(", ")));
-                lines.push(" LINE  STATUS        SOURCE".into());
                 lines.extend(gap_line_rows(request, file));
             }
             lines.push(format!("{} changed files with gaps", page_label(page)));
@@ -2434,8 +2449,9 @@ fn render_coverage(request: &IndexedQueryRequest, output: &IndexedQueryOutput) -
             } else if page.total == 0 {
                 lines.truncate(lines.len() - 1);
                 lines.push("  No gap lines: every line is covered and measured.".into());
-            } else {
-                lines.push(" LINE  STATUS        SOURCE".into());
+            } else if data.gap_lines.iter().all(|gap| gap.obligations.is_empty()) {
+                lines.pop();
+                lines.push("  Only measurement limits on this page.".into());
             }
             lines.splice(
                 assertions_at..assertions_at,

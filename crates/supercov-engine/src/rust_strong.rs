@@ -338,6 +338,7 @@ enum Ended {
 /// or the group whose process ran past its limit), and the candidates it
 /// already passed, which it does not run again.
 struct Slow {
+    remaining: Duration,
     tests: Vec<usize>,
     passed: Vec<usize>,
 }
@@ -377,6 +378,12 @@ fn pass(
     diagnostics: &mut dyn Write,
 ) -> Result<i32, String> {
     let started = Instant::now();
+    let mutant_timeout = crate::process_supervision::positive_milliseconds(
+        std::env::var("SUPERCOV_MUTANT_TIMEOUT_MS").ok().as_deref(),
+        "SUPERCOV_MUTANT_TIMEOUT_MS",
+    )
+    .map_err(|error| error.to_string())?
+    .unwrap_or(Duration::from_secs(600));
     let plan: Value = serde_json::from_slice(
         // fault-site: rust-strong.pass.read
         &crate::fault_fs::read(&request.plan)
@@ -579,6 +586,7 @@ fn pass(
         .map(|artifact| (artifact.source.clone(), artifact))
         .collect::<BTreeMap<_, _>>();
     let runner = TestRunner {
+        mutant_timeout,
         results: request.results.clone(),
         launcher: &built.launcher,
         target_libdir: &built.target_libdir,
@@ -657,6 +665,7 @@ fn pass(
                     slow.lock().expect("slow").push((
                         *at,
                         Slow {
+                            remaining: mutant_timeout,
                             tests: vec![first],
                             passed: Vec::new(),
                         },
@@ -756,6 +765,7 @@ fn pass(
             }
             Ok(Ok(alone_build)) => {
                 let alone_runner = TestRunner {
+                    mutant_timeout,
                     results: request.results.clone(),
                     launcher: &alone_build.launcher,
                     target_libdir: &alone_build.target_libdir,
@@ -1985,6 +1995,7 @@ fn build_alone(
 
 /// How the pass runs a test of a build.
 struct TestRunner<'b> {
+    mutant_timeout: Duration,
     /// The pass's results, beside which a process stopped at the hit limit
     /// says so.
     results: PathBuf,
@@ -2479,7 +2490,7 @@ fn supervised(
             duration: Duration::ZERO,
         });
     }
-    process_group(command);
+    crate::child_signal_guard::process_group(command);
     let mut child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -2513,7 +2524,7 @@ fn supervised(
             stopped = stop.now();
         }
         if stopped || limit.is_some_and(|limit| started.elapsed() > limit) {
-            kill_tree(&mut child);
+            crate::child_signal_guard::kill_tree(&mut child);
             let _ = child.wait();
             break None;
         }
@@ -2625,54 +2636,6 @@ fn stopping_signal(status: std::process::ExitStatus) -> bool {
     status
         .code()
         .is_some_and(|code| matches!(code, 129 | 130 | 143))
-}
-
-/// A process the pass starts leads a process group of its own.
-#[cfg(unix)]
-fn process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-fn process_group(_command: &mut Command) {}
-
-/// Ends `child`, every process of its group, and every process descended
-/// from it in a group of its own (a test's `wrangler dev` and its
-/// `workerd`), listed before any is ended, while they are still its.
-#[cfg(unix)]
-fn kill_tree(child: &mut std::process::Child) {
-    let descendants = crate::process_supervision::descendant_process_tree(child.id());
-    kill_group(child);
-    // The child is among them, ended again with its group: harmless.
-    descendants.iter().for_each(|process| {
-        // SAFETY: kill(2) of a pid and of the group it may lead; a process
-        // gone since the listing makes it fail harmlessly.
-        unsafe {
-            libc::kill(-(process.pid as i32), libc::SIGKILL);
-            libc::kill(process.pid as i32, libc::SIGKILL);
-        }
-    });
-}
-
-#[cfg(not(unix))]
-fn kill_tree(child: &mut std::process::Child) {
-    kill_group(child);
-}
-
-/// Ends `child` and every process of its group.
-#[cfg(unix)]
-fn kill_group(child: &mut std::process::Child) {
-    // SAFETY: kill(2) with a negative pid signals a process group: the
-    // child's own, made for it at its start.
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_group(child: &mut std::process::Child) {
-    let _ = child.kill();
 }
 
 /// Runs a test's `command` for at most `limit`, or until the pass stops,
@@ -2857,6 +2820,10 @@ fn run_job(
         .copied()
         .filter(|test| !passed_before.contains(test))
         .collect::<Vec<_>>();
+    // Count only time running this mutant, including any earlier attempts.
+    // Shared builds, the baseline and waiting for isolation belong to no one
+    // mutant. In particular, do not truncate another worker's shared control.
+    let mut remaining = again.map_or(runner.mutant_timeout, |slow| slow.remaining);
     let mut ran = passed_before.len();
     let mut passed = passed_before.to_vec();
     let mut any_usable = false;
@@ -2876,7 +2843,9 @@ fn run_job(
         }
         any_usable = true;
         let limit = members.iter().map(|test| limit_of(*test)).sum::<Duration>();
-        let (outcome, failed) = runner.attempt(tests, &members, ordinal, hit_limit(), limit)?;
+        let (outcome, failed) =
+            runner.attempt(tests, &members, ordinal, hit_limit(), limit.min(remaining))?;
+        remaining = remaining.saturating_sub(outcome.duration);
         ran += members.len();
         // The test that failed, where the run named it (a package's
         // doctests run together), or the attempt's first test.
@@ -2895,9 +2864,19 @@ fn run_job(
             // the next pass, which runs it against the candidates it has not
             // passed.
             Outcome::Stopped => return Some(Ended::Stopped),
+            // Exhausting the shared allowance does not prove a test would
+            // fail, even on a retry. An error is retried in the next pass.
+            Outcome::TimedOut if remaining.is_zero() => (
+                "error",
+                Some(format!(
+                    "exhausted SUPERCOV_MUTANT_TIMEOUT_MS={} while running {culprit}",
+                    runner.mutant_timeout.as_millis()
+                )),
+            ),
             // Only a timeout on the group just controlled is conclusive.
             Outcome::TimedOut if again.is_none_or(|slow| slow.tests != members) => {
                 return Some(Ended::Slow(Slow {
+                    remaining,
                     tests: members,
                     passed: passed.clone(),
                 }));

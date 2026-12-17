@@ -1103,3 +1103,64 @@ pub fn double(n: u32) -> u32 {
         "{divided}"
     );
 }
+
+#[test]
+fn rust_constant_mutants_stop_with_an_error_and_can_be_retried() {
+    let project = Project::empty("rust-constant-limit");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"timing\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub const PERIOD: u64 = 6 * 3_600_000;
+pub fn period() -> u64 { PERIOD }
+#[test] fn checks_period() {
+    if PERIOD == 0 { std::thread::sleep(std::time::Duration::from_secs(2)); }
+    assert_eq!(period(), 21_600_000);
+}
+"#,
+    );
+    project.write(".gitignore", "target/\n.supercov/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--lib"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let command = ["runs", "latest", "mutants", "test", "--json"];
+    let invalid = project.supercov_with(&command, &[("SUPERCOV_MUTANT_TIMEOUT_MS", "0")]);
+    let said = format!("{} {}", invalid.stdout(), invalid.stderr());
+    assert!(
+        said.contains("SUPERCOV_MUTANT_TIMEOUT_MS must be a positive integer"),
+        "{said}"
+    );
+    let result = project.supercov_with(&command, &[("SUPERCOV_MUTANT_TIMEOUT_MS", "250")]);
+    let list = || {
+        project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+            .json()
+    };
+    let id = "src/lib.rs:1:27-1:28:BinaryOperator:/";
+    let failed = strong_of(&list(), id);
+    assert_eq!(
+        failed["status"],
+        "error",
+        "{failed} {} {}",
+        result.stdout(),
+        result.stderr()
+    );
+    assert!(
+        failed["reason"]
+            .as_str()
+            .unwrap()
+            .contains("SUPERCOV_MUTANT_TIMEOUT_MS=250"),
+        "{failed}"
+    );
+    assert!(failed["killedBy"].is_null(), "{failed}");
+    project.supercov(&command).succeeds();
+    let retried = strong_of(&list(), id);
+    assert_eq!(retried["status"], "killed", "{retried}");
+}
