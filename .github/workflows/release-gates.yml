@@ -63,6 +63,12 @@ jobs:
           CFLAGS_x86_64_unknown_linux_gnu: -DMI_DEFAULT_ARENA_RESERVE=131072
           CARGO_PROFILE_RELEASE_LTO: thin
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      - uses: ./.github/actions/npm-ci
+        with:
+          directory: tests/merge-releases
+          args: --ignore-scripts
+      - name: Merge published Rust shards across releases
+        run: node tests/merge-releases/check.mjs target/x86_64-unknown-linux-gnu/release/supercov
       - run: node scripts/native-package-integration.mjs --target x86_64-unknown-linux-gnu --binary target/x86_64-unknown-linux-gnu/release/supercov
       - run: node scripts/native-release-set-integration.mjs
       # The packed install, run with the release build above rather than a

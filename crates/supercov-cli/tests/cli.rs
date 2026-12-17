@@ -11065,25 +11065,23 @@ fn a_run_of_another_release_is_named_for_what_it_is() {
     metadata["recordedBy"] = serde_json::json!("4.5.0");
     project.write(&path, &serde_json::to_string_pretty(&metadata).unwrap());
 
-    let refused = project.supercov(&["merge", &older, &newer]);
-    assert_eq!(refused.code(), 2, "{}", refused.stdout());
-    contains_all(
-        &refused.stderr(),
-        &[
-            &format!(
-                "Cannot merge run {older}: it was recorded by Supercov 4.5.0, which instruments differently"
-            ),
-            "Measure it again to merge it.",
-        ],
-    );
-    let left = project.supercov(&["merge"]);
-    assert!(
-        left.stdout().contains(&format!(
-            "left out {older} (node --test test/cart.test.js): it was recorded by Supercov 4.5.0"
-        )),
-        "{}",
-        left.stdout()
-    );
+    for args in [
+        vec!["merge", &older, &newer],
+        vec!["merge"],
+        vec!["merge", "--allow-changed"],
+    ] {
+        let refused = project.supercov(&args).exits(2);
+        contains_all(
+            &refused,
+            &[
+                &format!("{older} (Supercov 4.5.0)"),
+                &format!("{newer} (Supercov {})", env!("CARGO_PKG_VERSION")),
+                "incompatible instrumenter",
+                "Record all parts with the same Supercov build.",
+            ],
+        );
+        assert_eq!(project.latest(), newer);
+    }
 
     // A run from before runs said which release made them: older than the
     // first that did, on the day it ran.
@@ -11092,12 +11090,53 @@ fn a_run_of_another_release_is_named_for_what_it_is() {
     project.write(&path, &serde_json::to_string_pretty(&metadata).unwrap());
     let refused = project.supercov(&["merge", &older, &newer]);
     assert!(
-        refused.stderr().contains(&format!(
-            "it was recorded on {day} by a Supercov older than 4.7.0"
-        )),
+        refused
+            .stderr()
+            .contains(&format!("a Supercov older than 4.7.0 on {day}")),
         "{}",
         refused.stderr()
     );
+
+    for (field, value) in [
+        ("schemaVersion", serde_json::json!(900)),
+        ("instrumenterVersion", serde_json::json!("future")),
+    ] {
+        let mut changed = metadata.clone();
+        changed["integrity"][field] = value;
+        project.write(&path, &changed.to_string());
+        let refused = project.supercov(&["merge"]).exits(2);
+        contains_all(
+            &refused,
+            &[
+                &format!("Cannot merge run {older}"),
+                "coverage schema or instrumenter contract changed",
+            ],
+        );
+    }
+
+    // Only the reader changed. Give both shards the same earlier
+    // instrumenter, then compare automatic selection with an explicit merge.
+    project.write(&path, &metadata.to_string());
+    let mut other = recorded;
+    other["integrity"]["fingerprint"]["instrumenter"] =
+        metadata["integrity"]["fingerprint"]["instrumenter"].clone();
+    other["recordedBy"] = serde_json::json!("4.6.0");
+    project.write(
+        &format!(".supercov/runs/{newer}/run.json"),
+        &other.to_string(),
+    );
+    let automatic = project.supercov(&["merge"]).succeeds();
+    contains_all(
+        &automatic,
+        &["merging 2 runs", &older, &newer, "merged run run_"],
+    );
+    let merged = project.latest();
+    let explicit = project.supercov(&["merge", &newer, &older]).succeeds();
+    assert!(explicit.contains("merged run run_"), "{explicit}");
+    let diff = project
+        .supercov(&["diff", &merged, &project.latest()])
+        .succeeds();
+    assert!(diff.contains("Nothing was gained or lost."), "{diff}");
 }
 
 #[test]
@@ -11777,8 +11816,7 @@ fn runs_of_two_languages_are_refused_for_what_they_are() {
         )),
         "{refused}"
     );
-    // A run whose archive cannot be read for its language is refused as
-    // another build's, the most it can be said to be.
+    // When the declaration cannot be read, the fingerprint still differs.
     let unread = project
         .supercov_with(
             &["merge", &javascript, &python],
@@ -11788,7 +11826,7 @@ fn runs_of_two_languages_are_refused_for_what_they_are() {
             )],
         )
         .exits(2);
-    assert!(unread.contains("recorded by another build"), "{unread}");
+    assert!(unread.contains("incompatible instrumenter"), "{unread}");
 }
 
 #[cfg(unix)]

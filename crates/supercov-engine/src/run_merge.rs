@@ -1071,28 +1071,17 @@ fn measured_language(run: &StoredRun) -> Option<String> {
         .map(|declaration| declaration.language)
 }
 
-/// Why a run of another Supercov release cannot be merged with this one's.
+/// Identify the writer of a run whose instrumentation differs from another's.
 pub fn recorded_by_another_release(run: &StoredRun) -> String {
     match run.metadata.recorded_by.as_deref() {
-        Some(version) if version != env!("CARGO_PKG_VERSION") => format!(
-            "it was recorded by Supercov {version}, which instruments differently from Supercov {}",
-            env!("CARGO_PKG_VERSION")
-        ),
-        // Runs say which release recorded them from 4.7.0 on, so one that
-        // does not is older; its date is what else it can say.
+        Some(version) => format!("Supercov {version}"),
         None => format!(
-            "it was recorded{} by a Supercov older than 4.7.0, which instruments differently from Supercov {}",
+            "a Supercov older than 4.7.0{}",
             run.metadata
                 .started_at
                 .get(..10)
                 .map(|day| format!(" on {day}"))
                 .unwrap_or_default(),
-            env!("CARGO_PKG_VERSION")
-        ),
-        // The same release number instrumenting differently: a build of
-        // Supercov's own source between releases.
-        Some(version) => format!(
-            "it was recorded by another build of Supercov {version}, which instruments differently from this one"
         ),
     }
 }
@@ -1168,8 +1157,8 @@ pub fn merge_runs(
     // A merge is of two runs at least.
     inputs.iter().skip(1).try_for_each(|input| -> Result<(), String> {
         let dimensions = incompatible_dimensions(first, input);
-        // Another release instruments differently, and nothing else is worth
-        // saying about the difference: the run has to be measured again.
+        // A release can merge evidence it did not record. The two
+        // writers still have to agree on what each observation means.
         if dimensions
             .iter()
             .any(|dimension| matches!(*dimension, "instrumenter" | "coverage schema"))
@@ -1187,14 +1176,13 @@ pub fn merge_runs(
                     input.id, first.id
                 ));
             }
-            let older = [first, *input]
-                .into_iter()
-                .find(|run| run.metadata.recorded_by.as_deref() != Some(env!("CARGO_PKG_VERSION")))
-                .unwrap_or(input);
             return Err(format!(
-                "Cannot merge run {}: {}. Measure it again to merge it.",
-                older.id,
-                recorded_by_another_release(older)
+                "Cannot merge runs {} ({}) and {} ({}): incompatible {}. Record all parts with the same Supercov build.",
+                first.id,
+                recorded_by_another_release(first),
+                input.id,
+                recorded_by_another_release(input),
+                dimensions[0],
             ));
         }
         // Tests and their configuration may differ; what that takes is
@@ -2754,9 +2742,7 @@ mod tests {
                 Box::new(|root| {
                     edit_metadata(root, "run-b", |m| m.integrity.instrumenter_version = "x".into())
                 }),
-                format!(
-                    "Cannot merge run run-a: it was recorded by a Supercov older than 4.7.0, which instruments differently from Supercov {version}. Measure it again to merge it."
-                ),
+                "Cannot merge runs run-a (a Supercov older than 4.7.0".into(),
             ),
             (
                 "another build of this release",
@@ -2769,7 +2755,7 @@ mod tests {
                     });
                 }),
                 format!(
-                    "Cannot merge run run-b: it was recorded by another build of Supercov {version}, which instruments differently from this one. Measure it again to merge it."
+                    "Cannot merge runs run-a (Supercov {version}) and run-b (Supercov {version}): incompatible instrumenter. Record all parts with the same Supercov build."
                 ),
             ),
             (
@@ -2780,7 +2766,7 @@ mod tests {
                         m.integrity.fingerprint.instrumenter = "9".repeat(64);
                     })
                 }),
-                "Cannot merge run run-a: it was recorded by a Supercov older than 4.7.0".into(),
+                "Cannot merge runs run-a (a Supercov older than 4.7.0".into(),
             ),
             (
                 "another language",
@@ -2801,7 +2787,7 @@ mod tests {
                     edit_metadata(root, "run-b", |m| m.integrity.instrumenter_version = "x".into());
                     rewrite_entry(root, "run-a", "frontend.json", Some(b"[]".to_vec()));
                 }),
-                "Cannot merge run run-a: it was recorded by a Supercov older than 4.7.0".into(),
+                "Cannot merge runs run-a (a Supercov older than 4.7.0".into(),
             ),
             (
                 "the same domains run another way",
@@ -3000,7 +2986,7 @@ mod tests {
             (
                 "coverage schema",
                 Box::new(|root| edit_metadata(root, "run-b", |m| m.integrity.schema_version = 3)),
-                "Cannot merge run run-a: it was recorded by a Supercov older than 4.7.0".into(),
+                "Cannot merge runs run-a (a Supercov older than 4.7.0".into(),
             ),
             (
                 "frontend version",

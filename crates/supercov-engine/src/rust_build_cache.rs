@@ -51,6 +51,7 @@ struct RustBuildCacheIdentity<'a> {
     /// Supercov's own build: cached output from a different instrumenter
     /// must never be reused.
     instrumenter_fingerprint: &'a str,
+    engine_build: &'static str,
     rustc: String,
     cargo: String,
     platform: &'static str,
@@ -93,6 +94,7 @@ pub fn rust_build_cache_key(
         configuration_fingerprint: &integrity.fingerprint.configuration,
         build_configuration: format!("{:x}", Sha256::digest(&build_configuration)),
         instrumenter_fingerprint: &integrity.fingerprint.instrumenter,
+        engine_build: env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
         rustc: tool_version("rustc", &["-vV"]),
         cargo: tool_version("cargo", &["-Vv"]),
         platform: std::env::consts::OS,

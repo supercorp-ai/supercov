@@ -42,7 +42,7 @@ impl FrontendIntegrityInputs {
             instrumenter_files: Vec::new(),
             execution_files: Vec::new(),
             engine_instrumenter_sha256: env!("SUPERCOV_JS_FRONTEND_SOURCE_SHA256").into(),
-            engine_execution_sha256: env!("SUPERCOV_ENGINE_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
         }
     }
 
@@ -53,8 +53,8 @@ impl FrontendIntegrityInputs {
             root: PathBuf::from("."),
             instrumenter_files: Vec::new(),
             execution_files: Vec::new(),
-            engine_instrumenter_sha256: env!("SUPERCOV_ENGINE_SOURCE_SHA256").into(),
-            engine_execution_sha256: env!("SUPERCOV_ENGINE_SOURCE_SHA256").into(),
+            engine_instrumenter_sha256: env!("SUPERCOV_RUST_FRONTEND_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
         }
     }
 
@@ -66,7 +66,7 @@ impl FrontendIntegrityInputs {
             instrumenter_files: Vec::new(),
             execution_files: Vec::new(),
             engine_instrumenter_sha256: env!("SUPERCOV_PYTHON_FRONTEND_SOURCE_SHA256").into(),
-            engine_execution_sha256: env!("SUPERCOV_ENGINE_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
         }
     }
 
@@ -78,7 +78,7 @@ impl FrontendIntegrityInputs {
             instrumenter_files: Vec::new(),
             execution_files: Vec::new(),
             engine_instrumenter_sha256: env!("SUPERCOV_GO_FRONTEND_SOURCE_SHA256").into(),
-            engine_execution_sha256: env!("SUPERCOV_ENGINE_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
         }
     }
 
@@ -90,7 +90,7 @@ impl FrontendIntegrityInputs {
             instrumenter_files: Vec::new(),
             execution_files: Vec::new(),
             engine_instrumenter_sha256: env!("SUPERCOV_JVM_FRONTEND_SOURCE_SHA256").into(),
-            engine_execution_sha256: env!("SUPERCOV_ENGINE_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
         }
     }
 
@@ -102,7 +102,7 @@ impl FrontendIntegrityInputs {
             instrumenter_files: Vec::new(),
             execution_files: Vec::new(),
             engine_instrumenter_sha256: env!("SUPERCOV_RUBY_FRONTEND_SOURCE_SHA256").into(),
-            engine_execution_sha256: env!("SUPERCOV_ENGINE_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
         }
     }
 }
@@ -1474,7 +1474,7 @@ mod tests {
             instrumenter_files: vec![root.join("instrumenter.js")],
             execution_files: vec![root.join("runtime.mjs")],
             engine_instrumenter_sha256: env!("SUPERCOV_JS_FRONTEND_SOURCE_SHA256").into(),
-            engine_execution_sha256: env!("SUPERCOV_ENGINE_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
         }
     }
 
