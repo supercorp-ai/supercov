@@ -1,0 +1,8 @@
+{
+  "name": "supercov-merge-releases",
+  "private": true,
+  "dependencies": {
+    "writer-522": "npm:@supercov/cli-linux-x64-gnu@5.2.2",
+    "writer-523": "npm:@supercov/cli-linux-x64-gnu@5.2.3"
+  }
+}
