@@ -27631,6 +27631,98 @@ fn a_copied_source_that_cannot_be_pruned_stays_in_the_copy() {
 
 #[cfg(unix)]
 #[test]
+fn node_test_statement_reach_stays_in_the_worker_that_ran_it() {
+    let project = Project::empty("node-worker-statement");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(".gitignore", ".supercov/\n");
+    project.write("src/check.js", "export function check(flag) {\n  if (flag) {\n    return /^abc/.test(flag);\n  }\n  return false;\n}\n");
+    for (name, body) in [
+        (
+            "other",
+            "test('other path', () => assert.equal(check(''), false));",
+        ),
+        (
+            "setup",
+            "const value = check('xabc'); test('uses earlier result', () => assert.equal(value, false));",
+        ),
+        (
+            "direct",
+            "test('direct', () => assert.equal(check('abc'), true));",
+        ),
+    ] {
+        project.write(&format!("test/{name}.test.js"),
+            &format!("import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {{ check }} from '../src/check.js';\n{body}\n"));
+    }
+    project
+        .supercov_with(&["--", "node", "--test"], &[("SUPERCOV_MUTANTS", "1")])
+        .succeeds();
+    let candidates = || {
+        let reply = project
+            .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
+            .json();
+        let regex = reply["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["mutator"] == "Regex")
+            .unwrap_or_else(|| panic!("{reply}"));
+        let mut names = regex["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|candidate| {
+                reply["tests"][candidate["test"].as_u64().unwrap() as usize]["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    assert_eq!(candidates(), ["direct", "uses earlier result"]);
+    let mut original = Vec::new();
+    rewrite_evidence(&project, |entries| {
+        original.clone_from(entries);
+        let journal = entries
+            .iter_mut()
+            .find(|e| e.path.starts_with("server/background/") && e.path.ends_with(".jsonl"))
+            .unwrap();
+        journal.contents.extend_from_slice(b"\n{\n");
+    });
+    assert_eq!(
+        candidates(),
+        ["direct", "other path", "uses earlier result"]
+    );
+    rewrite_evidence(&project, |entries| *entries = original);
+    let result = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(result["summary"]["error"], 0, "{result}");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            project
+                .root
+                .join(".supercov/runs")
+                .join(result["run"].as_str().unwrap())
+                .join("strong-mutation.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let record = saved["mutants"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| id.contains(":Regex:"))
+        .unwrap()
+        .1;
+    assert_eq!(record["status"], "killed", "{record}");
+    assert_eq!(record["killedBy"], "uses earlier result", "{record}");
+}
+
+#[cfg(unix)]
+#[test]
 fn node_test_background_work_belongs_to_the_worker_file() {
     let project = Project::empty("node-worker-file");
     project.write("package.json", r#"{"type":"module"}"#);

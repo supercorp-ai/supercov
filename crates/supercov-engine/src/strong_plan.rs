@@ -350,10 +350,7 @@ pub fn plan_for_archive(
     let (raw_results, listed, points, workers) =
         crate::coverage_report::archive_tests_and_mutants(request)?;
     let (listed, changed) = listed_or_list(request, root, listed, &points)?;
-    let mut plan = listed.and_then(|listed| plan(&raw_results, listed));
-    if let Some(plan) = &mut plan {
-        workers.restrict_background(plan);
-    }
+    let plan = listed.and_then(|listed| plan_with_workers(&raw_results, listed, &workers));
     Ok(ArchivePlan {
         plan,
         changed,
@@ -799,9 +796,18 @@ fn weak_name(status: Status) -> &'static str {
     }
 }
 
-/// The plan: every listed mutant, with what the run decides of it or the
-/// tests it must run against. `None` when the run listed no mutant set.
+#[cfg(test)]
 pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option<StrongPlan> {
+    plan_with_workers(raw_results, listed, &Default::default())
+}
+
+/// The plan for every listed mutant, using worker boundaries only when
+/// the archive accounts for every background writer and test process.
+fn plan_with_workers(
+    raw_results: &[RawTestResult],
+    listed: MutantsFile,
+    workers: &crate::coverage_report::NodeTestProcesses,
+) -> Option<StrongPlan> {
     let mutant_set = listed.mutant_set.clone()?;
     let without_values = listed.tests_without_values.iter().collect::<HashSet<_>>();
 
@@ -1137,11 +1143,48 @@ pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option
         }
         planned
     });
-    Some(StrongPlan {
+    let mut plan = StrongPlan {
         mutant_set,
         tests,
         mutants,
-    })
+    };
+    workers.restrict_background(&mut plan);
+    if unbounded.is_empty() && !workers.files_by_point.is_empty() {
+        // could_infect allows a function call to count a statement that
+        // ran earlier, e.g. the export of an object with methods. Within
+        // a node:test worker that statement can belong to any test, setup
+        // or background work. Another worker cannot have loaded it for us.
+        for mutant in &mut plan.mutants {
+            let (Some(statement), Some(_)) = (&mutant.statement, &mutant.function) else {
+                continue;
+            };
+            let mut files = by_point
+                .get(statement)
+                .into_iter()
+                .flatten()
+                .filter_map(|&at| seen[at].raw.test_file.as_deref())
+                .collect::<HashSet<_>>();
+            files.extend(
+                workers
+                    .files_by_point
+                    .get(statement)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            );
+            files.extend(mutant.whole_files.iter().map(String::as_str));
+            let keep = |c: &Candidate| {
+                plan.tests[c.test]
+                    .file
+                    .as_deref()
+                    .is_none_or(|file| files.contains(file))
+            };
+            if mutant.candidates.iter().any(keep) {
+                mutant.candidates.retain(keep);
+            }
+        }
+    }
+    Some(plan)
 }
 
 /// One record's own observations, by its place among the run's.
