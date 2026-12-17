@@ -27647,7 +27647,7 @@ fn node_test_statement_reach_stays_in_the_worker_that_ran_it() {
         ),
         (
             "direct",
-            "test('direct', () => assert.equal(check('abc'), true));",
+            "check(''); test('direct', () => assert.equal(check('abc'), true));",
         ),
     ] {
         project.write(&format!("test/{name}.test.js"),
@@ -27681,35 +27681,41 @@ fn node_test_statement_reach_stays_in_the_worker_that_ran_it() {
         names
     };
     assert_eq!(candidates(), ["direct", "uses earlier result"]);
-    let mut original = Vec::new();
-    rewrite_evidence(&project, |entries| {
-        original.clone_from(entries);
-        let journal = entries
-            .iter_mut()
-            .find(|e| e.path.starts_with("server/background/") && e.path.ends_with(".jsonl"))
-            .unwrap();
-        journal.contents.extend_from_slice(b"\n{\n");
-    });
-    assert_eq!(
-        candidates(),
-        ["direct", "other path", "uses earlier result"]
-    );
-    rewrite_evidence(&project, |entries| *entries = original);
+    // A second intact writer must not hide a missing, empty or torn journal.
+    for damage in ["missing", "empty", "torn"] {
+        let mut original = Vec::new();
+        rewrite_evidence(&project, |entries| {
+            original.clone_from(entries);
+            let journals = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.path.starts_with("server/background/") && e.path.ends_with(".jsonl")
+                })
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            assert_eq!(journals.len(), 2);
+            let index = journals[0];
+            match damage {
+                "missing" => {
+                    entries.remove(index);
+                }
+                "empty" => entries[index].contents.clear(),
+                _ => entries[index].contents.extend_from_slice(b"\n{\n"),
+            }
+        });
+        assert_eq!(
+            candidates(),
+            ["direct", "other path", "uses earlier result"],
+            "{damage}"
+        );
+        rewrite_evidence(&project, |entries| *entries = original);
+    }
     let result = project
         .supercov(&["runs", "latest", "mutants", "test", "--json"])
         .json();
     assert_eq!(result["summary"]["error"], 0, "{result}");
-    let saved: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(
-            project
-                .root
-                .join(".supercov/runs")
-                .join(result["run"].as_str().unwrap())
-                .join("strong-mutation.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let saved = saved_strong_verdicts(&project).unwrap();
     let record = saved["mutants"]
         .as_object()
         .unwrap()

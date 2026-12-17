@@ -1629,6 +1629,32 @@ mod tests {
     }
 
     #[test]
+    fn statement_hits_in_a_sibling_test_keep_the_worker_and_partial_records_keep_all_workers() {
+        let mut raw = [
+            record("loader", "test", Some("a.js"), &["s"]),
+            record("caller", "test", Some("a.js"), &["f"]),
+            record("other", "test", Some("b.js"), &["f"]),
+        ];
+        for attempt in &mut raw {
+            attempt.provenance.runner = "node:test".into();
+        }
+        let item = mutant(serde_json::json!({"id":"point", "statement":"s", "function":"f"}));
+        let mut workers = crate::coverage_report::NodeTestProcesses::default();
+        workers
+            .files_by_point
+            .insert("elsewhere".into(), ["a.js".into()].into());
+        let list = listed(vec![item], &[]);
+        let selected = plan_with_workers(&raw, list.clone(), &workers).unwrap();
+        assert_eq!(
+            candidates(&selected, "point"),
+            [("caller".into(), CandidateReason::Infected)]
+        );
+        raw[2].attribution = crate::coverage_report::ATTRIBUTION_PARTIAL.into();
+        let fallback = plan_with_workers(&raw, list, &workers).unwrap();
+        assert_eq!(candidates(&fallback, "point").len(), 2);
+    }
+
+    #[test]
     fn background_selection_preserves_read_plans_and_uncertain_candidates() {
         let raw = [
             record("a", "test", Some("a.js"), &[]),
