@@ -787,7 +787,11 @@ for mutants, are not read.
 - **Time limits** are cargo-mutants': a test's baseline × 5, at least 20 s.
   A test past its limit beside other tests runs again alone, after a run of
   it without the mutant sets its limit, so a busier machine makes no
-  timeout. If a switched mutant timed out on its first test in an earlier
+  timeout. For a switched mutant, an individual test whose baseline took
+  under 100 ms can move to isolation after 2 s if the mutant has at least
+  40 s left. This first attempt decides nothing on expiry. The isolated
+  attempt gets a fresh control and the full limit.
+  If a switched mutant timed out on its first test in an earlier
   run, the current first test can start in isolation. It still gets a
   baseline, a fresh run without the mutant and the full time limit. A
   later test that times out gets its own fresh control.
