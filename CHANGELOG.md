@@ -1,5 +1,36 @@
 # Changelog
 
+## 5.2.3
+
+**Added**
+
+- Rust `cargo test` reports completed and active libtest cases every minute.
+  Set `SUPERCOV_DIAGNOSTIC_INTERVAL_MS` to change the interval and
+  `SUPERCOV_TEST_TIMEOUT_MS` to fail a slow case and continue the suite.
+  On macOS and Linux an interrupted libtest run saves partial coverage.
+- Rust mutation testing allows ten minutes of test execution per mutant.
+  Set `SUPERCOV_MUTANT_TIMEOUT_MS` to change it. Exhausting the allowance
+  leaves a retryable error and keeps progress.
+
+**Changed**
+
+- File and change gap lists separate measurement limits from missing tests.
+  Stale run warnings explain when to rerun coverage.
+- When `node --test` isolates test files, mutation testing can now skip
+  files that never ran the mutated statement. If the evidence is incomplete,
+  Supercov keeps the broader set of tests.
+- Mutation testing with `node --test` uses spare CPU and memory to run more
+  files at once, especially when several tests are waiting. Setting
+  `SUPERCOV_STRONG_WORKERS` still keeps the limit fixed.
+
+**Fixed**
+
+- Supercov keeps its existing name in the Claude directory. The display
+  name announced in 5.2.2 never went live.
+- On Node 24 and 25, tests run with `node --test` now see their original
+  flags in `process.execArgv`. Supercov's own preloads could change which
+  branches ran in programs that inspect or forward those flags.
+
 ## 5.2.2
 
 **Changed**
