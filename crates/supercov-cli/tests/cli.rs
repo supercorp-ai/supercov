@@ -27629,6 +27629,64 @@ fn a_copied_source_that_cannot_be_pruned_stays_in_the_copy() {
     );
 }
 
+/// Modern Node copies NODE_OPTIONS onto test workers' command lines. Programs
+/// that inspect or forward process.execArgv must see their own flags in order.
+#[test]
+fn node_test_workers_see_the_same_arguments_under_coverage() {
+    let project = Project::empty("worker flags");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/args.js",
+        "export function args() { return process.execArgv; }\n",
+    );
+    project.write("pre.cjs", "globalThis.pre = true;\n");
+    project.write("init.mjs", "globalThis.init = true;\n");
+    project.write(
+        "args.test.js",
+        r#"
+import test from 'node:test';
+import { args } from './src/args.js';
+test('observes worker flags', () => {
+    console.log('worker-flags=' + JSON.stringify([args(), globalThis.pre, globalThis.init]));
+});
+"#,
+    );
+    for (options, extra) in [
+        ("", &[][..]),
+        (
+            "",
+            &[
+                "--require=./pre.cjs",
+                "--import=./init.mjs",
+                "--test-concurrency=2",
+            ][..],
+        ),
+        ("", &["--enable-source-maps"][..]),
+        ("--enable-source-maps", &[][..]),
+    ] {
+        let plain = std::process::Command::new("node")
+            .arg("--test")
+            .args(extra)
+            .current_dir(&project.root)
+            .env("NODE_OPTIONS", options)
+            .output()
+            .unwrap();
+        assert!(plain.status.success(), "{plain:?}");
+        let stdout = String::from_utf8(plain.stdout).unwrap();
+        let flags = stdout
+            .lines()
+            .find_map(|line| line.split_once("worker-flags="))
+            .unwrap()
+            .1;
+        let mut args = vec!["--", "node", "--test"];
+        args.extend_from_slice(extra);
+        let measured = project
+            .supercov_with(&args, &[("NODE_OPTIONS", options)])
+            .succeeds();
+        assert!(measured.contains(flags), "expected {flags}, got {measured}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn node_test_statement_reach_stays_in_the_worker_that_ran_it() {
