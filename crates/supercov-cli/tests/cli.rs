@@ -17652,7 +17652,7 @@ fn a_run_left_out_of_a_merge_or_read_stale_says_what_moved() {
     let files = project.supercov(&["runs", "latest", "files"]);
     assert!(
         files.stderr().contains(&format!(
-            "[supercov] stale run {older}: test/build configuration changed\n"
+            "[supercov] stale run {older}: test/build configuration changed. Results describe the saved run. Rerun coverage to check the current checkout.\n"
         )),
         "{}",
         files.stderr()
@@ -17674,7 +17674,7 @@ fn a_run_left_out_of_a_merge_or_read_stale_says_what_moved() {
     let files = project.supercov(&["runs", "latest", "files"]);
     assert!(
         files.stderr().contains(&format!(
-            "stale run {run}: instrumented source changed; changed since the run: src/cart.js\n"
+            "stale run {run}: instrumented source changed; changed since the run: src/cart.js. Results describe the saved run. Rerun coverage to check the current checkout.\n"
         )),
         "{}",
         files.stderr()

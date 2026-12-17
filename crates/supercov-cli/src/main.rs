@@ -126,6 +126,7 @@ Settings, in the environment of the measured command (supercov docs cli says wha
   SUPERCOV_KEEP_WORKSPACE=1            keep the instrumented copy after the run
   SUPERCOV_TEST_TIMEOUT_MS=<ms>        fail a Rust libtest case after this long
   SUPERCOV_DIAGNOSTIC_INTERVAL_MS=<ms> print progress at this interval (60000)
+  SUPERCOV_DURABLE_EVIDENCE_EACH_TEST=1  sync the JavaScript journal after each test
   SUPERCOV_MUTANT_TIMEOUT_MS=<ms>      Rust test time per mutant (600000)
   SUPERCOV_COMMAND_TIMEOUT_MS=<ms>     stop the test command after this long
   SUPERCOV_MUTANTS=1                   list mutants as the run measures, with their probes
