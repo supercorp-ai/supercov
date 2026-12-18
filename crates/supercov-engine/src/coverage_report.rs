@@ -5081,21 +5081,23 @@ fn finish_archive_analysis(
     events: &AttemptEvents,
 ) -> Result<(CoverageReport, PublishedPhases), ReportError> {
     let mut rows = PhaseRows::default();
-    let report =
-        analyze_views(&normalized, for_index.then_some(&mut rows), events).map(|mut report| {
-            report.mutation = mutation;
-            report.view.transport = Some(transport.clone());
-            report.filters.passed.transport = Some(transport.clone());
-            report.filters.failed.transport = Some(transport);
-            // Publication writes the index beside the archive copy. Keep the
-            // declarations it needs without retaining the raw observations.
-            let phases = rows.map(|rows| {
-                rows.into_iter()
-                    .map(|row| row.with_phase(row.phase.clone()))
-                    .collect()
-            });
-            (report, phases)
+    let diag_started = std::time::Instant::now();
+    let views = analyze_views(&normalized, for_index.then_some(&mut rows), events);
+    crate::diag_lap("analyze-views", diag_started);
+    let report = views.map(|mut report| {
+        report.mutation = mutation;
+        report.view.transport = Some(transport.clone());
+        report.filters.passed.transport = Some(transport.clone());
+        report.filters.failed.transport = Some(transport);
+        // Publication writes the index beside the archive copy. Keep the
+        // declarations it needs without retaining the raw observations.
+        let phases = rows.map(|rows| {
+            rows.into_iter()
+                .map(|row| row.with_phase(row.phase.clone()))
+                .collect()
         });
+        (report, phases)
+    });
     // Every test's records, gigabytes of small allocations on a large run:
     // the views hold what they need, and freeing the rest is nobody's wait.
     // It took 2 to 5 s of a 1,100-test run's re-index.
@@ -5333,6 +5335,7 @@ pub(crate) fn analyze_entries(
     // A parsed result is taken by path in archive_request_from. Only the
     // compressor needs its bytes, which can total hundreds of megabytes.
     let parsed_results = parsed.is_some();
+    let diag_started = std::time::Instant::now();
     let (_, normalized, transport, (), mutation) =
         archive_request_from(request, parsed, None, |visit| {
             entries.iter().try_for_each(|entry| {
@@ -5349,6 +5352,7 @@ pub(crate) fn analyze_entries(
         .map(|(frontend, normalized, transport, digest, mutation, _)| {
             (frontend, normalized, transport, digest, mutation)
         })?;
+    crate::diag_lap("analyze-request", diag_started);
     finish_archive_analysis(normalized, transport, mutation, for_index, events)
 }
 
