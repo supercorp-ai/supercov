@@ -1,1 +1,0 @@
-- A Playwright mutation pass that reaches its budget or receives a stop signal leaves interrupted candidates open for the next pass. Closing the browser can no longer turn unfinished tests into survivors.

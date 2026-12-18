@@ -4027,6 +4027,25 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    // The owner can call finish before the poller gets its first turn.
+    // A dead wrangler pid alone leaves that ordering up to the scheduler.
+    #[test]
+    fn a_poller_stopped_before_startup_leaves_an_empty_file_without_connecting() {
+        let directory = tempfile::tempdir().unwrap();
+        let windows = directory.path().join("worker.windows");
+        let inspector = TcpListener::bind("127.0.0.1:0").unwrap();
+        inspector.set_nonblocking(true).unwrap();
+        let port = inspector.local_addr().unwrap().port();
+
+        poll(port, "/ws", &windows, &AtomicBool::new(true));
+
+        assert!(fs::read(windows).unwrap().is_empty());
+        assert_eq!(
+            inspector.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
     #[test]
     fn a_poller_that_cannot_write_its_windows_leaves_none() {
         let root = std::env::temp_dir().join(format!(
