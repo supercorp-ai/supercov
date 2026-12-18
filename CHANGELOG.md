@@ -1,5 +1,25 @@
 # Changelog
 
+## 5.2.6
+
+**Changed**
+
+- Rust coverage runs a project's doctests while its other tests run, instead
+  of after them. On ripgrep a coverage run takes about 12–17% less time.
+  Each test is still measured in its own process.
+- When a Rust mutant makes one test run past its time limit, Supercov first
+  runs the mutant's other tests. If one of them fails, the mutant is killed
+  without waiting for the slow test alone. On public crates this cut Rust
+  mutation time by 6–30% with the same verdicts as cargo-mutants.
+
+**Fixed**
+
+- A Rust doctest that hangs past the run's time limit is now stopped with the
+  rest of the run. The run used to wait for it to end on its own.
+- A Rust `assert!` or a mutated value written over several lines no longer
+  shifts later line numbers in the measured build. Doctests below it keep
+  their names, so their mutants no longer end as errors.
+
 ## 5.2.5
 
 **Changed**
