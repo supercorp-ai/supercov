@@ -2092,7 +2092,14 @@ pub(crate) fn capped_rustflags(
         invocation,
     )
     .ok();
-    let wasm = plan.as_ref().is_some_and(|plan| {
+    flags_for_plan(project, plan.as_ref())
+}
+
+pub(crate) fn flags_for_plan(
+    project: &PreparedRustProject,
+    plan: Option<&crate::rust_cargo_configuration::RustCargoRunnerPlan>,
+) -> String {
+    let wasm = plan.is_some_and(|plan| {
         plan.targets
             .iter()
             .any(|target| target.target.starts_with("wasm"))
@@ -2101,7 +2108,7 @@ pub(crate) fn capped_rustflags(
     // (`build.rustflags`, `target.<triple>.rustflags`), so where the user set
     // none, the configuration's come first.
     let mut rustflags = std::env::var("RUSTFLAGS").unwrap_or_else(|_| {
-        plan.and_then(|plan| plan.rustflags)
+        plan.and_then(|plan| plan.rustflags.as_deref())
             .unwrap_or_default()
             .join(" ")
     });

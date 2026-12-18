@@ -19834,21 +19834,28 @@ fn a_crate_builds_with_the_rustflags_its_cargo_configuration_sets() {
     // An empty `RUSTFLAGS` is the user's choice, and Cargo honours it.
     assert!(output.contains("1 failed"), "{output}");
     // Run as `supercov_with` runs it, but with no `RUSTFLAGS` of the test's.
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_supercov"))
-        .args(["--", "cargo", "test", "--lib"])
-        .current_dir(&project.root)
-        .env_remove("RUSTFLAGS")
-        .env_remove("SUPERCOV_SOURCE_ROOTS")
-        .env_remove("SUPERCOV_TEST_KIND")
-        .output()
-        .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.status.success(), "{text}");
-    assert!(text.contains("1 passed"), "{text}");
+    let configured = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_supercov"))
+            .args(args)
+            .current_dir(&project.root)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("SUPERCOV_SOURCE_ROOTS")
+            .env_remove("SUPERCOV_TEST_KIND")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    };
+    configured(&["--", "cargo", "test", "--lib"]);
+    if nextest_installed() {
+        configured(&["--", "cargo", "nextest", "run", "--lib"]);
+    }
 }
 
 /// A Ruby new enough for Supercov's Ruby frontend (3.3 or newer).
