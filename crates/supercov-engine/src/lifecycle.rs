@@ -919,25 +919,30 @@ fn take_regular_file(
     source: &Path,
     destination: &Path,
 ) -> Result<(u64, Taken), LifecycleError> {
-    // fault-site: lifecycle.copy-regular-file
-    let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
-    if !metadata.file_type().is_file() {
-        return Err(LifecycleError::UnsafePath(source.into()));
-    }
-    // A test makes the move fail, so the copy is checked for a run too.
-    if source.starts_with(root.join(".supercov/work"))
-        && crate::fault::or(
+    if source.starts_with(root.join(".supercov/work")) {
+        // fault-site: lifecycle.take-regular-file
+        let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
+        if !metadata.file_type().is_file() {
+            return Err(LifecycleError::UnsafePath(source.into()));
+        }
+        // A test makes the move fail, so the copy is checked for a run too.
+        if crate::fault::or(
             "unmoved",
             || false,
             || fs::rename(source, destination).is_ok(),
-        )
-    {
-        return Ok((metadata.len(), Taken::Moved));
+        ) {
+            return Ok((metadata.len(), Taken::Moved));
+        }
     }
     copy_regular_file(source, destination).map(|copied| (copied, Taken::Copied))
 }
 
 fn copy_regular_file(source: &Path, destination: &Path) -> Result<u64, LifecycleError> {
+    // fault-site: lifecycle.copy-regular-file
+    let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
+    if !metadata.file_type().is_file() {
+        return Err(LifecycleError::UnsafePath(source.into()));
+    }
     // A clone where the filesystem can make one (APFS, Btrfs, XFS): the
     // archive's blocks are shared, not copied -- 150 MB on a large run --
     // and the clone is the source as it was at that instant.
@@ -2654,8 +2659,9 @@ mod tests {
             assert_eq!(fs::read_to_string(root.join(copy)).unwrap(), "evidence");
         }
         // A clone that cannot be opened, synced or measured afterwards: the
-        // second to fourth of its file operations, after the clone itself.
-        for nth in 2..=4 {
+        // third to fifth of its file operations, after the source's metadata
+        // and the clone itself.
+        for nth in 3..=5 {
             let failed = crate::fault::during(&format!("clone,fs@{nth}"), || {
                 copy_regular_file(&root.join("archive"), &root.join(format!("clone-{nth}")))
             });

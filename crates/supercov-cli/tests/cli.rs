@@ -21912,7 +21912,7 @@ fn an_import_whose_step_fails_says_so() {
         "fs.open@8",
         "fs.open@10",
         "fs.rename@1",
-        "fs.rename@2",
+        "fs.rename@3",
         "fs.rename@3",
         "fs.rename@4",
         // The store of runs listed, and the lock released after importing.
@@ -23281,7 +23281,7 @@ fn a_merge_whose_step_fails_says_so() {
         "fs.rename@2",
         "fs.rename@3",
         "fs.rename@4",
-        "fs.rename@5",
+        "fs.rename@6",
         "fs.rename@6",
         "fs.rename@7",
         "fs.rename@8",
