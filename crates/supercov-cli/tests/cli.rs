@@ -20795,9 +20795,9 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             // The doctest runner: Supercov's own path resolved, the packages
             // it recorded listed and read, a doctest's evidence listed.
             "fs.canonicalize#15",
-            "fs.read_dir#9",
-            "fs.read#9 => rust-owned-doctests.run-doctests.read-file",
-            "fs.read_dir#8@2",
+            "fs.read_dir#rust-owned-doctests.list-packages",
+            "fs.read#rust-owned-doctests.run-doctests.read-file => rust-owned-doctests.run-doctests.read-file",
+            "fs.read_dir#rust-runtime.read-rust-region-directory@2",
             // The processes the run starts: Cargo's metadata, the test
             // build, rustc's libdir and sysroot, a test binary's listing,
             // the test processes and the doctests'.
