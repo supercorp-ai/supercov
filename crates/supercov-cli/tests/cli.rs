@@ -20155,7 +20155,7 @@ fn a_rust_run_that_cannot_publish_says_so_and_clears_its_work() {
     project.git(&["init", "-q"]);
     let failed = project.supercov_with(
         &["--", "cargo", "test"],
-        &[("SUPERCOV_TEST_FAULT", "published-copy-differs")],
+        &[("SUPERCOV_TEST_FAULT", "unlinked,published-copy-differs")],
     );
     assert_ne!(failed.code(), 0, "{}", failed.stderr());
     assert!(
@@ -21396,7 +21396,7 @@ fn a_maven_run_whose_own_step_fails_says_so() {
             "fs.read_dir@28",
             "fs.create_dir_all@20",
             "fs.create_dir_all@22",
-            "fs.open@18",
+            "fs.open@16",
             // The report the run built, refused as one Supercov got wrong.
             "report-request",
             "spawn",

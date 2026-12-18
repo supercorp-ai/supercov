@@ -896,12 +896,40 @@ impl Drop for ProjectLock {
     }
 }
 
-fn copy_regular_file(source: &Path, destination: &Path) -> Result<u64, LifecycleError> {
+/// How `take_regular_file` placed the archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// A second name of the same file: nothing was copied or written, and
+    /// its bytes are durable as the source's are.
+    Linked,
+    /// A clone or a copy, made and synced here.
+    Copied,
+}
+
+/// The evidence archive placed at `destination` for publication, and its
+/// length. A hard link where one can be made: every archive is written once,
+/// synced and renamed into place, never written again, so the link holds the
+/// archive as it was taken. Copying a large run's 130 MB archive and syncing
+/// the copy was half a second of every such run where the file system clones
+/// nothing (ext4, as on GitHub's runners).
+fn take_regular_file(source: &Path, destination: &Path) -> Result<(u64, Taken), LifecycleError> {
     // fault-site: lifecycle.copy-regular-file
     let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
     if !metadata.file_type().is_file() {
         return Err(LifecycleError::UnsafePath(source.into()));
     }
+    // A test makes the link fail, so the clone and the copy are checked too.
+    if crate::fault::or(
+        "unlinked",
+        || false,
+        || fs::hard_link(source, destination).is_ok(),
+    ) {
+        return Ok((metadata.len(), Taken::Linked));
+    }
+    copy_regular_file(source, destination).map(|copied| (copied, Taken::Copied))
+}
+
+fn copy_regular_file(source: &Path, destination: &Path) -> Result<u64, LifecycleError> {
     // A clone where the filesystem can make one (APFS, Btrfs, XFS): the
     // archive's blocks are shared, not copied -- 150 MB on a large run --
     // and the clone is the source as it was at that instant.
@@ -1135,10 +1163,9 @@ pub(crate) fn publish_run_with_fault(
     if fs::symlink_metadata(&staging).is_ok() {
         clear_staging(root, &staging)?;
     }
-    let evidence_sha256 = file_sha256(evidence_source)?;
     // fault-site: lifecycle.publish-run-with-fault.create-dir-all
     fs::create_dir_all(&staging).map_err(|source| io_error(&staging, source))?;
-    let copied = copy_regular_file(evidence_source, &staging.join("evidence.raw.gz"))?;
+    let (copied, taken) = take_regular_file(evidence_source, &staging.join("evidence.raw.gz"))?;
     if copied != metadata.raw_evidence.compressed_bytes {
         clear_staging(root, &staging)?;
         return Err(LifecycleError::EvidenceLength {
@@ -1146,13 +1173,15 @@ pub(crate) fn publish_run_with_fault(
             actual: copied,
         });
     }
-    // What is published is the copy: it must be the evidence as hashed
-    // before it was taken.
-    if crate::fault::or(
-        "published-copy-differs",
-        || Ok([0; 32]),
-        || file_sha256(&staging.join("evidence.raw.gz")),
-    )? != evidence_sha256
+    // A link is the file it names, hashed once. A copy must be the evidence
+    // as hashed before it was taken: what is published is the copy.
+    let evidence_sha256 = file_sha256(&staging.join("evidence.raw.gz"))?;
+    if taken == Taken::Copied
+        && crate::fault::or(
+            "published-copy-differs",
+            || Ok([0; 32]),
+            || file_sha256(evidence_source),
+        )? != evidence_sha256
     {
         clear_staging(root, &staging)?;
         return Err(LifecycleError::EvidenceChanged);
@@ -2267,7 +2296,7 @@ mod tests {
         let id = "2026-01-01T00-00-00-000Z";
         let (evidence, bytes) = evidence(&root);
         assert!(matches!(
-            during("published-copy-differs", || publish_run(
+            during("unlinked,published-copy-differs", || publish_run(
                 &root,
                 &metadata(id, bytes),
                 &evidence
@@ -2578,10 +2607,27 @@ mod tests {
         assert!(!process_exists(u32::MAX));
         let directory = root.join("src");
         assert!(matches!(
-            copy_regular_file(&directory, &root.join("copy")),
+            take_regular_file(&directory, &root.join("copy")),
             Err(LifecycleError::UnsafePath(_))
         ));
         fs::write(root.join("archive"), "evidence").unwrap();
+        // A link where one can be made, a clone or a copy where not.
+        assert_eq!(
+            take_regular_file(&root.join("archive"), &root.join("linked")).unwrap(),
+            (8, Taken::Linked)
+        );
+        assert_eq!(
+            crate::fault::during("unlinked", || take_regular_file(
+                &root.join("archive"),
+                &root.join("unlinked")
+            ))
+            .unwrap(),
+            (8, Taken::Copied)
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("unlinked")).unwrap(),
+            "evidence"
+        );
         for (fault, copy) in [("clone", "cloned"), ("", "copied")] {
             let copied = crate::fault::during(fault, || {
                 copy_regular_file(&root.join("archive"), &root.join(copy))
@@ -2590,9 +2636,8 @@ mod tests {
             assert_eq!(fs::read_to_string(root.join(copy)).unwrap(), "evidence");
         }
         // A clone that cannot be opened, synced or measured afterwards: the
-        // third to fifth of its file operations, after the source's metadata
-        // and the clone itself.
-        for nth in 3..=5 {
+        // second to fourth of its file operations, after the clone itself.
+        for nth in 2..=4 {
             let failed = crate::fault::during(&format!("clone,fs@{nth}"), || {
                 copy_regular_file(&root.join("archive"), &root.join(format!("clone-{nth}")))
             });
@@ -3568,23 +3613,29 @@ mod tests {
     }
 
     /// A publication refuses each of its own steps that fails, in the
-    /// order it takes them: hashing the evidence, its staging directory,
-    /// the copy and its hash, `run.json` written, the staging directory
-    /// synced, `runs` made, the move into it, and `runs` synced.
+    /// order it takes them: its staging directory, the evidence linked (or
+    /// copied and synced) and hashed (a copy's source hashed too), `run.json`
+    /// written, the staging directory synced, `runs` made, the move into it,
+    /// and `runs` synced.
     #[cfg(unix)]
     #[test]
     fn a_publication_refuses_each_step_that_fails() {
         let id = "2026-01-01T00-00-00-100Z";
         for fault in [
-            "fs.open",
             "fs.create_dir_all",
+            "fs.open",
             "fs.open@2",
-            "fs.open@3",
-            "fs.open@4",
-            "fs.open@8",
+            "fs.open@6",
             "fs.create_dir_all@3",
             "fs.rename@2",
-            "fs.open@9",
+            "fs.open@7",
+            "unlinked,fs.open",
+            "unlinked,fs.open@2",
+            "unlinked,fs.open@3",
+            "unlinked,fs.open@4",
+            "unlinked,fs.open@8",
+            "unlinked,fs.rename@2",
+            "unlinked,fs.open@9",
         ] {
             let root = project();
             let (evidence, metadata) = analysable_evidence(&root, id);
@@ -3597,7 +3648,8 @@ mod tests {
                     .join(id)
                     .join("run.json")
                     .exists()
-                    || fault == "fs.open@9"
+                    || fault.ends_with("fs.open@9")
+                    || fault == "fs.open@7"
             );
             let _ = sweep_trash(&root);
             fs::remove_dir_all(root).unwrap();
@@ -4095,7 +4147,10 @@ mod tests {
         for (case, faults) in [
             ("staged", "publication-clean-up"),
             ("short", "publication-clean-up"),
-            ("changed", "published-copy-differs,publication-clean-up"),
+            (
+                "changed",
+                "unlinked,published-copy-differs,publication-clean-up",
+            ),
         ] {
             let root = project();
             let (evidence, mut metadata) = analysable_evidence(&root, id);
