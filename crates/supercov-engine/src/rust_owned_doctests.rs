@@ -252,7 +252,7 @@ pub(crate) fn run_doctests(
     selection: &RustCargoExecutionSelection,
     root: &Path,
     run_id: &str,
-    diagnostics: &mut dyn Write,
+    diagnostics: &mut Vec<u8>,
     overall_exit: &mut i32,
 ) -> Result<Vec<(RawTestResult, Vec<crate::coverage_report::EventRef>)>, RustTestRunnerError> {
     // fault-site: rust-owned-doctests.packages
@@ -348,7 +348,10 @@ pub(crate) fn run_doctests(
         crate::rust_test_runner::cargo_quiet(invocation)
             || crate::rust_test_runner::libtest_quiet(invocation),
     );
-    crate::rust_libtest_report::write_reports(diagnostics, &reported).map_err(io_error)?;
+    // Into memory: the libtest reports go out first, as `cargo test`
+    // prints them, and this is written after them.
+    crate::rust_libtest_report::write_reports(diagnostics, &reported)
+        .expect("writing to memory does not fail");
     let reported = reported
         .iter()
         .map(|announced| announced.report.as_str())
