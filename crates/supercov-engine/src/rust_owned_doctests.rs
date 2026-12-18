@@ -261,7 +261,9 @@ pub(crate) fn run_doctests(
         .and_then(fs::canonicalize)
         .map_err(io_error)?;
     let real_rustdoc = real_rustdoc(std::env::var_os("RUSTDOC"), project, invocation)?;
-    let output = crate::child_signal_guard::output(
+    // In a group of its own, as a libtest case is: a deadline or a stop
+    // reaches the doctests rustdoc runs, not Cargo alone.
+    let output = crate::child_signal_guard::test_output(
         Command::new(&invocation.program)
             .args(&selection.doctest_arguments)
             .current_dir(&project.workspace_root)
@@ -276,7 +278,10 @@ pub(crate) fn run_doctests(
             )
             .env(crate::rust_runtime::PROBE_TOKEN_ENV, &project.probes.token)
             .env(crate::rust_runtime::RUN_ID_ENV, run_id),
+        None,
+        None,
     )
+    .map(|(output, _)| output)
     .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
     let exit = output.status.code().unwrap_or(1);
 

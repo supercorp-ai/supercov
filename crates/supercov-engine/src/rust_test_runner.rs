@@ -3101,7 +3101,31 @@ pub(crate) fn run_project_tests(
     if options.publish_on_cancel {
         crate::child_signal_guard::allow_cancellation();
     }
-    let outcomes = std::thread::scope(|scope| {
+    // A nextest run has returned above: this is `cargo test`. Its doctests
+    // run beside the libtest cases rather than after them: each case, either
+    // kind, is a process of its own writing its own evidence directory, so
+    // attribution does not depend on what else runs. Past the run's deadline
+    // they are not started.
+    let start_doctests = selection.run_doctests && !crate::child_signal_guard::stopping_cases();
+    let (outcomes, doctests) = std::thread::scope(|scope| {
+        let doctests = start_doctests.then(|| {
+            scope.spawn(|| {
+                // What the doctests say is written after the libtest reports,
+                // where `cargo test` prints it.
+                let mut written = Vec::new();
+                let mut exit = 0;
+                let results = crate::rust_owned_doctests::run_doctests(
+                    project,
+                    &invocation,
+                    &selection,
+                    &evidence_root.join("doctests"),
+                    run_id,
+                    &mut written,
+                    &mut exit,
+                );
+                (results, written, exit)
+            })
+        });
         let (send, receive) = std::sync::mpsc::channel();
         let launch = |send: std::sync::mpsc::Sender<Activity>| {
             loop {
@@ -3172,7 +3196,9 @@ pub(crate) fn run_project_tests(
             scope.spawn(move || launch(sender));
         }
         drop(send);
-        progress(receive, &tasks, &options, diagnostics)
+        let outcomes = progress(receive, &tasks, &options, diagnostics);
+        let doctests = doctests.map(|phase| phase.join().expect("the doctest phase panicked"));
+        (outcomes, doctests)
     });
     crate::child_signal_guard::finish_cases();
     let mut outcomes = outcomes?;
@@ -3353,21 +3379,26 @@ pub(crate) fn run_project_tests(
         events.keep(&raw, references);
         results.push(raw);
     }
-    // A nextest run has returned above: this is `cargo test`. Past the
-    // run's deadline its doctests are not started either.
-    let doctest_results = if selection.run_doctests && !crate::child_signal_guard::stopping_cases()
-    {
-        crate::rust_owned_doctests::run_doctests(
-            project,
-            &invocation,
-            &selection,
-            &evidence_root.join("doctests"),
-            run_id,
-            diagnostics,
-            &mut overall_exit,
-        )?
-    } else {
-        Vec::new()
+    let doctest_results = match doctests {
+        Some((results, written, exit)) => {
+            diagnostics
+                .write_all(&written)
+                .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
+            match results {
+                Ok(results) => {
+                    if exit != 0 {
+                        overall_exit = exit;
+                    }
+                    results
+                }
+                // Stopped by the run's deadline or a cancellation, the
+                // doctests that had not all finished are not the run's: the
+                // libtest cases that reported are.
+                Err(_) if crate::child_signal_guard::stopping_cases() => Vec::new(),
+                Err(error) => return Err(error),
+            }
+        }
+        None => Vec::new(),
     };
     let project = without_uncompiled_sources(project, diagnostics)?;
     // Only observed runners may be declared. A run with no tests at all keeps
