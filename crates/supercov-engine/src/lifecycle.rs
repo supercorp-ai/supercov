@@ -2628,6 +2628,17 @@ mod tests {
         // The store's scratch is moved where it can be, anything else copied.
         let work = root.join(".supercov/work/run");
         fs::create_dir_all(&work).unwrap();
+        // Only a file there: a directory is refused, a missing file is an
+        // error, and neither is copied instead.
+        assert!(matches!(
+            take_regular_file(&root, &work, &root.join("refused")),
+            Err(LifecycleError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            take_regular_file(&root, &work.join("missing"), &root.join("refused")),
+            Err(LifecycleError::Io { .. })
+        ));
+        assert!(!root.join("refused").exists());
         fs::write(work.join("archive"), "evidence").unwrap();
         assert_eq!(
             crate::fault::during("unmoved", || take_regular_file(
