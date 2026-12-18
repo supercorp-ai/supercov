@@ -24112,7 +24112,9 @@ pub fn example(v: bool) -> bool {
 
 /// A Rust run keeps `SUPERCOV_COMMAND_TIMEOUT_MS` as every supervised command
 /// does: past it, the test still running is stopped, no other starts, and
-/// the run ends 124, saying why. One well inside it runs as it would.
+/// the run ends 124, saying why. One well inside it runs as it would. The
+/// doctests run beside the libtest cases; one still running is stopped with
+/// them, and the cases that reported are still the run.
 #[cfg(unix)]
 #[test]
 fn a_rust_run_past_its_timeout_is_stopped_and_ends_124() {
@@ -24123,7 +24125,7 @@ fn a_rust_run_past_its_timeout_is_stopped_and_ends_124() {
     );
     project.write(
         "src/lib.rs",
-        "pub fn one() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn hangs() {\n        std::thread::sleep(std::time::Duration::from_secs(120));\n    }\n    #[test]\n    fn is_one() {\n        assert_eq!(super::one(), 1);\n    }\n}\n",
+        "/// ```\n/// std::thread::sleep(std::time::Duration::from_secs(120));\n/// ```\npub fn one() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn hangs() {\n        std::thread::sleep(std::time::Duration::from_secs(120));\n    }\n    #[test]\n    fn is_one() {\n        assert_eq!(super::one(), 1);\n    }\n}\n",
     );
     project.write(".gitignore", "target/\n");
     project.git(&["init", "-q"]);
