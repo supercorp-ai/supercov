@@ -2840,6 +2840,11 @@ fn run_job(
     let mut ran = passed_before.len();
     let mut passed = passed_before.to_vec();
     let mut any_usable = false;
+    // A group that ran past its limit beside other work, to be judged alone.
+    // Its mutant first goes on through its other candidates: one that fails
+    // kills it, detected either way, without the wait alone at the full
+    // limit (most endless loops on fastrand had a faster test that failed).
+    let mut deferred: Option<Vec<usize>> = None;
     // The first attempt that decides the mutant; past them all, it survived.
     let decided = attempts(candidates, tests).into_iter().find_map(|group| {
         let members = group
@@ -2866,6 +2871,20 @@ fn run_job(
         // The test that failed, where the run named it (a package's
         // doctests run together), or the attempt's first test.
         let culprit = failed.unwrap_or_else(|| tests[members[0]].id.clone());
+        // Past a deferred group, only a kill decides here; anything else but
+        // the stop leaves the deferred group to be judged alone.
+        if let Some(slow) = &deferred
+            && !matches!(
+                outcome.outcome,
+                Outcome::Passed | Outcome::Failed | Outcome::Stopped
+            )
+        {
+            return Some(Ended::Slow(Slow {
+                remaining,
+                tests: slow.clone(),
+                passed: passed.clone(),
+            }));
+        }
         let (status, reason) = match outcome.outcome {
             Outcome::Passed => {
                 let ids = members
@@ -2891,11 +2910,8 @@ fn run_job(
             ),
             // Only a timeout on the group just controlled is conclusive.
             Outcome::TimedOut if again.is_none_or(|slow| slow.tests != members) => {
-                return Some(Ended::Slow(Slow {
-                    remaining,
-                    tests: members,
-                    passed: passed.clone(),
-                }));
+                deferred = Some(members);
+                return None;
             }
             Outcome::Unstarted => ("error", Some(format!("could not start {culprit}"))),
             Outcome::Failed => ("killed", None),
@@ -2907,6 +2923,15 @@ fn run_job(
         results.verdict(&job.id, status, killed_by, ran, started, reason);
         Some(Ended::Decided(status))
     });
+    if decided.is_none()
+        && let Some(tests) = deferred
+    {
+        return Ended::Slow(Slow {
+            remaining,
+            tests,
+            passed,
+        });
+    }
     // No candidate left to run: none passed without the mutant.
     if decided.is_none() && !any_usable {
         // Tests the measured run saw fail cannot tell a mutant apart: it
@@ -4523,6 +4548,58 @@ mod tests {
         assert_eq!(status(kept[4].0), "killed", "{found:?}");
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(said);
+    }
+
+    /// A test that runs past its limit beside other work leaves its mutant
+    /// to be judged alone, but a later candidate that fails kills it first:
+    /// detected either way, without the wait alone at the full limit (it
+    /// was a `timeout` by `spins` before).
+    #[test]
+    fn a_later_kill_decides_before_a_slow_test_is_judged_alone() {
+        let (root, mut request) = crate_with(
+            "kill-first",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub fn step(i: u32) -> u32 {\n    i + 1\n}\npub fn spin(n: u32) -> u32 {\n    let mut i = 0;\n    while i != n {\n        i = step(i);\n    }\n    i\n}\n",
+                ),
+                (
+                    "tests/t.rs",
+                    "#[test] fn spins() { assert_eq!(fixture::spin(3), 3); }\n#[test] fn steps() { assert_eq!(fixture::step(1), 2); }\n",
+                ),
+            ],
+            &["src/lib.rs"],
+        );
+        // `i * 1` never ends `spins`, which runs first; `steps` fails.
+        let mutant = "src/lib.rs:2:7-2:8:BinaryOperator:*";
+        let mut plan: Value =
+            serde_json::from_slice(&std::fs::read(&request.plan).unwrap()).unwrap();
+        plan["mutants"] = Value::Array(
+            plan["mutants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|candidate| candidate["id"] == mutant)
+                .map(|candidate| {
+                    let mut candidate = candidate.clone();
+                    candidate["candidates"] = json!([{"test": 0}, {"test": 1}]);
+                    candidate
+                })
+                .collect(),
+        );
+        assert_eq!(plan["mutants"].as_array().unwrap().len(), 1, "{plan}");
+        assert_eq!(plan["tests"][0]["name"], "tests/t.rs::spins", "{plan}");
+        std::fs::write(&request.plan, serde_json::to_vec(&plan).unwrap()).unwrap();
+        request.workers = 2;
+        assert_eq!(run_strong_rust(&request, &mut Vec::new()), Ok(0));
+        let found = verdicts(&request);
+        assert_eq!(found[mutant]["status"], "killed", "{found:?}");
+        assert_eq!(found[mutant]["killedBy"], "tests/t.rs::steps", "{found:?}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Under nextest: a test nextest stops at its own timeout is a timeout, a
