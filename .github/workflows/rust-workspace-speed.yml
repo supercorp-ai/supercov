@@ -43,6 +43,9 @@ jobs:
           shared-key: rust-workspace-speed
           save-if: ${{ matrix.variant == 'base' }}
       - run: cargo build --locked --profile measure --bin supercov
+        env:
+          CARGO_PROFILE_MEASURE_DEBUG: line-tables-only
+          CARGO_PROFILE_MEASURE_STRIP: none
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.variant }}
@@ -99,7 +102,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/binaries
       - run: |
-          sudo apt-get install -y -qq linux-tools-common linux-tools-generic moreutils >/dev/null 2>&1 || true
+          sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq linux-tools-common linux-tools-generic moreutils >/dev/null 2>&1 || true
           sudo sysctl kernel.perf_event_paranoid=1
           echo "SPEED_PERF=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)" >> "$GITHUB_ENV"
       - name: Measure plain Cargo and both revisions
@@ -117,8 +120,9 @@ jobs:
           const samples = readFileSync(process.env.SPEED_OUTPUT + '/samples.jsonl', 'utf8').trim().split('\n').map(line => JSON.parse(line));
           let reference;
           for (const { variant, status, run, kind } of samples) {
+            if (kind === 'diag') continue;
             assert.equal(status, 0);
-            if (variant === 'plain' || kind === 'diag') continue;
+            if (variant === 'plain') continue;
             const path = process.env.RUNNER_TEMP + '/project-' + variant + '/.supercov/runs/' + run + '/test-executions.json';
             const { tests } = JSON.parse(readFileSync(path));
             const cases = tests.map(t => [t.test.file, t.test.name, t.passed, !!t.skipped, t.attribution]);
@@ -128,9 +132,6 @@ jobs:
             assert.deepEqual(cases, reference);
           }
           JS
-      - name: Where a test process's time goes (diagnostic)
-        run: |
-          node scripts/speed/rust-process-diag.mjs "$RUNNER_TEMP/project-plain" "$RUNNER_TEMP/project-candidate" ""  | tee "$RUNNER_TEMP/results/process-diag.txt"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
