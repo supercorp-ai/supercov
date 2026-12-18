@@ -43,6 +43,30 @@ const head = (directory) => {
   }
 };
 
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// A fetch that stalls gives up after a minute (one hung for 300 s on
+// 2026-12-18) and is tried again; after three tries the commit comes as a
+// tarball from codeload, GitHub's archive service, which is not its git one.
+// Such a project has no commit to check, so the next run fetches it again.
+const fetchProject = (directory, url, commit) => {
+  for (const wait of [0, 15_000, 45_000]) {
+    sleep(wait);
+    try {
+      git(directory, ['-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=60', 'fetch', '-q', '--depth', '1', url, commit]);
+      git(directory, ['checkout', '-q', '--force', 'FETCH_HEAD']);
+      return;
+    } catch (error) {
+      console.log(`[kotlin-corpus] ${url} at ${commit}: ${error.message.trim().split('\n').at(-1)}`);
+    }
+  }
+  rmSync(directory, { recursive: true, force: true });
+  mkdirSync(directory, { recursive: true });
+  const archive = `${url.replace('https://github.com/', 'https://codeload.github.com/')}/tar.gz/${commit}`;
+  console.log(`[kotlin-corpus] ${archive}`);
+  run(directory, 'bash', ['-o', 'pipefail', '-c', 'curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 "$1" | tar -xz --strip-components=1', 'bash', archive]);
+};
+
 mkdirSync(corpus, { recursive: true });
 for (const [name, url, commit] of PROJECTS) {
   const directory = resolve(corpus, name);
@@ -53,8 +77,7 @@ for (const [name, url, commit] of PROJECTS) {
     mkdirSync(directory, { recursive: true });
     git(directory, ['init', '-q']);
   }
-  git(directory, ['fetch', '-q', '--depth', '1', url, commit]);
-  git(directory, ['checkout', '-q', '--force', 'FETCH_HEAD']);
+  fetchProject(directory, url, commit);
 }
 
 run(repository, 'cargo', ['test', '-q', '--release', '-p', 'supercov-engine', '--test', 'kotlin_corpus', '--', '--ignored'], {
