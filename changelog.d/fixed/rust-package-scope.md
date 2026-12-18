@@ -1,0 +1,1 @@
+- Switching Rust packages or features in one workspace could count files compiled by an earlier build as uncovered. Supercov now uses the current build’s compiler records to decide which files count.

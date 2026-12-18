@@ -1758,6 +1758,7 @@ fn main() {
     fn layout(hits: &[&str], decisions: &[&str]) -> RustProbeLayout {
         RustProbeLayout {
             token: TOKEN.into(),
+            depinfo_marker: None,
             native_collector: false,
             hits: hits.iter().map(|id| (*id).to_owned()).collect(),
             assertions: Vec::new(),

@@ -61,6 +61,9 @@ pub struct RustProbeLayout {
     /// with another token is another instrumentation's.
     #[serde(default)]
     pub token: String,
+    /// The rustc dependency record identifying this copy of the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depinfo_marker: Option<String>,
     /// Host crates link one recorder library. Its code is a build input,
     /// while only the project's sources can be coverage subjects.
     pub native_collector: bool,

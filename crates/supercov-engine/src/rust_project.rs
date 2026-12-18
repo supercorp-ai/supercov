@@ -208,8 +208,16 @@ pub fn compiled_source_files(
     workspace: &Path,
     target_directory: &Path,
 ) -> Option<BTreeSet<String>> {
+    compiled_sources_for_build(workspace, target_directory, None)
+}
+
+pub(crate) fn compiled_sources_for_build(
+    workspace: &Path,
+    target_directory: &Path,
+    marker: Option<&str>,
+) -> Option<BTreeSet<String>> {
     let mut compiled = BTreeSet::new();
-    let depinfo_files = collect_depinfo_files(target_directory, workspace, &mut compiled);
+    let depinfo_files = collect_depinfo_files(target_directory, workspace, marker, &mut compiled);
     (depinfo_files > 0).then_some(compiled)
 }
 
@@ -218,6 +226,7 @@ pub fn compiled_source_files(
 fn collect_depinfo_files(
     directory: &Path,
     workspace: &Path,
+    marker: Option<&str>,
     compiled: &mut BTreeSet<String>,
 ) -> usize {
     // fault-site: rust-project.collect-depinfo-files.read-dir
@@ -230,13 +239,17 @@ fn collect_depinfo_files(
             let path = entry.path();
             match entry.file_type() {
                 Ok(file_type) if file_type.is_dir() => {
-                    collect_depinfo_files(&path, workspace, compiled)
+                    collect_depinfo_files(&path, workspace, marker, compiled)
                 }
                 Ok(file_type)
                     if file_type.is_file()
                         && path.extension().is_some_and(|extension| extension == "d") =>
                 {
                     fs::read_to_string(&path).map_or(0, |text| {
+                        if marker.is_some_and(|expected| !text.lines().any(|line| line == expected))
+                        {
+                            return 0;
+                        }
                         collect_depinfo_sources(&text, workspace, compiled);
                         1
                     })
@@ -879,8 +892,9 @@ pub(crate) fn prepare_with_compiler(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     cfg: Option<&crate::rust_instrumenter::TargetCfg>,
     compiler: Option<std::process::Command>,
-    cache_root: Option<&Path>,
+    cache: Option<(&Path, &str)>,
 ) -> Result<PreparedRustProject, RustProjectError> {
+    let cache_root = cache.map(|(root, _)| root);
     // Named apart from the crate roots below, which reuse `roots`.
     let source_roots = roots;
     let elapsed = |started: std::time::Instant| started.elapsed().as_secs_f64() * 1000.0;
@@ -1093,6 +1107,13 @@ pub(crate) fn prepare_with_compiler(
     let started = std::time::Instant::now();
     decline_proc_macro_obligations(&workspace, &proc_macro_roots, &mut manifest);
 
+    // Cargo keeps depinfo for earlier package, feature and target selections.
+    // Ask rustc to identify this workspace in every crate's depinfo through
+    // an unset option_env! key. The key stays with a reused build. Reading
+    // the run ID itself in the crate would rebuild it on every test run.
+    let depinfo_key =
+        cache.map(|(_, id)| format!("SUPERCOV_BUILD_{:x}", Sha256::digest(id.as_bytes())));
+    probes.depinfo_marker = depinfo_key.as_ref().map(|key| format!("# env-dep:{key}"));
     let token = manifest_token(&manifest);
     probes.token = token.clone();
     // MSVC's linker opens the rlib without the extended path prefix.
@@ -1157,6 +1178,11 @@ pub(crate) fn prepare_with_compiler(
             })?;
             source.push('\n');
             source.push_str(&runtime);
+            if let Some(key) = &depinfo_key {
+                source.push_str(&format!(
+                    "\n#[allow(warnings)] const _: () = {{ extern crate core as __sc_core; let _ = __sc_core::option_env!(\"{key}\"); }};\n"
+                ));
+            }
             // fault-site: rust-project.write-runtime
             fs::write(&root, source).map_err(|error| RustProjectError::Io {
                 path: root,

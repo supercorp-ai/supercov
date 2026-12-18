@@ -3288,6 +3288,71 @@ fn rust_reused_build_counts_the_code_of_the_selected_tests() {
     );
 }
 
+#[test]
+fn rust_counts_only_the_package_selected_by_this_build() {
+    let project = Project::empty("package-scope");
+    project.write(
+        "Cargo.toml",
+        "[workspace]\nresolver='2'\nmembers=['a','b']\n",
+    );
+    for name in ["a", "b"] {
+        project.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname='sample-{name}'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n"),
+        );
+        project.write(
+            &format!("{name}/src/extra.rs"),
+            "pub fn another() -> u32 { 3 }\n",
+        );
+        project.write(&format!("{name}/src/lib.rs"), "#[cfg(feature = \"extra\")] pub mod extra;\npub fn value(x: u32) -> u32 {\n    if x == 0 { 1 } else { 2 }\n}\n#[test] fn check() { assert_eq!(value(0),1); }\n");
+    }
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let measure = |runner: &[&str], package: &str, absent: &str| {
+        let run =
+            project.supercov(&[&["--", "cargo"][..], runner, &["-p", package, "--lib"]].concat());
+        run.succeeds();
+        let coverage =
+            project.supercov(&["runs", "latest", "--json"]).json()["data"]["coverage"].clone();
+        assert_eq!(coverage["lines"]["total"], 2, "{coverage}");
+        assert_eq!(coverage["lines"]["covered"], 2, "{coverage}");
+        if !run
+            .stderr()
+            .contains("reusing authenticated instrumented workspace")
+        {
+            assert!(run.stderr().contains(absent), "{}", run.stderr());
+        }
+        coverage
+    };
+    let first = measure(&["test"], "sample-a", "b/src/lib.rs");
+    for _ in 0..2 {
+        assert_eq!(measure(&["test"], "sample-b", "a/src/lib.rs"), first);
+    }
+    project
+        .supercov(&[
+            "--",
+            "cargo",
+            "test",
+            "-p",
+            "sample-b",
+            "--lib",
+            "--features",
+            "extra",
+        ])
+        .succeeds();
+    let expanded = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(expanded["data"]["coverage"]["lines"]["total"], 3);
+    assert_eq!(measure(&["test"], "sample-b", "b/src/extra.rs"), first);
+    if nextest_installed() {
+        for _ in 0..2 {
+            assert_eq!(
+                measure(&["nextest", "run"], "sample-a", "b/src/lib.rs"),
+                first
+            );
+        }
+    }
+}
+
 /// A match arm behind a `#[cfg]` no build compiled stays in the match's
 /// table, and selecting a later arm passed over it. The first run counted
 /// that and then left the arm out of the denominator; the next run, which

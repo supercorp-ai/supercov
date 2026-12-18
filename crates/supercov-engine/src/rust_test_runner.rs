@@ -2344,9 +2344,10 @@ fn decline_uncompiled_sources(
     also_compiled: &BTreeSet<String>,
 ) -> (CoverageManifest, BTreeSet<String>) {
     let mut manifest = project.manifest.clone();
-    let Some(compiled) = crate::rust_project::compiled_source_files(
+    let Some(compiled) = crate::rust_project::compiled_sources_for_build(
         &project.workspace_root,
         &project.target_directory,
+        project.probes.depinfo_marker.as_deref(),
     ) else {
         return (manifest, BTreeSet::new());
     };
