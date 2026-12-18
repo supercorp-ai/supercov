@@ -20155,7 +20155,7 @@ fn a_rust_run_that_cannot_publish_says_so_and_clears_its_work() {
     project.git(&["init", "-q"]);
     let failed = project.supercov_with(
         &["--", "cargo", "test"],
-        &[("SUPERCOV_TEST_FAULT", "unlinked,published-copy-differs")],
+        &[("SUPERCOV_TEST_FAULT", "unmoved,published-copy-differs")],
     );
     assert_ne!(failed.code(), 0, "{}", failed.stderr());
     assert!(
@@ -20622,7 +20622,7 @@ fn a_python_run_whose_own_step_fails_says_so() {
             "fs.write@2",
             "fs.write@10 => python-run.run-direct-python-in.write",
             "fs.rename@2",
-            "fs.rename@9",
+            "fs.rename@10",
             "fs.open@7",
             "fs.symlink_metadata@12",
             "fs.create_dir_all@5",
@@ -21381,7 +21381,7 @@ fn a_maven_run_whose_own_step_fails_says_so() {
             "fs.write@7",
             "fs.write@8",
             "fs.read@10",
-            "fs.rename@10",
+            "fs.rename@11",
             // The lock and recovery, the inputs captured and digested, the
             // copy recovered, an instrumented source's directory, the
             // evidence directory, the outputs before and after, the archive,

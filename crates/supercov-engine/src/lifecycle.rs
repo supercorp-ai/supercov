@@ -899,32 +899,40 @@ impl Drop for ProjectLock {
 /// How `take_regular_file` placed the archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Taken {
-    /// A second name of the same file: nothing was copied or written, and
-    /// its bytes are durable as the source's are.
-    Linked,
+    /// Moved: the run's own archive, which nothing reads once it is
+    /// published, is the published file, synced as it was written.
+    Moved,
     /// A clone or a copy, made and synced here.
     Copied,
 }
 
 /// The evidence archive placed at `destination` for publication, and its
-/// length. A hard link where one can be made: every archive is written once,
-/// synced and renamed into place, never written again, so the link holds the
-/// archive as it was taken. Copying a large run's 130 MB archive and syncing
-/// the copy was half a second of every such run where the file system clones
-/// nothing (ext4, as on GitHub's runners).
-fn take_regular_file(source: &Path, destination: &Path) -> Result<(u64, Taken), LifecycleError> {
+/// length. An archive in the store's scratch (`.supercov/work`) is moved: its
+/// run wrote it there, synced, to publish it, and reads it no more. Copying
+/// a large run's 130 MB archive, syncing the copy and hashing it again was
+/// half a second of every such run where the file system clones nothing
+/// (ext4, as on GitHub's runners). A link would copy nothing either, but
+/// removing the scratch name afterwards changes the file's ctime, and the
+/// first query then checked the run in full. Any other archive is copied.
+fn take_regular_file(
+    root: &Path,
+    source: &Path,
+    destination: &Path,
+) -> Result<(u64, Taken), LifecycleError> {
     // fault-site: lifecycle.copy-regular-file
     let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
     if !metadata.file_type().is_file() {
         return Err(LifecycleError::UnsafePath(source.into()));
     }
-    // A test makes the link fail, so the clone and the copy are checked too.
-    if crate::fault::or(
-        "unlinked",
-        || false,
-        || fs::hard_link(source, destination).is_ok(),
-    ) {
-        return Ok((metadata.len(), Taken::Linked));
+    // A test makes the move fail, so the copy is checked for a run too.
+    if source.starts_with(root.join(".supercov/work"))
+        && crate::fault::or(
+            "unmoved",
+            || false,
+            || fs::rename(source, destination).is_ok(),
+        )
+    {
+        return Ok((metadata.len(), Taken::Moved));
     }
     copy_regular_file(source, destination).map(|copied| (copied, Taken::Copied))
 }
@@ -1165,7 +1173,8 @@ pub(crate) fn publish_run_with_fault(
     }
     // fault-site: lifecycle.publish-run-with-fault.create-dir-all
     fs::create_dir_all(&staging).map_err(|source| io_error(&staging, source))?;
-    let (copied, taken) = take_regular_file(evidence_source, &staging.join("evidence.raw.gz"))?;
+    let (copied, taken) =
+        take_regular_file(root, evidence_source, &staging.join("evidence.raw.gz"))?;
     if copied != metadata.raw_evidence.compressed_bytes {
         clear_staging(root, &staging)?;
         return Err(LifecycleError::EvidenceLength {
@@ -1173,8 +1182,8 @@ pub(crate) fn publish_run_with_fault(
             actual: copied,
         });
     }
-    // A link is the file it names, hashed once. A copy must be the evidence
-    // as hashed before it was taken: what is published is the copy.
+    // A moved archive is hashed once. A copy must be the evidence as hashed
+    // before it was taken: what is published is the copy.
     let evidence_sha256 = file_sha256(&staging.join("evidence.raw.gz"))?;
     if taken == Taken::Copied
         && crate::fault::or(
@@ -2296,7 +2305,7 @@ mod tests {
         let id = "2026-01-01T00-00-00-000Z";
         let (evidence, bytes) = evidence(&root);
         assert!(matches!(
-            during("unlinked,published-copy-differs", || publish_run(
+            during("published-copy-differs", || publish_run(
                 &root,
                 &metadata(id, bytes),
                 &evidence
@@ -2607,27 +2616,36 @@ mod tests {
         assert!(!process_exists(u32::MAX));
         let directory = root.join("src");
         assert!(matches!(
-            take_regular_file(&directory, &root.join("copy")),
+            take_regular_file(&root, &directory, &root.join("copy")),
             Err(LifecycleError::UnsafePath(_))
         ));
         fs::write(root.join("archive"), "evidence").unwrap();
-        // A link where one can be made, a clone or a copy where not.
+        // The store's scratch is moved where it can be, anything else copied.
+        let work = root.join(".supercov/work/run");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("archive"), "evidence").unwrap();
         assert_eq!(
-            take_regular_file(&root.join("archive"), &root.join("linked")).unwrap(),
-            (8, Taken::Linked)
-        );
-        assert_eq!(
-            crate::fault::during("unlinked", || take_regular_file(
-                &root.join("archive"),
-                &root.join("unlinked")
+            crate::fault::during("unmoved", || take_regular_file(
+                &root,
+                &work.join("archive"),
+                &root.join("unmoved")
             ))
             .unwrap(),
             (8, Taken::Copied)
         );
         assert_eq!(
-            fs::read_to_string(root.join("unlinked")).unwrap(),
-            "evidence"
+            take_regular_file(&root, &work.join("archive"), &root.join("moved")).unwrap(),
+            (8, Taken::Moved)
         );
+        assert!(!work.join("archive").exists());
+        assert_eq!(
+            take_regular_file(&root, &root.join("archive"), &root.join("taken")).unwrap(),
+            (8, Taken::Copied)
+        );
+        assert!(root.join("archive").exists());
+        for taken in ["unmoved", "moved", "taken"] {
+            assert_eq!(fs::read_to_string(root.join(taken)).unwrap(), "evidence");
+        }
         for (fault, copy) in [("clone", "cloned"), ("", "copied")] {
             let copied = crate::fault::during(fault, || {
                 copy_regular_file(&root.join("archive"), &root.join(copy))
@@ -3613,29 +3631,23 @@ mod tests {
     }
 
     /// A publication refuses each of its own steps that fails, in the
-    /// order it takes them: its staging directory, the evidence linked (or
-    /// copied and synced) and hashed (a copy's source hashed too), `run.json`
-    /// written, the staging directory synced, `runs` made, the move into it,
-    /// and `runs` synced.
+    /// order it takes them: its staging directory, the copy synced and
+    /// hashed, the evidence hashed, `run.json` written, the staging directory
+    /// synced, `runs` made, the move into it, and `runs` synced.
     #[cfg(unix)]
     #[test]
     fn a_publication_refuses_each_step_that_fails() {
         let id = "2026-01-01T00-00-00-100Z";
         for fault in [
-            "fs.create_dir_all",
             "fs.open",
+            "fs.create_dir_all",
             "fs.open@2",
-            "fs.open@6",
+            "fs.open@3",
+            "fs.open@4",
+            "fs.open@8",
             "fs.create_dir_all@3",
             "fs.rename@2",
-            "fs.open@7",
-            "unlinked,fs.open",
-            "unlinked,fs.open@2",
-            "unlinked,fs.open@3",
-            "unlinked,fs.open@4",
-            "unlinked,fs.open@8",
-            "unlinked,fs.rename@2",
-            "unlinked,fs.open@9",
+            "fs.open@9",
         ] {
             let root = project();
             let (evidence, metadata) = analysable_evidence(&root, id);
@@ -3648,8 +3660,7 @@ mod tests {
                     .join(id)
                     .join("run.json")
                     .exists()
-                    || fault.ends_with("fs.open@9")
-                    || fault == "fs.open@7"
+                    || fault == "fs.open@9"
             );
             let _ = sweep_trash(&root);
             fs::remove_dir_all(root).unwrap();
@@ -4147,10 +4158,7 @@ mod tests {
         for (case, faults) in [
             ("staged", "publication-clean-up"),
             ("short", "publication-clean-up"),
-            (
-                "changed",
-                "unlinked,published-copy-differs,publication-clean-up",
-            ),
+            ("changed", "published-copy-differs,publication-clean-up"),
         ] {
             let root = project();
             let (evidence, mut metadata) = analysable_evidence(&root, id);
