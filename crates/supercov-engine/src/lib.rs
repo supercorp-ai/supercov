@@ -159,7 +159,7 @@ pub fn version() -> &'static str {
 
 #[doc(hidden)]
 pub fn diag_lap(label: &str, started: std::time::Instant) {
-    if std::env::var("SUPERCOV_PHASE_TIMING").as_deref() == Ok("1") {
+    {
         eprintln!(
             "[supercov] diag {label}={:.1}ms",
             started.elapsed().as_secs_f64() * 1000.0
