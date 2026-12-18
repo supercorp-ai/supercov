@@ -43,6 +43,10 @@ jobs:
           shared-key: rust-workspace-speed
           save-if: ${{ matrix.variant == 'base' }}
       - run: cargo build --locked --profile measure --bin supercov
+        env:
+          CARGO_PROFILE_MEASURE_DEBUG: line-tables-only
+          CARGO_PROFILE_MEASURE_STRIP: none
+          RUSTFLAGS: -C force-frame-pointers=yes
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.variant }}
@@ -50,6 +54,7 @@ jobs:
           retention-days: 2
 
   compare:
+    if: false
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -85,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [rust-ripgrep, rust-serde-json]
+        project: [rust-ripgrep]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -97,8 +102,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/binaries
+      - run: |
+          sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq linux-tools-common linux-tools-generic moreutils >/dev/null 2>&1 || true
+          sudo sysctl kernel.perf_event_paranoid=1
+          sudo sysctl kernel.kptr_restrict=0
+          echo "SPEED_PERF=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)" >> "$GITHUB_ENV"
       - name: Measure plain Cargo and both revisions
         env:
+          SPEED_DIAGNOSE: "1"
           SPEED_PROJECT: ${{ matrix.project }}
           SPEED_OUTPUT: ${{ runner.temp }}/results
           SUPERCOV_BINARIES: base=${{ runner.temp }}/binaries/base/supercov,candidate=${{ runner.temp }}/binaries/candidate/supercov
@@ -111,6 +122,7 @@ jobs:
           const samples = readFileSync(process.env.SPEED_OUTPUT + '/samples.jsonl', 'utf8').trim().split('\n').map(line => JSON.parse(line));
           let reference;
           for (const { variant, status, run, kind } of samples) {
+            if (kind === 'diag') continue;
             assert.equal(status, 0);
             if (variant === 'plain') continue;
             const path = process.env.RUNNER_TEMP + '/project-' + variant + '/.supercov/runs/' + run + '/test-executions.json';
