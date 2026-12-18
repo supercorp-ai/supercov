@@ -2871,19 +2871,19 @@ fn run_job(
         // The test that failed, where the run named it (a package's
         // doctests run together), or the attempt's first test.
         let culprit = failed.unwrap_or_else(|| tests[members[0]].id.clone());
-        // Past a deferred group, only a kill decides here; anything else
-        // leaves the deferred group to be judged alone.
+        // Past a deferred group, only a kill decides here; anything else but
+        // the stop leaves the deferred group to be judged alone.
         if let Some(slow) = &deferred
-            && !matches!(outcome.outcome, Outcome::Passed | Outcome::Failed)
+            && !matches!(
+                outcome.outcome,
+                Outcome::Passed | Outcome::Failed | Outcome::Stopped
+            )
         {
-            return Some(match outcome.outcome {
-                Outcome::Stopped => Ended::Stopped,
-                _ => Ended::Slow(Slow {
-                    remaining,
-                    tests: slow.clone(),
-                    passed: passed.clone(),
-                }),
-            });
+            return Some(Ended::Slow(Slow {
+                remaining,
+                tests: slow.clone(),
+                passed: passed.clone(),
+            }));
         }
         let (status, reason) = match outcome.outcome {
             Outcome::Passed => {
