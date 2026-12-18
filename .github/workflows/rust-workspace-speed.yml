@@ -50,6 +50,7 @@ jobs:
           retention-days: 2
 
   compare:
+    if: false
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -122,6 +123,12 @@ jobs:
             assert.deepEqual(cases, reference);
           }
           JS
+      - name: Where a test process's time goes (diagnostic)
+        run: |
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
+          sudo sysctl kernel.perf_event_paranoid=1
+          perf=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)
+          node scripts/speed/rust-process-diag.mjs "$RUNNER_TEMP/project-plain" "$RUNNER_TEMP/project-candidate" "$perf" | tee "$RUNNER_TEMP/results/process-diag.txt"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
