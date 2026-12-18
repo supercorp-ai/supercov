@@ -25,9 +25,15 @@ test("all remote scan entry points require the same repository consent before ru
     policy ??= instructions;
     assert.equal(instructions, policy, path);
     assert.doesNotMatch(text, /has opted in|without asking again|git config --/i, path);
+    assert.doesNotMatch(text, /api\.typesafe\.ai|TYPESAFE_BASE_URL/i, path);
   }
+  assert.match(policy, /ask once per repository/);
+  assert.match(policy, /source file paths and contents or patches/);
+  assert.match(policy, /actual destination host.*local endpoint override/);
+  assert.match(policy, /Name the repository and the host in the question/);
+  assert.match(policy, /cannot verify the host, skip the remote scan/);
   assert.match(policy, /Wait for an explicit yes/);
   assert.match(policy, /same repository, destination and scope/);
-  assert.match(policy, /TYPESAFE_BASE_URL/);
+  assert.match(policy, /destination or scope changes, ask again/);
   assert.match(policy, /skip the remote commands/);
 });
