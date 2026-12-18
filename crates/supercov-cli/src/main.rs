@@ -2806,7 +2806,9 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
     };
     let mut diagnostics = supercov_engine::fault::diagnostics();
     let result = supercov_engine::javascript_run::run_direct_javascript(&request, &mut diagnostics);
+    let diag_started = std::time::Instant::now();
     finish_trash_sweep(&root);
+    supercov_engine::diag_lap("trash-sweep", diag_started);
     match result {
         Ok(result) => {
             published(&result.run_directory);

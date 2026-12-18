@@ -1007,16 +1007,29 @@ pub(crate) fn archive_and_analyze(
     events: crate::coverage_report::AttemptEvents,
     request: &crate::coverage_report::ArchiveReportRequest,
 ) -> Result<(crate::evidence_archive::EvidenceArchiveMetadata, Prepared), String> {
+    let diag_started = std::time::Instant::now();
     let entries = crate::source_capture::append_manifest(entries, &inputs);
     let entries = crate::evidence_archive::canonicalize_entries(entries)
         .map_err(|error| error.to_string())?;
     let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
+    crate::diag_lap("canonicalize", diag_started);
     let (raw, analysis) = std::thread::scope(|scope| {
         let analysis = scope.spawn(|| {
-            crate::coverage_report::analyze_entries(request, &entries, Some(parsed), true, &events)
-                .ok()
+            let diag_started = std::time::Instant::now();
+            let analysed = crate::coverage_report::analyze_entries(
+                request,
+                &entries,
+                Some(parsed),
+                true,
+                &events,
+            )
+            .ok();
+            crate::diag_lap("analyze", diag_started);
+            analysed
         });
+        let diag_started = std::time::Instant::now();
         let raw = crate::evidence_archive::write_canonical_archive(&entries, &request.archive_path);
+        crate::diag_lap("write-archive", diag_started);
         (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
     });
     std::thread::spawn(move || drop(entries));
@@ -1135,7 +1148,10 @@ pub(crate) fn publish_run_with_fault(
     if fs::symlink_metadata(&staging).is_ok() {
         clear_staging(root, &staging)?;
     }
+    let diag_started = std::time::Instant::now();
     let evidence_sha256 = file_sha256(evidence_source)?;
+    crate::diag_lap("publish-sha", diag_started);
+    let diag_started = std::time::Instant::now();
     // fault-site: lifecycle.publish-run-with-fault.create-dir-all
     fs::create_dir_all(&staging).map_err(|source| io_error(&staging, source))?;
     let copied = copy_regular_file(evidence_source, &staging.join("evidence.raw.gz"))?;
@@ -1157,6 +1173,8 @@ pub(crate) fn publish_run_with_fault(
         clear_staging(root, &staging)?;
         return Err(LifecycleError::EvidenceChanged);
     }
+    crate::diag_lap("publish-copy-and-sha", diag_started);
+    let diag_started = std::time::Instant::now();
     let mut json = serde_json::to_vec_pretty(metadata).expect("plain data serializes");
     json.push(b'\n');
     // fault-site: lifecycle.publish-metadata
@@ -1285,6 +1303,8 @@ pub(crate) fn publish_run_with_fault(
         }
         prepared
     });
+    crate::diag_lap("publish-derived", diag_started);
+    let diag_started = std::time::Instant::now();
     // Everything publication derives from the analysis is written. It is
     // gigabytes of small allocations on a large run, and freeing them is
     // nobody's wait.
@@ -1322,6 +1342,7 @@ pub(crate) fn publish_run_with_fault(
     // fault-site: lifecycle.publish-run-with-fault.rename
     fs::rename(&staging, &destination).map_err(|source| io_error(&destination, source))?;
     sync_directory(runs)?;
+    crate::diag_lap("publish-finish", diag_started);
     Ok(destination)
 }
 

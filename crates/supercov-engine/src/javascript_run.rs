@@ -1787,6 +1787,7 @@ fn run_javascript(
         .join(".supercov/work")
         .join(&run_id)
         .join("evidence.raw.gz");
+    let diag_started = Instant::now();
     let entries = collect_sources(&[
         EvidenceArchiveSource::File {
             file: frontend.manifest_path,
@@ -1806,8 +1807,11 @@ fn run_javascript(
         },
     ])
     .map_err(|error| error.to_string())?;
+    crate::diag_lap("collect", diag_started);
+    let diag_started = Instant::now();
     let (mut entries, parsed) =
         javascript_archive_entries(entries, &frontend.manifest, &run_id, execution.exit_code)?;
+    crate::diag_lap("entries", diag_started);
     // The relay, and so what it gave settings to, is Unix's alone.
     #[cfg(unix)]
     for warning in nothing_came_back(&in_containers, !servers.is_empty(), &entries) {
@@ -1859,6 +1863,7 @@ fn run_javascript(
         test_exit_code: crate::coverage_report::ExitCodeInput::Present(Some(execution.exit_code)),
         test_filter: None,
     };
+    let diag_started = Instant::now();
     let (raw, archived) = crate::lifecycle::archive_and_analyze(
         entries,
         manifest,
@@ -1866,6 +1871,7 @@ fn run_javascript(
         Default::default(),
         &analysis_request,
     )?;
+    crate::diag_lap("archive-and-analyze", diag_started);
     // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-3
     remove_stored_tree_deferred(&root, &workspace.join(".supercov/evidence"))
         .map_err(|error| error.to_string())?;
@@ -1959,9 +1965,11 @@ fn run_javascript(
         companions: (!companions.is_empty()).then_some(companions),
         ..metadata
     };
+    let diag_started = Instant::now();
     let run_directory = archived
         .publish(&root, &metadata, &archive_path)
         .map_err(|error| error.to_string())?;
+    crate::diag_lap("publish", diag_started);
     crate::run_store::write_outside_loads(&run_directory, &outside);
     let terminal_status = if execution.exit_code == 0 {
         RunStateStatus::Complete
