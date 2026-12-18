@@ -6563,6 +6563,57 @@ fn a_selector_that_matches_nothing_or_several_says_so() {
 }
 
 #[test]
+fn javascript_filters_reuse_only_the_prepared_sources() {
+    let project = Project::cart("frontend-selection");
+    let measure = |pattern: &str, reused: bool, extra: &[(&str, &str)]| {
+        let mut env = vec![("SUPERCOV_PHASE_TIMING", "1")];
+        env.extend_from_slice(extra);
+        let output = project
+            .supercov_with(
+                &[
+                    "--",
+                    "node",
+                    "--test",
+                    &format!("--test-name-pattern={pattern}"),
+                ],
+                &env,
+            )
+            .exits(0);
+        let setup = output
+            .lines()
+            .find(|line| line.contains("[supercov] setup detail"))
+            .unwrap();
+        assert_eq!(setup.contains("| files=0 "), reused, "{setup}");
+        project
+            .supercov(&["runs", "latest", "line", "src/cart.js:7"])
+            .succeeds()
+    };
+    let missed = measure("adds prices", false, &[]);
+    assert!(missed.contains("NOT COVERED"), "{missed}");
+    let hit = measure("applies a coupon", true, &[]);
+    contains_all(&hit, &["COVERED", "total applies a coupon"]);
+    let missed = measure("adds prices", true, &[]);
+    assert!(missed.contains("NOT COVERED"), "{missed}");
+
+    project.write("Dockerfile", "FROM scratch\n");
+    measure("adds prices", false, &[]);
+    measure("applies a coupon", true, &[]);
+
+    // Even an identical command needs a fresh copy if the adapter changes.
+    measure(
+        "adds prices",
+        false,
+        &[("SUPERCOV_PLAYWRIGHT_TEST_EXPORT", "scenario")],
+    );
+    project.write("src/cart.js", &format!("{}\n", project.read("src/cart.js")));
+    measure(
+        "adds prices",
+        false,
+        &[("SUPERCOV_PLAYWRIGHT_TEST_EXPORT", "scenario")],
+    );
+}
+
+#[test]
 fn phase_timing_says_where_setup_went_when_asked() {
     let project = Project::cart("phase-timing");
     let timed = project

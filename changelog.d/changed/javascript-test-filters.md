@@ -1,0 +1,1 @@
+- Changing the test filter or file in a JavaScript or TypeScript command can reuse the instrumented sources. Each command still runs its own tests and records fresh coverage.
