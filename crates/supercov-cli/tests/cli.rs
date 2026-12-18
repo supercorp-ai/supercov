@@ -23541,6 +23541,52 @@ fn skipped() { panic!("filtered out") }
     assert_eq!(log.read("count"), "build\n");
 }
 
+#[test]
+fn nextest_partitions_reuse_the_build_and_record_their_own_tests() {
+    if !nextest_installed() {
+        return;
+    }
+    let project = Project::empty("nextest-partitions");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname='parts'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n",
+    );
+    project.write("src/lib.rs", "pub fn first() -> u32 { 1 }\npub fn second() -> u32 { 2 }\n#[test] fn alpha() { assert_eq!(first(),1); }\n#[test] fn beta() { assert_eq!(second(),2); }\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let measure = |args: &[&str], reused: bool, first: bool| {
+        let ran =
+            project.supercov(&[&["--", "cargo", "nextest", "run", "--lib"][..], args].concat());
+        ran.succeeds();
+        let log = ran.stderr();
+        assert_eq!(
+            log.contains("reusing authenticated instrumented workspace"),
+            reused,
+            "{log}"
+        );
+        let (line, test, absent) = if first {
+            ("src/lib.rs:1", "alpha", "src/lib.rs:2")
+        } else {
+            ("src/lib.rs:2", "beta", "src/lib.rs:1")
+        };
+        let report = project
+            .supercov(&["runs", "latest", "line", line])
+            .succeeds();
+        assert!(
+            report.contains("COVERED") && !report.contains("NOT COVERED") && report.contains(test),
+            "{report}"
+        );
+        let missed = project
+            .supercov(&["runs", "latest", "line", absent])
+            .succeeds();
+        assert!(missed.contains("NOT COVERED"), "{missed}");
+    };
+    measure(&["--partition", "count:1/2"], false, true);
+    measure(&["--partition=count:2/2"], true, false);
+    measure(&["-E", "test(=alpha)"], true, true);
+    measure(&["--features", "extra", "-Etest(=beta)"], false, false);
+}
+
 /// A nextest run refuses an option it cannot tell the selected tests from,
 /// and a Cargo configuration it cannot read, before running anything.
 #[test]

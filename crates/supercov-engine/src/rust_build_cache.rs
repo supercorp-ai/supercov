@@ -44,9 +44,8 @@ struct RustBuildCacheIdentity<'a> {
     source_fingerprint: &'a str,
     dependencies_fingerprint: &'a str,
     configuration_fingerprint: &'a str,
-    /// The run's execution configuration with what follows the command's
-    /// `--` left out: libtest's arguments choose the tests a build runs, and
-    /// a run of other tests reuses the same build.
+    /// The run's execution configuration without libtest arguments or
+    /// nextest partitions and filtersets. Each run selects its own tests.
     build_configuration: String,
     /// Supercov's own build: cached output from a different instrumenter
     /// must never be reused.
@@ -85,7 +84,9 @@ pub fn rust_build_cache_key(
         .split(|argument| argument == "--")
         .next()
         .expect("a split yields a part at least");
-    let mut build_configuration = build_command.join("\0").into_bytes();
+    let mut build_configuration = crate::rust_test_runner::nextest_build_command(build_command)
+        .unwrap_or_else(|| build_command.join("\0"))
+        .into_bytes();
     build_configuration.extend_from_slice(rest);
     let identity = RustBuildCacheIdentity {
         schema_version: RUST_BUILD_CACHE_SCHEMA_VERSION,
@@ -382,8 +383,8 @@ mod tests {
     use super::*;
     use crate::{coverage_analysis::PointKind, coverage_report::PointMeta};
 
-    /// A run of other tests reuses the build: what follows the command's
-    /// `--` is left out of the key, and nothing else is.
+    /// Changing a test selection can reuse a build. Preserve all build
+    /// arguments, even those with values that look like test selectors.
     #[test]
     fn a_build_is_keyed_on_all_but_the_tests_a_command_chooses() {
         let mut integrity: RunIntegrity = serde_json::from_value(serde_json::json!({
@@ -411,6 +412,36 @@ mod tests {
             base
         );
         assert_ne!(key(&integrity, "cargo test -- --exact a", "\0other"), base);
+        let nextest = |args: &str| key(&integrity, &format!("cargo nextest run {args}"), "\0link");
+        let selected = nextest("-p demo --lib");
+        for args in [
+            "-p demo --partition hash:1/2 --lib",
+            "-p demo --lib --partition=count:2/2",
+            "-p demo -E test(a) --lib",
+            "-p demo --lib -Etest(b)",
+            "-p demo --filterset=test(c) --lib",
+            "-p demo --lib --filter-expr test(d)",
+        ] {
+            assert_eq!(nextest(args), selected, "{args}");
+        }
+        for args in [
+            "-p demo --partition",
+            "-p demo --lib --partition",
+            "-p demo --lib --partition hash:1/2 -Fa",
+            "-p demo --lib --profile ci",
+            "-p demo --lib --unknown --partition hash:1/2",
+        ] {
+            assert_ne!(nextest(args), selected, "{args}");
+        }
+        assert_ne!(
+            nextest("--config --partition"),
+            nextest("--config --filterset")
+        );
+        assert_ne!(nextest("--test-threads 1"), nextest("--test-threads 2"));
+        assert_ne!(
+            key(&integrity, "wrapper nextest run --partition=count:1/2", ""),
+            key(&integrity, "wrapper nextest run", "")
+        );
         integrity.fingerprint.source = "changed".into();
         assert_ne!(key(&integrity, "cargo test -- --exact a", "\0link"), base);
     }
