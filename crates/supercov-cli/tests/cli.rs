@@ -31851,7 +31851,7 @@ fn a_serial_describe_runs_its_tests_together_with_one_mutant() {
     project.write(
         "playwright.config.js",
         &format!(
-            "export default {{\n  testDir: \"tests\",\n  workers: 2,\n  fullyParallel: true,\n  reporter: \"line\",\n  use: {{ baseURL: \"http://127.0.0.1:{port}\" }},\n  webServer: {{ command: \"node support/server.js\", url: \"http://127.0.0.1:{port}/ready\", reuseExistingServer: false, timeout: 20000, env: {{ PORT: \"{port}\" }} }},\n}};\n"
+            "export default {{\n  testDir: \"tests\",\n  workers: 2,\n  fullyParallel: true,\n  reporter: \"line\",\n  expect: {{ timeout: 2000 }},\n  use: {{ baseURL: \"http://127.0.0.1:{port}\" }},\n  webServer: {{ command: \"node support/server.js\", url: \"http://127.0.0.1:{port}/ready\", reuseExistingServer: false, timeout: 20000, env: {{ PORT: \"{port}\" }} }},\n}};\n"
         ),
     );
     project.write(
