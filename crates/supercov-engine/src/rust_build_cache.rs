@@ -84,7 +84,7 @@ pub fn rust_build_cache_key(
         .split(|argument| argument == "--")
         .next()
         .expect("a split yields a part at least");
-    let mut build_configuration = crate::rust_test_runner::nextest_build_command(build_command)
+    let mut build_configuration = crate::rust_test_runner::rust_build_command(build_command)
         .unwrap_or_else(|| build_command.join("\0"))
         .into_bytes();
     build_configuration.extend_from_slice(rest);
@@ -412,9 +412,34 @@ mod tests {
             base
         );
         assert_ne!(key(&integrity, "cargo test -- --exact a", "\0other"), base);
+        let build = |args: &str| key(&integrity, args, "\0link");
+        assert_eq!(build("cargo test alpha"), base);
+        assert_eq!(
+            build("cargo +stable test alpha --test beta --lib"),
+            build("cargo +stable test --test beta --lib")
+        );
+        for args in [
+            "cargo test alpha beta",
+            "cargo test -vvF alpha",
+            "cargo test --future alpha",
+            "cargo check alpha",
+            "wrapper test alpha",
+        ] {
+            assert!(
+                crate::rust_test_runner::rust_build_command(&command(args)).is_none(),
+                "{args}"
+            );
+        }
+        assert_ne!(build("cargo test -F alpha"), build("cargo test -F beta"));
+        assert_eq!(build("cargo test -vv alpha"), build("cargo test -vv"));
+        for args in ["cargo", "cargo +stable", "cargo test -F"] {
+            assert!(crate::rust_test_runner::rust_build_command(&command(args)).is_none());
+        }
+        assert!(crate::rust_test_runner::rust_build_command(&[]).is_none());
         let nextest = |args: &str| key(&integrity, &format!("cargo nextest run {args}"), "\0link");
         let selected = nextest("-p demo --lib");
         for args in [
+            "-p demo alpha --lib beta",
             "-p demo --partition hash:1/2 --lib",
             "-p demo --lib --partition=count:2/2",
             "-p demo -E test(a) --lib",
