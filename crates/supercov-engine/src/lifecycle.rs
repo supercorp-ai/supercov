@@ -1128,6 +1128,7 @@ pub(crate) fn publish_run_with_fault(
         .map(|report| {
             let report = std::sync::Arc::clone(report);
             std::thread::spawn(move || {
+                let _diag = crate::DiagLap("early-sections", std::time::Instant::now());
                 let rows = phases
                     .each_ref()
                     .map(|view| view.iter().map(|phase| phase.as_row()).collect());
@@ -1250,6 +1251,8 @@ pub(crate) fn publish_run_with_fault(
                         || crate::coverage_index::coverage_index_sections(report),
                         |early| early.join().unwrap_or_else(crate::threads::rethrow),
                     );
+                    crate::diag_lap("derived-index-sections-waited", _diag.1);
+                    let _write = crate::DiagLap("derived-index-write", std::time::Instant::now());
                     if crate::run_store::write_query_index_with(
                         derived,
                         sections,
