@@ -3249,8 +3249,7 @@ fn rust_reused_build_counts_the_code_of_the_selected_tests() {
     // A module Cargo never compiles stays outside the denominator even on reuse.
     project.write("src/unused.rs", "pub fn unused() -> u32 { 99 }\n");
     project.git(&["init", "-q"]);
-    let measure = |test| project.supercov(&["--", "cargo", "test", "--tests", "--", test]);
-    let first = measure("unit");
+    let first = project.supercov(&["--", "cargo", "test", "--tests", "--", "unit"]);
     first.succeeds();
     let excluded = "behind a #[cfg] no build compiled";
     assert!(first.stderr().contains(excluded), "{}", first.stderr());
@@ -3260,7 +3259,7 @@ fn rust_reused_build_counts_the_code_of_the_selected_tests() {
     let unit_lines = lines();
     assert!(unit_lines["total"].as_u64().unwrap() > 0);
     let reuse = |name| {
-        let run = measure(name);
+        let run = project.supercov(&["--", "cargo", "test", name, "--tests"]);
         run.succeeds();
         let log = run.stderr();
         assert!(
@@ -3280,6 +3279,13 @@ fn rust_reused_build_counts_the_code_of_the_selected_tests() {
     // Switching back must also omit the integration-only item again.
     assert!(reuse("unit").contains(excluded));
     assert_eq!(lines(), unit_lines);
+    let invalid = project.supercov(&["--", "cargo", "test", "--tests", "unit", "external"]);
+    assert_ne!(invalid.code(), 0);
+    assert!(
+        !invalid
+            .stderr()
+            .contains("reusing authenticated instrumented workspace")
+    );
 }
 
 /// A match arm behind a `#[cfg]` no build compiled stays in the match's
@@ -23584,6 +23590,7 @@ fn nextest_partitions_reuse_the_build_and_record_their_own_tests() {
     measure(&["--partition", "count:1/2"], false, true);
     measure(&["--partition=count:2/2"], true, false);
     measure(&["-E", "test(=alpha)"], true, true);
+    measure(&["beta"], true, false);
     measure(&["--features", "extra", "-Etest(=beta)"], false, false);
 }
 

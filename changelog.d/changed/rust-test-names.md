@@ -1,0 +1,1 @@
+- Changing a test name in `cargo test` or `cargo nextest run` can now reuse the instrumented build in the same workspace. Each run still selects and records its own tests.
