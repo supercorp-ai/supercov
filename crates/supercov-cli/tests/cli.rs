@@ -19835,13 +19835,10 @@ fn a_crate_builds_with_the_rustflags_its_cargo_configuration_sets() {
     assert!(output.contains("1 failed"), "{output}");
     // Run as `supercov_with` runs it, but with no `RUSTFLAGS` of the test's.
     let configured = |args: &[&str]| {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_supercov"))
-            .args(args)
-            .current_dir(&project.root)
+        let output = project
+            .supercov_command(args)
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .env_remove("SUPERCOV_SOURCE_ROOTS")
-            .env_remove("SUPERCOV_TEST_KIND")
             .output()
             .unwrap();
         let text = format!(
@@ -20813,14 +20810,14 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // read, an attempt's evidence listed.
                 "fs.create_dir_all#rust-owned-nextest.attempts => rust-owned-nextest.attempts",
                 "fs.canonicalize#12",
-                "fs.canonicalize#5@3",
+                "fs.canonicalize#5@2",
                 "fs.read_dir#8",
                 "fs.read#7",
                 "fs.read_dir#9",
-                // nextest's version, rustc through Cargo's configuration,
+                // nextest's version, rustc after initial source discovery,
                 // the test list, Cargo's metadata, the run.
                 "spawn#rust-owned-nextest.run-nextest.launch-output-1 => rust-owned-nextest.run-nextest.launch-output-1",
-                "spawn#rust-cargo-configuration.compiler-host@3 => rust-cargo-configuration.compiler-host",
+                "spawn#rust-cargo-configuration.compiler-host@2 => rust-cargo-configuration.compiler-host",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-2 => rust-owned-nextest.run-nextest.launch-output-2",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-3 => rust-owned-nextest.run-nextest.launch-output-3",
                 "spawn#child-signal-guard.status => child-signal-guard.status",
