@@ -1,1 +1,0 @@
-- `supercov merge` shares identical mutant lists across shards and releases each decoded coverage manifest before reading the next. Each shard still contributes its own tests and verdicts.

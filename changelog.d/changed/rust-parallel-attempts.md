@@ -1,1 +1,0 @@
-- Rust mutation testing moves unusually slow attempts on fast tests to isolation sooner. Each still gets a fresh control and the full time limit before Supercov reports a timeout.

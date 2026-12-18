@@ -1,5 +1,39 @@
 # Changelog
 
+## 5.2.5
+
+**Changed**
+
+- `supercov merge` uses less memory when shards share a mutant list.
+  It keeps one copy of the list and reads one coverage manifest at a time.
+  Each shard still contributes its own tests and verdicts.
+- Changing the test name in `cargo test` or `cargo nextest run` can reuse
+  the verified instrumented build in the same workspace. This also applies
+  when you change a nextest partition or filterset.
+- Changing the test filter or file in a JavaScript or TypeScript command
+  can reuse the instrumented sources. Each command still runs its selected
+  tests and records fresh coverage.
+- Rust coverage parses the captured sources while Cargo runs. With nextest,
+  Supercov resolves compiler flags and target runners once per invocation.
+- When a Rust mutant makes a normally fast test hang, Supercov can move
+  it to an isolated run sooner. It still runs a fresh control and gives
+  the isolated attempt its full time limit before reporting a timeout.
+- Before a remote security or quality scan, the plugin asks the agent to
+  verify the destination and name it when asking for permission. If the
+  agent cannot verify the host, it reviews the code locally.
+
+**Fixed**
+
+- JavaScript and TypeScript mutation runs now check tests that rely on
+  `filter()` or `slice()` returning a separate array. Removing either call
+  could appear to survive when the copy had the same length as the input.
+- When a Playwright mutation pass runs out of time or receives a stop
+  signal, interrupted candidates stay open for the next pass. Closing
+  the browser could previously turn unfinished tests into survivors.
+- Switching Rust packages or features in one workspace could count files
+  compiled by an earlier build as uncovered. Supercov now uses the current
+  build’s compiler records to decide which files count.
+
 ## 5.2.4
 
 **Fixed**
