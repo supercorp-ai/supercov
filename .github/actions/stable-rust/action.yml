@@ -1,0 +1,20 @@
+name: Install stable Rust
+description: Retry toolchain setup once if rustup loses its connection.
+inputs:
+  components:
+    description: Extra components to install with stable Rust.
+    default: ""
+runs:
+  using: composite
+  steps:
+    # A reset while downloading the channel manifest can escape rustup's
+    # own retries. Keep the retry here so it never repeats a test step.
+    - uses: dtolnay/rust-toolchain@stable
+      id: install
+      continue-on-error: true
+      with:
+        components: ${{ inputs.components }}
+    - if: steps.install.outcome == 'failure'
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: ${{ inputs.components }}

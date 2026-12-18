@@ -211,7 +211,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/stable-rust
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -249,7 +249,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/stable-rust
         with:
           components: clippy
       # The Compatibility jobs' Rust cache, kept by main
@@ -324,7 +324,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           architecture: ${{ matrix.os == 'windows-11-arm' && (matrix.python == '3.9' || matrix.python == '3.10') && 'x64' || '' }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/stable-rust
       # The Compatibility jobs' Rust cache, kept by main; restored only.
       - uses: Swatinem/rust-cache@v2
         with:
@@ -385,7 +385,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/stable-rust
       # The Compatibility jobs' Rust cache, kept by main; restored only.
       - uses: Swatinem/rust-cache@v2
         with:
@@ -425,7 +425,7 @@ jobs:
           node-version: 24
           cache: npm
       # The libtest companion patches the toolchain's own library/test source.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/stable-rust
         with:
           components: rust-src
       # The Compatibility jobs' Rust cache, kept by main; restored only.
@@ -483,7 +483,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ matrix.go }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/stable-rust
       # The Compatibility jobs' Rust cache, kept by main; restored only.
       - uses: Swatinem/rust-cache@v2
         with:
@@ -587,7 +587,7 @@ jobs:
       # carries its own Ant task. Fetched into the local Maven repository,
       # where the tests look, without Maven, which not every runner has.
       - uses: ./.github/actions/apache-ant
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/stable-rust
       # The Compatibility jobs' Rust cache, kept by main; restored only.
       - uses: Swatinem/rust-cache@v2
         with:
