@@ -494,18 +494,14 @@ fn never_empty_naming(iterable: &ast::Expr, constants: bool) -> bool {
 /// and with them a doctest's name, a panic's location and `line!()`. `None`
 /// where a token of its own spans lines (a string literal).
 pub(crate) fn on_one_line(node: &ra_ap_syntax::SyntaxNode) -> Option<String> {
-    let mut text = String::new();
-    for token in node
-        .descendants_with_tokens()
+    node.descendants_with_tokens()
         .filter_map(|element| element.into_token())
-    {
-        match token.kind() {
-            SyntaxKind::WHITESPACE | SyntaxKind::COMMENT => text.push(' '),
-            _ if token.text().contains('\n') => return None,
-            _ => text.push_str(token.text()),
-        }
-    }
-    Some(text)
+        .map(|token| match token.kind() {
+            SyntaxKind::WHITESPACE | SyntaxKind::COMMENT => Some(" ".to_owned()),
+            _ if token.text().contains('\n') => None,
+            _ => Some(token.text().to_owned()),
+        })
+        .collect()
 }
 
 pub(crate) fn cannot_carry_probe(node: &ra_ap_syntax::SyntaxNode) -> bool {

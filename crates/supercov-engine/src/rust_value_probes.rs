@@ -477,7 +477,7 @@ mod tests {
             "fn f(a: f64, b: f64) -> f64 {\n",
             "    ((a / 2.0)\n        + b // the rest\n        + a)\n        / 3.0\n",
             "}\n",
-            "fn g(m: &[u8], i: usize) -> bool {\n    m[i] < m[\"x\ny\".len()]\n}\n",
+            "fn g(m: &[u8], i: usize) -> bool {\n    m[i] < m[\"x\ny\"]\n}\n",
         ))
         .join("\n");
         assert!(all.contains("num(&(((a / 2.0) + b   + a)))"), "{all}");
