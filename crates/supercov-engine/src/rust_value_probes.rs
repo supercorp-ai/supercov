@@ -232,9 +232,10 @@ fn operand(runtime: &str, expression: &ast::Expr) -> Option<String> {
         // Arithmetic without a known width takes its type from where it stands
         // (`n < 1 << 83`, `n` a `u128`): evaluated apart, it is an `i32`,
         // and may overflow where the original does not.
-        _ if pure(expression) && !needs_context(expression) => {
-            Some(format!("{runtime}::num(&({}))", expression.syntax().text()))
-        }
+        _ if pure(expression) && !needs_context(expression) => Some(format!(
+            "{runtime}::num(&({}))",
+            crate::rust_instrumenter::on_one_line(expression.syntax())?
+        )),
         _ => None,
     }
 }
@@ -465,6 +466,33 @@ mod tests {
         let negative = placed("fn n(a: i8) -> i8 { a * -2 }\n").join("\n");
         assert!(negative.contains("rt::Num::LitInt(-2)"), "{negative}");
         assert!(placed("fn broken( {").is_empty());
+    }
+
+    /// An operand read again adds no line: strsim's `(a\n + b) / 3.0` moved
+    /// every later line, and with them its doctests' names, which the strong
+    /// pass then could not find. A token that spans lines is not read.
+    #[test]
+    fn operands_are_read_on_one_line() {
+        let all = placed(concat!(
+            "fn f(a: f64, b: f64) -> f64 {\n",
+            "    ((a / 2.0)\n        + b // the rest\n        + a)\n        / 3.0\n",
+            "}\n",
+            "fn g(m: &[u8], i: usize) -> bool {\n    m[i] < m[\"x\ny\"]\n}\n",
+        ))
+        .join("\n");
+        assert!(all.contains("num(&(((a / 2.0) + b   + a)))"), "{all}");
+        assert!(!all.contains("// the rest"), "{all}");
+        let reads = all
+            .match_indices("num(&(")
+            .map(|(at, _)| &all[at..])
+            .collect::<Vec<_>>();
+        assert!(
+            reads
+                .iter()
+                .all(|read| !read[..read.find("))").unwrap_or(read.len())].contains('\n')),
+            "{all}"
+        );
+        assert!(!all.contains("\"x\ny\""), "{all}");
     }
 
     /// Operands that are not pure, and literals of every kind, beside pure

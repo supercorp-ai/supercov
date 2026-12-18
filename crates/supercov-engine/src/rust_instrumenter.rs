@@ -489,6 +489,21 @@ fn never_empty_naming(iterable: &ast::Expr, constants: bool) -> bool {
 }
 
 /// Report whether a probe placed at this node could not run correctly.
+/// `node`'s tokens on one line, its comments left out. Code the
+/// instrumenter copies must not add a line: every line after it would move,
+/// and with them a doctest's name, a panic's location and `line!()`. `None`
+/// where a token of its own spans lines (a string literal).
+pub(crate) fn on_one_line(node: &ra_ap_syntax::SyntaxNode) -> Option<String> {
+    node.descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .map(|token| match token.kind() {
+            SyntaxKind::WHITESPACE | SyntaxKind::COMMENT => Some(" ".to_owned()),
+            _ if token.text().contains('\n') => None,
+            _ => Some(token.text().to_owned()),
+        })
+        .collect()
+}
+
 pub(crate) fn cannot_carry_probe(node: &ra_ap_syntax::SyntaxNode) -> bool {
     in_const_context(node) || in_global_allocator(node)
 }
@@ -3815,8 +3830,12 @@ fn probe_insertions(
             continue;
         }
         if assertion_argument_count(root, *arguments) == 1 {
+            // `stringify!` reads tokens: the same message from one line. A
+            // condition with a string over lines keeps its own text.
             let range = condition.syntax().text_range();
-            let original = &source[usize::from(range.start())..usize::from(range.end())];
+            let original = on_one_line(condition.syntax()).unwrap_or_else(|| {
+                source[usize::from(range.start())..usize::from(range.end())].to_owned()
+            });
             push_direct(
                 &mut insertions,
                 usize::from(range.end()),
@@ -4881,6 +4900,42 @@ fn classify(value: Option<bool>, fallback: bool) -> bool {
         );
         assert!(transformed.code.contains("&& let Some(inner) = value &&"));
         assert!(!transformed.code.contains("condition((let"));
+    }
+
+    /// A message supplied for an `assert!` over lines is written on one
+    /// line: the copy moved every later line of smallvec's `lib.rs`, and a
+    /// doctest's name with them. `stringify!` reads tokens, so the message is
+    /// the macro's own.
+    #[test]
+    fn a_multiline_assertion_message_adds_no_line() {
+        let source = "fn f(a: usize, b: usize) {\n    assert!(\n        a == b * 2 // why\n            && b > 1\n    );\n}\n/// ```\n/// assert!(true);\n/// ```\nfn g() {}\n";
+        let transformed =
+            instrument_rust_source("src/a.rs", source, "crate::__supercov_runtime_v1").unwrap();
+        assert!(
+            transformed
+                .code
+                .contains(r#", "assertion failed: {}", stringify!(a == b * 2   && b > 1)"#),
+            "{}",
+            transformed.code
+        );
+        assert_eq!(
+            transformed
+                .code
+                .lines()
+                .position(|line| line.contains("fn g()")),
+            source.lines().position(|line| line.contains("fn g()")),
+            "{}",
+            transformed.code
+        );
+        // A string over lines is its own token: the message keeps its text.
+        let string = "fn h(s: &str) {\n    assert!(\n        s == \"a\nb\"\n    );\n}\n";
+        let transformed =
+            instrument_rust_source("src/a.rs", string, "crate::__supercov_runtime_v1").unwrap();
+        assert!(
+            transformed.code.contains("stringify!(s == \"a\nb\")"),
+            "{}",
+            transformed.code
+        );
     }
 
     #[test]
