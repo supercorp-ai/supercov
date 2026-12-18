@@ -105,6 +105,7 @@ pub mod run_view;
 pub mod rust_build_cache;
 mod rust_cargo_config_model;
 pub mod rust_cargo_configuration;
+pub mod rust_gate;
 pub mod rust_instrumenter;
 mod rust_libtest_report;
 mod rust_mutants;

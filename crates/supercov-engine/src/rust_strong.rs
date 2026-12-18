@@ -1217,10 +1217,9 @@ fn cargo_build(
             .args(&arguments)
             .current_dir(&project.workspace_root)
             .env("CARGO_TARGET_DIR", &project.target_directory)
-            .env(
-                "RUSTFLAGS",
-                crate::rust_test_runner::capped_rustflags(project, invocation),
-            ),
+            .envs(crate::rust_test_runner::project_build_environment(
+                project, invocation,
+            )),
         None,
         stop,
     )
@@ -2050,13 +2049,9 @@ impl Nextest {
     ) -> Result<Self, String> {
         let position = invocation.command_position();
         let prefix = invocation.arguments[..position].to_vec();
-        let environment = [
-            ("CARGO_TARGET_DIR".to_owned(), target.display().to_string()),
-            (
-                "RUSTFLAGS".to_owned(),
-                crate::rust_test_runner::capped_rustflags(project, invocation),
-            ),
-        ];
+        let mut environment =
+            crate::rust_test_runner::project_build_environment(project, invocation);
+        environment.push(("CARGO_TARGET_DIR", target.into()));
         let (kept, build) = Self::options(invocation);
         let metadata = target.join("supercov-nextest");
         // fault-site: rust-strong.prepare.create-dir-all
@@ -2180,7 +2175,7 @@ struct DoctestCommand {
     arguments: Vec<String>,
     workspace: PathBuf,
     target: PathBuf,
-    rustflags: String,
+    environment: Vec<(&'static str, std::ffi::OsString)>,
     /// All examples in this build, including ones outside the plan.
     listings: Mutex<BTreeMap<String, Vec<String>>>,
 }
@@ -2233,7 +2228,7 @@ impl DoctestCommand {
             arguments,
             workspace: project.workspace_root.clone(),
             target: target.to_path_buf(),
-            rustflags: crate::rust_test_runner::capped_rustflags(project, invocation),
+            environment: crate::rust_test_runner::project_build_environment(project, invocation),
             listings: Mutex::default(),
         }
     }
@@ -2245,7 +2240,7 @@ impl DoctestCommand {
             .args(["-p", package, "--"])
             .current_dir(&self.workspace)
             .env("CARGO_TARGET_DIR", &self.target)
-            .env("RUSTFLAGS", &self.rustflags);
+            .envs(self.environment.iter().cloned());
         command
     }
 

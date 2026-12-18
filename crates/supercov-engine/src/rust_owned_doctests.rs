@@ -59,8 +59,9 @@ use crate::{
     coverage_report::{ExecutionScope, RawTestResult, TestProvenance},
     rust_project::PreparedRustProject,
     rust_test_runner::{
-        CargoTestInvocation, RustCargoExecutionSelection, RustTestRunnerError, capped_rustflags,
-        instrumented_stack_environment, io_error, relative_source, rustc_sysroot, snapshot_reader,
+        CargoTestInvocation, RustCargoExecutionSelection, RustTestRunnerError,
+        instrumented_stack_environment, io_error, project_build_environment, relative_source,
+        rustc_sysroot, snapshot_reader,
     },
 };
 
@@ -266,7 +267,7 @@ pub(crate) fn run_doctests(
             .args(&selection.doctest_arguments)
             .current_dir(&project.workspace_root)
             .env("CARGO_TARGET_DIR", &project.target_directory)
-            .env("RUSTFLAGS", capped_rustflags(project, invocation))
+            .envs(project_build_environment(project, invocation))
             .env("RUSTDOC", &program)
             .env(WRAPPER_ROOT_ENV, root)
             .env(REAL_RUSTDOC_ENV, &real_rustdoc)

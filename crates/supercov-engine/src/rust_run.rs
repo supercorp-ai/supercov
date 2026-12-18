@@ -435,6 +435,11 @@ fn run_direct_rust_timed(
         let cache_read_ms = elapsed_ms(cache_started);
         let mut copy_ms = 0.0;
         let reused_build = cached.is_some();
+        // A cold build, started while the workspace is instrumented
+        // (`EarlyTestBuild`): with no target directory yet, every crate of
+        // the workspace is built after its sources are in place.
+        let mut early = None;
+        let cold = !target_directory.exists();
         let mut project = if let Some(cached) = cached {
             let _ = writeln!(
                 diagnostics,
@@ -480,6 +485,17 @@ fn run_direct_rust_timed(
                     )
                 })
                 .unwrap_or_default();
+            if cold && compiler.is_some() && learned.is_none() {
+                let gate = root.join(".supercov/work").join(&request.run_id);
+                // fault-site: rust-run.gate-directory
+                fs::create_dir_all(&gate).map_err(|error| error.to_string())?;
+                early = crate::rust_test_runner::EarlyTestBuild::start(
+                    &workspace,
+                    &target_directory,
+                    gate.join("rustc-gate"),
+                    command,
+                );
+            }
             prepare_with_compiler(
                 &workspace,
                 roots.as_ref(),
@@ -515,12 +531,16 @@ fn run_direct_rust_timed(
                 );
                 (0, 0.0)
             } else {
+                if let Some(early) = early.take() {
+                    early.open().map_err(|error| error.to_string())?;
+                }
                 let built = crate::rust_test_runner::build_prepared_rust_tests(
                     &project,
                     command,
                     diagnostics,
-                )
-                .map_err(|error| error.to_string())?;
+                );
+                crate::rust_test_runner::forget_early_build(&project.target_directory);
+                let built = built.map_err(|error| error.to_string())?;
                 write_rust_build_cache(
                     &root,
                     &workspace,
@@ -582,6 +602,9 @@ fn run_direct_rust_timed(
         let before = crate::workspace::workspace_output_baseline(&workspace)
             .map_err(|error| error.to_string())?;
         let mut events = crate::coverage_report::AttemptEvents::default();
+        if let Some(early) = early.take() {
+            early.open().map_err(|error| error.to_string())?;
+        }
         // Parse the text captured before the build while Cargo runs. The
         // command deadline covers the command alone, even if parsing ends last.
         let (run, expired, source_manifest) = std::thread::scope(|scope| {
@@ -604,6 +627,7 @@ fn run_direct_rust_timed(
                 diagnostics,
                 &mut events,
             );
+            crate::rust_test_runner::forget_early_build(&project.target_directory);
             let expired = deadline.passed();
             drop(deadline);
             (

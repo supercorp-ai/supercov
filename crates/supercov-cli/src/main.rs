@@ -274,6 +274,14 @@ fn main() -> ExitCode {
     // The CLI's own fault sites, named before any fault is read.
     supercov_engine::fault::name_sites(include!(concat!(env!("OUT_DIR"), "/fault_sites.rs")));
     let os_arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    // Cargo's compiler for an instrumented workspace's crates: named apart,
+    // and every argument is the compiler's.
+    if std::env::args_os()
+        .next()
+        .is_some_and(|program| supercov_engine::rust_gate::invoked_as_gate(Path::new(&program)))
+    {
+        return ExitCode::from(supercov_engine::rust_gate::run(os_arguments).clamp(0, 255) as u8);
+    }
     // nextest's target runner for the owned frontend: test arguments pass
     // through untouched, so dispatch before anything reads them as UTF-8.
     if os_arguments.first().is_some_and(|argument| {

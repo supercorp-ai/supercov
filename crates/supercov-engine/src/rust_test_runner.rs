@@ -1208,29 +1208,180 @@ fn build_owned_arguments(arguments: Vec<String>) -> Result<Vec<String>, RustTest
     Ok(kept)
 }
 
-fn build_test_artifacts(
-    project: &PreparedRustProject,
+/// `cargo test --no-run` for `invocation`, into Supercov's target
+/// directory, reading Cargo's JSON.
+fn test_build_command(
+    workspace_root: &Path,
+    target_directory: &Path,
+    collector: Option<PathBuf>,
     lint_invocation: &CargoTestInvocation,
-) -> Result<Vec<TestArtifact>, RustTestRunnerError> {
+) -> Result<Command, RustTestRunnerError> {
     let mut invocation = lint_invocation.clone();
     invocation.arguments = build_owned_arguments(invocation.arguments)?;
     invocation
         .arguments
         .extend(["--no-run".into(), "--message-format=json".into()]);
+    let plan = crate::rust_cargo_configuration::resolve_cargo_runner_plan(
+        workspace_root,
+        workspace_root,
+        lint_invocation,
+    )
+    .ok();
     // The instrumented workspace is ephemeral and its sources are generated,
     // so the HOST crate's lint policy must not reject them: serde builds with
     // `#![deny(warnings)]`, and http's `if ({ frame ... })` decision wrapping
     // trips `unused_parens` into a hard error under it. Capping lints to warn
     // changes nothing about the user's own `cargo test` runs. The user's
     // RUSTFLAGS are preserved ahead of the cap.
-    let output = Command::new(&invocation.program)
+    let mut command = Command::new(&invocation.program);
+    command
         .args(invocation.arguments)
-        .current_dir(&project.workspace_root)
-        .env("CARGO_TARGET_DIR", &project.target_directory)
-        .env("RUSTFLAGS", capped_rustflags(project, lint_invocation))
+        .current_dir(workspace_root)
+        .env("CARGO_TARGET_DIR", target_directory)
+        .envs(build_environment(
+            target_directory,
+            collector.as_deref(),
+            plan.as_ref(),
+        ));
+    Ok(command)
+}
+
+/// A cold `cargo test` build started before the workspace is instrumented:
+/// the dependencies build meanwhile, and each workspace crate waits at the
+/// gate (`rust_gate`) for its instrumented sources.
+pub(crate) struct EarlyTestBuild {
+    target_directory: PathBuf,
+    gate: Option<crate::rust_gate::Gate>,
+    child: Option<std::process::Child>,
+    output: Option<std::thread::JoinHandle<(Vec<u8>, Vec<u8>)>>,
+}
+
+static EARLY_BUILDS: std::sync::Mutex<Vec<EarlyTestBuild>> = std::sync::Mutex::new(Vec::new());
+
+impl EarlyTestBuild {
+    /// Starts the build `command` makes in a run that instruments
+    /// `workspace_root` with the native collector, when the run builds its
+    /// libtest binaries with Cargo.
+    pub(crate) fn start(
+        workspace_root: &Path,
+        target_directory: &Path,
+        gate: PathBuf,
+        command: &[String],
+    ) -> Option<Self> {
+        let invocation = cargo_invocation(workspace_root, command).ok()?;
+        if invocation.kind != RustCargoCommandKind::CargoTest
+            || !rust_cargo_execution_selection(&invocation)
+                .ok()?
+                .run_libtests
+        {
+            return None;
+        }
+        let collector = workspace_root.join(crate::rust_runtime::COLLECTOR_DIR);
+        let mut build = test_build_command(
+            workspace_root,
+            target_directory,
+            Some(collector),
+            &invocation,
+        )
+        .ok()?;
+        let gate = crate::rust_gate::Gate::new(gate);
+        let mut child = build
+            .env(crate::rust_gate::GATE_ENV, gate.file())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        let (mut stdout, mut stderr) = (child.stdout.take()?, child.stderr.take()?);
+        let output = std::thread::spawn(move || {
+            use std::io::Read;
+            let errors = std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = stderr.read_to_end(&mut bytes);
+                bytes
+            });
+            let mut bytes = Vec::new();
+            let _ = stdout.read_to_end(&mut bytes);
+            (bytes, errors.join().unwrap_or_default())
+        });
+        Some(Self {
+            target_directory: target_directory.to_owned(),
+            gate: Some(gate),
+            child: Some(child),
+            output: Some(output),
+        })
+    }
+
+    /// The workspace is ready: the build goes on, and the run's own build
+    /// step takes its output.
+    pub(crate) fn open(mut self) -> std::io::Result<()> {
+        self.gate.take().expect("an unopened gate").open()?;
+        EARLY_BUILDS
+            .lock()
+            .expect("no build panics holding it")
+            .push(self);
+        Ok(())
+    }
+
+    fn output(mut self) -> std::io::Result<std::process::Output> {
+        let status = self.child.take().expect("a started build").wait()?;
+        let (stdout, stderr) = self
+            .output
+            .take()
+            .expect("a started build")
+            .join()
+            .unwrap_or_default();
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// The build started into `target_directory`, when one was.
+    fn take(target_directory: &Path) -> Option<Self> {
+        let mut builds = EARLY_BUILDS.lock().expect("no build panics holding it");
+        let at = builds
+            .iter()
+            .position(|build| build.target_directory == target_directory)?;
+        Some(builds.swap_remove(at))
+    }
+}
+
+impl Drop for EarlyTestBuild {
+    /// Unused, it is shut and ends without compiling the workspace.
+    fn drop(&mut self) {
+        drop(self.gate.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+        if let Some(output) = self.output.take() {
+            let _ = output.join();
+        }
+    }
+}
+
+/// Ends a build started into `target_directory` that no build step took.
+pub(crate) fn forget_early_build(target_directory: &Path) {
+    drop(EarlyTestBuild::take(target_directory));
+}
+
+fn build_test_artifacts(
+    project: &PreparedRustProject,
+    lint_invocation: &CargoTestInvocation,
+) -> Result<Vec<TestArtifact>, RustTestRunnerError> {
+    let output = match EarlyTestBuild::take(&project.target_directory) {
+        Some(early) => early.output(),
+        None => test_build_command(
+            &project.workspace_root,
+            &project.target_directory,
+            project.collector_directory(),
+            lint_invocation,
+        )?
         // fault-site: rust-test-runner.build-test-artifacts
-        .launch_output()
-        .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
+        .launch_output(),
+    }
+    .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
     if !output.status.success() {
         // With --message-format=json the compiler's diagnostics travel on
         // stdout as JSON and Cargo's own summary on stderr; show both, or a
@@ -2071,6 +2222,42 @@ fn library_path_environment(
     }
 }
 
+/// What every build of the instrumented workspace gives Cargo: the flags
+/// (`flags_for`), and, with the native collector, the gate every workspace
+/// crate compiles through (`rust_gate`), the same in every build so that one
+/// build's crates are fresh in the next.
+pub(crate) fn build_environment(
+    target_directory: &Path,
+    collector: Option<&Path>,
+    plan: Option<&crate::rust_cargo_configuration::RustCargoRunnerPlan>,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    let mut environment = vec![("RUSTFLAGS", flags_for(collector, plan).into())];
+    if collector.is_some()
+        && let Ok(gate) = crate::rust_gate::program(target_directory)
+    {
+        environment.push(("RUSTC_WORKSPACE_WRAPPER", gate.into_os_string()));
+    }
+    environment
+}
+
+/// `build_environment` for `project`.
+pub(crate) fn project_build_environment(
+    project: &PreparedRustProject,
+    invocation: &CargoTestInvocation,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    let plan = crate::rust_cargo_configuration::resolve_cargo_runner_plan(
+        &project.workspace_root,
+        &project.workspace_root,
+        invocation,
+    )
+    .ok();
+    build_environment(
+        &project.target_directory,
+        project.collector_directory().as_deref(),
+        plan.as_ref(),
+    )
+}
+
 /// The compiler's flags for what Supercov builds: the project's own, with no
 /// lint reported. What is compiled is the rewritten source, and a lint on it
 /// is about Supercov's text: `cargo nextest run`, which shows its build,
@@ -2082,21 +2269,8 @@ fn library_path_environment(
 /// type" warnings, and wasm32 drops `dylib` and `proc-macro`, so with every
 /// lint allowed it cannot read the answer and stops. The probes'
 /// parentheses, the one lint they raise, are allowed by name.
-pub(crate) fn capped_rustflags(
-    project: &PreparedRustProject,
-    invocation: &CargoTestInvocation,
-) -> String {
-    let plan = crate::rust_cargo_configuration::resolve_cargo_runner_plan(
-        &project.workspace_root,
-        &project.workspace_root,
-        invocation,
-    )
-    .ok();
-    flags_for_plan(project, plan.as_ref())
-}
-
-pub(crate) fn flags_for_plan(
-    project: &PreparedRustProject,
+fn flags_for(
+    collector: Option<&Path>,
     plan: Option<&crate::rust_cargo_configuration::RustCargoRunnerPlan>,
 ) -> String {
     let wasm = plan.is_some_and(|plan| {
@@ -2120,9 +2294,9 @@ pub(crate) fn flags_for_plan(
     } else {
         "--cap-lints=allow"
     });
-    if let Some(dir) = project.collector_directory() {
+    if let Some(dir) = collector {
         rustflags.push_str(&format!(" --cfg={} ", crate::rust_runtime::COLLECTOR_CFG));
-        rustflags.push_str(&crate::rust_runtime::collector_flags(&dir).join(" "));
+        rustflags.push_str(&crate::rust_runtime::collector_flags(dir).join(" "));
     }
     rustflags
 }
