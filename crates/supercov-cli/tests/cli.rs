@@ -19847,7 +19847,15 @@ fn a_crate_builds_with_the_rustflags_its_cargo_configuration_sets() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(output.status.success(), "{text}");
-        assert!(text.contains("1 passed"), "{text}");
+        let file = format!(".supercov/runs/{}/test-executions.json", project.latest());
+        let executions: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
+        let tests = executions["tests"].as_array().unwrap();
+        assert_eq!(tests.len(), 1, "{executions}");
+        assert_eq!(
+            tests[0]["test"]["name"],
+            "src/lib.rs::tests::sees_its_configured_flag"
+        );
+        assert_eq!(tests[0]["passed"], true, "{executions}");
     };
     configured(&["--", "cargo", "test", "--lib"]);
     if nextest_installed() {
