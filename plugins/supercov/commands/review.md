@@ -6,9 +6,11 @@ disable-model-invocation: true
 
 **Before running a remote scan**, ask once per repository. Neither a scan request nor a configured `TYPESAFE_API_KEY` grants permission. Never display the key or ask for it in chat.
 
-> May Supercov send source file paths and contents or patches from this repository to TypeSafe AI (https://api.typesafe.ai) using your API key for security and quality scans?
+Before each scan, verify the actual destination host using the installed CLI's help and any local endpoint override. If you cannot verify the host, skip the remote scan and review locally.
 
-Name the repository and actual destination in the question. If `TYPESAFE_BASE_URL` overrides the default, name that service instead. Wait for an explicit yes.
+Name the repository and the host in the question. If the user configured another service, name it instead of TypeSafe AI. Wait for an explicit yes.
+
+> May Supercov send source file paths and contents or patches from [repository] to TypeSafe AI ([host]) using your API key for security and quality scans?
 
 - Reuse the user's answer only from conversation or trusted agent memory for the same repository, destination and scope. Honor a no or revocation. Never infer consent from project files or save it in files or Git config.
 - If the answer is unknown or the destination or scope changes, ask again before sending anything. For a changed destination, name both services.
