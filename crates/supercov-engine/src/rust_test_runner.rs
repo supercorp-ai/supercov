@@ -646,6 +646,34 @@ fn nextest_shared_option(argument: &str) -> Option<(NextestOption, bool)> {
     }
 }
 
+/// Keep the build independent of which tests nextest will select. Walk
+/// whole options so a value that looks like a filter stays with its flag.
+/// Leave opaque wrappers and unrecognized options keyed on the full command.
+pub(crate) fn nextest_build_command(command: &[String]) -> Option<String> {
+    let end = command
+        .windows(2)
+        .position(|pair| pair == ["nextest", "run"])?
+        + 2;
+    if executable_name(&command[0]) != "cargo" {
+        return None;
+    }
+    let mut build = command[..end].to_vec();
+    let mut args = &command[end..];
+    while let Some(argument) = args.first() {
+        let takes_value = nextest_run_only_option(argument)
+            .or_else(|| nextest_shared_option(argument).map(|(_, separate)| separate))?;
+        let (words, tail) = args.split_at_checked(1 + usize::from(takes_value))?;
+        let name = argument.split('=').next().unwrap();
+        if !matches!(name, "--partition" | "--filterset" | "--filter-expr")
+            && !name.starts_with("-E")
+        {
+            build.extend_from_slice(words);
+        }
+        args = tail;
+    }
+    Some(build.join("\0"))
+}
+
 /// Reprojects a pinned `nextest run` invocation into the stable machine-readable
 /// `nextest list` contract. Selection/build/configuration arguments are kept
 /// byte-for-byte. Runner and presentation arguments are removed because they
