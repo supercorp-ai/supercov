@@ -485,7 +485,7 @@ fn run_direct_rust_timed(
                 roots.as_ref(),
                 cfg.as_ref(),
                 compiler,
-                Some(&root),
+                Some((&root, &request.run_id)),
             )
             .map_err(|error| error.to_string())?
         };
