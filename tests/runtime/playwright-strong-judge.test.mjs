@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { key, writeJson } from "../../runtime/javascript/playwrightStrong.mjs";
+import { attemptPath, baselineOf, key, settleAttempt, writeJson } from "../../runtime/javascript/playwrightStrong.mjs";
 
 const reporter = new URL("../../runtime/javascript/playwrightStrongReporter.mjs", import.meta.url).pathname;
 
@@ -242,4 +242,44 @@ test("output outside any test is passed on; a test's own is not", async () => {
   }
   assert.deepEqual(out, ["Type error: a build that failed\n"]);
   assert.deepEqual(err, ["the server's own error\n"]);
+});
+
+test("Playwright teardown after a stop cannot settle a control or the last candidate", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "supercov-stop-"));
+  const shared = join(directory, "playwright");
+  const round = join(shared, "main");
+  const resultsPath = join(directory, "results.jsonl");
+  const pass = { shared, round, resultsPath };
+  const id = "log.js#1";
+  try {
+    writeFileSync(resultsPath, "");
+    writeJson(join(round, "worker.json"), { kind: "main", baselines: true });
+    writeJson(join(round, "mutants", key(id) + ".json"), { id, tests: ["loads"] });
+    const running = join(round, "running");
+    const lock = join(round, "lock");
+    const attempt = { invocation: "1", original: "loads", running, lock, worker: 1, startedAt: Date.now() };
+    writeFileSync(join(directory, "stopped-at"), String(Date.now()));
+    for (const [kind, outcome] of [["baseline", "failed"], ["mutant", "passed"], ["mutant", "failed"]]) {
+      const testId = kind + outcome;
+      writeFileSync(running, "");
+      writeFileSync(lock, "");
+      const inflight = join(round, "inflight", key(id), "1-" + key(testId));
+      if (kind === "mutant") writeJson(inflight, 1);
+      const ended = settleAttempt(pass, { ...attempt, kind, outcome, testId, id });
+      assert.equal(readFileSync(resultsPath, "utf8"), "");
+      assert.equal(baselineOf(pass, "loads"), undefined);
+      assert.equal(ended.outcome, "interrupted");
+      assert.equal(JSON.parse(readFileSync(attemptPath(pass, "1", testId))).outcome, "interrupted");
+      for (const path of [running, lock, inflight, join(round, "passed", key(id), key("loads"))])
+        assert.equal(existsSync(path), false);
+    }
+    const ran = spawnSync(process.execPath, ["--input-type=module", "-e",
+      `import {strongClaim} from ${JSON.stringify(new URL("../../runtime/javascript/playwrightStrong.mjs", import.meta.url))}; if (await strongClaim({}) !== null) process.exitCode = 1;`], {
+      env: { ...process.env, SUPERCOV_STRONG_PLAN: join(directory, "plan.json"), SUPERCOV_STRONG_RESULTS: resultsPath },
+      encoding: "utf8",
+    });
+    assert.equal(ran.status, 0, ran.stderr);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

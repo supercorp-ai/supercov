@@ -1858,6 +1858,13 @@ function groupAttempt(pass, shape, claim, original, test, configured) {
     return { kind: "mutant", id: claim.id, mutant: claim.mutant, baselineMs, limitMs, timeoutFactor: shape.timeoutFactor, ...(cold ? { cold } : {}), ...(bystander ? { bystander } : {}) };
 }
 
+// The CLI marks the stop before it takes down browsers and servers.
+// The round's judge checks this too, but workers can write verdicts
+// immediately, before the judge ever sees their attempts.
+function stopping(pass) {
+    return existsSync(resolve(dirname(pass.resultsPath), "stopped-at"));
+}
+
 /**
  * What this copy of a test does: `undefined` outside strong mode, `null` to
  * skip, else its attempt: a control (no mutant, `-`) or the mutant it took
@@ -1868,6 +1875,8 @@ export async function strongClaim(testInfo) {
     const pass = strongPass();
     if (!pass)
         return undefined;
+    if (stopping(pass))
+        return null;
     const started = Date.now();
     const shape = loadWorker(pass);
     // A project others start from runs as it is.
@@ -2126,14 +2135,19 @@ export function settleAttempt(pass, attempt) {
         rmSync(attempt.lock, { recursive: true, force: true });
     const beside = attempt.besideAtStart || existsSync(`${pass.round}/beside/${attempt.invocation}-${key(attempt.testId)}`);
     const ended = { ...attempt, beside, endedAt: Date.now() };
+    if (attempt.kind === "mutant")
+        rmSync(`${pass.round}/inflight/${key(attempt.id)}/${attempt.worker}-${key(attempt.testId)}`, { force: true });
+    if (stopping(pass))
+        ended.outcome = "interrupted";
     writeJson(attemptPath(pass, attempt.invocation, attempt.testId), ended);
+    if (ended.outcome === "interrupted")
+        return ended;
     const test = attempt.original;
     const shape = loadWorker(pass);
     if (attempt.kind !== "mutant") {
         settleControl(pass, ended, shape);
         return ended;
     }
-    rmSync(`${pass.round}/inflight/${key(attempt.id)}/${attempt.worker}-${key(attempt.testId)}`, { force: true });
     const entry = mutantOf(pass, attempt.id);
     const verdict = (status, reason) => ({ id: attempt.id, status, killedBy: test, reason: `${reason}${suffix(shape, entry)}`, tests: 1, durationMs: ended.endedAt - ended.startedAt });
     if (attempt.pageTimeout === true) {

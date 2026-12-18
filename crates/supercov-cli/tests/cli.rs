@@ -27639,6 +27639,59 @@ fn mutants_say_how_far_the_tests_got_toward_killing_each() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn removing_an_array_copy_can_expose_the_callers_array() {
+    let project = Project::empty("array-copy");
+    project.write(
+        "package.json",
+        r#"{ "name": "array-copy", "type": "module" }"#,
+    );
+    project.write(
+        "src/copy.js",
+        r#"export function visible(items) {
+  return items.filter(Boolean);
+}
+export function copy(items) {
+  return items.slice();
+}
+"#,
+    );
+    project.write(
+        "test/copy.test.js",
+        r#"import assert from "node:assert/strict";
+import test from "node:test";
+import { visible, copy } from "../src/copy.js";
+test("adding a visible item leaves the input alone", () => {
+  const items = [1];
+  visible(items).push(2);
+  assert.deepEqual(items, [1]);
+});
+test("an empty copy is independent", () => {
+  const items = [];
+  assert.notEqual(copy(items), items);
+});
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("array copies");
+    project
+        .supercov_with(&["--", "node", "--test"], &[("SUPERCOV_MUTANTS", "1")])
+        .succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    let statuses = strong_statuses(&project);
+    let copies = statuses
+        .iter()
+        .filter(|(id, _)| id.ends_with(":MethodExpression:removed"))
+        .collect::<Vec<_>>();
+    assert_eq!(copies.len(), 2, "{statuses:?} {reply}");
+    for (id, status) in copies {
+        assert_eq!(status, "killed", "{id} {statuses:?} {reply}");
+    }
+}
+
 /// node:test records its tests' evidence as a server process does, in
 /// records rather than snapshots: the values its probes saw are recorded
 /// with them, and decide its mutants as Mocha's snapshots do.
