@@ -789,8 +789,11 @@ for mutants, are not read.
   it without the mutant sets its limit, so a busier machine makes no
   timeout. For a switched mutant, an individual test whose baseline took
   under 100 ms can move to isolation after 2 s if the mutant has at least
-  40 s left. This first attempt decides nothing on expiry. The isolated
-  attempt gets a fresh control and the full limit.
+  40 s left. This first attempt decides nothing on expiry. Before
+  isolation the mutant goes on through its other tests, and one that fails
+  kills it (detected either way; on fastrand 11 of 30 timeouts, 11m17s to
+  7m46s). Otherwise the isolated attempt gets a fresh control and the full
+  limit.
   If a switched mutant timed out on its first test in an earlier
   run, the current first test can start in isolation. It still gets a
   baseline, a fresh run without the mutant and the full time limit. A
