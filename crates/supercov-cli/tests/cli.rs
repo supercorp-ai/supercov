@@ -19885,21 +19885,33 @@ fn a_crate_builds_with_the_rustflags_its_cargo_configuration_sets() {
     // An empty `RUSTFLAGS` is the user's choice, and Cargo honours it.
     assert!(output.contains("1 failed"), "{output}");
     // Run as `supercov_with` runs it, but with no `RUSTFLAGS` of the test's.
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_supercov"))
-        .args(["--", "cargo", "test", "--lib"])
-        .current_dir(&project.root)
-        .env_remove("RUSTFLAGS")
-        .env_remove("SUPERCOV_SOURCE_ROOTS")
-        .env_remove("SUPERCOV_TEST_KIND")
-        .output()
-        .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.status.success(), "{text}");
-    assert!(text.contains("1 passed"), "{text}");
+    let configured = |args: &[&str]| {
+        let output = project
+            .supercov_command(args)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{text}");
+        let file = format!(".supercov/runs/{}/test-executions.json", project.latest());
+        let executions: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
+        let tests = executions["tests"].as_array().unwrap();
+        assert_eq!(tests.len(), 1, "{executions}");
+        assert_eq!(
+            tests[0]["test"]["name"],
+            "src/lib.rs::tests::sees_its_configured_flag"
+        );
+        assert_eq!(tests[0]["passed"], true, "{executions}");
+    };
+    configured(&["--", "cargo", "test", "--lib"]);
+    if nextest_installed() {
+        configured(&["--", "cargo", "nextest", "run", "--lib"]);
+    }
 }
 
 /// A Ruby new enough for Supercov's Ruby frontend (3.3 or newer).
@@ -20857,14 +20869,14 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // read, an attempt's evidence listed.
                 "fs.create_dir_all#rust-owned-nextest.attempts => rust-owned-nextest.attempts",
                 "fs.canonicalize#12",
-                "fs.canonicalize#5@3",
+                "fs.canonicalize#5@2",
                 "fs.read_dir#8",
                 "fs.read#7",
                 "fs.read_dir#9",
-                // nextest's version, rustc through Cargo's configuration,
+                // nextest's version, rustc after initial source discovery,
                 // the test list, Cargo's metadata, the run.
                 "spawn#rust-owned-nextest.run-nextest.launch-output-1 => rust-owned-nextest.run-nextest.launch-output-1",
-                "spawn#rust-cargo-configuration.compiler-host@3 => rust-cargo-configuration.compiler-host",
+                "spawn#rust-cargo-configuration.compiler-host@2 => rust-cargo-configuration.compiler-host",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-2 => rust-owned-nextest.run-nextest.launch-output-2",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-3 => rust-owned-nextest.run-nextest.launch-output-3",
                 "spawn#child-signal-guard.status => child-signal-guard.status",

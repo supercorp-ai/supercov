@@ -581,28 +581,40 @@ fn run_direct_rust_timed(
         )?;
         let before = crate::workspace::workspace_output_baseline(&workspace)
             .map_err(|error| error.to_string())?;
-        let deadline = crate::child_signal_guard::Deadline::start(
-            supervision.timeout,
-            supervision.termination_grace,
-        );
         let mut events = crate::coverage_report::AttemptEvents::default();
-        let run = run_project_tests(
-            &project,
-            command,
-            request,
-            rust_workers.as_ref(),
-            &runner_environment,
-            crate::rust_test_runner::CaseOptions {
-                interval: supervision.diagnostic_interval,
-                timeout,
-                publish_on_cancel: true,
-            },
-            diagnostics,
-            &mut events,
-        );
+        // Parse the text captured before the build while Cargo runs. The
+        // command deadline covers the command alone, even if parsing ends last.
+        let (run, expired, source_manifest) = std::thread::scope(|scope| {
+            let inputs = scope.spawn(move || source_inputs.manifest());
+            let deadline = crate::child_signal_guard::Deadline::start(
+                supervision.timeout,
+                supervision.termination_grace,
+            );
+            let run = run_project_tests(
+                &project,
+                command,
+                request,
+                rust_workers.as_ref(),
+                &runner_environment,
+                crate::rust_test_runner::CaseOptions {
+                    interval: supervision.diagnostic_interval,
+                    timeout,
+                    publish_on_cancel: true,
+                },
+                diagnostics,
+                &mut events,
+            );
+            let expired = deadline.passed();
+            drop(deadline);
+            (
+                run,
+                expired,
+                inputs.join().unwrap_or_else(crate::threads::rethrow),
+            )
+        });
         // Past the deadline the tests that ran are the run, and it ends as
         // a supervised command that timed out does.
-        let (mut run, build_manifest) = match (run, deadline.passed()) {
+        let (mut run, build_manifest) = match (run, expired) {
             (Ok((mut run, manifest)), Some(milliseconds))
                 if run.request.raw_results.iter().any(|raw| raw.role == "test") =>
             {
@@ -624,7 +636,6 @@ fn run_direct_rust_timed(
             }
             (Err(error), None) => return Err(error.to_string()),
         };
-        drop(deadline);
         if let Some(signal) = crate::child_signal_guard::cancelled() {
             run.exit_code = 128 + signal;
             let _ = writeln!(
@@ -710,7 +721,7 @@ fn run_direct_rust_timed(
         };
         let (raw, archived) = crate::lifecycle::archive_and_analyze(
             entries,
-            source_inputs.manifest(),
+            source_manifest,
             crate::rust_test_runner::archived_results(run.request.raw_results),
             events,
             &analysis_request,

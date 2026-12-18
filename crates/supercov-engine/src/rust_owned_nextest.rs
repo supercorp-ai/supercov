@@ -36,7 +36,7 @@ use crate::{
         parse_nextest_version_output,
     },
     rust_test_runner::{
-        CargoTestInvocation, RustTestRunnerError, capped_rustflags, instrumented_stack_environment,
+        CargoTestInvocation, RustTestRunnerError, flags_for_plan, instrumented_stack_environment,
         io_error, nextest_list_invocation, nextest_version_arguments, relative_source,
         snapshot_reader,
     },
@@ -155,13 +155,18 @@ pub(crate) fn run_nextest(
     let program = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(io_error)?;
+    // Resolve the compiler, targets and runners once for this invocation.
+    // The version check, listing, graph and run all use the same flags.
+    let resolved =
+        resolve_cargo_runner_plan(&project.workspace_root, &project.workspace_root, invocation);
+    let flags = flags_for_plan(project, resolved.as_ref().ok());
     let cargo = |arguments: &[String]| {
         let mut command = Command::new(&invocation.program);
         command
             .args(arguments)
             .current_dir(&project.workspace_root)
             .env("CARGO_TARGET_DIR", &project.target_directory)
-            .env("RUSTFLAGS", capped_rustflags(project, invocation))
+            .env("RUSTFLAGS", &flags)
             .env(crate::rust_runtime::RUN_ID_ENV, run_id)
             // Every test process descends from this one, through this
             // program as nextest's runner: a test that starts `wrangler dev`
@@ -200,9 +205,7 @@ pub(crate) fn run_nextest(
 
     // The target runner configuration: one entry per target nextest may run
     // for, each wrapping whatever runner the user had configured.
-    let plan =
-        resolve_cargo_runner_plan(&project.workspace_root, &project.workspace_root, invocation)
-            .map_err(|error| RustTestRunnerError::Context(error.to_string()))?;
+    let plan = resolved.map_err(|error| RustTestRunnerError::Context(error.to_string()))?;
     let runner_plan = RunnerPlan {
         token: project.probes.token.clone(),
         targets: plan

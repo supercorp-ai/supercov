@@ -1,0 +1,1 @@
+- Rust coverage parses the captured sources while Cargo runs. With nextest, Supercov resolves the compiler flags and target runners once per invocation.
