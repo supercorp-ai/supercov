@@ -98,8 +98,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/binaries
+      - run: |
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic moreutils >/dev/null 2>&1 || true
+          sudo sysctl kernel.perf_event_paranoid=1
+          echo "SPEED_PERF=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)" >> "$GITHUB_ENV"
       - name: Measure plain Cargo and both revisions
         env:
+          SPEED_DIAGNOSE: "1"
           SPEED_PROJECT: ${{ matrix.project }}
           SPEED_OUTPUT: ${{ runner.temp }}/results
           SUPERCOV_BINARIES: base=${{ runner.temp }}/binaries/base/supercov,candidate=${{ runner.temp }}/binaries/candidate/supercov
@@ -113,7 +118,7 @@ jobs:
           let reference;
           for (const { variant, status, run, kind } of samples) {
             assert.equal(status, 0);
-            if (variant === 'plain') continue;
+            if (variant === 'plain' || kind === 'diag') continue;
             const path = process.env.RUNNER_TEMP + '/project-' + variant + '/.supercov/runs/' + run + '/test-executions.json';
             const { tests } = JSON.parse(readFileSync(path));
             const cases = tests.map(t => [t.test.file, t.test.name, t.passed, !!t.skipped, t.attribution]);
@@ -125,10 +130,7 @@ jobs:
           JS
       - name: Where a test process's time goes (diagnostic)
         run: |
-          sudo apt-get install -y -qq linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
-          sudo sysctl kernel.perf_event_paranoid=1
-          perf=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)
-          node scripts/speed/rust-process-diag.mjs "$RUNNER_TEMP/project-plain" "$RUNNER_TEMP/project-candidate" "$perf" | tee "$RUNNER_TEMP/results/process-diag.txt"
+          node scripts/speed/rust-process-diag.mjs "$RUNNER_TEMP/project-plain" "$RUNNER_TEMP/project-candidate" ""  | tee "$RUNNER_TEMP/results/process-diag.txt"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
