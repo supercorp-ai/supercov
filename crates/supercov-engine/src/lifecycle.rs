@@ -1245,7 +1245,7 @@ pub(crate) fn publish_run_with_fault(
             // report analyses the evidence when a file is missing.
             [
                 scope.spawn(move || {
-                    let _diag = DiagLap("derived-index", std::time::Instant::now());
+                    let _diag = crate::DiagLap("derived-index", std::time::Instant::now());
                     let sections = early_sections.map_or_else(
                         || crate::coverage_index::coverage_index_sections(report),
                         |early| early.join().unwrap_or_else(crate::threads::rethrow),
@@ -1261,7 +1261,7 @@ pub(crate) fn publish_run_with_fault(
                     }
                 }),
                 scope.spawn(move || {
-                    let _diag = DiagLap("derived-spans", std::time::Instant::now());
+                    let _diag = crate::DiagLap("derived-spans", std::time::Instant::now());
                     if crate::run_store::write_statement_spans(derived, report).is_err() {
                         let _ = fs::remove_file(
                             derived
@@ -1271,7 +1271,7 @@ pub(crate) fn publish_run_with_fault(
                     }
                 }),
                 scope.spawn(move || {
-                    let _diag = DiagLap("derived-assessment", std::time::Instant::now());
+                    let _diag = crate::DiagLap("derived-assessment", std::time::Instant::now());
                     if crate::run_store::write_assessment_input(derived, report).is_err() {
                         let _ = fs::remove_file(
                             derived
@@ -1283,7 +1283,7 @@ pub(crate) fn publish_run_with_fault(
                 // The view every report and gate reads: without it, each
                 // analysed the evidence again.
                 scope.spawn(move || {
-                    let _diag = DiagLap("derived-view", std::time::Instant::now());
+                    let _diag = crate::DiagLap("derived-view", std::time::Instant::now());
                     let view = crate::run_store::run_view_from_report(derived, report);
                     if crate::run_store::write_run_view(derived, view, (evidence_sha256, copied))
                         .is_err()
@@ -1295,7 +1295,7 @@ pub(crate) fn publish_run_with_fault(
                 }),
             ]
         });
-        let _diag = DiagLap("derived-manifest", std::time::Instant::now());
+        let _diag = crate::DiagLap("derived-manifest", std::time::Instant::now());
         let prepared = crate::source_manifest::prepare_publication_with(
             root,
             &staging,
@@ -4247,12 +4247,5 @@ mod tests {
             assert!(!root.join("tree").exists(), "{threads}");
             fs::remove_dir_all(root).unwrap();
         }
-    }
-}
-
-struct DiagLap(&'static str, std::time::Instant);
-impl Drop for DiagLap {
-    fn drop(&mut self) {
-        crate::diag_lap(self.0, self.1);
     }
 }

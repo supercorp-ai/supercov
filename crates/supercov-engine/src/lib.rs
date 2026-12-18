@@ -166,3 +166,11 @@ pub fn diag_lap(label: &str, started: std::time::Instant) {
         );
     }
 }
+
+#[doc(hidden)]
+pub struct DiagLap(pub &'static str, pub std::time::Instant);
+impl Drop for DiagLap {
+    fn drop(&mut self) {
+        crate::diag_lap(self.0, self.1);
+    }
+}
