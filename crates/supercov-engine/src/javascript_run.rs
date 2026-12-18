@@ -740,19 +740,32 @@ fn run_javascript(
         "javascript",
         crate::integrity::javascript_assertion_paths(&root, &project).map_err(|e| e.to_string())?,
     )?;
-    // The root, which a moved project must not reuse; the files instrumented
-    // (SUPERCOV_SOURCE_ROOTS set on a project that had already run was ignored
-    // until the workspace was deleted); and the probes, whose switch changed
-    // nothing once an instrumented copy was cached.
-    let probes = crate::js_instrumenter::probe_options();
-    let frontend_cache_key = format!(
-        "{}:{}:{}:{}:{}",
-        integrity.fingerprint.combined,
-        integrity.fingerprint.execution,
-        crate::source_manifest::digest(&request.command),
-        crate::source_manifest::digest(&project.root.to_string_lossy()),
-        crate::source_manifest::digest(&(&project.source_files, &source_roots, probes))
-    );
+    // Cache what prepare_javascript_frontend writes. A different test
+    // filter can use the same copy, but a different runner configuration
+    // or adapter can change the code even with the same source files.
+    let configs = [
+        project.playwright_config.as_deref(),
+        project.vitest_config.as_deref(),
+        project.jest_config.as_deref(),
+    ]
+    .map(|path| {
+        path.map(Path::as_os_str)
+            .map(std::ffi::OsStr::as_encoded_bytes)
+    });
+    let frontend_cache_key = crate::source_manifest::digest(&(
+        &integrity.fingerprint.combined,
+        &integrity.fingerprint.execution,
+        project.root.as_os_str().as_encoded_bytes(),
+        &project.source_files,
+        &source_roots,
+        crate::js_instrumenter::probe_options(),
+        configs,
+        project.uses_jest,
+        project.browser_runner,
+        &project.playwright_module,
+        &project.playwright_test_export,
+        &project.playwright_exports,
+    ));
     // A copy made for some coverage kinds holds only their probes: another
     // set instruments again. Every kind keeps the key it had.
     let frontend_cache_key = match crate::metric_selection::selected().names() {
@@ -849,7 +862,12 @@ fn run_javascript(
     let adapter_started = Instant::now();
     let instrumentation_progress = crate::progress::ProgressLine::start("instrumenting sources");
     let collector_id = format!("collector-{}", integrity.fingerprint.execution);
-    let frontend = if let Some(cache) = &reusable_frontend {
+    // A Dockerfile or compose file in the new copy affects how a
+    // standalone source loads the runtime. Check the same tree as a fresh build.
+    let frontend = if let Some(cache) = reusable_frontend
+        .as_ref()
+        .filter(|cache| cache.images == crate::javascript_frontend::builds_images(&workspace))
+    {
         load_cached_javascript_frontend(&workspace, cache)
     } else {
         prepare_javascript_frontend(&workspace, &project, &collector_id, &frontend_cache_key)

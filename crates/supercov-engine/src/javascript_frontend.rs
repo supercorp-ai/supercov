@@ -26,7 +26,7 @@ use crate::{
 };
 
 const RUNTIME_INSTANCE_MARKER: &str = "__SUPERCOV_RUNTIME_INSTANCE__";
-const FRONTEND_CACHE_SCHEMA_VERSION: u32 = 2;
+const FRONTEND_CACHE_SCHEMA_VERSION: u32 = 3;
 const FRONTEND_CACHE_FILE: &str = ".supercov/frontend-cache.json";
 const FRONTEND_CACHE_DIRECTORY: &str = ".supercov/frontend-cache-artifacts";
 /// Each file Supercov rewrites, as its author wrote it, and the list of them.
@@ -261,6 +261,7 @@ pub struct PreparedJavascriptFrontend {
 pub struct JavascriptFrontendCache {
     schema_version: u32,
     key: String,
+    pub(crate) images: bool,
     assertion_calls: usize,
     artifacts: Vec<JavascriptFrontendCacheArtifact>,
 }
@@ -576,6 +577,7 @@ fn write_javascript_frontend_cache(
     workspace: &Path,
     project: &CoverageProject,
     key: &str,
+    images: bool,
     assertion_calls: usize,
     authored: &BTreeSet<String>,
 ) -> Result<(), JavascriptFrontendError> {
@@ -604,6 +606,7 @@ fn write_javascript_frontend_cache(
     let cache = JavascriptFrontendCache {
         schema_version: FRONTEND_CACHE_SCHEMA_VERSION,
         key: key.to_owned(),
+        images,
         assertion_calls,
         artifacts,
     };
@@ -2486,7 +2489,14 @@ pub fn prepare_javascript_frontend(
         b"coverage-completeness-v2\n",
     )?;
     timed(&SETUP.cache_ns, || {
-        write_javascript_frontend_cache(workspace, project, cache_key, assertion_calls, &authored)
+        write_javascript_frontend_cache(
+            workspace,
+            project,
+            cache_key,
+            images,
+            assertion_calls,
+            &authored,
+        )
     })?;
     Ok(PreparedJavascriptFrontend {
         manifest,
@@ -2830,6 +2840,7 @@ mod tests {
                 serde_json::json!({
                     "schemaVersion": schema,
                     "key": key,
+                    "images": false,
                     "assertionCalls": 0,
                     "artifacts": artifacts,
                 })
@@ -3981,6 +3992,7 @@ for (const x of [1]) { break; }\n";
         let cache = JavascriptFrontendCache {
             schema_version: FRONTEND_CACHE_SCHEMA_VERSION,
             key: "key".into(),
+            images: false,
             assertion_calls: 0,
             artifacts: vec![JavascriptFrontendCacheArtifact {
                 path: "src/a.js".into(),
