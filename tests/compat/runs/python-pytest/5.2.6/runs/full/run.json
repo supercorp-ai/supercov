@@ -1,0 +1,50 @@
+{
+  "id": "run_c248730d653c8780",
+  "startedAt": "2026-12-18T22:03:33.401Z",
+  "durationMs": 172,
+  "command": [
+    "python3",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "testExitCode": 0,
+  "integrity": {
+    "schemaVersion": 2,
+    "instrumenterVersion": "supercov-python-python-probes-v1",
+    "git": {
+      "revision": "95af30e853552837230056760aa71dd2b388932f",
+      "branch": "main",
+      "dirty": false
+    },
+    "fingerprint": {
+      "algorithm": "sha256",
+      "source": "3fb3b459c0616743d51450075e3579946a403656aed829a979f8ad94db2ec67c",
+      "tests": "b1e71d06068bbc5c7111bf9366dc29464c1c349d025f2b971ccbc1d341acc727",
+      "dependencies": "14bff2a5f80f439287b6961b035410bd48e99e21664e10f06a3fa041a44375ed",
+      "configuration": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "instrumenter": "23e7912d3340ac8a65821a5f52d0cd6ead3bd5e54712c3b068e7f2c5fc1aa826",
+      "execution": "71b8062fbe23cab014d435c0500dde6d7c462f0eac70b398fb09f0c9cc127a8a",
+      "combined": "3ba405a8cce02963f6411c5bdf3039cdbd8506ec6f66cf016ca996f1ab3396b1",
+      "sourceFiles": 2,
+      "testFiles": 2
+    }
+  },
+  "rawEvidence": {
+    "schemaVersion": 3,
+    "format": "framed+gzip",
+    "file": "evidence.raw.gz",
+    "files": 8,
+    "uncompressedBytes": 17958,
+    "compressedBytes": 6118
+  },
+  "timings": {
+    "initializationMs": 0.3,
+    "workspacePreparationMs": 0,
+    "adapterSetupMs": 6.6,
+    "instrumentedBuildMs": 0,
+    "testCommandMs": 161.4,
+    "evidencePublicationMs": 3.3
+  },
+  "recordedBy": "5.2.6"
+}
