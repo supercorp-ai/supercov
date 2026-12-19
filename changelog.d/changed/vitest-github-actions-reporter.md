@@ -1,0 +1,1 @@
+- Under Vitest in GitHub Actions, a project whose config names no reporter keeps Vitest's `github-actions` reporter beside Supercov's, as Vitest adds it without Supercov: annotations and the job summary appear as in a plain run.

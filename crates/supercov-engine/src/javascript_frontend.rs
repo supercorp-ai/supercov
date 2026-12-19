@@ -1750,7 +1750,12 @@ fn write_vitest_config(
              ? [new SupercovStrongReporter(configureProjects)]\n\
              : configuredReporters\n\
              ? [...(Array.isArray(configuredReporters) ? configuredReporters : [configuredReporters]), new SupercovVitestReporter(configureProjects)]\n\
-             : ['default', new SupercovVitestReporter(configureProjects)];\n\
+             : [\n\
+                 'default',\n\
+                 // Vitest adds this one where the config names no reporter.\n\
+                 ...(process.env.GITHUB_ACTIONS === 'true' ? ['github-actions'] : []),\n\
+                 new SupercovVitestReporter(configureProjects),\n\
+               ];\n\
            return config;\n\
          }}\n"
     );
