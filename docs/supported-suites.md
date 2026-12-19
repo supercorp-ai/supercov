@@ -556,7 +556,15 @@ question as **undetermined**, so `--names` includes it in the set to run.
 
 Your project runs in place with its own interpreter and bundle. Supercov loads
 through `RUBYOPT`; application files on disk and their backtrace line numbers
-stay unchanged. RSpec, Minitest and test-unit assertions can identify execution
+stay unchanged. Code that uses Ruby's `Coverage` itself -- SimpleCov, or
+a tool that starts it in a process it spawns -- gets a view of its own: not
+running until it starts it, with the modes it asks for, and cleared or stopped
+for it alone. A mode Supercov's own Coverage lacks (`lines`, `eval`, and on
+Ruby 3.4+ `branches` or `methods`) restarts it, so a file compiled before
+then is not in the view, as Ruby measures only files compiled after
+`Coverage.start`. Where Supercov itself reads a file through `Coverage`
+(every file on Ruby 3.3, one it could not instrument on 3.4+), the run
+declares that restart. RSpec, Minitest and test-unit assertions can identify execution
 before a passing assertion. That timing evidence alone does not show which
 values the assertion checks.
 
