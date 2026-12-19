@@ -640,10 +640,10 @@ pub fn executions_of(run: &StoredRun) -> Option<Executions> {
     let mut bytes = serde_json::to_vec(&record).expect("plain data serializes");
     bytes.push(b'\n');
     // fault-site: source-manifest.executions-of.write
-    if fs::write(&temporary, bytes)
-        .and_then(|()| fs::rename(&temporary, &path))
-        .is_err()
-    {
+    let written = fs::write(&temporary, bytes);
+    // fault-site: source-manifest.executions-of.rename
+    let kept = written.and_then(|()| fs::rename(&temporary, &path));
+    if kept.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     Some(record)
@@ -3062,6 +3062,40 @@ mod tests {
         assert_eq!(read_test_times(&run), None);
     }
 
+    /// A record that cannot be kept is still answered, and kept by the next
+    /// query that can: a write or a rename that fails leaves no file, and
+    /// no temporary file beside it.
+    #[test]
+    fn a_record_that_cannot_be_kept_is_answered_and_made_again() {
+        let project = Project::new("record-unkept");
+        let run = project.published(
+            "unkept",
+            crate::run_store::create_analyzable_test_run,
+            &["src/app.js", "tests/app.test.js"],
+        );
+        for fault in [
+            "fs.write#source-manifest.executions-of.write",
+            "fs.rename#source-manifest.executions-of.rename",
+        ] {
+            let record = crate::fault::during(fault, || executions_of(&run));
+            assert!(record.is_some(), "{fault}");
+            let left = fs::read_dir(&run.directory)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(EXECUTIONS_FILE))
+                .collect::<Vec<_>>();
+            assert!(left.is_empty(), "{fault}: {left:?}");
+        }
+        assert_eq!(
+            executions_of(&run),
+            crate::fault::during("fs.read#source-manifest.executions-of.read", || {
+                executions_of(&run)
+            })
+        );
+        assert!(run.directory.join(EXECUTIONS_FILE).is_file());
+    }
+
     /// A run's test files are the ones its times name while no query has
     /// made its record, and its record's once one has.
     #[test]
@@ -3263,6 +3297,36 @@ mod tests {
             ["test"]
         );
         assert!(bare.join(EXECUTIONS_FILE).is_file());
+        // A run's kept sources are kept with it, the same file; a run that
+        // kept none, as a Rust run keeps none, is kept without them.
+        let seventh = project.published("seventh", make, &files);
+        project.published("eighth", make, &files);
+        fs::write(seventh.directory.join(RUN_SOURCES_FILE), b"sources").unwrap();
+        let unsourced = merge(&["seventh", "eighth"], "unsourced");
+        assert_eq!(
+            fs::read(
+                unsourced
+                    .directory
+                    .join("parts/seventh")
+                    .join(RUN_SOURCES_FILE)
+            )
+            .unwrap(),
+            b"sources"
+        );
+        assert!(
+            unsourced
+                .directory
+                .join("parts/seventh")
+                .join(RUN_SOURCES_FILE)
+                .is_file()
+        );
+        assert!(
+            !unsourced
+                .directory
+                .join("parts/eighth")
+                .join(RUN_SOURCES_FILE)
+                .exists()
+        );
         // Merged again, the old merge's runs are gone: kept without them.
         let again = merge(&["old", "spare"], "again");
         let parts = again.directory.join("parts/old");

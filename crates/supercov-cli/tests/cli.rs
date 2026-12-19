@@ -14697,14 +14697,16 @@ fn short() {
     let mut previous: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
     let tests = previous.as_array_mut().unwrap();
     assert_eq!(tests.len(), 3);
-    tests.retain_mut(|time| {
-        time["durationMs"] = match time["name"].as_str().unwrap() {
-            "src/lib.rs::z" => 10000.into(),
-            "src/lib.rs::a" => 1.into(),
-            _ => return false,
-        };
-        true
-    });
+    // The third untimed: what a runner that gave no time leaves.
+    for time in tests.iter_mut() {
+        match time["name"].as_str().unwrap() {
+            "src/lib.rs::z" => time["durationMs"] = 10000.into(),
+            "src/lib.rs::a" => time["durationMs"] = 1.into(),
+            _ => {
+                time.as_object_mut().unwrap().remove("durationMs");
+            }
+        }
+    }
     project.write(&file, &previous.to_string());
     let signal = Project::empty("rust-duration-signal");
     let flag = signal.root.join("started");

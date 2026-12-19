@@ -5264,21 +5264,6 @@ fn listed_beside(archive_path: impl AsRef<Path>) -> Option<crate::js_mutant_link
     serde_json::from_slice(&bytes).ok()
 }
 
-/// A run's evidence, still in memory, as the request its views are built
-/// from: what `analyze_coverage_archive` makes of the archive written from
-/// the same entries. `entries` are in the archive's order
-/// (`canonicalize_entries`).
-pub fn analyze_coverage_entries(
-    request: &ArchiveReportRequest,
-    entries: &[EvidenceArchiveEntry],
-) -> Result<CoverageReport, ReportError> {
-    let (_, normalized, transport, (), mutation, _) =
-        archive_request_from(request, None, |visit| {
-            entries.iter().try_for_each(|entry| visit(entry.clone()))
-        })?;
-    finish_archive_analysis(normalized, transport, mutation)
-}
-
 /// What ran with no test running is in no test kind's row: `--kind unit`
 /// leaves it out, and `minimize` with it. Releases before 4.14.0 stored what
 /// Python and Ruby ran while loading under the kind `unit`, and an imported
@@ -8867,14 +8852,6 @@ mod tests {
             Err(ReportError::InvalidArchive(reason))
                 if reason.contains("expected=run actual=other-run")
         ));
-        // Analysed in memory, as a run analyses its evidence while it is
-        // written, the same evidence is refused the same way.
-        let entries = crate::evidence_archive::read_archive(&path).unwrap();
-        assert!(matches!(
-            analyze_coverage_entries(&request, &entries),
-            Err(ReportError::InvalidArchive(reason))
-                if reason.contains("expected=run actual=other-run")
-        ));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -9590,7 +9567,10 @@ mod tests {
                 contents: b"{".to_vec(),
             },
         ];
-        let error = analyze_coverage_entries(&request, &entries).err();
+        let error = archive_request_from(&request, None, |visit| {
+            entries.iter().try_for_each(|entry| visit(entry.clone()))
+        })
+        .err();
         assert!(matches!(error,Some(ReportError::InvalidJson{path,..}) if path == "a.mcdc.jsonl"));
     }
 
