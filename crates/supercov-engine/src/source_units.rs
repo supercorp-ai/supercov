@@ -210,11 +210,11 @@ pub fn named<'u>(units: impl IntoIterator<Item = &'u Unit>) -> String {
 /// be taken out cleanly is not an addition; the answer is `None`, and the
 /// file counts as changed.
 ///
-/// Every other language `code` reads is `None` too: Supercov cannot tell an
-/// addition there from a change. A Rust `fn` can shadow what a glob import
-/// brought into the module, and a Ruby `def` can redefine a method of a class
-/// opened elsewhere, so added functions are not known to leave earlier code
-/// as it was.
+/// Go is read too, by `only_added_go`. Every other language `code` reads is
+/// `None`: Supercov cannot tell an addition there from a change. A Rust `fn`
+/// can shadow what a glob import brought into the module, and a Ruby `def`
+/// can redefine a method of a class opened elsewhere, so added functions are
+/// not known to leave earlier code as it was.
 pub fn only_added(before: &Code, path: &str, source: &str) -> Option<Vec<String>> {
     use oxc_ast::ast::*;
     use oxc_ast_visit::Visit;
@@ -222,6 +222,9 @@ pub fn only_added(before: &Code, path: &str, source: &str) -> Option<Vec<String>
 
     if path.ends_with(".py") {
         return only_added_python(before, path, source);
+    }
+    if path.ends_with(".go") {
+        return only_added_go(before, path, source);
     }
     let source_type =
         crate::js_instrumenter::project_source_type(std::path::Path::new(path)).ok()?;
@@ -592,6 +595,123 @@ fn only_added_python(before: &Code, path: &str, source: &str) -> Option<Vec<Stri
         ));
         Some(())
     })?;
+    cuts.sort_by_key(|(start, _, _)| *start);
+    let then = code(path, &cut_out(source, cuts))?;
+    let digests = |code: &Code| {
+        code.units
+            .iter()
+            .map(|unit| (unit.path.clone(), unit.digest.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    (digests(&then) == digests(before)).then(|| names.into_iter().collect())
+}
+
+/// Go's predeclared identifiers. A package-level declaration may reuse one,
+/// and then every use of it in the package means the new declaration: a
+/// `func len` added beside code that calls `len` changes that code.
+const GO_PREDECLARED: &[&str] = &[
+    "any",
+    "append",
+    "bool",
+    "byte",
+    "cap",
+    "clear",
+    "close",
+    "comparable",
+    "complex",
+    "complex128",
+    "complex64",
+    "copy",
+    "delete",
+    "error",
+    "false",
+    "float32",
+    "float64",
+    "imag",
+    "int",
+    "int16",
+    "int32",
+    "int64",
+    "int8",
+    "iota",
+    "len",
+    "make",
+    "max",
+    "min",
+    "new",
+    "nil",
+    "panic",
+    "print",
+    "println",
+    "real",
+    "recover",
+    "rune",
+    "string",
+    "true",
+    "uint",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uint8",
+    "uintptr",
+];
+
+/// `only_added` for a Go file: the package-level functions it gained, where
+/// that is all that changed -- a new `func TestX` in a test file, a new
+/// helper in a source file. Go refuses a second declaration of a name in a
+/// package and a use of a name nothing declares, so code that compiled
+/// before cannot have named what was added, and nothing earlier can have run
+/// it. Only a plain `func` counts: a method can make its type satisfy an
+/// interface it did not (a `String()` changes what `fmt` prints); `init`
+/// runs when the package loads, `main` when the program starts and
+/// `TestMain` around every test; a predeclared name would change each use of
+/// it. An import, a variable or anything else at the top level that moved
+/// leaves the file unchanged no more: taking the functions out must give
+/// back every declaration of `before`, top level included, as it digested.
+fn only_added_go(before: &Code, path: &str, source: &str) -> Option<Vec<String>> {
+    let after = code(path, source)?;
+    let diff = before.diff(&after);
+    if !diff.removed.is_empty()
+        || diff.added.is_empty()
+        || diff.changed.iter().any(|index| *index != 0)
+    {
+        return None;
+    }
+    // `code` parsed this source as Go.
+    let tree = crate::go_instrumenter::parse(source).ok()?;
+    let top = diff
+        .added
+        .iter()
+        .filter(|index| after.units[**index].parent == Some(0))
+        .map(|index| after.units[*index].path.clone())
+        .collect::<BTreeSet<_>>();
+    let mut names = BTreeSet::new();
+    let mut cuts = Vec::new();
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        if node.kind() != "function_declaration" {
+            continue;
+        }
+        let name = go_name(node, source);
+        if !top.contains(&name)
+            || matches!(name.as_str(), "init" | "main" | "TestMain" | "_")
+            || GO_PREDECLARED.contains(&name.as_str())
+        {
+            continue;
+        }
+        names.insert(name);
+        cuts.push((node.start_byte(), node.end_byte(), String::new()));
+    }
+    // Every added unit is one of those functions or inside one.
+    let inside = |index: usize| {
+        after.ancestors(index).any(|unit| {
+            after.units[unit].parent == Some(0) && names.contains(&after.units[unit].path)
+        })
+    };
+    if names.is_empty() || !diff.added.iter().all(|index| inside(*index)) {
+        return None;
+    }
     cuts.sort_by_key(|(start, _, _)| *start);
     let then = code(path, &cut_out(source, cuts))?;
     let digests = |code: &Code| {
@@ -2826,6 +2946,57 @@ mod tests {
         assert_eq!(only_added(&before, "h.js", added), None);
     }
 
+    /// A Go file gains functions only where each is a plain package-level
+    /// `func` nothing earlier names and that runs only when called, and the
+    /// rest of the file reads as it did: a new test or helper is an
+    /// addition; a method, `init`, `TestMain`, a predeclared name, a new
+    /// import, or any other edit with it is a change.
+    #[test]
+    fn a_go_file_gains_only_plain_functions_called_by_name() {
+        let kept = "package w\n\nimport \"testing\"\n\nvar limit = 3\n\ntype T struct{}\n\nfunc TestA(t *testing.T) {\n\tif limit != 3 {\n\t\tt.Fatal(\"limit\")\n\t}\n}\n";
+        let before = code("w_test.go", kept).unwrap();
+        let with = |added: &str| format!("{kept}\n{added}");
+        let test = "// TestB checks b.\nfunc TestB(t *testing.T) {\n\tif helper() != 1 {\n\t\tt.Fatal(\"b\")\n\t}\n}\n\nfunc helper() int {\n\treturn 1\n}\n";
+        assert_eq!(
+            only_added(&before, "w_test.go", &with(test)),
+            Some(vec!["TestB".to_owned(), "helper".to_owned()])
+        );
+        let generic = "func pick[V any](v V) V {\n\treturn v\n}\n";
+        assert_eq!(
+            only_added(&before, "w_test.go", &with(generic)),
+            Some(vec!["pick".to_owned()])
+        );
+        for (why, added) in [
+            (
+                "a method",
+                "func (T) String() string {\n\treturn \"t\"\n}\n",
+            ),
+            ("init", "func init() {\n\tlimit = 4\n}\n"),
+            ("TestMain", "func TestMain(m *testing.M) {\n\tm.Run()\n}\n"),
+            (
+                "a predeclared name",
+                "func len(v []int) int {\n\treturn 0\n}\n",
+            ),
+            ("a type", "type U struct{}\n"),
+            ("a variable", "var other = 1\n"),
+        ] {
+            assert_eq!(
+                only_added(&before, "w_test.go", &with(added)),
+                None,
+                "{why}"
+            );
+        }
+        // A function with an import it brings, or with the top level edited.
+        let imported = kept.replace("import \"testing\"", "import (\n\t\"os\"\n\t\"testing\"\n)")
+            + "\nfunc sep() string {\n\treturn string(os.PathSeparator)\n}\n";
+        assert_eq!(only_added(&before, "w_test.go", &imported), None);
+        let retuned = with(test).replace("var limit = 3", "var limit = 4");
+        assert_eq!(only_added(&before, "w_test.go", &retuned), None);
+        // Nor a function added while an existing one changed.
+        let edited = with(test).replace("t.Fatal(\"limit\")", "t.Error(\"limit\")");
+        assert_eq!(only_added(&before, "w_test.go", &edited), None);
+    }
+
     /// So is a Python file whose import, taken out with the function that
     /// alone used it, leaves the statement beside it on its line.
     #[test]
@@ -2836,12 +3007,12 @@ mod tests {
         assert_eq!(only_added(&before, "h.py", added), None);
     }
 
-    /// Python's added functions are judged; every other language `code`
-    /// reads but `only_added` cannot judge is a change, never a panic: a
-    /// file that gained functions, one whose function changed, and a new
-    /// one alike.
+    /// Python's, JavaScript's and Go's added functions are judged; every
+    /// other language `code` reads but `only_added` cannot judge is a
+    /// change, never a panic: a file that gained functions, one whose
+    /// function changed, and a new one alike.
     #[test]
-    fn only_python_and_javascript_additions_are_judged() {
+    fn only_python_javascript_and_go_additions_are_judged() {
         for (path, kept, function, changed, judged) in [
             (
                 "tests/helpers.py",
@@ -2873,10 +3044,10 @@ mod tests {
             ),
             (
                 "a.go",
-                "package a\n\nfunc A() int {\n\treturn 1\n}\n",
-                "\nfunc B() int {\n\treturn 2\n}\n",
-                "package a\n\nfunc A() int {\n\treturn 3\n}\n",
-                false,
+                "package a\n\nfunc a() int {\n\treturn 1\n}\n",
+                "\nfunc b() int {\n\treturn 2\n}\n",
+                "package a\n\nfunc a() int {\n\treturn 3\n}\n",
+                true,
             ),
             (
                 "A.java",
