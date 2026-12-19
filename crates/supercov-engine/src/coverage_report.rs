@@ -2297,12 +2297,16 @@ pub(crate) fn test_times<'r>(
             *longest = (*longest).max(ms);
         }
     }
-    let mut times = BTreeMap::<(&str, &str), u64>::new();
+    // Every test the record of what each test ran will name, as the view
+    // names them: by file and name, timed or not.
+    let mut times = BTreeMap::<(&str, &str), Option<u64>>::new();
     for (name, file, durations) in tests.into_values() {
-        if let Some(file) = file
-            && !durations.is_empty()
-        {
-            *times.entry((file, name)).or_default() += durations.values().sum::<u64>();
+        let Some(file) = file else {
+            continue;
+        };
+        let time = times.entry((file, name)).or_default();
+        if !durations.is_empty() {
+            *time = Some(time.unwrap_or(0) + durations.values().sum::<u64>());
         }
     }
     times
@@ -6575,6 +6579,33 @@ mod tests {
             source: "work();".into(),
             label: None,
         }
+    }
+
+    /// A test's time is the longest record of each attempt, its retries
+    /// summed; a test no runner timed is listed untimed, and a result with
+    /// no file is not a test the record names.
+    #[test]
+    fn test_times_sum_retries_and_list_untimed_tests() {
+        let timed = |retry: usize, ms: u64| {
+            let mut result = raw("timed", retry, "failed", &[]);
+            result.duration_ms = Some(ms);
+            result
+        };
+        let mut unfiled = raw("background", 0, "passed", &[]);
+        unfiled.test_file = None;
+        let times = test_times(&[
+            timed(0, 4),
+            timed(0, 6),
+            timed(1, 5),
+            raw("untimed", 0, "passed", &[]),
+            unfiled,
+        ]);
+        let time = |name: &str, duration_ms| crate::source_manifest::TestTime {
+            file: "tests/app.test.js".into(),
+            name: name.into(),
+            duration_ms,
+        };
+        assert_eq!(times, [time("timed", Some(11)), time("untimed", None)]);
     }
 
     fn raw(id: &str, retry: usize, status: &str, hits: &[&str]) -> RawTestResult {

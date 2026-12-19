@@ -3102,11 +3102,14 @@ fn each_test_s_measured_time_is_kept_for_a_splitter() {
         .unwrap()
         .iter()
         .map(|test| {
-            serde_json::json!({
+            let mut time = serde_json::json!({
                 "file": test["test"]["file"],
                 "name": test["test"]["name"],
-                "durationMs": test["durationMs"],
-            })
+            });
+            if !test["durationMs"].is_null() {
+                time["durationMs"] = test["durationMs"].clone();
+            }
+            time
         })
         .collect::<Vec<_>>();
     assert_eq!(times, &recorded);
@@ -22162,7 +22165,7 @@ fn tests_affected_names_the_record_it_cannot_read() {
             .join(&run)
             .join("parts")
             .join(&first)
-            .join("test-executions.json"),
+            .join("run-sources.json.gz"),
     )
     .unwrap();
     let said = affected(&project, &run);
@@ -23295,17 +23298,12 @@ fn a_merge_whose_step_fails_says_so() {
         "fs.open_with@2",
         "fs.open_with@4",
         "fs.open_with@5",
-        // The first four writes and renames are records of what each test
-        // ran, made for the runs the merge keeps; it goes on without them.
-        "fs.write@5",
+        "fs.write@1",
+        "fs.rename@1",
+        "fs.rename@2",
+        "fs.rename@3",
+        "fs.rename@4",
         "fs.rename@5",
-        "fs.rename@6",
-        "fs.rename@7",
-        "fs.rename@8",
-        "fs.rename@9",
-        "fs.rename@10",
-        "fs.rename@11",
-        "fs.rename@12",
     ] {
         let project = Project::cart("merge-steps");
         project.supercov(&["--", "node", "--test"]).succeeds();

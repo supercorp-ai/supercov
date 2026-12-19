@@ -938,11 +938,12 @@ and writes only its job summary. `merge` takes `working-directory`, `base`,
 outputs as the coverage step.
 
 Each part's run keeps `test-times.json` beside its evidence, which lists
-every test as `{"file", "name", "durationMs"}`: how long it ran under
-measurement, its retries summed, where its runner says (Rust's `cargo test`
-and nextest, node:test, Vitest, Jest, Mocha, Playwright). It is written as the
-run ends, without analysing it. A splitter can deal tests into parts by it, so
-the parts take about the same time.
+every test as `{"file", "name", "durationMs"}`: `durationMs` is how long it
+ran under measurement, its retries summed, where its runner says (Rust's
+`cargo test` and nextest, node:test, Vitest, Jest, Mocha, Playwright), and is
+left out where it does not. It is written as the run ends, without analysing
+it. A splitter can deal tests into parts by it, so the parts take about the
+same time.
 
 Keep what a job downloads (a part's test list, an artifact) out of the
 checkout, under `$RUNNER_TEMP` say: a file in the checkout is one a test may

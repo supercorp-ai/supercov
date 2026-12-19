@@ -922,7 +922,7 @@ type TestSelector, written and read = closed {
 type TestTime, written and read = closed {
   file: string
   name: string
-  durationMs: uint
+  durationMs?: uint | null
 }
 
 type Unit, written and read = closed {

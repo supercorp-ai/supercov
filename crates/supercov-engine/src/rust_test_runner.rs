@@ -2739,7 +2739,7 @@ fn previous_times(root: &Path) -> Option<BTreeMap<(String, String), u64>> {
     Some(
         crate::source_manifest::read_test_times(run)?
             .into_iter()
-            .map(|time| ((time.file, time.name), time.duration_ms))
+            .filter_map(|time| Some(((time.file, time.name), time.duration_ms?)))
             .collect(),
     )
 }

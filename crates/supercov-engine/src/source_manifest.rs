@@ -285,16 +285,18 @@ pub const RUN_SOURCES_FILE: &str = "run-sources.json.gz";
 /// parts by, and what the next Rust run schedules its longest cases first by.
 pub const TEST_TIMES_FILE: &str = "test-times.json";
 
-/// One test's time in `TEST_TIMES_FILE`: the file it is declared in, its
-/// name as the run's execution record names it, and its milliseconds, its
-/// retries summed.
+/// One test in `TEST_TIMES_FILE`: the file it is declared in, its name as
+/// the run's execution record names it, and its milliseconds, its retries
+/// summed, where its runner timed it. Every test the record names is listed,
+/// so a run's test files are known without analysing it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TestTime {
     pub file: String,
     pub name: String,
-    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// Keep each of `results`' tests' times beside the published run. Only
@@ -798,6 +800,13 @@ pub fn executions(
 /// The files a run's tests are written in, where the run recorded what each
 /// of its tests ran.
 pub fn test_files(run: &StoredRun) -> Option<BTreeSet<String>> {
+    // The tests a run kept as it ended are the ones its record names: a run
+    // no query has asked is not analysed to learn them.
+    if fs::symlink_metadata(run.directory.join(EXECUTIONS_FILE)).is_err()
+        && let Some(times) = read_test_times(run)
+    {
+        return Some(times.into_iter().map(|time| time.file).collect());
+    }
     let executions = executions_of(run)?;
     Some(
         executions
@@ -3042,7 +3051,7 @@ mod tests {
         let times = vec![TestTime {
             file: "tests/app.test.js".into(),
             name: "test".into(),
-            duration_ms: 7,
+            duration_ms: Some(7),
         }];
         write_times(&run.directory, &times);
         assert_eq!(read_test_times(&run), Some(times));
@@ -3051,6 +3060,35 @@ mod tests {
         fs::remove_file(run.directory.join(TEST_TIMES_FILE)).unwrap();
         fs::create_dir(run.directory.join(TEST_TIMES_FILE)).unwrap();
         assert_eq!(read_test_times(&run), None);
+    }
+
+    /// A run's test files are the ones its times name while no query has
+    /// made its record, and its record's once one has.
+    #[test]
+    fn a_run_s_test_files_are_read_without_analysing_it() {
+        let project = Project::new("test-files");
+        let run = project.published(
+            "listed",
+            crate::run_store::create_analyzable_test_run,
+            &["src/app.js", "tests/app.test.js"],
+        );
+        write_times(
+            &run.directory,
+            &[TestTime {
+                file: "tests/listed.test.js".into(),
+                name: "test".into(),
+                duration_ms: None,
+            }],
+        );
+        assert_eq!(
+            test_files(&run),
+            Some(BTreeSet::from(["tests/listed.test.js".to_owned()]))
+        );
+        executions_of(&run).unwrap();
+        assert_eq!(
+            test_files(&run),
+            Some(BTreeSet::from(["tests/app.test.js".to_owned()]))
+        );
     }
 
     /// `run` with its archive's source manifest left out, as a run recorded
@@ -3197,21 +3235,41 @@ mod tests {
             affected_tests(&project.root, &old).unwrap_err(),
             "Run old was merged from ran, which is no longer stored, and a merge is answered from the runs it was merged from; a merge made by a Supercov before 4.29.14 does not hold them. Merge the runs again, or measure the suite again"
         );
-        // Merged again, the old merge's runs are gone: kept without them. A
-        // run whose record of what its tests ran cannot be kept is kept
-        // without one.
+        // A run no query has asked what its tests ran is kept whole, linked
+        // or else copied, and its record is made from what was kept once the
+        // run is gone.
         project.published("bare", make, &files);
         project.published("sixth", make, &files);
-        crate::fault::during("fs.write#source-manifest.executions-of.write", || {
-            merge(&["bare", "sixth"], "spare")
+        let spare = merge(&["bare", "sixth"], "spare");
+        let bare = spare.directory.join("parts/bare");
+        assert!(!bare.join(EXECUTIONS_FILE).exists());
+        let copied = crate::fault::during("fs.hard_link#run-merge.link-or-copy.hard-link", || {
+            merge(&["bare", "sixth"], "copied")
         });
+        assert_eq!(
+            fs::read(copied.directory.join("parts/bare/evidence.raw.gz")).unwrap(),
+            fs::read(project.stored("bare").evidence_path).unwrap()
+        );
+        fs::remove_dir_all(copied.directory).unwrap();
+        for id in ["bare", "sixth"] {
+            fs::remove_dir_all(project.stored(id).directory).unwrap();
+        }
+        // Published after the edit above: nothing it ran has changed since.
+        assert_eq!(
+            bucket(
+                &affected_tests(&project.root, &spare).unwrap(),
+                "unaffected"
+            ),
+            ["test"]
+        );
+        assert!(bare.join(EXECUTIONS_FILE).is_file());
+        // Merged again, the old merge's runs are gone: kept without them.
         let again = merge(&["old", "spare"], "again");
         let parts = again.directory.join("parts/old");
         assert!(parts.join("run.json").is_file());
         assert!(!parts.join(crate::run_store::PARTS_DIRECTORY).exists());
-        let bare = again.directory.join("parts/spare/parts/bare");
-        assert!(bare.join("run.json").is_file());
-        assert!(!bare.join(EXECUTIONS_FILE).exists());
+        let kept_bare = again.directory.join("parts/spare/parts/bare");
+        assert!(kept_bare.join(EXECUTIONS_FILE).is_file());
         // A merge that cannot keep its runs' records is not made.
         let refused = crate::fault::during(
             "fs.create_dir_all#run-merge.keep-part.create-dir-all",
@@ -3239,6 +3297,7 @@ mod tests {
             "fs.write#run-merge.keep-part.write-metadata",
             "fs.write#run-merge.keep-part.write-executions",
             "fs.create_dir_all#run-merge.keep-part.create-dir-all@3",
+            "fs.hard_link#run-merge.link-or-copy.hard-link,fs.copy#run-merge.link-or-copy.copy",
         ] {
             let refused = crate::fault::during(fault, || {
                 crate::run_merge::merge_runs(
