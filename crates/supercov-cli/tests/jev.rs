@@ -5859,11 +5859,13 @@ fn an_assertion_assessment_that_cannot_read_runs_or_keep_answers_says_so() {
     for (fault, said) in [
         ("fs.read_dir@1", "injected fault at fs"),
         ("fs.open@1", "no local coverage runs"),
+        // The first write keeps the run's assessment input, which the
+        // assessment goes on without.
         ("fs.create_dir_all@1", "injected fault at fs"),
-        ("fs.write@1", "injected fault at fs"),
+        ("fs.write@2", "injected fault at fs"),
         ("fs.rename@1", "injected fault at fs"),
         ("fs.create_dir_all@2", "injected fault at fs"),
-        ("fs.write@2", "injected fault at fs"),
+        ("fs.write@3", "injected fault at fs"),
         ("fs.rename@2", "injected fault at fs"),
     ] {
         let project = Project::cart("assess-keeps");
@@ -5917,7 +5919,7 @@ fn an_assertion_assessment_that_cannot_read_runs_or_keep_answers_says_so() {
             "source-manifest.load-optional-manifest",
         ),
         (
-            "fs.read#source-manifest.affected-tests.read-file",
+            "fs.read#source-manifest.executions-of.read,fs.open#source-manifest.read-gzipped-json",
             "no per-test execution record",
         ),
         (

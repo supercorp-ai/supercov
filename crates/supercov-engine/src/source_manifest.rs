@@ -604,6 +604,7 @@ fn write_gzipped_json(run: &StoredRun, name: &str, value: &impl Serialize) -> Re
 }
 
 fn read_gzipped_json<T: serde::de::DeserializeOwned>(run: &StoredRun, name: &str) -> Option<T> {
+    // fault-site: source-manifest.read-gzipped-json
     let file = fs::open(run.directory.join(name)).ok()?;
     serde_json::from_reader(flate2::read::GzDecoder::new(std::io::BufReader::new(file))).ok()
 }
@@ -614,6 +615,7 @@ fn read_gzipped_json<T: serde::de::DeserializeOwned>(run: &StoredRun, name: &str
 /// not analyse or whose JavaScript sources were not kept.
 pub fn executions_of(run: &StoredRun) -> Option<Executions> {
     let path = run.directory.join(EXECUTIONS_FILE);
+    // fault-site: source-manifest.executions-of.read
     if let Some(record) = fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -995,14 +997,13 @@ fn affected_in(
     run: &StoredRun,
     current: &mut CurrentSources,
 ) -> Result<Value, String> {
-    // What each test ran is recorded when a run is published, beside the
-    // code it ran, and a merge records nothing: its parts hold the records,
-    // and a merge is answered from them when asked.
+    // What each test ran is recorded by the first query that asks, beside
+    // the code it ran, and a merge records nothing: its parts hold the
+    // records, and a merge is answered from them when asked.
     if run.metadata.merged == Some(true) {
         return affected_tests_of_merge(root, run, current);
     }
     let stored = load_manifest(run)?;
-    // fault-site: source-manifest.affected-tests.read-file
     let executions = executions_of(run).ok_or(
         "This run has no per-test execution record; rerun tests with this version of Supercov",
     )?;
@@ -3025,6 +3026,31 @@ mod tests {
         fs::remove_file(run.directory.join(EXECUTIONS_FILE)).unwrap();
         let run = without_manifest(&project, &run);
         assert_eq!(test_files(&run), None);
+    }
+
+    /// A run's kept times read back as written; a run that kept none, or
+    /// whose file is a directory or no JSON, has none.
+    #[test]
+    fn a_run_s_times_read_back_only_from_the_file_it_kept() {
+        let project = Project::new("times");
+        let run = project.published(
+            "timed",
+            crate::run_store::create_analyzable_test_run,
+            &["src/app.js", "tests/app.test.js"],
+        );
+        assert_eq!(read_test_times(&run), None);
+        let times = vec![TestTime {
+            file: "tests/app.test.js".into(),
+            name: "test".into(),
+            duration_ms: 7,
+        }];
+        write_times(&run.directory, &times);
+        assert_eq!(read_test_times(&run), Some(times));
+        fs::write(run.directory.join(TEST_TIMES_FILE), "{").unwrap();
+        assert_eq!(read_test_times(&run), None);
+        fs::remove_file(run.directory.join(TEST_TIMES_FILE)).unwrap();
+        fs::create_dir(run.directory.join(TEST_TIMES_FILE)).unwrap();
+        assert_eq!(read_test_times(&run), None);
     }
 
     /// `run` with its archive's source manifest left out, as a run recorded

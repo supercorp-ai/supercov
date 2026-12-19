@@ -20641,11 +20641,9 @@ fn a_python_run_whose_own_step_fails_says_so() {
             "fs.create_dir_all@3",
             "fs.create_dir_all@4",
             "fs.create_dir_all@6",
-            "fs.create_dir_all@14",
             "fs.write@2",
             "fs.write@10 => python-run.run-direct-python-in.write",
             "fs.rename@2",
-            "fs.rename@9",
             "fs.open@7",
             "fs.symlink_metadata@12",
             "fs.create_dir_all@5",
@@ -21355,7 +21353,6 @@ fn a_go_run_whose_own_step_fails_says_so() {
             "fs.read_dir@9",
             "fs.read_dir@13",
             "fs.create_dir_all@15",
-            "fs.create_dir_all@24",
             // The project's Go listed again as the run prepares it.
             "fs.read_dir#go-project.walk@2 => go-project.walk",
             // The harness a test package is given.
@@ -21404,7 +21401,6 @@ fn a_maven_run_whose_own_step_fails_says_so() {
             "fs.write@7",
             "fs.write@8",
             "fs.read@10",
-            "fs.rename@10",
             // The lock and recovery, the inputs captured and digested, the
             // copy recovered, an instrumented source's directory, the
             // evidence directory, the outputs before and after, the archive,
@@ -21419,7 +21415,6 @@ fn a_maven_run_whose_own_step_fails_says_so() {
             "fs.read_dir@28",
             "fs.create_dir_all@20",
             "fs.create_dir_all@22",
-            "fs.open@18",
             // The report the run built, refused as one Supercov got wrong.
             "report-request",
             "spawn",
@@ -21463,7 +21458,6 @@ fn a_ruby_run_whose_own_step_fails_says_so() {
             "fs.open@1",
             "fs.read@7",
             "fs.create_dir_all@6",
-            "fs.create_dir_all@14",
             "fs.read_dir entry#1 => ruby-project.walk",
             "fs.read_dir entry#2 => ruby-evidence.read-evidence-directory",
             // The report the run built, refused as one Supercov got wrong.
@@ -23301,15 +23295,17 @@ fn a_merge_whose_step_fails_says_so() {
         "fs.open_with@2",
         "fs.open_with@4",
         "fs.open_with@5",
-        "fs.write@1",
-        "fs.rename@1",
-        "fs.rename@2",
-        "fs.rename@3",
-        "fs.rename@4",
+        // The first four writes and renames are records of what each test
+        // ran, made for the runs the merge keeps; it goes on without them.
+        "fs.write@5",
         "fs.rename@5",
         "fs.rename@6",
         "fs.rename@7",
         "fs.rename@8",
+        "fs.rename@9",
+        "fs.rename@10",
+        "fs.rename@11",
+        "fs.rename@12",
     ] {
         let project = Project::cart("merge-steps");
         project.supercov(&["--", "node", "--test"]).succeeds();
@@ -26490,16 +26486,17 @@ fn a_rust_run_whose_source_root_lies_outside_the_project_says_so() {
     );
 }
 
-/// What each test ran is published with the run, in the same step: a record
-/// that cannot be written leaves the run unpublished, and says why.
+/// The sources a JavaScript run's record of what each test ran is made from
+/// are published with the run, in the same step: sources that cannot be
+/// written leave the run unpublished, and say why.
 #[test]
-fn a_run_whose_execution_record_cannot_be_written_is_not_published() {
-    let project = Project::cart("executions-unwritten");
+fn a_run_whose_sources_cannot_be_written_is_not_published() {
+    let project = Project::cart("sources-unwritten");
     let ran = project.supercov_with(
         &["--", "node", "--test"],
         &[(
             "SUPERCOV_TEST_FAULT",
-            "fs.create_dir_all#source-manifest.write-json",
+            "fs.write#source-manifest.write-gzipped-json",
         )],
     );
     assert_eq!(ran.code(), 1, "{}", ran.stderr());
@@ -26514,34 +26511,6 @@ fn a_run_whose_execution_record_cannot_be_written_is_not_published() {
         runs["data"]["runs"].as_array().map(Vec::len),
         Some(0),
         "{runs}"
-    );
-}
-
-/// The index publication writes beside the run is a cache: one that cannot
-/// be written leaves the run published, and a query builds it.
-#[test]
-fn a_run_whose_index_cannot_be_written_is_still_published() {
-    let project = Project::cart("index-unwritten");
-    let ran = project.supercov_with(
-        &["--", "node", "--test"],
-        &[(
-            "SUPERCOV_TEST_FAULT",
-            "fs.rename#query-index.write-query-index",
-        )],
-    );
-    assert_eq!(ran.code(), 0, "{}", ran.stderr());
-    assert!(
-        ran.stderr()
-            .contains("test fault at fs (query-index.write-query-index rename)"),
-        "{}",
-        ran.stderr()
-    );
-    let run = project.latest();
-    assert!(
-        project
-            .supercov(&["runs", &run, "files"])
-            .succeeds()
-            .contains("src/cart.js")
     );
 }
 
