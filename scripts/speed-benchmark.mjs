@@ -291,6 +291,7 @@ export default {
     const project = join(output, 'excalidraw');
     checkout(project, 'https://github.com/excalidraw/excalidraw.git', '701b901a0f1ba3d0b390d9cdf63d112e25abac4b');
     run(project, 'npx', ['-y', 'yarn@1.22.22', 'install', '--frozen-lockfile', '--non-interactive'], 'install');
+    if (process.env.SPEED_COMPETITORS) run(project, 'npm', ['install', '--no-save', '--no-package-lock', '--legacy-peer-deps', '@vitest/coverage-istanbul@3.0.7'], 'install-istanbul');
     // Its service worker refuses to precache a file over 2.3 MB, and the
     // plain main chunk is 1.9 MB: a build of instrumented code, any tool's,
     // fails there. The limit is raised for every variant alike, so the build
@@ -320,6 +321,9 @@ export default {
     };
   },
 };
+// Diagnostic: other coverage tools on the same suites (SPEED_COMPETITORS:
+// JSON {label: {suite: [extra arguments]}}), in the same rotation as plain.
+const competitors = JSON.parse(process.env.SPEED_COMPETITORS || '{}');
 const application = process.env.SPEED_APP ?? 'bulletproof';
 assert.ok(applications[application], `SPEED_APP names no application: ${application}`);
 const { project, description, suites: allSuites, reset, outputs = ['.next'], browserProfile = false } = applications[application]();
@@ -405,7 +409,7 @@ function retiredInstructions(file, event) {
   return Number.isFinite(count) ? count : undefined;
 }
 
-async function suiteRun(round, variant, suite, binary) {
+async function suiteRun(round, variant, suite, binary, extraArgs) {
   reset(`${round}-${variant}-${suite.name}`);
   // Every run builds from nothing, as on a fresh CI checkout: Supercov's copy
   // never has the project's build, and a plain run after the first found the
@@ -422,7 +426,7 @@ async function suiteRun(round, variant, suite, binary) {
   const env = { PLAYWRIGHT_JSON_OUTPUT_NAME: report, SUPERCOV_KEEP_WORKSPACE: '1', PWTEST_CACHE_DIR: transformCache };
   const [plainCommand, ...plainArgs] = binary
     ? [binary, '--', ...suite.command]
-    : suite.command;
+    : [...suite.command, ...(extraArgs ?? [])];
   // The instructions every process of the run retired, in user space: a
   // count a busy or slow machine barely moves, where wall time moves by
   // several percent from one round to the next.
@@ -444,7 +448,7 @@ async function suiteRun(round, variant, suite, binary) {
       args,
       `${round}-${variant}-${suite.name}`,
       env,
-      suite.mayFail,
+      suite.mayFail || Boolean(extraArgs),
     ));
   } finally {
     sampler?.kill();
@@ -498,12 +502,16 @@ for (let round = 1; round <= rounds; round += 1) {
   // with time for fewer runs, whose others run on machines beside it.
   const variants = process.env.SPEED_PLAIN === 'only'
     ? [{ name: 'plain' }]
-    : [...(process.env.SPEED_PLAIN === '0' ? [] : [{ name: 'plain' }]), ...binaries];
+    : [...(process.env.SPEED_PLAIN === '0' ? [] : [{ name: 'plain' }]), ...binaries, ...Object.keys(competitors).map((name) => ({ name, competitor: competitors[name] }))];
   const shift = (round - 1 + Number(process.env.SPEED_ORDER_OFFSET ?? 0)) % variants.length;
   let order = variants.map((_, index) => variants[(index + shift) % variants.length]);
   if (round % 2 === 0) order = order.reverse();
-  for (const { name, path } of order) {
+  for (const { name, path, competitor } of order) {
     rmSync(join(project, '.supercov'), { recursive: true, force: true });
+    if (competitor) {
+      for (const suite of suites) if (competitor[suite.name]) await suiteRun(round, name, suite, undefined, competitor[suite.name]);
+      continue;
+    }
     if (!path) {
       for (const suite of suites) await suiteRun(round, 'plain', suite);
       continue;
@@ -891,8 +899,8 @@ const flowSuite = suites.find((suite) => suite.name === 'e2e');
 const label = (name) => `${name[0].toUpperCase()}${name.slice(1)}`;
 rows.push(`| Variant | ${suites.map((suite) => `${label(suite.name)} s | ${label(suite.name)} × plain`).join(' | ')} |${flowSuite ? ' E2e mean test s | E2e failed |' : ''} Merge s | Total s | Total × plain |${flowSuite ? ' E2e test × plain |' : ''}`);
 rows.push(`|---|${suites.map(() => '---|---').join('|')}|${flowSuite ? '---|---|' : ''}---|---|---|${flowSuite ? '---|' : ''}`);
-for (const variant of ['plain', ...binaries.map(({ name }) => name)]) {
-  const merge = variant === 'plain' ? 0 : of(variant, 'merge');
+for (const variant of ['plain', ...binaries.map(({ name }) => name), ...Object.keys(competitors)]) {
+  const merge = variant === 'plain' || competitors[variant] ? 0 : of(variant, 'merge');
   const total = suites.reduce((sum, suite) => sum + of(variant, suite.name), 0) + merge;
   const cells = suites.map((suite) => `${of(variant, suite.name).toFixed(2)} | ${(of(variant, suite.name) / of('plain', suite.name)).toFixed(3)}`);
   const flow = flowSuite ? ` ${of(variant, 'e2e', 'testSeconds').toFixed(2)} | ${failures(variant)} |` : '';
@@ -906,7 +914,7 @@ for (const suite of suites) {
   const counts = (variant) => samples.filter((entry) => entry.variant === variant && entry.suite === suite.name && entry[field] !== undefined).map((entry) => entry[field]);
   const plain = counts('plain');
   if (plain.length === 0) continue;
-  for (const variant of ['plain', ...binaries.map(({ name }) => name)]) {
+  for (const variant of ['plain', ...binaries.map(({ name }) => name), ...Object.keys(competitors)]) {
     const values = counts(variant);
     if (values.length === 0) continue;
     const ratio = (value) => (value / median(plain)).toFixed(4);
