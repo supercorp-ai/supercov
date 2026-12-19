@@ -63,8 +63,9 @@ test('the project transformer gets the copy with its line ends, and keys its cac
 
   const plain = createTransformer({ delegate: './plain.cjs', options: { tag: 'x' }, rootDir: project });
   assert.equal(plain.canInstrument, true);
-  assert.equal(plain.getCacheKey('s', 'p', {}), 'supercov-copy-map:k:{"tag":"x"}');
-  assert.equal(await plain.getCacheKeyAsync('s', 'p', {}), 'supercov-copy-map:ak');
+  // The key carries a digest of Supercov's own transformer code.
+  assert.match(plain.getCacheKey('s', 'p', {}), /^supercov-copy-map:[0-9a-f]{16}:k:\{"tag":"x"\}$/);
+  assert.match(await plain.getCacheKeyAsync('s', 'p', {}), /^supercov-copy-map:[0-9a-f]{16}:ak$/);
   const processed = plain.process(copy, 'a.js', {}).code;
   assert.match(processed, /\/\/x$/);
   assert.equal(mapOf(processed.replace(/\/\/x$/, '')).mappings, 'AAAA,GAAE');

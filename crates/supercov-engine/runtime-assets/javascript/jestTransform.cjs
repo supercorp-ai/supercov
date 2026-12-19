@@ -14,8 +14,21 @@
 // maps, one column past its end, to that source line's end.
 //
 // CommonJS on purpose: Jest requires a transformer.
+const { createHash } = require("node:crypto");
+const { readFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
 const { resolve } = require("node:path");
+
+// What Supercov does to a file here is this file's code and
+// v8Coverage.cjs's. Jest keys its cache by the key a transformer gives
+// alone, so their digest goes in it: a Supercov that hands files over
+// differently does not get back what an older one handed over.
+const OWN_CODE = createHash("sha256")
+    .update(readFileSync(__filename))
+    .update(readFileSync(resolve(__dirname, "v8Coverage.cjs")))
+    .digest("hex")
+    .slice(0, 16);
+const KEY_PREFIX = `supercov-copy-map:${OWN_CODE}:`;
 
 const MARKER = "\n//# sourceMappingURL=data:application/json;base64,";
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -302,9 +315,9 @@ function createTransformer(config) {
     const transformer_ = {
         canInstrument: transformer.canInstrument,
         getCacheKey: transformer.getCacheKey &&
-            ((source, path, options) => `supercov-copy-map:${transformer.getCacheKey(source, path, handOver(options))}`),
+            ((source, path, options) => `${KEY_PREFIX}${transformer.getCacheKey(source, path, handOver(options))}`),
         getCacheKeyAsync: transformer.getCacheKeyAsync &&
-            (async (source, path, options) => `supercov-copy-map:${await transformer.getCacheKeyAsync(source, path, handOver(options))}`),
+            (async (source, path, options) => `${KEY_PREFIX}${await transformer.getCacheKeyAsync(source, path, handOver(options))}`),
         process: transformer.process && ((source, path, options) => handBack(processed(source, path, options), source)),
         processAsync: transformer.processAsync && (async (source, path, options) => handBack(await processedAsync(source, path, options), source)),
     };

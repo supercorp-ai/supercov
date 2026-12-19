@@ -37,31 +37,35 @@ function testIdentity(testFile, fullName, occurrence = 0) {
 }
 // Circus keeps its declaration tree on the environment global. It distinguishes
 // identical titles and survives retries; expect.currentTestName alone cannot.
+// Circus takes no test or block once tests have started, so the tree is read
+// once per file, at its first test; only a test's invocations change after.
+const declarations = new WeakMap();
 function currentDeclaration() {
     const symbol = Object.getOwnPropertySymbols(globalThis)
         .find(key => key.description === "JEST_STATE_SYMBOL");
     const state = symbol && globalThis[symbol];
-    if (!state?.currentlyRunningTest || !state.rootDescribeBlock) return undefined;
-    const names = new Map();
-    let found;
-    function visit(block, parents) {
-        for (const child of block.children ?? []) {
-            if (child.type === "describeBlock") visit(child, [...parents, child.name]);
-            else if (child.type === "test") {
-                const name = [...parents, child.name].join(" ");
-                const occurrence = names.get(name) ?? 0;
-                names.set(name, occurrence + 1);
-                if (child === state.currentlyRunningTest)
-                    found = {
-                        occurrence,
-                        retry: Math.max((child.invocations ?? 1) - 1, 0),
-                        path: [...parents, child.name],
-                    };
+    const test = state?.currentlyRunningTest;
+    if (!test || !state.rootDescribeBlock) return undefined;
+    let tests = declarations.get(state.rootDescribeBlock);
+    if (!tests) {
+        tests = new Map();
+        const names = new Map();
+        const visit = (block, parents) => {
+            for (const child of block.children ?? []) {
+                if (child.type === "describeBlock") visit(child, [...parents, child.name]);
+                else if (child.type === "test") {
+                    const name = [...parents, child.name].join(" ");
+                    const occurrence = names.get(name) ?? 0;
+                    names.set(name, occurrence + 1);
+                    tests.set(child, { occurrence, path: [...parents, child.name] });
+                }
             }
-        }
+        };
+        visit(state.rootDescribeBlock, []);
+        declarations.set(state.rootDescribeBlock, tests);
     }
-    visit(state.rootDescribeBlock, []);
-    return found;
+    const found = tests.get(test);
+    return found && { ...found, retry: Math.max((test.invocations ?? 1) - 1, 0) };
 }
 // Mirrors provenance.mjs, which is ESM and out of reach here.
 const KINDS = [
