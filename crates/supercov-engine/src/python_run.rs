@@ -608,6 +608,7 @@ fn run_direct_python_in(
             },
         )
         .map_err(|error| error.to_string())?;
+        // fault-site: python-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(DirectPythonRunResult {
             run_id: request.run_id.clone(),

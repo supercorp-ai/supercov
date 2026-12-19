@@ -1161,7 +1161,8 @@ fn open_written_query_index(
 }
 
 /// Open an existing valid index without triggering analysis or publication.
-#[cfg(test)]
+/// Only a Unix test asks, of a store below a file.
+#[cfg(all(test, unix))]
 pub(crate) fn open_existing_query_index(
     run: &StoredRun,
 ) -> Result<Option<QueryIndex>, RunIndexError> {

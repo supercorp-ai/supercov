@@ -3024,6 +3024,10 @@ mod tests {
         report.view.tests.clear();
         let placed = executions(&report, &manifest, Some(&sources)).unwrap();
         assert!(placed.tests.is_empty());
+        // Nor does a run that reached no probe place any.
+        report.view.points.clear();
+        let placed = executions(&report, &manifest, Some(&sources)).unwrap();
+        assert!(placed.probed.is_empty() && placed.tests.is_empty());
     }
 
     /// A record of no tests affects none; a record that is gone or no JSON

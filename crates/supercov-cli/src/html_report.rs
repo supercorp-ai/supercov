@@ -1332,6 +1332,13 @@ mod tests {
             write_atomic(&nameless, b"report"),
             Err(format!("{} is not a file path", nameless.display()))
         );
+        // A directory that cannot be made, a file standing where it goes.
+        let in_the_way = root.join("r.html");
+        let error = write_atomic(&in_the_way.join("r.html"), b"report").unwrap_err();
+        assert!(
+            error.starts_with(&format!("{}: ", in_the_way.display())),
+            "{error}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

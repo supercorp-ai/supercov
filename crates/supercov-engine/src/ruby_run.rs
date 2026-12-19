@@ -433,6 +433,7 @@ fn run_direct_ruby_in(
         };
         let run_directory =
             publish_run(&root, &metadata, &archive_path).map_err(|error| error.to_string())?;
+        // fault-site: ruby-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(DirectRubyRunResult {
             run_id: request.run_id.clone(),

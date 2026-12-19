@@ -1149,6 +1149,7 @@ pub fn run_direct_go(
         };
         let run_directory =
             publish_run(&root, &metadata, &archive_path).map_err(|error| error.to_string())?;
+        // fault-site: go-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(DirectGoRunResult {
             run_id: request.run_id.clone(),

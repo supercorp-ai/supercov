@@ -669,7 +669,8 @@ const GO_PREDECLARED: &[&str] = &[
 /// leaves the file unchanged no more: taking the functions out must give
 /// back every declaration of `before`, top level included, as it digested.
 fn only_added_go(before: &Code, path: &str, source: &str) -> Option<Vec<String>> {
-    let after = code(path, source)?;
+    let tree = crate::go_instrumenter::parse(source).ok()?;
+    let after = build(source, go_outline(&tree, source));
     let diff = before.diff(&after);
     if !diff.removed.is_empty()
         || diff.added.is_empty()
@@ -677,32 +678,26 @@ fn only_added_go(before: &Code, path: &str, source: &str) -> Option<Vec<String>>
     {
         return None;
     }
-    // `code` parsed this source as Go.
-    let tree = crate::go_instrumenter::parse(source).ok()?;
     let top = diff
         .added
         .iter()
         .filter(|index| after.units[**index].parent == Some(0))
         .map(|index| after.units[*index].path.clone())
         .collect::<BTreeSet<_>>();
-    let mut names = BTreeSet::new();
-    let mut cuts = Vec::new();
     let root = tree.root_node();
     let mut cursor = root.walk();
-    for node in root.named_children(&mut cursor) {
-        if node.kind() != "function_declaration" {
-            continue;
-        }
-        let name = go_name(node, source);
-        if !top.contains(&name)
-            || matches!(name.as_str(), "init" | "main" | "TestMain" | "_")
-            || GO_PREDECLARED.contains(&name.as_str())
-        {
-            continue;
-        }
-        names.insert(name);
-        cuts.push((node.start_byte(), node.end_byte(), String::new()));
-    }
+    // In source order, as `cut_out` takes them.
+    let (names, cuts): (BTreeSet<String>, Vec<_>) = root
+        .named_children(&mut cursor)
+        .filter(|node| node.kind() == "function_declaration")
+        .map(|node| (go_name(node, source), node))
+        .filter(|(name, _)| {
+            top.contains(name)
+                && !matches!(name.as_str(), "init" | "main" | "TestMain" | "_")
+                && !GO_PREDECLARED.contains(&name.as_str())
+        })
+        .map(|(name, node)| (name, (node.start_byte(), node.end_byte(), String::new())))
+        .unzip();
     // Every added unit is one of those functions or inside one.
     let inside = |index: usize| {
         after.ancestors(index).any(|unit| {
@@ -712,15 +707,16 @@ fn only_added_go(before: &Code, path: &str, source: &str) -> Option<Vec<String>>
     if names.is_empty() || !diff.added.iter().all(|index| inside(*index)) {
         return None;
     }
-    cuts.sort_by_key(|(start, _, _)| *start);
-    let then = code(path, &cut_out(source, cuts))?;
     let digests = |code: &Code| {
         code.units
             .iter()
             .map(|unit| (unit.path.clone(), unit.digest.clone()))
             .collect::<BTreeMap<_, _>>()
     };
-    (digests(&then) == digests(before)).then(|| names.into_iter().collect())
+    // Whole top-level declarations taken out leave Go that parses.
+    code(path, &cut_out(source, cuts))
+        .is_some_and(|then| digests(&then) == digests(before))
+        .then(|| names.into_iter().collect())
 }
 
 /// One declaration the parser found, in bytes.
@@ -1778,11 +1774,15 @@ fn go_name(node: tree_sitter::Node<'_>, source: &str) -> String {
 
 fn go(source: &str) -> Option<Outline> {
     let tree = crate::go_instrumenter::parse(source).ok()?;
+    Some(go_outline(&tree, source))
+}
+
+fn go_outline(tree: &tree_sitter::Tree, source: &str) -> Outline {
     let mut comments = Vec::new();
     let mut strings = Vec::new();
     let mut declarations = Vec::new();
     // The root at least.
-    tree_nodes(&tree).into_iter().for_each(|node| {
+    tree_nodes(tree).into_iter().for_each(|node| {
         let text = &source[node.byte_range()];
         match node.kind() {
             "interpreted_string_literal" | "raw_string_literal" | "rune_literal" => {
@@ -1844,12 +1844,12 @@ fn go(source: &str) -> Option<Outline> {
             _ => {}
         }
     });
-    Some(Outline {
+    Outline {
         comments,
         strings,
         declarations,
         separator: ".",
-    })
+    }
 }
 
 /// `name(Type, Type)`: overloads are different declarations and are told
@@ -2995,6 +2995,10 @@ mod tests {
         // Nor a function added while an existing one changed.
         let edited = with(test).replace("t.Fatal(\"limit\")", "t.Error(\"limit\")");
         assert_eq!(only_added(&before, "w_test.go", &edited), None);
+        // Nor one that took another's place, nor a file that gained nothing.
+        let replaced = with(test).replace("func TestA(", "func TestZ(");
+        assert_eq!(only_added(&before, "w_test.go", &replaced), None);
+        assert_eq!(only_added(&before, "w_test.go", kept), None);
     }
 
     /// So is a Python file whose import, taken out with the function that

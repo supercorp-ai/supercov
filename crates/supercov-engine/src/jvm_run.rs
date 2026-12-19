@@ -2848,6 +2848,7 @@ pub fn run_direct_jvm(
         };
         let run_directory =
             publish_run(&root, &metadata, &archive_path).map_err(|error| error.to_string())?;
+        // fault-site: jvm-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(DirectJvmRunResult {
             run_id: request.run_id.clone(),
