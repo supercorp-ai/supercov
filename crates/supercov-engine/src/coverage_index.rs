@@ -2068,7 +2068,7 @@ pub fn coverage_index_sections(
         ]
         .map(Ok::<_, CoverageIndexError>),
         report.passed_is_whole,
-        Some((&report.view, &[])),
+        Some(&report.view),
         |view| (view, &[]),
     )?;
     sections.extend(mutation_sections(report.mutation.as_ref())?);
@@ -2223,7 +2223,7 @@ pub(crate) fn sections_for_views<'r, E: From<CoverageIndexError>>(
 fn sections_from<'r, V, E>(
     views: impl IntoIterator<Item = Result<(CoverageViewId, V), E>>,
     passed_is_whole: bool,
-    whole_view: Option<(&CoverageView, &[PhaseRow<'r>])>,
+    whole_view: Option<&CoverageView>,
     parts: impl Fn(&V) -> (&CoverageView, &[PhaseRow<'r>]),
 ) -> Result<Vec<QueryIndexSection>, E>
 where
@@ -2328,8 +2328,7 @@ where
         let (view, rows) = parts(&owned);
         let copied = blocks.as_ref().filter(|_| {
             id == CoverageViewId::Passed
-                && whole_view
-                    .is_some_and(|(whole, phases)| phases == rows && copies_whole(whole, view))
+                && whole_view.is_some_and(|whole| copies_whole(whole, view))
         });
         let mut recorded = WholeBlocks::default();
         check_view(view)?;
@@ -7294,8 +7293,8 @@ mod tests {
         assert!(marked(0, 2).unwrap_err().contains("shared test record"));
     }
 
-    /// A passed view whose decisions, branches or points differ from the
-    /// whole view's, its lines alike, is not the whole view's records.
+    /// A passed view whose lines, decisions, branches, points or phases
+    /// differ from the whole view's is not the whole view's records.
     #[test]
     fn a_passed_view_whose_obligations_differ_is_not_copied() {
         let whole = [report(), scoped_report(), phased_report()]
@@ -7315,6 +7314,14 @@ mod tests {
         let mut points = whole.clone();
         points.points.pop();
         assert!(!copies_whole(&whole, &points));
+        let mut lines = whole.clone();
+        lines.lines.pop();
+        assert!(!copies_whole(&whole, &lines));
+        let phased = phased_report().view;
+        assert!(!phased.phases.is_empty(), "the phased fixture has phases");
+        let mut phases = phased.clone();
+        phases.phases.pop();
+        assert!(!copies_whole(&phased, &phases));
     }
 
     fn read_everything(index: &CoverageIndex<'_>) -> Result<usize, CoverageIndexError> {

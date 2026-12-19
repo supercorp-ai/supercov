@@ -628,8 +628,11 @@ fn gaps_on_a_change_that_cannot_be_read_are_refused() {
         .supercov(&["runs", "latest", "gaps", "--diff", "HEAD", "--kind", "e2e"])
         .exits(2);
     assert!(unmatched.contains("e2e"), "{unmatched}");
-    // The whole run's view is kept; the change's is built from the evidence,
-    // which cannot be read.
+    // The whole run's view is kept, once a query has built it; the change's
+    // is built from the evidence, which cannot be read.
+    project
+        .supercov(&["runs", "latest", "check", "--min-lines", "1"])
+        .succeeds();
     let unread = project.supercov_with(
         &[
             "runs",
@@ -20715,6 +20718,9 @@ fn a_python_run_whose_own_step_fails_says_so() {
             // The report the run built, refused as one Supercov got wrong.
             "report-request",
             "spawn",
+            // The run's own evidence and work, moved to the trash once it is
+            // published.
+            "fs.create_dir_all#python-run.finalize-published-run",
         ],
     );
 }
@@ -21414,6 +21420,9 @@ fn a_go_run_whose_own_step_fails_says_so() {
             // The report the run built, refused as one Supercov got wrong.
             "report-request",
             "spawn",
+            // The run's own evidence and work, moved to the trash once it is
+            // published.
+            "fs.create_dir_all#go-run.finalize-published-run",
         ],
     );
     // A source that is not UTF-8 is left unmeasured, and named.
@@ -21474,6 +21483,9 @@ fn a_maven_run_whose_own_step_fails_says_so() {
             // that passed.
             "fs.create_dir_all#workspace.ensure-container => workspace.ensure-container",
             "copy-release",
+            // The run's own evidence and work, moved to the trash once it is
+            // published.
+            "fs.create_dir_all#jvm-run.finalize-published-run",
         ],
     );
 }
@@ -21515,6 +21527,9 @@ fn a_ruby_run_whose_own_step_fails_says_so() {
             // The report the run built, refused as one Supercov got wrong.
             "report-request",
             "spawn",
+            // The run's own evidence and work, moved to the trash once it is
+            // published.
+            "fs.create_dir_all#ruby-run.finalize-published-run",
         ],
     );
 }
