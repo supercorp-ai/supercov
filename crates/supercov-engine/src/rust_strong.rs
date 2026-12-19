@@ -31,8 +31,9 @@
 //! test that fails there cannot tell a mutant apart, and its time sets the
 //! mutant's limit, cargo-mutants': 5 times the baseline, at least 20 s. A mutant's tests run
 //! cheapest first and stop at the first that fails: `killed`. One that runs
-//! past its limit beside other tests runs again alone, after a run of its
-//! test without the mutant that sets its limit there: past that, `timeout`.
+//! past its limit beside other tests runs again, after a run of its test
+//! without the mutant beside the same work sets its limit there: past
+//! that, `timeout`. Those mutants are judged again on the pass's workers.
 //! Where `SUPERCOV_MUTANT_HIT_LIMIT`
 //! is set, a test whose mutant was evaluated more often than that stops at
 //! once, also a `timeout`. Every test passing is `survived`.
@@ -356,13 +357,13 @@ struct Slow {
 }
 
 /// Why a test's run with a mutant is a `timeout`: the hit limit, or its
-/// time limit when judged again alone (a time limit beside other tests
-/// decides nothing).
+/// time limit when judged again after a fresh control (a first attempt's
+/// limit decides nothing).
 fn timeout_reason(limit: Duration, outcome: Outcome) -> String {
     match outcome {
         Outcome::HitLimit => "evaluated its mutant past the hit limit".to_owned(),
         _ => format!(
-            "ran past {} ms, alone, after its test ran again without the mutant",
+            "ran past {} ms, after its test ran again without the mutant",
             limit.as_millis()
         ),
     }
@@ -703,28 +704,39 @@ fn pass(
         );
     });
 
-    // Judge slow mutants one at a time. If a later candidate also runs
-    // past its limit, it needs its own fresh control.
+    // Judge slow mutants on the pass's workers, each against a fresh
+    // control run beside the same work, which sets its limit: a limit the
+    // load made too short shows in the control first. If a later candidate
+    // also runs past its limit, it needs its own fresh control.
     let mut slow = slow.into_inner().expect("slow");
     slow.sort_by_key(|(at, _)| *at);
-    for (at, first) in slow {
-        let job = &jobs[at];
-        let named = format!("{}#{}", job.file, job.ordinal);
-        let mut again = first;
-        while let Some(later) = count(judge_alone(
-            job,
-            &again,
-            &tests,
-            &runner,
-            &runner,
-            &usable,
-            &baselines,
-            Some(&named),
-            &results,
-        )) {
-            again = later;
+    let slow = slow
+        .into_iter()
+        .map(Some)
+        .map(Mutex::new)
+        .collect::<Vec<_>>();
+    let next_slow = AtomicUsize::new(0);
+    pool(request.workers.min(slow.len()), || {
+        while let Some(taken) = slow.get(next_slow.fetch_add(1, Ordering::Relaxed)) {
+            let (at, first) = taken.lock().expect("slow").take().expect("taken once");
+            let job = &jobs[at];
+            let named = format!("{}#{}", job.file, job.ordinal);
+            let mut again = first;
+            while let Some(later) = count(judge_alone(
+                job,
+                &again,
+                &tests,
+                &runner,
+                &runner,
+                &usable,
+                &baselines,
+                Some(&named),
+                &results,
+            )) {
+                again = later;
+            }
         }
-    }
+    });
 
     let switched_tests = phase.elapsed();
     // The mutants built on their own, one at a time.
@@ -4531,7 +4543,7 @@ mod tests {
             endless["reason"]
                 .as_str()
                 .unwrap()
-                .ends_with("alone, after its test ran again without the mutant"),
+                .ends_with(" ms, after its test ran again without the mutant"),
             "{endless}"
         );
         // A test that fails without the mutant when run again says nothing.
