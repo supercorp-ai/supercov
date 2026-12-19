@@ -281,6 +281,48 @@ pub const EXECUTIONS_FILE: &str = "test-executions.json";
 /// A JavaScript run's sources as they were when it was published, which its
 /// execution record is placed in.
 pub const RUN_SOURCES_FILE: &str = "run-sources.json.gz";
+/// How long each test ran, kept as the run ends: what a splitter balances
+/// parts by, and what the next Rust run schedules its longest cases first by.
+pub const TEST_TIMES_FILE: &str = "test-times.json";
+
+/// One test's time in `TEST_TIMES_FILE`: the file it is declared in, its
+/// name as the run's execution record names it, and its milliseconds, its
+/// retries summed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestTime {
+    pub file: String,
+    pub name: String,
+    pub duration_ms: u64,
+}
+
+/// Keep each of `results`' tests' times beside the published run. Only
+/// useful, so a file that cannot be written is left out.
+pub(crate) fn write_test_times<'r>(
+    run_directory: &Path,
+    results: impl IntoIterator<Item = &'r crate::coverage_report::RawTestResult>,
+) {
+    write_times(run_directory, &crate::coverage_report::test_times(results));
+}
+
+pub(crate) fn write_times(run_directory: &Path, times: &[TestTime]) {
+    // fault-site: source-manifest.write-test-times
+    let _ = fs::write(
+        run_directory.join(TEST_TIMES_FILE),
+        serde_json::to_vec(times).expect("plain data serializes"),
+    );
+}
+
+/// The times kept beside `run`, when it kept them.
+pub fn read_test_times(run: &StoredRun) -> Option<Vec<TestTime>> {
+    let path = run.directory.join(TEST_TIMES_FILE);
+    if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
+    }
+    // fault-site: source-manifest.read-test-times
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
 /// The archive entry holding the run's source manifest.
 pub use crate::source_capture::ARCHIVE_PATH;
 
@@ -2095,14 +2137,12 @@ mod tests {
         root: &Path,
         directory: &Path,
         metadata: &RunMetadata,
-        analysed: Option<&CoverageReport>,
     ) -> Result<(), String> {
-        prepare_publication_with(root, directory, metadata, analysed, None)
+        prepare_publication_with(root, directory, metadata, None)
     }
 
     fn recorded(run: &StoredRun) -> Executions {
-        serde_json::from_slice(&fs::read(run.directory.join(EXECUTIONS_FILE)).expect("a record"))
-            .unwrap()
+        executions_of(run).expect("a record")
     }
 
     #[test]
@@ -2261,7 +2301,7 @@ mod tests {
         metadata.raw_evidence.compressed_bytes = archive.compressed_bytes;
         metadata.raw_evidence.uncompressed_bytes = archive.uncompressed_bytes;
         fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
-        prepare_publication(&root, &directory, &metadata, None).unwrap();
+        prepare_publication(&root, &directory, &metadata).unwrap();
         let run = discover_runs(&root).unwrap().runs.remove(0);
         let stored = load_manifest(&run).unwrap();
         let executions = &recorded(&run);
@@ -2527,7 +2567,7 @@ mod tests {
         metadata.raw_evidence.compressed_bytes = archive.compressed_bytes;
         metadata.raw_evidence.uncompressed_bytes = archive.uncompressed_bytes;
         fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
-        prepare_publication(&root, &directory, &metadata, None).unwrap();
+        prepare_publication(&root, &directory, &metadata).unwrap();
         let run = discover_runs(&root).unwrap().runs.remove(0);
 
         let executions = &recorded(&run);
@@ -2629,7 +2669,7 @@ mod tests {
         metadata.raw_evidence.compressed_bytes = archive.compressed_bytes;
         metadata.raw_evidence.uncompressed_bytes = archive.uncompressed_bytes;
         fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
-        prepare_publication(&root, &directory, &metadata, None).unwrap();
+        prepare_publication(&root, &directory, &metadata).unwrap();
         let run = discover_runs(&root).unwrap().runs.remove(0);
 
         let executions = recorded(&run);
@@ -2870,7 +2910,7 @@ mod tests {
             let directory = self.run_with(id, make, added);
             let metadata: RunMetadata =
                 serde_json::from_slice(&fs::read(directory.join("run.json")).unwrap()).unwrap();
-            prepare_publication(&self.root, &directory, &metadata, None).unwrap();
+            prepare_publication(&self.root, &directory, &metadata).unwrap();
             self.stored(id)
         }
 
@@ -2977,10 +3017,27 @@ mod tests {
             assert!(bucket(&report, key).is_empty(), "{report}");
         }
         assert_eq!(test_files(&run), Some(BTreeSet::new()));
+        // A record that is no JSON is made again from the evidence.
         fs::write(run.directory.join(EXECUTIONS_FILE), "{").unwrap();
-        assert_eq!(test_files(&run), None);
+        let made = BTreeSet::from(["tests/app.test.js".to_owned()]);
+        assert_eq!(test_files(&run), Some(made));
+        // One the evidence cannot give names nothing.
         fs::remove_file(run.directory.join(EXECUTIONS_FILE)).unwrap();
+        let run = without_manifest(&project, &run);
         assert_eq!(test_files(&run), None);
+    }
+
+    /// `run` with its archive's source manifest left out, as a run recorded
+    /// before releases kept one.
+    fn without_manifest(project: &Project, run: &StoredRun) -> StoredRun {
+        let mut entries = read_archive(&run.evidence_path).unwrap();
+        entries.retain(|entry| entry.path != ARCHIVE_PATH);
+        let archive = write_archive(entries, &run.evidence_path).unwrap();
+        let mut metadata = run.metadata.clone();
+        metadata.raw_evidence.compressed_bytes = archive.compressed_bytes;
+        metadata.raw_evidence.uncompressed_bytes = archive.uncompressed_bytes;
+        fs::write(&run.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        project.stored(&run.id)
     }
 
     /// A source file that is now a link out of the project, or a directory,
@@ -3115,11 +3172,13 @@ mod tests {
             "Run old was merged from ran, which is no longer stored, and a merge is answered from the runs it was merged from; a merge made by a Supercov before 4.29.14 does not hold them. Merge the runs again, or measure the suite again"
         );
         // Merged again, the old merge's runs are gone: kept without them. A
-        // run with no record of what its tests ran is kept without one.
-        let bare = project.published("bare", make, &files);
-        fs::remove_file(bare.directory.join(EXECUTIONS_FILE)).unwrap();
+        // run whose record of what its tests ran cannot be kept is kept
+        // without one.
+        project.published("bare", make, &files);
         project.published("sixth", make, &files);
-        merge(&["bare", "sixth"], "spare");
+        crate::fault::during("fs.write#source-manifest.executions-of.write", || {
+            merge(&["bare", "sixth"], "spare")
+        });
         let again = merge(&["old", "spare"], "again");
         let parts = again.directory.join("parts/old");
         assert!(parts.join("run.json").is_file());
@@ -3546,7 +3605,7 @@ mod tests {
             );
             let metadata: RunMetadata =
                 serde_json::from_slice(&fs::read(directory.join("run.json")).unwrap()).unwrap();
-            prepare_publication(&project.root, &directory, &metadata, None).unwrap();
+            prepare_publication(&project.root, &directory, &metadata).unwrap();
             project.stored(id)
         };
         let run = publish("added");
@@ -3629,6 +3688,8 @@ mod tests {
 
     /// A published run's archive with Vitest among the runners it declares.
     fn declare_vitest(project: &Project, run: &StoredRun) -> StoredRun {
+        // What each test ran is recorded from the evidence as measured.
+        executions_of(run).expect("a record");
         let mut entries = read_archive(&run.evidence_path).unwrap();
         let frontend = entries
             .iter_mut()

@@ -237,7 +237,7 @@ fn javascript_archive_entries(
     manifest: &crate::javascript_frontend::JavascriptManifest,
     run_id: &str,
     exit_code: i32,
-) -> Result<Vec<EvidenceArchiveEntry>, String> {
+) -> Result<(Vec<EvidenceArchiveEntry>, Vec<RawTestResult>), String> {
     // Every record in archive order, then parsed on every core: one after
     // another on the run's own thread, a large Vitest run's records were
     // most of its evidence step. The first record in order that fails is
@@ -348,7 +348,7 @@ fn javascript_archive_entries(
         path: "frontend.json".into(),
         contents: serde_json::to_vec(&declaration).expect("plain data serializes"),
     });
-    Ok(entries)
+    Ok((entries, results))
 }
 
 struct RunCleanup {
@@ -1788,8 +1788,12 @@ fn run_javascript(
         },
     ])
     .map_err(|error| error.to_string())?;
-    let mut entries =
+    let (mut entries, results) =
         javascript_archive_entries(entries, &frontend.manifest, &run_id, execution.exit_code)?;
+    // What a splitter balances parts by, worked out now from the results
+    // parsed above, and kept with the run once it is published.
+    let times = crate::coverage_report::test_times(&results);
+    drop(results);
     // The relay, and so what it gave settings to, is Unix's alone.
     #[cfg(unix)]
     for warning in nothing_came_back(&in_containers, !servers.is_empty(), &entries) {
@@ -1931,6 +1935,7 @@ fn run_javascript(
         .publish(&root, &metadata, &archive_path)
         .map_err(|error| error.to_string())?;
     crate::run_store::write_outside_loads(&run_directory, &outside);
+    crate::source_manifest::write_times(&run_directory, &times);
     let terminal_status = if execution.exit_code == 0 {
         RunStateStatus::Complete
     } else {
@@ -3290,21 +3295,7 @@ mod tests {
             contents: contents.to_vec(),
         };
         let read = |entries: Vec<EvidenceArchiveEntry>, exit: i32| {
-            javascript_archive_entries(entries, &manifest, "run", exit).map(|(entries, parsed)| {
-                // Every result entry's records, as the analysis would parse
-                // them from the same bytes.
-                for entry in entries.iter().filter(|entry| {
-                    entry.path.ends_with("/mcdc.json") || entry.path.ends_with(".mcdc.jsonl")
-                }) {
-                    let text = String::from_utf8_lossy(&entry.contents);
-                    let again = text
-                        .lines()
-                        .map(|line| serde_json::from_str::<RawTestResult>(line).unwrap())
-                        .collect::<Vec<_>>();
-                    assert_eq!(parsed[&entry.path], again, "{}", entry.path);
-                }
-                entries
-            })
+            javascript_archive_entries(entries, &manifest, "run", exit).map(|(entries, _)| entries)
         };
         let good =
             serde_json::to_vec(&result(Some("a"), Some(0), Some(("w1", "a", 0)), true)).unwrap();

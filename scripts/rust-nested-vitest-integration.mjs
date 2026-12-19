@@ -43,11 +43,11 @@ try {
   assert.equal(summary.data.tests, 2);
   assert.equal(summary.data.testOutcomes.passed, 2);
   assert.equal(summary.data.testAttribution.exact, 2);
-  const executions = JSON.parse(readFileSync(resolve(project, '.supercov/runs', measured.runId, 'test-executions.json'), 'utf8')).tests;
-  const cases = executions.filter(entry => /nested (yes|no)$/.test(entry.test.name));
+  const times = JSON.parse(readFileSync(resolve(project, '.supercov/runs', measured.runId, 'test-times.json'), 'utf8'));
+  const cases = times.filter(entry => /nested (yes|no)$/.test(entry.name));
   assert.equal(cases.length, 2);
-  assert.ok(cases.every(entry => entry.test.file === 'aux/front/product.test.ts'));
-  assert.equal(new Set(cases.map(entry => entry.test.file + ':' + entry.test.name)).size, 2);
+  assert.ok(cases.every(entry => entry.file === 'aux/front/product.test.ts'));
+  assert.equal(new Set(cases.map(entry => entry.file + ':' + entry.name)).size, 2);
   assert.equal(summary.data.coverageByTests.lines.percentage, 100);
   assert.equal(summary.data.coverageByTests.branches.percentage, 100);
   console.log('[rust-nested-vitest] actual nested runner/config closure and original setup preserved; 2 tests attributed');

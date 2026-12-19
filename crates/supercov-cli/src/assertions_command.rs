@@ -1144,13 +1144,15 @@ fn summary(
 }
 
 /// The run's saved result, when it has been assessed.
-/// What assessing reads from the run: stored at publication, or analysed
-/// from the evidence for a run published before that.
+/// What assessing reads from the run: kept beside it, or analysed from the
+/// evidence and kept for the next query.
 fn assessment_input(run: &StoredRun) -> Result<coverage::AssessmentInput, String> {
-    match supercov_engine::run_store::read_assessment_input(run) {
-        Some(input) => Ok(input),
-        None => Ok(coverage::assessment_input(&maps::coverage(run)?)),
+    if let Some(input) = supercov_engine::run_store::read_assessment_input(run) {
+        return Ok(input);
     }
+    let report = maps::coverage(run)?;
+    let _ = supercov_engine::run_store::write_assessment_input(run, &report);
+    Ok(coverage::assessment_input(&report))
 }
 
 /// The assessment input with only the tests `filter` picks, as every query

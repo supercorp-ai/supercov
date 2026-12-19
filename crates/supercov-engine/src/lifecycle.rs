@@ -1043,10 +1043,6 @@ pub fn publish_archived_run(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunPublicationFault {
     FinalRename,
-    /// The files publication derives from the evidence -- the query index,
-    /// the statement spans and the assessment input -- cannot be written:
-    /// they are written below the staged evidence file, where nothing can be.
-    DerivedWrites,
 }
 
 pub(crate) fn publish_run_with_fault(
@@ -2216,47 +2212,6 @@ mod tests {
     }
 
     #[test]
-    fn publication_writes_the_query_index_a_first_query_would_have_built() {
-        // Written beside staged evidence and renamed with it, the index must be
-        // the one the first query builds from the published evidence -- the
-        // same bytes, valid under the published run's identity.
-        let root = project();
-        let id = "2026-01-01T00-00-00-100Z";
-        let (evidence, metadata) = analysable_evidence(&root, id);
-        let published = publish_run(&root, &metadata, &evidence).unwrap();
-        let index = published.join(crate::run_store::RUST_QUERY_INDEX_FILE);
-        assert!(index.is_file(), "publication wrote the index");
-        let run = stored(&root, id);
-        assert!(
-            crate::run_store::open_existing_query_index(&run)
-                .unwrap()
-                .is_some(),
-            "and it is valid for the published run"
-        );
-        // The report's statement spans come from the same analysis, and are
-        // what analysing the published evidence again would give.
-        let analysed = crate::source_manifest::coverage(&run).unwrap();
-        assert_eq!(
-            crate::run_store::read_statement_spans(&run).expect("publication wrote the spans"),
-            crate::run_store::statement_spans(&analysed)
-        );
-        // So is what an assessment reads.
-        assert_eq!(
-            crate::run_store::read_assessment_input(&run).expect("publication wrote the input"),
-            crate::assertion_coverage::assessment_input(&analysed)
-        );
-        let written = fs::read(&index).unwrap();
-        fs::remove_file(&index).unwrap();
-        crate::run_store::open_or_rebuild_query_index(&run).unwrap();
-        assert_eq!(
-            fs::read(&index).unwrap(),
-            written,
-            "a query rebuilds the same bytes"
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn evidence_that_will_not_analyse_is_published_as_it_was_before() {
         // Publication used to tolerate evidence it could not analyse and leave
         // the first query to report why. It still publishes it, writes neither
@@ -2306,36 +2261,30 @@ mod tests {
     }
 
     #[test]
-    fn an_index_that_could_not_be_written_is_built_by_the_first_query() {
-        // A failed index write loses nothing: publication succeeds without a
-        // partial file, and the first query builds the index as it used to.
-        // The other files derived from the evidence are as disposable.
+    fn a_run_is_analysed_by_its_first_query_not_by_publication() {
+        // Publication keeps the evidence; the query index, the run's view,
+        // the statement spans and the assessment input are the first
+        // query's to build.
         let root = project();
         let id = "2026-01-01T00-00-00-400Z";
         let (evidence, metadata) = analysable_evidence(&root, id);
-        let published = publish_run_with_fault(
-            &root,
-            &metadata,
-            &evidence,
-            Prepared::default(),
-            Some(RunPublicationFault::DerivedWrites),
-        )
-        .unwrap();
-        let index = published.join(crate::run_store::RUST_QUERY_INDEX_FILE);
-        assert!(!index.exists(), "no partial index is left");
-        assert!(
-            !published
-                .join(crate::run_store::STATEMENT_SPANS_FILE)
-                .exists()
-        );
-        assert!(
-            !published
-                .join(crate::run_store::ASSESSMENT_INPUT_FILE)
-                .exists()
-        );
+        let published = publish_run(&root, &metadata, &evidence).unwrap();
+        for derived in [
+            crate::run_store::RUST_QUERY_INDEX_FILE,
+            crate::run_store::RUN_VIEW_FILE,
+            crate::run_store::STATEMENT_SPANS_FILE,
+            crate::run_store::ASSESSMENT_INPUT_FILE,
+            crate::source_manifest::EXECUTIONS_FILE,
+        ] {
+            assert!(!published.join(derived).exists(), "{derived}");
+        }
         assert!(published.join("run.json").is_file());
         crate::run_store::open_or_rebuild_query_index(&stored(&root, id)).unwrap();
-        assert!(index.is_file());
+        assert!(
+            published
+                .join(crate::run_store::RUST_QUERY_INDEX_FILE)
+                .is_file()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2502,7 +2451,7 @@ mod tests {
             &root,
             &metadata(id, bytes),
             &evidence,
-            Prepared::default(),
+            Archived::default(),
             Some(RunPublicationFault::FinalRename),
         )
         .unwrap_err();
@@ -3432,10 +3381,10 @@ mod tests {
             "fs.open@2",
             "fs.open@3",
             "fs.open@4",
-            "fs.open@8",
+            "fs.open@7",
             "fs.create_dir_all@3",
             "fs.rename@2",
-            "fs.open@9",
+            "fs.open@8",
         ] {
             let root = project();
             let (evidence, metadata) = analysable_evidence(&root, id);
@@ -3448,7 +3397,7 @@ mod tests {
                     .join(id)
                     .join("run.json")
                     .exists()
-                    || fault == "fs.open@9"
+                    || fault == "fs.open@8"
             );
             let _ = sweep_trash(&root);
             fs::remove_dir_all(root).unwrap();
@@ -3887,7 +3836,6 @@ mod tests {
             &metadata,
             &evidence,
             Archived {
-                report: None,
                 inputs: Some(inputs),
                 statement_exclusions: Ok(Vec::new()),
                 parts: None,

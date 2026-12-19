@@ -796,6 +796,10 @@ fn a_merged_rust_run_s_shards_run_under_its_parts_cargo_command() {
     let first = part(&["tests::adds", "tests::needs_credentials"]);
     let second = part(&["tests::bigs"]);
     // The ignored test was skipped, not failed: its record says so.
+    // The first query that needs it records what each test ran.
+    project
+        .supercov(&["runs", &first, "tests", "affected", "--json"])
+        .succeeds();
     let executions = serde_json::from_str::<Value>(
         &project.read(&format!(".supercov/runs/{first}/test-executions.json")),
     )

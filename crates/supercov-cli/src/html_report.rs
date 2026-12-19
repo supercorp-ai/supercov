@@ -692,13 +692,14 @@ fn build_assertions(run: &StoredRun) -> Option<serde_json::Value> {
 /// marking those lines as if they were comments. Only the multi-line ones are
 /// carried; a single-line statement adds nothing the line record lacks.
 fn statement_spans(run: &StoredRun) -> serde_json::Value {
-    // Written at publication; a run published before that is analysed again.
+    // Kept by the first query that worked them out.
     if let Some(spans) = supercov_engine::run_store::read_statement_spans(run) {
         return spans.into();
     }
     let Ok(coverage) = supercov_engine::source_manifest::coverage(run) else {
         return serde_json::json!([]);
     };
+    let _ = supercov_engine::run_store::write_statement_spans(run, &coverage);
     supercov_engine::run_store::statement_spans(&coverage).into()
 }
 

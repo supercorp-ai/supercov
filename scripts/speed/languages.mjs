@@ -166,6 +166,8 @@ function measure(variant, round, kind) {
   // The first query after the run, timed: it analyses the run's evidence,
   // which publication leaves to it.
   const firstQuery = shell(dir, `${binary.path} runs ${run} --json`, `${kind}-${round}-${variant}-first-query`).seconds;
+  // And what each test ran, which the workflow compares across binaries.
+  shell(dir, `${binary.path} runs ${run} tests affected --json`, `${kind}-${round}-${variant}-executions`);
   record({ project: name, variant, round, kind, seconds, status, run, timings, firstQuery });
   if (kind === 'warm' && round <= (process.env.SPEED_FULL_ANSWERS === '1' ? 0 : 1)) {
     // Two of each binary: what differs between them is the suite's own
