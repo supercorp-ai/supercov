@@ -4195,12 +4195,10 @@ fn an_assessed_run_says_which_affected_tests_were_never_judged_against_the_chang
     project
         .supercov_with(&["runs", &run, "assertions", "assess"], &through(&base))
         .succeeds();
-    // A declaration added: the file's shape changed, no statement did.
+    // A declaration added at the top level: the file's shape changed, no
+    // statement did. (A function alone would reach no test written before.)
     let cart = project.read("src/cart.js");
-    project.write(
-        "src/cart.js",
-        &format!("{cart}\nexport function extra() {{\n  return 1;\n}}\n"),
-    );
+    project.write("src/cart.js", &format!("{cart}\nexport const extra = 1;\n"));
     let data = project
         .supercov(&["runs", &run, "tests", "affected", "--json"])
         .json()["data"]

@@ -1743,6 +1743,53 @@ fn a_test_whose_file_was_removed_is_affected() {
     );
 }
 
+/// A Go test file that gained a test, and a source that gained a function,
+/// reach no test of the run: code written before cannot have run them. A
+/// function that runs without being called, `init`, still reaches every test
+/// in its file.
+#[test]
+fn a_go_file_that_only_gained_functions_affects_no_test() {
+    let Some(go) = go() else {
+        return;
+    };
+    let project = Project::empty("go-gained");
+    go_project(&project);
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project.supercov(&["--", go, "test", "./..."]).succeeds();
+    let append = |file: &str, text: &str| {
+        let path = project.root.join(file);
+        let was = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{was}{text}")).unwrap();
+    };
+    append(
+        "w_test.go",
+        "\nfunc TestTriple(t *testing.T) {\n\tif triple(1) != 3 {\n\t\tt.Fatal(\"triple\")\n\t}\n}\n",
+    );
+    append("w.go", "\nfunc triple(n int) int {\n\treturn n * 3\n}\n");
+    let affected = |project: &Project| {
+        project
+            .supercov(&["runs", "latest", "tests", "affected", "--json"])
+            .json()["data"]["affected"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(affected(&project), Vec::<serde_json::Value>::new());
+    append("w_test.go", "\nfunc init() {\n\t_ = triple(0)\n}\n");
+    let now = affected(&project);
+    assert_eq!(now.len(), 1, "{now:?}");
+    assert_eq!(now[0]["name"], "TestDouble");
+    assert!(
+        now[0]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.as_str().unwrap().starts_with("test file changed")),
+        "{now:?}"
+    );
+}
+
 /// `tests affected` reads only the tests a filter picks, as every query does:
 /// a merged run's names for one runner, or only some of the affected tests.
 #[test]

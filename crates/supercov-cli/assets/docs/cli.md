@@ -1260,7 +1260,12 @@ npx supercov runs latest tests affected --json
 since that run could have reached: a change in code the test ran, in its test
 file, or in the shape of a file it ran code in -- a declaration added, removed
 or renamed. A change confined to code the test never ran does not count, and
-neither do comments, blank lines or trailing whitespace. A test that did not
+neither do comments, blank lines or trailing whitespace. Nor does a file that
+only gained functions -- a new test beside the others in a Go or Python test
+file, a new helper in a source file -- since code written before cannot have
+run them: in JavaScript, TypeScript and Python a plain function, in Go a
+plain `func` other than `init`, `main` and `TestMain` (a method can change
+which interfaces its type satisfies). A test that did not
 pass in the run is listed regardless.
 
 `--names` prints one affected test name per line and `--files` one test file

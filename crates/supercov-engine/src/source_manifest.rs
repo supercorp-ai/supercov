@@ -1283,6 +1283,20 @@ fn affected_in(
             })
         })
         .collect::<BTreeMap<_, _>>();
+    // Files whose only change is functions they gained (`only_added`): code
+    // written before they existed cannot have run them, so they reach no
+    // test of the run -- not one that ran the file's other code, nor one
+    // written in it (a new `func TestX` or `def test_x` beside it).
+    let gained = changes
+        .iter()
+        .filter_map(|(file, change)| match change {
+            FileChange::Code { before, .. } => fs::read_to_string(root.join(file))
+                .ok()
+                .and_then(|text| crate::source_units::only_added(before, file, &text))
+                .map(|_| *file),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
     let helpers = changes
         .iter()
         .filter(|(file, change)| {
@@ -1296,13 +1310,7 @@ fn affected_in(
                 && !crate::run_currency::dependency_file(file)
         })
         // A change that only adds functions reaches no test written before.
-        .filter(|(file, change)| match change {
-            FileChange::Code { before, .. } => fs::read_to_string(root.join(file))
-                .ok()
-                .and_then(|text| crate::source_units::only_added(before, file, &text))
-                .is_none(),
-            _ => true,
-        })
+        .filter(|(file, _)| !gained.contains(**file))
         .map(|(file, change)| {
             let what = match change {
                 FileChange::Code {
@@ -1435,12 +1443,13 @@ fn affected_in(
                 "{own_file}: its test code changed (this test is in it)"
             )),
             Some(false) => {}
+            None if gained.contains(own_file.as_str()) => {}
             None => test_file_reasons(changes.get(own_file.as_str()), &mut reasons),
         }
         for (file, units) in &record.files {
             // A change to a Rust file's test code alone reaches the tests in
             // it, said above, and no test that only ran the file's other code.
-            if test_only.contains_key(file.as_str()) {
+            if test_only.contains_key(file.as_str()) || gained.contains(file.as_str()) {
                 continue;
             }
             let code = manifest.files.get(file).and_then(|f| f.code.as_ref());
@@ -2378,15 +2387,21 @@ mod tests {
                 .contains("this test ran code in this file"),
             "{report}"
         );
-        // A declaration added: affected, the file's shape changed.
+        // A function added and nothing else: not affected, as code written
+        // before it cannot have run it; the file still lists as changed.
         fs::write(
             root.join("src/app.js"),
             format!("{app}function more() {{}}\n"),
         )
         .unwrap();
         let report = affected_tests(&root, &run).unwrap();
-        assert_eq!(names(&report, "affected"), ["test"]);
+        assert!(names(&report, "affected").is_empty(), "{report}");
         assert_eq!(report["changedFiles"][0]["change"], "declarations");
+        // A declaration added with the top level changed: affected, the
+        // file's shape changed.
+        fs::write(root.join("src/app.js"), format!("{app}const more = 1;\n")).unwrap();
+        let report = affected_tests(&root, &run).unwrap();
+        assert_eq!(names(&report, "affected"), ["test"], "{report}");
         // The test file itself.
         fs::write(root.join("src/app.js"), app).unwrap();
         fs::write(root.join("tests/app.test.js"), test.replace("1)", "2)")).unwrap();
