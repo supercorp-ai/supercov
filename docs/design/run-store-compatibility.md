@@ -33,6 +33,8 @@ made. It lists every file a run keeps that a type writes or reads:
 | `mutants.json`, `mutants-listed.json` | `MutantsFile` | `MUTANTS_SCHEMA_VERSION` |
 | `source-manifest.cache.json` | `ManifestCache` | `MANIFEST_SCHEMA` |
 | `test-executions.json` | `Executions` | none |
+| `test-times.json` | `Vec<TestTime>` | none |
+| `run-sources.json.gz` | `Files` | none |
 | `statement-spans.json` | `StatementSpan` | none |
 | `assessment-input.json.gz` | `AssessmentInput` | none |
 | `strong-mutation.json` | `StrongVerdicts` | `STRONG_VERDICTS_SCHEMA_VERSION` |

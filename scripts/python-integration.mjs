@@ -218,14 +218,11 @@ try {
     environment,
   );
   assert.match(serial.stdout, /\[coverage\] evidence:/);
-  // Publication analyses the evidence once and stores what the first query
-  // reads, and says what that cost: a run's query views used to be analysed
-  // twice more, untimed, by the first query after it.
+  // Publication keeps the evidence and analyses none of it: the first query
+  // builds the index and keeps it.
   const evidencePath = serial.stdout.match(/\[coverage\] evidence: (.+)/)[1].trim();
   const runDirectory = evidencePath.slice(0, -'evidence.raw.gz'.length);
-  for (const name of ['query-index.v1.bin', 'test-executions.json']) {
-    assert.ok(existsSync(resolve(runDirectory, name)), `publication wrote ${name} before any query`);
-  }
+  assert.ok(!existsSync(resolve(runDirectory, 'query-index.v1.bin')), 'publication analysed the run');
   assert.match(serial.stderr, /\[supercov\] timings .* evidence=\d+(?:\.\d)?ms publication=\d+(?:\.\d)?ms total=/);
   assert.match(serial.stderr, new RegExp(`${hasMatch ? 14 : 13} test\\(s\\) across 3 source file\\(s\\)`));
   assert.match(serial.stderr, new RegExp(`interpreter process\\(es\\) on Python 3\\.${version.minor}\\.`));

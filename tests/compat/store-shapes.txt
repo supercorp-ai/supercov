@@ -62,6 +62,14 @@ file test-executions.json
   version: none
   written and read: Executions
 
+file test-times.json
+  version: none
+  written and read: [TestTime]
+
+file run-sources.json.gz
+  version: none
+  written and read: {string: string}
+
 file statement-spans.json
   version: none
   written and read: [StatementSpan]
@@ -909,6 +917,12 @@ type TestProvenance, written and read = closed {
 type TestSelector, written and read = closed {
   file: string
   name: string
+}
+
+type TestTime, written and read = closed {
+  file: string
+  name: string
+  durationMs?: uint | null
 }
 
 type Unit, written and read = closed {

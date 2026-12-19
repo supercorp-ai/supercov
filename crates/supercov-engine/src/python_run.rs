@@ -300,14 +300,11 @@ fn assertion_starts(source: &str) -> Result<Vec<usize>, String> {
 
 struct Archive {
     raw: crate::evidence_archive::EvidenceArchiveMetadata,
-    analysed: Option<crate::coverage_report::CoverageReport>,
     serialized_ms: f64,
     archive_ms: f64,
 }
 
-/// Archive a run, analysed as the archive will analyse -- the request it
-/// archives, with the run's integrity record, which the archive does not
-/// hold -- while it is written: neither waits on the other.
+/// Archive a run: the first query analyses the archive.
 fn archive_python_run(
     run: &PythonFrontendRun,
     source_inputs: &crate::source_manifest::Inputs,
@@ -315,29 +312,13 @@ fn archive_python_run(
     publication_started: Instant,
     joined_ms: f64,
 ) -> Result<Archive, String> {
-    let (archived, analysed) = std::thread::scope(|scope| {
-        let analysis = scope.spawn(|| {
-            crate::coverage_report::analyze_frontend_request(
-                &run.declaration,
-                &run.request,
-                crate::coverage_report::TransportStats::none(),
-            )
-        });
-        let archived = (|| {
-            let entries = run.archive_entries();
-            let serialized_ms = elapsed_ms(publication_started) - joined_ms;
-            let entries = crate::source_capture::append(entries, source_inputs);
-            let raw = write_archive(entries, archive_path).map_err(|error| error.to_string())?;
-            let archive_ms = elapsed_ms(publication_started) - joined_ms - serialized_ms;
-            Ok::<_, String>((raw, serialized_ms, archive_ms))
-        })();
-        let analysed = analysis.join().unwrap_or_else(crate::threads::rethrow);
-        (archived, analysed)
-    });
-    let (raw, serialized_ms, archive_ms) = archived?;
+    let entries = run.archive_entries();
+    let serialized_ms = elapsed_ms(publication_started) - joined_ms;
+    let entries = crate::source_capture::append(entries, source_inputs);
+    let raw = write_archive(entries, archive_path).map_err(|error| error.to_string())?;
+    let archive_ms = elapsed_ms(publication_started) - joined_ms - serialized_ms;
     Ok(Archive {
         raw,
-        analysed: analysed.ok(),
         serialized_ms,
         archive_ms,
     })
@@ -546,7 +527,6 @@ fn run_direct_python_in(
         run.request.integrity = serde_json::to_value(&integrity).ok();
         let Archive {
             raw,
-            analysed,
             serialized_ms,
             archive_ms,
         } = archive_python_run(
@@ -556,17 +536,16 @@ fn run_direct_python_in(
             publication_started,
             joined_ms,
         )?;
-        let analysis_ms = elapsed_ms(publication_started) - joined_ms;
         // The joined evidence is in the archive now, and publication reads it
         // from there. Held to the end for three counts, it was the largest
-        // thing alive while publication analysed the archive: 1.4 GB on a
+        // thing alive while the run was published: 1.4 GB on a
         // 3,900-test run, on top of the analysis's own.
         let (tests, interpreters, python_versions) =
             (run.tests, run.interpreters, run.python_versions.clone());
         if verbose {
             let _ = writeln!(
                 diagnostics,
-                "[supercov] python evidence: join={joined_ms}ms serialize={serialized_ms}ms archive={archive_ms}ms analysis={analysis_ms}ms (beside the archive)"
+                "[supercov] python evidence: join={joined_ms}ms serialize={serialized_ms}ms archive={archive_ms}ms"
             );
         }
         if ambient
@@ -623,7 +602,6 @@ fn run_direct_python_in(
             &metadata,
             &archive_path,
             Archived {
-                report: analysed,
                 inputs: Some(source_inputs.manifest()),
                 statement_exclusions: Ok(Vec::new()),
                 parts: None,
@@ -866,7 +844,7 @@ impl PythonServer {
                     // fault-site: python-run.build-run
                     fs::create_dir_all(&work).map_err(|error| error.to_string())?;
                     let archive_path = work.join("python-evidence.raw.gz");
-                    let Archive { raw, analysed, .. } =
+                    let Archive { raw, .. } =
                         archive_python_run(&run, &self.source_inputs, &archive_path, started, 0.0)?;
                     let tests = run.tests;
                     drop(run);
@@ -888,7 +866,6 @@ impl PythonServer {
                         &metadata,
                         &archive_path,
                         Archived {
-                            report: analysed,
                             inputs: Some(self.source_inputs.manifest()),
                             statement_exclusions: Ok(Vec::new()),
                             parts: None,

@@ -3077,16 +3077,42 @@ fn a_per_file_floor_names_where_a_file_falls_short() {
 fn each_test_s_measured_time_is_kept_for_a_splitter() {
     let project = Project::cart("measured-durations");
     let run = project.measure(&[]);
+    // Kept as the run ends, before any query analyses it.
+    let times = serde_json::from_str::<serde_json::Value>(
+        &project.read(&format!(".supercov/runs/{run}/test-times.json")),
+    )
+    .unwrap();
+    let times = times.as_array().unwrap();
+    assert!(!times.is_empty(), "{times:?}");
+    assert!(
+        times.iter().all(|time| time["durationMs"].is_u64()),
+        "{times:?}"
+    );
+    // And they are the times the record of what each test ran gives, once a
+    // query has made it.
+    project
+        .supercov(&["runs", &run, "tests", "affected", "--json"])
+        .succeeds();
     let executions = serde_json::from_str::<serde_json::Value>(
         &project.read(&format!(".supercov/runs/{run}/test-executions.json")),
     )
     .unwrap();
-    let tests = executions["tests"].as_array().unwrap();
-    assert!(!tests.is_empty(), "{executions}");
-    assert!(
-        tests.iter().all(|test| test["durationMs"].is_u64()),
-        "{executions}"
-    );
+    let recorded = executions["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|test| {
+            let mut time = serde_json::json!({
+                "file": test["test"]["file"],
+                "name": test["test"]["name"],
+            });
+            if !test["durationMs"].is_null() {
+                time["durationMs"] = test["durationMs"].clone();
+            }
+            time
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(times, &recorded);
 }
 
 /// A Rust suite measured in parts, each with a file a CI job downloaded into
@@ -3119,14 +3145,11 @@ fn rust_parts_that_differ_only_outside_the_build_are_told_so() {
     std::fs::remove_file(project.root.join("parts/1.txt")).unwrap();
     project.write("parts/2.txt", "tests::adds_zero\n");
     let second = part("tests::adds_zero");
-    let executions = serde_json::from_str::<serde_json::Value>(
-        &project.read(&format!(".supercov/runs/{first}/test-executions.json")),
+    let times = serde_json::from_str::<serde_json::Value>(
+        &project.read(&format!(".supercov/runs/{first}/test-times.json")),
     )
     .unwrap();
-    assert!(
-        executions["tests"][0]["durationMs"].is_u64(),
-        "{executions}"
-    );
+    assert!(times[0]["durationMs"].is_u64(), "{times}");
     let refused = project.supercov(&["merge", &first, &second]);
     assert_eq!(refused.code(), 2, "{}", refused.stdout());
     contains_all(
@@ -14670,17 +14693,19 @@ fn short() {
     project.git(&["init", "-q"]);
     let command = ["--", "cargo", "test", "--lib", "--", "--test-threads=2"];
     project.supercov(&command).succeeds();
-    let file = format!(".supercov/runs/{}/test-executions.json", project.latest());
+    let file = format!(".supercov/runs/{}/test-times.json", project.latest());
     let mut previous: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
-    let tests = previous["tests"].as_array_mut().unwrap();
+    let tests = previous.as_array_mut().unwrap();
     assert_eq!(tests.len(), 3);
-    for record in tests {
-        let name = record["test"]["name"].as_str().unwrap();
-        record["durationMs"] = match name {
-            "src/lib.rs::z" => 10000.into(),
-            "src/lib.rs::a" => 1.into(),
-            _ => serde_json::Value::Null,
-        };
+    // The third untimed: what a runner that gave no time leaves.
+    for time in tests.iter_mut() {
+        match time["name"].as_str().unwrap() {
+            "src/lib.rs::z" => time["durationMs"] = 10000.into(),
+            "src/lib.rs::a" => time["durationMs"] = 1.into(),
+            _ => {
+                time.as_object_mut().unwrap().remove("durationMs");
+            }
+        }
     }
     project.write(&file, &previous.to_string());
     let signal = Project::empty("rust-duration-signal");
@@ -14696,17 +14721,17 @@ fn short() {
         "{line}"
     );
     // Unavailable history is never a reason to lose a test.
-    let history = || format!(".supercov/runs/{}/test-executions.json", project.latest());
+    let history = || format!(".supercov/runs/{}/test-times.json", project.latest());
     for (operation, site) in [
         ("read_dir", "run-store.discover-runs"),
-        ("read", "rust-test-runner.read-history"),
+        ("read", "source-manifest.read-test-times"),
     ] {
         let fault = format!("fs.{operation}#{site}");
         let ran = project.supercov_with(&command, &[("SUPERCOV_TEST_FAULT", &fault)]);
         assert_eq!(ran.code(), 0, "{}", ran.stderr());
         assert!(fired_at(&ran.stderr(), site), "{}", ran.stderr());
         let published: serde_json::Value = serde_json::from_str(&project.read(&history())).unwrap();
-        assert_eq!(published["tests"].as_array().unwrap().len(), 3);
+        assert_eq!(published.as_array().unwrap().len(), 3);
     }
     std::fs::remove_file(project.root.join(history())).unwrap();
     project.supercov(&command).succeeds();
@@ -18717,7 +18742,6 @@ fn a_query_index_that_cannot_be_rebuilt_is_named_as_the_failure() {
         .unwrap()
         .path();
     let index = run.join("query-index.v1.bin");
-    std::fs::remove_file(&index).unwrap();
     std::fs::create_dir(&index).unwrap();
     let refused = project.supercov(&["runs", "latest", "files"]).exits(2);
     assert!(
@@ -19898,7 +19922,11 @@ fn a_crate_builds_with_the_rustflags_its_cargo_configuration_sets() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(output.status.success(), "{text}");
-        let file = format!(".supercov/runs/{}/test-executions.json", project.latest());
+        let run = project.latest();
+        project
+            .supercov(&["runs", &run, "tests", "affected", "--json"])
+            .succeeds();
+        let file = format!(".supercov/runs/{run}/test-executions.json");
         let executions: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
         let tests = executions["tests"].as_array().unwrap();
         assert_eq!(tests.len(), 1, "{executions}");
@@ -20618,11 +20646,9 @@ fn a_python_run_whose_own_step_fails_says_so() {
             "fs.create_dir_all@3",
             "fs.create_dir_all@4",
             "fs.create_dir_all@6",
-            "fs.create_dir_all@14",
             "fs.write@2",
             "fs.write@10 => python-run.run-direct-python-in.write",
             "fs.rename@2",
-            "fs.rename@9",
             "fs.open@7",
             "fs.symlink_metadata@12",
             "fs.create_dir_all@5",
@@ -21332,7 +21358,6 @@ fn a_go_run_whose_own_step_fails_says_so() {
             "fs.read_dir@9",
             "fs.read_dir@13",
             "fs.create_dir_all@15",
-            "fs.create_dir_all@24",
             // The project's Go listed again as the run prepares it.
             "fs.read_dir#go-project.walk@2 => go-project.walk",
             // The harness a test package is given.
@@ -21381,7 +21406,6 @@ fn a_maven_run_whose_own_step_fails_says_so() {
             "fs.write@7",
             "fs.write@8",
             "fs.read@10",
-            "fs.rename@10",
             // The lock and recovery, the inputs captured and digested, the
             // copy recovered, an instrumented source's directory, the
             // evidence directory, the outputs before and after, the archive,
@@ -21396,7 +21420,6 @@ fn a_maven_run_whose_own_step_fails_says_so() {
             "fs.read_dir@28",
             "fs.create_dir_all@20",
             "fs.create_dir_all@22",
-            "fs.open@18",
             // The report the run built, refused as one Supercov got wrong.
             "report-request",
             "spawn",
@@ -21440,7 +21463,6 @@ fn a_ruby_run_whose_own_step_fails_says_so() {
             "fs.open@1",
             "fs.read@7",
             "fs.create_dir_all@6",
-            "fs.create_dir_all@14",
             "fs.read_dir entry#1 => ruby-project.walk",
             "fs.read_dir entry#2 => ruby-evidence.read-evidence-directory",
             // The report the run built, refused as one Supercov got wrong.
@@ -21840,7 +21862,7 @@ fn each_query_refuses_when_a_read_or_write_it_makes_fails() {
             vec![
                 "runs", "latest", "gaps", "--format", "jsonl", "--output", "g.jsonl",
             ],
-            "fs.write@1",
+            "fs.write#gaps-export.write",
         ),
     ];
     for (number, (command, fault)) in cases.into_iter().enumerate() {
@@ -22105,6 +22127,8 @@ fn tests_affected_names_the_record_it_cannot_read() {
         ran.stderr()
     };
 
+    // No record, and none to make: the run kept no sources to place its
+    // columns in.
     let project = Project::cart("affected-no-record");
     let run = project.measure(&[]);
     std::fs::remove_file(
@@ -22112,7 +22136,7 @@ fn tests_affected_names_the_record_it_cannot_read() {
             .root
             .join(".supercov/runs")
             .join(&run)
-            .join("test-executions.json"),
+            .join("run-sources.json.gz"),
     )
     .unwrap();
     let said = affected(&project, &run);
@@ -22143,7 +22167,7 @@ fn tests_affected_names_the_record_it_cannot_read() {
             .join(&run)
             .join("parts")
             .join(&first)
-            .join("test-executions.json"),
+            .join("run-sources.json.gz"),
     )
     .unwrap();
     let said = affected(&project, &run);
@@ -23282,9 +23306,6 @@ fn a_merge_whose_step_fails_says_so() {
         "fs.rename@3",
         "fs.rename@4",
         "fs.rename@5",
-        "fs.rename@6",
-        "fs.rename@7",
-        "fs.rename@8",
     ] {
         let project = Project::cart("merge-steps");
         project.supercov(&["--", "node", "--test"]).succeeds();
@@ -26465,16 +26486,17 @@ fn a_rust_run_whose_source_root_lies_outside_the_project_says_so() {
     );
 }
 
-/// What each test ran is published with the run, in the same step: a record
-/// that cannot be written leaves the run unpublished, and says why.
+/// The sources a JavaScript run's record of what each test ran is made from
+/// are published with the run, in the same step: sources that cannot be
+/// written leave the run unpublished, and say why.
 #[test]
-fn a_run_whose_execution_record_cannot_be_written_is_not_published() {
-    let project = Project::cart("executions-unwritten");
+fn a_run_whose_sources_cannot_be_written_is_not_published() {
+    let project = Project::cart("sources-unwritten");
     let ran = project.supercov_with(
         &["--", "node", "--test"],
         &[(
             "SUPERCOV_TEST_FAULT",
-            "fs.create_dir_all#source-manifest.write-json",
+            "fs.write#source-manifest.write-gzipped-json",
         )],
     );
     assert_eq!(ran.code(), 1, "{}", ran.stderr());
@@ -26489,34 +26511,6 @@ fn a_run_whose_execution_record_cannot_be_written_is_not_published() {
         runs["data"]["runs"].as_array().map(Vec::len),
         Some(0),
         "{runs}"
-    );
-}
-
-/// The index publication writes beside the run is a cache: one that cannot
-/// be written leaves the run published, and a query builds it.
-#[test]
-fn a_run_whose_index_cannot_be_written_is_still_published() {
-    let project = Project::cart("index-unwritten");
-    let ran = project.supercov_with(
-        &["--", "node", "--test"],
-        &[(
-            "SUPERCOV_TEST_FAULT",
-            "fs.rename#query-index.write-query-index",
-        )],
-    );
-    assert_eq!(ran.code(), 0, "{}", ran.stderr());
-    assert!(
-        ran.stderr()
-            .contains("test fault at fs (query-index.write-query-index rename)"),
-        "{}",
-        ran.stderr()
-    );
-    let run = project.latest();
-    assert!(
-        project
-            .supercov(&["runs", &run, "files"])
-            .succeeds()
-            .contains("src/cart.js")
     );
 }
 
@@ -28546,12 +28540,14 @@ fn a_strong_pass_keeps_what_it_decides_and_says_what_cannot_gate() {
     let none_kept = project.supercov(&["mutants"]).succeeds();
     assert!(!none_kept.contains("kept from run"), "{none_kept}");
     let previous = project.latest();
-    std::fs::remove_file(
-        project
-            .root
-            .join(format!(".supercov/runs/{previous}/test-executions.json")),
-    )
-    .unwrap();
+    // Gone, and no longer to be made: the run's sources are gone too.
+    for gone in ["test-executions.json", "run-sources.json.gz"] {
+        let _ = std::fs::remove_file(
+            project
+                .root
+                .join(format!(".supercov/runs/{previous}/{gone}")),
+        );
+    }
     project.edit("src/tax.js", "sum / 5.0", "sum / 5");
     let unrecorded = project.supercov(&["mutants"]).succeeds();
     assert!(
@@ -29346,7 +29342,12 @@ fn a_continuation_round_of_a_split_pass_merges_each_job_s_run() {
         decided(&first_a) > 0 && decided(&first_b) > 0,
         "{first_a}\n{first_b}"
     );
-    let evidence = |run: &str| std::fs::read(runs.join(run).join("test-executions.json")).unwrap();
+    let evidence = |run: &str| {
+        project
+            .supercov(&["runs", run, "tests", "affected", "--json"])
+            .succeeds();
+        std::fs::read(runs.join(run).join("test-executions.json")).unwrap()
+    };
     // The two measurements differ: refund's discount ran in the second
     // alone.
     let discount = "src/cart.js:13:22-13:31:ArithmeticOperator:/";

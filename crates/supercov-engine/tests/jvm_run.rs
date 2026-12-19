@@ -29,6 +29,23 @@ use std::process::Command;
 use supercov_engine::jvm_project::JvmBuild;
 use supercov_engine::jvm_run::{DirectJvmRunRequest, DirectJvmRunResult, run_direct_jvm};
 
+/// What each of the run's tests executed, as the first query records it.
+fn recorded_executions(result: &DirectJvmRunResult) -> serde_json::Value {
+    let root = result
+        .run_directory
+        .ancestors()
+        .nth(3)
+        .expect("the project root");
+    let inventory = supercov_engine::run_store::discover_runs(root).unwrap();
+    let id = result.run_directory.file_name().unwrap().to_str().unwrap();
+    let run = supercov_engine::run_store::select_run(&inventory, Some(id)).unwrap();
+    serde_json::to_value(
+        supercov_engine::source_manifest::executions_of(run)
+            .expect("the run records what each test executed"),
+    )
+    .unwrap()
+}
+
 mod common;
 
 fn temporary(label: &str) -> PathBuf {
@@ -462,11 +479,7 @@ fn a_gradle_junit_4_project_runs_on_the_platform_in_the_copy() {
     // Each test is recorded with the file that declares it: JUnit names the
     // class in full, and matching that on the bare file name left every JVM
     // test without one -- and `tests affected` with nothing to answer about.
-    let executions: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(result.run_directory.join("test-executions.json"))
-            .expect("the run records what each test executed"),
-    )
-    .unwrap();
+    let executions: serde_json::Value = recorded_executions(&result);
     let tests = executions["tests"].as_array().unwrap();
     assert_eq!(tests.len(), 2, "{executions}");
     assert!(
@@ -1943,11 +1956,7 @@ fn an_ant_build_with_its_harness_beside_the_project_is_measured_per_test() {
         harness,
         "the harness outside the project is changed only in the copy"
     );
-    let executions: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(result.run_directory.join("test-executions.json"))
-            .expect("the run records what each test executed"),
-    )
-    .unwrap();
+    let executions: serde_json::Value = recorded_executions(&result);
     let tests = executions["tests"].as_array().unwrap();
     let named = |name: &str| {
         tests
@@ -2100,10 +2109,7 @@ fn an_ant_build_on_the_junit_platform_is_measured_through_the_platform_listener(
     assert_eq!(result.exit_code, 0, "{diagnostics}");
     assert_eq!(result.build, JvmBuild::Ant, "{diagnostics}");
     assert_eq!(result.tests, 2, "{diagnostics}");
-    let executions: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(result.run_directory.join("test-executions.json")).unwrap(),
-    )
-    .unwrap();
+    let executions: serde_json::Value = recorded_executions(&result);
     let tests = executions["tests"].as_array().unwrap();
     assert!(
         tests.iter().all(|test| test["attribution"] == "exact"
@@ -2180,10 +2186,7 @@ fn a_jvm_ant_stops_for_its_timeout_still_leaves_what_it_recorded() {
         ),
     };
     let diagnostics = String::from_utf8_lossy(&diagnostics);
-    let executions: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(result.run_directory.join("test-executions.json")).unwrap(),
-    )
-    .unwrap();
+    let executions: serde_json::Value = recorded_executions(&result);
     let tests = executions["tests"].as_array().unwrap();
     let clamps = tests
         .iter()
@@ -2288,10 +2291,7 @@ fn an_ant_build_running_testng_is_measured_through_the_testng_listener() {
     let diagnostics = String::from_utf8_lossy(&diagnostics);
     assert_eq!(result.exit_code, 0, "{diagnostics}");
     assert_eq!(result.tests, 2, "{diagnostics}");
-    let executions: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(result.run_directory.join("test-executions.json")).unwrap(),
-    )
-    .unwrap();
+    let executions: serde_json::Value = recorded_executions(&result);
     let tests = executions["tests"].as_array().unwrap();
     assert!(
         tests

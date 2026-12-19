@@ -1435,19 +1435,20 @@ pub fn read_outside_loads(run: &StoredRun) -> Vec<OutsideLoad> {
         .unwrap_or_default()
 }
 
-/// The spans publication wrote, when it did.
+/// The spans kept beside the run, when a query has kept them.
 pub fn read_statement_spans(run: &StoredRun) -> Option<Vec<serde_json::Value>> {
     // fault-site: run-store.read-statement-spans
     let bytes = fs::read(run.directory.join(STATEMENT_SPANS_FILE)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
-pub(crate) fn write_statement_spans(run: &StoredRun, report: &CoverageReport) -> io::Result<()> {
+/// Keep `report`'s statement spans beside the run for later queries.
+pub fn write_statement_spans(run: &StoredRun, report: &CoverageReport) -> io::Result<()> {
     let bytes = serde_json::to_vec(&statement_spans(report)).expect("plain data serializes");
     fs::write(run.directory.join(STATEMENT_SPANS_FILE), bytes)
 }
 
-/// The assessment input publication wrote, when it did.
+/// The assessment input kept beside the run, when a query has kept it.
 pub fn read_assessment_input(
     run: &StoredRun,
 ) -> Option<crate::assertion_coverage::AssessmentInput> {
@@ -1456,7 +1457,8 @@ pub fn read_assessment_input(
     serde_json::from_reader(flate2::read::GzDecoder::new(io::BufReader::new(file))).ok()
 }
 
-pub(crate) fn write_assessment_input(run: &StoredRun, report: &CoverageReport) -> io::Result<()> {
+/// Keep `report`'s assessment input beside the run for later queries.
+pub fn write_assessment_input(run: &StoredRun, report: &CoverageReport) -> io::Result<()> {
     let bytes = serde_json::to_vec(&crate::assertion_coverage::assessment_input(report))
         .expect("plain data serializes");
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -1678,24 +1680,6 @@ pub fn open_or_build_run_view<E>(
         let _ = write_run_view(run, view.clone(), evidence);
     }
     Ok(view)
-}
-
-/// The query index of a run's analysis, from its sections (or the reason
-/// they could not be worked out). `evidence_digest` is the run's evidence
-/// digest and length, which the caller has just verified, so the file is not
-/// read again to name the index.
-pub(crate) fn write_query_index_with(
-    run: &StoredRun,
-    sections: Result<Vec<crate::query_index::QueryIndexSection>, CoverageIndexError>,
-    evidence_digest: ([u8; 32], u64),
-) -> Result<(), RunIndexError> {
-    let evidence = change_stamp(&run.evidence_path);
-    let identity = identity_with(run, evidence_digest, analysis_digest());
-    let sections = sections?;
-    write_query_index(&sections, &identity, &run.query_index_path)?;
-    std::thread::spawn(move || drop(sections));
-    record_verified(&run.query_index_path, evidence.as_deref());
-    Ok(())
 }
 
 /// Open a valid disposable index or atomically reconstruct it from evidence.

@@ -275,8 +275,56 @@ pub fn describe(before: &Code, after: &Code, diff: &Diff) -> String {
 /// need not decompress the archive for one entry. Used only while the
 /// archive's digest is the one it records.
 const MANIFEST_CACHE_FILE: &str = "source-manifest.cache.json";
-/// What each test executed, written at publication; `tests affected` reads it.
+/// What each test executed, written by the first query that needs it;
+/// `tests affected` reads it.
 pub const EXECUTIONS_FILE: &str = "test-executions.json";
+/// A JavaScript run's sources as they were when it was published, which its
+/// execution record is placed in.
+pub const RUN_SOURCES_FILE: &str = "run-sources.json.gz";
+/// How long each test ran, kept as the run ends: what a splitter balances
+/// parts by, and what the next Rust run schedules its longest cases first by.
+pub const TEST_TIMES_FILE: &str = "test-times.json";
+
+/// One test in `TEST_TIMES_FILE`: the file it is declared in, its name as
+/// the run's execution record names it, and its milliseconds, its retries
+/// summed, where its runner timed it. Every test the record names is listed,
+/// so a run's test files are known without analysing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestTime {
+    pub file: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Keep each of `results`' tests' times beside the published run. Only
+/// useful, so a file that cannot be written is left out.
+pub(crate) fn write_test_times<'r>(
+    run_directory: &Path,
+    results: impl IntoIterator<Item = &'r crate::coverage_report::RawTestResult>,
+) {
+    write_times(run_directory, &crate::coverage_report::test_times(results));
+}
+
+pub(crate) fn write_times(run_directory: &Path, times: &[TestTime]) {
+    // fault-site: source-manifest.write-test-times
+    let _ = fs::write(
+        run_directory.join(TEST_TIMES_FILE),
+        serde_json::to_vec(times).expect("plain data serializes"),
+    );
+}
+
+/// The times kept beside `run`, when it kept them.
+pub fn read_test_times(run: &StoredRun) -> Option<Vec<TestTime>> {
+    let path = run.directory.join(TEST_TIMES_FILE);
+    if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
+    }
+    // fault-site: source-manifest.read-test-times
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
 /// The archive entry holding the run's source manifest.
 pub use crate::source_capture::ARCHIVE_PATH;
 
@@ -497,17 +545,15 @@ fn write_json(
     // fault-site: source-manifest.write-json
     atomic_write(root, &run.directory.join(name), &bytes).map_err(|e| e.to_string())
 }
-/// Write the run's manifest cache and execution record into the unpublished
-/// run directory; the lifecycle publishes them with the run in one rename.
-///
-/// `analysed` is the run's coverage when the caller has already analysed its
-/// evidence. Merged runs and archives without a manifest have neither: a
-/// merged run is analysed by the first query that needs it, not by `merge`.
+/// Write the run's manifest cache, and a JavaScript run's sources, into the
+/// unpublished run directory; the lifecycle publishes them with the run in
+/// one rename. What each test ran is recorded by the first query that asks
+/// (`executions_of`). Merged runs and archives without a manifest have
+/// neither.
 pub(crate) fn prepare_publication_with(
     root: &Path,
     directory: &Path,
     metadata: &RunMetadata,
-    analysed: Option<&CoverageReport>,
     archived: Option<RunManifest>,
 ) -> Result<(), String> {
     if metadata.merged == Some(true) {
@@ -528,25 +574,14 @@ pub(crate) fn prepare_publication_with(
             None => return Ok(()),
         },
     };
-    let current = crate::source_capture::current_sources(root, &input.manifest);
-    let owned;
-    let analysed = match analysed {
-        Some(report) => Some(report),
-        None => {
-            owned = coverage(&run).ok();
-            owned.as_ref()
-        }
-    };
-    // What each test ran, so a later edit can be told apart from code the test
-    // never reached. Evidence that will not analyse leaves the record out.
-    if let Some(executions) = analysed.and_then(|report| {
-        executions(
-            report,
-            &input.manifest,
-            current.as_ref().ok().map(|inputs| &inputs.files),
-        )
-    }) {
-        write_json(root, &run, EXECUTIONS_FILE, &executions)?;
+    // A JavaScript column is placed in its line's text, so the record of what
+    // each test ran is made from the sources as they are now, kept with the
+    // run: by its first query they may have changed. Sources that already
+    // differ from the run's leave the record out, as they always did.
+    if input.manifest.language == "javascript"
+        && let Ok(current) = crate::source_capture::current_sources(root, &input.manifest)
+    {
+        write_gzipped_json(&run, RUN_SOURCES_FILE, &current.files)?;
     }
     // A cache: a run that cannot write it is read from its archive instead.
     let _ = write_json(
@@ -560,6 +595,58 @@ pub(crate) fn prepare_publication_with(
         },
     );
     Ok(())
+}
+
+fn write_gzipped_json(run: &StoredRun, name: &str, value: &impl Serialize) -> Result<(), String> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    serde_json::to_writer(&mut encoder, value).expect("plain data serializes");
+    let compressed = encoder.finish().expect("writing to memory");
+    // fault-site: source-manifest.write-gzipped-json
+    fs::write(run.directory.join(name), compressed).map_err(|e| e.to_string())
+}
+
+fn read_gzipped_json<T: serde::de::DeserializeOwned>(run: &StoredRun, name: &str) -> Option<T> {
+    // fault-site: source-manifest.read-gzipped-json
+    let file = fs::open(run.directory.join(name)).ok()?;
+    serde_json::from_reader(flate2::read::GzDecoder::new(std::io::BufReader::new(file))).ok()
+}
+
+/// What each of `run`'s tests ran: the record kept beside it, or, the first
+/// time it is asked for, worked out from its evidence and kept. `None` for a
+/// merge, whose parts hold the records, and for a run whose evidence does
+/// not analyse or whose JavaScript sources were not kept.
+pub fn executions_of(run: &StoredRun) -> Option<Executions> {
+    let path = run.directory.join(EXECUTIONS_FILE);
+    // fault-site: source-manifest.executions-of.read
+    if let Some(record) = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    {
+        return Some(record);
+    }
+    if run.metadata.merged == Some(true) {
+        return None;
+    }
+    let input = load_manifest(run).ok()?;
+    let sources = read_gzipped_json::<Files>(run, RUN_SOURCES_FILE);
+    let record = executions(&coverage(run).ok()?, &input.manifest, sources.as_ref())?;
+    // Kept as a whole file or not at all: queries may ask side by side.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temporary = run.directory.join(format!(
+        ".{EXECUTIONS_FILE}.{}.{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut bytes = serde_json::to_vec(&record).expect("plain data serializes");
+    bytes.push(b'\n');
+    // fault-site: source-manifest.executions-of.write
+    let written = fs::write(&temporary, bytes);
+    // fault-site: source-manifest.executions-of.rename
+    let kept = written.and_then(|()| fs::rename(&temporary, &path));
+    if kept.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    Some(record)
 }
 /// Each test's execution, placed in the declarations of the run's own
 /// manifest: for every probe a test fired, the innermost unit holding it.
@@ -713,8 +800,14 @@ pub fn executions(
 /// The files a run's tests are written in, where the run recorded what each
 /// of its tests ran.
 pub fn test_files(run: &StoredRun) -> Option<BTreeSet<String>> {
-    let executions: Executions =
-        serde_json::from_slice(&fs::read(run.directory.join(EXECUTIONS_FILE)).ok()?).ok()?;
+    // The tests a run kept as it ended are the ones its record names: a run
+    // no query has asked is not analysed to learn them.
+    if fs::symlink_metadata(run.directory.join(EXECUTIONS_FILE)).is_err()
+        && let Some(times) = read_test_times(run)
+    {
+        return Some(times.into_iter().map(|time| time.file).collect());
+    }
+    let executions = executions_of(run)?;
     Some(
         executions
             .tests
@@ -913,20 +1006,16 @@ fn affected_in(
     run: &StoredRun,
     current: &mut CurrentSources,
 ) -> Result<Value, String> {
-    // What each test ran is recorded when a run is published, beside the
-    // code it ran, and a merge records nothing: its parts hold the records,
-    // and a merge is answered from them when asked.
+    // What each test ran is recorded by the first query that asks, beside
+    // the code it ran, and a merge records nothing: its parts hold the
+    // records, and a merge is answered from them when asked.
     if run.metadata.merged == Some(true) {
         return affected_tests_of_merge(root, run, current);
     }
     let stored = load_manifest(run)?;
-    // fault-site: source-manifest.affected-tests.read-file
-    let executions: Executions = fs::read(run.directory.join(EXECUTIONS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or(
-            "This run has no per-test execution record; rerun tests with this version of Supercov",
-        )?;
+    let executions = executions_of(run).ok_or(
+        "This run has no per-test execution record; rerun tests with this version of Supercov",
+    )?;
     let executions = &executions;
     // fault-site: source-manifest.affected-tests.canonicalize-simplified
     let root = crate::workspace::canonicalize_simplified(root).map_err(|e| e.to_string())?;
@@ -2058,14 +2147,12 @@ mod tests {
         root: &Path,
         directory: &Path,
         metadata: &RunMetadata,
-        analysed: Option<&CoverageReport>,
     ) -> Result<(), String> {
-        prepare_publication_with(root, directory, metadata, analysed, None)
+        prepare_publication_with(root, directory, metadata, None)
     }
 
     fn recorded(run: &StoredRun) -> Executions {
-        serde_json::from_slice(&fs::read(run.directory.join(EXECUTIONS_FILE)).expect("a record"))
-            .unwrap()
+        executions_of(run).expect("a record")
     }
 
     #[test]
@@ -2224,7 +2311,7 @@ mod tests {
         metadata.raw_evidence.compressed_bytes = archive.compressed_bytes;
         metadata.raw_evidence.uncompressed_bytes = archive.uncompressed_bytes;
         fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
-        prepare_publication(&root, &directory, &metadata, None).unwrap();
+        prepare_publication(&root, &directory, &metadata).unwrap();
         let run = discover_runs(&root).unwrap().runs.remove(0);
         let stored = load_manifest(&run).unwrap();
         let executions = &recorded(&run);
@@ -2490,7 +2577,7 @@ mod tests {
         metadata.raw_evidence.compressed_bytes = archive.compressed_bytes;
         metadata.raw_evidence.uncompressed_bytes = archive.uncompressed_bytes;
         fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
-        prepare_publication(&root, &directory, &metadata, None).unwrap();
+        prepare_publication(&root, &directory, &metadata).unwrap();
         let run = discover_runs(&root).unwrap().runs.remove(0);
 
         let executions = &recorded(&run);
@@ -2592,7 +2679,7 @@ mod tests {
         metadata.raw_evidence.compressed_bytes = archive.compressed_bytes;
         metadata.raw_evidence.uncompressed_bytes = archive.uncompressed_bytes;
         fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
-        prepare_publication(&root, &directory, &metadata, None).unwrap();
+        prepare_publication(&root, &directory, &metadata).unwrap();
         let run = discover_runs(&root).unwrap().runs.remove(0);
 
         let executions = recorded(&run);
@@ -2833,7 +2920,7 @@ mod tests {
             let directory = self.run_with(id, make, added);
             let metadata: RunMetadata =
                 serde_json::from_slice(&fs::read(directory.join("run.json")).unwrap()).unwrap();
-            prepare_publication(&self.root, &directory, &metadata, None).unwrap();
+            prepare_publication(&self.root, &directory, &metadata).unwrap();
             self.stored(id)
         }
 
@@ -2940,10 +3027,115 @@ mod tests {
             assert!(bucket(&report, key).is_empty(), "{report}");
         }
         assert_eq!(test_files(&run), Some(BTreeSet::new()));
+        // A record that is no JSON is made again from the evidence.
         fs::write(run.directory.join(EXECUTIONS_FILE), "{").unwrap();
-        assert_eq!(test_files(&run), None);
+        let made = BTreeSet::from(["tests/app.test.js".to_owned()]);
+        assert_eq!(test_files(&run), Some(made));
+        // One the evidence cannot give names nothing.
         fs::remove_file(run.directory.join(EXECUTIONS_FILE)).unwrap();
+        let run = without_manifest(&project, &run);
         assert_eq!(test_files(&run), None);
+    }
+
+    /// A run's kept times read back as written; a run that kept none, or
+    /// whose file is a directory or no JSON, has none.
+    #[test]
+    fn a_run_s_times_read_back_only_from_the_file_it_kept() {
+        let project = Project::new("times");
+        let run = project.published(
+            "timed",
+            crate::run_store::create_analyzable_test_run,
+            &["src/app.js", "tests/app.test.js"],
+        );
+        assert_eq!(read_test_times(&run), None);
+        let times = vec![TestTime {
+            file: "tests/app.test.js".into(),
+            name: "test".into(),
+            duration_ms: Some(7),
+        }];
+        write_times(&run.directory, &times);
+        assert_eq!(read_test_times(&run), Some(times));
+        fs::write(run.directory.join(TEST_TIMES_FILE), "{").unwrap();
+        assert_eq!(read_test_times(&run), None);
+        fs::remove_file(run.directory.join(TEST_TIMES_FILE)).unwrap();
+        fs::create_dir(run.directory.join(TEST_TIMES_FILE)).unwrap();
+        assert_eq!(read_test_times(&run), None);
+    }
+
+    /// A record that cannot be kept is still answered, and kept by the next
+    /// query that can: a write or a rename that fails leaves no file, and
+    /// no temporary file beside it.
+    #[test]
+    fn a_record_that_cannot_be_kept_is_answered_and_made_again() {
+        let project = Project::new("record-unkept");
+        let run = project.published(
+            "unkept",
+            crate::run_store::create_analyzable_test_run,
+            &["src/app.js", "tests/app.test.js"],
+        );
+        for fault in [
+            "fs.write#source-manifest.executions-of.write",
+            "fs.rename#source-manifest.executions-of.rename",
+        ] {
+            let record = crate::fault::during(fault, || executions_of(&run));
+            assert!(record.is_some(), "{fault}");
+            let left = fs::read_dir(&run.directory)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(EXECUTIONS_FILE))
+                .collect::<Vec<_>>();
+            assert!(left.is_empty(), "{fault}: {left:?}");
+        }
+        assert_eq!(
+            executions_of(&run),
+            crate::fault::during("fs.read#source-manifest.executions-of.read", || {
+                executions_of(&run)
+            })
+        );
+        assert!(run.directory.join(EXECUTIONS_FILE).is_file());
+    }
+
+    /// A run's test files are the ones its times name while no query has
+    /// made its record, and its record's once one has.
+    #[test]
+    fn a_run_s_test_files_are_read_without_analysing_it() {
+        let project = Project::new("test-files");
+        let run = project.published(
+            "listed",
+            crate::run_store::create_analyzable_test_run,
+            &["src/app.js", "tests/app.test.js"],
+        );
+        write_times(
+            &run.directory,
+            &[TestTime {
+                file: "tests/listed.test.js".into(),
+                name: "test".into(),
+                duration_ms: None,
+            }],
+        );
+        assert_eq!(
+            test_files(&run),
+            Some(BTreeSet::from(["tests/listed.test.js".to_owned()]))
+        );
+        executions_of(&run).unwrap();
+        assert_eq!(
+            test_files(&run),
+            Some(BTreeSet::from(["tests/app.test.js".to_owned()]))
+        );
+    }
+
+    /// `run` with its archive's source manifest left out, as a run recorded
+    /// before releases kept one.
+    fn without_manifest(project: &Project, run: &StoredRun) -> StoredRun {
+        let mut entries = read_archive(&run.evidence_path).unwrap();
+        entries.retain(|entry| entry.path != ARCHIVE_PATH);
+        let archive = write_archive(entries, &run.evidence_path).unwrap();
+        let mut metadata = run.metadata.clone();
+        metadata.raw_evidence.compressed_bytes = archive.compressed_bytes;
+        metadata.raw_evidence.uncompressed_bytes = archive.uncompressed_bytes;
+        fs::write(&run.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        project.stored(&run.id)
     }
 
     /// A source file that is now a link out of the project, or a directory,
@@ -3077,19 +3269,91 @@ mod tests {
             affected_tests(&project.root, &old).unwrap_err(),
             "Run old was merged from ran, which is no longer stored, and a merge is answered from the runs it was merged from; a merge made by a Supercov before 4.29.14 does not hold them. Merge the runs again, or measure the suite again"
         );
-        // Merged again, the old merge's runs are gone: kept without them. A
-        // run with no record of what its tests ran is kept without one.
-        let bare = project.published("bare", make, &files);
-        fs::remove_file(bare.directory.join(EXECUTIONS_FILE)).unwrap();
+        // A run no query has asked what its tests ran is kept whole, linked
+        // or else copied, and its record is made from what was kept once the
+        // run is gone.
+        project.published("bare", make, &files);
         project.published("sixth", make, &files);
-        merge(&["bare", "sixth"], "spare");
+        let spare = merge(&["bare", "sixth"], "spare");
+        let bare = spare.directory.join("parts/bare");
+        assert!(!bare.join(EXECUTIONS_FILE).exists());
+        let copied = crate::fault::during("fs.hard_link#run-merge.link-or-copy.hard-link", || {
+            merge(&["bare", "sixth"], "copied")
+        });
+        assert_eq!(
+            fs::read(copied.directory.join("parts/bare/evidence.raw.gz")).unwrap(),
+            fs::read(project.stored("bare").evidence_path).unwrap()
+        );
+        fs::remove_dir_all(copied.directory).unwrap();
+        for id in ["bare", "sixth"] {
+            fs::remove_dir_all(project.stored(id).directory).unwrap();
+        }
+        // Published after the edit above: nothing it ran has changed since.
+        assert_eq!(
+            bucket(
+                &affected_tests(&project.root, &spare).unwrap(),
+                "unaffected"
+            ),
+            ["test"]
+        );
+        assert!(bare.join(EXECUTIONS_FILE).is_file());
+        // A run's kept sources are kept with it, the same file; a run that
+        // kept none, as a Rust run keeps none, is kept without them. Sources
+        // that can be neither linked nor copied leave the merge unmade.
+        let seventh = project.published("seventh", make, &files);
+        project.published("eighth", make, &files);
+        fs::write(seventh.directory.join(RUN_SOURCES_FILE), b"sources").unwrap();
+        let refused = crate::fault::during(
+            "fs.hard_link#run-merge.link-or-copy.hard-link@2,fs.copy#run-merge.link-or-copy.copy",
+            || {
+                crate::run_merge::merge_runs(
+                    &project.root,
+                    &["seventh".to_owned(), "eighth".to_owned()],
+                    "unlinked",
+                    "2026-01-02T00:00:00.000Z",
+                    false,
+                )
+            },
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.starts_with("Could not keep the merged runs' records: ")),
+            "{:?}",
+            refused.map(|merged| merged.id)
+        );
+        let unsourced = merge(&["seventh", "eighth"], "unsourced");
+        assert_eq!(
+            fs::read(
+                unsourced
+                    .directory
+                    .join("parts/seventh")
+                    .join(RUN_SOURCES_FILE)
+            )
+            .unwrap(),
+            b"sources"
+        );
+        assert!(
+            unsourced
+                .directory
+                .join("parts/seventh")
+                .join(RUN_SOURCES_FILE)
+                .is_file()
+        );
+        assert!(
+            !unsourced
+                .directory
+                .join("parts/eighth")
+                .join(RUN_SOURCES_FILE)
+                .exists()
+        );
+        // Merged again, the old merge's runs are gone: kept without them.
         let again = merge(&["old", "spare"], "again");
         let parts = again.directory.join("parts/old");
         assert!(parts.join("run.json").is_file());
         assert!(!parts.join(crate::run_store::PARTS_DIRECTORY).exists());
-        let bare = again.directory.join("parts/spare/parts/bare");
-        assert!(bare.join("run.json").is_file());
-        assert!(!bare.join(EXECUTIONS_FILE).exists());
+        let kept_bare = again.directory.join("parts/spare/parts/bare");
+        assert!(kept_bare.join(EXECUTIONS_FILE).is_file());
         // A merge that cannot keep its runs' records is not made.
         let refused = crate::fault::during(
             "fs.create_dir_all#run-merge.keep-part.create-dir-all",
@@ -3117,6 +3381,9 @@ mod tests {
             "fs.write#run-merge.keep-part.write-metadata",
             "fs.write#run-merge.keep-part.write-executions",
             "fs.create_dir_all#run-merge.keep-part.create-dir-all@3",
+            "fs.hard_link#run-merge.link-or-copy.hard-link,fs.copy#run-merge.link-or-copy.copy",
+            // `old` is a merge: what it answers with is written again.
+            "fs.rename#evidence-archive.write-entries.rename@2",
         ] {
             let refused = crate::fault::during(fault, || {
                 crate::run_merge::merge_runs(
@@ -3509,7 +3776,7 @@ mod tests {
             );
             let metadata: RunMetadata =
                 serde_json::from_slice(&fs::read(directory.join("run.json")).unwrap()).unwrap();
-            prepare_publication(&project.root, &directory, &metadata, None).unwrap();
+            prepare_publication(&project.root, &directory, &metadata).unwrap();
             project.stored(id)
         };
         let run = publish("added");
@@ -3592,6 +3859,8 @@ mod tests {
 
     /// A published run's archive with Vitest among the runners it declares.
     fn declare_vitest(project: &Project, run: &StoredRun) -> StoredRun {
+        // What each test ran is recorded from the evidence as measured.
+        executions_of(run).expect("a record");
         let mut entries = read_archive(&run.evidence_path).unwrap();
         let frontend = entries
             .iter_mut()

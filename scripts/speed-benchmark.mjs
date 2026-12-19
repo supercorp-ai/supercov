@@ -455,10 +455,11 @@ async function suiteRun(round, variant, suite, binary) {
   sample(round, variant, suite.name, seconds, extra);
   keepTraces(`${round}-${variant}-${suite.name}`);
   if (!binary || suite.build) return;
-  const latest = JSON.parse(
-    run(project, binary, ['runs', 'latest', '--json'], `${round}-${variant}-${suite.name}-latest`)
-      .stdout,
-  ).data;
+  // The first query after the run, timed: it is the one that analyses the
+  // run's evidence, which publication leaves to it.
+  const first = run(project, binary, ['runs', 'latest', '--json'], `${round}-${variant}-${suite.name}-latest`);
+  sample(round, variant, `${suite.name}-first-query`, first.seconds);
+  const latest = JSON.parse(first.stdout).data;
   // A run whose tests failed is published all the same, and not valid: the
   // flakes the samples count are no reason to stop measuring.
   const id = latest.run ?? latest.id ?? latest.runId;

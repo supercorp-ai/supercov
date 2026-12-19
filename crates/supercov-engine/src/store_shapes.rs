@@ -164,6 +164,18 @@ fn stored() -> Vec<Stored> {
             read_only: false,
         },
         Stored {
+            file: "test-times.json",
+            version: None,
+            shape: shape::<Vec<crate::source_manifest::TestTime>>,
+            read_only: false,
+        },
+        Stored {
+            file: "run-sources.json.gz",
+            version: None,
+            shape: shape::<crate::source_manifest::Files>,
+            read_only: false,
+        },
+        Stored {
             file: "statement-spans.json",
             version: None,
             shape: shape::<Vec<crate::run_store::StatementSpan>>,

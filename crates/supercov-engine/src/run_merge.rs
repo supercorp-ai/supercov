@@ -1551,14 +1551,17 @@ pub fn merge_runs(
                 });
             }
         });
-        // What each run answers with, all the merged run keeps of it as it
-        // is (`keep_part`): taken now, so no run's archive is read again.
+        // What each merged run answers with, all the merged run keeps of it
+        // as it is (`keep_part`): taken now, so no archive is read again. A
+        // run's own archive is kept whole, by a link.
         let answered = inputs
             .iter()
             .zip(archives)
             .map(|(input, mut archive)| {
-                archive.retain(|entry| answers_with(input, &entry.path));
-                archive
+                (input.metadata.merged == Some(true)).then(|| {
+                    archive.retain(|entry| answers_with(input, &entry.path));
+                    archive
+                })
             })
             .collect::<Vec<_>>();
         let archive_path = work.join("evidence.raw.gz");
@@ -1629,7 +1632,7 @@ pub fn merge_runs(
         inputs
             .iter()
             .zip(answered)
-            .try_for_each(|(input, answered)| keep_part(&inventory, input, Some(answered), &parts))
+            .try_for_each(|(input, answered)| keep_part(&inventory, input, answered, &parts))
             .map_err(|error| format!("Could not keep the merged runs' records: {error}"))?;
         publish_archived_run(
             root,
@@ -1835,13 +1838,16 @@ fn answers_with(run: &StoredRun, path: &str) -> bool {
 }
 
 /// Keeps under `into` what `run` answers with, as a run of its own: its
-/// metadata, its record of what each test ran, and the entries of its
-/// archive that `ANSWERED_WITH` names (a merge's own at its top level and
-/// its runs' under `shards/`). A merged run's own runs are kept in it the
-/// same way, where they are held. A merged run is answered from its runs, so
-/// one that keeps them answers with its runs gone: a baseline cached alone.
-/// `answered` is what the run answers with, when the caller has read its
-/// archive already.
+/// metadata, its record of what each test ran where a query has made it,
+/// and its evidence. A run's whole archive and kept sources are linked, or
+/// copied where they cannot be, so the record can still be made from them
+/// by the first query that asks; a merged run keeps only the entries of its
+/// archive that `ANSWERED_WITH` names (its own at its top level and its
+/// runs' under `shards/`), and its own runs are kept in it the same way,
+/// where they are held. A merged run is answered from its runs, so one that
+/// keeps them answers with its runs gone: a baseline cached alone.
+/// `answered` is what a merged run answers with, when the caller has read
+/// its archive already.
 fn keep_part(
     inventory: &RunInventory,
     run: &StoredRun,
@@ -1851,21 +1857,34 @@ fn keep_part(
     let directory = into.join(&run.id);
     // fault-site: run-merge.keep-part.create-dir-all
     crate::fault_fs::create_dir_all(&directory)?;
-    let entries = match answered {
-        Some(entries) => Ok(entries),
-        None => read_archive_selected(&run.evidence_path, |path| answers_with(run, path)),
-    }
-    .and_then(|entries| write_archive(entries, &directory.join("evidence.raw.gz")))
-    .map_err(std::io::Error::other)?;
     let mut metadata = run.metadata.clone();
-    metadata.raw_evidence = RawEvidenceMetadata {
-        schema_version: entries.schema_version,
-        format: entries.format.into(),
-        file: entries.file.into(),
-        files: entries.files,
-        uncompressed_bytes: entries.uncompressed_bytes,
-        compressed_bytes: entries.compressed_bytes,
-    };
+    if run.metadata.merged == Some(true) {
+        let entries = match answered {
+            Some(entries) => Ok(entries),
+            None => read_archive_selected(&run.evidence_path, |path| answers_with(run, path)),
+        }
+        .and_then(|entries| write_archive(entries, &directory.join("evidence.raw.gz")))
+        .map_err(std::io::Error::other)?;
+        metadata.raw_evidence = RawEvidenceMetadata {
+            schema_version: entries.schema_version,
+            format: entries.format.into(),
+            file: entries.file.into(),
+            files: entries.files,
+            uncompressed_bytes: entries.uncompressed_bytes,
+            compressed_bytes: entries.compressed_bytes,
+        };
+    } else {
+        // Published files are replaced, never written in place, so a link
+        // stays the run's archive as it was.
+        link_or_copy(&run.evidence_path, &directory.join("evidence.raw.gz"))?;
+        let sources = run.directory.join(crate::source_manifest::RUN_SOURCES_FILE);
+        if crate::fault_fs::symlink_metadata(&sources).is_ok() {
+            link_or_copy(
+                &sources,
+                &directory.join(crate::source_manifest::RUN_SOURCES_FILE),
+            )?;
+        }
+    }
     // fault-site: run-merge.keep-part.write-metadata
     crate::fault_fs::write(
         directory.join("run.json"),
@@ -1887,6 +1906,16 @@ fn keep_part(
         .flatten()
         .filter_map(|id| crate::run_store::merged_part(inventory, run, id))
         .try_for_each(|part| keep_part(inventory, &part, None, &parts))
+}
+
+/// `from` at `to`: the same file where the store's filesystem links it, a
+/// copy where it does not.
+fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    // fault-site: run-merge.link-or-copy.hard-link
+    crate::fault_fs::hard_link(from, to).or_else(|_| {
+        // fault-site: run-merge.link-or-copy.copy
+        crate::fault_fs::copy(from, to).map(drop)
+    })
 }
 
 /// A run merged that saved strong verdicts: where its evidence is among the

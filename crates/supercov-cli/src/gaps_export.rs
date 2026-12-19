@@ -143,6 +143,7 @@ pub fn command(arguments: &[String]) -> ExitCode {
     }
     match output {
         Some(path) => {
+            // fault-site: gaps-export.write
             if let Err(error) = supercov_engine::fault_fs::write(&path, &lines) {
                 eprintln!("[supercov] {}: {error}", path.display());
                 return ExitCode::from(2);

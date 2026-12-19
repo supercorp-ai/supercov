@@ -2060,25 +2060,16 @@ fn coverage_model_record(
 pub fn coverage_index_sections(
     report: &CoverageReport,
 ) -> Result<Vec<QueryIndexSection>, CoverageIndexError> {
-    sections_with_phases(report, &Default::default())
-}
-
-pub(crate) fn sections_with_phases(
-    report: &CoverageReport,
-    phases: &crate::coverage_report::PhaseRows<'_>,
-) -> Result<Vec<QueryIndexSection>, CoverageIndexError> {
     let mut sections = sections_from(
         [
             (CoverageViewId::All, &report.view),
             (CoverageViewId::Passed, &report.filters.passed),
             (CoverageViewId::Failed, &report.filters.failed),
         ]
-        .map(|(id, view)| {
-            Ok::<_, CoverageIndexError>((id, (view, phases[id as usize].as_slice())))
-        }),
+        .map(Ok::<_, CoverageIndexError>),
         report.passed_is_whole,
-        Some((&report.view, &phases[CoverageViewId::All as usize])),
-        |&(view, rows)| (view, rows),
+        Some((&report.view, &[])),
+        |view| (view, &[]),
     )?;
     sections.extend(mutation_sections(report.mutation.as_ref())?);
     Ok(sections)

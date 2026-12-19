@@ -711,21 +711,8 @@ fn run_direct_rust_timed(
             .map(|result| result.test.as_str())
             .collect::<BTreeSet<_>>()
             .len();
-        let analysis_request = crate::coverage_report::ArchiveReportRequest {
-            archive_path: archive_path.clone(),
-            run_id: request.run_id.clone(),
-            generated_at: request.started_at.clone(),
-            integrity: Some(serde_json::to_value(&integrity).expect("plain data serializes")),
-            test_exit_code: crate::coverage_report::ExitCodeInput::Present(Some(run.exit_code)),
-            test_filter: None,
-        };
-        let (raw, archived) = crate::lifecycle::archive_and_analyze(
-            entries,
-            source_manifest,
-            crate::rust_test_runner::archived_results(run.request.raw_results),
-            events,
-            &analysis_request,
-        )?;
+        let (raw, archived) =
+            crate::lifecycle::archive_entries(entries, source_manifest, &archive_path)?;
         // fault-site: rust-run.discard-evidence
         remove_stored_tree_deferred(
             &root,
@@ -778,6 +765,7 @@ fn run_direct_rust_timed(
         let run_directory = archived
             .publish(&root, &metadata, &archive_path)
             .map_err(|error| error.to_string())?;
+        crate::source_manifest::write_test_times(&run_directory, &run.request.raw_results);
         // fault-site: rust-run.finalize
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(RustRunOutcome::Run(Box::new(DirectRustRunResult {

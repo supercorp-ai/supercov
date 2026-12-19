@@ -163,7 +163,12 @@ function measure(variant, round, kind) {
   const run = newestRun(dir);
   assert.ok(run, `${variant} did not produce a coverage run`);
   const timings = runTimings(dir, run);
-  record({ project: name, variant, round, kind, seconds, status, run, timings });
+  // The first query after the run, timed: it analyses the run's evidence,
+  // which publication leaves to it.
+  const firstQuery = shell(dir, `${binary.path} runs ${run} --json`, `${kind}-${round}-${variant}-first-query`).seconds;
+  // And what each test ran, which the workflow compares across binaries.
+  shell(dir, `${binary.path} runs ${run} tests affected --json`, `${kind}-${round}-${variant}-executions`);
+  record({ project: name, variant, round, kind, seconds, status, run, timings, firstQuery });
   if (kind === 'warm' && round <= (process.env.SPEED_FULL_ANSWERS === '1' ? 0 : 1)) {
     // Two of each binary: what differs between them is the suite's own
     // variation, against which the binaries are compared.
@@ -246,8 +251,8 @@ const plain = median(warm('plain').map((sample) => sample.seconds));
 const lines = [
   `### ${name} (${project.repo} ${project.ref}: \`${project.test}\`)`,
   '',
-  '| Variant | Cold s | Warm s (median) | Ratio | Init | Workspace | Adapter | Build | Test command | Publication |',
-  '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+  '| Variant | Cold s | Warm s (median) | Ratio | Init | Workspace | Adapter | Build | Test command | Publication | First query |',
+  '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
 ];
 for (const variant of variants) {
   const runs = warm(variant);
@@ -256,7 +261,7 @@ for (const variant of variants) {
     const values = runs.map((sample) => sample.timings?.[key]).filter((value) => typeof value === 'number');
     return values.length ? (median(values) / 1000).toFixed(2) : '';
   };
-  lines.push(`| ${variant} | ${cold(variant)?.seconds.toFixed(2)} | ${seconds.toFixed(2)} | ${(seconds / plain).toFixed(3)} | ${phase('initializationMs')} | ${phase('workspacePreparationMs')} | ${phase('adapterSetupMs')} | ${phase('instrumentedBuildMs')} | ${phase('testCommandMs')} | ${phase('evidencePublicationMs')} |`);
+  lines.push(`| ${variant} | ${cold(variant)?.seconds.toFixed(2)} | ${seconds.toFixed(2)} | ${(seconds / plain).toFixed(3)} | ${phase('initializationMs')} | ${phase('workspacePreparationMs')} | ${phase('adapterSetupMs')} | ${phase('instrumentedBuildMs')} | ${phase('testCommandMs')} | ${phase('evidencePublicationMs')} | ${runs[0]?.firstQuery === undefined ? '' : median(runs.map((sample) => sample.firstQuery)).toFixed(2)} |`);
 }
 const statuses = all.map((sample) => `${sample.variant}:${sample.status}`);
 lines.push('', `Exit statuses: ${[...new Set(statuses)].join(', ')}`, '');

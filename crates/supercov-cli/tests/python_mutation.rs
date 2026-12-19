@@ -66,6 +66,10 @@ fn a_merged_python_run_s_shards_run_under_one_command_selecting_its_parts() {
     };
     let first = part("tests.test_a");
     let second = part("tests.test_b");
+    // The first query that needs it records what each test ran.
+    project
+        .supercov(&["runs", &second, "tests", "affected", "--json"])
+        .succeeds();
     let executions = serde_json::from_str::<Value>(
         &project.read(&format!(".supercov/runs/{second}/test-executions.json")),
     )

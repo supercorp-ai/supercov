@@ -2188,25 +2188,6 @@ pub(crate) struct PhaseSummary<P> {
 }
 
 pub(crate) type PhaseRow<'a> = PhaseSummary<&'a CoveragePhase>;
-pub(crate) type PublishedPhases = [Vec<PhaseSummary<CoveragePhase>>; 3];
-
-impl<P> PhaseSummary<P> {
-    fn with_phase<T>(&self, phase: T) -> PhaseSummary<T> {
-        PhaseSummary {
-            phase,
-            test: self.test.clone(),
-            lines: self.lines,
-            vectors: self.vectors,
-            events: self.events,
-        }
-    }
-}
-
-impl PhaseSummary<CoveragePhase> {
-    pub(crate) fn as_row(&self) -> PhaseRow<'_> {
-        self.with_phase(&self.phase)
-    }
-}
 
 #[derive(Clone)]
 struct MutablePhase<'r> {
@@ -2288,6 +2269,56 @@ fn test_outcome(test: &MutableTest) -> String {
     } else {
         terminal_status.into()
     }
+}
+
+/// How long a result's attempt ran: the runner's time, or, for a runner
+/// that says none (Playwright), its first and last moment.
+fn attempt_ms(raw: &RawTestResult) -> Option<u64> {
+    raw.duration_ms.or_else(|| {
+        raw.span
+            .and_then(|[start, end]| u64::try_from(end.saturating_sub(start)).ok())
+    })
+}
+
+/// Each test's time, as a run's view and its execution record give it: the
+/// longest record of each attempt, summed over its retries, then over the
+/// tests of one file and name. Worked out from the results alone, with no
+/// analysis, so a run keeps it as it ends (`test-times.json`).
+pub(crate) fn test_times<'r>(
+    results: impl IntoIterator<Item = &'r RawTestResult>,
+) -> Vec<crate::source_manifest::TestTime> {
+    let mut tests = FastMap::<&str, (&str, Option<&str>, BTreeMap<usize, u64>)>::default();
+    for raw in results {
+        let (_, _, durations) = tests
+            .entry(raw_test_id(raw))
+            .or_insert_with(|| (&raw.test, raw.test_file.as_deref(), BTreeMap::new()));
+        if let Some(ms) = attempt_ms(raw) {
+            let longest = durations.entry(raw.retry.unwrap_or(0)).or_default();
+            *longest = (*longest).max(ms);
+        }
+    }
+    // Every test the record of what each test ran will name, as the view
+    // names them: by file and name, timed or not.
+    let mut times = BTreeMap::<(&str, &str), Option<u64>>::new();
+    for (name, file, durations) in tests.into_values() {
+        let Some(file) = file else {
+            continue;
+        };
+        let time = times.entry((file, name)).or_default();
+        if !durations.is_empty() {
+            *time = Some(time.unwrap_or(0) + durations.values().sum::<u64>());
+        }
+    }
+    times
+        .into_iter()
+        .map(
+            |((file, name), duration_ms)| crate::source_manifest::TestTime {
+                file: file.to_owned(),
+                name: name.to_owned(),
+                duration_ms,
+            },
+        )
+        .collect()
 }
 
 fn raw_test_id(raw: &RawTestResult) -> &str {
@@ -3107,7 +3138,6 @@ fn create_coverage_view_with_model(
         coverage_model,
         ids,
         None,
-        &AttemptEvents::default(),
     )
 }
 
@@ -3121,7 +3151,6 @@ fn build_view<'r>(
     coverage_model: &CoverageModelDeclaration,
     ids: &mut Interner,
     mut rows: Option<&mut Vec<PhaseRow<'r>>>,
-    events: &AttemptEvents,
 ) -> Result<CoverageView, ReportError> {
     let settled;
     let manifest = match whole_files_unmeasured(manifest) {
@@ -3210,12 +3239,7 @@ fn build_view<'r>(
         }
         test.runner_reported_flaky |= raw.flaky;
         record_attempt(test, raw);
-        // A runner that says no duration (Playwright) gives the attempt's
-        // first and last moment.
-        if let Some(ms) = raw.duration_ms.or_else(|| {
-            raw.span
-                .and_then(|[start, end]| u64::try_from(end.saturating_sub(start)).ok())
-        }) {
+        if let Some(ms) = attempt_ms(raw) {
             let longest = test.durations.entry(raw.retry.unwrap_or(0)).or_default();
             *longest = (*longest).max(ms);
         }
@@ -3252,15 +3276,9 @@ fn build_view<'r>(
             .map(|snapshot| (snapshot, false))
             .chain(raw.browser.iter().map(|snapshot| (snapshot, true)));
         for (snapshot, browser) in snapshots {
-            let witnessed = events.of(raw);
-            let packed = !witnessed.is_empty();
-            let mut observed = Vec::new();
             for decision in &snapshot.decisions {
                 // Code the manifest does not measure, as a hit of it is.
                 let Some(&slot) = decision_indexes.get(decision.id.as_str()) else {
-                    if packed {
-                        observed.extend(decision.vectors.iter().map(|v| (&decision.id, v, None)));
-                    }
                     continue;
                 };
                 for vector in &decision.vectors {
@@ -3269,9 +3287,6 @@ fn build_view<'r>(
                         &mut vectors_by_decision[slot],
                         vector,
                     );
-                    if packed {
-                        observed.push((&decision.id, vector, Some((slot, observation_index))));
-                    }
                     let observations = &mut vectors_by_decision[slot];
                     observations[observation_index].tests.push(test_number);
                     test.decisions.entry(slot).or_default().insert(vector);
@@ -3281,35 +3296,10 @@ fn build_view<'r>(
                 }
             }
             let test_hits = &mut test.hits;
-            let start = test_hits.len();
             for hit in &snapshot.hits {
                 let hit = hit_ids.number(hit, ids);
                 tests_by_hit.add_number(hit, test_number);
                 test_hits.push(hit);
-            }
-            for group in witnessed.chunk_by(|a, b| a.phase == b.phase) {
-                let key = raw.phases[group[0].phase].id.as_str();
-                let phase = &mut phases[phases_by_id[key]];
-                let number = phases_by_hit.number(key, ids);
-                phase.server_events += group.len();
-                phase.explicit_server_events += group.len();
-                phase.explicit_events += group.len();
-                group.iter().for_each(|&EventRef { reference, .. }| {
-                    if reference >= 0 {
-                        let hit = test_hits[start + reference as usize];
-                        phase.hits.push(hit);
-                        phases_by_hit.add_number(hit, number);
-                        tag_hit(hit, number);
-                    } else {
-                        let (key, vector, place) = observed[(!reference) as usize];
-                        phase.decisions.insert(key, vector);
-                        if let Some((slot, at)) = place {
-                            let observation = &mut vectors_by_decision[slot][at];
-                            observation.phases.push(number);
-                            observation.explicit_phases.push(number);
-                        }
-                    }
-                });
             }
             // Vitest's runtime snapshot comes from the test's own realm. Its
             // probes know the active assertion, including when there is none.
@@ -4380,7 +4370,6 @@ pub(crate) fn views_with_phases<'r>(
             &coverage_model,
             &mut Interner::default(),
             for_index.then_some(&mut phases),
-            &AttemptEvents::default(),
         )?;
         view.integrity.clone_from(&request.integrity);
         view.transport.clone_from(&transport);
@@ -4449,7 +4438,7 @@ pub fn analyze_coverage_view(
 pub fn analyze_coverage_results(
     request: &CoverageReportRequest,
 ) -> Result<CoverageReport, ReportError> {
-    analyze_views(request, None, &AttemptEvents::default())
+    analyze_views(request)
 }
 
 /// One assertion event. Nonnegative references index hits. The complement
@@ -4488,14 +4477,7 @@ impl AttemptEvents {
     }
 }
 
-pub(crate) type PhaseRows<'a> = [Vec<PhaseRow<'a>>; 3];
-
-fn analyze_views<'a>(
-    request: &'a CoverageReportRequest,
-    rows: Option<&mut PhaseRows<'a>>,
-    events: &AttemptEvents,
-) -> Result<CoverageReport, ReportError> {
-    let compact = rows.is_some();
+fn analyze_views<'a>(request: &'a CoverageReportRequest) -> Result<CoverageReport, ReportError> {
     check_results(request)?;
     let default_model = javascript_coverage_model();
     let coverage_model = request.coverage_model.as_ref().unwrap_or(&default_model);
@@ -4507,17 +4489,14 @@ fn analyze_views<'a>(
     let passing = passing_coverage_results(&request.raw_results);
     let failing = failed_coverage_results(&request.raw_results);
     let build = |results: &[&'a RawTestResult]| {
-        let mut phases = Vec::new();
-        let view = build_view(
+        build_view(
             &request.manifest,
             results,
             &request.generated_at,
             coverage_model,
             &mut Interner::default(),
-            compact.then_some(&mut phases),
-            events,
-        )?;
-        Ok::<_, ReportError>((view, phases))
+            None,
+        )
     };
     // A run whose every result passed has passing results that are all of
     // them, in the same order (the filter keeps order), so its passed view is
@@ -4550,18 +4529,14 @@ fn analyze_views<'a>(
     });
     // The passing and failing results are the whole view's, fewer of them:
     // what built whole builds in part.
-    let (view, all_rows) = view?;
-    let (passed, passed_rows) = match (passed, &left_out) {
+    let view = view?;
+    let passed = match (passed, &left_out) {
         (Some(passed), _) => passed.expect("built whole above"),
-        (None, left_out) => (
-            view_without(&view, left_out.as_ref().expect("left out when not built")),
-            all_rows.clone(),
-        ),
+        (None, left_out) => {
+            view_without(&view, left_out.as_ref().expect("left out when not built"))
+        }
     };
-    let (failed, failed_rows) = failed.expect("built whole above");
-    if let Some(rows) = rows {
-        *rows = [all_rows, passed_rows, failed_rows];
-    }
+    let failed = failed.expect("built whole above");
     let execution = match request.test_exit_code {
         ExitCodeInput::Missing => None,
         ExitCodeInput::Present(test_exit_code) => Some(ExecutionResult {
@@ -5035,14 +5010,7 @@ pub fn analyze_coverage_archive(
     request: &ArchiveReportRequest,
 ) -> Result<CoverageReport, ReportError> {
     let (_, normalized, transport, _, mutation) = archive_request(request)?;
-    finish_archive_analysis(
-        normalized,
-        transport,
-        mutation,
-        false,
-        &AttemptEvents::default(),
-    )
-    .map(|(report, _)| report)
+    finish_archive_analysis(normalized, transport, mutation)
 }
 
 /// One view of a stored run's evidence (`analyze_coverage_view`), with what
@@ -5077,25 +5045,14 @@ fn finish_archive_analysis(
     normalized: CoverageReportRequest,
     transport: TransportStats,
     mutation: Option<crate::coverage_index::MutationResults>,
-    for_index: bool,
-    events: &AttemptEvents,
-) -> Result<(CoverageReport, PublishedPhases), ReportError> {
-    let mut rows = PhaseRows::default();
-    let report =
-        analyze_views(&normalized, for_index.then_some(&mut rows), events).map(|mut report| {
-            report.mutation = mutation;
-            report.view.transport = Some(transport.clone());
-            report.filters.passed.transport = Some(transport.clone());
-            report.filters.failed.transport = Some(transport);
-            // Publication writes the index beside the archive copy. Keep the
-            // declarations it needs without retaining the raw observations.
-            let phases = rows.map(|rows| {
-                rows.into_iter()
-                    .map(|row| row.with_phase(row.phase.clone()))
-                    .collect()
-            });
-            (report, phases)
-        });
+) -> Result<CoverageReport, ReportError> {
+    let report = analyze_views(&normalized).map(|mut report| {
+        report.mutation = mutation;
+        report.view.transport = Some(transport.clone());
+        report.filters.passed.transport = Some(transport.clone());
+        report.filters.failed.transport = Some(transport);
+        report
+    });
     // Every test's records, gigabytes of small allocations on a large run:
     // the views hold what they need, and freeing the rest is nobody's wait.
     // It took 2 to 5 s of a 1,100-test run's re-index.
@@ -5118,7 +5075,7 @@ pub fn archive_request(
     ),
     ReportError,
 > {
-    archive_request_from(request, None, None, |visit| {
+    archive_request_from(request, None, |visit| {
         crate::evidence_archive::read_archive_each(
             Path::new(&request.archive_path),
             |_| true,
@@ -5139,7 +5096,7 @@ pub(crate) fn archive_tests_and_mutants(
 ) -> Result<ArchiveTestsAndMutants, ReportError> {
     let mut workers = NodeTestProcesses::default();
     let (_, normalized, _, _, _, listed) =
-        archive_request_from(request, None, Some(&mut workers), |visit| {
+        archive_request_from(request, Some(&mut workers), |visit| {
             crate::evidence_archive::read_archive_each(
                 Path::new(&request.archive_path),
                 |_| true,
@@ -5307,56 +5264,6 @@ fn listed_beside(archive_path: impl AsRef<Path>) -> Option<crate::js_mutant_link
     serde_json::from_slice(&bytes).ok()
 }
 
-/// A run's evidence, still in memory as the archive is written from it, as
-/// the request its views are built from: what `analyze_coverage_archive`
-/// makes of the archive, without waiting for it to be compressed and read
-/// back. `entries` are in the archive's order (`canonicalize_entries`).
-pub fn analyze_coverage_entries(
-    request: &ArchiveReportRequest,
-    entries: &[EvidenceArchiveEntry],
-    parsed: Option<ParsedResults>,
-) -> Result<CoverageReport, ReportError> {
-    analyze_entries(request, entries, parsed, false, &AttemptEvents::default())
-        .map(|(report, _)| report)
-}
-
-/// At publication the index takes the detailed phase relations. The report
-/// beside it is for the run summary, statement spans and assertion inputs.
-/// A caller asking for the report itself gets the complete phase lists.
-pub(crate) fn analyze_entries(
-    request: &ArchiveReportRequest,
-    entries: &[EvidenceArchiveEntry],
-    parsed: Option<ParsedResults>,
-    for_index: bool,
-    events: &AttemptEvents,
-) -> Result<(CoverageReport, PublishedPhases), ReportError> {
-    // A parsed result is taken by path in archive_request_from. Only the
-    // compressor needs its bytes, which can total hundreds of megabytes.
-    let parsed_results = parsed.is_some();
-    let (_, normalized, transport, (), mutation) =
-        archive_request_from(request, parsed, None, |visit| {
-            entries.iter().try_for_each(|entry| {
-                if parsed_results && (is_mcdc_result(&entry.path) || is_mcdc_journal(&entry.path)) {
-                    visit(EvidenceArchiveEntry {
-                        path: entry.path.clone(),
-                        contents: Vec::new(),
-                    })
-                } else {
-                    visit(entry.clone())
-                }
-            })
-        })
-        .map(|(frontend, normalized, transport, digest, mutation, _)| {
-            (frontend, normalized, transport, digest, mutation)
-        })?;
-    finish_archive_analysis(normalized, transport, mutation, for_index, events)
-}
-
-/// The results of a run's `mcdc.json` and `.mcdc.jsonl` entries, by path, as
-/// a frontend parsed them already from the same bytes: what the analysis
-/// would parse again, taken instead.
-pub type ParsedResults = FastMap<String, Vec<RawTestResult>>;
-
 /// What ran with no test running is in no test kind's row: `--kind unit`
 /// leaves it out, and `minimize` with it. Releases before 4.14.0 stored what
 /// Python and Ruby ran while loading under the kind `unit`, and an imported
@@ -5375,7 +5282,6 @@ fn file_background_under_its_own_kind(raw_results: &mut [RawTestResult]) {
 #[allow(clippy::type_complexity)]
 fn archive_request_from<D>(
     request: &ArchiveReportRequest,
-    mut parsed: Option<ParsedResults>,
     planning: Option<&mut NodeTestProcesses>,
     read: impl FnOnce(
         &mut dyn FnMut(
@@ -5431,24 +5337,10 @@ fn archive_request_from<D>(
     let mut results = Vec::new();
     let mut journals = Vec::new();
     let mut failure = None;
-    let mut flush = |mut results: Vec<EvidenceArchiveEntry>,
-                     mut journals: Vec<EvidenceArchiveEntry>,
+    let mut flush = |results: Vec<EvidenceArchiveEntry>,
+                     journals: Vec<EvidenceArchiveEntry>,
                      failure: &mut Option<ReportError>| {
         if failure.is_some() {
-            return;
-        }
-        if let Some(parsed) = parsed.as_mut() {
-            let mut take = |entry: &EvidenceArchiveEntry| {
-                parsed
-                    .remove(&entry.path)
-                    .expect("a frontend parses every result entry it hands over")
-            };
-            results
-                .drain(..)
-                .for_each(|entry| raw_results.extend(take(&entry)));
-            journals
-                .drain(..)
-                .for_each(|entry| journal_results.extend(take(&entry)));
             return;
         }
         let parsed = parse_in_parallel(&results.iter().collect::<Vec<_>>(), |entry| {
@@ -6672,6 +6564,33 @@ mod tests {
             source: "work();".into(),
             label: None,
         }
+    }
+
+    /// A test's time is the longest record of each attempt, its retries
+    /// summed; a test no runner timed is listed untimed, and a result with
+    /// no file is not a test the record names.
+    #[test]
+    fn test_times_sum_retries_and_list_untimed_tests() {
+        let timed = |retry: usize, ms: u64| {
+            let mut result = raw("timed", retry, "failed", &[]);
+            result.duration_ms = Some(ms);
+            result
+        };
+        let mut unfiled = raw("background", 0, "passed", &[]);
+        unfiled.test_file = None;
+        let times = test_times(&[
+            timed(0, 4),
+            timed(0, 6),
+            timed(1, 5),
+            raw("untimed", 0, "passed", &[]),
+            unfiled,
+        ]);
+        let time = |name: &str, duration_ms| crate::source_manifest::TestTime {
+            file: "tests/app.test.js".into(),
+            name: name.into(),
+            duration_ms,
+        };
+        assert_eq!(times, [time("timed", Some(11)), time("untimed", None)]);
     }
 
     fn raw(id: &str, retry: usize, status: &str, hits: &[&str]) -> RawTestResult {
@@ -8933,14 +8852,6 @@ mod tests {
             Err(ReportError::InvalidArchive(reason))
                 if reason.contains("expected=run actual=other-run")
         ));
-        // Analysed in memory, as a run analyses its evidence while it is
-        // written, the same evidence is refused the same way.
-        let entries = crate::evidence_archive::read_archive(&path).unwrap();
-        assert!(matches!(
-            analyze_coverage_entries(&request, &entries, None),
-            Err(ReportError::InvalidArchive(reason))
-                if reason.contains("expected=run actual=other-run")
-        ));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -9494,68 +9405,6 @@ mod tests {
         events.keep(&test, vec![]);
     }
 
-    /// A settled manifest can omit an observed decision. Its vectors
-    /// retain their positions in the attempt even when no report decision
-    /// can claim them. A fresh measurement normally has no such omission.
-    #[test]
-    fn settling_a_decision_preserves_later_assertion_references() {
-        let manifest = manifest_of(vec![decision_meta("kept", "src/lib.rs")], vec![]);
-        let mut test = scoped_attempt();
-        let mut expanded = test.clone();
-        let mut events = AttemptEvents::default();
-        for (index, id) in ["absent", "kept"].iter().enumerate() {
-            let yes = index == 1;
-            let vector = McdcVector {
-                values: vec![Some(yes)],
-                outcome: yes,
-            };
-            test.runtime[0].decisions.push(DecisionSnapshot {
-                id: (*id).into(),
-                vectors: vec![vector.clone()],
-            });
-            expanded.runtime[0].events.push(RuntimeEvent {
-                event_type: "decision".into(),
-                id: (*id).into(),
-                vector: Some(vector),
-                timestamp_ms: index as i64,
-                phase_id: Some(test.phases[0].id.clone()),
-                environment: "server".into(),
-            });
-        }
-        expanded.runtime[0]
-            .decisions
-            .clone_from(&test.runtime[0].decisions);
-        events.keep(
-            &test,
-            vec![
-                EventRef {
-                    phase: 0,
-                    sequence: 0,
-                    reference: -1,
-                },
-                EventRef {
-                    phase: 0,
-                    sequence: 1,
-                    reference: -2,
-                },
-            ],
-        );
-        let observed = build_view(
-            &manifest,
-            &[&test],
-            "time",
-            &javascript_coverage_model(),
-            &mut Interner::default(),
-            None,
-            &events,
-        )
-        .unwrap();
-        let expected = create_coverage_view(&manifest, &[expanded], "time").unwrap();
-        assert_eq!(observed, expected);
-        assert_eq!(observed.phases[0].explicit_server_events, 2);
-        assert!(observed.decisions[0].vector_observations[0].vector.outcome);
-    }
-
     #[test]
     fn wide_decisions_keep_the_first_occurrence_of_each_vector() {
         let vectors = (0..12)
@@ -9718,7 +9567,10 @@ mod tests {
                 contents: b"{".to_vec(),
             },
         ];
-        let error = analyze_coverage_entries(&request, &entries, None).err();
+        let error = archive_request_from(&request, None, |visit| {
+            entries.iter().try_for_each(|entry| visit(entry.clone()))
+        })
+        .err();
         assert!(matches!(error,Some(ReportError::InvalidJson{path,..}) if path == "a.mcdc.jsonl"));
     }
 

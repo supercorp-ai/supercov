@@ -112,6 +112,8 @@ for (const [round, order] of [['A', ['base', 'candidate']], ['B', ['candidate', 
       if (kind === 'warm') assert.match(measured.stderr, /reusing authenticated instrumented workspace/);
       if (kind === 'edit') assert.doesNotMatch(measured.stderr, /reusing authenticated instrumented workspace/);
       const id = JSON.parse(run(dir, binary, ['runs', '--json']).stdout).data.runs[0].id;
+      // What each test ran is recorded by the first query that needs it.
+      run(dir, binary, ['runs', id, 'tests', 'affected', '--json']);
       const records = JSON.parse(readFileSync(join(dir, '.supercov/runs', id, 'test-executions.json'))).tests;
       assert.equal(records.length, tests);
       assert.ok(records.every(record => record.passed && record.attribution === 'exact'));

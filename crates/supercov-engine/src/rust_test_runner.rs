@@ -56,18 +56,6 @@ fn result_path(index: usize) -> String {
     format!("results/{index:08}/mcdc.json")
 }
 
-/// The same records as `archive_entries`, transferred without cloning
-/// their hits, decisions and per-thread events.
-pub(crate) fn archived_results(
-    results: Vec<RawTestResult>,
-) -> crate::coverage_report::ParsedResults {
-    results
-        .into_iter()
-        .enumerate()
-        .map(|(index, result)| (result_path(index), vec![result]))
-        .collect()
-}
-
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RustEventRuns<'a> {
@@ -2748,32 +2736,10 @@ fn previous_times(root: &Path) -> Option<BTreeMap<(String, String), u64>> {
         .runs
         .iter()
         .find(|run| run.metadata.test_exit_code == Some(0))?;
-    // Ignore the per-file coverage maps here. Only the libtest identity
-    // and its elapsed time are scheduling inputs.
-    #[derive(Deserialize)]
-    struct Times {
-        tests: Vec<Time>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Time {
-        test: crate::source_manifest::TestSelector,
-        duration_ms: Option<u64>,
-    }
-    let path = run.directory.join(crate::source_manifest::EXECUTIONS_FILE);
-    if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
-        return None;
-    }
-    // fault-site: rust-test-runner.read-history
-    let records: Times = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     Some(
-        records
-            .tests
+        crate::source_manifest::read_test_times(run)?
             .into_iter()
-            .filter_map(|record| {
-                let duration = record.duration_ms?;
-                Some(((record.test.file, record.test.name), duration))
-            })
+            .filter_map(|time| Some(((time.file, time.name), time.duration_ms?)))
             .collect(),
     )
 }
@@ -6240,11 +6206,6 @@ mod tests {
             test_filter: None,
         };
         let report = analyze_coverage_archive(&request).unwrap();
-        let parsed = super::archived_results(run.request.raw_results);
-        let direct =
-            crate::coverage_report::analyze_coverage_entries(&request, &entries, Some(parsed))
-                .unwrap();
-        assert_eq!(direct, report);
         assert_eq!(report.view.tests.len(), 16);
         assert!(report.view.summary.lines.covered > 0);
         assert!(report.view.summary.decisions > 0);
