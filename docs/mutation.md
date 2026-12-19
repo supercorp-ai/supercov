@@ -785,9 +785,10 @@ for mutants, are not read.
   time a mutant gets to it, and serves the rest of the pass: most mutants
   end at their first test, so most of the tests they reach never need one.
 - **Time limits** are cargo-mutants': a test's baseline × 5, at least 20 s.
-  A test past its limit beside other tests runs again alone, after a run of
-  it without the mutant sets its limit, so a busier machine makes no
-  timeout. For a switched mutant, an individual test whose baseline took
+  A test past its limit beside other tests runs again, after a run of it
+  without the mutant beside the same work sets its limit, so a busier
+  machine makes no timeout. Those mutants run again on the pass's workers,
+  as cargo-mutants runs its timeouts, not one after another. For a switched mutant, an individual test whose baseline took
   under 100 ms can move to isolation after 2 s if the mutant has at least
   40 s left. This first attempt decides nothing on expiry. Before
   isolation the mutant goes on through its other tests, and one that fails
