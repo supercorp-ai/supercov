@@ -2300,15 +2300,21 @@ mod tests {
                 .contains("this test ran code in this file"),
             "{report}"
         );
-        // A declaration added: affected, the file's shape changed.
+        // A function added and nothing else: not affected, as code written
+        // before it cannot have run it; the file still lists as changed.
         fs::write(
             root.join("src/app.js"),
             format!("{app}function more() {{}}\n"),
         )
         .unwrap();
         let report = affected_tests(&root, &run).unwrap();
-        assert_eq!(names(&report, "affected"), ["test"]);
+        assert!(names(&report, "affected").is_empty(), "{report}");
         assert_eq!(report["changedFiles"][0]["change"], "declarations");
+        // A declaration added with the top level changed: affected, the
+        // file's shape changed.
+        fs::write(root.join("src/app.js"), format!("{app}const more = 1;\n")).unwrap();
+        let report = affected_tests(&root, &run).unwrap();
+        assert_eq!(names(&report, "affected"), ["test"], "{report}");
         // The test file itself.
         fs::write(root.join("src/app.js"), app).unwrap();
         fs::write(root.join("tests/app.test.js"), test.replace("1)", "2)")).unwrap();
