@@ -3298,10 +3298,30 @@ mod tests {
         );
         assert!(bare.join(EXECUTIONS_FILE).is_file());
         // A run's kept sources are kept with it, the same file; a run that
-        // kept none, as a Rust run keeps none, is kept without them.
+        // kept none, as a Rust run keeps none, is kept without them. Sources
+        // that can be neither linked nor copied leave the merge unmade.
         let seventh = project.published("seventh", make, &files);
         project.published("eighth", make, &files);
         fs::write(seventh.directory.join(RUN_SOURCES_FILE), b"sources").unwrap();
+        let refused = crate::fault::during(
+            "fs.hard_link#run-merge.link-or-copy.hard-link@2,fs.copy#run-merge.link-or-copy.copy",
+            || {
+                crate::run_merge::merge_runs(
+                    &project.root,
+                    &["seventh".to_owned(), "eighth".to_owned()],
+                    "unlinked",
+                    "2026-01-02T00:00:00.000Z",
+                    false,
+                )
+            },
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.starts_with("Could not keep the merged runs' records: ")),
+            "{:?}",
+            refused.map(|merged| merged.id)
+        );
         let unsourced = merge(&["seventh", "eighth"], "unsourced");
         assert_eq!(
             fs::read(
@@ -3362,6 +3382,8 @@ mod tests {
             "fs.write#run-merge.keep-part.write-executions",
             "fs.create_dir_all#run-merge.keep-part.create-dir-all@3",
             "fs.hard_link#run-merge.link-or-copy.hard-link,fs.copy#run-merge.link-or-copy.copy",
+            // `old` is a merge: what it answers with is written again.
+            "fs.rename#evidence-archive.write-entries.rename@2",
         ] {
             let refused = crate::fault::during(fault, || {
                 crate::run_merge::merge_runs(
