@@ -342,11 +342,12 @@ options given to `cargo test`. Then:
   rustdoc's test processes with it).
 - **Timeouts, at the machine's speed.** A test past its limit beside the
   pass's other tests decides nothing yet: once every switched mutant has
-  run, each such mutant runs again alone, one at a time. Its test first runs
-  again without the mutant, and its limit there is 5 times the slower of
+  run, those mutants run again on the pass's workers (cargo-mutants runs
+  its timeouts side by side too). Its test first runs again without the
+  mutant, beside the same work, and its limit there is 5 times the slower of
   that run and its baseline, at least 20 s; the mutant then runs against the
   candidates it has not passed. Only past that limit is it a `timeout`
-  (`ran past 10120 ms, alone, after its test ran again without the mutant`).
+  (`ran past 10120 ms, after its test ran again without the mutant`).
   A baseline measured while the machine was quieter (the baselines run
   first, side by side) does not make a slow test a timeout once a CI runner
   is busier; a test that does not pass without the mutant then is an
