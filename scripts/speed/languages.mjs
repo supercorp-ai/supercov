@@ -150,10 +150,19 @@ function record(sample) {
 
 const plainDir = clone('plain');
 const dirs = Object.fromEntries(binaries.map(({ label }) => [label, clone(label)]));
+// Diagnostic: other coverage tools on the same suite (SPEED_COMPETITORS:
+// JSON {label: command}), each in a clone of its own, in the same rotation.
+const competitors = JSON.parse(process.env.SPEED_COMPETITORS || '{}');
+const competitorDirs = Object.fromEntries(Object.keys(competitors).map((label) => [label, clone(label)]));
 
 function measure(variant, round, kind) {
   if (variant === 'plain') {
     const { seconds, status } = shell(plainDir, project.test, `${kind}-${round}-plain`);
+    record({ project: name, variant, round, kind, seconds, status });
+    return;
+  }
+  if (competitors[variant]) {
+    const { seconds, status } = shell(competitorDirs[variant], competitors[variant], `${kind}-${round}-${variant}`, true);
     record({ project: name, variant, round, kind, seconds, status });
     return;
   }
@@ -177,7 +186,7 @@ function measure(variant, round, kind) {
   }
 }
 
-const variants = ['plain', ...binaries.map(({ label }) => label)];
+const variants = ['plain', ...binaries.map(({ label }) => label), ...Object.keys(competitors)];
 // The cold runs fill each clone's caches (Cargo's target, Go's build cache,
 // Supercov's instrumented build) and are reported apart.
 for (const variant of variants) measure(variant, 0, 'cold');

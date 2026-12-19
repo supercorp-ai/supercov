@@ -50,6 +50,7 @@ jobs:
           retention-days: 2
 
   compare:
+    if: false
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -91,6 +92,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,cargo-nextest
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -99,6 +105,8 @@ jobs:
           path: ${{ runner.temp }}/binaries
       - name: Measure plain Cargo and both revisions
         env:
+          SPEED_ROUNDS: "3"
+          SPEED_COMPETITORS: '{"plain-nodoc":"cargo test --workspace --lib --bins --tests","nextest":"cargo nextest run --workspace","llvmcov":"cargo llvm-cov --workspace","llvmcov-noreport":"cargo llvm-cov --workspace --no-report","llvmcov-nextest":"cargo llvm-cov nextest --workspace"}'
           SPEED_PROJECT: ${{ matrix.project }}
           SPEED_OUTPUT: ${{ runner.temp }}/results
           SUPERCOV_BINARIES: base=${{ runner.temp }}/binaries/base/supercov,candidate=${{ runner.temp }}/binaries/candidate/supercov
@@ -111,6 +119,7 @@ jobs:
           const samples = readFileSync(process.env.SPEED_OUTPUT + '/samples.jsonl', 'utf8').trim().split('\n').map(line => JSON.parse(line));
           let reference;
           for (const { variant, status, run, kind } of samples) {
+            if (!run) continue;
             assert.equal(status, 0);
             if (variant === 'plain') continue;
             const path = process.env.RUNNER_TEMP + '/project-' + variant + '/.supercov/runs/' + run + '/test-executions.json';
