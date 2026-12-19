@@ -493,6 +493,7 @@ module Supercov
       # 3.3 does not apply to such files. Older Rubies run on stdlib coverage
       # alone and declare every probe-only obligation unmeasured.
       @probes_supported = Supercov.probes_supported?
+      @coverage_of_compiled = (RUBY_VERSION.split(".").first(2).map(&:to_i) <=> [3, 4]) >= 0
       # Coverage's branch and method keys are read only where probes cannot
       # stand in for them.
       @stdlib_keys = !@probes_supported
@@ -503,7 +504,7 @@ module Supercov
     def probes_supported? = @probes_supported
 
     # Whether some file's lines are Ruby's Coverage's to report: every file
-    # before 3.4, else one loaded without probes.
+    # where probes are unsupported, else one loaded without them.
     def coverage_alone? = @stdlib_every_phase || features_without_probes?
 
     # Ruby's own line table decides which lines can ever be counted. A plan
@@ -600,6 +601,14 @@ module Supercov
         edits = @edits_by_file[absolute]
       end
       return nil if edits.nil?
+
+      # Ruby 3.3 applies no Coverage to a file compiled here, so while the
+      # program has started Coverage of its own, its files load untouched
+      # and both read them through Coverage.
+      if SharedCoverage.program? && !@coverage_of_compiled
+        uninstrumented(absolute, "the program started Ruby's Coverage itself, which Ruby #{RUBY_VERSION} does not apply to a file compiled with probes, so it was measured through Ruby's Coverage module alone")
+        return nil
+      end
 
       if SKIP_PROBES.any? { |fragment| absolute.include?(fragment) }
         uninstrumented(absolute, "SUPERCOV_RUBY_SKIP_PROBES asked for this file to be measured through Ruby's Coverage module alone")
@@ -2323,6 +2332,9 @@ module Supercov
         end
         nil
       end
+
+      # Whether the program has set up Coverage of its own.
+      def program? = !@user.nil?
 
       def state
         return :idle if @user.nil?
