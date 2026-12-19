@@ -493,6 +493,7 @@ module Supercov
       # 3.3 does not apply to such files. Older Rubies run on stdlib coverage
       # alone and declare every probe-only obligation unmeasured.
       @probes_supported = Supercov.probes_supported?
+      @coverage_of_compiled = (RUBY_VERSION.split(".").first(2).map(&:to_i) <=> [3, 4]) >= 0
       # Coverage's branch and method keys are read only where probes cannot
       # stand in for them.
       @stdlib_keys = !@probes_supported
@@ -501,6 +502,10 @@ module Supercov
     end
 
     def probes_supported? = @probes_supported
+
+    # Whether some file's lines are Ruby's Coverage's to report: every file
+    # where probes are unsupported, else one loaded without them.
+    def coverage_alone? = @stdlib_every_phase || features_without_probes?
 
     # Ruby's own line table decides which lines can ever be counted. A plan
     # statement whose first line is not countable on this interpreter (the
@@ -596,6 +601,14 @@ module Supercov
         edits = @edits_by_file[absolute]
       end
       return nil if edits.nil?
+
+      # Ruby 3.3 applies no Coverage to a file compiled here, so while the
+      # program has started Coverage of its own, its files load untouched
+      # and both read them through Coverage.
+      if SharedCoverage.program? && !@coverage_of_compiled
+        uninstrumented(absolute, "the program started Ruby's Coverage itself, which Ruby #{RUBY_VERSION} does not apply to a file compiled with probes, so it was measured through Ruby's Coverage module alone")
+        return nil
+      end
 
       if SKIP_PROBES.any? { |fragment| absolute.include?(fragment) }
         uninstrumented(absolute, "SUPERCOV_RUBY_SKIP_PROBES asked for this file to be measured through Ruby's Coverage module alone")
@@ -1086,22 +1099,9 @@ module Supercov
       # exit for whatever remains.
       return unless final || @stdlib_every_phase || features_without_probes?
 
-      # Another tool may have stopped Coverage first: SimpleCov takes
-      # `Coverage.result` as the tests end, which stops it, and reading it
-      # then raised and lost the whole run. Only files measured through
-      # Coverage alone, without probes, lose what ran after that.
-      if Coverage.respond_to?(:running?) && !Coverage.running?
-        if @stdlib_every_phase || features_without_probes?
-          limitation(
-            "ruby-coverage-stopped",
-            "another tool stopped Ruby's Coverage before the run ended (SimpleCov does as the tests finish); " \
-            "what files measured through Coverage alone, without probes, ran after that is not recorded",
-          )
-        end
-        return
-      end
-
-      result = Coverage.result(stop: false, clear: true)
+      # The program's own Coverage calls -- SimpleCov's `Coverage.result` as
+      # the tests end stops it -- reach only its view (`SharedCoverage`).
+      result = SharedCoverage.take
       result.each do |path, data|
         lines = @lines_by_file[path]
         # A file compiled with probes has every statement probed, test by
@@ -2249,6 +2249,239 @@ module Supercov
     end
   end
 
+  # Ruby has one Coverage per process, and this runtime starts it before any
+  # application code. A program that uses Coverage itself -- SimpleCov, or a
+  # tool that starts it in a child process it spawns -- must find it as it
+  # would without Supercov: idle until the program starts it, with the modes
+  # it asked for, holding only what ran since, and cleared, suspended or
+  # stopped for the program alone. So the program gets a view of its own.
+  # Every read of the real Coverage clears it and adds what it returned to
+  # each view that is running; a file compiled before the program started
+  # its view is not in it, as Ruby measures only files compiled after
+  # `Coverage.start`. A mode the program asks for that the real Coverage
+  # lacks restarts it with both.
+  module SharedCoverage
+    REAL = %i[setup resume result].to_h { |name| [name, Coverage.singleton_class.instance_method(name)] }.freeze
+    MODES = %i[lines branches methods oneshot_lines eval].freeze
+
+    class << self
+      attr_accessor :on_restart
+
+      # Supercov's own view, started once, before the program's code.
+      def install(modes)
+        @lock = Thread::Mutex.new
+        @modes = modes
+        @own = { modes: modes, acc: {}, seen: {} }
+        @user = nil
+        REAL[:setup].bind_call(Coverage, modes)
+        REAL[:resume].bind_call(Coverage)
+        Coverage.singleton_class.prepend(Facade)
+      end
+
+      # What ran since Supercov's previous read, in the modes it started.
+      def take
+        locked do
+          if @user.nil? && @own[:acc].empty? && @modes == @own[:modes]
+            REAL[:result].bind_call(Coverage, stop: false, clear: true)
+          else
+            fold(REAL[:result].bind_call(Coverage, stop: false, clear: true))
+            taken = @own[:acc]
+            @own[:acc] = {}
+            taken
+          end
+        end
+      end
+
+      def setup(args)
+        raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+
+        modes = parse(args)
+        locked do
+          raise "coverage measurement is already setup" if @user
+
+          wanted = wanted(modes)
+          read = if wanted == @modes
+                   REAL[:result].bind_call(Coverage, stop: false, clear: true)
+                 else
+                   restart(wanted)
+                 end
+          fold(read)
+          @user = { modes: modes, acc: {}, seen: {}, running: false, before: read.keys.to_h { |path| [path, true] } }
+        end
+        nil
+      end
+
+      def resume
+        locked do
+          raise "coverage measurement is not set up yet" if @user.nil?
+          raise "coverage measurement is already running" if @user[:running]
+
+          # What ran while it was suspended is not the program's.
+          fold(REAL[:result].bind_call(Coverage, stop: false, clear: true))
+          @user[:running] = true
+        end
+        nil
+      end
+
+      def suspend
+        locked do
+          raise "coverage measurement is not running" unless @user && @user[:running]
+
+          fold(REAL[:result].bind_call(Coverage, stop: false, clear: true))
+          @user[:running] = false
+        end
+        nil
+      end
+
+      # Whether the program has set up Coverage of its own.
+      def program? = !@user.nil?
+
+      def state
+        return :idle if @user.nil?
+
+        @user[:running] ? :running : :suspended
+      end
+
+      def result(stop, clear)
+        locked do
+          raise "coverage measurement is not enabled" if @user.nil?
+
+          fold(REAL[:result].bind_call(Coverage, stop: false, clear: true))
+          view = @user[:acc]
+          shown = view.transform_values { |data| @user[:modes] == :compatible ? data[:lines] : data.dup }
+          @user[:acc] = {} if clear
+          @user = nil if stop
+          shown
+        end
+      end
+
+      private
+
+      def locked(&block)
+        @lock.owned? ? yield : @lock.synchronize(&block)
+      rescue ThreadError
+        # A signal handler may not take a lock; it runs between the main
+        # thread's statements, so it reads alone.
+        yield
+      end
+
+      # The modes Ruby's `Coverage.setup` reads from its argument.
+      def parse(args)
+        return :compatible if args.empty?
+
+        option = args[0]
+        return { lines: true, branches: true, methods: true, eval: true } if option == :all
+
+        unless option.respond_to?(:to_hash)
+          name = { nil => "nil", true => "true", false => "false" }.fetch(option) { option.class }
+          raise TypeError, "no implicit conversion of #{name} into Hash"
+        end
+        option = option.to_hash
+        modes = MODES.select { |mode| option[mode] }.to_h { |mode| [mode, true] }
+        raise "cannot enable lines and oneshot_lines simultaneously" if modes[:lines] && modes[:oneshot_lines]
+
+        modes.empty? ? :compatible : modes
+      end
+
+      # The real Coverage's modes once it serves the program's too: lines
+      # count every execution, so they stand in for one-shot lines.
+      def wanted(modes)
+        modes = { lines: true } if modes == :compatible
+        wanted = @modes.merge(modes.slice(:branches, :methods, :eval))
+        if modes[:lines] || @modes[:lines]
+          wanted.delete(:oneshot_lines)
+          wanted[:lines] = true
+        elsif modes[:oneshot_lines]
+          wanted[:oneshot_lines] = true
+        end
+        wanted
+      end
+
+      # Ruby sets a mode only as Coverage starts, and measures only the
+      # files compiled after: what ran so far goes to each view first.
+      def restart(wanted)
+        fold(REAL[:result].bind_call(Coverage, stop: true, clear: true))
+        REAL[:setup].bind_call(Coverage, wanted)
+        REAL[:resume].bind_call(Coverage)
+        @modes = wanted
+        on_restart&.call(wanted.keys - @own[:modes].keys)
+        {}
+      end
+
+      def fold(read)
+        give(@own, read)
+        give(@user, read) if @user && @user[:running]
+      end
+
+      def give(view, read)
+        modes = view[:modes] == :compatible ? { lines: true } : view[:modes]
+        acc = view[:acc]
+        before = view[:before]
+        read.each do |path, data|
+          next if before&.key?(path)
+
+          shown = {}
+          if modes[:lines]
+            shown[:lines] = data[:lines]
+          elsif modes[:oneshot_lines]
+            shown[:oneshot_lines] = data[:oneshot_lines] || first_runs(data[:lines], view[:seen][path] ||= {})
+          end
+          shown[:branches] = data[:branches] if modes[:branches]
+          shown[:methods] = data[:methods] if modes[:methods]
+          held = acc[path]
+          acc[path] = held ? add(held, shown) : shown
+        end
+      end
+
+      # One-shot lines from line counts: each line once, the first time.
+      def first_runs(counts, seen)
+        (counts || []).each_with_index.filter_map do |count, index|
+          next if count.nil? || count.zero? || seen.key?(index)
+
+          seen[index] = true
+          index + 1
+        end
+      end
+
+      def add(held, more)
+        held.merge(more) do |mode, a, b|
+          case mode
+          when :lines
+            Array.new([a.size, b.size].max) { |i| a[i].nil? && b[i].nil? ? nil : a[i].to_i + b[i].to_i }
+          when :oneshot_lines then a | b
+          when :methods then a.merge(b) { |_, x, y| x + y }
+          else a.merge(b) { |_, x, y| x.merge(y) { |_, p, q| p + q } }
+          end
+        end
+      end
+    end
+
+    # What the program calls: Ruby's own Coverage API, on its view.
+    module Facade
+      def setup(*args) = SharedCoverage.setup(args)
+
+      def start(*args)
+        SharedCoverage.setup(args)
+        SharedCoverage.resume
+      end
+
+      def resume = SharedCoverage.resume
+      def suspend = SharedCoverage.suspend
+      def state = SharedCoverage.state
+      def running? = SharedCoverage.state == :running
+
+      def result(stop: true, clear: true)
+        if stop && !clear
+          warn("stop implies clear", uplevel: 1)
+          clear = true
+        end
+        SharedCoverage.result(stop, clear)
+      end
+
+      def peek_result = SharedCoverage.result(false, false)
+    end
+  end
+
   # Child processes and threads inherit the current phase identity.
   module Propagation
     def self.install(runtime)
@@ -2367,10 +2600,19 @@ module Supercov
       worker = number.empty? ? "main" : "worker-#{number}"
     end
     keys = !Supercov.probes_supported?
-    Coverage.start(oneshot_lines: true, **(keys ? { branches: true, methods: true } : {}))
+    SharedCoverage.install({ oneshot_lines: true, **(keys ? { branches: true, methods: true } : {}) })
     $__supercov_lines = {}
     runtime = Runtime.new(plan_path, evidence_dir, run_id, worker)
     $__supercov = Probe.new(runtime)
+    SharedCoverage.on_restart = lambda do |added|
+      next unless runtime.coverage_alone?
+
+      runtime.limitation(
+        "ruby-coverage-restarted",
+        "the program started Ruby's Coverage with #{added.join(", ")}, which Ruby adds only by restarting it; " \
+        "files measured through Coverage alone, without probes, are not measured after that",
+      )
+    end
     Ractor.singleton_class.prepend(RactorSafe::Started) if runtime.plan["ractors"]
     Loader.install
     @runtime = runtime
