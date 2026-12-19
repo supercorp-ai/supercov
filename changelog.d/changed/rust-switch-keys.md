@@ -1,0 +1,1 @@
+- In a Rust strong pass, each mutant's switch carries a number made from its file and index, and the check is inlined even in unoptimized test builds. A switch that is not the running mutant's now costs one load and one compare, not a call; before, the same index in another file also took a lock and compared file names on every evaluation.

@@ -136,8 +136,13 @@ The strong pass switches the plan's mutants into a copy of the project
 (`.supercov/strong/rust/switched`), only in the files that hold one, and
 appends the strong runtime to the root of each crate that compiles such a
 file. A mutant is addressed as the contract says, by its file and its index
-in the file's list: `crate::<runtime>::on("src/a.rs", 17)` is true only in a
-process started with `SUPERCOV_ACTIVE_MUTANT=src/a.rs#17`.
+in the file's list: `crate::<runtime>::on("src/a.rs", 17, key)` is true only
+in a process started with `SUPERCOV_ACTIVE_MUTANT=src/a.rs#17`. `key` is a
+hash of the file and the index, written into the switch at build time; the
+runtime makes the same number from the variable. `on` is inlined even in an
+unoptimized test build, so a switch whose key is not the active mutant's is
+one load and one compare. Only a matching key (or two mutants sharing one)
+goes on to compare the file and index and to count the evaluation.
 
 - A function body: `if on(..) { return <value>; }` after its `{` and its
   inner attributes. `return` gives the value the declared return type, as

@@ -14,6 +14,9 @@ mod __SUPERCOV_MODULE__ {
     /// The active mutant's index in its file's list; `UNREAD` before the
     /// environment is read, `NONE` where it names none.
     static ACTIVE: AtomicU64 = AtomicU64::new(UNREAD);
+    /// The active mutant's `key`, which each switch carries for itself:
+    /// `UNREAD` and `NONE` as `ACTIVE` is.
+    static KEY: AtomicU64 = AtomicU64::new(UNREAD);
     /// The active mutant's file, as `mutants.json` keys it. A wasm host
     /// may switch another file's mutant on in the same instance.
     static FILE: Mutex<String> = Mutex::new(String::new());
@@ -38,18 +41,31 @@ mod __SUPERCOV_MODULE__ {
             Ok(value) => value,
             _ => String::new(),
         };
-        let active = match named.rsplit_once('#') {
+        let (active, key) = match named.rsplit_once('#') {
             Some((file, index)) => match index.parse::<u64>() {
                 Ok(index) if index < NONE => {
                     set_file(file);
-                    index
+                    (index, key(file, index))
                 }
-                _ => NONE,
+                _ => (NONE, NONE),
             },
-            None => NONE,
+            None => (NONE, NONE),
         };
         ACTIVE.store(active, Ordering::Relaxed);
+        KEY.store(key, Ordering::Relaxed);
         active
+    }
+
+    /// The number the switches of mutant `index` of `file` carry
+    /// (`rust_schemata::switch_key`): FNV-1a over the file, `#` and the
+    /// index's bytes, kept clear of `UNREAD` and `NONE`.
+    fn key(file: &str, index: u64) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut add = |byte: u8| hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
+        file.bytes().for_each(&mut add);
+        add(b'#');
+        index.to_le_bytes().into_iter().for_each(&mut add);
+        if hash >= NONE { hash - 2 } else { hash }
     }
 
     /// Past the limit a loop the mutant made endless ends here, in its own
@@ -111,10 +127,13 @@ mod __SUPERCOV_MODULE__ {
     pub extern "C" fn __SUPERCOV_ACTIVATE_EXPORT__(length: u32, index: u64) {
         let length = (length as usize).min(4096);
         let bytes = unsafe { &(*(&raw const BUFFER))[..length] };
-        set_file(&String::from_utf8_lossy(bytes));
+        let file = String::from_utf8_lossy(bytes);
+        set_file(&file);
         LIMIT.store(0, Ordering::Relaxed);
         HITS.store(0, Ordering::Relaxed);
-        ACTIVE.store(if index < NONE { index } else { NONE }, Ordering::Relaxed);
+        let (active, key) = if index < NONE { (index, key(&file, index)) } else { (NONE, NONE) };
+        ACTIVE.store(active, Ordering::Relaxed);
+        KEY.store(key, Ordering::Relaxed);
     }
 
     /// Bounds the active mutant's evaluations in this instance, as
@@ -153,10 +172,24 @@ mod __SUPERCOV_MODULE__ {
         }
     }
 
-    /// Whether mutant `index` of `file` is the process's active one. Counts
-    /// its evaluations.
-    #[inline]
-    pub fn on(file: &'static str, index: u64) -> bool {
+    /// Whether mutant `index` of `file`, whose switches carry `key`, is the
+    /// process's active one. Counts its evaluations. Inlined even where the
+    /// test profile does not optimize: a switch that is not the active
+    /// mutant's is one load and one compare.
+    #[inline(always)]
+    pub fn on(file: &'static str, index: u64, key: u64) -> bool {
+        let active = KEY.load(Ordering::Relaxed);
+        if active != key && active != UNREAD {
+            return false;
+        }
+        matched(file, index)
+    }
+
+    /// `on` where the key matches, or before the environment is read: the
+    /// file and index decide, as two mutants may share a key.
+    #[cold]
+    #[inline(never)]
+    fn matched(file: &'static str, index: u64) -> bool {
         let mut active = ACTIVE.load(Ordering::Relaxed);
         if active == UNREAD {
             active = read();

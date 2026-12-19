@@ -3444,6 +3444,12 @@ mod tests {
     /// prints `errors` (lines of shell that print compiler messages, given
     /// `at FILE TEXT N`: the byte N past where TEXT is in FILE) and fails.
     #[cfg(unix)]
+    /// The switch of mutant `index` of `file`, as the build has it.
+    fn switch_text(file: &str, index: u64) -> String {
+        let key = crate::rust_schemata::switch_key(file, index);
+        format!("on({file:?}, {index}, {key})")
+    }
+
     fn failing_cargo(root: &Path, rules: &[(&str, &str)]) -> String {
         let mut body = String::from(concat!(
             "case \" $* \" in *\" --no-run \"*) ;; *) exec cargo \"$@\" ;; esac\n",
@@ -3586,21 +3592,26 @@ mod tests {
             &["src/lib.rs", "src/b.rs", "src/orphan.rs"],
         );
         let own = |index: u64, value: &str| {
-            let prefix = format!("on(\"src/lib.rs\", {index}) {{ return ");
+            let prefix = format!("{} {{ return ", switch_text("src/lib.rs", index));
             format!(
                 "$(span src/lib.rs $(at src/lib.rs '{prefix}{value}' {}))",
                 prefix.len()
             )
         };
         let switch_of = |index: u64| {
-            format!("$(span src/lib.rs $(at src/lib.rs 'on(\"src/lib.rs\", {index})' 0))")
+            format!(
+                "$(span src/lib.rs $(at src/lib.rs '{}' 0))",
+                switch_text("src/lib.rs", index)
+            )
         };
         let first = [
             // A type error in mutant 0's own code, also named by a note
             // through its absolute path, with spans nothing is read from.
             format!(
-                "error '{{\"code\":\"E0308\"}}' mismatched \"{}\" \"{{\\\"spans\\\":[$(span \"$PWD/src/lib.rs\" $(at src/lib.rs 'on(\"src/lib.rs\", 0) {{ return 0' 29))]}},{{\\\"spans\\\":[$(span tests/t.rs 1),$(span \"$PWD/gone.rs\" 1),{{\\\"file_name\\\":\\\"src/lib.rs\\\"}}]}}\"",
-                own(0, "0")
+                "error '{{\"code\":\"E0308\"}}' mismatched \"{}\" \"{{\\\"spans\\\":[$(span \"$PWD/src/lib.rs\" $(at src/lib.rs '{} {{ return 0' {}))]}},{{\\\"spans\\\":[$(span tests/t.rs 1),$(span \"$PWD/gone.rs\" 1),{{\\\"file_name\\\":\\\"src/lib.rs\\\"}}]}}\"",
+                own(0, "0"),
+                switch_text("src/lib.rs", 0),
+                switch_text("src/lib.rs", 0).len() + " { return ".len()
             ),
             // Another kind of error in mutant 1's code.
             format!("error '{{\"code\":\"E0999\"}}' other \"{}\" ''", own(1, "1")),
@@ -3621,8 +3632,8 @@ mod tests {
             failing_cargo(
                 &root,
                 &[
-                    ("on(\"src/lib.rs\", 0)", &first),
-                    ("on(\"src/b.rs\", 2)", halving),
+                    ("on(\"src/lib.rs\", 0, ", &first),
+                    ("on(\"src/b.rs\", 2, ", halving),
                 ],
             ),
             "test".into(),
@@ -5525,7 +5536,7 @@ exec cargo "$@"
         };
         // The wasm build: an error in mutant 0's own code while it is
         // switched in, or, told so, an error at no mutant.
-        let prefix = "on(\"src/lib.rs\", 0) { return ";
+        let prefix = format!("{} {{ return ", switch_text("src/lib.rs", 0));
         let cargo = script(
             &root.join("bin/wasm/cargo"),
             &format!(
@@ -5534,7 +5545,7 @@ exec cargo "$@"
                     "at() {{ o=$(grep -boF \"$2\" \"$1\" | head -1 | cut -d: -f1); echo $((o + $3)); }}\n",
                     "if [ -f \"{silent}\" ]; then echo 'no wasm today' >&2; exit 101; fi\n",
                     "if [ -f \"{broken}\" ]; then printf '{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"code\":null,\"message\":\"unplaced\",\"rendered\":\"error: unplaced\",\"spans\":[],\"children\":[]}}}}\\n'; exit 101; fi\n",
-                    "if grep -qF 'on(\"src/lib.rs\", 0)' src/lib.rs; then o=$(at src/lib.rs '{prefix}' {length}); printf '{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"code\":{{\"code\":\"E0308\"}},\"message\":\"mismatched\",\"rendered\":\"error: mismatched\",\"spans\":[{{\"file_name\":\"src/lib.rs\",\"byte_start\":%s,\"byte_end\":%s}}],\"children\":[]}}}}\\n' \"$o\" \"$((o + 1))\"; exit 101; fi\n",
+                    "if grep -qF 'on(\"src/lib.rs\", 0, ' src/lib.rs; then o=$(at src/lib.rs '{prefix}' {length}); printf '{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"code\":{{\"code\":\"E0308\"}},\"message\":\"mismatched\",\"rendered\":\"error: mismatched\",\"spans\":[{{\"file_name\":\"src/lib.rs\",\"byte_start\":%s,\"byte_end\":%s}}],\"children\":[]}}}}\\n' \"$o\" \"$((o + 1))\"; exit 101; fi\n",
                     "exit 0\n",
                 ),
                 broken = root.join("broken").display(),

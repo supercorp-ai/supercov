@@ -3,9 +3,11 @@
 //! which one runs.
 //!
 //! A mutant is its file and its index in the file's list;
-//! `crate::<runtime>::on("src/a.rs", n)` is true only in a process started
-//! with `SUPERCOV_ACTIVE_MUTANT=src/a.rs#n`, and counts that mutant's
-//! evaluations against the hit limit. A switch is:
+//! `crate::<runtime>::on("src/a.rs", n, key)` is true only in a process
+//! started with `SUPERCOV_ACTIVE_MUTANT=src/a.rs#n`, and counts that mutant's
+//! evaluations against the hit limit. `key` is `switch_key("src/a.rs", n)`,
+//! written in at build time: where it differs from the active mutant's, the
+//! switch is one load and one compare, with no call. A switch is:
 //!
 //! - a function body: `if on(n) { return <value>; }` before its statements;
 //! - an operator: `(if on(n) { <the expression with the operator replaced> }
@@ -148,7 +150,10 @@ pub(crate) fn switch(
     file: &str,
     mutants: &[(u64, &RustMutant)],
 ) -> SwitchedFile {
-    let on = |ordinal: u64| format!("{runtime}::on({file:?}, {ordinal})");
+    let on = |ordinal: u64| {
+        let key = switch_key(file, ordinal);
+        format!("{runtime}::on({file:?}, {ordinal}, {key})")
+    };
     let mut placed: Vec<Placed> = Vec::new();
     // Mutants that share a site share one switch.
     let mut wrap = |range: TextRange, rank: u8, ordinal: u64, code: String| {
@@ -223,6 +228,7 @@ pub(crate) fn switch(
     emit(
         source,
         &runtime,
+        file,
         &placed,
         &mut next,
         0..source.len(),
@@ -237,6 +243,7 @@ pub(crate) fn switch(
 fn emit(
     source: &str,
     runtime: &str,
+    file: &str,
     placed: &[Placed],
     next: &mut usize,
     range: Range<usize>,
@@ -277,14 +284,16 @@ fn emit(
                 out.code.push('(');
                 // A switch is made with its first case.
                 cases.iter().for_each(|(ordinal, code)| {
-                    out.code.push_str(&format!("if {runtime}{ordinal}) {{ "));
+                    let key = switch_key(file, *ordinal);
+                    out.code
+                        .push_str(&format!("if {runtime}{ordinal}, {key}) {{ "));
                     let own_start = out.code.len();
                     out.code.push_str(code);
                     out.replacements.push((*ordinal, own_start..out.code.len()));
                     out.code.push_str(" } else ");
                 });
                 out.code.push_str("{ ");
-                emit(source, runtime, placed, next, start..end, out);
+                emit(source, runtime, file, placed, next, start..end, out);
                 out.code.push_str(" })");
                 out.switches.push((
                     switch_start..out.code.len(),
@@ -295,6 +304,23 @@ fn emit(
         }
     }
     out.code.push_str(&source[at..range.end]);
+}
+
+/// The number a switch for mutant `ordinal` of `file` compares with the
+/// active mutant's, as the runtime's `key` makes it from
+/// `SUPERCOV_ACTIVE_MUTANT`: FNV-1a over the file, `#` and the ordinal's
+/// bytes, kept clear of the runtime's two markers. Two mutants may share a
+/// key; the runtime then tells them apart by file and ordinal.
+pub(crate) fn switch_key(file: &str, ordinal: u64) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in file
+        .bytes()
+        .chain(std::iter::once(b'#'))
+        .chain(ordinal.to_le_bytes())
+    {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash >= u64::MAX - 1 { hash - 2 } else { hash }
 }
 
 /// `source[outer]` with `inner` replaced by `with`.
@@ -377,13 +403,42 @@ mod tests {
         (switch(source, "crate::rt", "a.rs", &chosen), mutants)
     }
 
+    /// `code` with each switch's key checked and left out, so expected
+    /// switches read `on("a.rs", n)`.
+    fn keyless(code: &str) -> String {
+        let marker = "crate::rt::on(\"a.rs\", ";
+        let mut out = String::new();
+        let mut rest = code;
+        while let Some(at) = rest.find(marker) {
+            let after = &rest[at + marker.len()..];
+            let close = after.find(')').unwrap();
+            let (ordinal, key) = after[..close].split_once(", ").unwrap();
+            assert_eq!(
+                key.parse::<u64>().unwrap(),
+                switch_key("a.rs", ordinal.parse().unwrap())
+            );
+            out.push_str(&rest[..at + marker.len()]);
+            out.push_str(ordinal);
+            rest = &after[close..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    #[test]
+    fn a_switch_key_is_clear_of_the_runtime_markers_and_differs_by_file_and_ordinal() {
+        assert_ne!(switch_key("a.rs", 0), switch_key("a.rs", 1));
+        assert_ne!(switch_key("a.rs", 0), switch_key("b.rs", 0));
+        assert!(switch_key("src/lib.rs", 7) < u64::MAX - 1);
+    }
+
     #[test]
     fn operators_bodies_arms_guards_and_fields_are_switched() {
         let source = "pub fn f(a: i32, b: i32) -> i32 {\n    a + b * 2\n}\n";
         let (file, mutants) = switched(source);
         assert_eq!(mutants.len(), 7);
         assert_eq!(
-            file.code,
+            keyless(&file.code),
             "pub fn f(a: i32, b: i32) -> i32 { if crate::rt::on(\"a.rs\", 0) { return 0; } if crate::rt::on(\"a.rs\", 1) { return 1; } if crate::rt::on(\"a.rs\", 2) { return -1; }\n    (if crate::rt::on(\"a.rs\", 3) { a - b * 2 } else if crate::rt::on(\"a.rs\", 4) { a * b * 2 } else if crate::rt::on(\"a.rs\", 5) { a + b + 2 } else { a + (if crate::rt::on(\"a.rs\", 6) { b / 2 } else { b * 2 }) })\n}\n"
         );
         let own = |ordinal: u64| {
@@ -402,25 +457,24 @@ mod tests {
         let source = "fn g(n: Option<u8>, s: S) -> S {\n    #![allow(unused)]\n    match n {\n        Some(0) => s,\n        Some(x) if x > 1 => S { a: x, ..s },\n        _ => s,\n    }\n}\n";
         let (file, _) = switched(source);
         assert!(
-            file.code.contains(
+            keyless(&file.code).contains(
                 "#![allow(unused)] if crate::rt::on(\"a.rs\", 0) { return Default::default(); }"
             ),
             "{}",
-            file.code
+            keyless(&file.code)
         );
         assert!(
-            file.code
-                .contains("Some(0) if !crate::rt::on(\"a.rs\", 1) => s,"),
+            keyless(&file.code).contains("Some(0) if !crate::rt::on(\"a.rs\", 1) => s,"),
             "{}",
-            file.code
+            keyless(&file.code)
         );
-        assert!(file.code.contains("Some(x) if (if crate::rt::on(\"a.rs\", 2) { true } else if crate::rt::on(\"a.rs\", 3) { false } else { (if crate::rt::on(\"a.rs\", 4) { x == 1 }"), "{}", file.code);
+        assert!(keyless(&file.code).contains("Some(x) if (if crate::rt::on(\"a.rs\", 2) { true } else if crate::rt::on(\"a.rs\", 3) { false } else { (if crate::rt::on(\"a.rs\", 4) { x == 1 }"), "{}", keyless(&file.code));
         assert!(
-            file.code.contains(
+            keyless(&file.code).contains(
                 "(if crate::rt::on(\"a.rs\", 7) { S {  ..s } } else { S { a: x, ..s } })"
             ),
             "{}",
-            file.code
+            keyless(&file.code)
         );
     }
 
@@ -485,10 +539,10 @@ mod tests {
         assert_eq!(placeable(tree.syntax(), guard), None);
         let file = switch(source, "crate::rt", "a.rs", &[(4, guard)]);
         assert!(
-            file.code
+            keyless(&file.code)
                 .contains("0 if (if crate::rt::on(\"a.rs\", 4) { true } else { b }) => 1,"),
             "{}",
-            file.code
+            keyless(&file.code)
         );
         assert_eq!(switch(source, "crate::rt", "a.rs", &[]).code, source);
     }
