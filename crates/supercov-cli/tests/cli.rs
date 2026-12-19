@@ -37564,8 +37564,8 @@ fn ruby_children_without_rubygems_keep_their_error_output_clean() {
 }
 
 /// A suite whose coverage tool stops Ruby's Coverage as its tests end
-/// (SimpleCov takes `Coverage.result` at exit) is still measured: Supercov
-/// read Coverage once more after it, which raised, and the run was lost.
+/// (SimpleCov takes `Coverage.result` at exit) is still measured: it stops
+/// only its own view of Coverage, and Supercov reads on.
 #[cfg(unix)]
 #[test]
 fn a_ruby_suite_whose_coverage_tool_stops_coverage_is_still_measured() {
@@ -37574,11 +37574,12 @@ fn a_ruby_suite_whose_coverage_tool_stops_coverage_is_still_measured() {
     };
     let project = Project::empty("ruby-coverage-stopped");
     ruby_project(&project);
-    // Registered before Minitest's, so it runs after the tests, as
+    // Started as SimpleCov starts it, and taken from an `at_exit`
+    // registered before Minitest's, so it runs after the tests, as
     // SimpleCov's does.
     project.write(
         "test/w_test.rb",
-        "require 'coverage'\nat_exit { Coverage.result }\nrequire 'minitest/autorun'\nrequire 'w'\n\nclass WTest < Minitest::Test\n  def test_doubles\n    assert_equal 4, W.double(2)\n  end\nend\n",
+        "require 'coverage'\nCoverage.start\nat_exit { Coverage.result }\nrequire 'minitest/autorun'\nrequire 'w'\n\nclass WTest < Minitest::Test\n  def test_doubles\n    assert_equal 4, W.double(2)\n  end\nend\n",
     );
     project.git(&["init", "-q"]);
     project.commit("fixture");
@@ -37589,6 +37590,38 @@ fn a_ruby_suite_whose_coverage_tool_stops_coverage_is_still_measured() {
         !output.contains("coverage measurement is not enabled"),
         "{output}"
     );
+    let file = project
+        .supercov(&["runs", "latest", "file", "lib/w.rb"])
+        .succeeds();
+    assert!(file.contains("Lines not executed              0"), "{file}");
+}
+
+/// A process a test starts that uses Ruby's Coverage itself finds it as
+/// without Supercov -- not running until it starts it, then with the modes
+/// it asked for -- and Supercov still measures what the process ran.
+#[cfg(unix)]
+#[test]
+fn a_ruby_child_process_that_uses_coverage_gets_its_own_and_is_measured() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-child-coverage");
+    ruby_project(&project);
+    let child = "require 'coverage'; print Coverage.running?; Coverage.start(methods: true) unless Coverage.running?; require 'w'; W.double(2); \
+                 data = Coverage.result.find { |path, _| path.end_with?('lib/w.rb') }&.last; \
+                 print ' ', data ? data.keys.join('+') + ' ' + data[:methods].select { |_, n| n.positive? }.map { |key, _| key[1] }.join(',') : 'none'";
+    project.write(
+        "test/w_test.rb",
+        &format!(
+            "require 'minitest/autorun'\nrequire 'rbconfig'\n\nclass WTest < Minitest::Test\n  def test_child_records_its_methods\n    assert_equal 'false methods double', IO.popen([RbConfig.ruby, '-Ilib', '-e', {child:?}], &:read)\n  end\nend\n"
+        ),
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+        .supercov(&["--", ruby.as_str(), "-Ilib", "test/w_test.rb"])
+        .succeeds();
+    // Only the child ran `W.double`.
     let file = project
         .supercov(&["runs", "latest", "file", "lib/w.rb"])
         .succeeds();
