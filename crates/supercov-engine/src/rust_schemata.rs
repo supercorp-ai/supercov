@@ -432,6 +432,51 @@ mod tests {
         assert!(switch_key("src/lib.rs", 7) < u64::MAX - 1);
     }
 
+    /// The runtime compiles in every edition and makes from
+    /// `SUPERCOV_ACTIVE_MUTANT` the key `switch_key` writes into switches:
+    /// only the named mutant's switch is on.
+    #[test]
+    fn the_runtime_makes_the_switch_key_in_every_edition() {
+        let root = std::env::temp_dir().join(format!(
+            "supercov-switch-key-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let program = format!(
+            "{}\nfn main() {{ let on = __rt::on(\"a.rs\", 3, {}); let off = __rt::on(\"a.rs\", 4, {}); let other = __rt::on(\"b.rs\", 3, {}); std::process::exit(if on && !off && !other {{ 0 }} else {{ 1 }}); }}\n",
+            runtime("__rt", "k"),
+            switch_key("a.rs", 3),
+            switch_key("a.rs", 4),
+            switch_key("b.rs", 3)
+        );
+        std::fs::write(root.join("main.rs"), program).unwrap();
+        for edition in ["2015", "2021"] {
+            let binary = root.join(format!("main-{edition}"));
+            let built =
+                std::process::Command::new(std::env::var("RUSTC").unwrap_or("rustc".into()))
+                    .args(["--edition", edition, "-o"])
+                    .arg(&binary)
+                    .arg(root.join("main.rs"))
+                    .output()
+                    .unwrap();
+            assert!(
+                built.status.success(),
+                "{edition}: {}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            let ran = std::process::Command::new(&binary)
+                .env(ACTIVE_MUTANT_ENV, "a.rs#3")
+                .status()
+                .unwrap();
+            assert!(ran.success(), "{edition}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn operators_bodies_arms_guards_and_fields_are_switched() {
         let source = "pub fn f(a: i32, b: i32) -> i32 {\n    a + b * 2\n}\n";

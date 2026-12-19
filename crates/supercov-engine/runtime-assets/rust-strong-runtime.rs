@@ -60,11 +60,12 @@ mod __SUPERCOV_MODULE__ {
     /// (`rust_schemata::switch_key`): FNV-1a over the file, `#` and the
     /// index's bytes, kept clear of `UNREAD` and `NONE`.
     fn key(file: &str, index: u64) -> u64 {
+        // Written for every edition: before 2021 an array's `into_iter`
+        // yields references.
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut add = |byte: u8| hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
-        file.bytes().for_each(&mut add);
-        add(b'#');
-        index.to_le_bytes().into_iter().for_each(&mut add);
+        for byte in file.bytes().chain(Some(b'#')).chain(index.to_le_bytes().iter().copied()) {
+            hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
+        }
         if hash >= NONE { hash - 2 } else { hash }
     }
 
