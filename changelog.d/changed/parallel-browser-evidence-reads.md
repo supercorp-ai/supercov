@@ -1,0 +1,1 @@
+- At the end of a browser test, Supercov now reads the evidence of every open page, frame and worker at once instead of one after another. Results keep the order they are listed in, so the evidence is unchanged; teardown is shorter when a test leaves several pages or contexts open.

@@ -376,18 +376,14 @@ class CoveragePhaseController {
         // through their browser now, so their still-open pages are read too.
         await this.adoptTrackedContexts().catch(() => undefined);
         const snapshots = [...this.earlySnapshots];
-        for (const page of this.allPages()) {
-            if (this.snapshottedPages.has(page))
-                continue;
-            snapshots.push(...(await this.snapshotPage(page)));
-        }
-        for (const worker of this.allWorkers()) {
-            if (this.snapshottedWorkers.has(worker))
-                continue;
-            const snapshot = await this.snapshotWorker(worker, this.allPages());
-            if (snapshot)
-                snapshots.push(snapshot);
-        }
+        // Every page is read at once, then every worker: each read waits on
+        // its own document, and the results keep the order they are listed in.
+        const pages = this.allPages();
+        for (const read of await Promise.all(pages
+            .filter((page) => !this.snapshottedPages.has(page))
+            .map((page) => this.snapshotPage(page))))
+            snapshots.push(...read);
+        snapshots.push(...(await this.snapshotWorkers(this.allWorkers(), pages)));
         // A snapshot read as columns is stored as it is; merged with what
         // documents handed over as they left, its events are objects again.
         this.runtimeSnapshots = this.leftSnapshots.length > 0
@@ -454,25 +450,35 @@ class CoveragePhaseController {
         }
         return undefined;
     }
+    /** The evidence of the workers not read yet, all asked at once, in order. */
+    async snapshotWorkers(workers, pages) {
+        const read = await Promise.all(workers
+            .filter((worker) => !this.snapshottedWorkers.has(worker))
+            .map((worker) => this.snapshotWorker(worker, pages)));
+        return read.filter((snapshot) => snapshot);
+    }
     async snapshotPage(page) {
-        const snapshots = [];
-        for (const frame of page.frames()) {
-            snapshots.push(await readSnapshot(frame)
+        const wasm = process.env.SUPERCOV_WASM_REGIONS === "1";
+        const frames = await Promise.all(page.frames().map(async (frame) => {
+            const snapshot = await readSnapshot(frame)
                 .then((snapshot) => snapshot ?? { decisions: [], hits: [], events: [] })
                 .catch(() => ({
                 decisions: [],
                 hits: [],
                 events: [],
-            })));
-            if (process.env.SUPERCOV_WASM_REGIONS === "1") {
-                // What the frame's wasm ran since the last take is this test's.
-                const regions = await frame
+            }));
+            // What the frame's wasm ran since the last take is this test's.
+            const regions = wasm
+                ? await frame
                     .evaluate(() => globalThis.__SUPERCOV_DIRECT_RUNTIME__?.takeWasmRegions?.() ?? [])
-                    .catch(() => []);
+                    .catch(() => [])
+                : undefined;
+            return { snapshot, regions };
+        }));
+        for (const { regions } of frames)
+            if (regions)
                 directRuntime()?.appendWasmRecord?.(this.scope.attemptId, regions);
-            }
-        }
-        return snapshots;
+        return frames.map(({ snapshot }) => snapshot);
     }
     /** Read a registered page's evidence while it can still be evaluated. */
     async snapshotBeforeClose(page) {
@@ -487,13 +493,7 @@ class CoveragePhaseController {
         // A dedicated worker ends with the page that owns it, so it is read
         // now; read after the page closed, a worker that ran the test's code
         // reported nothing.
-        for (const worker of page.workers()) {
-            if (this.snapshottedWorkers.has(worker))
-                continue;
-            const snapshot = await this.snapshotWorker(worker, [page]);
-            if (snapshot)
-                this.earlySnapshots.push(snapshot);
-        }
+        this.earlySnapshots.push(...(await this.snapshotWorkers(page.workers(), [page])));
     }
     /**
      * Register every live context the process created outside the wrapped
