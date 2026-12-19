@@ -275,8 +275,12 @@ pub fn describe(before: &Code, after: &Code, diff: &Diff) -> String {
 /// need not decompress the archive for one entry. Used only while the
 /// archive's digest is the one it records.
 const MANIFEST_CACHE_FILE: &str = "source-manifest.cache.json";
-/// What each test executed, written at publication; `tests affected` reads it.
+/// What each test executed, written by the first query that needs it;
+/// `tests affected` reads it.
 pub const EXECUTIONS_FILE: &str = "test-executions.json";
+/// A JavaScript run's sources as they were when it was published, which its
+/// execution record is placed in.
+pub const RUN_SOURCES_FILE: &str = "run-sources.json.gz";
 /// The archive entry holding the run's source manifest.
 pub use crate::source_capture::ARCHIVE_PATH;
 
@@ -497,17 +501,15 @@ fn write_json(
     // fault-site: source-manifest.write-json
     atomic_write(root, &run.directory.join(name), &bytes).map_err(|e| e.to_string())
 }
-/// Write the run's manifest cache and execution record into the unpublished
-/// run directory; the lifecycle publishes them with the run in one rename.
-///
-/// `analysed` is the run's coverage when the caller has already analysed its
-/// evidence. Merged runs and archives without a manifest have neither: a
-/// merged run is analysed by the first query that needs it, not by `merge`.
+/// Write the run's manifest cache, and a JavaScript run's sources, into the
+/// unpublished run directory; the lifecycle publishes them with the run in
+/// one rename. What each test ran is recorded by the first query that asks
+/// (`executions_of`). Merged runs and archives without a manifest have
+/// neither.
 pub(crate) fn prepare_publication_with(
     root: &Path,
     directory: &Path,
     metadata: &RunMetadata,
-    analysed: Option<&CoverageReport>,
     archived: Option<RunManifest>,
 ) -> Result<(), String> {
     if metadata.merged == Some(true) {
@@ -528,25 +530,14 @@ pub(crate) fn prepare_publication_with(
             None => return Ok(()),
         },
     };
-    let current = crate::source_capture::current_sources(root, &input.manifest);
-    let owned;
-    let analysed = match analysed {
-        Some(report) => Some(report),
-        None => {
-            owned = coverage(&run).ok();
-            owned.as_ref()
-        }
-    };
-    // What each test ran, so a later edit can be told apart from code the test
-    // never reached. Evidence that will not analyse leaves the record out.
-    if let Some(executions) = analysed.and_then(|report| {
-        executions(
-            report,
-            &input.manifest,
-            current.as_ref().ok().map(|inputs| &inputs.files),
-        )
-    }) {
-        write_json(root, &run, EXECUTIONS_FILE, &executions)?;
+    // A JavaScript column is placed in its line's text, so the record of what
+    // each test ran is made from the sources as they are now, kept with the
+    // run: by its first query they may have changed. Sources that already
+    // differ from the run's leave the record out, as they always did.
+    if input.manifest.language == "javascript"
+        && let Ok(current) = crate::source_capture::current_sources(root, &input.manifest)
+    {
+        write_gzipped_json(&run, RUN_SOURCES_FILE, &current.files)?;
     }
     // A cache: a run that cannot write it is read from its archive instead.
     let _ = write_json(
@@ -560,6 +551,56 @@ pub(crate) fn prepare_publication_with(
         },
     );
     Ok(())
+}
+
+fn write_gzipped_json(run: &StoredRun, name: &str, value: &impl Serialize) -> Result<(), String> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    serde_json::to_writer(&mut encoder, value).expect("plain data serializes");
+    let compressed = encoder.finish().expect("writing to memory");
+    // fault-site: source-manifest.write-gzipped-json
+    fs::write(run.directory.join(name), compressed).map_err(|e| e.to_string())
+}
+
+fn read_gzipped_json<T: serde::de::DeserializeOwned>(run: &StoredRun, name: &str) -> Option<T> {
+    let file = fs::open(run.directory.join(name)).ok()?;
+    serde_json::from_reader(flate2::read::GzDecoder::new(std::io::BufReader::new(file))).ok()
+}
+
+/// What each of `run`'s tests ran: the record kept beside it, or, the first
+/// time it is asked for, worked out from its evidence and kept. `None` for a
+/// merge, whose parts hold the records, and for a run whose evidence does
+/// not analyse or whose JavaScript sources were not kept.
+pub fn executions_of(run: &StoredRun) -> Option<Executions> {
+    let path = run.directory.join(EXECUTIONS_FILE);
+    if let Some(record) = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    {
+        return Some(record);
+    }
+    if run.metadata.merged == Some(true) {
+        return None;
+    }
+    let input = load_manifest(run).ok()?;
+    let sources = read_gzipped_json::<Files>(run, RUN_SOURCES_FILE);
+    let record = executions(&coverage(run).ok()?, &input.manifest, sources.as_ref())?;
+    // Kept as a whole file or not at all: queries may ask side by side.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temporary = run.directory.join(format!(
+        ".{EXECUTIONS_FILE}.{}.{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut bytes = serde_json::to_vec(&record).expect("plain data serializes");
+    bytes.push(b'\n');
+    // fault-site: source-manifest.executions-of.write
+    if fs::write(&temporary, bytes)
+        .and_then(|()| fs::rename(&temporary, &path))
+        .is_err()
+    {
+        let _ = fs::remove_file(&temporary);
+    }
+    Some(record)
 }
 /// Each test's execution, placed in the declarations of the run's own
 /// manifest: for every probe a test fired, the innermost unit holding it.
@@ -713,8 +754,7 @@ pub fn executions(
 /// The files a run's tests are written in, where the run recorded what each
 /// of its tests ran.
 pub fn test_files(run: &StoredRun) -> Option<BTreeSet<String>> {
-    let executions: Executions =
-        serde_json::from_slice(&fs::read(run.directory.join(EXECUTIONS_FILE)).ok()?).ok()?;
+    let executions = executions_of(run)?;
     Some(
         executions
             .tests
@@ -921,12 +961,9 @@ fn affected_in(
     }
     let stored = load_manifest(run)?;
     // fault-site: source-manifest.affected-tests.read-file
-    let executions: Executions = fs::read(run.directory.join(EXECUTIONS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or(
-            "This run has no per-test execution record; rerun tests with this version of Supercov",
-        )?;
+    let executions = executions_of(run).ok_or(
+        "This run has no per-test execution record; rerun tests with this version of Supercov",
+    )?;
     let executions = &executions;
     // fault-site: source-manifest.affected-tests.canonicalize-simplified
     let root = crate::workspace::canonicalize_simplified(root).map_err(|e| e.to_string())?;

@@ -966,15 +966,14 @@ pub fn publish_run(
     metadata: &RunMetadata,
     evidence_source: &Path,
 ) -> Result<PathBuf, LifecycleError> {
-    publish_run_with_fault(root, metadata, evidence_source, Prepared::default(), None)
+    publish_run_with_fault(root, metadata, evidence_source, Archived::default(), None)
 }
 
 /// What a frontend that still holds the run it archived hands publication,
-/// so it need not read the archive back: the analysis of the archived
-/// request, and the assertion inputs archived beside it. Each must be what
-/// the archive gives; a frontend that cannot say so leaves it out.
+/// so it need not read the archive back: the source manifest archived with
+/// it. Each must be what the archive gives; a frontend that cannot say so
+/// leaves it out.
 pub struct Archived {
-    pub report: Option<crate::coverage_report::CoverageReport>,
     pub inputs: Option<crate::source_manifest::InputManifest>,
     /// The statement exclusions archived beside `inputs`
     /// (`statement-exclusions.json`), which reading the archive back gives
@@ -989,7 +988,6 @@ pub struct Archived {
 impl Default for Archived {
     fn default() -> Self {
         Self {
-            report: None,
             inputs: None,
             statement_exclusions: Ok(Vec::new()),
             parts: None,
@@ -997,54 +995,31 @@ impl Default for Archived {
     }
 }
 
-/// Analyse the same ordered entries being compressed. Each result in
-/// `parsed` corresponds to one archive path. The archive remains the
-/// source for subsequent queries and for publication if analysis fails.
-pub(crate) fn archive_and_analyze(
+/// Write a run's archive, its source manifest appended, and keep what
+/// publication records beside it: the manifest and its statement exclusions.
+/// The archive is what every query analyses.
+pub(crate) fn archive_entries(
     entries: Vec<crate::evidence_archive::EvidenceArchiveEntry>,
     inputs: crate::source_manifest::InputManifest,
-    parsed: crate::coverage_report::ParsedResults,
-    events: crate::coverage_report::AttemptEvents,
-    request: &crate::coverage_report::ArchiveReportRequest,
-) -> Result<(crate::evidence_archive::EvidenceArchiveMetadata, Prepared), String> {
+    archive_path: &Path,
+) -> Result<(crate::evidence_archive::EvidenceArchiveMetadata, Archived), String> {
     let entries = crate::source_capture::append_manifest(entries, &inputs);
     let entries = crate::evidence_archive::canonicalize_entries(entries)
         .map_err(|error| error.to_string())?;
     let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
-    let (raw, analysis) = std::thread::scope(|scope| {
-        let analysis = scope.spawn(|| {
-            crate::coverage_report::analyze_entries(request, &entries, Some(parsed), true, &events)
-                .ok()
-        });
-        let raw = crate::evidence_archive::write_canonical_archive(&entries, &request.archive_path);
-        (raw, analysis.join().unwrap_or_else(crate::threads::rethrow))
-    });
+    let raw = crate::evidence_archive::write_canonical_archive(&entries, archive_path);
     std::thread::spawn(move || drop(entries));
-    let (report, phases) = analysis
-        .map(|(report, phases)| (Some(report), phases))
-        .unwrap_or_default();
     Ok((
         raw.map_err(|error| error.to_string())?,
-        Prepared {
-            phases,
-            archived: Archived {
-                report,
-                inputs: Some(inputs),
-                statement_exclusions,
-                parts: None,
-            },
+        Archived {
+            inputs: Some(inputs),
+            statement_exclusions,
+            parts: None,
         },
     ))
 }
 
-/// Keep the phase summaries with the analysis until the index is written.
-#[derive(Default)]
-pub(crate) struct Prepared {
-    archived: Archived,
-    phases: crate::coverage_report::PublishedPhases,
-}
-
-impl Prepared {
+impl Archived {
     pub(crate) fn publish(
         self,
         root: &Path,
@@ -1062,11 +1037,7 @@ pub fn publish_archived_run(
     evidence_source: &Path,
     archived: Archived,
 ) -> Result<PathBuf, LifecycleError> {
-    Prepared {
-        archived,
-        phases: Default::default(),
-    }
-    .publish(root, metadata, evidence_source)
+    archived.publish(root, metadata, evidence_source)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1082,7 +1053,7 @@ pub(crate) fn publish_run_with_fault(
     root: &Path,
     metadata: &RunMetadata,
     evidence_source: &Path,
-    Prepared { archived, phases }: Prepared,
+    archived: Archived,
     fault: Option<RunPublicationFault>,
 ) -> Result<PathBuf, LifecycleError> {
     // Every run says which release recorded it.
@@ -1103,24 +1074,7 @@ pub(crate) fn publish_run_with_fault(
         metadata.supersedes = measured_before(root, &metadata)?;
     }
     let metadata = &metadata;
-    // The query index of the analysis the frontend hands over is worked out
-    // from the analysis alone, so it is begun now, beside the copying and
-    // hashing of the evidence below: it is the last and longest step of
-    // publishing a large run, and only its header needs that digest.
-    let report = archived.report.map(std::sync::Arc::new);
     let parts = archived.parts;
-    let early_sections = report
-        .as_ref()
-        .filter(|_| metadata.merged != Some(true))
-        .map(|report| {
-            let report = std::sync::Arc::clone(report);
-            std::thread::spawn(move || {
-                let rows = phases
-                    .each_ref()
-                    .map(|view| view.iter().map(|phase| phase.as_row()).collect());
-                crate::coverage_index::sections_with_phases(&report, &rows)
-            })
-        });
     checked_id(&metadata.id)?;
     let destination = root.join(".supercov/runs").join(&metadata.id);
     reject_linked_ancestors(root, &destination, false)?;
@@ -1161,30 +1115,6 @@ pub(crate) fn publish_run_with_fault(
     json.push(b'\n');
     // fault-site: lifecycle.publish-metadata
     atomic_write(root, &staging.join("run.json"), &json)?;
-    // Everything publication derives from the evidence -- the record of what
-    // each test ran and the query index -- comes from one analysis of it, made
-    // here. Each used to analyse
-    // the archive on its own: once here, twice more in the first query after
-    // the run, and on a 3,900-test Python suite each analysis took 5 to 8
-    // seconds. Evidence that will not analyse is published as before; the
-    // first query then reports why.
-    let staged = crate::run_store::StoredRun {
-        id: metadata.id.clone(),
-        directory: staging.clone(),
-        evidence_path: staging.join("evidence.raw.gz"),
-        metadata_path: staging.join("run.json"),
-        query_index_path: staging.join(crate::run_store::RUST_QUERY_INDEX_FILE),
-        metadata: metadata.clone(),
-    };
-    let analysed = if metadata.merged == Some(true) {
-        None
-    } else if report.is_some() {
-        report
-    } else {
-        crate::run_store::analyze_stored_run(&staged)
-            .ok()
-            .map(std::sync::Arc::new)
-    };
     let statement_exclusions = archived.statement_exclusions;
     let archived_inputs = match archived
         .inputs
@@ -1205,92 +1135,13 @@ pub(crate) fn publish_run_with_fault(
             )));
         }
     };
-    let derived = if fault == Some(RunPublicationFault::DerivedWrites) {
-        let directory = staged.evidence_path.join("derived");
-        crate::run_store::StoredRun {
-            query_index_path: directory.join(crate::run_store::RUST_QUERY_INDEX_FILE),
-            directory,
-            ..staged.clone()
-        }
-    } else {
-        staged.clone()
-    };
-    // The execution record, the query index, the statement spans and the
-    // assessment input each read the analysis and write their own file, so
-    // they are written side by side: one after another, the spans and the
-    // assessment input waited on the index, the last step of a large run.
-    let prepared = std::thread::scope(|scope| {
-        let index = analysed.as_deref().map(|report| {
-            let derived = &derived;
-            // Disposable, like every query index: one that failed to write is
-            // rebuilt by the first query. The others are disposable too: the
-            // report analyses the evidence when a file is missing.
-            [
-                scope.spawn(move || {
-                    let sections = early_sections.map_or_else(
-                        || crate::coverage_index::coverage_index_sections(report),
-                        |early| early.join().unwrap_or_else(crate::threads::rethrow),
-                    );
-                    if crate::run_store::write_query_index_with(
-                        derived,
-                        sections,
-                        (evidence_sha256, copied),
-                    )
-                    .is_err()
-                    {
-                        let _ = fs::remove_file(&derived.query_index_path);
-                    }
-                }),
-                scope.spawn(move || {
-                    if crate::run_store::write_statement_spans(derived, report).is_err() {
-                        let _ = fs::remove_file(
-                            derived
-                                .directory
-                                .join(crate::run_store::STATEMENT_SPANS_FILE),
-                        );
-                    }
-                }),
-                scope.spawn(move || {
-                    if crate::run_store::write_assessment_input(derived, report).is_err() {
-                        let _ = fs::remove_file(
-                            derived
-                                .directory
-                                .join(crate::run_store::ASSESSMENT_INPUT_FILE),
-                        );
-                    }
-                }),
-                // The view every report and gate reads: without it, each
-                // analysed the evidence again.
-                scope.spawn(move || {
-                    let view = crate::run_store::run_view_from_report(derived, report);
-                    if crate::run_store::write_run_view(derived, view, (evidence_sha256, copied))
-                        .is_err()
-                    {
-                        let _ = fs::remove_file(
-                            derived.directory.join(crate::run_store::RUN_VIEW_FILE),
-                        );
-                    }
-                }),
-            ]
-        });
-        let prepared = crate::source_manifest::prepare_publication_with(
-            root,
-            &staging,
-            metadata,
-            analysed.as_deref(),
-            archived_inputs,
-        );
-        for written in index.into_iter().flatten() {
-            written.join().unwrap_or_else(crate::threads::rethrow);
-        }
-        prepared
-    });
-    // Everything publication derives from the analysis is written. It is
-    // gigabytes of small allocations on a large run, and freeing them is
-    // nobody's wait.
-    if let Some(report) = analysed {
-        std::thread::spawn(move || drop(report));
-    }
+    // Publication keeps the evidence and what the run was measured on, and
+    // works nothing out from them: the first query that needs the query
+    // index, the run's view or what each test ran analyses the evidence and
+    // keeps what it built, as it does for a merge. Analysing every run here
+    // was most of the time a measured command spent after its tests.
+    let prepared =
+        crate::source_manifest::prepare_publication_with(root, &staging, metadata, archived_inputs);
     if let Err(reason) = prepared {
         let _ = remove_stored_tree_deferred(root, &staging);
         return Err(LifecycleError::InvalidState(format!(

@@ -237,13 +237,7 @@ fn javascript_archive_entries(
     manifest: &crate::javascript_frontend::JavascriptManifest,
     run_id: &str,
     exit_code: i32,
-) -> Result<
-    (
-        Vec<EvidenceArchiveEntry>,
-        crate::coverage_report::ParsedResults,
-    ),
-    String,
-> {
+) -> Result<Vec<EvidenceArchiveEntry>, String> {
     // Every record in archive order, then parsed on every core: one after
     // another on the run's own thread, a large Vitest run's records were
     // most of its evidence step. The first record in order that fails is
@@ -269,11 +263,6 @@ fn javascript_archive_entries(
             }
         }
     }
-    // Kept, by entry, for the analysis, which would parse them again.
-    let mut paths = records
-        .iter()
-        .map(|(_, path, _)| (*path).to_owned())
-        .collect::<Vec<_>>();
     let mut results = parse_records_in_order(&records, |(bytes, path, line)| {
         crate::coverage_report::javascript_view_result(bytes).map_err(|error| match line {
             None => format!("invalid {path}: {error}"),
@@ -316,7 +305,6 @@ fn javascript_archive_entries(
             path: "results/command/mcdc.json".into(),
             contents: serde_json::to_vec(&command_result).expect("plain data serializes"),
         });
-        paths.push("results/command/mcdc.json".into());
         results.push(command_result);
     }
     let mut by_runner = BTreeMap::<String, Vec<&RawTestResult>>::new();
@@ -360,13 +348,7 @@ fn javascript_archive_entries(
         path: "frontend.json".into(),
         contents: serde_json::to_vec(&declaration).expect("plain data serializes"),
     });
-    let mut parsed = crate::coverage_report::ParsedResults::default();
-    // A result at least: the command's, where no test wrote one.
-    paths
-        .into_iter()
-        .zip(results)
-        .for_each(|(path, result)| parsed.entry(path).or_default().push(result));
-    Ok((entries, parsed))
+    Ok(entries)
 }
 
 struct RunCleanup {
@@ -1806,7 +1788,7 @@ fn run_javascript(
         },
     ])
     .map_err(|error| error.to_string())?;
-    let (mut entries, parsed) =
+    let mut entries =
         javascript_archive_entries(entries, &frontend.manifest, &run_id, execution.exit_code)?;
     // The relay, and so what it gave settings to, is Unix's alone.
     #[cfg(unix)]
@@ -1851,21 +1833,7 @@ fn run_javascript(
     // exclusions beside it: publication decompressed the archive it had just
     // been given to find the two.
     let manifest = recorded_inputs.manifest();
-    let analysis_request = crate::coverage_report::ArchiveReportRequest {
-        archive_path: archive_path.clone(),
-        run_id: run_id.clone(),
-        generated_at: started_at.clone(),
-        integrity: Some(serde_json::to_value(&integrity).expect("plain data serializes")),
-        test_exit_code: crate::coverage_report::ExitCodeInput::Present(Some(execution.exit_code)),
-        test_filter: None,
-    };
-    let (raw, archived) = crate::lifecycle::archive_and_analyze(
-        entries,
-        manifest,
-        parsed,
-        Default::default(),
-        &analysis_request,
-    )?;
+    let (raw, archived) = crate::lifecycle::archive_entries(entries, manifest, &archive_path)?;
     // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-3
     remove_stored_tree_deferred(&root, &workspace.join(".supercov/evidence"))
         .map_err(|error| error.to_string())?;

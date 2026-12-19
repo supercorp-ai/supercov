@@ -1871,13 +1871,16 @@ fn keep_part(
         directory.join("run.json"),
         serde_json::to_vec_pretty(&metadata).expect("plain data serializes"),
     )?;
-    let executions = run.directory.join(crate::source_manifest::EXECUTIONS_FILE);
-    if let Ok(record) = crate::fault_fs::read(&executions) {
-        // fault-site: run-merge.keep-part.write-executions
-        crate::fault_fs::write(
-            directory.join(crate::source_manifest::EXECUTIONS_FILE),
-            record,
-        )?;
+    // What each test ran, or, where no query has asked yet, the sources it
+    // is placed in: the part's record is made from them when first asked.
+    for kept in [
+        crate::source_manifest::EXECUTIONS_FILE,
+        crate::source_manifest::RUN_SOURCES_FILE,
+    ] {
+        if let Ok(record) = crate::fault_fs::read(run.directory.join(kept)) {
+            // fault-site: run-merge.keep-part.write-executions
+            crate::fault_fs::write(directory.join(kept), record)?;
+        }
     }
     // A merge's own runs, where they are held; a run's have none.
     let parts = directory.join(crate::run_store::PARTS_DIRECTORY);
