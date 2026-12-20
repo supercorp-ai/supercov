@@ -586,6 +586,8 @@ codes are as before. In GitHub Actions, after the tests are measured:
 npx supercov runs latest mutants test                       # every mutant the run's tests infected
 npx supercov runs latest mutants test --diff origin/main    # only the change's mutants
 npx supercov runs latest mutants test --file src/billing.ts
+npx supercov runs latest mutants test --mutant "src/billing.ts:12:21-12:26:EqualityOperator:>="
+npx supercov runs latest mutants test --from survivors.jsonl  # mutants a CI run exported
 npx supercov runs latest mutants test --plan --json         # what would run, nothing run
 npx supercov runs latest mutants test --critical "src/auth/**" --fail-on survived
 ```
@@ -671,6 +673,13 @@ phpunit`). See `docs/design/strong-mutation.md`,
   shows the acceptance too, merged runs included: `--json` gives an accepted
   verdict its reason (`strong.accepted`), and `--format markdown` folds the
   accepted survivors apart from those the tests leave alive.
+- `--mutant <id>` (repeatable) runs only the mutants named, by id or anchor.
+  `--from <file>` runs those a `mutants --format jsonl` export names, such
+  as a CI run's survivors (`jq -c 'select(.strong.status == "survived")'`):
+  each is found by its id, or by the anchor its verdict saved once lines
+  added above it moved its id, so a fix made since the export is checked
+  against the measured checkout. A name that finds no mutant is said; where
+  none does, the command exits 2.
 - A second `mutants test` over the same run runs only what has no verdict yet.
   The pass saves each verdict as it comes: one that stops early (a test worker
   that never ended, Ctrl-C, a killed job) keeps what it decided, and the next
@@ -1741,7 +1750,7 @@ terminal or offline environment after the package has been downloaded.
 | `SUPERCOV_TEST_TIMEOUT_MS` | Positive milliseconds per Rust libtest case under `cargo test`. On expiry Supercov names the case, stops its process tree, records a failure and continues. Unset by default. Rustdoc and nextest manage their own tests |
 | `SUPERCOV_DIAGNOSTIC_INTERVAL_MS` | Positive milliseconds between progress reports on stderr, default `60000`. During Rust libtest execution each report shows completed and total cases, active names and elapsed times |
 | `SUPERCOV_DURABLE_EVIDENCE_EACH_TEST=1` | Flush the JavaScript evidence journal to disk after each test. This can add a disk sync per test. Rust records evidence in per-process files independently of this setting |
-| `SUPERCOV_MUTANT_TIMEOUT_MS` | Positive milliseconds of Rust execution per mutant per pass, default `600000`. See [Rust mutation testing](mutation.md) |
+| `SUPERCOV_MUTANT_TIMEOUT_MS` | Positive milliseconds of Rust execution per mutant per pass, default `600000`, to which each candidate adds twice its baseline. See [Rust mutation testing](mutation.md) |
 | `SUPERCOV_COMMAND_TIMEOUT_MS` | Stop the test command after this many milliseconds: what is still running is asked to stop, then made to five seconds later, what ran is recorded, and Supercov exits `124`. No deadline by default |
 
 On macOS and Linux, cancelling a Rust libtest run with Ctrl-C, SIGHUP or

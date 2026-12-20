@@ -281,7 +281,7 @@ mutants the tests let survive.
 - **Exit codes.** `0` with an answer; `1` when `--fail-on` or `--critical`
   finds a mutant; `2`, after the answer, when the measured command failed (a
   failing test kills nothing, so the verdicts cannot gate) or no mutant could
-  be run. A run that recorded no test is refused with exit `2`.
+  be run (each is an `error`, and no test passed with any of them). A run that recorded no test is refused with exit `2`.
 
 The steps can also be taken one at a time:
 
@@ -426,7 +426,19 @@ lines added above its function change it. Give an entry the mutant's
 ]
 ```
 
-A failing mutant's anchor is in the gate of `--json` (`gate.failing[].anchor`).
+A failing mutant's anchor is in the gate of `--json` (`gate.failing[].anchor`),
+and each verdict's in `mutants --json` and `--format jsonl` (`strong.anchor`).
+`mutants accept` writes the entry, anchor included:
+
+```sh supercov-example
+npx supercov runs latest mutants accept "src/quota.ts:12:21-12:26:EqualityOperator:>=" --reason "n is never 0 here: the caller returns early"
+npx supercov runs latest mutants accept --anchors
+```
+
+A mutant may be named by its id or its anchor, and an entry already there
+for it takes the new reason. `--anchors` gives each entry that names a
+mutant of the run by its id the anchor it lacks, and changes nothing else;
+the gate lists the entries still without one in `gate.unanchoredAccepted`.
 The anchor is the mutant's place in the text of the function or declaration
 it sits in: an edit inside that function gives it a new one, and the entry
 is then listed as stale, to judge again. An entry found by its anchor whose
@@ -784,6 +796,16 @@ for mutants, are not read.
   baseline (its run without a mutant, in the switched build) runs the first
   time a mutant gets to it, and serves the rest of the pass: most mutants
   end at their first test, so most of the tests they reach never need one.
+  A baseline that fails or runs past its limit runs once more, and the
+  second run is kept. A test that does not pass either time is set aside;
+  a mutant none of whose tests pass is an `error` that names the first,
+  how it ended and the last lines it printed.
+- **Kills are confirmed**: a test that fails with the mutant runs again
+  without it, in the switched build, and kills the mutant only where it
+  passes. A test that fails either way tells nothing: the mutant goes on
+  through its other candidates, and where none kills it, it is an `error`
+  the next pass retries. A killed mutant names its test in `killedBy`
+  (`mutants --json` and `--format jsonl`, under `strong`).
 - **Time limits** are cargo-mutants': a test's baseline × 5, at least 20 s.
   A test past its limit beside other tests runs again, after a run of it
   without the mutant beside the same work sets its limit, so a busier
@@ -799,13 +821,15 @@ for mutants, are not read.
   run, the current first test can start in isolation. It still gets a
   baseline, a fresh run without the mutant and the full time limit. A
   later test that times out gets its own fresh control.
-- Each mutant also gets ten minutes of test execution per pass across
-  all candidates and retries. This bounds the search for constants that
-  can reach many tests. Builds, shared baselines and unmutated controls
-  run separately. Set `SUPERCOV_MUTANT_TIMEOUT_MS` to a positive number
-  of milliseconds to change the allowance. Exhausting it records a
-  retryable `error`. The next pass keeps the tests already passed.
-  Use `--budget` to bound the entire pass.
+- Each mutant also gets an allowance of test execution per pass, across
+  all candidates and retries: ten minutes, plus twice each candidate's
+  baseline as the mutant reaches it. A constant that hundreds of slow tests
+  read is judged however long they take together, and only a mutant that
+  slows its tests runs the allowance out. Builds, shared baselines and
+  unmutated controls run separately. Set `SUPERCOV_MUTANT_TIMEOUT_MS` to a
+  positive number of milliseconds to change the ten minutes. Exhausting the
+  allowance records a retryable `error`. The next pass keeps the tests
+  already passed. Use `--budget` to bound the entire pass.
 - **Stopping**: `--budget` and a signal stop the pass at once, its test
   processes with it; nothing a stop cut short is judged, and each candidate a
   mutant already passed is kept for the next pass.

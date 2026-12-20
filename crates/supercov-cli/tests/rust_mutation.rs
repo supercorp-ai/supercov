@@ -1146,6 +1146,9 @@ pub fn double(n: u32) -> u32 {
     );
 }
 
+/// A mutant that slows its tests runs out of its allowance: an error, which
+/// the next pass retries. Where a candidate passed first, the pass ran its
+/// tests, so a pass of that mutant alone still exits 0.
 #[test]
 fn rust_constant_mutants_stop_with_an_error_and_can_be_retried() {
     let project = Project::empty("rust-constant-limit");
@@ -1157,7 +1160,9 @@ fn rust_constant_mutants_stop_with_an_error_and_can_be_retried() {
         "src/lib.rs",
         r#"pub const PERIOD: u64 = 6 * 3_600_000;
 pub fn period() -> u64 { PERIOD }
+#[test] fn a_quick_check() { assert!(period() < u64::MAX); }
 #[test] fn checks_period() {
+    std::thread::sleep(std::time::Duration::from_millis(50));
     if PERIOD == 0 { std::thread::sleep(std::time::Duration::from_secs(2)); }
     assert_eq!(period(), 21_600_000);
 }
@@ -1179,13 +1184,21 @@ pub fn period() -> u64 { PERIOD }
         said.contains("SUPERCOV_MUTANT_TIMEOUT_MS must be a positive integer"),
         "{said}"
     );
-    let result = project.supercov_with(&command, &[("SUPERCOV_MUTANT_TIMEOUT_MS", "250")]);
+    let id = "src/lib.rs:1:27-1:28:BinaryOperator:/";
+    let alone = [&command[..], &["--mutant", id]].concat();
+    let result = project.supercov_with(&alone, &[("SUPERCOV_MUTANT_TIMEOUT_MS", "250")]);
+    assert_eq!(
+        result.json()["summary"]["mutants"],
+        1,
+        "{}",
+        result.stdout()
+    );
+    result.succeeds();
     let list = || {
         project
             .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
             .json()
     };
-    let id = "src/lib.rs:1:27-1:28:BinaryOperator:/";
     let failed = strong_of(&list(), id);
     assert_eq!(
         failed["status"],
@@ -1205,4 +1218,308 @@ pub fn period() -> u64 { PERIOD }
     project.supercov(&command).succeeds();
     let retried = strong_of(&list(), id);
     assert_eq!(retried["status"], "killed", "{retried}");
+}
+
+/// The id of the one mutant of `listed` with this mutator and replacement.
+fn mutant_id(listed: &Value, mutator: &str, replacement: &str) -> String {
+    let found = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|mutant| mutant["mutator"] == mutator && mutant["replacement"] == replacement)
+        .collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{mutator} {replacement} in {listed}");
+    found[0]["id"].as_str().unwrap().to_owned()
+}
+
+/// Each candidate adds twice its time without the mutant to the mutant's
+/// allowance: a constant every slow test reads is judged however many tests
+/// read it, where the allowance alone would have run out. Its verdict keeps
+/// its anchor, which finds it again after a line added above moves its id,
+/// for `--from` and for an accepted entry `mutants accept` writes.
+#[test]
+fn a_constant_read_by_slow_tests_is_judged_and_found_again_after_an_edit() {
+    let project = Project::empty("rust-allowance");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"allowance\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let source = r#"pub const LIMIT: u64 = 2 * 1024;
+pub fn limit() -> u64 { LIMIT }
+#[test] fn first() { std::thread::sleep(std::time::Duration::from_millis(400)); assert!(limit() > 1); }
+#[test] fn second() { std::thread::sleep(std::time::Duration::from_millis(400)); assert!(limit() > 1); }
+"#;
+    project.write("src/lib.rs", source);
+    project.write(".gitignore", "target/\n.supercov/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let measure = || {
+        project
+            .supercov_with(&["--", "cargo", "test"], &[("SUPERCOV_MUTANTS", "1")])
+            .succeeds()
+    };
+    measure();
+    let list = || {
+        project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+            .json()
+    };
+    let accept = ["runs", "latest", "mutants", "accept"];
+    let test = ["runs", "latest", "mutants", "test"];
+    let plus = mutant_id(&list(), "BinaryOperator", "+");
+    let constant = project.supercov_with(
+        &[&test[..], &["--json", "--mutant", &plus]].concat(),
+        &[("SUPERCOV_MUTANT_TIMEOUT_MS", "250")],
+    );
+    let survived = strong_of(&list(), &plus);
+    assert_eq!(
+        survived["status"],
+        "survived",
+        "{survived} {}",
+        constant.stderr()
+    );
+    constant.succeeds();
+    let anchor = survived["anchor"].as_str().expect("its anchor").to_owned();
+
+    // The export names it with its anchor; accepting it writes both.
+    project
+        .supercov(&[
+            "runs", "latest", "mutants", "--format", "jsonl", "--output", "r.jsonl",
+        ])
+        .succeeds();
+    let accepted = project
+        .supercov(&[&accept[..], &[&plus, "--reason", "first said", "--json"]].concat())
+        .json();
+    assert_eq!(
+        accepted["accepted"][0]["anchor"],
+        anchor.as_str(),
+        "{accepted}"
+    );
+    // Named again, by its anchor: the same entry takes the new reason.
+    let said = project
+        .supercov(&[&accept[..], &[&anchor, "--reason", "only its sign is read"]].concat())
+        .succeeds();
+    assert!(
+        said.contains("accepted 1 mutant(s) in supercov.accepted.json"),
+        "{said}"
+    );
+    let file: Value = serde_json::from_str(&project.read("supercov.accepted.json")).unwrap();
+    assert_eq!(
+        file,
+        serde_json::json!([{"id": plus, "anchor": anchor, "reason": "only its sign is read"}])
+    );
+
+    // A line above moves every id; the anchor finds it.
+    project.write("src/lib.rs", &format!("// limits\n{source}"));
+    measure();
+    let unanchored = mutant_id(&list(), "FnValue", "1");
+    let gone = "src/lib.rs:99:1-99:2:BinaryOperator:+";
+    let mut entries = file.as_array().unwrap().clone();
+    entries.push(serde_json::json!({"id": unanchored, "reason": "any positive limit holds"}));
+    entries.push(serde_json::json!({"id": gone, "reason": "written against other source"}));
+    project.write(
+        "supercov.accepted.json",
+        &serde_json::to_string(&entries).unwrap(),
+    );
+    let again = project.supercov(&[&test[..], &["--json", "--from", "r.jsonl"]].concat());
+    let reply = again.json();
+    assert_eq!(reply["summary"]["mutants"], 1, "{reply}");
+    assert!(
+        again.stderr().contains("are not mutants of run"),
+        "{}",
+        again.stderr()
+    );
+    let moved = &reply["gate"]["movedAccepted"][0];
+    assert_eq!(moved["id"], plus.as_str(), "{reply}");
+    assert_ne!(moved["now"], plus.as_str(), "{reply}");
+    assert_eq!(
+        reply["gate"]["unanchoredAccepted"],
+        serde_json::json!([unanchored]),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["gate"]["goneAccepted"],
+        serde_json::json!([gone]),
+        "{reply}"
+    );
+    let text = project
+        .supercov(&[&test[..], &["--mutant", &unanchored]].concat())
+        .stdout();
+    assert!(text.contains("have no anchor"), "{text}");
+    let anchored = project
+        .supercov(&[&accept[..], &["--anchors"]].concat())
+        .succeeds();
+    assert!(
+        anchored.contains("gave 1 entry(ies) of supercov.accepted.json their anchor")
+            && anchored.contains("1 entry(ies) still have no anchor"),
+        "{anchored}"
+    );
+    let file: Value = serde_json::from_str(&project.read("supercov.accepted.json")).unwrap();
+    assert!(file[1]["anchor"].is_string(), "{file}");
+
+    // What each command refuses, and why.
+    let refusal = |args: &[&str]| project.supercov(args).exits(2);
+    for (args, said) in [
+        (
+            accept.to_vec(),
+            "name a mutant to accept, or give --anchors",
+        ),
+        ([&accept[..], &[&plus]].concat(), "--reason is needed"),
+        (
+            [&accept[..], &[&plus, "--anchors"]].concat(),
+            "give it alone",
+        ),
+        (
+            [&accept[..], &["--reason", " "]].concat(),
+            "--reason needs why",
+        ),
+        (
+            [&accept[..], &["--everything"]].concat(),
+            "Unknown option: --everything",
+        ),
+        (
+            [&accept[..], &[gone, "--reason", "r"]].concat(),
+            "not a mutant of run",
+        ),
+        (
+            [&test[..], &["--mutant", gone]].concat(),
+            "none of the 1 mutant(s) asked for",
+        ),
+        (
+            [&test[..], &["--mutant"]].concat(),
+            "--mutant needs a mutant's id or anchor",
+        ),
+        ([&test[..], &["--from"]].concat(), "--from needs a file"),
+        (
+            [&test[..], &["--from", "absent.jsonl"]].concat(),
+            "absent.jsonl",
+        ),
+    ] {
+        let said_now = refusal(&args);
+        assert!(said_now.contains(said), "{args:?}: {said_now}");
+    }
+    let from = [&test[..], &["--from", "lines.jsonl"]].concat();
+    project.write("lines.jsonl", "{\"id\": 1}\n");
+    assert!(refusal(&from).contains("names no mutant id"));
+    project.write("lines.jsonl", "not json\n");
+    assert!(refusal(&from).contains("not a JSON list or JSON lines"));
+    // A JSON list of ids.
+    project.write("ids.json", &serde_json::to_string(&[&unanchored]).unwrap());
+    let listed = project
+        .supercov(&[&test[..], &["--from", "ids.json", "--plan", "--json"]].concat())
+        .succeeds();
+    assert!(listed.contains(&unanchored), "{listed}");
+    project.write("supercov.accepted.json", "{");
+    assert!(refusal(&[&accept[..], &["--anchors"]].concat()).contains("supercov.accepted.json"));
+    let help = project
+        .supercov(&[&accept[..], &["--help"]].concat())
+        .succeeds();
+    assert!(
+        help.contains("Usage: supercov runs <run-id> mutants accept"),
+        "{help}"
+    );
+}
+
+/// A test that fails without any mutant runs once more before it is set
+/// aside; one that fails with a mutant kills it only where it passes again
+/// without it; and one that cannot run is named, with what it printed.
+#[test]
+fn rust_kills_are_confirmed_and_tests_that_fail_without_a_mutant_are_named() {
+    let project = Project::empty("rust-flaky");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"flaky\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub fn answer() -> u32 { 42 }
+/// How many times this test ran before, where COUNT_FILE counts them.
+fn runs() -> usize {
+    match std::env::var("COUNT_FILE") {
+        Ok(path) => {
+            let before = std::fs::read_to_string(&path).map_or(0, |seen| seen.len());
+            std::fs::write(&path, "x".repeat(before + 1)).unwrap();
+            before
+        }
+        Err(_) => usize::MAX,
+    }
+}
+#[test] fn counted() {
+    let before = runs();
+    match std::env::var("MODE").as_deref() {
+        Ok("always") => panic!("this test fails in this mode"),
+        Ok("first") => assert_eq!(before, 0, "passes only its first run"),
+        Ok("later") => assert_ne!(before, 0, "fails only its first run"),
+        _ => {}
+    }
+    assert!(answer() > 0);
+}
+"#,
+    );
+    project.write(".gitignore", "target/\n.supercov/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+        .supercov_with(&["--", "cargo", "test"], &[("SUPERCOV_MUTANTS", "1")])
+        .succeeds();
+    let list = || {
+        project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+            .json()
+    };
+    let zero = mutant_id(&list(), "FnValue", "0");
+    let one = mutant_id(&list(), "FnValue", "1");
+    // Under the ignored target directory: not source the run measured.
+    let counts = project.root.join("target/counts");
+    std::fs::create_dir_all(&counts).unwrap();
+    let pass = |mutant: &str, mode: &str| {
+        let count = counts.join(format!("{mode}-{}", mutant.len()));
+        project.supercov_with(
+            &[
+                "runs", "latest", "mutants", "test", "--json", "--mutant", mutant,
+            ],
+            &[("MODE", mode), ("COUNT_FILE", count.to_str().unwrap())],
+        )
+    };
+
+    // Failing twice without a mutant: named, with its output.
+    let always = pass(&one, "always");
+    let named = strong_of(&list(), &one);
+    assert_eq!(named["status"], "error", "{named} {}", always.stderr());
+    let reason = named["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("counted failed twice without a mutant; it printed:")
+            && reason.contains("this test fails in this mode"),
+        "{reason}"
+    );
+
+    // Passing its first run only: the mutant's failure is not confirmed.
+    pass(&zero, "first");
+    let unconfirmed = strong_of(&list(), &zero);
+    assert_eq!(unconfirmed["status"], "error", "{unconfirmed}");
+    assert!(
+        unconfirmed["reason"]
+            .as_str()
+            .unwrap()
+            .contains("counted failed with the mutant, then failed without it too"),
+        "{unconfirmed}"
+    );
+
+    // Failing its first run only: run again, it judges the mutant.
+    pass(&one, "later").succeeds();
+    let judged = strong_of(&list(), &one);
+    assert_eq!(judged["status"], "survived", "{judged}");
+
+    // A real kill is confirmed and names its test.
+    project
+        .supercov(&[
+            "runs", "latest", "mutants", "test", "--json", "--mutant", &zero,
+        ])
+        .succeeds();
+    let killed = strong_of(&list(), &zero);
+    assert_eq!(killed["status"], "killed", "{killed}");
+    assert!(
+        killed["killedBy"].as_str().unwrap().ends_with("counted"),
+        "{killed}"
+    );
 }

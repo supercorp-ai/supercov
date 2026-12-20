@@ -3797,6 +3797,12 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
     }
     if command == "runs"
         && arguments.get(1).is_some_and(|a| a == "mutants")
+        && arguments.get(2).is_some_and(|a| a == "accept")
+    {
+        return mutants_accept_command::command(&arguments);
+    }
+    if command == "runs"
+        && arguments.get(1).is_some_and(|a| a == "mutants")
         && arguments.get(2).is_some_and(|a| a == "pit")
     {
         return mutants_pit_command::command(&arguments);
@@ -4473,6 +4479,7 @@ fn instrument_js() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+mod mutants_accept_command;
 mod mutants_export;
 mod mutants_pit_command;
 mod mutants_test_command;
