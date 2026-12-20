@@ -1252,8 +1252,8 @@ fn a_constant_read_by_slow_tests_is_judged_and_found_again_after_an_edit() {
     );
     let source = r#"pub const LIMIT: u64 = 2 * 1024;
 pub fn limit() -> u64 { LIMIT }
-#[test] fn first() { std::thread::sleep(std::time::Duration::from_millis(400)); assert!(limit() > 1); }
-#[test] fn second() { std::thread::sleep(std::time::Duration::from_millis(400)); assert!(limit() > 1); }
+#[test] fn first() { std::thread::sleep(std::time::Duration::from_millis(400)); assert!(limit() > 0); }
+#[test] fn second() { std::thread::sleep(std::time::Duration::from_millis(400)); assert!(limit() > 0); }
 "#;
     project.write("src/lib.rs", source);
     project.write(".gitignore", "target/\n.supercov/\n");
