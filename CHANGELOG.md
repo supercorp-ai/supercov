@@ -1,5 +1,45 @@
 # Changelog
 
+## 5.2.7
+
+**Changed**
+
+- Rust mutation: a mutant that runs past its time limit stops at a hit limit
+  its own test sets. The test's run without the mutant counts how often it
+  reaches the mutated place, and the mutant stops at 200 times that (at least
+  100,000). A loop the mutant made endless ends in milliseconds instead of at
+  the 20 s limit. On eight public crates the pass went from 1,213 s to 830 s,
+  with no mutant judged differently from cargo-mutants.
+- A Rust strong pass judges the mutants whose tests ran past their limit again
+  on its workers, side by side, as cargo-mutants does, rather than one after
+  another. Each first runs its test again without the mutant, and only past 5x
+  the slower of that run and its baseline (at least 20 s) is it a `timeout`.
+- A measured command no longer analyses its run before it returns. The first
+  query that needs the query index, the run's view or what each test ran works
+  them out and keeps them. On ripgrep that was about a third of Supercov's
+  time after the tests. A JavaScript run keeps the sources it measured, so
+  `tests affected` stays exact after an edit made before the first query.
+- Each test and its duration are written as the run ends to `test-times.json`,
+  for a splitter to balance parts by. `test-executions.json` is now written by
+  the first query that needs it. A merge links each run's evidence instead of
+  rewriting it.
+- Under Jest, Supercov's code is part of Jest's cache key, so after an upgrade
+  Jest no longer reuses a file an older Supercov transformed. A test file's
+  declarations are read once rather than before every test.
+- Under Vitest in GitHub Actions, a config that names no reporter keeps
+  Vitest's `github-actions` reporter, so annotations and the job summary
+  appear as in a plain run.
+
+**Fixed**
+
+- `tests affected` no longer marks every test in a Go test file affected when
+  a test or function is only added to it. A file that only gained plain
+  package-level functions counts as unchanged.
+- A Ruby program that starts `Coverage` itself, such as a tool recording
+  methods in processes it spawns, or SimpleCov stopping it at exit, gets a
+  view of its own. It used to find Supercov's Coverage already running, or
+  stop it and lose later lines.
+
 ## 5.2.6
 
 **Changed**
