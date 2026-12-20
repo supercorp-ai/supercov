@@ -9,7 +9,7 @@ mod __SUPERCOV_MODULE__ {
     use std::string::String;
     use std::borrow::ToOwned;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     /// The active mutant's index in its file's list; `UNREAD` before the
     /// environment is read, `NONE` where it names none.
@@ -17,6 +17,13 @@ mod __SUPERCOV_MODULE__ {
     /// The active mutant's file, as `mutants.json` keys it. A wasm host
     /// may switch another file's mutant on in the same instance.
     static FILE: Mutex<String> = Mutex::new(String::new());
+    /// The active file's length, so a switch of another file with the
+    /// active mutant's index, which every file numbering its own mutants
+    /// has, is told apart without taking the lock on every evaluation.
+    static FILE_LENGTH: AtomicUsize = AtomicUsize::new(usize::MAX);
+    /// The address of a `file` literal already found equal to the active
+    /// file, so the active switch takes no lock either; `0` for none.
+    static FILE_SEEN: AtomicUsize = AtomicUsize::new(0);
     static HITS: AtomicU64 = AtomicU64::new(0);
     static LIMIT: AtomicU64 = AtomicU64::new(0);
     /// Set where `SUPERCOV_MUTANT_COUNT_FILE` names a file: the process is a
@@ -169,13 +176,33 @@ mod __SUPERCOV_MODULE__ {
         };
         held.clear();
         held.push_str(file);
+        FILE_SEEN.store(0, Ordering::Relaxed);
+        FILE_LENGTH.store(file.len(), Ordering::Relaxed);
     }
 
-    fn is_file(file: &str) -> bool {
-        match FILE.lock() {
-            Ok(held) => held.as_str() == file,
-            Err(poisoned) => poisoned.into_inner().as_str() == file,
+    #[inline]
+    fn is_file(file: &'static str) -> bool {
+        if file.len() != FILE_LENGTH.load(Ordering::Relaxed) {
+            return false;
         }
+        if file.as_ptr() as usize == FILE_SEEN.load(Ordering::Relaxed) {
+            return true;
+        }
+        file_matches(file)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn file_matches(file: &'static str) -> bool {
+        let held = match FILE.lock() {
+            Ok(held) => held,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let same = held.as_str() == file;
+        if same {
+            FILE_SEEN.store(file.as_ptr() as usize, Ordering::Relaxed);
+        }
+        same
     }
 
     /// Whether mutant `index` of `file` is the process's active one. Counts
