@@ -397,8 +397,14 @@ fn check() {{
         after["summary"]["killed"].as_u64().unwrap() >= timeouts,
         "{after}"
     );
-    // One measurement, one shared baseline and a new control per timeout.
-    assert_eq!(log.read("controls").len() as u64, 2 + timeouts, "{after}");
+    // One measurement, one shared baseline, a new control per timeout and
+    // a run without the mutant confirming each kill.
+    let killed = after["summary"]["killed"].as_u64().unwrap();
+    assert_eq!(
+        log.read("controls").len() as u64,
+        2 + timeouts + killed,
+        "{after}"
+    );
 }
 
 /// Under `cargo nextest run` each test runs through nextest with the
@@ -1287,6 +1293,8 @@ pub fn limit() -> u64 { LIMIT }
             "runs", "latest", "mutants", "--format", "jsonl", "--output", "r.jsonl",
         ])
         .succeeds();
+    let exported = project.read("r.jsonl");
+    assert!(exported.contains(&anchor), "{exported}");
     let accepted = project
         .supercov(&[&accept[..], &[&plus, "--reason", "first said", "--json"]].concat())
         .json();
@@ -1310,7 +1318,8 @@ pub fn limit() -> u64 { LIMIT }
     );
 
     // A line above moves every id; the anchor finds it.
-    project.write("src/lib.rs", &format!("// limits\n{source}"));
+    // (A comment would join the constant's own text, which its anchor holds.)
+    project.write("src/lib.rs", &format!("pub const OTHER: u8 = 7;\n{source}"));
     measure();
     let unanchored = mutant_id(&list(), "FnValue", "1");
     let gone = "src/lib.rs:99:1-99:2:BinaryOperator:+";
@@ -1434,6 +1443,7 @@ fn rust_kills_are_confirmed_and_tests_that_fail_without_a_mutant_are_named() {
         "src/lib.rs",
         r#"pub fn answer() -> u32 { 42 }
 /// How many times this test ran before, where COUNT_FILE counts them.
+#[cfg(test)]
 fn runs() -> usize {
     match std::env::var("COUNT_FILE") {
         Ok(path) => {

@@ -4993,7 +4993,8 @@ exec cargo "$@"
         assert_eq!(later["tests"], 2, "{found:?}");
         assert_eq!(
             std::fs::read_to_string(root.join("bin/later/cargo.attempts")).unwrap(),
-            "plain k\nplain k\nmutant k\nplain one\nmutant one\nplain one\nmutant one\n"
+            // The last plain run confirms the kill.
+            "plain k\nplain k\nmutant k\nplain one\nmutant one\nplain one\nmutant one\nplain one\n"
         );
         request.command[0] = plain;
         std::fs::write(&request.plan, serde_json::to_vec(&plan).unwrap()).unwrap();
