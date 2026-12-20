@@ -1,1 +1,0 @@
-- Under Jest, Supercov's transformer adds a digest of its own code to Jest's cache key, so after a Supercov upgrade Jest no longer reuses a file that an older Supercov handed over differently. The adapter also reads a test file's declaration tree once, at its first test, rather than walking the whole tree again before every test.
