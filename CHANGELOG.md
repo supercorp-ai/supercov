@@ -1,5 +1,39 @@
 # Changelog
 
+## 5.2.8
+
+**Added**
+
+- `runs <run-id> mutants accept <mutant> --reason <why>` writes a
+  `supercov.accepted.json` entry with the mutant's anchor, so lines added
+  above its function no longer lose it; `--anchors` gives the entries already
+  there theirs, and the gate lists those still without one
+  (`gate.unanchoredAccepted`).
+- `mutants test --mutant <id>` and `--from <export.jsonl>` run only the
+  mutants named, each found by its id or by the anchor its verdict now keeps
+  in `mutants --json` and `--format jsonl` (`strong.anchor`): a CI run's
+  survivors can be checked again locally after a fix.
+
+**Changed**
+
+- Rust: each candidate adds twice its baseline to its mutant's allowance, so
+  a constant that many slow tests read is judged instead of ending as an
+  `error` on every pass (one read by 1,696 tests, whose baselines took 618 s,
+  ran out of the 600 s allowance). Verdicts that hung on how busy the machine
+  was no longer change between runs of the same code.
+- Rust: a test that fails with a mutant kills it only where it passes again
+  without it; a test that fails either way no longer counts as a kill.
+- Rust: a test that fails or runs past its limit without any mutant runs
+  once more before it is set aside.
+
+**Fixed**
+
+- A strong pass whose only mutants ran out of their allowance after tests
+  passed with them no longer exits 2 as though no mutant could be run.
+- A Rust mutant whose tests do not pass without it names the first, how it
+  ended and the last lines it printed, in place of "its tests did not pass
+  without a mutant in the pass's build" alone.
+
 ## 5.2.7
 
 **Changed**
