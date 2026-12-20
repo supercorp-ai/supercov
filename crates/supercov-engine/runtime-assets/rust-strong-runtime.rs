@@ -19,8 +19,10 @@ mod __SUPERCOV_MODULE__ {
     static FILE: Mutex<String> = Mutex::new(String::new());
     static HITS: AtomicU64 = AtomicU64::new(0);
     static LIMIT: AtomicU64 = AtomicU64::new(0);
-    /// DIAGNOSTIC: a control run counts its site's evaluations with the
-    /// original code in place, into `SUPERCOV_MUTANT_COUNT_FILE`.
+    /// Set where `SUPERCOV_MUTANT_COUNT_FILE` names a file: the process is a
+    /// control run, which keeps the original code in place and counts the
+    /// named mutant's evaluations, writing each power of two it reaches to
+    /// that file. The pass sets the mutant's hit limit from it.
     static COUNT_ONLY: AtomicU64 = AtomicU64::new(0);
     const UNREAD: u64 = u64::MAX;
     const NONE: u64 = u64::MAX - 1;
@@ -37,14 +39,20 @@ mod __SUPERCOV_MODULE__ {
             _ => DEFAULT_LIMIT,
         };
         LIMIT.store(limit, Ordering::Relaxed);
-        if std::env::var_os("SUPERCOV_MUTANT_COUNT_FILE").is_some() {
-            COUNT_ONLY.store(1, Ordering::Relaxed);
-            LIMIT.store(0, Ordering::Relaxed);
-        }
-        let named = match std::env::var("SUPERCOV_ACTIVE_MUTANT") {
+        let mut named = match std::env::var("SUPERCOV_ACTIVE_MUTANT") {
             Ok(value) => value,
             _ => String::new(),
         };
+        // A control run: no mutant is active, and the counted one is named
+        // apart, so nothing reading `SUPERCOV_ACTIVE_MUTANT` takes the run
+        // for a mutated one.
+        if named.is_empty() && std::env::var_os("SUPERCOV_MUTANT_COUNT_FILE").is_some() {
+            if let Ok(counted) = std::env::var("SUPERCOV_COUNTED_MUTANT") {
+                COUNT_ONLY.store(1, Ordering::Relaxed);
+                LIMIT.store(0, Ordering::Relaxed);
+                named = counted;
+            }
+        }
         let active = match named.rsplit_once('#') {
             Some((file, index)) => match index.parse::<u64>() {
                 Ok(index) if index < NONE => {
