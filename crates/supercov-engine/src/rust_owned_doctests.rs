@@ -664,11 +664,16 @@ fn batches_allowed(passthrough: &[String]) -> bool {
 /// The selected doctests grouped by the file that holds them, `(file,
 /// names)`, for each file whose name is a filter that selects exactly
 /// them and that holds more than one; and every other selected doctest,
-/// alone.
+/// alone. A batch runs its doctests one at a time, so while fewer passes
+/// than `workers` would run, the largest batch is run as single doctests
+/// instead: reading the crate again costs far less than compiling and
+/// running a doctest, and a package with few doctests is otherwise left on
+/// one worker.
 fn file_batches(
     selected: &[String],
     all: &[String],
     allowed: bool,
+    workers: usize,
 ) -> (Vec<(String, Vec<String>)>, Vec<String>) {
     let mut by_file = BTreeMap::<&str, Vec<String>>::new();
     for name in selected {
@@ -687,6 +692,16 @@ fn file_batches(
         } else {
             singles.extend(names);
         }
+    }
+    batches.sort_by_key(|(_, names)| names.len());
+    while batches.len() + singles.len() < workers
+        && let Some((_, names)) = batches.last()
+        && names
+            .iter()
+            .all(|name| isolate(name, all, &[name]).is_some())
+    {
+        let (_, names) = batches.pop().expect("a batch was just read");
+        singles.extend(names);
     }
     (batches, singles)
 }
@@ -1223,7 +1238,8 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
     let (mut plans, singles) = if let Some(plans) = shared {
         (plans, Vec::new())
     } else {
-        let (batches, singles) = file_batches(&selected_standalone, &all_names, batching);
+        let (batches, singles) =
+            file_batches(&selected_standalone, &all_names, batching, parallelism);
         let plans = batches
             .into_iter()
             .map(|(file, names)| {
@@ -1867,7 +1883,7 @@ mod tests {
             "my file.rs - g (line 1)",
             "my file.rs - h (line 4)",
         ]);
-        let (batches, singles) = file_batches(&all, &all, true);
+        let (batches, singles) = file_batches(&all, &all, true, 1);
         assert_eq!(
             batches,
             [(
@@ -1877,11 +1893,27 @@ mod tests {
         );
         // One doctest; a file name another holds; a file name with a space.
         assert_eq!(singles.len(), 6);
-        let (batches, singles) = file_batches(&all, &all, false);
+        let (batches, singles) = file_batches(&all, &all, false, 1);
         assert!(batches.is_empty());
         assert_eq!(singles.len(), all.len());
         // A name with no file is its own group.
-        assert_eq!(file_batches(&names(&["x"]), &names(&["x"]), true).1, ["x"]);
+        assert_eq!(
+            file_batches(&names(&["x"]), &names(&["x"]), true, 1).1,
+            ["x"]
+        );
+        // With idle workers, the largest batch runs as single doctests.
+        let (batches, singles) = file_batches(&all, &all, true, 8);
+        assert!(batches.is_empty());
+        assert_eq!(singles.len(), all.len());
+        let (batches, singles) = file_batches(&all, &all, true, 7);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(singles.len(), 6);
+        // A batch stays whole when a doctest of it cannot be run alone.
+        let tangled = names(&["f.rs - a (line 1) b", "f.rs - b (line 1) a"]);
+        assert!(isolate(&tangled[0], &tangled, &[&tangled[0]]).is_none());
+        let (batches, singles) = file_batches(&tangled, &tangled, true, 8);
+        assert_eq!(batches, [("f.rs".to_owned(), tangled.clone())]);
+        assert!(singles.is_empty());
     }
 
     #[test]
