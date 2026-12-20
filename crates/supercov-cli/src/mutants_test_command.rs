@@ -33,6 +33,10 @@ running anything.
 Options:
   --plan            print what would run, and run nothing
   --file <path>     only this source file's mutants (repeatable)
+  --mutant <id>     only this mutant, by its id or its anchor (repeatable)
+  --from <file>     only the mutants a `mutants --format jsonl` export (or
+                    a JSON list of ids) names, each found by its id or, once
+                    lines moved it, by its anchor
   --diff <base>     only the mutants on lines the change since <base> touched
   --shard <k>/<n>   run shard k of n (by mutant id unless given --shard-plan)
   --plan-shards <n> include ownership for n balanced shards in --plan --json
@@ -87,6 +91,8 @@ struct Options {
     all: bool,
     output: Option<PathBuf>,
     files: Vec<String>,
+    /// `--mutant` and `--from`: the mutants asked for by name.
+    mutants: Vec<Wanted>,
     diff: Option<String>,
     fail_on: Vec<String>,
     critical: Vec<String>,
@@ -195,6 +201,25 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     .filter(|file| !file.is_empty())
                     .ok_or("--file needs a path")?;
                 options.files.push(file.clone());
+            }
+            "--mutant" => {
+                index += 1;
+                let key = args
+                    .get(index)
+                    .filter(|key| !key.is_empty())
+                    .ok_or("--mutant needs a mutant's id or anchor")?;
+                options.mutants.push(Wanted {
+                    key: key.clone(),
+                    anchor: None,
+                });
+            }
+            "--from" => {
+                index += 1;
+                let path = args
+                    .get(index)
+                    .filter(|path| !path.is_empty())
+                    .ok_or("--from needs a file")?;
+                options.mutants.extend(wanted_from(Path::new(path))?);
             }
             "--diff" => {
                 index += 1;
@@ -1586,11 +1611,18 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
         }
     }
     // A pass that had mutants to run and ran none of them (where it had the
-    // time to: a budget spent first leaves them for the next pass).
+    // time to: a budget spent first leaves them for the next pass). A
+    // mutant some candidate passed with ran, though its verdict is an error
+    // (its allowance ran out): its tests run, and nothing is wrong with how
+    // the pass runs them.
+    let passed_some = saved_document(run)
+        .map(|document| document.progress)
+        .unwrap_or_default();
     let ran_any = running.iter().any(|id| {
         verdicts
             .get(id)
             .is_some_and(|verdict| verdict.status != "error")
+            || passed_some.get(id).is_some_and(|tests| !tests.is_empty())
     });
     if to_run > 0 && !ran_any && executed.budget_left.is_none() {
         let detail = running
@@ -1818,7 +1850,7 @@ fn same_code_text(same: &Value) -> String {
         .collect()
 }
 
-fn run_plan(
+pub(crate) fn run_plan(
     root: &Path,
     run: &StoredRun,
 ) -> Result<(StrongPlan, std::collections::BTreeMap<String, u64>), String> {
@@ -1842,16 +1874,108 @@ fn run_plan(
         })
 }
 
-/// Keeps the mutants `--file` and `--diff` ask about.
+/// A mutant asked for by name: `key` is its id or its anchor, and `anchor`
+/// the anchor an export gave beside its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Wanted {
+    key: String,
+    anchor: Option<String>,
+}
+
+/// The mutants a file names: each line of a `mutants --format jsonl`
+/// export (its `id`, and the anchor its verdict saved), or a JSON list of
+/// ids or of such objects.
+fn wanted_from(path: &Path) -> Result<Vec<Wanted>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let values = match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Array(values)) => values,
+        _ => text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("{}: not a JSON list or JSON lines: {e}", path.display()))?,
+    };
+    values
+        .iter()
+        .map(|value| {
+            let key = value.as_str().or(value["id"].as_str()).ok_or_else(|| {
+                format!("{}: an entry names no mutant id: {value}", path.display())
+            })?;
+            let anchor = value["anchor"]
+                .as_str()
+                .or(value["strong"]["anchor"].as_str())
+                .map(str::to_owned);
+            Ok(Wanted {
+                key: key.to_owned(),
+                anchor,
+            })
+        })
+        .collect()
+}
+
+/// Keeps the mutants `--file`, `--mutant`, `--from` and `--diff` ask about.
 fn narrow(
     plan: &mut StrongPlan,
     root: &Path,
     run: &StoredRun,
     options: &Options,
-) -> Result<(), String> {
+) -> Result<(), Stop> {
     if !options.files.is_empty() {
         let files = options.files.iter().collect::<BTreeSet<_>>();
         plan.mutants.retain(|mutant| files.contains(&mutant.file));
+    }
+    if !options.mutants.is_empty() {
+        // An id written against other source names no mutant here; its
+        // anchor still finds the mutant where only lines above it moved.
+        let anchors = anchors_of(root, run, plan);
+        let found = |wanted: &Wanted| {
+            plan.mutants.iter().find(|mutant| {
+                let anchor = anchors.get(&mutant.id);
+                wanted.key == mutant.id
+                    || anchor == Some(&wanted.key)
+                    || wanted.anchor.is_some() && anchor == wanted.anchor.as_ref()
+            })
+        };
+        let mut kept = BTreeSet::new();
+        let mut missing = Vec::new();
+        for wanted in &options.mutants {
+            match found(wanted) {
+                Some(mutant) => {
+                    kept.insert(mutant.id.clone());
+                }
+                None => missing.push(wanted.key.as_str()),
+            }
+        }
+        // Naming no mutant of the run is a request it cannot answer, as
+        // a run with no test is.
+        if kept.is_empty() {
+            return Err(Stop::Refused(format!(
+                "none of the {} mutant(s) asked for is a mutant of run {}, by its id or its anchor: {}",
+                options.mutants.len(),
+                run.id,
+                missing
+                    .iter()
+                    .take(5)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        if !missing.is_empty() {
+            eprintln!(
+                "[supercov] {} of the mutants asked for are not mutants of run {} (their code changed, or they are gone): {}",
+                missing.len(),
+                run.id,
+                missing
+                    .iter()
+                    .take(5)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        plan.mutants.retain(|mutant| kept.contains(&mutant.id));
     }
     if let Some(base) = &options.diff {
         let diff = crate::change_diff(root, base, run)?;
@@ -2277,6 +2401,7 @@ fn gate(
     let mut stale = Vec::new();
     // Of those, the ones naming no mutant of the run at all.
     let mut gone = Vec::new();
+    let mut unanchored = Vec::new();
     for entry in &entries {
         let now = match &entry.anchor {
             Some(anchor) => by_anchor.get(anchor).cloned(),
@@ -2298,6 +2423,11 @@ fn gate(
         };
         if now != entry.id {
             moved.push(json!({"id": entry.id, "now": now}));
+        }
+        // Found by its id alone: lines added above its function would
+        // lose it.
+        if entry.anchor.is_none() {
+            unanchored.push(entry.id.clone());
         }
         accepted.insert(now, entry.reason.as_str());
     }
@@ -2332,6 +2462,7 @@ fn gate(
         "staleAccepted": stale,
         "goneAccepted": gone,
         "movedAccepted": moved,
+        "unanchoredAccepted": unanchored,
     }))
 }
 
@@ -2366,6 +2497,12 @@ fn gate_text(gate: &Value) -> String {
     if moved > 0 {
         text.push_str(&format!(
             "  {moved} accepted mutant(s) in supercov.accepted.json were found by their anchor: their ids moved\n"
+        ));
+    }
+    let unanchored = gate["unanchoredAccepted"].as_array().map_or(0, Vec::len);
+    if unanchored > 0 {
+        text.push_str(&format!(
+            "  {unanchored} accepted mutant(s) in supercov.accepted.json have no anchor, so lines added above them lose them: `supercov runs latest mutants accept --anchors` adds them\n"
         ));
     }
     text
@@ -2439,8 +2576,14 @@ pub(crate) fn read_shown(run: &StoredRun) -> std::collections::BTreeMap<String, 
         &document.lived,
     );
     let carried = document.carried;
+    let anchors = document.anchors;
     shown.extend(document.mutants.into_iter().map(|(id, verdict)| {
         let mut shown = serde_json::to_value(verdict).expect("plain data");
+        // What finds it again after an edit moves its lines
+        // (`mutants test --from`, `supercov.accepted.json`).
+        if let Some(anchor) = anchors.get(&id) {
+            shown["anchor"] = json!(anchor);
+        }
         // Kept from an earlier run: where it was reached.
         if let Some(from) = carried.get(&id) {
             shown["carriedFrom"] = serde_json::to_value(from).expect("plain data");
@@ -3274,7 +3417,7 @@ static KEPT: std::sync::Mutex<(
 
 /// The anchor of each of the plan's mutants whose file is as the run
 /// measured it (`strong_anchors`), by id.
-fn anchors_of(
+pub(crate) fn anchors_of(
     root: &Path,
     run: &StoredRun,
     plan: &StrongPlan,

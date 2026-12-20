@@ -200,6 +200,21 @@ enum Outcome {
 struct Ran {
     outcome: Outcome,
     duration: Duration,
+    /// The end of what the process printed, to say why a test that should
+    /// pass did not.
+    said: String,
+}
+
+/// The last lines of a test process's output, at most [`SAID_LINES`].
+const SAID_LINES: usize = 20;
+
+fn last_lines(stdout: &str, stderr: &str) -> String {
+    let lines = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>();
+    lines[lines.len().saturating_sub(SAID_LINES)..].join("\n")
 }
 
 /// Where everything the pass builds lives, under the project.
@@ -690,6 +705,7 @@ fn pass(
                     &tests,
                     &runner,
                     &usable,
+                    &baselines,
                     &|test, remaining| {
                         parallel_limit(baseline(test), &tests[test].runner, remaining)
                     },
@@ -822,6 +838,7 @@ fn pass(
                     &tests,
                     &alone_runner,
                     &usable,
+                    &baselines,
                     &|test, _| limit(baseline(test)),
                     None,
                     &results,
@@ -2460,6 +2477,7 @@ impl TestRunner<'_> {
                 Ran {
                     outcome: Outcome::Unstarted,
                     duration: start.elapsed(),
+                    said: String::new(),
                 },
                 None,
             );
@@ -2726,6 +2744,7 @@ fn timed(command: &mut Command, limit: Duration, stop: &Stop) -> (Ran, String, S
             Ran {
                 outcome: Outcome::Unstarted,
                 duration: Duration::ZERO,
+                said: String::new(),
             },
             String::new(),
             String::new(),
@@ -2746,6 +2765,7 @@ fn timed(command: &mut Command, limit: Duration, stop: &Stop) -> (Ran, String, S
         Ran {
             outcome,
             duration: ended.duration,
+            said: last_lines(&stdout, &stderr),
         },
         stdout,
         stderr,
@@ -2780,19 +2800,48 @@ impl<'r> Baselines<'r> {
         }
     }
 
-    /// `test`'s run without a mutant; none where it could not run.
+    /// `test`'s run without a mutant; none where it could not run. A run
+    /// that failed or ran out of time runs once more, and the second is
+    /// kept: a test that failed once without any mutant, then passed (one
+    /// racing a port or a clock), still tells its mutants apart.
     fn of(&self, test: usize) -> Option<&Ran> {
         self.ran[test]
             .get_or_init(|| {
                 let started = Instant::now();
-                let ran = self
-                    .runner
-                    .attempt(self.tests, &[test], None, 0, Duration::from_secs(600))
-                    .map(|(ran, _)| ran);
+                let run = || {
+                    self.runner
+                        .attempt(self.tests, &[test], None, 0, Duration::from_secs(600))
+                        .map(|(ran, _)| ran)
+                };
+                let ran = run().and_then(|first| match first.outcome {
+                    Outcome::Failed | Outcome::TimedOut => run(),
+                    _ => Some(first),
+                });
                 *self.took.lock().expect("baselines") += started.elapsed();
                 ran
             })
             .as_ref()
+    }
+
+    /// Why `test` cannot judge a mutant: how its runs without one ended,
+    /// and the end of what it printed.
+    fn failure(&self, test: usize) -> String {
+        let id = &self.tests[test].id;
+        match self.ran[test].get().and_then(Option::as_ref) {
+            None => format!("{id} is not in the pass's build"),
+            Some(ran) => {
+                let how = match ran.outcome {
+                    Outcome::Failed => "failed twice",
+                    Outcome::TimedOut => "ran past 600 s twice",
+                    _ => "could not start",
+                };
+                if ran.said.is_empty() {
+                    format!("{id} {how} without a mutant")
+                } else {
+                    format!("{id} {how} without a mutant; it printed:\n{}", ran.said)
+                }
+            }
+        }
     }
 
     /// The time the baselines took, summed, and those that ran.
@@ -2886,6 +2935,7 @@ fn judge_alone(
         tests,
         mutated,
         usable,
+        baselines,
         &limit_of,
         ordinal,
         results,
@@ -2905,6 +2955,7 @@ fn run_job(
     tests: &[PlannedTest],
     runner: &TestRunner<'_>,
     usable: &dyn Fn(usize) -> bool,
+    baselines: &Baselines<'_>,
     limit_of: &dyn Fn(usize, Duration) -> Duration,
     ordinal: Option<&str>,
     results: &Results,
@@ -2928,6 +2979,15 @@ fn run_job(
     let mut ran = passed_before.len();
     let mut passed = passed_before.to_vec();
     let mut any_usable = false;
+    // The first candidate the measured run saw pass, to say why it cannot
+    // run here where none can.
+    let first_runnable = candidates
+        .iter()
+        .copied()
+        .find(|test| tests[*test].runnable);
+    // A test that failed with the mutant and then failed without it too:
+    // it tells nothing of the mutant, which a later candidate may still kill.
+    let mut unconfirmed: Option<String> = None;
     // A group that ran past its limit beside other work, to be judged alone.
     // Its mutant first goes on through its other candidates: one that fails
     // kills it, detected either way, without the wait alone at the full
@@ -2948,6 +3008,22 @@ fn run_job(
             return None;
         }
         any_usable = true;
+        let baseline = |test: &usize| {
+            baselines
+                .of(*test)
+                .expect("a usable test passed its baseline")
+                .duration
+        };
+        // Each candidate adds twice its time without the mutant to the
+        // allowance, once (a group judged again alone was counted when it
+        // first ran): candidates the mutant leaves as fast as they were
+        // never spend it, however many there are, so only a slowdown runs
+        // it out, wherever the pass runs.
+        remaining += members
+            .iter()
+            .filter(|test| again.is_none_or(|slow| !slow.tests.contains(test)))
+            .map(|test| baseline(test) * 2)
+            .sum::<Duration>();
         let limit = members
             .iter()
             .map(|test| limit_of(*test, remaining))
@@ -3002,7 +3078,24 @@ fn run_job(
                 return None;
             }
             Outcome::Unstarted => ("error", Some(format!("could not start {culprit}"))),
-            Outcome::Failed => ("killed", None),
+            // A failure kills the mutant only where the test passes again
+            // without it: a test that fails either way (one racing a port or
+            // a clock) tells nothing, and the next candidate goes on.
+            Outcome::Failed => {
+                let control = members.iter().map(|test| self::limit(baseline(test))).sum();
+                match baselines
+                    .runner
+                    .attempt(tests, &members, None, 0, control)
+                    .map_or(Outcome::Unstarted, |(ran, _)| ran.outcome)
+                {
+                    Outcome::Passed => ("killed", None),
+                    Outcome::Stopped => return Some(Ended::Stopped),
+                    _ => {
+                        unconfirmed.get_or_insert(culprit);
+                        return None;
+                    }
+                }
+            }
             Outcome::TimedOut | Outcome::HitLimit => {
                 ("timeout", Some(timeout_reason(limit, outcome.outcome)))
             }
@@ -3024,15 +3117,18 @@ fn run_job(
     if decided.is_none() && !any_usable {
         // Tests the measured run saw fail cannot tell a mutant apart: it
         // lives, as StrykerJS's rule has it. Tests that passed there and
-        // cannot run here say nothing of it: an error.
-        if job.candidates.iter().any(|test| tests[*test].runnable) {
+        // cannot run here say nothing of it: an error, naming the first.
+        if let Some(test) = first_runnable {
             results.verdict(
                 &job.id,
                 "error",
                 None,
                 0,
                 started,
-                Some("its tests did not pass without a mutant in the pass's build".into()),
+                Some(format!(
+                    "its tests did not pass without a mutant in the pass's build: {}",
+                    baselines.failure(test)
+                )),
             );
             return Ended::Decided("error");
         }
@@ -3043,6 +3139,24 @@ fn run_job(
         };
         results.verdict(&job.id, "survived", None, 0, started, Some(reason.into()));
         return Ended::Decided("survived");
+    }
+    // Every other candidate passed, and the one that failed with it fails
+    // without it too: whether it kills the mutant is not known. An error,
+    // which the next pass retries.
+    if decided.is_none()
+        && let Some(culprit) = unconfirmed
+    {
+        results.verdict(
+            &job.id,
+            "error",
+            None,
+            ran,
+            started,
+            Some(format!(
+                "{culprit} failed with the mutant, then failed without it too: it cannot tell"
+            )),
+        );
+        return Ended::Decided("error");
     }
     decided.unwrap_or_else(|| {
         // Every candidate passed. Where no process ever ran the mutated
@@ -4879,7 +4993,8 @@ exec cargo "$@"
         assert_eq!(later["tests"], 2, "{found:?}");
         assert_eq!(
             std::fs::read_to_string(root.join("bin/later/cargo.attempts")).unwrap(),
-            "plain k\nplain k\nmutant k\nplain one\nmutant one\nplain one\nmutant one\n"
+            // The last plain run confirms the kill.
+            "plain k\nplain k\nmutant k\nplain one\nmutant one\nplain one\nmutant one\nplain one\n"
         );
         request.command[0] = plain;
         std::fs::write(&request.plan, serde_json::to_vec(&plan).unwrap()).unwrap();
