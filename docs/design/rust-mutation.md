@@ -210,12 +210,22 @@ to standard error and aborts the process, which no `catch_unwind` in the
 code under test can carry on from. The module brings in `std` itself, so a
 `#![no_std]` crate or one without the prelude builds.
 
-The driver sets the limit to 0 unless the user set one. Each test runs in a
-process of its own and is stopped at its time limit, so the limit could
-only stop a loop sooner, and could not tell a loop the mutant made endless
-from code that evaluates the mutant many times and ends: such a test would
-read as a timeout where cargo-mutants, which has no limit of the kind, runs
-it to its end.
+The driver sets the limit to 0 unless the user set one: a fixed limit could
+not tell a loop the mutant made endless from code that evaluates the mutant
+many times and ends. A mutant judged alone (it ran past its time limit
+beside other work) sets one from its own test instead. Its control run, the
+test again with no mutant, names the mutant with `SUPERCOV_MUTANT_COUNT_FILE`
+set: the original code stays in place, and the runtime counts the
+mutant's evaluations, writing each power of two it reaches to that file.
+The mutant then runs with a hit limit of 200 times that count (at least
+100,000): a loop it made endless ends in milliseconds rather than at the
+20 s time limit, while code evaluating the place up to 200 times as often
+as the original did runs to its end. A package's doctests count together (the
+most any of them reached). A control that never reached the place keeps
+the time limit alone, and a hit limit the user set caps the counted one.
+On eight crates (fastrand, smallvec, strsim, semver, bitflags,
+unicode-width, hex, anyhow) this took the pass from 1,213 s to 807 s, with
+no mutant detected by one of Supercov and cargo-mutants and not the other.
 
 ## What the plan decides, and what still compiles
 
