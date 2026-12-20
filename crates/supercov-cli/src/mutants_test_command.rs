@@ -1920,7 +1920,7 @@ fn narrow(
     root: &Path,
     run: &StoredRun,
     options: &Options,
-) -> Result<(), String> {
+) -> Result<(), Stop> {
     if !options.files.is_empty() {
         let files = options.files.iter().collect::<BTreeSet<_>>();
         plan.mutants.retain(|mutant| files.contains(&mutant.file));
@@ -1947,8 +1947,10 @@ fn narrow(
                 None => missing.push(wanted.key.as_str()),
             }
         }
+        // Naming no mutant of the run is a request it cannot answer, as
+        // a run with no test is.
         if kept.is_empty() {
-            return Err(format!(
+            return Err(Stop::Refused(format!(
                 "none of the {} mutant(s) asked for is a mutant of run {}, by its id or its anchor: {}",
                 options.mutants.len(),
                 run.id,
@@ -1958,7 +1960,7 @@ fn narrow(
                     .copied()
                     .collect::<Vec<_>>()
                     .join(", ")
-            ));
+            )));
         }
         if !missing.is_empty() {
             eprintln!(
