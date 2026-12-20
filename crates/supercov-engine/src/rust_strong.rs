@@ -696,6 +696,7 @@ fn pass(
                     Some(&named),
                     &results,
                     None,
+                    hit_limit(),
                 );
                 if let Some(again) = count(ended) {
                     slow.lock().expect("slow").push((*at, again));
@@ -825,6 +826,7 @@ fn pass(
                     None,
                     &results,
                     None,
+                    hit_limit(),
                 );
                 // Its build holds it with no switch: its tests run again
                 // without it in the switched build.
@@ -2310,7 +2312,20 @@ impl DoctestCommand {
     }
 }
 
+/// DIAGNOSTIC: a hit limit that asks the test to count its mutant's site
+/// with the original code in place.
+const COUNT_HITS: u64 = u64::MAX;
+
 impl TestRunner<'_> {
+    /// DIAGNOSTIC: where a control run counts `mutant`'s evaluations.
+    fn count_file(&self, mutant: &str) -> PathBuf {
+        let name = mutant
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>();
+        PathBuf::from(format!("{}.count.{name}", self.results.display()))
+    }
+
     /// Runs one libtest case, with `mutant` active where it is given.
     fn run(
         &self,
@@ -2324,6 +2339,13 @@ impl TestRunner<'_> {
         if let Some(nextest) = &self.nextest {
             let mut command = nextest.command(&artifact.executable, name)?;
             command.env(HIT_LIMIT_ENV, hit_limit.to_string());
+            if hit_limit == COUNT_HITS
+                && let Some(named) = mutant
+            {
+                command
+                    .env(HIT_LIMIT_ENV, "0")
+                    .env("SUPERCOV_MUTANT_COUNT_FILE", self.count_file(named));
+            }
             match mutant {
                 Some(named) => command.env(ACTIVE_MUTANT_ENV, named),
                 None => command.env_remove(ACTIVE_MUTANT_ENV),
@@ -2358,6 +2380,13 @@ impl TestRunner<'_> {
                 self.target_libdir,
                 &artifact.executable,
             ));
+        if hit_limit == COUNT_HITS
+            && let Some(named) = mutant
+        {
+            command
+                .env(HIT_LIMIT_ENV, "0")
+                .env("SUPERCOV_MUTANT_COUNT_FILE", self.count_file(named));
+        }
         command.env(crate::strong_driver::STRONG_RESULTS, &self.results);
         Some(timed(&mut command, limit, &self.stop).0)
     }
@@ -2772,9 +2801,44 @@ fn judge_alone(
     results: &Results,
 ) -> Ended {
     let started = Instant::now();
+    // DIAGNOSTIC: a libtest control counts the mutant's site with the
+    // original code; the mutant then stops at 100 times that.
+    let counting = ordinal.filter(|_| {
+        std::env::var_os("SUPERCOV_DIAG_NO_RELATIVE_HITS").is_none()
+            && again
+                .tests
+                .iter()
+                .all(|test| tests[*test].runner != "rustdoc")
+    });
+    if let Some(named) = counting {
+        let _ = std::fs::remove_file(plain.count_file(named));
+    }
     let now = plain
-        .attempt(tests, &again.tests, None, 0, Duration::from_secs(600))
+        .attempt(
+            tests,
+            &again.tests,
+            counting,
+            if counting.is_some() { COUNT_HITS } else { 0 },
+            Duration::from_secs(600),
+        )
         .map_or(Outcome::Unstarted, |(ran, _)| ran.outcome);
+    let hits = counting
+        .and_then(|named| std::fs::read_to_string(plain.count_file(named)).ok())
+        .and_then(|text| {
+            text.lines()
+                .filter_map(|line| line.trim().parse::<u64>().ok())
+                .max()
+        })
+        .map_or(hit_limit(), |counted| {
+            counted.saturating_mul(200).max(100_000)
+        });
+    if counting.is_some() {
+        eprintln!(
+            "[supercov] diag relative hit limit {} for {}",
+            hits,
+            ordinal.unwrap_or_default()
+        );
+    }
     let duration = started.elapsed();
     match now {
         // Stopped: the mutant's run ends at once too, with no verdict.
@@ -2816,6 +2880,7 @@ fn judge_alone(
         ordinal,
         results,
         Some(again),
+        hits,
     )
 }
 
@@ -2834,6 +2899,7 @@ fn run_job(
     ordinal: Option<&str>,
     results: &Results,
     again: Option<&Slow>,
+    hits: u64,
 ) -> Ended {
     let started = Instant::now();
     let passed_before = again.map(|slow| slow.passed.as_slice()).unwrap_or_default();
@@ -2877,7 +2943,7 @@ fn run_job(
             .map(|test| limit_of(*test, remaining))
             .sum::<Duration>();
         let (outcome, failed) =
-            runner.attempt(tests, &members, ordinal, hit_limit(), limit.min(remaining))?;
+            runner.attempt(tests, &members, ordinal, hits, limit.min(remaining))?;
         remaining = remaining.saturating_sub(outcome.duration);
         ran += members.len();
         // The test that failed, where the run named it (a package's

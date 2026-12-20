@@ -19,6 +19,9 @@ mod __SUPERCOV_MODULE__ {
     static FILE: Mutex<String> = Mutex::new(String::new());
     static HITS: AtomicU64 = AtomicU64::new(0);
     static LIMIT: AtomicU64 = AtomicU64::new(0);
+    /// DIAGNOSTIC: a control run counts its site's evaluations with the
+    /// original code in place, into `SUPERCOV_MUTANT_COUNT_FILE`.
+    static COUNT_ONLY: AtomicU64 = AtomicU64::new(0);
     const UNREAD: u64 = u64::MAX;
     const NONE: u64 = u64::MAX - 1;
     /// The hit limit where `SUPERCOV_MUTANT_HIT_LIMIT` is unset; `0` there
@@ -34,6 +37,10 @@ mod __SUPERCOV_MODULE__ {
             _ => DEFAULT_LIMIT,
         };
         LIMIT.store(limit, Ordering::Relaxed);
+        if std::env::var_os("SUPERCOV_MUTANT_COUNT_FILE").is_some() {
+            COUNT_ONLY.store(1, Ordering::Relaxed);
+            LIMIT.store(0, Ordering::Relaxed);
+        }
         let named = match std::env::var("SUPERCOV_ACTIVE_MUTANT") {
             Ok(value) => value,
             _ => String::new(),
@@ -73,6 +80,16 @@ mod __SUPERCOV_MODULE__ {
         }
         let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\nSUPERCOV_MUTANT_TIMEOUT\n");
         std::process::abort()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn counted(hits: u64) {
+        if let Some(path) = std::env::var_os("SUPERCOV_MUTANT_COUNT_FILE") {
+            if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = std::io::Write::write_all(&mut out, std::format!("{hits}\n").as_bytes());
+            }
+        }
     }
 
     /// The first time a process evaluates its active mutant, it says so in
@@ -165,6 +182,12 @@ mod __SUPERCOV_MODULE__ {
             return false;
         }
         let hits = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if COUNT_ONLY.load(Ordering::Relaxed) != 0 {
+            if hits.is_power_of_two() {
+                counted(hits);
+            }
+            return false;
+        }
         if hits == 1 {
             reached(file, index);
         }
