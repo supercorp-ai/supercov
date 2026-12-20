@@ -1365,6 +1365,21 @@ pub fn limit() -> u64 { LIMIT }
     );
     let file: Value = serde_json::from_str(&project.read("supercov.accepted.json")).unwrap();
     assert!(file[1]["anchor"].is_string(), "{file}");
+    // The moved mutant, named by its new id, takes the entry its anchor
+    // holds; another is added beside the rest.
+    let now = moved["now"].as_str().unwrap().to_owned();
+    project
+        .supercov(&[&accept[..], &[&now, "--reason", "moved"]].concat())
+        .succeeds();
+    let zero = mutant_id(&list(), "FnValue", "0");
+    project
+        .supercov(&[&accept[..], &[&zero, "--reason", "added"]].concat())
+        .succeeds();
+    let file: Value = serde_json::from_str(&project.read("supercov.accepted.json")).unwrap();
+    assert_eq!(file[0]["id"], now.as_str(), "{file}");
+    assert_eq!(file[0]["reason"], "moved", "{file}");
+    assert_eq!(file[3]["id"], zero.as_str(), "{file}");
+    assert_eq!(file.as_array().unwrap().len(), 4, "{file}");
 
     // What each command refuses, and why.
     let refusal = |args: &[&str]| project.supercov(args).exits(2);
@@ -1391,6 +1406,10 @@ pub fn limit() -> u64 { LIMIT }
             "not a mutant of run",
         ),
         (
+            vec!["runs", "nope", "mutants", "accept", "--anchors"],
+            "coverage run not found: nope",
+        ),
+        (
             [&test[..], &["--mutant", gone]].concat(),
             "none of the 1 mutant(s) asked for",
         ),
@@ -1412,16 +1431,53 @@ pub fn limit() -> u64 { LIMIT }
     assert!(refusal(&from).contains("names no mutant id"));
     project.write("lines.jsonl", "not json\n");
     assert!(refusal(&from).contains("not a JSON list or JSON lines"));
-    // A JSON list of ids: the plan holds the one with no verdict yet.
+    // A JSON list of ids, an anchor and an entry whose anchor names no
+    // mutant here: the plan holds the one with no verdict yet.
     let divided = mutant_id(&list(), "BinaryOperator", "/");
-    project.write("ids.json", &serde_json::to_string(&[&divided]).unwrap());
-    let listed = project
-        .supercov(&[&test[..], &["--from", "ids.json", "--plan", "--json"]].concat())
-        .json();
+    project.write(
+        "ids.json",
+        &serde_json::to_string(&serde_json::json!([
+            divided,
+            anchor,
+            {"id": gone, "anchor": "elsewhere"}
+        ]))
+        .unwrap(),
+    );
+    let planned =
+        project.supercov(&[&test[..], &["--from", "ids.json", "--plan", "--json"]].concat());
+    assert!(
+        planned
+            .stderr()
+            .contains("1 of the mutants asked for are not mutants of run"),
+        "{}",
+        planned.stderr()
+    );
+    let listed = planned.json();
     assert_eq!(listed["summary"]["toRun"], 1, "{listed}");
     assert_eq!(listed["mutants"][0]["id"], divided.as_str(), "{listed}");
     project.write("supercov.accepted.json", "{");
-    assert!(refusal(&[&accept[..], &["--anchors"]].concat()).contains("supercov.accepted.json"));
+    let anchors = [&accept[..], &["--anchors"]].concat();
+    assert!(refusal(&anchors).contains("supercov.accepted.json"));
+    // With no file, --anchors has nothing to give an anchor to; a file that
+    // cannot be written is named.
+    std::fs::remove_file(project.root.join("supercov.accepted.json")).unwrap();
+    let none = project.supercov(&anchors).succeeds();
+    assert!(
+        none.contains("gave 0 entry(ies) of supercov.accepted.json"),
+        "{none}"
+    );
+    for (fault, said) in [
+        ("fs.write#mutants-accept.write", "supercov.accepted.json"),
+        (
+            "fs.read_dir#run-store.discover-runs",
+            "run-store.discover-runs",
+        ),
+    ] {
+        let unwritten = project
+            .supercov_with(&anchors, &[("SUPERCOV_TEST_FAULT", fault)])
+            .exits(2);
+        assert!(unwritten.contains(said), "{fault}: {unwritten}");
+    }
     let help = project
         .supercov(&[&accept[..], &["--help"]].concat())
         .succeeds();
