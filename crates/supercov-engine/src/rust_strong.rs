@@ -2327,12 +2327,15 @@ const COUNTED_FLOOR: u64 = 100_000;
 /// a loop the mutant made endless ends there, at once, rather than at the
 /// time limit, while code that evaluates the place as often as the original
 /// did, and up to `COUNTED_TIMES` times more, runs to its end.
-fn counted_limit(counted: &str) -> Option<u64> {
-    counted
+/// A hit limit the user set (`user`, 0 for none) still caps it.
+fn counted_limit(counted: &str, user: u64) -> Option<u64> {
+    let own = counted
         .lines()
         .filter_map(|line| line.trim().parse::<u64>().ok())
-        .max()
-        .map(|hits| hits.saturating_mul(COUNTED_TIMES).max(COUNTED_FLOOR))
+        .max()?
+        .saturating_mul(COUNTED_TIMES)
+        .max(COUNTED_FLOOR);
+    Some(if user == 0 { own } else { own.min(user) })
 }
 
 impl TestRunner<'_> {
@@ -2346,14 +2349,27 @@ impl TestRunner<'_> {
         PathBuf::from(format!("{}.count.{name}", self.results.display()))
     }
 
-    /// Makes `command` a control run counting `mutant`'s evaluations: no
-    /// mutant active, the counted one named apart.
-    fn count(&self, command: &mut Command, mutant: &str) {
-        command
-            .env_remove(ACTIVE_MUTANT_ENV)
-            .env(HIT_LIMIT_ENV, "0")
-            .env("SUPERCOV_COUNTED_MUTANT", mutant)
-            .env("SUPERCOV_MUTANT_COUNT_FILE", self.count_file(mutant));
+    /// What a test process is told of `mutant` and `hit_limit`: the mutant
+    /// active and the limit; or, for a control run ([`COUNT_HITS`]), no
+    /// mutant active and the one to count named apart, so nothing reading
+    /// `SUPERCOV_ACTIVE_MUTANT` takes the control for a mutated run.
+    fn mutant_variables(
+        &self,
+        mutant: Option<&str>,
+        hit_limit: u64,
+    ) -> Vec<(&'static str, String)> {
+        let counted = mutant.filter(|_| hit_limit == COUNT_HITS);
+        let active = mutant.filter(|_| counted.is_none());
+        let mut variables = vec![(HIT_LIMIT_ENV, counted.map_or(hit_limit, |_| 0).to_string())];
+        variables.extend(active.map(|named| (ACTIVE_MUTANT_ENV, named.to_owned())));
+        variables.extend(counted.map(|named| ("SUPERCOV_COUNTED_MUTANT", named.to_owned())));
+        variables.extend(counted.map(|named| {
+            (
+                "SUPERCOV_MUTANT_COUNT_FILE",
+                self.count_file(named).display().to_string(),
+            )
+        }));
+        variables
     }
 
     /// Runs one libtest case, with `mutant` active where it is given.
@@ -2368,16 +2384,9 @@ impl TestRunner<'_> {
         let artifact = self.by_source.get(source)?;
         if let Some(nextest) = &self.nextest {
             let mut command = nextest.command(&artifact.executable, name)?;
-            command.env(HIT_LIMIT_ENV, hit_limit.to_string());
-            match mutant {
-                Some(named) => command.env(ACTIVE_MUTANT_ENV, named),
-                None => command.env_remove(ACTIVE_MUTANT_ENV),
-            };
-            if hit_limit == COUNT_HITS
-                && let Some(named) = mutant
-            {
-                self.count(&mut command, named);
-            }
+            command
+                .env_remove(ACTIVE_MUTANT_ENV)
+                .envs(self.mutant_variables(mutant, hit_limit));
             command.env(crate::strong_driver::STRONG_RESULTS, &self.results);
             let (mut ran, _, stderr) = timed(&mut command, limit, &self.stop);
             // nextest's own timeout ends the test as a timeout, and a filter
@@ -2392,18 +2401,11 @@ impl TestRunner<'_> {
         }
         // The mutant and the limit are the test's own: a WASI module is
         // given them by name.
-        let mut variables = vec![(HIT_LIMIT_ENV, hit_limit.to_string())];
-        variables.extend(
-            mutant
-                .filter(|_| hit_limit != COUNT_HITS)
-                .map(|named| (ACTIVE_MUTANT_ENV, named.to_owned())),
-        );
+        let variables = self.mutant_variables(mutant, hit_limit);
         let mut command = self
             .launcher
             .command_with_guest_environment(&artifact.executable, &variables);
-        if mutant.is_none() {
-            command.env_remove(ACTIVE_MUTANT_ENV);
-        }
+        command.env_remove(ACTIVE_MUTANT_ENV).envs(variables);
         command
             .args(["--exact", name])
             .current_dir(&artifact.package_directory)
@@ -2412,11 +2414,6 @@ impl TestRunner<'_> {
                 self.target_libdir,
                 &artifact.executable,
             ));
-        if hit_limit == COUNT_HITS
-            && let Some(named) = mutant
-        {
-            self.count(&mut command, named);
-        }
         command.env(crate::strong_driver::STRONG_RESULTS, &self.results);
         Some(timed(&mut command, limit, &self.stop).0)
     }
@@ -2444,7 +2441,7 @@ impl TestRunner<'_> {
             .collect::<BTreeMap<_, _>>();
         let names = examples.keys().map(String::as_str).collect::<Vec<_>>();
         let package = first.project.as_deref().unwrap_or_default();
-        let (ran, failed) = self.run_doctests(package, &names, mutant, limit);
+        let (ran, failed) = self.run_doctests(package, &names, mutant, hit_limit, limit);
         Some((ran, failed.map(|name| examples[&name].clone())))
     }
 
@@ -2454,6 +2451,7 @@ impl TestRunner<'_> {
         package: &str,
         names: &[&str],
         mutant: Option<&str>,
+        hit_limit: u64,
         limit: Duration,
     ) -> (Ran, Option<String>) {
         let start = Instant::now();
@@ -2466,11 +2464,9 @@ impl TestRunner<'_> {
                 None,
             );
         };
-        command.env(HIT_LIMIT_ENV, hit_limit().to_string());
-        match mutant {
-            Some(named) => command.env(ACTIVE_MUTANT_ENV, named),
-            None => command.env_remove(ACTIVE_MUTANT_ENV),
-        };
+        command
+            .env_remove(ACTIVE_MUTANT_ENV)
+            .envs(self.mutant_variables(mutant, hit_limit));
         command.env(crate::strong_driver::STRONG_RESULTS, &self.results);
         let (mut ran, stdout, _) = timed(
             &mut command,
@@ -2831,34 +2827,27 @@ fn judge_alone(
     results: &Results,
 ) -> Ended {
     let started = Instant::now();
-    // A switched mutant's libtest control counts the mutant's place with the
-    // original code in place; the mutant then stops at `counted_limit` of
-    // that, unless the user set a hit limit of their own. Doctests run
-    // together under rustdoc and keep the time limit alone.
-    let counting = ordinal.filter(|_| {
-        std::env::var_os(HIT_LIMIT_ENV).is_none()
-            && again
-                .tests
-                .iter()
-                .all(|test| tests[*test].runner != "rustdoc")
+    // A switched mutant's control counts the mutant's place with the
+    // original code in place (a package's doctests together, the most any
+    // of them counted); the mutant then stops at `counted_limit` of that.
+    let count_file = ordinal.map(|named| plain.count_file(named));
+    count_file.iter().for_each(|file| {
+        let _ = std::fs::remove_file(file);
     });
-    if let Some(named) = counting {
-        let _ = std::fs::remove_file(plain.count_file(named));
-    }
     let now = plain
         .attempt(
             tests,
             &again.tests,
-            counting,
-            if counting.is_some() { COUNT_HITS } else { 0 },
+            ordinal,
+            ordinal.map_or(0, |_| COUNT_HITS),
             Duration::from_secs(600),
         )
         .map_or(Outcome::Unstarted, |(ran, _)| ran.outcome);
     // A control that never reached the place counted nothing: the time
     // limit alone judges the mutant.
-    let hits = counting
-        .and_then(|named| std::fs::read_to_string(plain.count_file(named)).ok())
-        .and_then(|counted| counted_limit(&counted))
+    let hits = count_file
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .and_then(|counted| counted_limit(&counted, hit_limit()))
         .unwrap_or_else(hit_limit);
     let duration = started.elapsed();
     match now {
@@ -3973,11 +3962,14 @@ mod tests {
     /// a mutant no test reaches is never run.
     #[test]
     fn a_slow_mutant_stops_at_a_multiple_of_what_its_control_counted() {
-        assert_eq!(counted_limit(""), None);
-        assert_eq!(counted_limit("x\n"), None);
-        assert_eq!(counted_limit("1\n2\n4\n"), Some(COUNTED_FLOOR));
-        assert_eq!(counted_limit("1024\n2048\n"), Some(2048 * COUNTED_TIMES));
-        assert_eq!(counted_limit(&format!("{}\n", u64::MAX)), Some(u64::MAX));
+        assert_eq!(counted_limit("", 0), None);
+        assert_eq!(counted_limit("x\n", 0), None);
+        assert_eq!(counted_limit("1\n2\n4\n", 0), Some(COUNTED_FLOOR));
+        assert_eq!(counted_limit("1024\n2048\n", 0), Some(2048 * COUNTED_TIMES));
+        assert_eq!(counted_limit(&format!("{}\n", u64::MAX), 0), Some(u64::MAX));
+        // A limit the user set caps the counted one.
+        assert_eq!(counted_limit("4\n", 7), Some(7));
+        assert_eq!(counted_limit("4\n", u64::MAX), Some(COUNTED_FLOOR));
         // Loops the mutants make endless end at the limit their control
         // set, long before the 20 s each would wait for.
         let lib = "pub fn step(i: u32) -> u32 {\n    i + 1\n}\n";

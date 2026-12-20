@@ -220,8 +220,9 @@ mutant's evaluations, writing each power of two it reaches to that file.
 The mutant then runs with a hit limit of 200 times that count (at least
 100,000): a loop it made endless ends in milliseconds rather than at the
 20 s time limit, while code evaluating the place up to 200 times as often
-as the original did runs to its end. A control that never reached the
-place, a doctest, or a hit limit the user set keeps the time limit alone.
+as the original did runs to its end. A package's doctests count together (the
+most any of them reached). A control that never reached the place keeps
+the time limit alone, and a hit limit the user set caps the counted one.
 On eight crates (fastrand, smallvec, strsim, semver, bitflags,
 unicode-width, hex, anyhow) this took the pass from 1,213 s to 807 s, with
 no mutant detected by one of Supercov and cargo-mutants and not the other.
