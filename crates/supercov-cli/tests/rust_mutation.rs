@@ -1412,12 +1412,14 @@ pub fn limit() -> u64 { LIMIT }
     assert!(refusal(&from).contains("names no mutant id"));
     project.write("lines.jsonl", "not json\n");
     assert!(refusal(&from).contains("not a JSON list or JSON lines"));
-    // A JSON list of ids.
-    project.write("ids.json", &serde_json::to_string(&[&unanchored]).unwrap());
+    // A JSON list of ids: the plan holds the one with no verdict yet.
+    let divided = mutant_id(&list(), "BinaryOperator", "/");
+    project.write("ids.json", &serde_json::to_string(&[&divided]).unwrap());
     let listed = project
         .supercov(&[&test[..], &["--from", "ids.json", "--plan", "--json"]].concat())
-        .succeeds();
-    assert!(listed.contains(&unanchored), "{listed}");
+        .json();
+    assert_eq!(listed["summary"]["toRun"], 1, "{listed}");
+    assert_eq!(listed["mutants"][0]["id"], divided.as_str(), "{listed}");
     project.write("supercov.accepted.json", "{");
     assert!(refusal(&[&accept[..], &["--anchors"]].concat()).contains("supercov.accepted.json"));
     let help = project
