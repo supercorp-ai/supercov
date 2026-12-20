@@ -310,7 +310,10 @@ function createState() {
     probeV2FilesSweepAt: 1024,
     // `e` is the epoch: every statement probe reads it by name, and a
     // minifier keeps a property's name, so it is one letter in every bundle.
-    probeV2Clock: { e: Number.NaN, fast: false },
+    // -1, never NaN: no recorded epoch equals it, and an integer keeps the
+    // field a small integer V8 compares directly; NaN made it a boxed double
+    // every hit loaded.
+    probeV2Clock: { e: -1, fast: false },
     probeV2ContextEpochs: /* @__PURE__ */ new Map(),
     probeV2NextEpoch: 1,
     probeV2HookInstalled: false,
@@ -491,7 +494,7 @@ function resolveProbeV2Epoch() {
   return activateProbeV2Context((_b = (_a8 = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore()) != null ? _a8 : environmentRequestContext()) != null ? _b : emptyProbeV2Context);
 }
 // A statement probe trusts the clock's epoch with no check of `fast`: while
-// the clock is not fast -- no async hook keeps it -- its epoch is NaN wherever
+// the clock is not fast -- no async hook keeps it -- its epoch is -1 wherever
 // instrumented code can run, which no recorded epoch equals, so every probe
 // takes the slow path and works out its context there, as it did when probes
 // checked `fast` first. What sets the epoch while not fast restores it before
@@ -522,7 +525,7 @@ function installProbeV2AsyncHook() {
       return;
     const epochs = [];
     createHook({
-      // NaN, which no epoch equals: the callback's first probe works out
+      // -1, which no epoch equals: the callback's first probe works out
       // its context. Most callbacks a server or a test runner runs reach no
       // instrumented code, and working it out here, for every one, read the
       // environment twice and built a key each time: on a Next app's suite,
@@ -531,7 +534,7 @@ function installProbeV2AsyncHook() {
         if (serverTiming)
           serverTiming.asyncHookCallbacks += 1;
         epochs.push(state.probeV2Clock.e);
-        state.probeV2Clock.e = NaN;
+        state.probeV2Clock.e = -1;
       },
       after() {
         var _a9;
@@ -709,7 +712,7 @@ function resetCoverage(testId2) {
   state.probeV2EpochGeneration = (state.probeV2EpochGeneration || 0) + 1;
   activateProbeV2Key(`reset\0${state.probeV2NextEpoch}`, true);
   if (!state.probeV2Clock.fast)
-    state.probeV2Clock.e = NaN;
+    state.probeV2Clock.e = -1;
   if (testId2)
     runtimeGlobal.__SUPERCOV_MCDC_TEST_ID__ = testId2;
   if (isBrowser) {
@@ -2708,7 +2711,7 @@ function coverageHit(id) {
     activateProbeV2Context(currentRequestContext());
     epoch = clock.e;
     clock.e = previousEpoch;
-  } else if (epoch !== epoch) {
+  } else if (epoch < 0) {
     epoch = resolveProbeV2Epoch();
   }
   recordPoint(slot, epoch);
@@ -2820,7 +2823,7 @@ function registerProbeV2(definition) {
   };
   // What a probe calls: this file's hit, by place alone. Outside a loop the
   // probe is the call alone and this makes its check, so it stays small
-  // enough for V8 to inline where the code is hot. The epoch is NaN wherever
+  // enough for V8 to inline where the code is hot. The epoch is -1 wherever
   // the clock is not fast, which no recorded epoch equals, so the check needs
   // no `fast` of its own (coverageHitV2's).
   const hitEpochs = file.hitEpochs;
@@ -2850,10 +2853,10 @@ function registerProbeV2(definition) {
   } else {
     installProbeV2AsyncHook();
     // The hook sets the epoch when an async callback begins. Code that runs
-    // before any did -- a script's own top level -- found it NaN, which no
+    // before any did -- a script's own top level -- found it -1, which no
     // epoch equals, so every probe there took the slow path every time: a
     // million-iteration loop ran 1,700 times slower than without Supercov.
-    if (state.probeV2Clock.fast && Number.isNaN(state.probeV2Clock.e))
+    if (state.probeV2Clock.fast && state.probeV2Clock.e < 0)
       activateProbeV2Context(currentRequestContext());
   }
   return file;
@@ -2908,7 +2911,7 @@ function recordCoverageHitV2(file, index) {
   const previousEpoch = file.clock.e;
   if (fallbackEpoch)
     activateProbeV2Context(currentRequestContext());
-  else if (previousEpoch !== previousEpoch)
+  else if (previousEpoch < 0)
     resolveProbeV2Epoch();
   try {
     const epoch = file.clock.e;
@@ -2963,7 +2966,7 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
   const previousEpoch = file.clock.e;
   if (fallbackEpoch)
     activateProbeV2Context(currentRequestContext());
-  else if (previousEpoch !== previousEpoch)
+  else if (previousEpoch < 0)
     resolveProbeV2Epoch();
   try {
     const epoch = file.clock.e;
@@ -3163,7 +3166,7 @@ function noteValue(epochs, type, id, outcome) {
     activateProbeV2Context(currentRequestContext());
     epoch = clock.e;
     clock.e = previousEpoch;
-  } else if (epoch !== epoch) {
+  } else if (epoch < 0) {
     epoch = resolveProbeV2Epoch();
   }
   if (epochs.get(outcome) === epoch)
