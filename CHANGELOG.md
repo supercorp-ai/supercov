@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.2.9
+
+**Fixed**
+
+- A Rust WebAssembly browser run whose ChromeDriver stopped answering starts
+  the next one while the silent one still holds its port, so the new driver
+  never gets the same address. On the same address, a second request that
+  had seen the old driver go silent took the new one for it and started a
+  third.
+- `mutants test` under Vitest waits for the worker spawner's answer before
+  reporting how many workers it started ahead and used: a one-second wait
+  left those counts out of the pass profile on a busy machine.
+- On Linux with glibc older than 2.43 (Ubuntu 24.04 ships 2.39), a run could
+  stop with "failed to join thread: Invalid argument" or crash. Supercov let
+  short worker threads go without waiting for them, and glibc's
+  `pthread_detach` racing a thread's exit (glibc bug 19951) could mark
+  another thread as detached. Every thread Supercov starts is now waited for.
+
 ## 5.2.8
 
 **Added**
