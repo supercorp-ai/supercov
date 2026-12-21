@@ -3574,7 +3574,7 @@ unsafe impl GlobalAlloc for Allocator {
 
 fn together(one: fn() -> usize, other: fn() -> usize) -> (usize, usize) {
     STEP.store(0, Ordering::Release);
-    let first = supercov_engine::threads::spawn(move || {
+    let first = std::thread::spawn(move || {
         HOLD.with(|hold| hold.set(true));
         let answer = one();
         HOLD.with(|hold| hold.set(false));
