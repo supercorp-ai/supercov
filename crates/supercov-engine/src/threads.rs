@@ -7,8 +7,9 @@
 //! process crashes. Rust detaches every thread whose handle is dropped, so
 //! a short worker whose handle is let go is enough. Every thread here is
 //! spawned through this module (Clippy refuses `std::thread::spawn` and
-//! `Scope::spawn` elsewhere), whose handles join when dropped, and whose
-//! threads nobody waits for are joined once they have ended.
+//! `Scope::spawn` elsewhere). A scoped thread is joined when its handle is
+//! dropped. Any other thread nobody joins is kept, as before without
+//! waiting for it, and joined once it has ended.
 
 use std::sync::Mutex;
 use std::thread::{JoinHandle, Scope, ScopedJoinHandle};
@@ -19,11 +20,12 @@ pub fn rethrow<T>(panic: Box<dyn std::any::Any + Send>) -> T {
     std::panic::resume_unwind(panic)
 }
 
-/// A thread joined when its handle is dropped, never detached.
-#[must_use = "a thread dropped here is waited for at once; keep it, or use threads::background"]
-pub struct Thread<T>(Option<JoinHandle<T>>);
+/// A thread never detached: dropped unjoined, it is kept and joined once it
+/// has ended, as [`background`]'s, without waiting for it.
+#[must_use = "keep the thread to join it, or start it with threads::background"]
+pub struct Thread<T: Send + 'static>(Option<JoinHandle<T>>);
 
-impl<T> Thread<T> {
+impl<T: Send + 'static> Thread<T> {
     pub fn join(mut self) -> std::thread::Result<T> {
         self.0.take().expect("joined once").join()
     }
@@ -35,21 +37,21 @@ impl<T> Thread<T> {
 
 impl<T: Send + 'static> Thread<T> {
     /// No longer waited for: joined once it has ended, as [`background`]'s.
-    pub fn release(mut self) {
-        keep(&BACKGROUND, self.0.take().expect("not joined yet"));
+    pub fn release(self) {
+        drop(self);
     }
 }
 
-impl<T> std::fmt::Debug for Thread<T> {
+impl<T: Send + 'static> std::fmt::Debug for Thread<T> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_tuple("Thread").field(&self.0).finish()
     }
 }
 
-impl<T> Drop for Thread<T> {
+impl<T: Send + 'static> Drop for Thread<T> {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
-            raise_unless_unwinding(handle.join());
+            keep(&BACKGROUND, handle);
         }
     }
 }
@@ -236,18 +238,27 @@ mod tests {
             }));
             assert_eq!(ran.load(Ordering::SeqCst), 1, "the drop waited for it");
         });
-        let raised = std::panic::catch_unwind(|| drop(super::spawn(|| panic!("lost"))));
-        assert!(raised.is_err());
+        let raised = std::panic::catch_unwind(|| {
+            std::thread::scope(|scope| drop(super::spawn_scoped(scope, || panic!("lost"))))
+        });
+        assert_eq!(raised.unwrap_err().downcast_ref::<&str>(), Some(&"lost"));
         // Dropped while this thread unwinds: its own panic is the one raised.
         let raised = std::panic::catch_unwind(|| {
-            let failed = super::spawn(|| panic!("second"));
-            assert!(format!("{failed:?}").starts_with("Thread("));
-            while !failed.is_finished() {
-                std::thread::yield_now();
-            }
-            std::panic::panic_any("first")
+            std::thread::scope(|scope| {
+                let failed = super::spawn_scoped(scope, || panic!("second"));
+                while !failed.is_finished() {
+                    std::thread::yield_now();
+                }
+                std::panic::panic_any("first")
+            })
         });
         assert_eq!(raised.unwrap_err().downcast_ref::<&str>(), Some(&"first"));
+        // Any other thread dropped unjoined is not waited for.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let held = super::spawn(move || wait.recv().is_ok());
+        assert!(format!("{held:?}").starts_with("Thread("));
+        drop(held);
+        drop(release);
     }
 
     #[test]

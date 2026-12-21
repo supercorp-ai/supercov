@@ -614,9 +614,6 @@ impl Poller {
 impl Drop for Poller {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            thread.release();
-        }
     }
 }
 
@@ -906,9 +903,6 @@ impl OtherWorkers {
 impl Drop for OtherWorkers {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            thread.release();
-        }
     }
 }
 

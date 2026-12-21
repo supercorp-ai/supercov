@@ -327,8 +327,7 @@ impl DockerProxy {
 impl Drop for DockerProxy {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            thread.release();
+        if self.thread.is_some() {
             remove_socket(&self.socket);
         }
     }
