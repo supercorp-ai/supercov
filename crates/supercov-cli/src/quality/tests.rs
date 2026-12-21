@@ -2326,7 +2326,7 @@ fn a_rate_limit_is_waited_out_once_by_everyone() {
     let started = Instant::now();
     pause_for(Duration::from_millis(120));
     let workers: Vec<_> = (0..4)
-        .map(|_| std::thread::spawn(wait_out_any_pause))
+        .map(|_| supercov_engine::threads::spawn(wait_out_any_pause))
         .collect();
     for worker in workers {
         worker.join().unwrap();

@@ -457,7 +457,7 @@ fn relay(
     names: ConsoleNames,
 ) -> std::sync::mpsc::Receiver<()> {
     let (ended, wait) = std::sync::mpsc::channel();
-    thread::spawn(move || {
+    crate::threads::background(move || {
         let mut pass = |bytes: &[u8]| -> io::Result<()> {
             match std::str::from_utf8(bytes) {
                 Ok(text) => to.write_all(names.line(text).as_bytes())?,
@@ -518,7 +518,7 @@ const TERMINAL_SIZE_EVERY: Duration = Duration::from_millis(250);
 #[cfg(unix)]
 fn relay_terminal(mut terminal: Terminal, names: ConsoleNames) -> std::sync::mpsc::Receiver<()> {
     let (ended, wait) = std::sync::mpsc::channel();
-    thread::spawn(move || {
+    crate::threads::background(move || {
         // The terminal this process holds open duplicates.
         let mut to = terminal
             .real
@@ -3134,7 +3134,7 @@ wait"#.into(),
         // TERM. On a busy runner it might not even exist after 500 ms.
         let supervisor = ProcessSupervisor::new().unwrap();
         let result = thread::scope(|scope| {
-            scope.spawn(|| {
+            let asker = crate::threads::spawn_scoped(scope, || {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while Instant::now() < deadline {
                     if std::fs::metadata(&pid_file).is_ok_and(|file| file.len() > 0) {
@@ -3144,9 +3144,11 @@ wait"#.into(),
                     thread::sleep(Duration::from_millis(10));
                 }
             });
-            supervisor
+            let result = supervisor
                 .supervise(&spec, options, &mut Vec::new())
-                .unwrap()
+                .unwrap();
+            asker.join().unwrap_or_else(crate::threads::rethrow);
+            result
         });
         drop(supervisor);
         assert_eq!(result.interrupted_signal, Some(ForwardedSignal::Sigterm));
@@ -3569,7 +3571,7 @@ wait"#.into(),
                     .is_err(),
                 "nothing written, nothing ended"
             );
-            let writer = thread::spawn(move || {
+            let writer = crate::threads::spawn(move || {
                 let _ = theirs.write_all(&written);
                 theirs
             });
@@ -3614,7 +3616,7 @@ wait"#.into(),
         let (terminal, mut theirs) = Terminal::like(users).expect("a terminal");
         let ended = relay_terminal(terminal, ConsoleNames::default());
         let expected = RELAY_LINE_LIMIT * 2 + 2;
-        let shown = thread::spawn(move || {
+        let shown = crate::threads::spawn(move || {
             let mut shown = Vec::new();
             let mut buffer = [0_u8; 8192];
             while shown.len() < expected {

@@ -1,0 +1,9 @@
+# Rust detaches a thread whose handle is dropped, and glibc before 2.43
+# (BZ #19951) can then mark another thread detached, so joining it fails
+# with EINVAL. Threads start through supercov_engine::threads, which joins.
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "use supercov_engine::threads::spawn (joins, never detaches)" },
+    { path = "std::thread::Builder::spawn", reason = "use supercov_engine::threads::spawn_named (joins, never detaches)" },
+    { path = "std::thread::Builder::spawn_scoped", reason = "use supercov_engine::threads::spawn_scoped (joins, never detaches)" },
+    { path = "std::thread::Scope::spawn", reason = "use supercov_engine::threads::spawn_scoped (joins, never detaches)" },
+]

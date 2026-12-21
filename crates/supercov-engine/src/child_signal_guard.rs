@@ -79,7 +79,7 @@ pub fn deadline_passed() -> bool {
 pub struct Deadline {
     timeout: Option<Duration>,
     cancel: Option<std::sync::mpsc::Sender<()>>,
-    watch: Option<std::thread::JoinHandle<()>>,
+    watch: Option<crate::threads::Thread<()>>,
 }
 
 impl Deadline {
@@ -95,7 +95,7 @@ impl Deadline {
             };
         };
         let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
-        let watch = std::thread::spawn(move || {
+        let watch = crate::threads::spawn(move || {
             if cancelled.recv_timeout(limit) != Err(Timeout) {
                 return;
             }
@@ -368,7 +368,7 @@ pub(crate) fn test_output(
             job.assign(&child).ok()?;
             Some(job)
         });
-        let out = scope.spawn(move || {
+        let out = crate::threads::spawn_scoped(scope, move || {
             let mut line = Vec::new();
             let recorded = read_all(stdout.expect("piped above"), |chunk| {
                 if stream.is_none() {
@@ -390,7 +390,7 @@ pub(crate) fn test_output(
             }
             recorded
         });
-        let err = scope.spawn(move || {
+        let err = crate::threads::spawn_scoped(scope, move || {
             read_all(stderr.expect("piped above"), |chunk| {
                 if stream.is_some() {
                     let _ = io::stderr().lock().write_all(chunk);

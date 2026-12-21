@@ -671,7 +671,9 @@ impl LocalRunner {
         let (stop, peer) =
             Self::socket_io("nextest-socket-pair", std::os::unix::net::UnixStream::pair)?;
         std::thread::scope(|scope| {
-            let controller = scope.spawn(|| Self::serve(self.listener, root, token, &stop));
+            let controller = crate::threads::spawn_scoped(scope, || {
+                Self::serve(self.listener, root, token, &stop)
+            });
             let status = crate::child_signal_guard::status(command);
             drop(peer);
             let records = controller.join().expect("nextest coordinator")?;
@@ -1305,8 +1307,9 @@ mod tests {
         fs::create_dir(root.path().join(ATTEMPTS_DIRECTORY)).unwrap();
         let (stop, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         std::thread::scope(|scope| {
-            let controller =
-                scope.spawn(|| LocalRunner::serve(runner.listener, root.path(), "token", &stop));
+            let controller = crate::threads::spawn_scoped(scope, || {
+                LocalRunner::serve(runner.listener, root.path(), "token", &stop)
+            });
             use std::io::Read;
             let mut client = std::os::unix::net::UnixStream::connect(socket).unwrap();
             let mut fields = [

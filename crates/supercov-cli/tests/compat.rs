@@ -206,7 +206,12 @@ fn check_batch(checked: &[&Recording], check: &(impl Fn(&Recording) + Sync)) -> 
         let handles = checked
             .iter()
             .copied()
-            .map(|recording| (recording, scope.spawn(|| check(recording))))
+            .map(|recording| {
+                (
+                    recording,
+                    supercov_engine::threads::spawn_scoped(scope, || check(recording)),
+                )
+            })
             .collect::<Vec<_>>();
         handles
             .into_iter()

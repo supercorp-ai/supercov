@@ -374,7 +374,7 @@ pub fn ruby_integrity_inputs(files: &RubyFiles, command: &[String]) -> ExplicitI
 /// the tests start (erubi: 80 ms of a 470 ms run).
 #[derive(Debug, Clone)]
 pub struct MutantListing {
-    pending: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<MutantsFile>>>>,
+    pending: std::sync::Arc<std::sync::Mutex<Option<crate::threads::Thread<MutantsFile>>>>,
     listed: std::sync::Arc<std::sync::OnceLock<MutantsFile>>,
 }
 
@@ -386,7 +386,7 @@ impl MutantListing {
             crate::ruby_instrumenter::RubyFileObligations,
         )>,
     ) -> Self {
-        let thread = std::thread::spawn(move || {
+        let thread = crate::threads::spawn(move || {
             let mut mutants = BTreeMap::new();
             for (relative, source, obligations) in files {
                 let listed = crate::ruby_mutants::candidates(&relative, &source, &obligations);

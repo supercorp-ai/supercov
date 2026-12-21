@@ -2939,7 +2939,7 @@ impl Saving {
 /// `STOP_PATIENCE`. Whatever the driver.
 struct Progress {
     stop: std::sync::mpsc::Sender<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<supercov_engine::threads::Thread<()>>,
 }
 
 impl Progress {
@@ -2957,7 +2957,7 @@ impl Progress {
             .map_or(PROGRESS_INTERVAL, std::time::Duration::from_millis);
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let started = std::time::Instant::now();
-        let thread = std::thread::spawn(move || {
+        let thread = supercov_engine::threads::spawn(move || {
             let mut said = std::time::Instant::now();
             let mut seen = 0;
             let mut stopping = None;
@@ -3089,7 +3089,10 @@ impl Progress {
 impl Drop for Progress {
     fn drop(&mut self) {
         let _ = self.stop.send(());
-        let _ = self.thread.take().map(std::thread::JoinHandle::join);
+        let _ = self
+            .thread
+            .take()
+            .map(supercov_engine::threads::Thread::join);
     }
 }
 
@@ -3118,7 +3121,7 @@ const BUDGET_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 /// runs, and a job's time limit counts everything. The verdicts were saved
 /// into the run as they came.
 fn hold_to_budget(budget_at: std::time::Instant) {
-    std::thread::spawn(move || {
+    supercov_engine::threads::background(move || {
         let deadline = budget_at + BUDGET_DEADLINE;
         std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
         let code = budget_end_code();

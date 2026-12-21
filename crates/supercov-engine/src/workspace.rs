@@ -2740,7 +2740,7 @@ mod tests {
             fs::write(&to, "x").is_err(),
             "a held file must refuse a write"
         );
-        let release = std::thread::spawn(move || {
+        let release = crate::threads::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
             drop(held);
         });

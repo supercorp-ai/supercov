@@ -1263,35 +1263,31 @@ fn rustdoc_wrapper_inner(root: PathBuf, arguments: &[String]) -> Result<i32, Rus
     let next = AtomicUsize::new(0);
     let workers = parallelism.min(plans.len().max(1));
     let launch_error = Mutex::new(None::<RustTestRunnerError>);
-    std::thread::scope(|scope| {
-        (0..workers).for_each(|_| {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((names, arguments)) = plans.get(index) else {
-                        break;
-                    };
-                    let ran = if let [name] = names.as_slice() {
-                        rustdoc(arguments, "named", &[(NAME_ENV, name)])
-                    } else {
-                        let path = package_dir.join(format!("batch-{index:08}.stdout"));
-                        run_batched(
-                            &mut command_for(&launcher, arguments, "batched", &[]),
-                            &path,
-                        )
-                    };
-                    match ran {
-                        Ok(output) => outputs
-                            .lock()
-                            .expect("doctest outputs lock")
-                            .push((names.clone(), output)),
-                        Err(error) => {
-                            *launch_error.lock().expect("doctest error lock") = Some(error);
-                        }
-                    }
+    crate::threads::run_workers(workers, || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some((names, arguments)) = plans.get(index) else {
+                break;
+            };
+            let ran = if let [name] = names.as_slice() {
+                rustdoc(arguments, "named", &[(NAME_ENV, name)])
+            } else {
+                let path = package_dir.join(format!("batch-{index:08}.stdout"));
+                run_batched(
+                    &mut command_for(&launcher, arguments, "batched", &[]),
+                    &path,
+                )
+            };
+            match ran {
+                Ok(output) => outputs
+                    .lock()
+                    .expect("doctest outputs lock")
+                    .push((names.clone(), output)),
+                Err(error) => {
+                    *launch_error.lock().expect("doctest error lock") = Some(error);
                 }
-            });
-        });
+            }
+        }
     });
     if let Some(error) = launch_error.into_inner().expect("doctest error lock") {
         return Err(error);

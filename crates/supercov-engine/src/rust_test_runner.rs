@@ -3075,7 +3075,7 @@ pub(crate) fn run_project_tests(
     let start_doctests = selection.run_doctests && !crate::child_signal_guard::stopping_cases();
     let (outcomes, doctests) = std::thread::scope(|scope| {
         let doctests = start_doctests.then(|| {
-            scope.spawn(|| {
+            crate::threads::spawn_scoped(scope, || {
                 // What the doctests say is written after the libtest reports,
                 // where `cargo test` prints it.
                 let mut written = Vec::new();
@@ -3157,12 +3157,17 @@ pub(crate) fn run_project_tests(
                 let _ = send.send(Activity::Finished(index, result, started.elapsed()));
             }
         };
-        for _ in 0..workers {
-            let sender = send.clone();
-            scope.spawn(move || launch(sender));
-        }
+        let launchers = (0..workers)
+            .map(|_| {
+                let sender = send.clone();
+                crate::threads::spawn_scoped(scope, move || launch(sender))
+            })
+            .collect::<Vec<_>>();
         drop(send);
         let outcomes = progress(receive, &tasks, &options, diagnostics);
+        launchers
+            .into_iter()
+            .for_each(|launcher| launcher.join().unwrap_or_else(crate::threads::rethrow));
         let doctests = doctests.map(|phase| phase.join().expect("the doctest phase panicked"));
         (outcomes, doctests)
     });

@@ -4073,10 +4073,10 @@ fn build_view<'r>(
     };
     let (decided, (points, branches), lines, (mut tests, test_files), mut phases) =
         std::thread::scope(|scope| {
-            let decided = scope.spawn(decide);
-            let measured = scope.spawn(measure);
-            let folded = scope.spawn(fold);
-            let phases = scope.spawn(gather_phases);
+            let decided = crate::threads::spawn_scoped(scope, decide);
+            let measured = crate::threads::spawn_scoped(scope, measure);
+            let folded = crate::threads::spawn_scoped(scope, fold);
+            let phases = crate::threads::spawn_scoped(scope, gather_phases);
             let tests = gather_tests();
             (
                 decided.join().unwrap_or_else(crate::threads::rethrow),
@@ -4518,8 +4518,10 @@ fn analyze_views<'a>(request: &'a CoverageReportRequest) -> Result<CoverageRepor
         silent_left_out(&request.raw_results, &passing)
     };
     let (view, passed, failed) = std::thread::scope(|scope| {
-        let passed = left_out.is_none().then(|| scope.spawn(|| build(&passing)));
-        let failed = scope.spawn(|| build(&failing));
+        let passed = left_out
+            .is_none()
+            .then(|| crate::threads::spawn_scoped(scope, || build(&passing)));
+        let failed = crate::threads::spawn_scoped(scope, || build(&failing));
         let view = build(&all);
         (
             view,
@@ -4599,11 +4601,11 @@ fn silent_left_out<'a>(
 /// after another, copying Excalidraw's whole view took 1.5 s.
 fn view_without(view: &CoverageView, left_out: &BTreeSet<&str>) -> CoverageView {
     let (decisions, points, branches, lines, phases, tests) = std::thread::scope(|scope| {
-        let decisions = scope.spawn(|| view.decisions.clone());
-        let points = scope.spawn(|| view.points.clone());
-        let branches = scope.spawn(|| view.branches.clone());
-        let lines = scope.spawn(|| view.lines.clone());
-        let phases = scope.spawn(|| view.phases.clone());
+        let decisions = crate::threads::spawn_scoped(scope, || view.decisions.clone());
+        let points = crate::threads::spawn_scoped(scope, || view.points.clone());
+        let branches = crate::threads::spawn_scoped(scope, || view.branches.clone());
+        let lines = crate::threads::spawn_scoped(scope, || view.lines.clone());
+        let phases = crate::threads::spawn_scoped(scope, || view.phases.clone());
         let tests = view
             .tests
             .iter()
@@ -4716,7 +4718,7 @@ fn parse_in_parallel<T: Send, E: Sync>(
     let mut parts = std::thread::scope(|scope| {
         let handles = (0..threads)
             .map(|_| {
-                scope.spawn(move || {
+                crate::threads::spawn_scoped(scope, move || {
                     let mut parts = Vec::new();
                     loop {
                         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5025,7 +5027,7 @@ pub fn analyze_coverage_archive_view(
         view.transport = Some(transport);
         view
     });
-    std::thread::spawn(move || drop(normalized));
+    crate::threads::background(move || drop(normalized));
     view
 }
 
@@ -5056,7 +5058,7 @@ fn finish_archive_analysis(
     // Every test's records, gigabytes of small allocations on a large run:
     // the views hold what they need, and freeing the rest is nobody's wait.
     // It took 2 to 5 s of a 1,100-test run's re-index.
-    std::thread::spawn(move || drop(normalized));
+    crate::threads::background(move || drop(normalized));
     report
 }
 
@@ -5360,7 +5362,7 @@ fn archive_request_from<D>(
     // The parser sees the batches in archive order, including failures.
     let (digest, failure) = std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::sync_channel(0);
-        let parse = scope.spawn(move || {
+        let parse = crate::threads::spawn_scoped(scope, move || {
             for (results, journals) in receive {
                 flush(results, journals, &mut failure);
             }
@@ -5741,21 +5743,16 @@ fn resolve_probe_places(
         .min(raw_results.len().max(1));
     let chunks = std::sync::Mutex::new(raw_results.chunks_mut(64));
     // One worker at least, as `threads` is.
-    std::thread::scope(|scope| {
-        (0..threads).for_each(|_| {
-            scope.spawn(|| {
-                let mut probes = ResolvedProbes::default();
-                loop {
-                    let Some(chunk) = chunks.lock().expect("no worker panics holding it").next()
-                    else {
-                        return;
-                    };
-                    chunk
-                        .iter_mut()
-                        .for_each(|raw| places.resolve(raw, &mut probes));
-                }
-            });
-        });
+    crate::threads::run_workers(threads, || {
+        let mut probes = ResolvedProbes::default();
+        loop {
+            let Some(chunk) = chunks.lock().expect("no worker panics holding it").next() else {
+                return;
+            };
+            chunk
+                .iter_mut()
+                .for_each(|raw| places.resolve(raw, &mut probes));
+        }
     });
 }
 
@@ -6053,20 +6050,15 @@ fn release_leaked_phases(raw_results: &mut [RawTestResult]) {
         .min(raw_results.len().max(1));
     let chunks = std::sync::Mutex::new(raw_results.chunks_mut(64));
     // One worker at least, as `threads` is.
-    std::thread::scope(|scope| {
-        (0..threads).for_each(|_| {
-            scope.spawn(|| {
-                loop {
-                    let Some(chunk) = chunks.lock().expect("no worker panics holding it").next()
-                    else {
-                        return;
-                    };
-                    chunk
-                        .iter_mut()
-                        .for_each(|raw| release_record_leaked_phases(raw, &declared));
-                }
-            });
-        });
+    crate::threads::run_workers(threads, || {
+        loop {
+            let Some(chunk) = chunks.lock().expect("no worker panics holding it").next() else {
+                return;
+            };
+            chunk
+                .iter_mut()
+                .for_each(|raw| release_record_leaked_phases(raw, &declared));
+        }
     });
 }
 
