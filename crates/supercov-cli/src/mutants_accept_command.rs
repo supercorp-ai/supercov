@@ -76,10 +76,13 @@ pub fn command(args: &[String]) -> ExitCode {
         Ok(options) => options,
         Err(message) => return refuse(message),
     };
-    let answer = match std::env::current_dir()
-        .map_err(|e| e.to_string())
-        .and_then(|root| accept(&root, &args[0], &options))
-    {
+    let root = match std::env::current_dir() {
+        Ok(root) => root,
+        Err(error) => {
+            return refuse(format!("could not resolve the current directory: {error}"));
+        }
+    };
+    let answer = match accept(&root, &args[0], &options) {
         Ok(answer) => answer,
         Err(message) => return refuse(message),
     };
@@ -117,28 +120,33 @@ fn accept(root: &Path, selector: &str, options: &Options) -> Result<Value, Strin
         }
     } else {
         let reason = options.reason.as_deref().expect("parse asks for a reason");
-        let mut missing = Vec::new();
-        for key in &options.mutants {
-            let Some(mutant) = plan
-                .mutants
-                .iter()
-                .find(|mutant| &mutant.id == key || anchors.get(&mutant.id) == Some(key))
-            else {
-                missing.push(key.as_str());
-                continue;
-            };
-            let anchor = anchors.get(&mutant.id);
-            let entry = json!({"id": mutant.id, "anchor": anchor, "reason": reason});
-            // The entry already there for it, by its id or its anchor.
-            match entries.iter_mut().find(|entry| {
-                entry["id"] == mutant.id.as_str()
-                    || anchor.is_some_and(|anchor| entry["anchor"] == anchor.as_str())
-            }) {
-                Some(found) => *found = entry,
-                None => entries.push(entry),
-            }
-            accepted.push(json!({"id": mutant.id, "anchor": anchor}));
-        }
+        // Each mutant named, or the names that find none.
+        let missing = options
+            .mutants
+            .iter()
+            .filter(|key| {
+                let Some(mutant) = plan
+                    .mutants
+                    .iter()
+                    .find(|mutant| &&mutant.id == key || anchors.get(&mutant.id) == Some(key))
+                else {
+                    return true;
+                };
+                let anchor = anchors.get(&mutant.id);
+                let entry = json!({"id": mutant.id, "anchor": anchor, "reason": reason});
+                // The entry already there for it, by its id or its anchor.
+                match entries.iter_mut().find(|entry| {
+                    entry["id"] == mutant.id.as_str()
+                        || anchor.is_some_and(|anchor| entry["anchor"] == anchor.as_str())
+                }) {
+                    Some(found) => *found = entry,
+                    None => entries.push(entry),
+                }
+                accepted.push(json!({"id": mutant.id, "anchor": anchor}));
+                false
+            })
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         if !missing.is_empty() {
             return Err(format!(
                 "not a mutant of run {}, by its id or its anchor: {}",
@@ -149,6 +157,7 @@ fn accept(root: &Path, selector: &str, options: &Options) -> Result<Value, Strin
     }
     let mut written = serde_json::to_string_pretty(&entries).expect("plain data");
     written.push('\n');
+    // fault-site: mutants-accept.write
     supercov_engine::fault_fs::write(&path, written)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let unanchored = entries

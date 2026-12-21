@@ -2713,6 +2713,7 @@ fn a_command_whose_directory_is_gone_says_so() {
         &["--", "true"],
         &["test"],
         &["runs", "clean"],
+        &["runs", "latest", "mutants", "accept", "--anchors"],
         &["__supervise", "--", "true"],
     ] {
         let gone = parent.join("gone");
@@ -24879,6 +24880,14 @@ fn mutants_pit_refuses_runs_it_cannot_join() {
             "run {empty_run} listed no mutants and measured no source to list them from"
         )),
         "{none}"
+    );
+    // Nor can one of its mutants be accepted.
+    let unaccepted = project
+        .supercov(&["runs", "latest", "mutants", "accept", "--anchors"])
+        .exits(2);
+    assert!(
+        unaccepted.contains("listed no mutants and measured no source"),
+        "{unaccepted}"
     );
     project.write(
         "src/math.js",

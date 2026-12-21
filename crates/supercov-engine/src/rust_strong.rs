@@ -4996,6 +4996,62 @@ exec cargo "$@"
             // The last plain run confirms the kill.
             "plain k\nplain k\nmutant k\nplain one\nmutant one\nplain one\nmutant one\nplain one\n"
         );
+        // A test that runs past nextest's limit twice without the mutant
+        // is named as the reason its mutant could not be judged.
+        one["mutants"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("previousTimeout");
+        one["mutants"][0]["candidates"] = json!([{"test": 0}]);
+        std::fs::write(&request.plan, serde_json::to_vec(&one).unwrap()).unwrap();
+        request.results = root.join("baseline-timeout.jsonl");
+        request.command[0] = script(
+            &root.join("bin/baseline-timeout/cargo"),
+            "if [ \"$1 $2\" = \"nextest run\" ] && [ -z \"$SUPERCOV_ACTIVE_MUTANT\" ]; then echo '   TIMEOUT [ 1.000s] one' >&2; exit 100; fi\nexec cargo \"$@\"\n",
+        );
+        assert_eq!(run_strong_rust(&request, &mut Vec::new()), Ok(0));
+        let found = verdicts(&request);
+        let timed_out = &found["src/lib.rs:2:7-2:8:BinaryOperator:-"];
+        assert_eq!(timed_out["status"], "error", "{found:?}");
+        assert!(
+            timed_out["reason"]
+                .as_str()
+                .unwrap()
+                .contains("tests/t.rs::one ran past 600 s twice without a mutant"),
+            "{found:?}"
+        );
+        // A pass told to stop while the run without the mutant confirms a
+        // kill ends there, and judges nothing.
+        request.results = root.join("stopped-confirming.jsonl");
+        let marker = request
+            .results
+            .with_file_name(crate::strong_driver::STOPPED_AT);
+        request.command[0] = script(
+            &root.join("bin/stopped-confirming/cargo"),
+            &format!(
+                r#"if [ "$1 $2" = "nextest run" ]; then
+    if [ -n "$SUPERCOV_ACTIVE_MUTANT" ]; then
+        touch "$0.mutated"
+        echo 'the mutant fails it' >&2
+        exit 100
+    elif [ -e "$0.mutated" ]; then
+        echo 0 > {marker:?}
+        sleep 30
+    fi
+fi
+exec cargo "$@"
+"#
+            ),
+        );
+        assert_eq!(run_strong_rust(&request, &mut Vec::new()), Ok(STOPPED_EXIT));
+        assert!(
+            verdicts(&request)
+                .values()
+                .all(|record| record["status"].is_null()),
+            "{:?}",
+            verdicts(&request)
+        );
+        std::fs::remove_file(&marker).unwrap();
         request.command[0] = plain;
         std::fs::write(&request.plan, serde_json::to_vec(&plan).unwrap()).unwrap();
         // A listing that is not JSON, a binary nextest names without a path

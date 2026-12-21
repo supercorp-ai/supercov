@@ -1938,15 +1938,18 @@ fn narrow(
             })
         };
         let mut kept = BTreeSet::new();
-        let mut missing = Vec::new();
-        for wanted in &options.mutants {
-            match found(wanted) {
+        let missing = options
+            .mutants
+            .iter()
+            .filter(|wanted| match found(wanted) {
                 Some(mutant) => {
                     kept.insert(mutant.id.clone());
+                    false
                 }
-                None => missing.push(wanted.key.as_str()),
-            }
-        }
+                None => true,
+            })
+            .map(|wanted| wanted.key.as_str())
+            .collect::<Vec<_>>();
         // Naming no mutant of the run is a request it cannot answer, as
         // a run with no test is.
         if kept.is_empty() {
