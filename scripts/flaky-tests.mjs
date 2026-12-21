@@ -68,22 +68,35 @@ export function failedInLog(log) {
 }
 
 /**
- * Which failed attempts of `runs` the same code then passed: each run's
- * attempts before its last, where that last succeeded, and a failed run
- * where another run of the same workflow and commit succeeded. `runs` are
- * GitHub's run records ({id, workflow, head_sha, conclusion, run_attempt}).
+ * Which failed attempts of `runs` the same code then passed, each with the
+ * attempt that passed (`passed`): each run's attempts before its last, where
+ * that last succeeded, and a failed run where another run of the same
+ * workflow and commit succeeded. `runs` are GitHub's run records ({id,
+ * workflow, head_sha, conclusion, run_attempt}).
  */
 export function passedOnRetry(runs) {
-  const passed = new Set(runs.filter((run) => run.conclusion === 'success').map((run) => `${run.workflow}\0${run.head_sha}`));
+  const passed = new Map(runs.filter((run) => run.conclusion === 'success').map((run) => [`${run.workflow}\0${run.head_sha}`, run]));
   const retried = [];
   for (const run of runs) {
     if (run.conclusion === 'success') {
-      for (let attempt = 1; attempt < run.run_attempt; attempt += 1) retried.push({ run, attempt });
+      for (let attempt = 1; attempt < run.run_attempt; attempt += 1) retried.push({ run, attempt, passed: { run, attempt: run.run_attempt } });
       continue;
     }
-    if (run.conclusion === 'failure' && passed.has(`${run.workflow}\0${run.head_sha}`)) retried.push({ run, attempt: run.run_attempt });
+    const other = passed.get(`${run.workflow}\0${run.head_sha}`);
+    if (run.conclusion === 'failure' && other) retried.push({ run, attempt: run.run_attempt, passed: { run: other, attempt: other.run_attempt } });
   }
   return retried;
+}
+
+/**
+ * Of the jobs that failed, those the passing attempt ran again and passed: a
+ * job it skipped (its plan ran nothing) or left out did not pass the same
+ * work, and its failure is no flake (a Ruby test failing on every try in
+ * one run of a commit was counted because another run of it skipped it).
+ */
+export function failedThenPassed(failedJobs, passingJobs) {
+  const passing = new Set(passingJobs.filter((job) => job.conclusion === 'success').map((job) => job.name));
+  return failedJobs.filter((job) => job.conclusion === 'failure' && passing.has(job.name));
 }
 
 function gh(args, input) {
@@ -164,8 +177,9 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
     const runs = WORKFLOWS.flatMap((workflow) =>
       api(`repos/${repository}/actions/workflows/${workflow}/runs?per_page=100&created=>=${since}`).workflow_runs.map((run) => ({ ...run, workflow })));
     const lines = [];
-    for (const { run, attempt } of passedOnRetry(runs)) {
-      const jobs = api(`repos/${repository}/actions/runs/${run.id}/attempts/${attempt}/jobs?per_page=100`).jobs.filter((job) => job.conclusion === 'failure');
+    const jobsOf = (run, attempt) => api(`repos/${repository}/actions/runs/${run.id}/attempts/${attempt}/jobs?per_page=100`).jobs;
+    for (const { run, attempt, passed } of passedOnRetry(runs)) {
+      const jobs = failedThenPassed(jobsOf(run, attempt), jobsOf(passed.run, passed.attempt));
       for (const job of jobs) {
         let tests = [];
         try {

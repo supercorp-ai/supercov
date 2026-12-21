@@ -7809,7 +7809,16 @@ fn bun_sources_bootstrap_when_an_unused_package_script_names_a_browser_runner() 
         project.commit("an unrelated package test script");
         project
             .supercov_with(
-                &["--", "bun", "test", "src/core/runtime/slug.test.ts"],
+                // Bun's own 5 s for a test ran out on a loaded runner (Linux
+                // CI); this test is about how the sources start, not time.
+                &[
+                    "--",
+                    "bun",
+                    "test",
+                    "--timeout",
+                    "600000",
+                    "src/core/runtime/slug.test.ts",
+                ],
                 &[
                     ("SUPERCOV_KEEP_WORKSPACE", "1"),
                     ("SUPERCOV_SOURCE_ROOTS", "src"),
@@ -31119,7 +31128,13 @@ fn mutants_test_runs_tap_mutants_one_job_at_a_time() {
         project.root.join("node_modules"),
     )
     .unwrap();
-    assert_cart_verdicts(&project, &["npx", "tap", "--disable-coverage"], "tap");
+    // tap's own 30 s for a file ran out on a loaded runner before the
+    // file's first test (Linux CI): the mutants' limits are Supercov's.
+    assert_cart_verdicts(
+        &project,
+        &["npx", "tap", "--disable-coverage", "--timeout=600"],
+        "tap",
+    );
 }
 
 /// `mutants test` under Vitest's Browser Mode: the job's mutant is switched

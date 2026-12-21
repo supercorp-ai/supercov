@@ -271,8 +271,13 @@ impl Upstream for Driver {
     fn restart(&self, silent: SocketAddr) -> Option<SocketAddr> {
         let mut running = self.running.lock().expect("no request panics holding it");
         if running.1 == silent {
+            // Started while the silent one still holds its port, so the new
+            // one never gets that port: on the same address, a request that
+            // saw the old driver go silent would take the new one for it and
+            // start a third.
+            let launched = Driver::launch(&self.chromedriver, &self.arguments, self.patience);
             stop(&mut running.0);
-            *running = Driver::launch(&self.chromedriver, &self.arguments, self.patience).ok()?;
+            *running = launched.ok()?;
         }
         Some(running.1)
     }

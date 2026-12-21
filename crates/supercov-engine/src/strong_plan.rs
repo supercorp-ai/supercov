@@ -2681,9 +2681,13 @@ mod tests {
                 }))
             })
             .collect::<Vec<_>>();
-        let started = std::time::Instant::now();
+        // The processor time this process spent planning, not the time on
+        // the clock: on a busy runner the clock gave 10.7 s for the half a
+        // second of work (macOS CI). nextest runs each test in a process of
+        // its own, so no other test's work is counted.
+        let started = own_processor_time();
         let plan = plan(&raw_results, listed(mutants, &[])).unwrap();
-        let took = started.elapsed();
+        let took = own_processor_time() - started;
         assert_eq!(plan.mutants.len(), MUTANTS);
         // Every test ran each method, and its statement counts as run there.
         assert!(plan.mutants.iter().all(|mutant| mutant.covering == RECORDS));
@@ -2691,6 +2695,18 @@ mod tests {
             took < std::time::Duration::from_secs(10),
             "planning {MUTANTS} mutants over {RECORDS} records took {took:?}"
         );
+    }
+
+    fn own_processor_time() -> std::time::Duration {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let pid = Pid::from_u32(std::process::id());
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            false,
+            ProcessRefreshKind::nothing().with_cpu(),
+        );
+        std::time::Duration::from_millis(system.process(pid).unwrap().accumulated_cpu_time())
     }
 
     /// An archive under a directory of its own, removed first, holding a
