@@ -2,7 +2,7 @@
 // and which failed runs the same code passed.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { failedInLog, flakyInJunit, passedOnRetry } from '../../scripts/flaky-tests.mjs';
+import { failedInLog, failedThenPassed, flakyInJunit, passedOnRetry } from '../../scripts/flaky-tests.mjs';
 
 test('a JUnit report names the tests that failed and then passed, not those that failed every try', () => {
   // As nextest 0.9.140 writes it, run with `--retries 1`.
@@ -57,5 +57,15 @@ test('a failure is flaky where a later attempt or another run of the same commit
     run(5, 'self-coverage.yml', 'bbb', 'failure', 1),
     run(6, 'ci.yml', 'ddd', 'cancelled', 1),
   ];
-  assert.deepEqual(passedOnRetry(runs).map(({ run, attempt }) => [run.id, attempt]), [[1, 1], [1, 2], [2, 1]]);
+  assert.deepEqual(
+    passedOnRetry(runs).map(({ run, attempt, passed }) => [run.id, attempt, passed.run.id, passed.attempt]),
+    [[1, 1, 1, 3], [1, 2, 1, 3], [2, 1, 3, 1]],
+  );
+});
+
+test('a failed job is flaky only where the passing attempt ran it again and it passed', () => {
+  const job = (name, conclusion) => ({ name, conclusion });
+  const failed = [job('check (24, 4)', 'failure'), job('check (24, 1)', 'failure'), job('lint', 'failure'), job('check (24, 2)', 'success')];
+  const passing = [job('check (24, 1)', 'success'), job('check (24, 4)', 'skipped'), job('check (24, 2)', 'success')];
+  assert.deepEqual(failedThenPassed(failed, passing).map(({ name }) => name), ['check (24, 1)']);
 });

@@ -3188,7 +3188,7 @@ wait"#.into(),
             arguments: vec![
                 "-c".into(),
                 format!(
-                    "trap \"perl -e '\\$SIG{{TERM}} = \\\"IGNORE\\\"; open(my \\$f, \\\">\\\", \\\"{}\\\"); print \\$f \\$\\$; close(\\$f); select(undef, undef, undef, {moves_after}); setpgrp(0, 0); sleep 30' & exit 0\" TERM; while :; do sleep 0.1; done",
+                    "trap \"perl -e '\\$SIG{{TERM}} = \\\"IGNORE\\\"; select(undef, undef, undef, {moves_after}); setpgrp(0, 0); sleep 30' & echo \\$! > '{}'; exit 0\" TERM; while :; do sleep 0.1; done",
                     pid_file.display(),
                     moves_after = moves_after,
                 )
@@ -3207,15 +3207,10 @@ wait"#.into(),
         };
         let result = supervise_command(&spec, options, &mut Vec::new()).unwrap();
         assert!(result.timed_out);
-        // The orphan writes its pid as it starts, after the command ended
-        // and before it leaves the command's group: a process ended before
-        // it said who it is would pass with nothing checked.
-        let read = || std::fs::read_to_string(&pid_file).unwrap_or_default();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while read().trim().is_empty() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        let pid = read();
+        // The command writes the orphan's pid as it starts it, before the
+        // command ends: the orphan writing its own lost the race to
+        // Supercov ending it early, which is no failure (Linux CI).
+        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
         assert!(!pid.trim().is_empty(), "the orphan never started");
         // Gone, or a zombie no one has reaped yet.
         let alive = || {
@@ -3264,7 +3259,7 @@ wait"#.into(),
             arguments: vec![
                 "-c".into(),
                 format!(
-                    "trap 'exit 0' TERM; perl -e 'setpgrp(0, 0); $SIG{{TERM}} = \"IGNORE\"; open(my $f, \">\", \"{}\"); print $f $$; close($f); sleep 30' & while :; do sleep 0.1; done",
+                    "trap 'exit 0' TERM; perl -e 'setpgrp(0, 0); $SIG{{TERM}} = \"IGNORE\"; sleep 30' & echo $! > '{}'; while :; do sleep 0.1; done",
                     pid_file.display()
                 )
                 .into(),

@@ -295,14 +295,29 @@ function forkThroughSpawner(ahead) {
     };
     // The environments the spawner was told of, by worker entry.
     const environments = new Set();
-    askStats = async () => {
-        if (!spawner.process?.connected)
-            return spawnerStats;
-        spawner.process.send({ stats: true });
-        for (let waited = 0; waited < 1_000 && !spawnerStats; waited += 20)
-            await pause(20);
-        return spawnerStats;
-    };
+    // The spawner's answer, or its end: a second's wait for it came back
+    // empty on a loaded runner (macOS CI).
+    askStats = () => new Promise((resolve) => {
+        const child = spawner.process;
+        if (!child?.connected)
+            return resolve(spawnerStats);
+        // The spawner's channel is unreferenced: without a handle of its
+        // own the wait would let Node exit before the summary is written.
+        const alive = setInterval(() => { }, 1 << 30);
+        const done = () => {
+            clearInterval(alive);
+            child.off("message", answered);
+            child.off("exit", done);
+            resolve(spawnerStats);
+        };
+        const answered = (record) => {
+            if (record?.stats)
+                done();
+        };
+        child.on("message", answered);
+        child.on("exit", done);
+        child.send({ stats: true });
+    });
     // A stand-in takes its process only once Vitest says which test file it
     // runs. Vitest's first message ("start") is answered here, and kept; its
     // "run" names the file, and the stage running (`claimRun`) says which of
