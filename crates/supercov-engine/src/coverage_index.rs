@@ -1148,7 +1148,9 @@ fn projected_all<'a>(
         let workers = distinct
             .into_iter()
             .map(|(selected, summarized)| {
-                scope.spawn(move || Projected::of(view, selected, summarized))
+                crate::threads::spawn_scoped(scope, move || {
+                    Projected::of(view, selected, summarized)
+                })
             })
             .collect::<Vec<_>>();
         let results = workers
@@ -7644,6 +7646,7 @@ mod tests {
             // every unchanged projection and page.
             let refused = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|scope| {
+                let mut fuzzers = Vec::new();
                 for section in &sections {
                     let size = section.record_size as usize;
                     if size == 0 || section.count == 0 || section.kind == SECTION_STRING_BYTES {
@@ -7651,7 +7654,7 @@ mod tests {
                     }
                     let descriptor = container.descriptor(section.kind).unwrap();
                     let (pristine, refused) = (&pristine, &refused);
-                    scope.spawn(move || {
+                    fuzzers.push(crate::threads::spawn_scoped(scope, move || {
                         let directory = root();
                         let path = directory.join("query-index.v1.bin");
                         let records = (section.count as usize).min(3);
@@ -7686,8 +7689,11 @@ mod tests {
                             container.verify_all().unwrap();
                             refused.fetch_add(counted, std::sync::atomic::Ordering::Relaxed);
                         }
-                    });
+                    }));
                 }
+                fuzzers
+                    .into_iter()
+                    .for_each(|fuzzer| fuzzer.join().unwrap_or_else(crate::threads::rethrow));
             });
             assert!(
                 refused.into_inner() > 0

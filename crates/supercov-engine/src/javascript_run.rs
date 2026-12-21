@@ -211,7 +211,7 @@ fn parse_records_in_order<R: Sync, T: Send>(
     let mut parsed = std::thread::scope(|scope| {
         let workers = (0..threads)
             .map(|_| {
-                scope.spawn(|| {
+                crate::threads::spawn_scoped(scope, || {
                     let mut done = Vec::new();
                     loop {
                         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -790,7 +790,7 @@ fn run_javascript(
         || prior_workspace.with_file_name("moved"),
         || prior_workspace.clone(),
     );
-    let preparing_servers = std::thread::spawn(prepare_servers(prepared_for.clone()));
+    let preparing_servers = crate::threads::spawn(prepare_servers(prepared_for.clone()));
 
     let workspace_started = Instant::now();
     let workspace_progress = crate::progress::ProgressLine::start("preparing isolated workspace");

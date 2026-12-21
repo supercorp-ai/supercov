@@ -522,7 +522,7 @@ mod tests {
         let mut diagnostics = super::diagnostics();
         writeln!(diagnostics).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        crate::threads::background(move || {
             let _ = std::io::stderr().lock().write_all(b"");
             let _ = sender.send(());
         });

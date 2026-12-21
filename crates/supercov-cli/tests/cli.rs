@@ -11054,7 +11054,7 @@ fn runs_started_at_once_each_have_a_copy_and_all_are_recorded() {
         ["unit", "integration", "e2e"]
             .map(|kind| {
                 let project = &project;
-                scope.spawn(move || {
+                supercov_engine::threads::spawn_scoped(scope, move || {
                     let file = format!("test/{kind}.test.js");
                     project.supercov_with(
                         &["--", "node", "--test", &file],
@@ -11102,7 +11102,7 @@ fn runs_started_at_once_each_have_a_copy_and_all_are_recorded() {
     let started = project.root.join(".held-started");
     let release = project.root.join(".held-release");
     let cleaned = std::thread::scope(|scope| {
-        let running = scope.spawn(|| {
+        let running = supercov_engine::threads::spawn_scoped(scope, || {
             project.supercov_with(
                 &["--", "node", "--test", "test/held.test.js"],
                 &[

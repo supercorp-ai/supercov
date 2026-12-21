@@ -1028,18 +1028,14 @@ fn send_all(
     use std::sync::atomic::{AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
     let out = std::sync::Mutex::new((0..bodies.len()).map(|_| None).collect::<Vec<_>>());
-    std::thread::scope(|scope| {
-        // Some bodies: a batch is sent only when it has a request.
-        (0..workers.min(bodies.len())).for_each(|_| {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(body) = bodies.get(i) else { return };
-                    let r = quality::evaluate(agent, endpoint, key, body);
-                    out.lock().expect("results are only locked to store one")[i] = Some(r);
-                }
-            });
-        });
+    // Some bodies: a batch is sent only when it has a request.
+    supercov_engine::threads::run_workers(workers.min(bodies.len()), || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(body) = bodies.get(i) else { return };
+            let r = quality::evaluate(agent, endpoint, key, body);
+            out.lock().expect("results are only locked to store one")[i] = Some(r);
+        }
     });
     out.into_inner()
         .expect("results are only locked to store one")

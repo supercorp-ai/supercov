@@ -1060,7 +1060,7 @@ fn open_or_build_query_index(
             let (sections, read) = index_sections(run, filter)?;
             let identity = identity_with(run, (read.sha256, read.bytes), analysis);
             write_query_index(&sections, &identity, path)?;
-            std::thread::spawn(move || drop(sections));
+            crate::threads::background(move || drop(sections));
             if used {
                 prune_filtered_indexes(path);
             }
@@ -1242,7 +1242,7 @@ fn index_sections(
         passed_is_whole,
     )?;
     sections.extend(mutation_index_sections(mutation.as_ref()));
-    std::thread::spawn(move || drop(normalized)); // every test's records, freed by nobody's wait
+    crate::threads::background(move || drop(normalized)); // every test's records, freed by nobody's wait
     Ok((sections, read))
 }
 
@@ -1675,7 +1675,7 @@ pub fn open_or_build_run_view<E>(
     let before = file_sha256(&run.evidence_path).ok();
     let report = analyze(run, None)?;
     let view = run_view_from_report(run, &report);
-    std::thread::spawn(move || drop(report));
+    crate::threads::background(move || drop(report));
     let after = file_sha256(&run.evidence_path).ok();
     if let Some(evidence) = before.filter(|_| after == before) {
         let _ = write_run_view(run, view.clone(), evidence);

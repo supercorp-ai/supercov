@@ -43,7 +43,6 @@ use std::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    thread::JoinHandle,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -188,7 +187,7 @@ pub struct DockerProxy {
     upstream: PathBuf,
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<crate::threads::Thread<()>>,
 }
 
 /// What every connection's handler reads and records.
@@ -252,10 +251,10 @@ impl DockerProxy {
         let thread = {
             let shared = Arc::clone(&shared);
             let stop = Arc::clone(&stop);
-            std::thread::Builder::new()
-                .name("supercov-docker-relay".into())
-                .spawn(move || accept(&listener, &shared, &stop))
-                .expect("a thread for the relay starts")
+            crate::threads::spawn_named("supercov-docker-relay", move || {
+                accept(&listener, &shared, &stop)
+            })
+            .expect("a thread for the relay starts")
         };
         Ok(Self {
             socket: socket.to_owned(),
@@ -320,7 +319,7 @@ impl DockerProxy {
         self.stop.store(true, Ordering::Release);
         let _ = std::os::unix::net::UnixStream::connect(&self.socket);
         // Always there: only `finish`, which takes the relay, takes it.
-        let _ = self.thread.take().map(JoinHandle::join);
+        let _ = self.thread.take().map(crate::threads::Thread::join);
         remove_socket(&self.socket);
     }
 }
@@ -349,11 +348,9 @@ fn accept(listener: &UnixListener, shared: &Arc<Shared>, stop: &AtomicBool) {
             Ok((client, _)) => {
                 let _ = client.set_nonblocking(false);
                 let shared = Arc::clone(shared);
-                let _ = std::thread::Builder::new()
-                    .name("supercov-docker-connection".into())
-                    .spawn(move || {
-                        let _ = relay_connection(client, &shared);
-                    });
+                let _ = crate::threads::background_named("supercov-docker-connection", move || {
+                    let _ = relay_connection(client, &shared);
+                });
             }
             // Nothing waiting, or a connection that failed before it was
             // taken: wait for the next one. Looking again every 10 ms woke
@@ -771,7 +768,7 @@ fn splice(
     let buffered = client_reader.buffer().to_vec();
     client_reader.consume(buffered.len());
     upstream_writer.write_all(&buffered)?;
-    let to_daemon = std::thread::spawn(move || {
+    let to_daemon = crate::threads::spawn(move || {
         let _ = io::copy(&mut client_reader, &mut upstream_writer);
         let _ = upstream_writer.shutdown(std::net::Shutdown::Write);
     });
@@ -1626,12 +1623,12 @@ mod tests {
         let listener = UnixListener::bind(socket).unwrap();
         let socket_directory = socket.parent().unwrap().to_owned();
         let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
+        crate::threads::background(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
                 let sender = sender.clone();
                 let socket_directory = socket_directory.clone();
-                std::thread::spawn(move || {
+                crate::threads::background(move || {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut writer = stream;
                     while let Ok(Some(head)) = read_head(&mut reader) {
@@ -2007,10 +2004,10 @@ mod tests {
         });
         let start = Arc::new(std::sync::Barrier::new(8));
         std::thread::scope(|scope| {
-            for worker in 0..8 {
+            let writers = (0..8).map(|worker| {
                 let shared = Arc::clone(&shared);
                 let start = Arc::clone(&start);
-                scope.spawn(move || {
+                crate::threads::spawn_scoped(scope, move || {
                     start.wait();
                     for index in 0..32 {
                         let id = format!("container-{worker}-{index}");
@@ -2029,8 +2026,12 @@ mod tests {
                             },
                         );
                     }
-                });
-            }
+                })
+            });
+            writers
+                .collect::<Vec<_>>()
+                .into_iter()
+                .for_each(|writer| writer.join().unwrap_or_else(crate::threads::rethrow));
         });
         let text = fs::read_to_string(&shared.settings.state).unwrap();
         let records = text

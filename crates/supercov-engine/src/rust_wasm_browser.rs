@@ -334,29 +334,27 @@ impl BrowserReader {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let token = token.to_owned();
-        let spawned = std::thread::Builder::new()
-            .name("supercov-browser-proxy".into())
-            .spawn(move || {
-                // Stopped only once the reader that started it is dropped.
-                loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            // An accepted socket keeps the listener's
-                            // non-blocking mode on macOS.
-                            let _ = stream.set_nonblocking(false);
-                            let token = token.clone();
-                            let upstream = Arc::clone(&upstream);
-                            std::thread::spawn(move || {
-                                let _ = relay(stream, &*upstream, &token);
-                            });
-                        }
-                        Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        let spawned = crate::threads::background_named("supercov-browser-proxy", move || {
+            // Stopped only once the reader that started it is dropped.
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        // An accepted socket keeps the listener's
+                        // non-blocking mode on macOS.
+                        let _ = stream.set_nonblocking(false);
+                        let token = token.clone();
+                        let upstream = Arc::clone(&upstream);
+                        crate::threads::background(move || {
+                            let _ = relay(stream, &*upstream, &token);
+                        });
                     }
-                    if flag.load(Ordering::Acquire) {
-                        break;
-                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
                 }
-            });
+                if flag.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
         spawned.expect("a thread can be started");
         Ok(Self {
             address,
@@ -1013,7 +1011,7 @@ mod tests {
         let address = upstream.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        std::thread::spawn(move || {
+        crate::threads::background(move || {
             for stream in upstream.incoming() {
                 let mut stream = stream.unwrap();
                 let request =
@@ -1307,7 +1305,7 @@ mod tests {
         // Takes each request and never answers it.
         let silent = TcpListener::bind("127.0.0.1:0").unwrap();
         let silent_address = silent.local_addr().unwrap();
-        std::thread::spawn(move || {
+        crate::threads::background(move || {
             let mut held = Vec::new();
             for stream in silent.incoming() {
                 held.push(stream.unwrap());
@@ -1318,7 +1316,7 @@ mod tests {
         let answering_address = answering.local_addr().unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        std::thread::spawn(move || {
+        crate::threads::background(move || {
             for stream in answering.incoming() {
                 let mut stream = stream.unwrap();
                 let request =

@@ -858,7 +858,7 @@ impl<W: Write> ParallelGzip<W> {
                 .enumerate()
                 .map(|(index, piece)| {
                     let ends = last && index + 1 == count;
-                    scope.spawn(move || {
+                    crate::threads::spawn_scoped(scope, move || {
                         let mut crc = crc32fast::Hasher::new();
                         crc.update(piece);
                         (deflate_piece(piece, ends), crc)

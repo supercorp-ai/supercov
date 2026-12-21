@@ -24,7 +24,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -581,7 +580,7 @@ fn now_ms() -> i64 {
 /// to stop, appending a window per take with anything in it.
 struct Poller {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<crate::threads::Thread<()>>,
 }
 
 impl Poller {
@@ -596,10 +595,10 @@ impl Poller {
     fn start_at(port: u16, path: String, windows: PathBuf) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
-            .name("supercov-worker-poller".into())
-            .spawn(move || poll(port, &path, &windows, &flag))
-            .ok();
+        let thread = crate::threads::spawn_named("supercov-worker-poller", move || {
+            poll(port, &path, &windows, &flag)
+        })
+        .ok();
         Self { stop, thread }
     }
 
@@ -876,7 +875,7 @@ fn inspector_port(url: &str) -> Option<u16> {
 /// other, credited alike.
 struct OtherWorkers {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Vec<PathBuf>>>,
+    thread: Option<crate::threads::Thread<Vec<PathBuf>>>,
 }
 
 impl OtherWorkers {
@@ -884,10 +883,10 @@ impl OtherWorkers {
     fn start(notes: PathBuf, windows: impl Fn(usize) -> PathBuf + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
-            .name("supercov-worker-others".into())
-            .spawn(move || watch_other_workers(&notes, &windows, &flag))
-            .ok();
+        let thread = crate::threads::spawn_named("supercov-worker-others", move || {
+            watch_other_workers(&notes, &windows, &flag)
+        })
+        .ok();
         Self { stop, thread }
     }
 
@@ -1984,7 +1983,7 @@ pub fn poll_reach(arguments: Vec<std::ffi::OsString>) -> i32 {
     let flag = Arc::clone(&stop);
     let reached = PathBuf::from(reached);
     let watched = named.clone();
-    let thread = std::thread::spawn(move || watch_reach(port, &watched, &reached, &flag));
+    let thread = crate::threads::spawn(move || watch_reach(port, &watched, &reached, &flag));
     while process_alive(pid) {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -2769,7 +2768,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = wrangler.id();
-        let reaper = std::thread::spawn(move || wrangler.wait());
+        let reaper = crate::threads::spawn(move || wrangler.wait());
         let windows = directory.join("worker-7.windows");
         assert_eq!(
             poll_wrangler(vec![
@@ -2799,7 +2798,7 @@ mod tests {
         let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (recorded, stopped) = (Arc::clone(&paths), Arc::clone(&stop));
-        std::thread::spawn(move || {
+        crate::threads::background(move || {
             while !stopped.load(Ordering::Acquire) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     std::thread::sleep(Duration::from_millis(10));
@@ -3512,7 +3511,7 @@ mod tests {
         let named = "src/lib.rs#0";
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
+        let server = crate::threads::spawn(move || {
             // Not an inspector: the connection is dropped before any answer.
             let (first, _) = listener.accept().unwrap();
             drop(first);
@@ -3555,7 +3554,7 @@ mod tests {
         drop(free);
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        let stopper = std::thread::spawn(move || {
+        let stopper = crate::threads::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             flag.store(true, Ordering::Release);
         });
@@ -3581,7 +3580,7 @@ mod tests {
         ) -> bool {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
-            let server = std::thread::spawn(move || {
+            let server = crate::threads::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
                 let mut socket = tungstenite::accept(stream).unwrap();
                 script(&mut socket);
@@ -3601,7 +3600,7 @@ mod tests {
         // Stopped while the Worker says nothing.
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        let stopper = std::thread::spawn(move || {
+        let stopper = crate::threads::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             flag.store(true, Ordering::Release);
         });
@@ -4093,7 +4092,7 @@ mod tests {
         let server_stop = Arc::clone(&stop);
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let client = stream.try_clone().unwrap();
-        let server = std::thread::spawn(move || {
+        let server = crate::threads::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut socket = tungstenite::accept(stream).unwrap();
             script(&mut socket, &server_stop, &client);
@@ -4352,7 +4351,7 @@ mod tests {
         // Nor can the runtime be enabled.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
+        let server = crate::threads::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut socket = tungstenite::accept(stream).unwrap();
             while socket.read().is_ok() {}

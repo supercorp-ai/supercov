@@ -419,11 +419,11 @@ pub fn gateway_with(model: &'static str, answerer: Answerer, faults: Faults) -> 
     );
     let seen: Seen = Arc::default();
     let record = Arc::clone(&seen);
-    thread::spawn(move || {
+    supercov_engine::threads::background(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let record = Arc::clone(&record);
-            thread::spawn(move || {
+            supercov_engine::threads::background(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();

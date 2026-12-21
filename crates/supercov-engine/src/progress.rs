@@ -14,7 +14,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread::JoinHandle,
 };
 #[cfg(unix)]
 use std::{io::Write, time::Duration};
@@ -38,7 +37,7 @@ fn status_output() -> Option<std::fs::File> {
 
 pub struct ProgressLine {
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    handle: Option<crate::threads::Thread<()>>,
 }
 
 impl ProgressLine {
@@ -59,7 +58,7 @@ impl ProgressLine {
         let mut output = status_output()?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
+        let handle = crate::threads::spawn(move || {
             std::thread::sleep(QUIET_PERIOD);
             if flag.load(Ordering::Relaxed) {
                 return;
@@ -84,7 +83,7 @@ impl Drop for ProgressLine {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         // Only this drop takes the handle, so it is always there to join.
-        let _ = self.handle.take().map(JoinHandle::join);
+        let _ = self.handle.take().map(crate::threads::Thread::join);
     }
 }
 
@@ -116,7 +115,7 @@ mod tests {
         let line = ProgressLine::start_on_terminal("proving the status line stays lock-free");
         std::thread::sleep(QUIET_PERIOD * 2);
         let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        crate::threads::background(move || {
             drop(line);
             let _ = sender.send(());
         });

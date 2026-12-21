@@ -1264,14 +1264,13 @@ pub fn merge_runs(
     // The archives are read off the publishing thread. Keep only the
     // metadata for compatibility checks and the packed rewritten records.
     let read = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                crate::threads::parallel_map_up_to(&inputs, 4, |input| {
-                    read_merge_input(input, merged_run_id)
-                })
+        crate::threads::spawn_scoped(scope, || {
+            crate::threads::parallel_map_up_to(&inputs, 4, |input| {
+                read_merge_input(input, merged_run_id)
             })
-            .join()
-            .unwrap_or_else(crate::threads::rethrow)
+        })
+        .join()
+        .unwrap_or_else(crate::threads::rethrow)
     });
     let (archives, names, mut shards): (Vec<_>, Vec<_>, Vec<_>) = read
         .into_iter()
@@ -2180,7 +2179,7 @@ mod tests {
         let names: Vec<String> = (0..THREADS)
             .map(|_| {
                 let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
+                crate::threads::spawn(move || {
                     barrier.wait();
                     (0..EACH).map(|_| temporary_name()).collect::<Vec<_>>()
                 })

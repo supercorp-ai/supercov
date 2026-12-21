@@ -253,18 +253,22 @@ fn page_digests(bytes: &[u8]) -> Vec<u8> {
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let per_worker = pages.div_ceil(workers).max(1);
     std::thread::scope(|scope| {
-        for (pages, digests) in bytes
+        // Every worker has a page: its share is never empty.
+        let running = bytes
             .chunks(per_worker * QUERY_INDEX_PAGE_SIZE)
             .zip(digests.chunks_mut(per_worker * 32))
-        {
-            // Every worker has a page: its share is never empty.
-            scope.spawn(move || {
-                pages
-                    .chunks(QUERY_INDEX_PAGE_SIZE)
-                    .zip(digests.chunks_exact_mut(32))
-                    .for_each(|(page, digest)| digest.copy_from_slice(&Sha256::digest(page)));
-            });
-        }
+            .map(|(pages, digests)| {
+                crate::threads::spawn_scoped(scope, move || {
+                    pages
+                        .chunks(QUERY_INDEX_PAGE_SIZE)
+                        .zip(digests.chunks_exact_mut(32))
+                        .for_each(|(page, digest)| digest.copy_from_slice(&Sha256::digest(page)));
+                })
+            })
+            .collect::<Vec<_>>();
+        running
+            .into_iter()
+            .for_each(|worker| worker.join().unwrap_or_else(crate::threads::rethrow));
     });
     digests
 }

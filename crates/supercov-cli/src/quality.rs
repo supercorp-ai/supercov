@@ -1510,27 +1510,23 @@ fn answer_all(
     let next = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
     let answers = std::sync::Mutex::new(BTreeMap::new());
-    std::thread::scope(|scope| {
-        for _ in 0..CONCURRENCY.min(pending.len()) {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((slot, request, bytes)) = pending.get(index) else {
-                        return;
-                    };
-                    let hash = digest(bytes);
-                    let answered = resolve(root, lane, agent, key, refresh, request, &hash)
-                        .map(|(entry, hit, warning)| (hash, entry, hit, warning));
-                    if progress {
-                        let count = finished.fetch_add(1, Ordering::Relaxed) + 1;
-                        eprintln!("[supercov] {lane}: {count}/{}", pending.len());
-                    }
-                    answers
-                        .lock()
-                        .expect("answers are only locked to insert one")
-                        .insert(*slot, answered);
-                }
-            });
+    supercov_engine::threads::run_workers(CONCURRENCY.min(pending.len()), || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some((slot, request, bytes)) = pending.get(index) else {
+                return;
+            };
+            let hash = digest(bytes);
+            let answered = resolve(root, lane, agent, key, refresh, request, &hash)
+                .map(|(entry, hit, warning)| (hash, entry, hit, warning));
+            if progress {
+                let count = finished.fetch_add(1, Ordering::Relaxed) + 1;
+                eprintln!("[supercov] {lane}: {count}/{}", pending.len());
+            }
+            answers
+                .lock()
+                .expect("answers are only locked to insert one")
+                .insert(*slot, answered);
         }
     });
     answers

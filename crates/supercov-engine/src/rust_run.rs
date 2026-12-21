@@ -585,7 +585,7 @@ fn run_direct_rust_timed(
         // Parse the text captured before the build while Cargo runs. The
         // command deadline covers the command alone, even if parsing ends last.
         let (run, expired, source_manifest) = std::thread::scope(|scope| {
-            let inputs = scope.spawn(move || source_inputs.manifest());
+            let inputs = crate::threads::spawn_scoped(scope, move || source_inputs.manifest());
             let deadline = crate::child_signal_guard::Deadline::start(
                 supervision.timeout,
                 supervision.termination_grace,

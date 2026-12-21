@@ -107,10 +107,13 @@ pub fn workers() -> usize {
 /// worker runs on the caller's thread alone.
 fn pool(workers: usize, work: impl Fn() + Sync) {
     std::thread::scope(|scope| {
-        for _ in 1..workers {
-            scope.spawn(&work);
-        }
+        let others = (1..workers)
+            .map(|_| crate::threads::spawn_scoped(scope, &work))
+            .collect::<Vec<_>>();
         work();
+        others
+            .into_iter()
+            .for_each(|other| other.join().unwrap_or_else(crate::threads::rethrow));
     });
 }
 
@@ -2684,7 +2687,7 @@ impl Drained {
         let text = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (sender, done) = std::sync::mpsc::channel();
         let filled = text.clone();
-        std::thread::spawn(move || {
+        crate::threads::background(move || {
             let mut chunk = [0u8; 8192];
             loop {
                 match pipe.read(&mut chunk) {
@@ -4260,7 +4263,7 @@ mod tests {
             let marker = request
                 .results
                 .with_file_name(crate::strong_driver::STOPPED_AT);
-            std::thread::spawn(move || {
+            crate::threads::spawn(move || {
                 while !done.load(Ordering::SeqCst) {
                     let started = std::fs::read_dir(&said)
                         .unwrap()
@@ -4333,7 +4336,7 @@ mod tests {
         let watcher = {
             let said = said.clone();
             let marker = marker.clone();
-            std::thread::spawn(move || {
+            crate::threads::spawn(move || {
                 let begun = Instant::now();
                 while begun.elapsed() < Duration::from_secs(300) {
                     let baselines = std::fs::read_dir(&said)
@@ -4396,7 +4399,7 @@ mod tests {
             .1
             .results
             .with_file_name(crate::strong_driver::STOPPED_AT);
-        let watcher = std::thread::spawn(move || {
+        let watcher = crate::threads::spawn(move || {
             let begun = Instant::now();
             while !plain.exists() && begun.elapsed() < Duration::from_secs(300) {
                 std::thread::sleep(Duration::from_millis(5));
@@ -4459,7 +4462,7 @@ mod tests {
         assert!(!alone.stopped && alone.status.is_some());
         // The stop shows a moment after: the end was the stop's.
         let marker = root.join(crate::strong_driver::STOPPED_AT);
-        let writer = std::thread::spawn(move || {
+        let writer = crate::threads::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             std::fs::write(marker, "0").unwrap();
         });
@@ -4519,7 +4522,7 @@ mod tests {
         unsafe { libc::kill(first, libc::SIGKILL) };
         // The stop, while the test and its daemon run: both end, in time.
         let marker = root.join(crate::strong_driver::STOPPED_AT);
-        let writer = std::thread::spawn(move || {
+        let writer = crate::threads::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
             std::fs::write(marker, "0").unwrap();
         });

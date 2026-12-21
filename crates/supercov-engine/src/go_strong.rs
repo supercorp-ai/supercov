@@ -237,15 +237,11 @@ fn on_workers<T: Send, R: Send>(
     }
     let queue = Mutex::new(items.into_iter().collect::<std::collections::VecDeque<_>>());
     let done = Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        (0..workers).for_each(|_| {
-            scope.spawn(|| {
-                while let Some(item) = { queue.lock().expect("queue").pop_front() } {
-                    let result = work(item);
-                    done.lock().expect("done").push(result);
-                }
-            });
-        });
+    crate::threads::run_workers(workers, || {
+        while let Some(item) = { queue.lock().expect("queue").pop_front() } {
+            let result = work(item);
+            done.lock().expect("done").push(result);
+        }
     });
     done.into_inner().expect("done")
 }
@@ -830,8 +826,8 @@ pub const GO_HIT_LIMIT: u64 = 1_000_000_000;
 /// The variable the runtime reads its active mutant from.
 const ACTIVE_MUTANT_ENV: &str = crate::strong_driver::ACTIVE_MUTANT;
 
-fn read_all<R: std::io::Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
+fn read_all<R: std::io::Read + Send + 'static>(mut reader: R) -> crate::threads::Thread<String> {
+    crate::threads::spawn(move || {
         let mut bytes = Vec::new();
         let _ = fs::read_to_end_from(&mut reader, &mut bytes);
         String::from_utf8_lossy(&bytes).into_owned()
@@ -1450,7 +1446,7 @@ fn run_helper(helper: &Path, root: &Path, request: &Value) -> Result<CheckAnswer
     let _registered = crate::child_signal_guard::register(&child);
     let input = serde_json::to_vec(request).expect("plain data serializes");
     let mut stdin = child.stdin.take().expect("piped");
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let writer = crate::threads::spawn(move || stdin.write_all(&input));
     let output = child
         .wait_with_output()
         .expect("a process started with its output piped can be waited on");

@@ -334,7 +334,7 @@ fn move_to_trash(
     Ok(Some(destination))
 }
 
-static BACKGROUND_SWEEP: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+static BACKGROUND_SWEEP: std::sync::Mutex<Option<crate::threads::Thread<()>>> =
     std::sync::Mutex::new(None);
 
 /// Empty the trash while the command runs.
@@ -359,7 +359,7 @@ pub fn sweep_trash_in_background(project_root: &Path) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let earlier = running.take();
-    *running = Some(std::thread::spawn(move || {
+    *running = Some(crate::threads::spawn(move || {
         if let Some(earlier) = earlier {
             let _ = earlier.join();
         }
@@ -1008,7 +1008,7 @@ pub(crate) fn archive_entries(
         .map_err(|error| error.to_string())?;
     let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
     let raw = crate::evidence_archive::write_canonical_archive(&entries, archive_path);
-    std::thread::spawn(move || drop(entries));
+    crate::threads::background(move || drop(entries));
     Ok((
         raw.map_err(|error| error.to_string())?,
         Archived {
@@ -1737,7 +1737,7 @@ fn remove_tree_on(root: &Path, threads: usize) -> io::Result<()> {
     std::thread::scope(|scope| {
         let workers = (0..threads.min(parts.len()).max(1))
             .map(|_| {
-                scope.spawn(|| -> io::Result<()> {
+                crate::threads::spawn_scoped(scope, || -> io::Result<()> {
                     loop {
                         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some((path, directory)) = parts.get(index) else {
@@ -2824,7 +2824,7 @@ mod tests {
             .map(|each| {
                 let root = root.clone();
                 let start = std::sync::Arc::clone(&start);
-                std::thread::spawn(move || {
+                crate::threads::spawn(move || {
                     start.wait();
                     let lock =
                         ProjectLock::acquire(&root, &format!("run-{each}"), "start").unwrap();
@@ -3283,12 +3283,12 @@ mod tests {
     #[test]
     fn waiting_for_the_trash_sweep_gives_up_only_past_its_patience() {
         let (release, wait) = std::sync::mpsc::channel::<()>();
-        *BACKGROUND_SWEEP.lock().unwrap() = Some(std::thread::spawn(move || {
+        *BACKGROUND_SWEEP.lock().unwrap() = Some(crate::threads::spawn(move || {
             let _ = wait.recv();
         }));
         assert!(!finish_background_sweep(Duration::ZERO));
         drop(release);
-        *BACKGROUND_SWEEP.lock().unwrap() = Some(std::thread::spawn(|| {
+        *BACKGROUND_SWEEP.lock().unwrap() = Some(crate::threads::spawn(|| {
             std::thread::sleep(Duration::from_millis(50));
         }));
         assert!(finish_background_sweep(Duration::from_secs(30)));

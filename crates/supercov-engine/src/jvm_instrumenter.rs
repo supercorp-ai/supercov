@@ -1628,7 +1628,7 @@ class Outer {
         for source in ["class C @Foo", "fun f() {}\n@get", "class C(@Bar"] {
             let (sent, received) = std::sync::mpsc::channel();
             let text = source.to_owned();
-            std::thread::spawn(move || {
+            crate::threads::background(move || {
                 let _ = sent.send(parse(&text, JvmLanguage::Kotlin).is_ok());
             });
             assert!(
