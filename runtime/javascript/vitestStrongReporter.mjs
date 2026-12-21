@@ -301,7 +301,11 @@ function forkThroughSpawner(ahead) {
         const child = spawner.process;
         if (!child?.connected)
             return resolve(spawnerStats);
+        // The spawner's channel is unreferenced: without a handle of its
+        // own the wait would let Node exit before the summary is written.
+        const alive = setInterval(() => { }, 1 << 30);
         const done = () => {
+            clearInterval(alive);
             child.off("message", answered);
             child.off("exit", done);
             resolve(spawnerStats);
