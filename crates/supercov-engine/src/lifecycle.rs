@@ -1327,7 +1327,6 @@ pub fn finalize_published_run(root: &Path, id: &str) -> Result<bool, LifecycleEr
     // run is removed when the next one recovers.
     remove_scratch_tree_deferred(root, &root.join(".supercov/evidence").join(id))?;
     remove_scratch_tree_deferred(root, &root.join(".supercov/work").join(id))?;
-    sweep_trash_in_background(root);
     Ok(true)
 }
 
