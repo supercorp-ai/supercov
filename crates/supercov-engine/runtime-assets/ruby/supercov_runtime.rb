@@ -476,7 +476,6 @@ module Supercov
       # without a call here. Emptied whenever a context starts or ends.
       @value_skip = []
       @builtins = {}
-      @vector_counts = {}
       @open = {}
       @loop_state = {}
       @pending_loops = {}
@@ -1298,15 +1297,17 @@ module Supercov
     end
 
     def vector(context, decision_id, digits, outcome)
-      key = [context, decision_id, digits]
-      return if @seen_vectors[key]
+      # Nested by context and decision, so a sighting allocates no key and
+      # hashes the decision's id once.
+      decisions = @seen_vectors[context]
+      seen = decisions && decisions[decision_id]
+      return if seen && seen[digits]
 
       @seen_lock.synchronize do
-        return if @seen_vectors[key]
+        seen = ((@seen_vectors[context] ||= {})[decision_id] ||= {})
+        return if seen[digits]
 
-        @seen_vectors[key] = true
-        count_key = [context, decision_id]
-        @vector_counts[count_key] = (@vector_counts[count_key] || 0) + 1
+        seen[digits] = true
       end
       # Written at once, so a test whose process ends during it (`exit!`, a
       # signal) keeps its decisions. The record is the one the encoder writes,
@@ -1740,49 +1741,59 @@ module Supercov
       loop_target = target["loop"]
       if loop_target
         enters = loop_target["until"] ? !truthy : truthy
-        state_key = [current_context, loop_target["id"]]
-        expecting_first = !@loop_state.key?(state_key) || @loop_state[state_key]
+        context = current_context
+        states = (@loop_state[context] ||= {})
+        id = loop_target["id"]
+        expecting_first = !states.key?(id) || states[id]
         if enters
-          hit(current_context, loop_target["entered"]) if expecting_first
-          @loop_state[state_key] = false
+          hit(context, loop_target["entered"]) if expecting_first
+          states[id] = false
         else
-          hit(current_context, loop_target["zero"]) if expecting_first
-          @loop_state[state_key] = true
+          hit(context, loop_target["zero"]) if expecting_first
+          states[id] = true
         end
       end
       value
     end
 
     # for-loop head: the next body probe decides between zero and entered.
+    # Loop states and the loops a phase has pending are kept per context,
+    # then per loop: a probe allocates no key, and a phase's end takes its
+    # own pending loops without looking at every other phase's.
     def probe_for(key, collection)
+      context = current_context
       target = @probes[key]
-      state_key = [current_context, target["id"]]
-      hit(current_context, target["zero"]) if @loop_state[state_key] == :pending
-      @loop_state[state_key] = :pending
-      @settle_lock.synchronize { @pending_loops[state_key] = target["zero"] }
+      id = target["id"]
+      zero = target["zero"]
+      states = (@loop_state[context] ||= {})
+      hit(context, zero) if states[id] == :pending
+      states[id] = :pending
+      @settle_lock.synchronize { (@pending_loops[context] ||= {})[id] = zero }
       collection
     end
 
     def probe_for_body(key)
+      context = current_context
       target = @probes[key]
-      state_key = [current_context, target["id"]]
-      hit(current_context, target["entered"]) if @loop_state[state_key] == :pending
-      @loop_state[state_key] = :entered
-      @settle_lock.synchronize { @pending_loops.delete(state_key) } if @pending_loops.key?(state_key)
+      id = target["id"]
+      states = (@loop_state[context] ||= {})
+      hit(context, target["entered"]) if states[id] == :pending
+      states[id] = :entered
+      pending = @pending_loops[context]
+      @settle_lock.synchronize { @pending_loops[context]&.delete(id) } if pending&.key?(id)
       nil
     end
 
     # A loop reached for the last time in a phase and never entered ran zero
     # times; nothing reaches it again to say so, so the phase's end does.
     def settle_loops(context)
-      settled = @settle_lock.synchronize do
-        ending = @pending_loops.select { |(ctx, _), _| ctx == context }
-        ending.each_key { |state_key| @pending_loops.delete(state_key) }
-        ending
-      end
-      settled.each do |(ctx, id), zero|
-        hit(ctx, zero)
-        @loop_state[[ctx, id]] = :settled
+      settled = @settle_lock.synchronize { @pending_loops.delete(context) }
+      return unless settled
+
+      states = (@loop_state[context] ||= {})
+      settled.each do |id, zero|
+        hit(context, zero)
+        states[id] = :settled
       end
     end
 
