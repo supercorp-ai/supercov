@@ -340,6 +340,76 @@ fn minifier_options() -> MinifierOptions {
     }
 }
 
+/// The built-ins oxc's minifier takes to have no effects when their
+/// arguments have none, though the language has each throw on some
+/// argument: `decodeURI` a `URIError` on malformed input, `Object.keys` a
+/// `TypeError` on `null`, `isNaN` and `Math`'s methods on a `BigInt`,
+/// `String.fromCodePoint` a `RangeError` on `-1`, `String` and the
+/// coercing functions run an object's own `toString`. A call to one is
+/// dropped where its value is unused, and with it the `try` around it: on
+/// hono, every mutant of a `try { decodeURI(path) } catch` compiled to the
+/// original, though its tests kill them.
+const THROWING_BUILT_INS: [&str; 29] = [
+    "decodeURI",
+    "decodeURIComponent",
+    "encodeURI",
+    "encodeURIComponent",
+    "escape",
+    "isFinite",
+    "isNaN",
+    "parseFloat",
+    "parseInt",
+    "Array",
+    "ArrayBuffer",
+    "Date",
+    "Math",
+    "Number",
+    "Object",
+    "String",
+    "Symbol",
+    "URL",
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
+];
+
+/// Declares each of `THROWING_BUILT_INS` that `source` names as a variable of
+/// the program, read from the global object, ahead of everything else. The
+/// minifier assumes nothing of a call to a variable, so every such call is
+/// kept, in both programs alike.
+fn bind_throwing_built_ins<'a>(
+    allocator: &'a Allocator,
+    program: &mut oxc_ast::ast::Program<'a>,
+    source: &str,
+    source_type: oxc_span::SourceType,
+) {
+    let named = THROWING_BUILT_INS
+        .iter()
+        .filter(|name| source.contains(**name))
+        .map(|name| format!("{name} = globalThis.{name}"))
+        .collect::<Vec<_>>();
+    if named.is_empty() {
+        return;
+    }
+    let declarations = allocator.alloc_str(&format!("var {};", named.join(", ")));
+    // Declarations of global names, each read from the global object: they
+    // parse in any program.
+    let mut body = Parser::new(allocator, declarations, source_type)
+        .parse()
+        .program
+        .body;
+    body.extend(program.body.drain(..));
+    program.body = body;
+}
+
 /// `source` compiled with `mutant` applied (the original where `None`):
 /// `None` where it does not parse, the mutant's node is not found, the
 /// program has an early error, or the transform reports one.
@@ -361,6 +431,7 @@ pub(crate) fn compile(file: &str, source: &str, mutant: Option<&LedgerMutant>) -
     {
         return None;
     }
+    bind_throwing_built_ins(&allocator, &mut program, source, source_type);
     // `enum`s are evaluated as the transform needs them to erase them.
     let semantic = SemanticBuilder::new()
         .with_check_syntax_error(true)
@@ -436,6 +507,48 @@ mod tests {
                 "false ConditionalExpression:false".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn a_built_in_that_can_throw_is_not_compiled_away() {
+        // `decodeURI` throws a `URIError` on malformed input, and a try/catch
+        // around it decides what happens next; the minifier takes it to have
+        // no effects and drops the call, the try and the catch alike.
+        let source = "export function f(path) {\n  try {\n    decodeURI(path)\n  } catch {\n    throw new Error('bad')\n  }\n  return path\n}\n";
+        assert_eq!(equivalent_ones("src/a.ts", source), Vec::<String>::new());
+        // The same for each built-in that throws on some argument: the
+        // object's methods (`Object.keys(null)`), the coercing globals
+        // (`isNaN(1n)`) and the code point ones (`String.fromCodePoint(-1)`).
+        for call in [
+            "decodeURIComponent(x)",
+            "encodeURI(x)",
+            "encodeURIComponent(x)",
+            "escape(x)",
+            "isFinite(x)",
+            "isNaN(x)",
+            "parseFloat(x)",
+            "parseInt(x)",
+            "String(x)",
+            "Object.keys(x)",
+            "Object.getPrototypeOf(x)",
+            "String.fromCodePoint(x)",
+            "Symbol.keyFor(x)",
+            "Math.abs(x)",
+            "Number.parseInt(x)",
+            "Date.parse(x)",
+            "URL.canParse(x)",
+            "Int8Array.of(x)",
+            "BigInt64Array.of(x)",
+        ] {
+            let source = format!(
+                "export function f(x) {{\n  try {{\n    {call}\n  }} catch {{\n    return 1\n  }}\n  return 2\n}}\n"
+            );
+            assert_eq!(
+                equivalent_ones("src/a.js", &source),
+                Vec::<String>::new(),
+                "{call}"
+            );
+        }
     }
 
     #[test]
