@@ -15,6 +15,10 @@ on:
         description: "Space-separated projects of scripts/speed/languages.mjs (default: all)"
         required: false
         default: ""
+      supercov_ref:
+        description: "The revision Supercov is built from (default: the one dispatched)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -34,6 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ inputs.supercov_ref || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
