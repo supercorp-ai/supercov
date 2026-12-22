@@ -1,0 +1,1 @@
+- Java and Kotlin with Maven: a coverage run after a mutation run no longer fails with "Provider com.supercorp.supercov.SupercovStrong not found".

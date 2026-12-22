@@ -24846,6 +24846,17 @@ fn java_mutants_are_listed_weighed_and_run_in_the_build_s_test_jvm() {
         help.stdout()
             .contains("Usage: supercov runs <run-id> mutants pit")
     );
+
+    // A coverage run after a strong pass starts from its build output, where
+    // the pass's filter was still named and its class gone: no test ran.
+    let measured = project.supercov(&["--", "mvn", "-q", "test"]);
+    assert_eq!(
+        measured.code(),
+        0,
+        "{}{}",
+        measured.stdout(),
+        measured.stderr()
+    );
 }
 
 /// `mutants pit` against runs it cannot join: a run that listed no
