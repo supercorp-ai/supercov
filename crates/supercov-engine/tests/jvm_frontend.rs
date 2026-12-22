@@ -1987,7 +1987,8 @@ public class Suite {
 
 /// What a mutant's verdict says when its test never ends, at a switch or
 /// away from one, takes the heap, fails without the mutant or only the first
-/// time it is run; and when its tests are run in parts by both JVMs.
+/// time it is run, or takes longer here than its limit allows without the
+/// mutant too; and when its tests are run in parts by both JVMs.
 #[test]
 fn a_mutant_is_judged_by_what_it_does_to_a_test_that_passes_without_it() {
     let _building = common::building();
@@ -2032,6 +2033,12 @@ public class Suite {
     throw new AssertionError("always");
   }
 
+  // Takes longer than its limit, which a measured run of 1 ms gives.
+  public static void isSlowerHere() throws Exception {
+    boolean on = Supercov.on(0, 9);
+    Thread.sleep(on ? 5600 : 5500);
+  }
+
   public static void failsTheFirstTime() throws Exception {
     // Of all the JVMs: the class path is the build's.
     String here = Suite.class.getProtectionDomain().getCodeSource().getLocation().getPath();
@@ -2049,9 +2056,10 @@ public class Suite {
         "T\t0\tSuite\tpasses\t3000\nT\t1\tSuite\tkills\t3000\nT\t2\tSuite\tloopsAtItsSwitch\t1\n\
          T\t3\tSuite\tloopsElsewhere\t1\nT\t4\tSuite\ttakesTheHeap\t1\nT\t5\tSuite\tfails\t1\n\
          T\t6\tSuite\tfailsTheFirstTime\t1\nT\t7\tSuite\tpasses\t3000\n\
+         T\t8\tSuite\tisSlowerHere\t1\n\
          M\t0\tkilled\t0\t1\t.\t0,1,7\nM\t1\tswitch\t0\t2\t.\t2\nM\t2\telsewhere\t0\t3\t.\t3\n\
          M\t3\theap\t0\t4\t.\t4\nM\t4\tfirst\t0\t6\t.\t6\nM\t5\tparts\t0\t7\t.\t0,1,7\n\
-         M\t6\tunpassable\t0\t8\t.\t5\n",
+         M\t6\tunpassable\t0\t8\t.\t5\nM\t7\tslower\t0\t9\t.\t8\n",
     );
     run_pass(&java, &root, &["-Xmx128m"]);
     let results = std::fs::read_to_string(root.join("pass/results")).expect("results");
@@ -2075,6 +2083,7 @@ public class Suite {
         ("heap", "timeout", 1, Some("the mutant ")),
         ("first", "survived", 1, None),
         ("parts", "survived", 3, None),
+        ("slower", "survived", 1, None),
         ("unpassable", "survived", 0, Some("no-passing-candidate")),
     ] {
         let verdict = verdict(id);

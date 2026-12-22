@@ -138,6 +138,8 @@ public final class SupercovStrongPass {
     public boolean failed;
     boolean timedOut;
     public boolean mutantTimeout;
+    /** The limit the run was ended at, in milliseconds; 0 where none was. */
+    long endedAt;
     boolean heapExhausted;
     public String reason;
 
@@ -1017,23 +1019,46 @@ public final class SupercovStrongPass {
         profile.firstRunNanos += System.nanoTime() - run;
       }
       if (outcome.timedOut || outcome.mutantTimeout) {
-        if (!known && (baseline(test).timedOut || !test.baseline)) {
-          // Not the mutant's doing, or this JVM's by now: no verdict here.
-          baselineFirst(test);
-          return verdict.untrusted();
-        }
+        long ended = outcome.endedAt;
+        boolean still = outcome.timedOut;
         if (!known) {
+          if (baseline(test).timedOut || !test.baseline) {
+            // Not the mutant's doing, or this JVM's by now: no verdict here.
+            baselineFirst(test);
+            return verdict.untrusted();
+          }
           test.once = true;
           shareBaseline(test);
+        } else if (ended > 0) {
+          slower(test);
         }
+        // The limit comes from the measured run or another JVM, and a test
+        // of seconds takes several times as long in one that compiles less
+        // or shares its processors. Where it takes half its limit or more
+        // here without the mutant, being ended there says nothing of the
+        // mutant: it runs again, to the limit of the time it takes here.
+        for (int i = 0; test.millis() * 2 > ended && ended > 0 && i < LONGER_LIMITS; i++) {
+          outcome = execute(test, true, mutant.file, mutant.index);
+          profile.runs++;
+          still |= outcome.timedOut;
+          ended = outcome.endedAt;
+          if (ended > 0) {
+            slower(test);
+          }
+        }
+        if (still) {
+          verdict.untrusted();
+        }
+      }
+      if (outcome.timedOut || outcome.mutantTimeout) {
         verdict.end(
             "timeout",
             test.name,
             outcome.timedOut
                 ? "ran past its time limit"
                 : "the mutant passed its evaluation limit");
-        // Its thread ended, or never will.
-        return outcome.timedOut ? verdict.untrusted() : verdict;
+        // A thread that never ends has left the verdict untrusted above.
+        return verdict;
       }
       if (outcome.failed) {
         long confirm = System.nanoTime();
@@ -1093,6 +1118,26 @@ public final class SupercovStrongPass {
     profile.baselines++;
     profile.baselineNanos += System.nanoTime() - before;
     return outcome;
+  }
+
+  /** How often a mutant runs again to a longer limit. */
+  private static final int LONGER_LIMITS = 3;
+
+  /**
+   * Runs {@code test} without a mutant for how long it takes here, after a
+   * mutant's run was ended at its limit: kept where it passes and takes
+   * longer than was known.
+   */
+  private void slower(Test test) {
+    long before = System.nanoTime();
+    Outcome outcome = execute(test, false, -1, -1);
+    long millis = (System.nanoTime() - before) / 1_000_000L;
+    profile.baselines++;
+    profile.baselineNanos += System.nanoTime() - before;
+    if (!outcome.failed && !outcome.timedOut && millis > test.baselineMillis) {
+      test.baselineMillis = millis;
+      shareBaseline(test);
+    }
   }
 
   /** How many tests failed without a mutant after one, until every test is suspect. */
@@ -1321,7 +1366,7 @@ public final class SupercovStrongPass {
     try {
       worker.start();
       if (mutated) {
-        await(worker, test, switches);
+        outcome.endedAt = await(worker, test, switches);
       } else {
         // A baseline gets a minute more: nothing may have measured it yet.
         worker.join(test.limitMillis() + 60_000L);
@@ -1358,14 +1403,15 @@ public final class SupercovStrongPass {
   /**
    * Waits for a test run with a mutant, until its limit. Time it did not get
    * a processor in is not its own: a pass runs more JVMs than usual while
-   * some wait. Past the limit the mutant's next evaluation ends the test.
+   * some wait. Past the limit the mutant's next evaluation ends the test:
+   * the limit, where it came to that, or 0.
    */
-  private static void await(Thread worker, Test test, Switches switches)
+  private static long await(Thread worker, Test test, Switches switches)
       throws InterruptedException {
     long started = System.nanoTime();
     worker.join(test.expectedMillis());
     if (!worker.isAlive()) {
-      return;
+      return 0;
     }
     String end = System.getProperty(END);
     File waiting = end == null ? null : waiting(new File(end));
@@ -1373,12 +1419,14 @@ public final class SupercovStrongPass {
       taken(waiting);
     }
     long limit = test.limitMillis();
+    long ended = 0;
     while (worker.isAlive()) {
       long wall = (System.nanoTime() - started) / 1_000_000L;
       if (wall >= limit
           && (wall >= limit * 3 / 2
               || worker.getState() != Thread.State.RUNNABLE
               || processorMillis(worker) >= limit)) {
+        ended = limit;
         switches.expire();
         settle(worker);
         break;
@@ -1388,6 +1436,7 @@ public final class SupercovStrongPass {
     if (waiting != null) {
       waiting.delete();
     }
+    return ended;
   }
 
   /** How long the thread has had a processor; no limit where nothing says. */
