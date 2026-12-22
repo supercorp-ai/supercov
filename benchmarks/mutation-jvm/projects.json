@@ -7,7 +7,7 @@
     "targets": "org.apache.commons.cli.*",
     "junit5": true,
     "jdk": "21",
-    "shards": 2
+    "shards": 1
   },
   "commons-csv": {
     "repository": "https://github.com/apache/commons-csv.git",
@@ -17,7 +17,7 @@
     "targets": "org.apache.commons.csv.*",
     "junit5": true,
     "jdk": "21",
-    "shards": 3
+    "shards": 1
   },
   "typetools": {
     "repository": "https://github.com/jhalterman/typetools.git",
@@ -39,7 +39,7 @@
     "targets": "com.squareup.kotlinpoet.*",
     "junit5": false,
     "jdk": "17",
-    "shards": 12
+    "shards": 3
   },
   "picnic": {
     "repository": "https://github.com/JakeWharton/picnic.git",

@@ -310,7 +310,8 @@ of its own, so the statement around it records only that the lambda was
 made: `map.put(Character.class, s -> …)` runs once, as the class loads, and
 the tests that convert a character later run the body. A mutant in such a
 body is linked to no point: every test is its candidate, unless its value
-probe recorded where it ran. commons-cli's `TypeHandler` had a violation of
+probe, or in Kotlin the reach mark before the innermost statement around it
+(`kotlin_statement_around`), recorded where it ran. commons-cli's `TypeHandler` had a violation of
 this kind before.
 
 ## Validation

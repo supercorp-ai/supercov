@@ -227,7 +227,8 @@ pub enum ProbeKind {
     Return,
     /// A Kotlin expression body's evaluation: `ran`. It has no statement
     /// point, so this is what says which tests reached the mutants in it
-    /// (`kotlin_expression_bodies`).
+    /// (`kotlin_expression_bodies`); or a statement's, where that has none
+    /// (`kotlin_statement_around`).
     Reach,
 }
 
@@ -1272,6 +1273,30 @@ pub fn kotlin_expression_bodies(tree: &tree_sitter::Tree, source: &str) -> Vec<R
     }
     found.sort_unstable();
     found
+}
+
+/// The innermost statement of a Kotlin block or lambda around `range`, with
+/// no function, lambda or class between them: where it starts, a reach mark
+/// says that what `range` is in ran (`jvm_strong::probe_edits`). An `if`'s
+/// condition in a getter's block or in a lambda has no other.
+pub fn kotlin_statement_around(tree: &tree_sitter::Tree, range: Range) -> Option<Range> {
+    let mut node = tree
+        .root_node()
+        .named_descendant_for_byte_range(range.0, range.1)
+        .expect("a mutant's range is in its file");
+    loop {
+        if matches!(
+            node.kind(),
+            "function_declaration" | "anonymous_function" | "class_body" | "object_literal"
+        ) {
+            return None;
+        }
+        let parent = node.parent()?;
+        if matches!(parent.kind(), "block" | "lambda_literal") {
+            return Some((node.start_byte(), node.end_byte()));
+        }
+        node = parent;
+    }
 }
 
 /// Enumerates one file's mutants.

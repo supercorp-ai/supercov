@@ -13,7 +13,7 @@ use std::path::Path;
 
 use crate::coverage_analysis::PointKind;
 use crate::jvm_instrumenter::JvmLanguage;
-use crate::jvm_mutants::{JvmMutant, ProjectIndex};
+use crate::jvm_mutants::{JvmMutant, ProjectIndex, Range};
 use crate::mutant_list::{CandidateMutant, MutantOperator};
 
 /// Whether a run's file is Java or Kotlin, by its name.
@@ -95,7 +95,7 @@ pub fn probe_edits(
     source: &str,
     mutants: &[JvmMutant],
     listed: &mut [CandidateMutant],
-    bodies: &[crate::jvm_mutants::Range],
+    reach: &ReachSpans,
     next_probe: &mut u64,
 ) -> (
     Vec<crate::go_instrumenter::GoEdit>,
@@ -154,12 +154,48 @@ pub fn probe_edits(
             },
         );
     }
-    for body in bodies {
+    let mut place = |span: Range, statement: bool| {
         reach_probe(
-            file, source, *body, mutants, listed, next_probe, &mut edits, &mut sites,
+            file, source, span, statement, mutants, listed, next_probe, &mut edits, &mut sites,
         );
-    }
+    };
+    reach.bodies.iter().for_each(|body| place(*body, false));
+    // The innermost first: a mutant takes the closest one around it.
+    let mut statements = reach.statements.iter().flatten().collect::<Vec<_>>();
+    statements.sort_by_key(|(start, end)| (end - start, *start));
+    statements.dedup();
+    statements.iter().for_each(|span| place(**span, true));
     (edits, sites)
+}
+
+/// Where a Kotlin file's reach probes can go; none in a Java file, whose
+/// every mutant has a point.
+#[derive(Default)]
+pub struct ReachSpans {
+    /// `jvm_mutants::kotlin_expression_bodies`.
+    pub bodies: Vec<Range>,
+    /// Each mutant's `jvm_mutants::kotlin_statement_around`.
+    pub statements: Vec<Option<Range>>,
+}
+
+impl ReachSpans {
+    pub fn of(
+        language: JvmLanguage,
+        tree: &tree_sitter::Tree,
+        source: &str,
+        mutants: &[JvmMutant],
+    ) -> Self {
+        match language {
+            JvmLanguage::Java => Self::default(),
+            JvmLanguage::Kotlin => Self {
+                bodies: crate::jvm_mutants::kotlin_expression_bodies(tree, source),
+                statements: mutants
+                    .iter()
+                    .map(|mutant| crate::jvm_mutants::kotlin_statement_around(tree, mutant.range))
+                    .collect(),
+            },
+        }
+    }
 }
 
 /// A Kotlin expression body's reach probe, `= kotlin.run { …reach(slot);
@@ -171,11 +207,16 @@ pub fn probe_edits(
 /// the function, and a suspending call still suspends. The probe opens
 /// outside every wrapper at the body's start and closes outside every one
 /// at its end (a braced `if` branch included).
+///
+/// Of a `statement` it is `…reach(slot); ` before it, and a mutant deferred
+/// in a lambda around the whole statement takes it too: it runs as the
+/// statement does, whenever the lambda is called.
 #[allow(clippy::too_many_arguments)]
 fn reach_probe(
     file: &str,
     source: &str,
-    body: crate::jvm_mutants::Range,
+    body: Range,
+    statement: bool,
     mutants: &[JvmMutant],
     listed: &mut [CandidateMutant],
     next_probe: &mut u64,
@@ -196,7 +237,10 @@ fn reach_probe(
             && link.function.is_none()
             && link.compare.is_none()
             && link.probe.is_none();
-        if inside && unlinked && mutant.deferred.is_none() {
+        let runs_with_it = mutant
+            .deferred
+            .is_none_or(|lambda| statement && lambda.0 <= body.0 && body.1 <= lambda.1);
+        if inside && unlinked && runs_with_it {
             link.probe = Some(site.clone());
             linked = true;
         }
@@ -206,16 +250,23 @@ fn reach_probe(
     }
     *next_probe += 1;
     let slot = *next_probe;
+    let mark = format!("{PROBES}.wreach({slot}); ");
     edits.push(crate::go_instrumenter::GoEdit {
         at: body.0,
         rank: -1_000,
-        text: format!("kotlin.run {{ {PROBES}.wreach({slot}); "),
+        text: if statement {
+            mark
+        } else {
+            format!("kotlin.run {{ {mark}")
+        },
     });
-    edits.push(crate::go_instrumenter::GoEdit {
-        at: body.1,
-        rank: 10_000_000,
-        text: " }".to_owned(),
-    });
+    if !statement {
+        edits.push(crate::go_instrumenter::GoEdit {
+            at: body.1,
+            rank: 10_000_000,
+            text: " }".to_owned(),
+        });
+    }
     sites.insert(
         slot,
         ValueSite {
@@ -1650,7 +1701,14 @@ mod tests {
     #[test]
     fn a_probe_with_nothing_to_place_takes_its_slot_alone() {
         let mut next_probe = 4;
-        let (edits, sites) = probe_edits("src/A.java", TWICE, &[], &mut [], &[], &mut next_probe);
+        let (edits, sites) = probe_edits(
+            "src/A.java",
+            TWICE,
+            &[],
+            &mut [],
+            &ReachSpans::default(),
+            &mut next_probe,
+        );
         assert!(edits.is_empty() && sites.is_empty());
         assert_eq!(next_probe, 4);
         let mut probed = twice_mutants()
@@ -1664,7 +1722,7 @@ mod tests {
             TWICE,
             &[probed],
             &mut [],
-            &[],
+            &ReachSpans::default(),
             &mut next_probe,
         );
         assert!(edits.is_empty());
@@ -1742,13 +1800,17 @@ mod tests {
             candidate(&mutants[5], &[]),
             candidate(&mutants[6], &[]),
         ];
+        let spans = ReachSpans {
+            bodies: vec![body],
+            statements: Vec::new(),
+        };
         let mut next_probe = 0;
         let (edits, sites) = probe_edits(
             "src/A.kt",
             source,
             &mutants,
             &mut listed,
-            &[body],
+            &spans,
             &mut next_probe,
         );
         assert_eq!(next_probe, 1);
@@ -1769,20 +1831,100 @@ mod tests {
             source,
             &mutants,
             &mut listed,
-            &[body],
+            &spans,
             &mut next_probe,
         );
         assert!(edits.is_empty() && sites.is_empty());
         assert_eq!(next_probe, 1);
         // A body in a file with no mutants: nothing to place, no probe.
-        let (edits, sites) =
-            probe_edits("src/A.kt", source, &[], &mut [], &[body], &mut next_probe);
+        let (edits, sites) = probe_edits("src/A.kt", source, &[], &mut [], &spans, &mut next_probe);
         assert!(edits.is_empty() && sites.is_empty());
         assert_eq!(next_probe, 1);
         assert_eq!(
             crate::jvm_strong::value_outcomes(crate::jvm_mutants::ProbeKind::Reach, 1),
             ["ran"]
         );
+    }
+
+    /// A condition in a getter's block, in a lambda and in an `init` block
+    /// has a reach mark before the innermost statement that holds it, one
+    /// for all of a statement's; one in a property's own value has none, nor
+    /// one a local function's expression body, or a lambda's, would run.
+    #[test]
+    fn a_kotlin_condition_with_no_point_has_its_statement_s_reach_mark() {
+        let source = "class A(val on: Boolean, val up: Boolean) {\n  val name: String get() {\n    if (on || up) return \"v\"\n    return \"w\"\n  }\n  fun g() { val size by lazy {\n    if (on) 1 else if (up) 2 else 3\n  } }\n  val plain = if (on) 1 else 2\n  fun f() { fun local() = on == up }\n}\n";
+        let tree = crate::jvm_instrumenter::parse(source, JvmLanguage::Kotlin).unwrap();
+        let mutants = crate::jvm_mutants::enumerate(
+            source,
+            &tree,
+            JvmLanguage::Kotlin,
+            &ProjectIndex::of([("A.kt", source)]),
+        );
+        let mut listed = mutants
+            .iter()
+            .map(|mutant| candidate(mutant, &[]))
+            .collect::<Vec<_>>();
+        let spans = ReachSpans::of(JvmLanguage::Kotlin, &tree, source, &mutants);
+        let (edits, _) = probe_edits("A.kt", source, &mutants, &mut listed, &spans, &mut 0);
+        let text = crate::jvm_instrumenter::rewrite_plain(source, &edits);
+        for marked in [
+            "reach(N); if (on || up)",
+            "reach(N); if (on) 1 else if (up)",
+        ] {
+            let numbered =
+                (0..20).any(|slot| text.contains(&marked.replace('N', &slot.to_string())));
+            assert!(numbered, "{marked}: {text}");
+        }
+        assert!(text.contains("val plain = if (on)"), "{text}");
+        let probe = |line: u32, text: &str| {
+            listed
+                .iter()
+                .find(|mutant| mutant.start.0 == line && mutant.original == text)
+                .unwrap_or_else(|| panic!("{line} {text}"))
+                .probe
+                .clone()
+        };
+        assert_eq!(probe(3, "on"), probe(3, "up"));
+        assert!(probe(3, "on").is_some_and(|site| site.ends_with("#reach")));
+        assert_eq!(probe(7, "on"), probe(7, "up"));
+        assert_eq!(probe(9, "on"), None);
+        let at = source.find("on == up").expect("the local function's body");
+        let around = |range| crate::jvm_mutants::kotlin_statement_around(&tree, range);
+        assert_eq!(around((at, at + 2)), None);
+        assert_eq!(around((0, source.len())), None);
+    }
+
+    /// A condition in a lambda that runs later takes the mark inside the
+    /// lambda, not the one before the statement that makes it.
+    #[test]
+    fn a_condition_in_a_lambda_that_runs_later_is_marked_inside_it() {
+        let source = "class A(val on: Boolean, val up: Boolean, val run: Later) {\n  val made: Int get() {\n    if (on) run.later {\n      if (up) go()\n    }\n    if (on) go()\n    return 1\n  }\n}\n";
+        let tree = crate::jvm_instrumenter::parse(source, JvmLanguage::Kotlin).unwrap();
+        let mutants = crate::jvm_mutants::enumerate(
+            source,
+            &tree,
+            JvmLanguage::Kotlin,
+            &ProjectIndex::of([("A.kt", source)]),
+        );
+        let mut listed = mutants
+            .iter()
+            .map(|mutant| candidate(mutant, &[]))
+            .collect::<Vec<_>>();
+        let spans = ReachSpans::of(JvmLanguage::Kotlin, &tree, source, &mutants);
+        probe_edits("A.kt", source, &mutants, &mut listed, &spans, &mut 0);
+        let at = |line: u32| {
+            mutants
+                .iter()
+                .zip(&listed)
+                .find(|(mutant, _)| mutant.start.0 == line && mutant.original.len() == 2)
+                .unwrap_or_else(|| panic!("line {line}"))
+        };
+        assert!(at(4).0.deferred.is_some());
+        assert!(at(3).0.deferred.is_none());
+        let site = |line: u32| at(line).1.probe.clone().expect("a reach mark");
+        assert!(site(4).ends_with("#reach"));
+        assert_ne!(site(3), site(4));
+        assert_ne!(site(4), site(6));
     }
 
     /// A mutant deferred in a lambda its statement holds has no statement
