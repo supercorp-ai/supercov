@@ -599,11 +599,30 @@ jobs:
           # The merge's base too: a pull request's changed lines are read
           # against it.
           fetch-depth: 2
-      - uses: actions/download-artifact@v5
+      # Listing artifacts can fail on a reset connection (ECONNRESET), which
+      # failed a whole merge once its slices had passed: each download is
+      # tried once more on a new connection.
+      - id: self-first
+        uses: actions/download-artifact@v5
+        continue-on-error: true
         with:
           name: supercov-self-${{ matrix.os }}
           path: ${{ runner.temp }}/self
-      - uses: actions/download-artifact@v5
+      - if: steps.self-first.outcome != 'success'
+        uses: actions/download-artifact@v5
+        with:
+          name: supercov-self-${{ matrix.os }}
+          path: ${{ runner.temp }}/self
+      - id: runs-first
+        uses: actions/download-artifact@v5
+        continue-on-error: true
+        with:
+          pattern: run-${{ matrix.os }}-*
+          path: ${{ runner.temp }}/runs
+      - if: steps.runs-first.outcome != 'success'
+        run: rm -rf "$RUNNER_TEMP/runs"
+      - if: steps.runs-first.outcome != 'success'
+        uses: actions/download-artifact@v5
         with:
           pattern: run-${{ matrix.os }}-*
           path: ${{ runner.temp }}/runs
