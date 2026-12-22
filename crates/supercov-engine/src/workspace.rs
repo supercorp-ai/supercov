@@ -4707,6 +4707,47 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A reused path the copy cannot leave out -- inside a nested
+    /// node_modules, which is cloned whole -- still replaces what the clone
+    /// brought in, a directory or a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_reused_path_inside_a_cloned_directory_replaces_the_clone() {
+        let root = project();
+        let modules = root.join("packages/app/node_modules");
+        fs::create_dir_all(modules.join(".cache")).unwrap();
+        fs::write(modules.join(".cache/a"), "project").unwrap();
+        fs::write(modules.join("pkg.txt"), "project").unwrap();
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        let first = prepare_cached_workspace(&root, &lock, &[]).unwrap();
+        let copied = first.join("packages/app/node_modules");
+        fs::remove_file(copied.join(".cache/a")).unwrap();
+        fs::write(copied.join(".cache/b"), "reused").unwrap();
+        fs::remove_file(copied.join("pkg.txt")).unwrap();
+        fs::write(copied.join("pkg.txt"), "reused").unwrap();
+        let reused = [
+            PathBuf::from("packages/app/node_modules/.cache"),
+            PathBuf::from("packages/app/node_modules/pkg.txt"),
+        ];
+        let second = prepare_cached_workspace(&root, &lock, &reused).unwrap();
+        let modules = second.join("packages/app/node_modules");
+        assert_eq!(
+            fs::read_to_string(modules.join(".cache/b")).unwrap(),
+            "reused"
+        );
+        assert!(!modules.join(".cache/a").exists());
+        assert_eq!(
+            fs::read_to_string(modules.join("pkg.txt")).unwrap(),
+            "reused"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("packages/app/node_modules/pkg.txt")).unwrap(),
+            "project"
+        );
+        lock.release().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn reused_artifact_replaces_the_mirrored_stale_copy_wholesale() {
         let root = project();
