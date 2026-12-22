@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 
 const results = process.argv
   .slice(2)
-  .flatMap((dir) => readdirSync(dir, { recursive: true }).filter((f) => String(f).endsWith('result.json')).map((f) => join(dir, String(f))))
+  .flatMap((dir) => readdirSync(dir, { recursive: true }).filter((f) => String(f).split('/').pop() === 'result.json').map((f) => join(dir, String(f))))
   .map((file) => ({ file, ...JSON.parse(readFileSync(file, 'utf8')) }));
 
 const wall = (result, names) => result.phases.filter((p) => names.includes(p.name)).reduce((sum, p) => sum + p.wallS, 0);
