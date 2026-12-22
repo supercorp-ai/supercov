@@ -14,21 +14,25 @@ import { join, resolve } from 'node:path';
 const projects = {
   'rust-semver': {
     native: 'cargo llvm-cov',
+    compared: 'cargo test --tests',
     repo: 'https://github.com/dtolnay/semver', ref: '1.0.23',
     test: 'cargo test',
   },
   'rust-ripgrep': {
     native: 'cargo llvm-cov --workspace',
+    compared: 'cargo test --workspace --tests',
     repo: 'https://github.com/BurntSushi/ripgrep', ref: '14.1.1',
     test: 'cargo test --workspace',
   },
   'rust-bytes': {
     native: 'cargo llvm-cov',
+    compared: 'cargo test --tests',
     repo: 'https://github.com/tokio-rs/bytes', ref: 'v1.7.2',
     test: 'cargo test',
   },
   'rust-serde-json': {
     native: 'cargo llvm-cov',
+    compared: 'cargo test --tests',
     repo: 'https://github.com/serde-rs/json', ref: 'v1.0.128',
     test: 'cargo test',
   },
@@ -97,6 +101,9 @@ const projects = {
 
 const name = process.env.SPEED_PROJECT;
 const project = projects[name];
+// `cargo llvm-cov` leaves doctests out, which `cargo test` runs: beside it,
+// plain and Supercov run the tests it does (`compared`).
+if (process.env.SPEED_NATIVE === '1' && project?.compared) project.test = project.compared;
 assert.ok(project, `SPEED_PROJECT names no project: ${name}`);
 // SPEED_ARGS gives a variant flags of its own, by label (`{"lines":
 // "--metric lines"}`): one binary measured two ways is two variants.
