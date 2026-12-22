@@ -1690,6 +1690,17 @@ fn instrument_workspace(
                 &format!("{STRONG_CLASS}\n"),
             )?;
         } else if frameworks.platform {
+            // The build output carried over from a strong pass still names its
+            // filter, whose class this copy lacks: Maven copies resources and
+            // removes none, and the platform starts no test without a class
+            // it is told to load. A filter of the project's own is copied
+            // there again.
+            let _ = fs::remove_file(
+                workspace
+                    .join(&module.directory)
+                    .join("target/test-classes")
+                    .join(FILTER_SERVICES_FILE),
+            );
             write(
                 &resources.join(SERVICES_FILE),
                 &format!("{LISTENER_CLASS}\n"),
