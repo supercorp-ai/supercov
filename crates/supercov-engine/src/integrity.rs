@@ -720,7 +720,10 @@ fn git_integrity(root: &Path) -> Option<GitIntegrity> {
     let header = |name: &str| {
         status
             .lines()
-            .find_map(|line| line.strip_prefix("# branch.")?.strip_prefix(name))
+            .find_map(|line| {
+                line.strip_prefix("# branch.")
+                    .and_then(|line| line.strip_prefix(name))
+            })
             .filter(|value| !value.starts_with('('))
             .map(str::to_owned)
     };

@@ -948,8 +948,7 @@ impl<W: Write> ParallelGzip<W> {
         if piece.len < 64 * 1024 {
             return self.write_all(&piece.unpack());
         }
-        self.compress(false)?;
-        self.write_until(0)?;
+        self.compress(false).and_then(|()| self.write_until(0))?;
         self.inner.write_all(&piece.deflated)?;
         self.crc.combine(&piece.crc);
         self.total += piece.len as u64;
@@ -957,8 +956,7 @@ impl<W: Write> ParallelGzip<W> {
     }
 
     fn finish(mut self) -> io::Result<W> {
-        self.compress(true)?;
-        self.write_until(0)?;
+        self.compress(true).and_then(|()| self.write_until(0))?;
         let crc = self.crc.clone().finalize();
         self.inner.write_all(&crc.to_le_bytes())?;
         // ISIZE is the input's length modulo 2^32.
@@ -2177,6 +2175,9 @@ mod tests {
         }
         // A flush writes nothing: the pieces are written as they are made.
         ParallelGzip::with_pieces(full(0), 16, 2).flush().unwrap();
+        // Nothing given is nothing held.
+        let mut empty = ParallelGzip::with_pieces(full(0), 16, 2);
+        assert_eq!(empty.write(b"").unwrap(), 0);
     }
 
     /// A piece compresses into as much output as it needs, whether the
