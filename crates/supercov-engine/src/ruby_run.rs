@@ -846,9 +846,9 @@ pub(crate) fn ruby_marshal(value: &serde_json::Value) -> Vec<u8> {
             serde_json::Value::Array(items) => {
                 out.push(b'[');
                 long(items.len() as i64, out);
-                for item in items {
-                    write(item, symbol_written, out);
-                }
+                items
+                    .iter()
+                    .for_each(|item| write(item, symbol_written, out));
             }
             serde_json::Value::Object(entries) => {
                 out.push(b'{');
@@ -905,6 +905,30 @@ mod marshal_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// The lines of a Ractor's block, which take no probe, are among what a
+    /// process reads to load the file.
+    #[test]
+    fn a_files_unprobed_lines_are_read_as_it_loads() {
+        let plan = |source: &str| {
+            let mut next = 0;
+            let file = crate::ruby_instrumenter::build_ruby_obligations(
+                "a.rb",
+                source.as_bytes(),
+                &mut next,
+            )
+            .unwrap();
+            let plan = RubyProbePlan {
+                files: [("a.rb".to_owned(), file.plan)].into(),
+                probes: file.probes,
+                ..Default::default()
+            };
+            String::from_utf8_lossy(&runtime_plan(&plan, "/project")).contains("unprobed")
+        };
+        assert!(plan("Ractor.new do\n  p 1\nend\n"));
+        assert!(!plan("p 1\n"));
+    }
 
     /// The mutants the Ruby pass cannot run get their verdicts from it, and
     /// what it cannot read or write ends it with an error.
@@ -1081,7 +1105,6 @@ mod tests {
         assert_eq!(rubyopt(Some("")), "-r/r/supercov_strong.rb");
         assert_eq!(rubyopt(Some("-w")), "-r/r/supercov_strong.rb -w");
     }
-    use super::*;
 
     fn project(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
