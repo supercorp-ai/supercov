@@ -89,7 +89,7 @@ const projects = {
   'jvm-gson-verbose': {
     repo: 'https://github.com/google/gson', ref: 'gson-parent-2.11.0',
     setup: 'mvn -q -B -DskipTests install -pl gson -am && mvn -q -B test -pl gson',
-    test: 'mvn -B test -pl gson',
+    test: 'mvn -B -X test -pl gson',
   },
   'jvm-commons-cli': {
     // Its parent POM runs JaCoCo 0.8.12 in the test phase: plain skips it.
