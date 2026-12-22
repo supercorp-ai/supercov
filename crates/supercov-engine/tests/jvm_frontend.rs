@@ -599,7 +599,6 @@ public final class SupercovConfig {{
         .collect::<Vec<_>>();
     let run = build_frontend_run(OwnedRunInputs {
         declaration: jvm_declaration(),
-        environment: "jvm",
         manifest: &obligations.manifest,
         probes: &obligations.probes,
         evidence: &evidence,

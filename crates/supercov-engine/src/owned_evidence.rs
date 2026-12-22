@@ -24,7 +24,7 @@ use crate::coverage_analysis::McdcVector;
 use crate::coverage_report::{
     CoverageManifest, CoverageModelDeclaration, CoveragePhase, CoverageReportRequest,
     DecisionSnapshot, ExecutionScope, ExitCodeInput, PersistedCoverageModel, RawTestResult,
-    RuntimeEvent, RuntimeSnapshot, TestProvenance,
+    RuntimeSnapshot, TestProvenance,
 };
 
 /// The one phase an owned frontend can speak for is the test body itself, but
@@ -523,31 +523,20 @@ fn relations(bits: u32) -> Vec<String> {
 }
 
 fn snapshot(
-    environment: &str,
     evidence: &OwnedTestEvidence,
     manifest: &CoverageManifest,
     by_probe: &BTreeMap<u32, String>,
     sites: &BTreeMap<u32, (String, bool)>,
     phase: &str,
 ) -> RuntimeSnapshot {
-    let mut events = Vec::new();
-    let mut clock = 0_i64;
+    // The whole snapshot is one phase's, so it names the phase instead of
+    // writing an event per hit and per vector: the analysis reads it exactly
+    // as those events, and they were most of an owned run's evidence.
     let hits = evidence
         .probes
         .keys()
         .filter_map(|probe| by_probe.get(probe).cloned())
         .collect::<BTreeSet<_>>();
-    for id in &hits {
-        events.push(RuntimeEvent {
-            event_type: "hit".into(),
-            id: id.clone(),
-            vector: None,
-            timestamp_ms: clock,
-            phase_id: Some(phase.to_owned()),
-            environment: environment.into(),
-        });
-        clock += 1;
-    }
     let mut by_decision: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
     for vector in &evidence.vectors {
         by_decision
@@ -561,27 +550,9 @@ fn snapshot(
             continue;
         };
         let width = meta.conditions.len() as u8;
-        let observed = keys
-            .iter()
-            .map(|key| unpack_vector(*key, width))
-            .collect::<Vec<_>>();
-        events.extend(
-            observed
-                .iter()
-                .zip(clock..)
-                .map(|(vector, timestamp_ms)| RuntimeEvent {
-                    event_type: "decision".into(),
-                    id: meta.id.clone(),
-                    vector: Some(vector.clone()),
-                    timestamp_ms,
-                    phase_id: Some(phase.to_owned()),
-                    environment: environment.into(),
-                }),
-        );
-        clock += observed.len() as i64;
         decisions.push(DecisionSnapshot {
             id: meta.id.clone(),
-            vectors: observed,
+            vectors: keys.iter().map(|key| unpack_vector(*key, width)).collect(),
         });
     }
     let comparisons = evidence
@@ -602,10 +573,10 @@ fn snapshot(
     RuntimeSnapshot {
         decisions,
         hits: hits.into_iter().collect(),
-        events,
+        events: Vec::new(),
         logicals: Vec::new(),
         comparisons,
-        ..Default::default()
+        phase_id: Some(phase.to_owned()),
     }
 }
 
@@ -659,7 +630,6 @@ pub struct OwnedRunInputs<'a> {
     pub declaration: FrontendRunDeclaration,
     /// The label runtime events carry, so a reader can tell which frontend
     /// produced them.
-    pub environment: &'a str,
     pub manifest: &'a CoverageManifest,
     pub probes: &'a BTreeMap<u64, GoProbe>,
     pub evidence: &'a OwnedEvidence,
@@ -685,7 +655,6 @@ pub struct OwnedRunInputs<'a> {
 pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
     let OwnedRunInputs {
         declaration,
-        environment,
         manifest,
         probes,
         evidence,
@@ -804,14 +773,7 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
                     status: Some(outcome.status.clone()),
                     error: None,
                 }],
-                runtime: vec![snapshot(
-                    environment,
-                    test,
-                    manifest,
-                    &by_probe,
-                    &sites,
-                    &phase,
-                )],
+                runtime: vec![snapshot(test, manifest, &by_probe, &sites, &phase)],
                 browser: Vec::new(),
                 server: Vec::new(),
             }
@@ -916,14 +878,7 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
                 status: Some(status.into()),
                 error: None,
             }],
-            runtime: vec![snapshot(
-                environment,
-                &background,
-                manifest,
-                &by_probe,
-                &sites,
-                &phase,
-            )],
+            runtime: vec![snapshot(&background, manifest, &by_probe, &sites, &phase)],
             browser: Vec::new(),
             server: Vec::new(),
         });
@@ -1139,7 +1094,6 @@ mod tests {
         )]);
         let run = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &probes,
             evidence: &evidence,
@@ -1158,7 +1112,6 @@ mod tests {
         );
         let failed = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &probes,
             evidence: &evidence,
@@ -1336,7 +1289,6 @@ mod tests {
         };
         let run = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &probes,
             evidence: &evidence,
@@ -1413,7 +1365,6 @@ mod tests {
         };
         let run = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &BTreeMap::new(),
             evidence: &OwnedEvidence::default(),
@@ -1475,7 +1426,6 @@ mod tests {
         };
         let run = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &probes,
             evidence: &evidence,
@@ -1556,7 +1506,6 @@ mod tests {
         };
         let run = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &probes,
             evidence: &evidence,
