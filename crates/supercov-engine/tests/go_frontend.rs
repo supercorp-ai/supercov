@@ -355,7 +355,6 @@ fn instrumented_go_compiles_and_reports_what_actually_ran() {
     let decoded = read_evidence(&raw).expect("decode");
     let run = build_frontend_run(OwnedRunInputs {
         declaration: go_declaration(),
-        environment: "go",
         manifest: &obligations.manifest,
         probes: &obligations.probes,
         evidence: &decoded,

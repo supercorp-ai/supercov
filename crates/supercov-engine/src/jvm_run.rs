@@ -2773,7 +2773,6 @@ pub fn run_direct_jvm(
         measured.set(true);
         let mut run = build_frontend_run(OwnedRunInputs {
             declaration: jvm_declaration(),
-            environment: "jvm",
             manifest: &instrumented.project.manifest,
             probes: &instrumented.project.probes,
             evidence: &evidence,
@@ -5579,7 +5578,6 @@ mod tests {
         };
         let mut run = build_frontend_run(OwnedRunInputs {
             declaration: crate::owned_evidence::jvm_declaration(),
-            environment: "jvm",
             manifest: &manifest,
             probes: &BTreeMap::new(),
             evidence: &OwnedEvidence {

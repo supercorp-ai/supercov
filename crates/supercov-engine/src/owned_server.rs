@@ -262,7 +262,6 @@ pub fn publish(
         runner.execution_model = supercov_contracts::ExecutionModel::ParallelContextPropagated;
         let mut run = build_frontend_run(OwnedRunInputs {
             declaration,
-            environment: server.environment,
             manifest: server.manifest,
             probes: server.probes,
             evidence: &evidence,

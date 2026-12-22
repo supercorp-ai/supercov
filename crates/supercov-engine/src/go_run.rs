@@ -1100,7 +1100,6 @@ pub fn run_direct_go(
         measured.set(true);
         let run = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &instrumented.project.manifest,
             probes: &instrumented.project.probes,
             evidence: &evidence,
