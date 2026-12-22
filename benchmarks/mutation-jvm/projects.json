@@ -39,7 +39,7 @@
     "targets": "com.squareup.kotlinpoet.*",
     "junit5": false,
     "jdk": "17",
-    "shards": 3
+    "shards": 1
   },
   "picnic": {
     "repository": "https://github.com/JakeWharton/picnic.git",

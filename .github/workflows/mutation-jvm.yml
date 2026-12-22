@@ -134,7 +134,7 @@ jobs:
           MIRROR: ${{ inputs.mirror && '1' || '' }}
         run: |
           out="out/${{ matrix.project }}/${{ matrix.shard }}"
-          /usr/bin/time -v -o time.txt timeout 540 \
+          /usr/bin/time -v -o time.txt timeout 1680 \
             benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" pit "$out" || echo "exit $?"
           head -12 time.txt
       - uses: actions/upload-artifact@v4
@@ -195,7 +195,7 @@ jobs:
           PLAIN: ${{ inputs.plain && '1' || '' }}
         run: |
           out="out/${{ matrix.project }}/${{ matrix.shard }}"
-          /usr/bin/time -v -o time.txt timeout 540 \
+          /usr/bin/time -v -o time.txt timeout 1680 \
             benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" supercov "$out" || echo "exit $?"
           head -12 time.txt
           tail -15 "$out/supercov-strong.log" || true
@@ -236,7 +236,7 @@ jobs:
           HANDCHECK: ${{ matrix.mutant }}
           HANDCHECK_TEST: ${{ matrix.test }}
         run: |
-          timeout 540 benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" handcheck out || echo "exit $?"
+          timeout 1680 benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" handcheck out || echo "exit $?"
           grep -E '^(== |PASSED|FAILED|BUILD ERROR)' out/handcheck-*.log | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
