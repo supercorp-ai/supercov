@@ -1130,10 +1130,7 @@ pub(crate) fn publish_run_with_fault(
         OpenOptions::new().write(true).create_new(true),
         &metadata_path,
     )
-    .and_then(|mut file| {
-        file.write_all(&json)?;
-        fs::sync_all(&file)
-    })
+    .and_then(|mut file| file.write_all(&json).and_then(|()| fs::sync_all(&file)))
     .map_err(|source| io_error(&metadata_path, source))?;
     let statement_exclusions = archived.statement_exclusions;
     let archived_inputs = match archived
@@ -1749,6 +1746,7 @@ fn remove_tree_on(root: &Path, threads: usize) -> io::Result<()> {
             for entry in entries {
                 let entry = entry?;
                 // Not followed: a link is removed, not what it names.
+                // fault-site: lifecycle.remove-tree-on.file-type
                 if fs::file_type(&entry)?.is_dir() {
                     below.push(entry.path());
                 } else {
@@ -4028,6 +4026,30 @@ mod tests {
                 "evidence changed during publication",
             ]
         );
+    }
+
+    /// A directory of a tree being removed that is gone meanwhile is as
+    /// removed; one that cannot be listed, an entry that cannot be read or
+    /// whose kind cannot be told is said, and the tree is left.
+    #[test]
+    fn a_tree_that_cannot_be_listed_is_left_and_said() {
+        let root = project();
+        let tree = root.join("tree");
+        let list = "#lifecycle.remove-tree-on.read-dir";
+        let remove = |fault: &str| {
+            fs::create_dir_all(tree.join("a")).unwrap();
+            fs::write(tree.join("a/one"), "x").unwrap();
+            let removed = crate::fault::during(fault, || remove_tree_on(&tree, 4));
+            (removed.is_ok(), tree.exists())
+        };
+        assert_eq!(remove(&format!("fs.read_dir:2{list}")), (true, false));
+        assert_eq!(remove(&format!("fs.read_dir:13{list}")), (false, true));
+        assert_eq!(remove(&format!("fs.read_dir entry{list}")), (false, true));
+        assert_eq!(
+            remove("fs.file_type#lifecycle.remove-tree-on.file-type"),
+            (false, true)
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A tree is removed whole on one thread or several. What is gone

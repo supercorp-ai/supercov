@@ -4205,6 +4205,7 @@ fn sweep_trash_within(root: &Path, patience: Duration) -> Option<std::process::C
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    // fault-site: main.sweep-trash-within.launch
     let child = command.launch().ok()?;
     // The sweep is given until `patience` runs out to finish, so that a
     // command launched right after Supercov does not find the trash on its
