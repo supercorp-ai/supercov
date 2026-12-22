@@ -694,22 +694,21 @@ fn read_evidence_file(
             Record::Hits { ctx, n } => {
                 let ids = n
                     .iter()
-                    .map(|&number| interned.get(number).cloned())
+                    .map(|&number| interned.get(number).map(String::as_str))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| invalid("hit number has no name"))?;
                 if let Some(before) = before_assertion.get_mut(&ctx) {
-                    before.hits.extend(ids.iter().cloned());
+                    add_hits(&mut before.hits, &ids);
                 }
-                observations(
+                let observed = observations(
                     evidence,
                     &contexts,
                     process_worker.as_deref(),
                     ctx,
                     name,
                     line_number,
-                )?
-                .hits
-                .extend(ids);
+                )?;
+                add_hits(&mut observed.hits, &ids);
             }
             Record::Dec { ctx, id, v, o } => {
                 let (values, outcome) =
@@ -829,6 +828,15 @@ fn read_evidence_file(
     Ok(())
 }
 
+/// Each name copied only when `hits` does not hold it yet.
+fn add_hits(hits: &mut BTreeSet<String>, ids: &[&str]) {
+    for id in ids {
+        if !hits.contains(*id) {
+            hits.insert((*id).to_owned());
+        }
+    }
+}
+
 fn observations<'a>(
     evidence: &'a mut Evidence,
     contexts: &BTreeMap<u64, Identity>,
@@ -850,7 +858,16 @@ fn observations<'a>(
             line,
             context,
         })?;
-    Ok(evidence.per_identity.entry(identity.clone()).or_default())
+    // Asked once per record: the identity is copied only for its first.
+    if !evidence.per_identity.contains_key(identity) {
+        evidence
+            .per_identity
+            .insert(identity.clone(), Observations::default());
+    }
+    Ok(evidence
+        .per_identity
+        .get_mut(identity)
+        .expect("inserted above when absent"))
 }
 
 pub fn ruby_coverage_model() -> CoverageModelDeclaration {
@@ -909,9 +926,10 @@ fn scope(run: &str, worker: &str, test: &str, retry: usize) -> ExecutionScope {
 }
 
 struct ManifestIndex<'a> {
-    points: BTreeSet<&'a str>,
-    alternatives: BTreeSet<&'a str>,
-    decisions: BTreeMap<&'a str, &'a DecisionMeta>,
+    // Looked up once per hit and vector of every phase: hashed, not ordered.
+    points: rustc_hash::FxHashSet<&'a str>,
+    alternatives: rustc_hash::FxHashSet<&'a str>,
+    decisions: rustc_hash::FxHashMap<&'a str, &'a DecisionMeta>,
     lines: BTreeMap<&'a str, (String, usize)>,
     sources: BTreeMap<&'a str, &'a str>,
 }
@@ -959,12 +977,13 @@ fn snapshot(
     observations: &Observations,
     phase: &str,
 ) -> Result<RuntimeSnapshot, RubyEvidenceError> {
-    let mut hits = BTreeSet::new();
-    for id in &observations.hits {
-        if !index.points.contains(id.as_str()) && !index.alternatives.contains(id.as_str()) {
-            return Err(RubyEvidenceError::UnknownObligation(id.clone()));
-        }
-        hits.insert(id.clone());
+    // Already ordered and distinct: checked, then copied in that order.
+    if let Some(unknown) = observations
+        .hits
+        .iter()
+        .find(|id| !index.points.contains(id.as_str()) && !index.alternatives.contains(id.as_str()))
+    {
+        return Err(RubyEvidenceError::UnknownObligation(unknown.clone()));
     }
     let mut decisions = Vec::new();
     for (id, vectors) in &observations.vectors {
@@ -1008,7 +1027,7 @@ fn snapshot(
     // record.
     Ok(RuntimeSnapshot {
         decisions,
-        hits: hits.into_iter().collect(),
+        hits: observations.hits.iter().cloned().collect(),
         events: Vec::new(),
         logicals: Vec::new(),
         comparisons,
@@ -2422,6 +2441,65 @@ pub(crate) mod tests {
         assert_eq!(test.phases.len(), 1, "{:?}", test.phases);
         assert_eq!(test.status.as_deref(), Some("failed"));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_hit_recorded_again_is_one_hit_of_its_phase() {
+        // The runtime names an id once per test, but a phase's hits are a set
+        // however often a record repeats one: within a record, across
+        // records, and before and after the test's first assertion.
+        let source = "def f(a)\n  a\nend\n\ndef g(b)\n  b\nend\n";
+        let mut probe = 0;
+        let obligations =
+            build_ruby_obligations("lib/m.rb", source.as_bytes(), &mut probe).unwrap();
+        let statements: Vec<_> = obligations
+            .manifest
+            .points
+            .iter()
+            .filter(|point| point.kind == PointKind::Statement)
+            .map(|point| point.id.clone())
+            .collect();
+        let records = [
+            serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["test.rb"]}),
+            serde_json::json!({"t":"ids","first":0,"names":[statements[0], statements[1]]}),
+            serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"MTest#test_x","retry":0,"phase":"call"}),
+            serde_json::json!({"t":"hits","ctx":1,"n":[0, 0]}),
+            serde_json::json!({"t":"hits","ctx":1,"n":[0]}),
+            serde_json::json!({"t":"assert","ctx":1}),
+            serde_json::json!({"t":"hits","ctx":1,"n":[1, 0]}),
+            serde_json::json!({"t":"outcome","worker":"main","test":"MTest#test_x","retry":0,"phase":"call","outcome":"passed","xfail":false,"runner":"minitest"}),
+            serde_json::json!({"t":"exit","at":9}),
+        ];
+        let directory = temporary("repeated-hits");
+        fs::write(directory.join("main.7.a.mmap"), transport(&records)).unwrap();
+        let run = build_ruby_frontend_run(
+            &obligations.manifest,
+            &directory,
+            "run-1",
+            "now",
+            0,
+            Path::new(""),
+        )
+        .unwrap();
+        fs::remove_dir_all(directory).unwrap();
+        let result = &run.request.raw_results[0];
+        let hits_of = |kind: &str| -> Vec<String> {
+            let phase = result
+                .phases
+                .iter()
+                .find(|phase| phase.kind == kind)
+                .unwrap();
+            result
+                .runtime
+                .iter()
+                .filter(|snapshot| snapshot.phase_id.as_deref() == Some(phase.id.as_str()))
+                .flat_map(|snapshot| snapshot.hits.iter().cloned())
+                .collect()
+        };
+        assert_eq!(hits_of("assertion"), [statements[0].clone()]);
+        let mut both = statements[..2].to_vec();
+        both.sort();
+        assert_eq!(hits_of("test"), both);
     }
 
     #[test]
