@@ -1104,22 +1104,25 @@ test reaches.
 Eight public projects pinned to a tag (`benchmarks/mutation-jvm/`), every
 mutant joined by file, line, mutator and PIT's description (`supercov runs
 latest mutants pit`): PIT as a team runs it (each mutant until its first
-kill) and Supercov's measured run and strong pass, over the same source files
-in shards of each project, on GitHub's `ubuntu-latest` (4 vCPUs), 4 PIT
-threads and 4 JVMs for the strong pass, 2026-11-27
-(`.github/workflows/mutation-jvm.yml`). Times are summed over each tool's
-jobs, in seconds; each Supercov job measures the whole suite once.
+kill) and Supercov's measured run and strong pass, over the same source
+files, each project whole in one job, on GitHub's `ubuntu-latest` (4 vCPUs),
+4 PIT threads and 4 JVMs for the strong pass, 2026-12-22
+(`.github/workflows/mutation-jvm.yml`). Times are in seconds, from one run;
+the same project varies by a fifth or more between runs.
 
-| Project | Shape | PIT mutants | Supercov mutants | Joined | Agree | Soundness violations | PIT | Supercov measured + strong |
+| Project | Shape | PIT mutants | Supercov mutants | Joined | Agree | Soundness violations | PIT | Supercov (measured + strong) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| commons-cli 1.9.0 | Java, JUnit 5, Maven | 882 | 882 | 881 | 879 | 1 | 98 | 29 + 186 |
-| commons-csv 1.12.0 | Java, JUnit 5, Maven | 720 | 719 | 717 | 717 | 0 | 147 | 56 + 194 |
-| typetools 0.6.3 | Java, TestNG, Maven | 216 | 216 | 216 | 213 | 3 | 28 | 14 + 49 |
-| java-diff-utils 4.12 | Java, JUnit 5, Maven, multi-module | 652 | 660 | 645 | 645 | 0 | 166 | 482 + 595 |
-| Apache Ant 1.10.15 `util` | Java, JUnit 4 under Ant's `<junit>` | 2,083 | 2,056 | 2,039 | 2,031 | 8 | 258 | 63 + 245 |
-| picnic 0.5.0 | Kotlin, JUnit 4, Gradle | 632 | 342 | 318 | 317 | 1 | 56 | 39 + 87 |
-| kotlinpoet 1.14.2 | Kotlin, JUnit 4, Gradle, 12 shards | 2,114 | 1,213 | 1,121 | 1,117 | 4 | 1,394 | 968 + 2,235 |
-| aedile 3.0.4 | Kotlin, Kotest, Gradle | — | 28 | — | — | — | — | 117 + 324 |
+| commons-cli 1.9.0 | Java, JUnit 5, Maven | 882 | 882 | 881 | 881 | 0 | 114 | 44 (18 + 27) |
+| commons-csv 1.12.0 | Java, JUnit 5, Maven | 720 | 719 | 717 | 717 | 0 | 120 | 75 (34 + 42) |
+| typetools 0.6.3 | Java, TestNG, Maven | 216 | 216 | 216 | 213 | 3 | 17 | 34 (18 + 16) |
+| java-diff-utils 4.12 | Java, JUnit 5, Maven, multi-module | 922 | 916 | 915 | 914 | 1 | 530 | 282 (33 + 249) |
+| Apache Ant 1.10.15 `util` | Java, JUnit 4 under Ant's `<junit>` | 2,083 | 2,056 | 2,039 | 2,032 | 7 | 87 | 84 (25 + 58) |
+| picnic 0.5.0 | Kotlin, JUnit 4, Gradle | 630 | 333 | 322 | 321 | 1 | 52 | 64 (31 + 33) |
+| kotlinpoet 1.14.2 | Kotlin, JUnit 4, Gradle | 2,172 | 1,188 | 1,167 | 1,163 | 4 | 654 | 344 (69 + 274) |
+| aedile 3.0.4 | Kotlin, Kotest, Gradle | — | 28 | — | — | — | — | 229 (146 + 84) |
+
+Supercov is slower on typetools and picnic, where about half its time is
+the measured run, before any mutant is tried.
 
 PIT does not run Kotest, so aedile has no join: all 28 of its mutants are
 killed. Every soundness violation was checked, the mutant applied to the
@@ -1136,20 +1139,21 @@ source and the project's own suite run with it:
   code runs only copied into callers compiled before PIT mutates anything;
   `Taggable.kt:28` and `:63` are reached only by a JUnit 4 parameterized
   test whose names carry identity hashes, which PIT cannot select again.
-- **Supercov survived, PIT killed or timed out (3):** with the mutant applied,
-  the project's whole suite passes: commons-cli's `OptionBuilder.java:141`
-  and Ant's `FileUtils.java:1204` are killed in PIT's single JVM by state an
-  earlier test left; Ant's `VectorSet.java:228` makes `retainAll` slower
-  (its speed test passes in 5.7 s alone), a timeout in PIT's loaded JVMs and
-  within Supercov's second-round limit.
+- **Supercov survived, PIT killed (2):** with the mutant applied, the
+  project's whole suite passes: Ant's `FileUtils.java:1204` is killed in
+  PIT's single JVM by state an earlier test left, and java-diff-utils'
+  `MeyersDiff.java:130` passes all 131 tests.
+
+PIT's own verdicts vary between runs too: typetools' `TypeResolver.java:185`
+survived in some and was killed in one.
 
 Mutants one tool lists and the other does not: on the Java projects, a few
 (PIT's loop filters match some loops of a source shape and not others; a
 lambda whose return type the source does not show). On Kotlin, PIT mutates
 code kotlinc writes that has no source of its own (property accessors, null
 checks it adds, inlined standard-library code, `when` subject comparisons):
-`mutants pit` names each such mutant's category, and leaves 52 of
-kotlinpoet's and 11 of picnic's as `other`. Supercov's own extra Kotlin
+`mutants pit` names each such mutant's category, and leaves 38 of
+kotlinpoet's and 9 of picnic's as `other`. Supercov's own extra Kotlin
 mutants include operators on a type the source does not show that the
 compiler refuses (`unviable`). Details in `docs/design/jvm-mutation.md`.
 
