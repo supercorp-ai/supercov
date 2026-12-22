@@ -170,6 +170,12 @@ fn directory_of(relative: &str) -> String {
 /// same answer as a parse for a fraction of the cost — and preparing a project
 /// already parses every file once, which is enough.
 fn package_name(source: &str) -> Option<String> {
+    package_clause(source).map(|(_, name)| name.to_owned())
+}
+
+/// Where the package clause starts, and the package it names: only blank
+/// space and comments precede it in Go, so no parse is needed to find it.
+fn package_clause(source: &str) -> Option<(usize, &str)> {
     let bytes = source.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
@@ -188,7 +194,10 @@ fn package_name(source: &str) -> Option<String> {
                 .and_then(|rest| rest.split_whitespace().next())
                 // The instrumented text ends the clause with `;`, as the
                 // rewriter writes an import on the same line.
-                .map(|name| name.trim_end_matches(';').to_owned());
+                .map(|name| name.trim_end_matches(';'))
+                // `package (` names no package: it is not Go.
+                .filter(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+                .map(|name| (at, name));
         }
     }
     None
@@ -210,23 +219,16 @@ fn read(path: &Path) -> Result<String, String> {
 /// same lines as what reads it through the directive, a stack trace. The
 /// rewriting adds no line of its own either.
 fn named_for_the_project(project: &Path, relative: &str, text: &str) -> String {
-    let Ok(tree) = crate::go_instrumenter::parse(text) else {
+    let Some((at, _)) = package_clause(text) else {
         return text.to_owned();
     };
-    let mut cursor = tree.root_node().walk();
-    let Some(package) = tree
-        .root_node()
-        .children(&mut cursor)
-        .find(|child| child.kind() == "package_clause")
-    else {
-        return text.to_owned();
-    };
-    let at = package.start_byte();
     let line = text[..at].rfind('\n').map_or(0, |end| end + 1);
     if text[line..at].starts_with(LINE_DIRECTIVE) {
         return text.to_owned();
     }
-    let position = package.start_position();
+    // Rows and columns as the compiler counts them: lines by `\n`, columns
+    // in bytes.
+    let (row, column) = (text[..line].matches('\n').count(), at - line);
     // With the platform's separator all along: Go writes the file's name as
     // it is given here, and on Windows `pkg/inner/inner.go` after the
     // project's directory came out as `pkg/inner/inner.go` in a compile
@@ -238,8 +240,8 @@ fn named_for_the_project(project: &Path, relative: &str, text: &str) -> String {
         "{}{LINE_DIRECTIVE}{}:{}:{}*/{}",
         &text[..at],
         named.display(),
-        position.row + 1,
-        position.column + 1,
+        row + 1,
+        column + 1,
         &text[at..]
     )
 }
