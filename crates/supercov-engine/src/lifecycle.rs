@@ -367,6 +367,15 @@ pub fn sweep_trash_in_background(project_root: &Path) {
     }));
 }
 
+/// Whether there is no trash to empty, nor another sweeper emptying it.
+pub fn trash_is_empty(project_root: &Path) -> bool {
+    // One that cannot be read is left to the sweeper, which says why.
+    match std::fs::read_dir(absolute_root(project_root).join(TRASH)) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 /// Wait for the sweep the run started, for as long as `patience`. True when
 /// there is none left running.
 pub fn finish_background_sweep(patience: Duration) -> bool {
@@ -382,7 +391,7 @@ pub fn finish_background_sweep(patience: Duration) -> bool {
         if std::time::Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_micros(200));
     }
     let _ = sweep.join();
     true
@@ -1085,7 +1094,6 @@ pub(crate) fn publish_run_with_fault(
     if fs::symlink_metadata(&staging).is_ok() {
         clear_staging(root, &staging)?;
     }
-    let evidence_sha256 = file_sha256(evidence_source)?;
     // fault-site: lifecycle.publish-run-with-fault.create-dir-all
     fs::create_dir_all(&staging).map_err(|source| io_error(&staging, source))?;
     let copied = copy_regular_file(evidence_source, &staging.join("evidence.raw.gz"))?;
@@ -1096,21 +1104,37 @@ pub(crate) fn publish_run_with_fault(
             actual: copied,
         });
     }
-    // What is published is the copy: it must be the evidence as hashed
-    // before it was taken.
-    if crate::fault::or(
-        "published-copy-differs",
-        || Ok([0; 32]),
-        || file_sha256(&staging.join("evidence.raw.gz")),
-    )? != evidence_sha256
-    {
+    // What is published is the copy: it must be the evidence it was taken
+    // of. Each is hashed on a core of its own.
+    let (evidence, copy) = std::thread::scope(|scope| {
+        let evidence = crate::threads::spawn_scoped(scope, || file_sha256(evidence_source).ok());
+        let copy = crate::fault::or(
+            "published-copy-differs",
+            || Ok([0; 32]),
+            || file_sha256(&staging.join("evidence.raw.gz")),
+        );
+        let evidence = evidence.join().unwrap_or_else(crate::threads::rethrow);
+        (evidence, copy)
+    });
+    let evidence_sha256 = copy?;
+    if evidence != Some(evidence_sha256) {
         clear_staging(root, &staging)?;
         return Err(LifecycleError::EvidenceChanged);
     }
     let mut json = serde_json::to_vec_pretty(metadata).expect("plain data serializes");
     json.push(b'\n');
+    // Synced as it is written; its name is when the directory is, below.
+    let metadata_path = staging.join("run.json");
     // fault-site: lifecycle.publish-metadata
-    atomic_write(root, &staging.join("run.json"), &json)?;
+    fs::open_with(
+        OpenOptions::new().write(true).create_new(true),
+        &metadata_path,
+    )
+    .and_then(|mut file| {
+        file.write_all(&json)?;
+        fs::sync_all(&file)
+    })
+    .map_err(|source| io_error(&metadata_path, source))?;
     let statement_exclusions = archived.statement_exclusions;
     let archived_inputs = match archived
         .inputs
@@ -1299,8 +1323,11 @@ pub fn finalize_published_run(root: &Path, id: &str) -> Result<bool, LifecycleEr
     if !published_run(root, id) {
         return Ok(false);
     }
-    remove_stored_tree_deferred(root, &root.join(".supercov/evidence").join(id))?;
-    remove_stored_tree_deferred(root, &root.join(".supercov/work").join(id))?;
+    // Nothing here needs undoing after a crash: what is left of a published
+    // run is removed when the next one recovers.
+    remove_scratch_tree_deferred(root, &root.join(".supercov/evidence").join(id))?;
+    remove_scratch_tree_deferred(root, &root.join(".supercov/work").join(id))?;
+    sweep_trash_in_background(root);
     Ok(true)
 }
 
@@ -3368,23 +3395,24 @@ mod tests {
     }
 
     /// A publication refuses each of its own steps that fails, in the
-    /// order it takes them: hashing the evidence, its staging directory,
-    /// the copy and its hash, `run.json` written, the staging directory
-    /// synced, `runs` made, the move into it, and `runs` synced.
+    /// order it takes them: its staging directory, the copy and its hash,
+    /// `run.json` opened and synced, the staging directory synced, `runs`
+    /// made, the move into it, and `runs` synced.
     #[cfg(unix)]
     #[test]
     fn a_publication_refuses_each_step_that_fails() {
         let id = "2026-01-01T00-00-00-100Z";
         for fault in [
-            "fs.open",
             "fs.create_dir_all",
+            "fs.open",
             "fs.open@2",
             "fs.open@3",
-            "fs.open@4",
-            "fs.open@7",
-            "fs.create_dir_all@3",
-            "fs.rename@2",
-            "fs.open@8",
+            "fs.open_with",
+            "fs.sync_all@2",
+            "fs.open@5",
+            "fs.create_dir_all@2",
+            "fs.rename",
+            "fs.open@6",
         ] {
             let root = project();
             let (evidence, metadata) = analysable_evidence(&root, id);
@@ -3397,7 +3425,7 @@ mod tests {
                     .join(id)
                     .join("run.json")
                     .exists()
-                    || fault == "fs.open@8"
+                    || fault == "fs.open@6"
             );
             let _ = sweep_trash(&root);
             fs::remove_dir_all(root).unwrap();

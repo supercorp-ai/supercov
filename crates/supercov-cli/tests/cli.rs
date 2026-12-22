@@ -20838,7 +20838,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read_dir@2",
             "fs.file_type@1",
             "fs.create_dir_all#rust-owned-doctests.packages => rust-owned-doctests.packages",
-            "fs.rename#lifecycle.publish-metadata => lifecycle.publish-metadata",
+            "fs.open_with#lifecycle.publish-metadata => lifecycle.publish-metadata",
             "fs.open_with#evidence-archive.write-entries.open-with => evidence-archive.write-entries.open-with",
             "fs.canonicalize@9",
             "fs.canonicalize@10",
@@ -21993,7 +21993,6 @@ fn an_import_whose_step_fails_says_so() {
         "fs.create_dir_all@3",
         "fs.create_dir_all@4",
         "fs.create_dir_all@5",
-        "fs.create_dir_all@6",
         "fs.open_with@1",
         "fs.open_with@2",
         "fs.open_with@4",
@@ -22008,7 +22007,6 @@ fn an_import_whose_step_fails_says_so() {
         "fs.rename@1",
         "fs.rename@2",
         "fs.rename@3",
-        "fs.rename@4",
         // The store of runs listed, and the lock released after importing.
         "fs.read_dir#run-store.discover-runs",
         "copy-release",
@@ -23377,7 +23375,6 @@ fn a_merge_whose_step_fails_says_so() {
         "fs.rename@2",
         "fs.rename@3",
         "fs.rename@4",
-        "fs.rename@5",
     ] {
         let project = Project::cart("merge-steps");
         project.supercov(&["--", "node", "--test"]).succeeds();

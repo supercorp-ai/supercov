@@ -9,7 +9,6 @@ use crate::{
         ArchiveReportRequest, CoverageReport, ExitCodeInput, analyze_coverage_archive,
     },
     evidence_archive::{read_archive_each, read_archive_selected},
-    lifecycle::atomic_write,
     run_store::{RunMetadata, StoredRun},
     source_units::{Code, Diff, named},
 };
@@ -536,17 +535,6 @@ fn statement_exclusions_in(
         .transpose()?
         .unwrap_or_default())
 }
-fn write_json(
-    root: &Path,
-    run: &StoredRun,
-    name: &str,
-    value: &impl serde::Serialize,
-) -> Result<(), String> {
-    let mut bytes = serde_json::to_vec(value).expect("plain data serializes");
-    bytes.push(b'\n');
-    // fault-site: source-manifest.write-json
-    atomic_write(root, &run.directory.join(name), &bytes).map_err(|e| e.to_string())
-}
 /// Write the run's manifest cache, and a JavaScript run's sources, into the
 /// unpublished run directory; the lifecycle publishes them with the run in
 /// one rename. What each test ran is recorded by the first query that asks
@@ -585,17 +573,16 @@ pub(crate) fn prepare_publication_with(
     {
         write_gzipped_json(&run, RUN_SOURCES_FILE, &current.files)?;
     }
-    // A cache: a run that cannot write it is read from its archive instead.
-    let _ = write_json(
-        root,
-        &run,
-        MANIFEST_CACHE_FILE,
-        &ManifestCache {
-            evidence_digest: input.evidence_digest.clone(),
-            manifest: input.manifest.clone(),
-            statement_exclusions: input.statement_exclusions.clone(),
-        },
-    );
+    // A cache, so not synced: a run that cannot write it, or whose machine
+    // stopped before it reached the disk, is read from its archive instead.
+    let cache = serde_json::to_vec(&ManifestCache {
+        evidence_digest: input.evidence_digest,
+        manifest: input.manifest,
+        statement_exclusions: input.statement_exclusions,
+    })
+    .expect("plain data serializes");
+    // fault-site: source-manifest.write-json
+    let _ = fs::write(run.directory.join(MANIFEST_CACHE_FILE), cache);
     Ok(())
 }
 

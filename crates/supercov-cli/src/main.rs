@@ -4172,6 +4172,11 @@ fn finish_trash_sweep(root: &Path) {
 /// Starts a sweep and gives it until `patience` runs out; the sweep, if it
 /// is still running then.
 fn sweep_trash_within(root: &Path, patience: Duration) -> Option<std::process::Child> {
+    // Mostly there is nothing left to sweep: starting a process to find that
+    // out was a hundredth of a second at each end of every run.
+    if supercov_engine::lifecycle::trash_is_empty(root) {
+        return None;
+    }
     let executable = supercov_engine::fault::io(
         "sweep-exe",
         std::io::ErrorKind::NotFound,

@@ -22,7 +22,7 @@ use crate::{
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
-        recover_abandoned_runs, remove_stored_tree_deferred,
+        recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
     },
     orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan},
     process_supervision::{CommandSpec, SupervisionOptions},
@@ -390,7 +390,7 @@ fn run_direct_ruby_in(
         }
         let (raw, archived) =
             crate::lifecycle::archive_entries(entries, source_inputs.manifest(), &archive_path)?;
-        remove_stored_tree_deferred(&root, &ruby_directory).map_err(|error| error.to_string())?;
+        remove_scratch_tree_deferred(&root, &ruby_directory).map_err(|error| error.to_string())?;
         let evidence_publication_ms = elapsed_ms(publication_started);
         let timings = RunTimings {
             initialization_ms,
