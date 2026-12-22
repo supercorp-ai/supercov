@@ -48,8 +48,12 @@ public final class Supercov {
   /**
    * Per-probe bitmasks: bit 0 for false, bit 1 for true. A point or a branch
    * alternative only ever sets bit 1.
+   *
+   * <p>Final, so compiled code holds the array's address and length and a
+   * probe is one store: read anew at each probe, the array took a loop of
+   * plain arithmetic half as long again.
    */
-  public static int[] HITS = new int[PROBE_COUNT];
+  public static final int[] HITS = new int[PROBE_COUNT];
 
   private static int[] global = new int[0];
   private static long[] evaluating = new long[0];
@@ -65,16 +69,6 @@ public final class Supercov {
   private static long[] recentSecond = new long[0];
   private static List<long[]> seen = new ArrayList<>();
   private static List<long[]> runWide = new ArrayList<>();
-  // A decision whose conditions are each reached by one path only -- `a && b
-  // && c`, `a || b && c` -- is instrumented to pass its vector to {@link #bk}
-  // as a constant, one per way it can end. Such a decision of width w ends in
-  // one of 2w slots, by how many conditions it evaluated and its outcome (the
-  // conditions on one path are a prefix in source order), so the vector is
-  // stored rather than compared, and the test's vectors are the slots it
-  // filled. No condition state is read or written while the decision runs.
-  private static int[] chainBase = new int[0];
-  private static long[] chainKeys = new long[0];
-  private static boolean[] chained = new boolean[0];
   private static final List<Record> records = new ArrayList<>();
   private static int current = -1;
   /// The class-level work open around the running test, innermost last: a
@@ -123,20 +117,18 @@ public final class Supercov {
     }
   }
 
-  /** Prepares the runtime for a run of {@code probes} probes. */
-  public static synchronized void arm(int probes, int[] conditions) {
+  /** Prepares the runtime for a run of decisions this wide each. */
+  public static synchronized void arm(int[] conditions) {
     // A project running both JUnit and TestNG installs two listeners in one
     // JVM, and each arms the runtime at its own start. Re-arming would throw
     // away everything the framework that went first had recorded, so a second
     // call describing the same run is left alone.
-    if (armed && HITS.length == probes && widths.length == conditions.length) {
+    if (armed && widths.length == conditions.length) {
       return;
     }
-    // Already the right size from PROBE_COUNT in the ordinary case; this is
-    // what makes a differently-sized run, or a second one, start clean.
     armed = true;
-    HITS = new int[probes];
-    global = new int[probes];
+    java.util.Arrays.fill(HITS, 0);
+    global = new int[HITS.length];
     widths = conditions;
     evaluating = new long[conditions.length];
     truth = new long[conditions.length];
@@ -148,14 +140,6 @@ public final class Supercov {
       seen.add(new long[0]);
       runWide.add(new long[0]);
     }
-    chainBase = new int[conditions.length];
-    int slots = 0;
-    for (int i = 0; i < conditions.length; i++) {
-      chainBase[i] = slots;
-      slots += 2 * Math.min(Math.max(conditions[i], 0), MAX_WIDTH);
-    }
-    chainKeys = new long[slots];
-    chained = new boolean[conditions.length];
     records.clear();
     outsideRecord = null;
     setups.clear();
@@ -411,27 +395,6 @@ public final class Supercov {
       }
       HITS[index] = 0;
     }
-    for (int id = 0; id < chained.length; id++) {
-      if (!chained[id]) {
-        continue;
-      }
-      chained[id] = false;
-      int end = chainBase[id] + 2 * Math.min(widths[id], MAX_WIDTH);
-      for (int slot = chainBase[id]; slot < end; slot++) {
-        long key = chainKeys[slot];
-        if (key == 0L) {
-          continue;
-        }
-        chainKeys[slot] = 0L;
-        if (overlapped) {
-          continue;
-        }
-        if (into != null) {
-          into.vectors.add(new long[] {id, key});
-        }
-        runWide.set(id, including(runWide.get(id), key));
-      }
-    }
     for (int id = 0; id < seen.size(); id++) {
       long[] keys = seen.get(id);
       if (!overlapped) {
@@ -535,32 +498,26 @@ public final class Supercov {
   }
 
   /**
-   * Records a path decision's branch and its vector, which the instrumented
-   * code computed as a constant: {@code a ? path("&&", b ? K : K) : K} for
-   * {@code a && b}. The key holds what {@link #c} and {@link #bd} would have
-   * built, so the outcome is its outcome bit.
+   * Records how a path decision ended: {@code a ? path("&&", b ? E : E) : E}
+   * for {@code a && b}. Each end is a probe of its own, passed doubled with
+   * the outcome in the lowest bit. The engine reads the vector and the branch
+   * from which end was reached ({@code GoProbeTarget::End}), so a decision
+   * costs one store however many conditions it has.
    */
-  public static boolean bk(int whenTrue, int whenFalse, int id, long key) {
-    boolean value = (key >>> OUTCOME_SHIFT) != 0L;
-    int probe = value ? whenTrue : whenFalse;
+  public static boolean bk(int end) {
+    int probe = end >> 1;
     if (probe >= 0 && probe < HITS.length) {
       HITS[probe] = 2;
     }
-    if (id >= 0 && id < chained.length) {
-      int evaluated = Long.bitCount(key & ((1L << VALUE_SHIFT) - 1));
-      chainKeys[chainBase[id] + 2 * (evaluated - 1) + (value ? 1 : 0)] = key;
-      chained[id] = true;
-    }
-    return value;
+    return (end & 1) != 0;
   }
 
   /**
-   * The rest of a path decision: {@code a && b} is instrumented as {@code a ?
-   * path("&&", b ? K : K) : K}. The operator cannot be taken out of the
+   * The rest of a path decision. The operator cannot be taken out of the
    * source, so it is passed as text and ignored.
    */
-  public static long path(String operator, long key) {
-    return key;
+  public static int path(String operator, int end) {
+    return end;
   }
 
   private static synchronized void remember(int id, long key) {
@@ -1318,29 +1275,15 @@ public final class Supercov {
   }
 
   public static int wadd(int slot, int a, int b) {
-    int result = a + b;
-    boolean same;
-    try {
-      int mutant = a - b;
-      same = result == mutant;
-    } catch (ArithmeticException thrown) {
-      same = false;
-    }
-    value(slot, sameOrDiffers(same));
-    return result;
+    // `a + b` and `a - b` are the same exactly where `b + b` is zero.
+    value(slot, sameOrDiffers(b + b == 0));
+    return a + b;
   }
 
   public static long wadd(int slot, long a, long b) {
-    long result = a + b;
-    boolean same;
-    try {
-      long mutant = a - b;
-      same = result == mutant;
-    } catch (ArithmeticException thrown) {
-      same = false;
-    }
-    value(slot, sameOrDiffers(same));
-    return result;
+    // `a + b` and `a - b` are the same exactly where `b + b` is zero.
+    value(slot, sameOrDiffers(b + b == 0));
+    return a + b;
   }
 
   public static float wadd(int slot, float a, float b) {
@@ -1370,29 +1313,15 @@ public final class Supercov {
   }
 
   public static int wsub(int slot, int a, int b) {
-    int result = a - b;
-    boolean same;
-    try {
-      int mutant = a + b;
-      same = result == mutant;
-    } catch (ArithmeticException thrown) {
-      same = false;
-    }
-    value(slot, sameOrDiffers(same));
-    return result;
+    // `a + b` and `a - b` are the same exactly where `b + b` is zero.
+    value(slot, sameOrDiffers(b + b == 0));
+    return a - b;
   }
 
   public static long wsub(int slot, long a, long b) {
-    long result = a - b;
-    boolean same;
-    try {
-      long mutant = a + b;
-      same = result == mutant;
-    } catch (ArithmeticException thrown) {
-      same = false;
-    }
-    value(slot, sameOrDiffers(same));
-    return result;
+    // `a + b` and `a - b` are the same exactly where `b + b` is zero.
+    value(slot, sameOrDiffers(b + b == 0));
+    return a - b;
   }
 
   public static float wsub(int slot, float a, float b) {
@@ -1914,7 +1843,7 @@ public final class Supercov {
    * that instant can lose that bit; rare, and only between windows.
    */
   private static void serve(String directory) {
-    arm(PROBE_COUNT, SERVER_WIDTHS);
+    arm(SERVER_WIDTHS);
     final File file =
         new File(
             directory,

@@ -46,14 +46,13 @@ public final class SupercovListener implements TestExecutionListener {
     this.plan = plan;
     try {
       Class<?> config = Class.forName(CONFIG);
-      int probes = config.getField("PROBES").getInt(null);
       int[] widths = (int[]) config.getField("WIDTHS").get(null);
       evidenceDirectory = (String) config.getField("EVIDENCE").get(null);
-      Supercov.arm(probes, widths);
+      Supercov.arm(widths);
     } catch (ReflectiveOperationException | ClassCastException e) {
       // Nothing to measure against. Recording nothing is the honest outcome;
       // failing the user's suite over Supercov's own configuration is not.
-      Supercov.arm(0, new int[0]);
+      Supercov.arm(new int[0]);
     }
   }
 
