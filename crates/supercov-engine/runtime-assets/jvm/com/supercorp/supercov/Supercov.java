@@ -1,7 +1,5 @@
 package com.supercorp.supercov;
 
-import java.io.BufferedOutputStream;
-import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -586,8 +584,7 @@ public final class Supercov {
   /** Writes the evidence transport the engine reads. */
   public static synchronized void write(String path) throws IOException {
     harvest();
-    try (DataOutputStream out =
-        new DataOutputStream(new BufferedOutputStream(new FileOutputStream(path), 1 << 20))) {
+    try (Output out = new Output(path)) {
       putLong(out, global.length);
       for (int value : global) {
         putLong(out, value);
@@ -625,15 +622,29 @@ public final class Supercov {
         // A record harvested more than once (a class's setup, around each
         // of its tests) holds a probe once per harvest: one entry each, with
         // every bit any harvest saw.
-        java.util.Map<Integer, Integer> probes = new java.util.TreeMap<>();
-        for (int[] hit : record.probes) {
-          Integer seen = probes.get(hit[0]);
-          probes.put(hit[0], seen == null ? hit[1] : seen | hit[1]);
+        // In probe order, as packed longs: a probe's index above its bits,
+        // so sorting orders by index and puts a probe's harvests together.
+        long[] packed = new long[record.probes.size()];
+        for (int at = 0; at < packed.length; at++) {
+          int[] hit = record.probes.get(at);
+          packed[at] = ((long) hit[0] << 32) | (hit[1] & 0xFFFFFFFFL);
         }
-        putLong(out, probes.size());
-        for (java.util.Map.Entry<Integer, Integer> hit : probes.entrySet()) {
-          putLong(out, hit.getKey());
-          putLong(out, hit.getValue());
+        java.util.Arrays.sort(packed);
+        int distinct = 0;
+        for (int at = 0; at < packed.length; at++) {
+          if (at == 0 || (packed[at] >>> 32) != (packed[at - 1] >>> 32)) {
+            distinct++;
+          }
+        }
+        putLong(out, distinct);
+        for (int at = 0; at < packed.length; ) {
+          long index = packed[at] >>> 32;
+          int bits = 0;
+          for (; at < packed.length && (packed[at] >>> 32) == index; at++) {
+            bits |= (int) packed[at];
+          }
+          putLong(out, index);
+          putLong(out, bits);
         }
         putLong(out, record.vectors.size());
         for (long[] hit : record.vectors) {
@@ -1751,9 +1762,57 @@ public final class Supercov {
   }
 
   /** Little-endian, matching every other Supercov transport. */
-  private static void putLong(DataOutputStream out, long value) throws IOException {
-    for (int shift = 0; shift < 64; shift += 8) {
-      out.write((int) ((value >>> shift) & 0xFF));
+  private static void putLong(Output out, long value) throws IOException {
+    out.putLong(value);
+  }
+
+  /**
+   * The evidence file, written through one buffer of its own: a run's
+   * evidence is millions of little-endian longs, and passing each byte through
+   * a synchronized stream was most of the time a test JVM spent writing it.
+   */
+  private static final class Output implements java.io.Closeable {
+    private final FileOutputStream file;
+    private final byte[] buffer = new byte[1 << 20];
+    private int position;
+
+    Output(String path) throws IOException {
+      file = new FileOutputStream(path);
+    }
+
+    void putLong(long value) throws IOException {
+      if (position + 8 > buffer.length) {
+        flush();
+      }
+      for (int shift = 0; shift < 64; shift += 8) {
+        buffer[position++] = (byte) (value >>> shift);
+      }
+    }
+
+    void write(byte[] bytes) throws IOException {
+      if (bytes.length > buffer.length - position) {
+        flush();
+      }
+      if (bytes.length > buffer.length) {
+        file.write(bytes);
+        return;
+      }
+      System.arraycopy(bytes, 0, buffer, position, bytes.length);
+      position += bytes.length;
+    }
+
+    private void flush() throws IOException {
+      file.write(buffer, 0, position);
+      position = 0;
+    }
+
+    @Override
+    public void close() throws IOException {
+      try {
+        flush();
+      } finally {
+        file.close();
+      }
     }
   }
 
