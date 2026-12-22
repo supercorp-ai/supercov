@@ -218,8 +218,8 @@ this run had no retry build) and 1,660 s against 1,745 s on kotlinpoet.
 Where commons-cli's strong pass goes now (shard 1, 42 s): the build and
 its compilation about 6 s, the JVMs' first round 4 to 14 s each, then two
 rounds of about 10.5 s for its seven mutants past the short limit, each a
-`timeout` only after the generous limit's 10 s. PIT, set the same way
-(`timeoutConstInMillis = 10000`), waits as long for each of its timeouts.
+`timeout` only after the generous limit's 10 s. PIT was set the same way
+then (`timeoutConstInMillis = 10000`); since 2026-12-22 it has its own 4 s.
 
 ## Baselines on a failure only, parts, and no second round (2026-12-22)
 
@@ -263,6 +263,24 @@ which under TestNG loads its class and what that names: on typetools 25 of a
 JVM's 35 s in CI. And C1 alone is kept only where the JVMs leave no
 processor and no test runs for seconds.
 
+## Reach where Kotlin has no statement point (2026-12-22)
+
+kotlinpoet run whole, not in 12 shards, took 237 s in the pass, and 860 of
+its JVMs' 1,080 s were 85 mutants that every one of the 857 tests ran
+against. An expression body (`fun f() = e`) had its reach probe
+(`kotlin.run { reach; e }`); these were the conditions of `if`s in a getter's
+block, and in a lambda whose code runs later, which no point and no value
+probe places either. Each now takes the reach mark written before the
+innermost statement that holds it, inside the lambda where it is in one, one
+mark a statement. 77 of the 85 no test runs: they were `survived` and are
+`no-coverage`; every other verdict is as it was (1,046 killed, 9 timed out).
+
+| kotlinpoet whole, 4 threads, a Mac with 15 cores | measured run | pass | in all |
+|---|---:|---:|---:|
+| PIT 1.17.1 | | | 146 s |
+| before | 23 s | 237 s | 260 s |
+| now | 25 s | 80 s | 105 s |
+
 ## Next
 
 ### One build for the measured run and the strong pass (not done)
@@ -283,20 +301,3 @@ not predicted either. The refusals are `+=` on a `val` whose `+=` is
 takes types the switcher does not have. A wrong guess would make a viable
 mutant `unviable`, and a switch form that compiles would turn `unviable`
 into a verdict.
-
-### Reach for Kotlin expression bodies
-
-A Kotlin expression body has no statement point, so a mutant in it is
-linked to no point and every test is its candidate unless a value probe
-recorded where it ran; on kotlinpoet 22 survivors had 857 candidates each,
-more than half of the runs with a mutant. A reach probe, placed only in a
-run measured for mutants (as the value probes are) and not counted as
-coverage: `fun f() = e` written `fun f() = run { Supercov.reach(slot); e }`
-(`run` is inline: the type `e` infers is the body's, a `return` in it still
-returns from `f`, a suspending call still suspends). Each mutant of the body
-takes the body's probe as its `probe`; `js_weak_mutation::pit_mutator`
-reads a reach probe that recorded nothing as `not-reached` and one that
-recorded as reached with infection unknown, so `strong_plan` keeps as
-candidates only the tests that ran the body. The probe's outcomes are one
-(`ran`); `jvm_strong::value_outcomes` and the runtime's probe table gain
-the kind.

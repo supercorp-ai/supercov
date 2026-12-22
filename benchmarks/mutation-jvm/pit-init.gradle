@@ -21,7 +21,6 @@ allprojects { project ->
             if (System.getenv("PIT_TESTS")) { targetTests = System.getenv("PIT_TESTS").split(",") as List }
             if (System.getenv("PIT_TESTNG") == "1") { testPlugin = "testng" }
             failWhenNoMutations = false
-            timeoutConstInMillis = 10000
             jvmArgs = ["-Xmx1g"]
         }
     }

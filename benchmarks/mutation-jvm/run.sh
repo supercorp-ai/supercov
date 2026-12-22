@@ -209,7 +209,7 @@ POM
       --sourceDirs "$(field antSourceDir)" \
       --excludedTestClasses "$(field excludedTests)" \
       --threads "$threads" --fullMutationMatrix="$full" \
-      --timeoutConst 10000 --verbose \
+      --verbose \
       --jvmArgs "$(field antJvmArgs | sed "s|ROOT|$PWD|g; s|ANTHOME|${ANT_HOME:-}|g")" >&2
     echo pit-reports/mutations.xml
   elif [ "$build" = maven ]; then

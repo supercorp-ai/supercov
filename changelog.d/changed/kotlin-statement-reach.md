@@ -1,0 +1,1 @@
+- Kotlin mutants in a condition of a property getter or of a lambda run only the tests that reach them. They ran every test: on kotlinpoet the mutation pass takes a third of the time, and 77 mutants no test reaches say `no-coverage` instead of `survived`.
