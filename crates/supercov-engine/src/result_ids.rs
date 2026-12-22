@@ -183,7 +183,9 @@ impl Ids {
                     break;
                 }
             }
-            place = place.checked_add((number >> 1) as i64 ^ -((number & 1) as i64))?;
+            // From a place in the table, by nine bytes' 63 bits at most: no
+            // overflow.
+            place += (number >> 1) as i64 ^ -((number & 1) as i64);
             let id = self.0.get(usize::try_from(place).ok()?)?;
             bytes.extend_from_slice(id.as_bytes());
             pieces = &encoded[length..];
@@ -227,6 +229,50 @@ mod tests {
         assert_eq!(unpacked(&ids, plain).unwrap().as_bytes(), plain);
     }
 
+    /// Takes `room` bytes, then fails.
+    struct Full {
+        room: usize,
+    }
+
+    impl Write for Full {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.room = self
+                .room
+                .checked_sub(bytes.len())
+                .ok_or(io::ErrorKind::StorageFull)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_writer_that_fails_anywhere_fails_the_record() {
+        let ids = ["a", "b"];
+        let packer = Packer::new(&ids);
+        let record = ["b", "a\n", "c"];
+        let write = |room| {
+            let mut writer = Full { room };
+            let formatter = References {
+                places: &packer.0,
+                previous: 0,
+                at_start: false,
+                held: None,
+            };
+            record
+                .serialize(&mut serde_json::Serializer::with_formatter(
+                    &mut writer,
+                    formatter,
+                ))
+                .and_then(|()| writer.flush().map_err(serde_json::Error::io))
+        };
+        let length = packer.pack(&record).len();
+        assert!((0..length).all(|room| write(room).is_err()));
+        assert!(write(length).is_ok());
+    }
+
     #[test]
     fn a_reference_to_no_id_is_refused() {
         let ids = ["a", "b"];
@@ -235,6 +281,8 @@ mod tests {
             // Past the table, before it, cut short, and endless.
             &b"\"\x01\x04\""[..],
             b"\"\x01\x01\"",
+            b"\"\x01\x02\"\x01\xff\xff\xff\xff\xff\xff\xff\xff\x7f\"",
+            b"\"\x01\x02\"\x01\xfe\xff\xff\xff\xff\xff\xff\xff\x7f\"",
             b"\"\x01",
             b"\"\x01\x80",
             b"\"\x01\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01\"",

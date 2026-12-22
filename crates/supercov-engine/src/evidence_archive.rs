@@ -1346,6 +1346,51 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A record names an id by its place in the archive's own list: a list
+    /// that is none, or a place that is not in it, fails the read.
+    #[test]
+    fn a_record_that_refers_to_no_id_fails_the_archive() {
+        let root = temporary_directory("archive-ids");
+        let destination = root.join("evidence.raw.gz");
+        let read = |ids: &[u8], record: &[u8]| {
+            let mut entries = identity_entries();
+            entries.extend([
+                EvidenceArchiveEntry {
+                    path: result_ids::RESULT_IDS_ENTRY.into(),
+                    contents: ids.to_vec(),
+                },
+                EvidenceArchiveEntry {
+                    path: "results/00000000/mcdc.json".into(),
+                    contents: record.to_vec(),
+                },
+            ]);
+            write_archive(entries, &destination).unwrap();
+            let mut read = Vec::new();
+            read_archive_each(
+                &destination,
+                |path| path.starts_with("result"),
+                |entry| {
+                    read.push((entry.path, entry.contents));
+                    Ok(())
+                },
+            )
+            .map(|_| read)
+        };
+        assert_eq!(
+            read(br#"["a","b"]"#, b"\"\x01\x02\"").unwrap(),
+            [("results/00000000/mcdc.json".to_owned(), br#""b""#.to_vec())]
+        );
+        assert!(matches!(
+            read(br#"["a","b"]"#, b"\"\x01\x04\""),
+            Err(EvidenceArchiveError::InvalidResultIds(path)) if path == "results/00000000/mcdc.json"
+        ));
+        assert!(matches!(
+            read(b"{}", b"\"\""),
+            Err(EvidenceArchiveError::Json(_))
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn rejects_every_noncanonical_framing_boundary() {
         let root = temporary_directory("archive-invalid");
@@ -1842,6 +1887,7 @@ mod tests {
             EvidenceArchiveError::InvalidMagic,
             EvidenceArchiveError::InvalidHeader("version"),
             EvidenceArchiveError::InvalidPath("../x".into()),
+            EvidenceArchiveError::InvalidResultIds("results/00000000/mcdc.json".into()),
             EvidenceArchiveError::DuplicatePath("a".into()),
             EvidenceArchiveError::UnsortedPath {
                 previous: "b".into(),
@@ -1863,6 +1909,7 @@ mod tests {
                 "unsupported Supercov evidence archive",
                 "invalid Supercov evidence archive header: version",
                 "invalid Supercov evidence archive path: \"../x\"",
+                "Supercov evidence archive entry results/00000000/mcdc.json refers to an id the archive does not hold",
                 "duplicate Supercov evidence archive path: a",
                 "unsorted Supercov evidence archive paths: b before a",
                 "Supercov evidence archive is missing manifest.json",

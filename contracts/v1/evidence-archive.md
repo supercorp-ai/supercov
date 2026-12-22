@@ -31,6 +31,13 @@ Required namespaces:
 - runner evidence at its transport-relative paths.
 - `server/attempts/*.jsonl`: attributed server evidence.
 - `server/background/*.jsonl`: aggregate/unattributed evidence.
+- at most one `result-ids.json`: a JSON array of the ids that the
+  `results/*/mcdc.json` entries refer to. In those entries a string that is
+  one of the ids is the byte `0x01`, then the id's place in the array less the
+  place of the entry's previous reference (0 before the first), zigzag-encoded
+  as a LEB128 number of up to nine bytes. A reader puts the ids back before it
+  parses the entry. A reference to no place in the array is fatal corruption.
+  Without this entry the records hold their ids as written.
 
 JSONL preserves one JSON object per line and a final newline. File names are
 transport only and do not establish attribution; record scope does. Evidence
