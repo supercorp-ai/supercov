@@ -22528,12 +22528,12 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
 #[test]
 fn a_run_that_cannot_reuse_the_last_copy_says_so() {
     for entry in [
-        "fs.canonicalize@10 => workspace.prepare-cached-workspace-with-operations.canonicalize-simplified",
-        "fs.create_dir_all@6 => workspace.prepare-cached-workspace-with-operations.create-dir-all",
+        "fs.create_dir_all#workspace.prepare-cached-workspace-with-operations.create-dir-all => workspace.prepare-cached-workspace-with-operations.create-dir-all",
         "fs.copy@1 => workspace.copy-file",
+        // The first is moving the reused artifact out of the last copy.
         "fs.rename@1 => workspace.rename",
-        "fs.rename@3 => workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1",
-        "fs.create_dir_all@10 => workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1",
+        "fs.rename@5 => workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1",
+        "fs.create_dir_all@12 => workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1",
     ] {
         let (fault, place) = entry.split_once(" => ").unwrap_or((entry, ""));
         let project = Project::cart("reuse-copy");

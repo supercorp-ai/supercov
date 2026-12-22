@@ -1297,6 +1297,11 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
     recover_cached_workspace(root, lock)?;
     let staging = transaction_path(root, &workspace, "staging");
     let previous = transaction_path(root, &workspace, "previous");
+    // What was moved out of the last copy, and whether this one replaced it:
+    // a preparation that fails before then gives the last copy its
+    // artifacts back.
+    let mut moved = Vec::new();
+    let mut swapped = false;
     let result = (|| {
         let canonical_root =
             canonicalize_simplified(root).map_err(|error| io_error(root, error))?;
@@ -1331,31 +1336,20 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
             }
             // fault-site: workspace.prepare-cached-workspace-with-operations.symlink-metadata
             let metadata = fs::symlink_metadata(&from).map_err(|error| io_error(&from, error))?;
-            if metadata.file_type().is_dir() {
-                // fault-site: workspace.prepare-cached-workspace-with-operations.canonicalize-simplified
-                let canonical_workspace = canonicalize_simplified(&workspace)
-                    .map_err(|error| io_error(&workspace, error))?;
-                copy_tree(
-                    &from,
-                    &to,
-                    CopyRoots {
-                        source: &workspace,
-                        destination: &staging,
-                        final_destination: &workspace,
-                        canonical_source: &canonical_workspace,
-                    },
-                    false,
-                    operations,
-                )?;
-            } else if metadata.file_type().is_file() {
-                // fault-site: workspace.prepare-cached-workspace-with-operations.create-dir-all
-                fs::create_dir_all(to.parent().expect("reuse parent"))
-                    .map_err(|error| io_error(&to, error))?;
-                operations.copy_file(&from, &to)?;
-            } else {
+            if !metadata.file_type().is_dir() && !metadata.file_type().is_file() {
                 return Err(WorkspaceError::UnsupportedEntry(from));
             }
-            keep_modified_times(&from, &to);
+            // The copy it comes from is discarded once this one is in place,
+            // so the artifact is moved rather than copied: one rename keeps
+            // every file's bytes and its time, as the build left them. A copy
+            // stamped with the time of copying made a generated source
+            // (gson's `target/generated-sources`) newer than its class, and
+            // Maven compiled every module again.
+            // fault-site: workspace.prepare-cached-workspace-with-operations.create-dir-all
+            fs::create_dir_all(to.parent().expect("reuse parent"))
+                .map_err(|error| io_error(&to, error))?;
+            operations.rename(&from, &to)?;
+            moved.push((from, to));
         }
         let mut moved_previous = false;
         if fs::symlink_metadata(&workspace).is_ok() {
@@ -1368,6 +1362,7 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
             }
             return Err(error);
         }
+        swapped = true;
         if fs::symlink_metadata(&previous).is_ok() {
             // fault-site: workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1
             remove_stored_tree_deferred(root, &previous)?;
@@ -1375,40 +1370,17 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
         link_repository_around(root, &workspace);
         Ok(workspace.clone())
     })();
+    if !swapped {
+        // Best effort: an artifact that cannot go back is built again.
+        moved.iter().rev().for_each(|(from, to)| {
+            let _ = fs::rename(to, from);
+        });
+    }
     if fs::symlink_metadata(&staging).is_ok() {
         // fault-site: workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-2
         remove_stored_tree_deferred(root, &staging)?;
     }
     result
-}
-
-/// Gives each file copied to `to` the modification time it has at `from`.
-/// A build's output is current by its times as much as by its bytes: a copy
-/// that stamped every file with the time of copying made a generated source
-/// (gson's `target/generated-sources`) newer than the class compiled from it,
-/// and Maven compiled every module again. A file whose time cannot be set
-/// keeps the copy's, and is at worst built again.
-fn keep_modified_times(from: &Path, to: &Path) {
-    let metadata = fs::symlink_metadata(from);
-    metadata
-        .as_ref()
-        .is_ok_and(fs::Metadata::is_dir)
-        .then(|| fs::read_dir(from))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .flatten()
-        .for_each(|entry| keep_modified_times(&entry.path(), &to.join(entry.file_name())));
-    let _ = metadata
-        .ok()
-        .filter(fs::Metadata::is_file)
-        .and_then(|metadata| metadata.modified().ok())
-        .map(|modified| {
-            fs::File::options()
-                .write(true)
-                .open(to)
-                .and_then(|file| file.set_modified(modified))
-        });
 }
 
 /// The state of every regular file in the mirror the moment before the
@@ -3502,7 +3474,8 @@ mod tests {
             ),
             (&prepared_once, "fs.remove_dir_all", &build[..], false),
             (&prepared_once, "fs.remove_file", &built[..], false),
-            (&prepared_once, "fs.canonicalize@2", &build[..], false),
+            // Moving the reused artifact out of the last copy.
+            (&prepared_once, "fs.rename", &build[..], false),
             (&nothing, "fs.create_dir_all", &[][..], true),
             (&prepared_once, "fs.rename", &[][..], true),
             (&prepared_once, "fs.canonicalize", &[][..], true),
@@ -4726,6 +4699,49 @@ mod tests {
         assert!(!second.join("packages/app/dist/stale.js").exists());
         lock.release().unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A reused artifact is moved out of the last copy, so a preparation
+    /// that fails before its copy replaces that one gives the artifact back:
+    /// the next run still has it to reuse.
+    #[test]
+    fn a_preparation_that_fails_gives_the_last_copy_its_artifacts_back() {
+        // Renames: the artifact's move, the last copy aside, this one in.
+        for fail_rename_at in [2, 3] {
+            let root = project();
+            let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+            let first = prepare_cached_workspace(&root, &lock, &[]).unwrap();
+            fs::create_dir_all(first.join("build")).unwrap();
+            fs::write(first.join("build/output.js"), "instrumented").unwrap();
+            let mut failing = FaultOperations {
+                copy_count: 0,
+                fail_copy_at: None,
+                rename_count: 0,
+                fail_rename_at: Some(fail_rename_at),
+            };
+            assert!(
+                prepare_cached_workspace_with_operations(
+                    &root,
+                    &lock,
+                    &[PathBuf::from("build")],
+                    &mut failing
+                )
+                .is_err()
+            );
+            assert_eq!(
+                fs::read_to_string(first.join("build/output.js")).unwrap(),
+                "instrumented",
+                "rename {fail_rename_at}"
+            );
+            let next = prepare_cached_workspace(&root, &lock, &[PathBuf::from("build")]).unwrap();
+            assert_eq!(
+                fs::read_to_string(next.join("build/output.js")).unwrap(),
+                "instrumented"
+            );
+            lock.release().unwrap();
+            let _ = crate::lifecycle::sweep_trash(&root);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     /// A reused artifact keeps each file's time, as the build left it: a
