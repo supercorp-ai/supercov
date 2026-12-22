@@ -12,7 +12,7 @@
 
 use tree_sitter::Node;
 
-use crate::go_instrumenter::{GoEdit, GoInstrumenterError, RUNTIME_IMPORT, import_edit, parse};
+use crate::go_instrumenter::{GoEdit, GoInstrumenterError, RUNTIME_IMPORT, import_edit_in, parse};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoTestFile {
@@ -274,7 +274,7 @@ pub fn instrument_test_file(
     }
     // A file that names the runtime needs the import that makes it resolve;
     // one that only calls the generated helper must not get an unused import.
-    if needs_runtime && let Some(import) = import_edit(source, alias, RUNTIME_IMPORT) {
+    if needs_runtime && let Some(import) = import_edit_in(&tree, alias, RUNTIME_IMPORT) {
         file.edits.push(import);
     }
     Ok(file)
