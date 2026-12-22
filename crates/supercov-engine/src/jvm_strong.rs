@@ -1894,6 +1894,39 @@ mod tests {
         assert_eq!(around((0, source.len())), None);
     }
 
+    /// A condition in a lambda that runs later takes the mark inside the
+    /// lambda, not the one before the statement that makes it.
+    #[test]
+    fn a_condition_in_a_lambda_that_runs_later_is_marked_inside_it() {
+        let source = "class A(val on: Boolean, val up: Boolean, val run: Later) {\n  val made: Int get() {\n    if (on) run.later {\n      if (up) go()\n    }\n    if (on) go()\n    return 1\n  }\n}\n";
+        let tree = crate::jvm_instrumenter::parse(source, JvmLanguage::Kotlin).unwrap();
+        let mutants = crate::jvm_mutants::enumerate(
+            source,
+            &tree,
+            JvmLanguage::Kotlin,
+            &ProjectIndex::of([("A.kt", source)]),
+        );
+        let mut listed = mutants
+            .iter()
+            .map(|mutant| candidate(mutant, &[]))
+            .collect::<Vec<_>>();
+        let spans = ReachSpans::of(JvmLanguage::Kotlin, &tree, source, &mutants);
+        probe_edits("A.kt", source, &mutants, &mut listed, &spans, &mut 0);
+        let at = |line: u32| {
+            mutants
+                .iter()
+                .zip(&listed)
+                .find(|(mutant, _)| mutant.start.0 == line && mutant.original.len() == 2)
+                .unwrap_or_else(|| panic!("line {line}"))
+        };
+        assert!(at(4).0.deferred.is_some());
+        assert!(at(3).0.deferred.is_none());
+        let site = |line: u32| at(line).1.probe.clone().expect("a reach mark");
+        assert!(site(4).ends_with("#reach"));
+        assert_ne!(site(3), site(4));
+        assert_ne!(site(4), site(6));
+    }
+
     /// A mutant deferred in a lambda its statement holds has no statement
     /// of its own; a lambda the statement does not wholly hold leaves it
     /// the statement's.
