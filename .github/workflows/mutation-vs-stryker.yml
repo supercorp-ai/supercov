@@ -48,7 +48,7 @@ jobs:
           npm_config_strict_dep_builds: "false"
           pnpm_config_strict_dep_builds: "false"
           COREPACK_ENABLE_STRICT: "0"
-        run: node benchmarks/mutation/run-job.mjs --project ${{ inputs.project || 'hono' }} --scenario ${{ matrix.scenario }} --out out
+        run: node benchmarks/mutation/run-job.mjs --project ${{ inputs.project || 'hono' }} --scenario ${{ matrix.scenario }} --budget 6600 --out out
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
