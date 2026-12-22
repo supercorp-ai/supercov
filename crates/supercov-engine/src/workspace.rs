@@ -1355,6 +1355,7 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
             } else {
                 return Err(WorkspaceError::UnsupportedEntry(from));
             }
+            keep_modified_times(&from, &to);
         }
         let mut moved_previous = false;
         if fs::symlink_metadata(&workspace).is_ok() {
@@ -1379,6 +1380,35 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
         remove_stored_tree_deferred(root, &staging)?;
     }
     result
+}
+
+/// Gives each file copied to `to` the modification time it has at `from`.
+/// A build's output is current by its times as much as by its bytes: a copy
+/// that stamped every file with the time of copying made a generated source
+/// (gson's `target/generated-sources`) newer than the class compiled from it,
+/// and Maven compiled every module again. A file whose time cannot be set
+/// keeps the copy's, and is at worst built again.
+fn keep_modified_times(from: &Path, to: &Path) {
+    let metadata = fs::symlink_metadata(from);
+    metadata
+        .as_ref()
+        .is_ok_and(fs::Metadata::is_dir)
+        .then(|| fs::read_dir(from))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flatten()
+        .for_each(|entry| keep_modified_times(&entry.path(), &to.join(entry.file_name())));
+    let _ = metadata
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .and_then(|metadata| metadata.modified().ok())
+        .map(|modified| {
+            fs::File::options()
+                .write(true)
+                .open(to)
+                .and_then(|file| file.set_modified(modified))
+        });
 }
 
 /// The state of every regular file in the mirror the moment before the
@@ -4694,6 +4724,46 @@ mod tests {
             "instrumented"
         );
         assert!(!second.join("packages/app/dist/stale.js").exists());
+        lock.release().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A reused artifact keeps each file's time, as the build left it: a
+    /// copy stamped now made a generated source newer than its class.
+    #[test]
+    fn a_reused_artifact_keeps_its_files_times() {
+        let root = project();
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        let first = prepare_cached_workspace(&root, &lock, &[]).unwrap();
+        let built = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let stamp = |path: &Path| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "built").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(built)
+                .unwrap();
+        };
+        stamp(&first.join("target/generated-sources/Config.java"));
+        stamp(&first.join("target/classes/Config.class"));
+        stamp(&first.join("tool.jar"));
+        let second = prepare_cached_workspace(
+            &root,
+            &lock,
+            &[PathBuf::from("target"), PathBuf::from("tool.jar")],
+        )
+        .unwrap();
+        let modified = |relative: &str| {
+            fs::metadata(second.join(relative))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        assert_eq!(modified("target/generated-sources/Config.java"), built);
+        assert_eq!(modified("target/classes/Config.class"), built);
+        assert_eq!(modified("tool.jar"), built);
         lock.release().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
