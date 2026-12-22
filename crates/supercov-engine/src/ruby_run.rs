@@ -15,6 +15,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::workspace::canonicalize_simplified;
 use crate::{
@@ -22,11 +23,12 @@ use crate::{
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
-        recover_abandoned_runs, remove_stored_tree_deferred,
+        recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
     },
     orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan},
     process_supervision::{CommandSpec, SupervisionOptions},
     ruby_evidence::{RubyFrontendRun, build_ruby_frontend_run},
+    ruby_instrumenter::RubyProbePlan,
     ruby_project::{PreparedRubyProject, prepare_ruby_project, ruby_integrity_inputs},
     run_store::{RawEvidenceMetadata, RunMetadata, RunTimings},
 };
@@ -278,11 +280,8 @@ fn run_direct_ruby_in(
         let plan_path = ruby_directory.join("plan.marshal");
         write_runtime(&runtime_directory)?;
         fs::create_dir_all(&evidence_directory).map_err(|error| error.to_string())?;
-        fs::write(
-            &plan_path,
-            ruby_marshal(&serde_json::to_value(&project.plan).expect("plain data serializes")),
-        )
-        .map_err(|error| format!("{}: {error}", plan_path.display()))?;
+        fs::write(&plan_path, runtime_plan(&project.plan, &project.plan.root))
+            .map_err(|error| format!("{}: {error}", plan_path.display()))?;
         let _ = writeln!(
             diagnostics,
             "[supercov] detected Ruby; measuring {} source file(s) in place through Ruby's Coverage module and load-time probes",
@@ -345,6 +344,7 @@ fn run_direct_ruby_in(
         measured.set(true);
         let run: RubyFrontendRun = match build_ruby_frontend_run(
             &project.manifest,
+            &project.plan,
             &evidence_directory,
             &request.run_id,
             &request.started_at,
@@ -390,7 +390,7 @@ fn run_direct_ruby_in(
         }
         let (raw, archived) =
             crate::lifecycle::archive_entries(entries, source_inputs.manifest(), &archive_path)?;
-        remove_stored_tree_deferred(&root, &ruby_directory).map_err(|error| error.to_string())?;
+        remove_scratch_tree_deferred(&root, &ruby_directory).map_err(|error| error.to_string())?;
         let evidence_publication_ms = elapsed_ms(publication_started);
         let timings = RunTimings {
             initialization_ms,
@@ -433,14 +433,23 @@ fn run_direct_ruby_in(
             .map_err(|error| error.to_string())?;
         // fault-site: ruby-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
+        let RubyFrontendRun {
+            request: records,
+            tests,
+            interpreters,
+            ruby_versions,
+            ..
+        } = run;
+        // Every test's records, freed by nobody's wait.
+        crate::threads::background(move || drop(records));
         Ok(DirectRubyRunResult {
             run_id: request.run_id.clone(),
             run_directory,
             exit_code: execution.exit_code,
-            tests: run.tests,
+            tests,
             source_files: project.plan.files.len(),
-            interpreters: run.interpreters,
-            ruby_versions: run.ruby_versions,
+            interpreters,
+            ruby_versions,
             recovered_runs,
             metadata,
         })
@@ -524,12 +533,13 @@ impl RubyServer {
         write_runtime(&directory.join("runtime"))?;
         // fault-site: ruby-run.prepare.create-dir-all
         fs::create_dir_all(directory.join("evidence")).map_err(|error| error.to_string())?;
-        let mut plan = serde_json::to_value(&project.plan).expect("plain data serializes");
-        plan["root"] = workspace.display().to_string().into();
         let plan_path = directory.join("plan.marshal");
         // fault-site: ruby-run.prepare.write-file
-        fs::write(&plan_path, ruby_marshal(&plan))
-            .map_err(|error| format!("{}: {error}", plan_path.display()))?;
+        fs::write(
+            &plan_path,
+            runtime_plan(&project.plan, &workspace.display().to_string()),
+        )
+        .map_err(|error| format!("{}: {error}", plan_path.display()))?;
         Ok(Some(Self {
             project,
             integrity,
@@ -609,6 +619,7 @@ impl RubyServer {
             }
             let run = match crate::ruby_evidence::build_ruby_server_run(
                 &self.project.manifest,
+                &self.project.plan,
                 &evidence_directory,
                 evidence_run_id,
                 &run.started_at,
@@ -699,6 +710,68 @@ impl RubyServer {
             },
         )))
     }
+}
+
+/// What the runtime needs of `plan`: the insertions, and what it takes to
+/// report a file that could not be loaded with them. What each probe proves is
+/// read from the plan itself, here, after the run.
+///
+/// Every Ruby process loads it, so it starts with what they all need -- each
+/// file's name and where its own parts lie after that -- and a process reads
+/// the parts of a file only once it loads the file.
+fn runtime_plan(plan: &RubyProbePlan, root: &str) -> Vec<u8> {
+    let mut parts = Vec::new();
+    let mut place = |value: serde_json::Value| {
+        let part = ruby_marshal(&value);
+        let at = parts.len();
+        parts.extend_from_slice(&part);
+        json!([at, part.len()])
+    };
+    let files = plan
+        .files
+        .iter()
+        .map(|(name, file)| {
+            let lines = |lines: &std::collections::BTreeMap<usize, String>| {
+                lines
+                    .iter()
+                    .flat_map(|(line, id)| [json!(line), json!(id)])
+                    .collect::<Vec<_>>()
+            };
+            let edits = file
+                .edits
+                .iter()
+                .flat_map(|edit| [json!(edit.offset), json!(edit.text)])
+                .collect::<Vec<_>>();
+            let mut loading = json!({ "edits": edits });
+            if !file.unprobed.is_empty() {
+                loading["unprobed"] = lines(&file.unprobed).into();
+            }
+            let values = plan
+                .probes
+                .range(file.probe_keys[0]..file.probe_keys[1])
+                .filter(|(_, target)| target.compares_values())
+                .flat_map(|(key, target)| [json!(key), json!(target)])
+                .collect::<Vec<_>>();
+            if !values.is_empty() {
+                loading["values"] = values.into();
+            }
+            let reporting = json!({
+                "lines": lines(&file.lines),
+                "probeObligations": file.probe_obligations,
+                "keyed": file.keyed(),
+                "implied": file.implied,
+            });
+            (name.clone(), json!([place(loading), place(reporting)]))
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let mut out = ruby_marshal(&json!({
+        "version": plan.version,
+        "root": root,
+        "ractors": plan.ractors,
+        "files": files,
+    }));
+    out.append(&mut parts);
+    out
 }
 
 /// Render a JSON value in Ruby's Marshal format (4.8), which the runtime

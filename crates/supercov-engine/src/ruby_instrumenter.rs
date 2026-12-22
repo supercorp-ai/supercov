@@ -42,9 +42,10 @@ use crate::{
     coverage_report::{
         BranchAlternativeMeta, BranchMeta, CoverageManifest, DecisionMeta, PointMeta,
     },
+    ruby_probes::{RUBY_HIT_TABLE, RUBY_LOOP_TABLE, condition_ends, numbers},
 };
 
-pub const RUBY_PROBE_PLAN_VERSION: u32 = 1;
+pub const RUBY_PROBE_PLAN_VERSION: u32 = 2;
 /// Global the runtime binds its probe receiver to. Chosen to be unpronounceable
 /// in application code.
 pub const RUBY_PROBE_RECEIVER: &str = "$__supercov";
@@ -402,12 +403,14 @@ pub enum ProbeTarget {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RubyFilePlan {
     pub edits: Vec<Edit>,
+    /// The first number of the file's probes, and the one after its last.
+    pub probe_keys: [u64; 2],
     /// Line -> statement id for statements that own their first line.
     pub lines: BTreeMap<usize, String>,
-    /// Statement id -> [start, end] byte offsets for line-owned statements,
-    /// so the runtime can probe one whose first line Ruby turns out not to
-    /// count (`begin`, `case` without subject, multi-line literals).
-    pub statement_offsets: BTreeMap<String, [usize; 2]>,
+    /// Those of `lines` in a `Ractor.new` block, which take no probe: Ruby's
+    /// own line table alone reports them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unprobed: BTreeMap<usize, String>,
     pub branches: Vec<BranchKeyPlan>,
     pub methods: Vec<MethodKeyPlan>,
     pub cases: Vec<CasePlan>,
@@ -430,7 +433,7 @@ pub struct RubyFilePlan {
     pub refine_blocks: Vec<[usize; 2]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RubyProbePlan {
     pub version: u32,
@@ -449,6 +452,45 @@ pub struct RubyProbePlan {
     pub ractors: bool,
 }
 
+impl RubyFilePlan {
+    /// What only a key of Ruby's Coverage, a probe or an implication proves:
+    /// each branch, its outcomes and the decision it takes, each clause of a
+    /// `case`, and each method.
+    pub fn keyed(&self) -> Vec<String> {
+        let branches = self.branches.iter().flat_map(|branch| {
+            let decision = branch
+                .decision
+                .iter()
+                .flat_map(|decision| [&decision.id, &decision.outcome]);
+            branch.hits.iter().chain(decision)
+        });
+        let cases = self.cases.iter().flat_map(|case| {
+            let clauses = case
+                .clauses
+                .iter()
+                .flat_map(|clause| [&clause.missed, &clause.selected]);
+            let no_match = case
+                .no_match
+                .iter()
+                .flat_map(|no_match| [&no_match.matched, &no_match.unmatched]);
+            clauses.chain(no_match)
+        });
+        let methods = self.methods.iter().map(|method| &method.id);
+        branches.chain(cases).chain(methods).cloned().collect()
+    }
+}
+
+impl ProbeTarget {
+    /// Whether the probe compares what a mutant would give, which the runtime
+    /// needs the target for.
+    pub fn compares_values(&self) -> bool {
+        matches!(
+            self,
+            Self::Operand { .. } | Self::Call { .. } | Self::Truth { .. }
+        )
+    }
+}
+
 impl RubyProbePlan {
     /// Send every probe through the Ractor-safe receiver.
     pub fn use_ractor_safe_receiver(&mut self) {
@@ -456,7 +498,7 @@ impl RubyProbePlan {
         let safe = format!("{RUBY_RACTOR_SAFE_RECEIVER}.");
         for file in self.files.values_mut() {
             for edit in &mut file.edits {
-                edit.text = edit.text.replace(&global, &safe);
+                edit.text = stores_as_calls(&edit.text).replace(&global, &safe);
             }
         }
         self.receiver = RUBY_RACTOR_SAFE_RECEIVER.into();
@@ -537,23 +579,64 @@ fn probe_obligations_of(probes: &BTreeMap<u64, ProbeTarget>) -> Vec<String> {
     }
 }
 
-/// The probe keys an insertion's text calls: every `<receiver>.<name>(<key>`.
-fn probe_keys_in(text: &str) -> Vec<u64> {
+/// The probe numbers an insertion's text names: every
+/// `<receiver>.<name>(<number>` and `<table>[<number>]`.
+fn probe_numbers_in(text: &str) -> Vec<u64> {
     let mut keys = Vec::new();
     let mut rest = text;
     while let Some(position) = rest.find(RUBY_PROBE_RECEIVER) {
         rest = &rest[position + RUBY_PROBE_RECEIVER.len()..];
-        let Some(open) = rest.find('(') else { break };
-        let digits: String = rest[open + 1..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        // Every probe call opens with its key (`.s(12`, `.c(12, 0`), so the
-        // digits always parse.
-        keys.extend(digits.parse::<u64>().ok());
+        let Some(open) = rest.find(['(', '[']) else {
+            break;
+        };
         rest = &rest[open + 1..];
+        let end = rest.find([')', ']', ',']).unwrap_or(rest.len());
+        // Every probe opens with a number (`.hs(12`, `.c(12, 0`), so this
+        // always reads.
+        keys.extend(rest[..end].parse::<u64>().ok());
     }
     keys
+}
+
+/// Record what `number` says.
+fn stored(number: u64) -> String {
+    format!("{RUBY_HIT_TABLE}[{number}] = true")
+}
+
+/// Record whether the loop of `key` is inside its body.
+fn looping(key: u64, inside: bool) -> String {
+    format!("{RUBY_LOOP_TABLE}[{key}] = {inside}")
+}
+
+/// `text` with each store into a probe table made a method call instead, for
+/// where the store would not reach the table: a non-main Ractor may not touch
+/// a global, and inside a `refine` block an operator the block refines --
+/// `Hash#[]=` among them -- is not the one the store means.
+fn stores_as_calls(text: &str) -> String {
+    let mut called = String::new();
+    let mut rest = text;
+    while let Some((before, method, after)) = [(RUBY_HIT_TABLE, "t"), (RUBY_LOOP_TABLE, "lp")]
+        .into_iter()
+        .filter_map(|(table, method)| {
+            let (before, after) = rest.split_once(table)?;
+            Some((before, method, after))
+        })
+        .min_by_key(|(before, _, _)| before.len())
+    {
+        // `[<number>] = <true or false>`, as `stored` and `looping` write it.
+        let (key, after) = after[1..]
+            .split_once("] = ")
+            .expect("a table is only stored into");
+        let value = if after.starts_with("true") {
+            "true"
+        } else {
+            "false"
+        };
+        called.push_str(before);
+        called.push_str(&format!("{RUBY_PROBE_RECEIVER}.{method}({key}, {value})"));
+        rest = &after[value.len()..];
+    }
+    called + rest
 }
 
 /// What Prism gives a `case`'s conditions, and a `case ... in`'s.
@@ -732,6 +815,14 @@ struct KeyStatement {
     proof: KeyProof,
 }
 
+/// What reads a decision: an `if` its truth alone, an `x = a && b` its value,
+/// which its probes then hand back as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Value {
+    Truth,
+    Kept,
+}
+
 /// The body statements whose execution witnesses each outcome of a
 /// single-condition decision. Both sides present: the decision is derived
 /// from lines; either side missing: the predicate is probed.
@@ -747,13 +838,14 @@ struct Collector<'a> {
     line_starts: Vec<usize>,
     manifest: CoverageManifest,
     lines: BTreeMap<usize, String>,
-    statement_offsets: BTreeMap<String, [usize; 2]>,
+    unprobed: BTreeMap<usize, String>,
     branches: Vec<BranchKeyPlan>,
     methods: Vec<MethodKeyPlan>,
     cases: Vec<CasePlan>,
     implied: BTreeMap<String, ImpliedPlan>,
     probes: BTreeMap<u64, ProbeTarget>,
     edits: Vec<PendingEdit>,
+    first_probe: u64,
     next_probe: &'a mut u64,
     point_ids: BTreeSet<String>,
     decision_ids: BTreeSet<String>,
@@ -826,13 +918,14 @@ impl<'a> Collector<'a> {
                 probe_tables: Default::default(),
             },
             lines: BTreeMap::new(),
-            statement_offsets: BTreeMap::new(),
+            unprobed: BTreeMap::new(),
             branches: Vec::new(),
             methods: Vec::new(),
             cases: Vec::new(),
             implied: BTreeMap::new(),
             probes: BTreeMap::new(),
             edits: Vec::new(),
+            first_probe: *next_probe,
             next_probe,
             point_ids: BTreeSet::new(),
             point_spans: BTreeMap::new(),
@@ -927,7 +1020,7 @@ impl<'a> Collector<'a> {
 
     fn probe_key(&mut self, target: ProbeTarget) -> u64 {
         let key = *self.next_probe;
-        *self.next_probe += 1;
+        *self.next_probe += numbers(&target);
         self.probes.insert(key, target);
         key
     }
@@ -1126,8 +1219,26 @@ impl<'a> Collector<'a> {
     }
 
     fn wrap(&mut self, start: usize, end: usize, opener: String) {
+        self.wrap_in(start, end, opener, "))".into());
+    }
+
+    fn wrap_in(&mut self, start: usize, end: usize, opener: String, closer: String) {
         self.edit(start, EditRank::Opener, opener, end);
-        self.edit(end, EditRank::Closer, "))".into(), start);
+        self.edit(end, EditRank::Closer, closer, start);
+    }
+
+    /// A condition read for its truth alone, which it keeps: `whens` are the
+    /// stores its being false, and its being true, runs, one of them at least.
+    fn wrap_condition(&mut self, start: usize, end: usize, whens: [Option<String>; 2]) {
+        let closer = match whens {
+            [Some(falsy), Some(truthy)] => format!(") ? ({truthy}) : !({falsy}))"),
+            [Some(falsy), None] => format!(") || !({falsy}))"),
+            [None, truthy] => {
+                let truthy = truthy.expect("a condition ends an evaluation one way at least");
+                format!(") && ({truthy}))")
+            }
+        };
+        self.wrap_in(start, end, "((".into(), closer);
     }
 
     // -- manifest helpers ---------------------------------------------------
@@ -1258,11 +1369,11 @@ impl<'a> Collector<'a> {
             let key = self.probe_key(ProbeTarget::Statement { id });
             self.statement_probe(start, end, key);
         } else if self.claimed_lines.insert(line) {
-            // Ruby's line table counts the statement's first line; the
-            // offsets let the runtime probe it instead where the interpreter
-            // turns out not to count that line.
+            // Ruby's line table counts the statement's first line too, which
+            // stands in for the probe in a file loaded without probes.
             self.lines.insert(line, id.clone());
-            self.statement_offsets.insert(id, [start, end]);
+            let key = self.probe_key(ProbeTarget::Statement { id });
+            self.statement_probe(start, end, key);
         } else {
             let key = self.probe_key(ProbeTarget::Statement { id });
             self.statement_probe(start, end, key);
@@ -1274,19 +1385,14 @@ impl<'a> Collector<'a> {
     fn statement_probe(&mut self, start: usize, end: usize, key: u64) {
         if self.endless_bodies.contains(&start) {
             self.depth += 1;
-            self.edit(
-                start,
-                EditRank::Opener,
-                format!("({RUBY_PROBE_RECEIVER}.s({key}); "),
-                end,
-            );
+            self.edit(start, EditRank::Opener, format!("({}; ", stored(key)), end);
             self.edit(end, EditRank::Closer, ")".into(), start);
             self.depth -= 1;
         } else {
             self.edit(
                 start,
                 EditRank::StatementProbe,
-                format!("{RUBY_PROBE_RECEIVER}.s({key}); "),
+                format!("{}; ", stored(key)),
                 end,
             );
         }
@@ -1465,7 +1571,7 @@ impl<'a> Collector<'a> {
         predicate: Node<'_>,
         kind: &str,
         loop_: Option<LoopTarget>,
-        wrapper: &str,
+        value: Value,
     ) -> Option<u64> {
         let location = predicate.location();
         let (start, end) = (location.start_offset(), location.end_offset());
@@ -1537,38 +1643,70 @@ impl<'a> Collector<'a> {
                 });
             }
         }
+        let not = leaves
+            .iter()
+            .map(|(_, _, not)| not % 2 == 1)
+            .collect::<Vec<_>>();
+        let width = leaves.len();
+        let ends = (value == Value::Truth)
+            .then(|| condition_ends(&tree, &not))
+            .flatten();
+        let until = loop_.as_ref().map(|target| target.until);
         let key = self.probe_key(ProbeTarget::Decision {
             id,
-            width: leaves.len(),
-            not: leaves.iter().map(|(_, _, not)| not % 2 == 1).collect(),
+            width,
+            not,
             tree,
             outcome_true: format!("{outcome_id}:true"),
             outcome_false: format!("{outcome_id}:false"),
             logical: derived,
             loop_,
         });
+        // What an evaluation with this outcome stores: a loop's predicate
+        // also says that the loop goes into its body, or is left.
+        let mut number = key;
+        let mut seen = |(_, outcome): (u64, bool)| {
+            number += 1;
+            match until {
+                Some(until) if until != outcome => {
+                    format!("{}; {}", looping(key, true), stored(number))
+                }
+                Some(_) => format!("{RUBY_PROBE_RECEIVER}.z({key}); {}", stored(number)),
+                None => stored(number),
+            }
+        };
         self.depth += 1;
-        self.wrap(
-            start,
-            end,
-            format!("{RUBY_PROBE_RECEIVER}.{wrapper}({key}, ("),
-        );
-        self.depth += 1;
-        // A lone condition's value is the outcome; the runtime reads it from
-        // the outcome probe, so it needs no wrapper of its own.
-        if leaves.len() > 1 {
-            leaves
-                .iter()
-                .enumerate()
-                .for_each(|(index, (leaf_start, leaf_end, _))| {
-                    self.wrap(
-                        *leaf_start,
-                        *leaf_end,
-                        format!("{RUBY_PROBE_RECEIVER}.c({key}, {index}, ("),
-                    );
-                });
+        if let Some(ends) = ends {
+            // Each condition is reached one way, so the one that decides the
+            // outcome names every value before it.
+            self.depth += 1;
+            for ((leaf_start, leaf_end, _), whens) in leaves.iter().zip(ends) {
+                let whens = whens.map(|end| end.map(&mut seen));
+                self.wrap_condition(*leaf_start, *leaf_end, whens);
+            }
+            self.depth -= 1;
+        } else {
+            let method = match until {
+                None => "d",
+                Some(false) => "w",
+                Some(true) => "u",
+            };
+            self.wrap(
+                start,
+                end,
+                format!("{RUBY_PROBE_RECEIVER}.{method}({key}, ("),
+            );
+            self.depth += 1;
+            for (index, (leaf_start, leaf_end, _)) in leaves.iter().enumerate() {
+                self.wrap(
+                    *leaf_start,
+                    *leaf_end,
+                    format!("{RUBY_PROBE_RECEIVER}.c({key}, {index}, ("),
+                );
+            }
+            self.depth -= 1;
         }
-        self.depth -= 2;
+        self.depth -= 1;
         Some(key)
     }
 
@@ -1670,7 +1808,11 @@ impl<'a> Collector<'a> {
                 loop_: None,
             });
             self.depth += 1;
-            self.wrap(start, end, format!("{RUBY_PROBE_RECEIVER}.d({key}, ("));
+            self.wrap_condition(
+                operand_location.start_offset(),
+                operand_location.end_offset(),
+                [Some(stored(key + 1)), Some(stored(key + 2))],
+            );
             self.depth -= 1;
         }
     }
@@ -1784,7 +1926,7 @@ impl<'a> Collector<'a> {
         proof: DecisionProof,
     ) {
         if self.is_compound(predicate()) {
-            self.probe_decision(predicate(), kind, None, "d");
+            self.probe_decision(predicate(), kind, None, Value::Truth);
         } else {
             self.stdlib_decision(
                 predicate(),
@@ -1974,7 +2116,7 @@ impl<'a> Collector<'a> {
             };
             self.key_body(statements, index, proof);
         }
-        self.probe_decision(predicate, kind, loop_target, "w");
+        self.probe_decision(predicate, kind, loop_target, Value::Truth);
     }
 
     fn for_node(&mut self, node: &ForNode<'_>) {
@@ -2010,7 +2152,7 @@ impl<'a> Collector<'a> {
             Some(first) => self.edit(
                 first.location().start_offset(),
                 EditRank::StatementProbe,
-                format!("{RUBY_PROBE_RECEIVER}.fb({key}); "),
+                format!("{}; {}; ", looping(key, false), stored(key)),
                 first.location().end_offset(),
             ),
             None => {
@@ -2068,7 +2210,7 @@ impl<'a> Collector<'a> {
         self.edit(
             first.location().start_offset(),
             EditRank::StatementProbe,
-            format!("{RUBY_PROBE_RECEIVER}.fb({key}); "),
+            format!("{}; {}; ", looping(key, false), stored(key)),
             first.location().end_offset(),
         );
     }
@@ -2346,10 +2488,10 @@ impl<'a> Collector<'a> {
                 let pattern = in_node.pattern();
                 if let Some(guard) = pattern.as_if_node() {
                     self.guard_nodes.insert(pattern.location().start_offset());
-                    self.probe_decision(guard.predicate(), "in-guard", None, "d");
+                    self.probe_decision(guard.predicate(), "in-guard", None, Value::Truth);
                 } else if let Some(guard) = pattern.as_unless_node() {
                     self.guard_nodes.insert(pattern.location().start_offset());
-                    self.probe_decision(guard.predicate(), "in-guard-unless", None, "d");
+                    self.probe_decision(guard.predicate(), "in-guard-unless", None, Value::Truth);
                 }
                 Some(())
             });
@@ -2494,7 +2636,7 @@ impl<'a> Collector<'a> {
             return;
         }
         self.depth += 1;
-        self.probe_decision(operand(), "value", None, "d");
+        self.probe_decision(operand(), "value", None, Value::Kept);
         self.depth -= 1;
     }
 
@@ -3187,14 +3329,30 @@ impl<'a> Collector<'a> {
             pending.into_iter().partition(|edit| inside(edit.offset));
         let keys = dropped
             .iter()
-            .flat_map(|edit| probe_keys_in(&edit.text))
+            .flat_map(|edit| probe_numbers_in(&edit.text))
+            .filter_map(|number| {
+                let (key, _) = self.probes.range(..=number).next_back()?;
+                Some(*key)
+            })
             .collect::<BTreeSet<_>>();
         // Every key an insertion names is a probe still in the table.
         let targets = self
             .probes
             .extract_if(.., |key, _| keys.contains(key))
             .collect::<BTreeMap<_, _>>();
+        // A statement on a line of its own is Ruby's line table's to report.
+        let dropped = targets
+            .values()
+            .flat_map(target_ids)
+            .collect::<BTreeSet<_>>();
+        self.unprobed = self
+            .lines
+            .iter()
+            .filter(|(_, id)| dropped.contains(*id))
+            .map(|(line, id)| (*line, id.clone()))
+            .collect();
         let mut unmeasured = probe_obligations_of(&targets);
+        unmeasured.retain(|id| !self.unprobed.values().any(|owned| owned == id));
         targets
             .values()
             .flat_map(target_ids)
@@ -3238,6 +3396,15 @@ impl<'a> Collector<'a> {
         let ractor_blocks = std::mem::take(&mut self.ractor_blocks);
         if !ractor_blocks.is_empty() {
             pending = self.drop_ractor_insertions(pending, &ractor_blocks);
+        }
+        let refined = std::mem::take(&mut self.refine_blocks);
+        for edit in &mut pending {
+            if refined
+                .iter()
+                .any(|[start, end]| (*start..*end).contains(&edit.offset))
+            {
+                edit.text = stores_as_calls(&edit.text);
+            }
         }
         let branches = std::mem::take(&mut self.branches)
             .into_iter()
@@ -3305,7 +3472,8 @@ impl<'a> Collector<'a> {
             value_sites: std::mem::take(&mut self.value_sites),
             manifest: self.manifest,
             plan: RubyFilePlan {
-                refine_blocks: std::mem::take(&mut self.refine_blocks),
+                probe_keys: [self.first_probe, *self.next_probe],
+                refine_blocks: refined,
                 ractor_blocks: ractor_blocks
                     .iter()
                     .map(|(start, end)| [*start, *end])
@@ -3313,7 +3481,8 @@ impl<'a> Collector<'a> {
                 // What only a probe proves on 3.3: the probe-provable set
                 // minus what 3.3 still proves through Coverage's keys.
                 probe_obligations: {
-                    let keyed = stdlib_provable(&branches, &cases, &methods);
+                    let mut keyed = stdlib_provable(&branches, &cases, &methods);
+                    keyed.extend(self.lines.values().cloned());
                     probe_obligations_of(&self.probes)
                         .into_iter()
                         .filter(|id| !keyed.contains(id))
@@ -3321,7 +3490,7 @@ impl<'a> Collector<'a> {
                 },
                 edits,
                 lines: self.lines,
-                statement_offsets: self.statement_offsets,
+                unprobed: std::mem::take(&mut self.unprobed),
                 branches,
                 methods,
                 cases,
@@ -5389,9 +5558,12 @@ end
                 DecisionProof::default(),
             );
         }
-        let first = collector.probe_decision(or(), "value", None, "d");
+        let first = collector.probe_decision(or(), "value", None, Value::Kept);
         assert!(first.is_some());
-        assert_eq!(collector.probe_decision(or(), "value", None, "d"), None);
+        assert_eq!(
+            collector.probe_decision(or(), "value", None, Value::Kept),
+            None
+        );
         assert_eq!(collector.manifest.points.len(), 2);
         assert_eq!(collector.manifest.decisions.len(), 2);
         let alternatives = [("a", "a")];
@@ -5417,7 +5589,9 @@ end
         let mut next = 0;
         let mut collector = Collector::new("lib/t.rb", source, &mut next);
         let declared = collector.branch(5, 6, "logical-or", [("x", "x")]);
-        let key = collector.probe_decision(or, "value", None, "d").unwrap();
+        let key = collector
+            .probe_decision(or, "value", None, Value::Kept)
+            .unwrap();
         let Some(ProbeTarget::Decision { logical, .. }) = collector.probes.get(&key) else {
             panic!("{:?}", collector.probes);
         };
@@ -5483,6 +5657,6 @@ end
         let text = format!(
             "{RUBY_PROBE_RECEIVER}.s(12); {RUBY_PROBE_RECEIVER}.c(3, 0); {RUBY_PROBE_RECEIVER}"
         );
-        assert_eq!(probe_keys_in(&text), [12, 3]);
+        assert_eq!(probe_numbers_in(&text), [12, 3]);
     }
 }

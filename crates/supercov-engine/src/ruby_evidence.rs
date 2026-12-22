@@ -27,8 +27,8 @@ use crate::{
     coverage_analysis::McdcVector,
     coverage_report::{
         CoverageManifest, CoverageModelDeclaration, CoveragePhase, CoverageReportRequest,
-        DecisionMeta, DecisionSnapshot, ExecutionScope, ExitCodeInput, PersistedCoverageModel,
-        RawTestResult, RuntimeSnapshot, TestProvenance,
+        DecisionSnapshot, ExecutionScope, ExitCodeInput, PersistedCoverageModel, RawTestResult,
+        RuntimeSnapshot, TestProvenance,
     },
     evidence_archive::EvidenceArchiveEntry,
 };
@@ -60,6 +60,9 @@ fn ruby_runner(runner: &str) -> bool {
     )
 }
 
+use crate::interned::FastMap;
+use crate::ruby_instrumenter::RubyProbePlan;
+use crate::ruby_probes::{Probes, Proven, Stored, Vector};
 use crate::served_tests::{REQUEST_WORKER, ServedTest};
 
 /// Every field the runtime writes is named so `deny_unknown_fields` keeps
@@ -120,26 +123,22 @@ enum Record {
         #[serde(default)]
         title: Option<String>,
     },
-    Hit {
-        ctx: u64,
-        id: String,
-    },
     /// Names for the numbers `hits` records use, in order from `first`: the
     /// runtime writes each id once per process and a number after that.
     Ids {
         first: usize,
         names: Vec<String>,
     },
+    /// The evaluations one context saw condition by condition since the last
+    /// boundary ([`Stored::read_evaluation`]).
+    Evaluations {
+        ctx: u64,
+        k: Vec<String>,
+    },
     /// One context's hits since the last boundary, by number.
     Hits {
         ctx: u64,
         n: Vec<usize>,
-    },
-    Dec {
-        ctx: u64,
-        id: String,
-        v: String,
-        o: u8,
     },
     /// An infection probe's outcomes at mutants' sites
     /// (`file:L:C-EL:EC#kind`) in one context since the last boundary: the
@@ -196,11 +195,6 @@ pub enum RubyEvidenceError {
         context: u64,
     },
     UnknownObligation(String),
-    InvalidVector {
-        id: String,
-        expected: usize,
-        actual: usize,
-    },
     NoInterpreter,
     NoTests,
     UnsupportedRuby(String),
@@ -235,14 +229,6 @@ impl std::fmt::Display for RubyEvidenceError {
             Self::UnknownObligation(id) => {
                 write!(formatter, "Ruby runtime reported an unknown obligation: {id}")
             }
-            Self::InvalidVector {
-                id,
-                expected,
-                actual,
-            } => write!(
-                formatter,
-                "Ruby decision {id} reported {actual} condition values, expected {expected}"
-            ),
             Self::NoInterpreter => formatter.write_str(
                 "no Supercov-hooked Ruby interpreter ran: the test command did not start Ruby 3.3+ with Supercov's RUBYOPT hook (RUBYOPT may be cleared by the command, or the runner is not Ruby)",
             ),
@@ -271,7 +257,6 @@ struct Identity {
     phase: String,
 }
 
-type ObservedVectors = BTreeSet<(Vec<Option<bool>>, bool)>;
 /// (worker, test, retry) -> [(phase, outcome, xfail)]
 type OutcomesByAttempt = BTreeMap<(String, String, usize), Vec<(String, String, bool)>>;
 /// (worker, test, retry) -> runner that reported the attempt
@@ -296,17 +281,25 @@ fn relative(root: &Path, path: &str) -> Option<String> {
     (!text.is_empty() && !text.starts_with("../")).then_some(text)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Observations {
-    /// Hits a record named by id.
-    hits: BTreeSet<String>,
-    /// Hits a record named by number, as places in the evidence's `names`,
-    /// repeats included: turned into ids once, when the phase's snapshot is
-    /// built.
-    numbered: Vec<u32>,
-    vectors: BTreeMap<String, ObservedVectors>,
+    /// Hits, as places in the evidence's `names`, repeats included: turned
+    /// into ids once, when the phase's snapshot is built.
+    hits: Vec<u32>,
+    /// Decision vectors, as places in the evidence's `vectors`, alike.
+    vectors: Vec<u32>,
     /// Infection probe outcomes, by site.
     values: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Observations {
+    fn move_to(self, into: &mut Self) {
+        into.hits.extend(self.hits);
+        into.vectors.extend(self.vectors);
+        for (id, outcomes) in self.values {
+            into.values.entry(id).or_default().extend(outcomes);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -317,23 +310,118 @@ struct RuntimeLimitation {
     obligation: Option<String>,
 }
 
-/// Every name the run's processes numbered, each once: a process numbers its
-/// own, so one id has another number in each.
-#[derive(Debug, Default)]
-struct Names {
-    places: crate::interned::FastMap<String, u32>,
+/// Everything the run's phases saw of one kind, each once with its number:
+/// the ids hit, or the decisions' vectors.
+#[derive(Debug)]
+struct Numbered<T> {
+    places: FastMap<T, u32>,
 }
 
-impl Names {
-    fn place(&mut self, name: String) -> u32 {
-        let next = self.places.len() as u32;
-        *self.places.entry(name).or_insert(next)
+impl<T> Default for Numbered<T> {
+    fn default() -> Self {
+        Self {
+            places: FastMap::default(),
+        }
     }
 }
+
+impl<T: Eq + std::hash::Hash> Numbered<T> {
+    fn place(&mut self, seen: T) -> u32 {
+        let next = self.places.len() as u32;
+        *self.places.entry(seen).or_insert(next)
+    }
+}
+
+type Names = Numbered<String>;
+type Vectors = Numbered<(String, Vector)>;
+
+/// What a stored number or an observed id proves, as places in the evidence's
+/// `names` and `vectors`: worked out once, then added to each phase that saw
+/// it.
+#[derive(Debug, Default)]
+struct Noted {
+    hits: Vec<u32>,
+    vectors: Vec<u32>,
+}
+
+impl Noted {
+    fn add_to(&self, observations: &mut Observations) {
+        observations.hits.extend_from_slice(&self.hits);
+        observations.vectors.extend_from_slice(&self.vectors);
+    }
+}
+
+/// The plan the run's processes measured by, with what each number they stored
+/// and each id they named has been found to prove.
+struct Reading<'a> {
+    probes: Probes<'a>,
+    stored: FastMap<Stored, Noted>,
+    ids: FastMap<String, Noted>,
+}
+
+impl<'a> Reading<'a> {
+    fn new(plan: &'a RubyProbePlan) -> Self {
+        Self {
+            probes: Probes::new(plan),
+            stored: FastMap::default(),
+            ids: FastMap::default(),
+        }
+    }
+
+    /// What storing `stored` proves; `None` when no probe stores it.
+    fn stored(&mut self, stored: Stored, evidence: &mut Evidence) -> Option<&Noted> {
+        if !self.stored.contains_key(&stored) {
+            let proven = self.probes.proven(&stored)?;
+            if let Some(decision) = &proven.inconsistent
+                && !evidence.limitations.iter().any(|known| {
+                    known.id == INCONSISTENT_LIMITATION
+                        && known.obligation.as_ref() == Some(decision)
+                })
+            {
+                evidence.limitations.push(RuntimeLimitation {
+                    id: INCONSISTENT_LIMITATION.into(),
+                    reason: "observed condition values do not evaluate to the observed outcome"
+                        .into(),
+                    file: None,
+                    obligation: Some(decision.clone()),
+                });
+            }
+            let noted = noted(proven, evidence);
+            self.stored.insert(stored.clone(), noted);
+        }
+        self.stored.get(&stored)
+    }
+
+    /// What observing `id` proves: itself, and all the plan says it implies.
+    fn id(&mut self, id: &str, evidence: &mut Evidence) -> &Noted {
+        if !self.ids.contains_key(id) {
+            let noted = noted(self.probes.implied_by(id), evidence);
+            self.ids.insert(id.to_owned(), noted);
+        }
+        &self.ids[id]
+    }
+}
+
+fn noted(proven: Proven, evidence: &mut Evidence) -> Noted {
+    let names = &mut evidence.names;
+    let vectors = &mut evidence.vectors;
+    Noted {
+        hits: proven.hits.into_iter().map(|id| names.place(id)).collect(),
+        vectors: proven
+            .vectors
+            .into_iter()
+            .map(|vector| vectors.place(vector))
+            .collect(),
+    }
+}
+
+/// A decision's evaluation whose condition values do not give its outcome.
+const INCONSISTENT_LIMITATION: &str = "ruby-decision-vector-inconsistent";
 
 #[derive(Debug, Default)]
 struct Evidence {
     names: Names,
+    vectors: Vectors,
     interpreters: usize,
     ruby_versions: BTreeSet<String>,
     per_identity: BTreeMap<Identity, Observations>,
@@ -358,8 +446,13 @@ struct Evidence {
     phase_starts: Vec<crate::served_tests::PhaseStart>,
 }
 
-fn read_evidence_directory(directory: &Path, run_id: &str) -> Result<Evidence, RubyEvidenceError> {
+fn read_evidence_directory(
+    directory: &Path,
+    run_id: &str,
+    plan: &RubyProbePlan,
+) -> Result<Evidence, RubyEvidenceError> {
     let mut evidence = Evidence::default();
+    let mut reading = Reading::new(plan);
     // fault-site: ruby-evidence.read-evidence-directory
     let mut files = match fs::read_dir(directory) {
         Ok(entries) => entries
@@ -394,7 +487,7 @@ fn read_evidence_directory(directory: &Path, run_id: &str) -> Result<Evidence, R
                 MmapOptions::new().map(&file)
             })
             .map_err(|error| RubyEvidenceError::Io(error.to_string()))?;
-        read_evidence_file(&name, &contents, run_id, &mut evidence)?;
+        read_evidence_file(&name, &contents, run_id, &mut reading, &mut evidence)?;
     }
     Ok(evidence)
 }
@@ -435,10 +528,15 @@ fn checked_u64(bytes: &[u8], offset: usize) -> u64 {
     transport_u64(bytes, offset).expect("the header was checked to hold this field")
 }
 
+/// The kind of a record that holds the numbers a context's probes stored,
+/// rather than JSON.
+const NUMBERS: u8 = 1;
+
 fn read_evidence_file(
     name: &str,
     contents: &[u8],
     run_id: &str,
+    reading: &mut Reading<'_>,
     evidence: &mut Evidence,
 ) -> Result<(), RubyEvidenceError> {
     let invalid_transport = |reason: &str| RubyEvidenceError::InvalidTransport {
@@ -480,8 +578,6 @@ fn read_evidence_file(
     let mut process_worker: Option<String> = None;
     // The process's id names, by the number its `hits` records use.
     let mut interned = Vec::<String>::new();
-    // And where each is in the run's names.
-    let mut places = Vec::<u32>::new();
     let mut process_started = false;
     let mut process_reported = false;
     let crc32 = transport_u32(contents, 8) == Some(TRANSPORT_VERSION);
@@ -501,8 +597,10 @@ fn read_evidence_file(
             line: line_number,
             reason: reason.into(),
         };
+        let kind = contents[cursor + 1];
         if commit != 1
-            || contents[cursor + 1..cursor + 4] != [0, 0, 0]
+            || kind > NUMBERS
+            || contents[cursor + 2..cursor + 4] != [0, 0]
             || contents[cursor + 12..cursor + 16] != [0, 0, 0, 0]
         {
             return Err(invalid("commit marker or reserved bytes are invalid"));
@@ -529,6 +627,48 @@ fn read_evidence_file(
         let expected_checksum = checked_u32(contents, cursor + 8);
         if transport_checksum(crc32, payload) != expected_checksum {
             return Err(invalid("payload checksum does not match"));
+        }
+        // Add what one context saw to what it, and its assertion if it has
+        // made none yet, observed.
+        let note = |ctx: u64,
+                    seen: Observations,
+                    evidence: &mut Evidence,
+                    before_assertion: &mut BTreeMap<u64, Observations>| {
+            if let Some(before) = before_assertion.get_mut(&ctx) {
+                before.hits.extend_from_slice(&seen.hits);
+                before.vectors.extend_from_slice(&seen.vectors);
+            }
+            seen.move_to(observations(
+                evidence,
+                &contexts,
+                process_worker.as_deref(),
+                ctx,
+                name,
+                line_number,
+            )?);
+            Ok::<_, RubyEvidenceError>(())
+        };
+        if kind == NUMBERS {
+            // Eight bytes of context, then four a number.
+            let (ctx, numbers) = payload
+                .split_first_chunk::<8>()
+                .filter(|(_, numbers)| numbers.len() % 4 == 0)
+                .ok_or_else(|| invalid("the numbers a context stored are cut short"))?;
+            let mut seen = Observations::default();
+            for number in numbers.chunks_exact(4) {
+                reading
+                    .stored(Stored::Number(checked_u32(number, 0).into()), evidence)
+                    .ok_or_else(|| invalid("a number names no probe of the plan"))?
+                    .add_to(&mut seen);
+            }
+            note(
+                u64::from_le_bytes(*ctx),
+                seen,
+                evidence,
+                &mut before_assertion,
+            )?;
+            cursor = next_cursor;
+            continue;
         }
         let record: Record =
             serde_json::from_slice(payload).map_err(|error| RubyEvidenceError::InvalidRecord {
@@ -692,70 +832,31 @@ fn read_evidence_file(
                     xfail,
                 );
             }
-            Record::Hit { ctx, id } => {
-                if let Some(before) = before_assertion.get_mut(&ctx) {
-                    before.hits.insert(id.clone());
+            Record::Evaluations { ctx, k } => {
+                let mut seen = Observations::default();
+                for text in k {
+                    Stored::read_evaluation(&text)
+                        .and_then(|evaluation| reading.stored(evaluation, evidence))
+                        .ok_or_else(|| invalid("an evaluation cannot be read"))?
+                        .add_to(&mut seen);
                 }
-                observations(
-                    evidence,
-                    &contexts,
-                    process_worker.as_deref(),
-                    ctx,
-                    name,
-                    line_number,
-                )?
-                .hits
-                .insert(id);
+                note(ctx, seen, evidence, &mut before_assertion)?;
             }
             Record::Ids { first, names } => {
                 if first != interned.len() {
                     return Err(invalid("id names must continue where the last ones ended"));
                 }
-                places.extend(names.iter().map(|name| evidence.names.place(name.clone())));
                 interned.extend(names);
             }
             Record::Hits { ctx, n } => {
-                let hits = n
-                    .iter()
-                    .map(|&number| places.get(number).copied())
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| invalid("hit number has no name"))?;
-                if let Some(before) = before_assertion.get_mut(&ctx) {
-                    before.numbered.extend(&hits);
+                let mut seen = Observations::default();
+                for number in n {
+                    let id = interned
+                        .get(number)
+                        .ok_or_else(|| invalid("hit number has no name"))?;
+                    reading.id(id, evidence).add_to(&mut seen);
                 }
-                observations(
-                    evidence,
-                    &contexts,
-                    process_worker.as_deref(),
-                    ctx,
-                    name,
-                    line_number,
-                )?
-                .numbered
-                .extend(hits);
-            }
-            Record::Dec { ctx, id, v, o } => {
-                let (values, outcome) =
-                    crate::python_evidence::decision_vector(&v, o).map_err(invalid)?;
-                if let Some(before) = before_assertion.get_mut(&ctx) {
-                    before
-                        .vectors
-                        .entry(id.clone())
-                        .or_default()
-                        .insert((values.clone(), outcome));
-                }
-                observations(
-                    evidence,
-                    &contexts,
-                    process_worker.as_deref(),
-                    ctx,
-                    name,
-                    line_number,
-                )?
-                .vectors
-                .entry(id)
-                .or_default()
-                .insert((values, outcome));
+                note(ctx, seen, evidence, &mut before_assertion)?;
             }
             Record::Cmps { ctx, n, o } => {
                 if n.len() != o.len() {
@@ -807,14 +908,7 @@ fn read_evidence_file(
                             ..identity.clone()
                         })
                         .or_default();
-                    asserted.hits.extend(before.hits);
-                    asserted.numbered.extend(before.numbered);
-                    for (id, vectors) in before.vectors {
-                        asserted.vectors.entry(id).or_default().extend(vectors);
-                    }
-                    for (id, outcomes) in before.values {
-                        asserted.values.entry(id).or_default().extend(outcomes);
-                    }
+                    before.move_to(asserted);
                 }
             }
             Record::Limitation {
@@ -942,10 +1036,6 @@ fn scope(run: &str, worker: &str, test: &str, retry: usize) -> ExecutionScope {
 }
 
 struct ManifestIndex<'a> {
-    // Looked up once per hit and vector of every phase: hashed, not ordered.
-    points: rustc_hash::FxHashSet<&'a str>,
-    alternatives: rustc_hash::FxHashSet<&'a str>,
-    decisions: rustc_hash::FxHashMap<&'a str, &'a DecisionMeta>,
     lines: BTreeMap<&'a str, (String, usize)>,
     sources: BTreeMap<&'a str, &'a str>,
 }
@@ -966,119 +1056,84 @@ impl<'a> ManifestIndex<'a> {
             lines.insert(branch.id.as_str(), (branch.file.clone(), branch.line));
             sources.insert(branch.id.as_str(), branch.source.as_str());
         }
-        Self {
-            points: manifest
-                .points
-                .iter()
-                .map(|point| point.id.as_str())
-                .collect(),
-            alternatives: manifest
-                .branches
-                .iter()
-                .flat_map(|branch| branch.alternatives.iter().map(|alt| alt.id.as_str()))
-                .collect(),
-            decisions: manifest
-                .decisions
-                .iter()
-                .map(|decision| (decision.id.as_str(), decision))
-                .collect(),
-            lines,
-            sources,
-        }
-    }
-
-    /// Whether an id is one a hit can name.
-    fn known(&self, id: &str) -> bool {
-        self.points.contains(id) || self.alternatives.contains(id)
+        Self { lines, sources }
     }
 }
 
-/// The run's names in order, worked out once for every phase: the phases name
-/// the same few thousand over and over.
-struct OrderedNames<'a> {
-    /// Each name's rank, by its place in `Names`.
+/// What the run's phases saw of one kind, in order, worked out once for every
+/// phase: the phases see the same few thousand over and over.
+struct Ordered<'a, T> {
+    /// Each one's rank, by its place in [`Numbered`].
     ranks: Vec<u32>,
-    /// By rank, the name and whether the manifest has it.
-    names: Vec<(&'a str, bool)>,
+    /// By rank.
+    seen: Vec<&'a T>,
 }
 
-impl<'a> OrderedNames<'a> {
-    fn new(index: &ManifestIndex<'_>, names: &'a Names) -> Self {
-        let mut ordered = names
-            .places
-            .iter()
-            .map(|(name, place)| (name.as_str(), *place))
-            .collect::<Vec<_>>();
+impl<'a, T: Ord> Ordered<'a, T> {
+    fn new(numbered: &'a Numbered<T>) -> Self {
+        let mut ordered = numbered.places.iter().collect::<Vec<_>>();
         ordered.sort_unstable();
         let mut ranks = vec![0; ordered.len()];
         for (rank, (_, place)) in ordered.iter().enumerate() {
-            ranks[*place as usize] = rank as u32;
+            ranks[**place as usize] = rank as u32;
         }
         Self {
             ranks,
-            names: ordered
-                .into_iter()
-                .map(|(name, _)| (name, index.known(name)))
-                .collect(),
+            seen: ordered.into_iter().map(|(seen, _)| seen).collect(),
         }
+    }
+
+    /// Those at `places`, in order, each once.
+    fn of(&self, places: &[u32]) -> impl Iterator<Item = &'a T> {
+        let mut ranks = places
+            .iter()
+            .map(|place| self.ranks[*place as usize])
+            .collect::<Vec<_>>();
+        ranks.sort_unstable();
+        ranks.dedup();
+        ranks.into_iter().map(|rank| self.seen[rank as usize])
     }
 }
 
+/// Refuse a run that hit something the manifest does not have. Its decisions
+/// are the plan's, which is built with the manifest.
+fn known(manifest: &CoverageManifest, names: &Names) -> Result<(), RubyEvidenceError> {
+    let points = manifest.points.iter().map(|point| point.id.as_str());
+    let alternatives = manifest
+        .branches
+        .iter()
+        .flat_map(|branch| branch.alternatives.iter().map(|alt| alt.id.as_str()));
+    let known = points
+        .chain(alternatives)
+        .collect::<rustc_hash::FxHashSet<_>>();
+    names
+        .places
+        .keys()
+        .find(|name| !known.contains(name.as_str()))
+        .map_or(Ok(()), |unknown| {
+            Err(RubyEvidenceError::UnknownObligation(unknown.clone()))
+        })
+}
+
 fn snapshot(
-    index: &ManifestIndex<'_>,
-    names: &OrderedNames<'_>,
+    names: &Ordered<'_, String>,
+    vectors: &Ordered<'_, (String, Vector)>,
     observations: &Observations,
     phase: &str,
-) -> Result<RuntimeSnapshot, RubyEvidenceError> {
-    let mut ranks = observations
-        .numbered
-        .iter()
-        .map(|place| names.ranks[*place as usize])
-        .collect::<Vec<_>>();
-    ranks.sort_unstable();
-    ranks.dedup();
-    let mut hits = ranks
-        .iter()
-        .map(|rank| names.names[*rank as usize])
-        .collect::<Vec<_>>();
-    if !observations.hits.is_empty() {
-        hits.extend(
-            observations
-                .hits
-                .iter()
-                .map(|id| (id.as_str(), index.known(id))),
-        );
-        hits.sort_unstable();
-        hits.dedup();
-    }
-    if let Some((unknown, _)) = hits.iter().find(|(_, known)| !known) {
-        return Err(RubyEvidenceError::UnknownObligation((*unknown).to_owned()));
-    }
-    let mut decisions = Vec::new();
-    for (id, vectors) in &observations.vectors {
-        let Some(meta) = index.decisions.get(id.as_str()) else {
-            return Err(RubyEvidenceError::UnknownObligation(id.clone()));
+) -> RuntimeSnapshot {
+    let mut decisions = Vec::<DecisionSnapshot>::new();
+    for (id, (values, outcome)) in vectors.of(&observations.vectors) {
+        let vector = McdcVector {
+            values: values.clone(),
+            outcome: *outcome,
         };
-        let mut observed = Vec::new();
-        // A decision is observed with a vector at least.
-        vectors.iter().try_for_each(|(values, outcome)| {
-            if values.len() != meta.conditions.len() {
-                return Err(RubyEvidenceError::InvalidVector {
-                    id: id.clone(),
-                    expected: meta.conditions.len(),
-                    actual: values.len(),
-                });
-            }
-            observed.push(McdcVector {
-                values: values.clone(),
-                outcome: *outcome,
-            });
-            Ok(())
-        })?;
-        decisions.push(DecisionSnapshot {
-            id: meta.id.clone(),
-            vectors: observed,
-        });
+        match decisions.last_mut() {
+            Some(last) if last.id == *id => last.vectors.push(vector),
+            _ => decisions.push(DecisionSnapshot {
+                id: id.clone(),
+                vectors: vec![vector],
+            }),
+        }
     }
     let comparisons = observations
         .values
@@ -1094,14 +1149,14 @@ fn snapshot(
     // snapshot says once rather than with an event per hit and vector, as on
     // the Python path. On liquid those events were most of each test's
     // record.
-    Ok(RuntimeSnapshot {
+    RuntimeSnapshot {
         decisions,
-        hits: hits.into_iter().map(|(id, _)| id.to_owned()).collect(),
+        hits: names.of(&observations.hits).cloned().collect(),
         events: Vec::new(),
         logicals: Vec::new(),
         comparisons,
         phase_id: Some(phase.into()),
-    })
+    }
 }
 
 /// One phase, however many times its runner reported it, as on the Python
@@ -1193,13 +1248,14 @@ impl RubyFrontendRun {
 /// a protocol-conformant frontend run.
 pub fn build_ruby_frontend_run(
     manifest: &CoverageManifest,
+    plan: &RubyProbePlan,
     evidence_directory: &Path,
     run_id: &str,
     generated_at: &str,
     test_exit_code: i32,
     root: &Path,
 ) -> Result<RubyFrontendRun, RubyEvidenceError> {
-    let mut evidence = read_evidence_directory(evidence_directory, run_id)?;
+    let mut evidence = read_evidence_directory(evidence_directory, run_id, plan)?;
     // A server the suite runs in its own process -- Capybara's Puma under a
     // Rails system test -- numbers the requests no test named: each is the
     // suite's test running then in that process, if only one was.
@@ -1236,6 +1292,7 @@ pub fn build_ruby_frontend_run(
 /// names that runner gave them.
 pub fn build_ruby_server_run(
     manifest: &CoverageManifest,
+    plan: &RubyProbePlan,
     evidence_directory: &Path,
     run_id: &str,
     generated_at: &str,
@@ -1243,7 +1300,7 @@ pub fn build_ruby_server_run(
     root: &Path,
     served: &[ServedTest],
 ) -> Result<RubyFrontendRun, RubyEvidenceError> {
-    let mut evidence = read_evidence_directory(evidence_directory, run_id)?;
+    let mut evidence = read_evidence_directory(evidence_directory, run_id, plan)?;
     let mut by_attempt = BTreeMap::new();
     // The caller publishes no server run when no browser test reported.
     served.iter().for_each(|test| {
@@ -1343,14 +1400,7 @@ fn credit_requests_by_time(
             }
             None => evidence.background.entry(process_worker).or_default(),
         };
-        into.hits.extend(observations.hits);
-        into.numbered.extend(observations.numbered);
-        for (id, vectors) in observations.vectors {
-            into.vectors.entry(id).or_default().extend(vectors);
-        }
-        for (id, outcomes) in observations.values {
-            into.values.entry(id).or_default().extend(outcomes);
-        }
+        observations.move_to(into);
     }
     credited
 }
@@ -1382,6 +1432,7 @@ fn build_from_evidence(
         limitations,
         first_sighting,
         names,
+        vectors,
         ..
     } = evidence;
     let attribution = if first_sighting {
@@ -1390,8 +1441,10 @@ fn build_from_evidence(
         crate::coverage_report::ATTRIBUTION_EXACT
     };
     let mut manifest = manifest.clone();
+    known(&manifest, &names)?;
     let index = ManifestIndex::new(&manifest);
-    let names = OrderedNames::new(&index, &names);
+    let names = Ordered::new(&names);
+    let vectors = Ordered::new(&vectors);
 
     let mut raw_results = Vec::new();
     let mut observed_runners = BTreeSet::new();
@@ -1416,7 +1469,7 @@ fn build_from_evidence(
         .zip(crate::threads::parallel_map(
             &phases_observed,
             |(identity, observations)| {
-                snapshot(&index, &names, observations, &phase_id(run_id, identity))
+                snapshot(&names, &vectors, observations, &phase_id(run_id, identity))
             },
         ))
         .collect::<BTreeMap<_, _>>();
@@ -1427,7 +1480,7 @@ fn build_from_evidence(
     };
     outcomes
         .into_iter()
-        .try_for_each(|((worker, test, retry), mut outcomes)| {
+        .for_each(|((worker, test, retry), mut outcomes)| {
             let runner = runners
                 .get(&(worker.clone(), test.clone(), retry))
                 .cloned()
@@ -1444,8 +1497,10 @@ fn build_from_evidence(
             let mut phases = Vec::new();
             let mut runtime = Vec::new();
             let mut observed_phases = BTreeSet::new();
-            outcomes.iter().enumerate().try_for_each(
-                |(position, (phase_name, outcome, xfail))| {
+            outcomes
+                .iter()
+                .enumerate()
+                .for_each(|(position, (phase_name, outcome, xfail))| {
                     observed_phases.insert(phase_name.clone());
                     let identity = Identity {
                         worker: worker.clone(),
@@ -1476,10 +1531,10 @@ fn build_from_evidence(
                         .iter()
                         .find(|(candidate, _)| candidate.phase == phase_name.as_str())
                     {
-                        runtime.push(take(observed)?);
+                        runtime.push(take(observed));
                     }
                     if phase_name != "call" {
-                        return Ok(());
+                        return;
                     }
                     // What the test recorded before its first assertion is that
                     // assertion's evidence, linked when the phase passed outright:
@@ -1509,11 +1564,9 @@ fn build_from_evidence(
                             error: None,
                         });
                         // Its hits are part of its call phase's, read above.
-                        runtime.push(take(identity).expect("read with its call phase"));
+                        runtime.push(take(identity));
                     }
-                    Ok::<(), RubyEvidenceError>(())
-                },
-            )?;
+                });
             // A phase the runtime entered but the runner never reported (the worker
             // died inside it) is a failed phase with its evidence kept.
             for (identity, _) in attempt_identities {
@@ -1534,7 +1587,7 @@ fn build_from_evidence(
                         status: Some("failed".into()),
                         error: Some("the phase started but the runner reported no outcome".into()),
                     });
-                    runtime.push(take(identity)?);
+                    runtime.push(take(identity));
                 }
             }
             let status = if phases.iter().any(|phase| phase.error.is_some()) {
@@ -1596,8 +1649,7 @@ fn build_from_evidence(
                 browser: Vec::new(),
                 server: Vec::new(),
             });
-            Ok::<(), RubyEvidenceError>(())
-        })?;
+        });
     // Phases with observations whose test never produced any outcome at all
     // (for example a worker killed during its first phase).
     let default_observed = observed_runners
@@ -1612,7 +1664,7 @@ fn build_from_evidence(
         identities
             .iter()
             .enumerate()
-            .try_for_each(|(position, (identity, _))| {
+            .for_each(|(position, (identity, _))| {
                 let id = phase_id(run_id, identity);
                 phases.push(CoveragePhase {
                     id: id.clone(),
@@ -1629,9 +1681,8 @@ fn build_from_evidence(
                     status: Some("failed".into()),
                     error: Some("the phase started but the runner reported no outcome".into()),
                 });
-                runtime.push(take(identity)?);
-                Ok::<(), RubyEvidenceError>(())
-            })?;
+                runtime.push(take(identity));
+            });
         // Only an outcome names a test's file, and this test reported none.
         let test_file = test.split("::").next().map(str::to_owned);
         raw_results.push(RawTestResult {
@@ -1680,7 +1731,6 @@ fn build_from_evidence(
     }
     for (worker, observations) in &background {
         if observations.hits.is_empty()
-            && observations.numbered.is_empty()
             && observations.vectors.is_empty()
             && observations.values.is_empty()
         {
@@ -1726,7 +1776,7 @@ fn build_from_evidence(
                 status: Some("passed".into()),
                 error: None,
             }],
-            runtime: vec![snapshot(&index, &names, observations, &phase)?],
+            runtime: vec![snapshot(&names, &vectors, observations, &phase)],
             browser: Vec::new(),
             server: Vec::new(),
         });
@@ -1927,6 +1977,35 @@ pub(crate) mod tests {
         bytes
     }
 
+    /// The plan of one file's obligations.
+    fn plan_of(obligations: &crate::ruby_instrumenter::RubyFileObligations) -> RubyProbePlan {
+        RubyProbePlan {
+            probes: obligations.probes.clone(),
+            files: [("lib/m.rb".to_owned(), obligations.plan.clone())].into(),
+            ..Default::default()
+        }
+    }
+
+    /// The record of an evaluation of the file's first decision.
+    fn evaluated(
+        obligations: &crate::ruby_instrumenter::RubyFileObligations,
+        ctx: u64,
+        digits: &str,
+        outcome: u8,
+    ) -> serde_json::Value {
+        let (key, _) = obligations
+            .probes
+            .iter()
+            .find(|(_, target)| {
+                matches!(
+                    target,
+                    crate::ruby_instrumenter::ProbeTarget::Decision { .. }
+                )
+            })
+            .unwrap();
+        json!({"t":"evaluations","ctx":ctx,"k":[format!("{key}:{digits}:{outcome}")]})
+    }
+
     pub(crate) fn transport(records: &[serde_json::Value]) -> Vec<u8> {
         transport_of(true, records)
     }
@@ -1934,8 +2013,30 @@ pub(crate) mod tests {
     /// A transport checksummed with CRC-32 (version 2) or FNV-1a (1).
     fn transport_of(crc32: bool, records: &[serde_json::Value]) -> Vec<u8> {
         let mut body = Vec::new();
+        let mut named = 0;
         for record in records {
-            body.extend(frame(crc32, record.to_string().as_bytes()));
+            named += record["names"].as_array().map_or(0, Vec::len);
+            match record["t"].as_str() {
+                // An id hit, named as it is.
+                Some("hit") => {
+                    let ids = json!({"t":"ids","first":named,"names":[record["id"]]});
+                    let hits = json!({"t":"hits","ctx":record["ctx"],"n":[named]});
+                    named += 1;
+                    body.extend(frame(crc32, ids.to_string().as_bytes()));
+                    body.extend(frame(crc32, hits.to_string().as_bytes()));
+                }
+                // Probes' numbers, which are not JSON.
+                Some("numbers") => {
+                    let mut payload = record["ctx"].as_u64().unwrap().to_le_bytes().to_vec();
+                    for number in record["n"].as_array().unwrap() {
+                        payload.extend((number.as_u64().unwrap() as u32).to_le_bytes());
+                    }
+                    let mut frame = frame(crc32, &payload);
+                    frame[1] = NUMBERS;
+                    body.extend(frame);
+                }
+                _ => body.extend(frame(crc32, record.to_string().as_bytes())),
+            }
         }
         let capacity = TRANSPORT_HEADER_SIZE + body.len();
         let mut bytes = vec![0u8; TRANSPORT_HEADER_SIZE];
@@ -1967,6 +2068,7 @@ pub(crate) mod tests {
             "main.7.a.mmap",
             bytes,
             "run-1",
+            &mut Reading::new(&RubyProbePlan::default()),
             &mut Evidence::default(),
         ) {
             Ok(()) => "accepted".to_owned(),
@@ -2046,6 +2148,7 @@ pub(crate) mod tests {
             "main.7.a.mmap",
             &transport(records),
             "run-1",
+            &mut Reading::new(&RubyProbePlan::default()),
             &mut Evidence::default(),
         ) {
             Ok(()) => "accepted".to_owned(),
@@ -2112,22 +2215,22 @@ pub(crate) mod tests {
                 "hit number has no name",
             ),
             (
-                vec![ok.clone(), json!({"t":"dec","ctx":0,"id":"d","v":"","o":0})],
-                "digits must be 0, 1 or 2",
+                vec![ok.clone(), json!({"t":"evaluations","ctx":0,"k":["0"]})],
+                "an evaluation cannot be read",
             ),
             (
                 vec![
                     ok.clone(),
-                    json!({"t":"dec","ctx":0,"id":"d","v":"13","o":0}),
+                    json!({"t":"evaluations","ctx":0,"k":["0:13:0"]}),
                 ],
-                "digits must be 0, 1 or 2",
+                "an evaluation cannot be read",
             ),
             (
                 vec![
                     ok.clone(),
-                    json!({"t":"dec","ctx":0,"id":"d","v":"12","o":2}),
+                    json!({"t":"evaluations","ctx":0,"k":["0:12:1"]}),
                 ],
-                "outcome must be 0 or 1",
+                "an evaluation cannot be read",
             ),
             // Hits and decisions in a context no phase opened.
             (
@@ -2139,11 +2242,12 @@ pub(crate) mod tests {
                 "context 3",
             ),
             (
-                vec![
-                    ok.clone(),
-                    json!({"t":"dec","ctx":3,"id":"d","v":"12","o":1}),
-                ],
+                vec![ok.clone(), json!({"t":"numbers","ctx":3,"n":[]})],
                 "context 3",
+            ),
+            (
+                vec![ok.clone(), json!({"t":"numbers","ctx":0,"n":[7]})],
+                "a number names no probe of the plan",
             ),
         ] {
             let got = read(&records);
@@ -2169,6 +2273,7 @@ pub(crate) mod tests {
             "main.7.a.mmap",
             bytes,
             "run-1",
+            &mut Reading::new(&RubyProbePlan::default()),
             &mut Evidence::default(),
         ) {
             Ok(()) => "accepted".to_owned(),
@@ -2197,7 +2302,12 @@ pub(crate) mod tests {
                 set(16, &u64::MAX.to_le_bytes()),
                 "declared capacity is outside the mapped file",
             ),
-            (set(65, &[1]), "commit marker or reserved bytes are invalid"),
+            (set(65, &[2]), "commit marker or reserved bytes are invalid"),
+            (
+                set(65, &[NUMBERS]),
+                "the numbers a context stored are cut short",
+            ),
+            (set(66, &[1]), "commit marker or reserved bytes are invalid"),
             (set(76, &[1]), "commit marker or reserved bytes are invalid"),
             (
                 set(68, &((TRANSPORT_MAX_RECORD_SIZE + 1) as u32).to_le_bytes()),
@@ -2217,7 +2327,7 @@ pub(crate) mod tests {
         let directory = temporary("values");
         let read = |records: &[serde_json::Value]| {
             fs::write(directory.join("main.7.a.mmap"), transport(records)).unwrap();
-            read_evidence_directory(&directory, "run-1")
+            read_evidence_directory(&directory, "run-1", &RubyProbePlan::default())
         };
         let head = [
             json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["x.rb"]}),
@@ -2290,6 +2400,7 @@ pub(crate) mod tests {
         .unwrap();
         let run = build_ruby_frontend_run(
             &obligations.manifest,
+            &plan_of(&obligations),
             &directory,
             "run-1",
             "now",
@@ -2354,6 +2465,7 @@ pub(crate) mod tests {
         fs::write(killed.join("main.7.a.mmap"), transport(&base)).unwrap();
         let run = build_ruby_frontend_run(
             &obligations.manifest,
+            &plan_of(&obligations),
             &killed,
             "run-1",
             "now",
@@ -2374,6 +2486,7 @@ pub(crate) mod tests {
         fs::write(reported.join("main.7.a.mmap"), transport(&clean)).unwrap();
         let run = build_ruby_frontend_run(
             &obligations.manifest,
+            &plan_of(&obligations),
             &reported,
             "run-1",
             "now",
@@ -2440,6 +2553,7 @@ pub(crate) mod tests {
         fs::write(directory.join("main.7.a.mmap"), transport(&records)).unwrap();
         let run = build_ruby_frontend_run(
             &obligations.manifest,
+            &plan_of(&obligations),
             &directory,
             "run-1",
             "now",
@@ -2518,6 +2632,7 @@ pub(crate) mod tests {
         fs::write(directory.join("main.7.a.mmap"), transport(&records)).unwrap();
         let run = build_ruby_frontend_run(
             &obligations.manifest,
+            &plan_of(&obligations),
             &directory,
             "run-1",
             "now",
@@ -2563,6 +2678,7 @@ pub(crate) mod tests {
         fs::write(directory.join("main.7.a.mmap"), transport(&records)).unwrap();
         let run = build_ruby_frontend_run(
             &obligations.manifest,
+            &plan_of(&obligations),
             &directory,
             "run-1",
             "now",
@@ -2623,6 +2739,7 @@ pub(crate) mod tests {
             fs::write(directory.join("main.7.a.mmap"), transport(&records)).unwrap();
             let run = build_ruby_frontend_run(
                 &obligations.manifest,
+                &plan_of(&obligations),
                 &directory,
                 "run-1",
                 "now",
@@ -2693,7 +2810,6 @@ pub(crate) mod tests {
         let mut probe = 0;
         let obligations =
             build_ruby_obligations("lib/m.rb", source.as_bytes(), &mut probe).unwrap();
-        let decision = &obligations.manifest.decisions[0];
         let statement = obligations
             .manifest
             .points
@@ -2705,7 +2821,7 @@ pub(crate) mod tests {
             serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["rspec"]}),
             serde_json::json!({"t":"hit","ctx":0,"id":statement.id}),
             serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"spec/m_spec.rb[1:1]","retry":0,"phase":"call"}),
-            serde_json::json!({"t":"dec","ctx":1,"id":decision.id,"v":"22","o":1}),
+            evaluated(&obligations, 1, "22", 1),
             serde_json::json!({"t":"outcome","worker":"main","test":"spec/m_spec.rb[1:1]","retry":0,"phase":"setup","outcome":"passed","xfail":false,"runner":"rspec"}),
             serde_json::json!({"t":"outcome","worker":"main","test":"spec/m_spec.rb[1:1]","retry":0,"phase":"call","outcome":"passed","xfail":false,"runner":"rspec"}),
             serde_json::json!({"t":"outcome","worker":"main","test":"spec/m_spec.rb[1:1]","retry":0,"phase":"teardown","outcome":"passed","xfail":false,"runner":"rspec"}),
@@ -2716,6 +2832,7 @@ pub(crate) mod tests {
         fs::write(directory.join("main.7.a.mmap"), transport(&records)).unwrap();
         let run = build_ruby_frontend_run(
             &obligations.manifest,
+            &plan_of(&obligations),
             &directory,
             "run-1",
             "now",
@@ -2779,6 +2896,7 @@ pub(crate) mod tests {
             fs::write(directory.join("main.7.a.mmap"), transport(&records)).unwrap();
             let run = build_ruby_frontend_run(
                 &obligations.manifest,
+                &plan_of(&obligations),
                 &directory,
                 "run-1",
                 "now",
@@ -2848,6 +2966,7 @@ pub(crate) mod tests {
         fs::write(directory.join("main.7.a.mmap"), transport(&records)).unwrap();
         let run = build_ruby_frontend_run(
             &obligations.manifest,
+            &plan_of(&obligations),
             &directory,
             "run-1",
             "now",
@@ -2875,6 +2994,7 @@ pub(crate) mod tests {
         assert!(matches!(
             build_ruby_frontend_run(
                 &obligations.manifest,
+                &plan_of(&obligations),
                 &directory,
                 "run-1",
                 "now",
@@ -2886,82 +3006,33 @@ pub(crate) mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// A phase's snapshot names only obligations of the manifest, with
-    /// vectors as long as their decision's conditions; a branch outcome's
-    /// hit is one.
+    /// What a phase saw is given in order and once, a decision's vectors
+    /// together.
     #[test]
-    fn a_snapshot_is_read_against_the_manifest() {
-        use crate::coverage_report::{BranchAlternativeMeta, BranchMeta};
-        let manifest = CoverageManifest {
-            metrics: None,
-            unmeasured: Vec::new(),
-            decisions: vec![DecisionMeta {
-                id: "d".into(),
-                file: "lib/a.rb".into(),
-                line: 1,
-                column: 0,
-                source: "a && b".into(),
-                conditions: vec!["a".into(), "b".into()],
-                kind: "if".into(),
-            }],
-            points: vec![],
-            branches: vec![BranchMeta {
-                id: "b".into(),
-                kind: "if".into(),
-                file: "lib/a.rb".into(),
-                line: 1,
-                column: 0,
-                source: "a && b".into(),
-                alternatives: vec![BranchAlternativeMeta {
-                    id: "alt".into(),
-                    label: "then".into(),
-                }],
-            }],
-            limitations: vec![],
-            scope: None,
-            assertion_sites: Vec::new(),
-            probe_tables: Default::default(),
+    fn a_snapshot_holds_each_thing_seen_once() {
+        let mut names = Names::default();
+        let mut vectors = Vectors::default();
+        let vector = |id: &str, value| (id.to_owned(), (vec![Some(value)], value));
+        let observations = Observations {
+            hits: ["b", "a", "b"].map(|id| names.place(id.into())).into(),
+            vectors: [vector("e", true), vector("d", true), vector("d", false)]
+                .map(|vector| vectors.place(vector))
+                .into(),
+            ..Default::default()
         };
-        let index = ManifestIndex::new(&manifest);
-        let observed = |hits: &[&str], vectors: &[(&str, Vec<Option<bool>>)]| {
-            let mut observations = Observations::default();
-            observations
-                .hits
-                .extend(hits.iter().map(|hit| hit.to_string()));
-            for (id, values) in vectors {
-                observations
-                    .vectors
-                    .entry(id.to_string())
-                    .or_default()
-                    .insert((values.clone(), true));
-            }
-            let names = Names::default();
-            snapshot(
-                &index,
-                &OrderedNames::new(&index, &names),
-                &observations,
-                "p",
-            )
-        };
-        assert!(
-            matches!(observed(&["zzz"], &[]), Err(RubyEvidenceError::UnknownObligation(id)) if id == "zzz")
+        let seen = snapshot(
+            &Ordered::new(&names),
+            &Ordered::new(&vectors),
+            &observations,
+            "p",
         );
-        assert!(
-            matches!(observed(&[], &[("zzz", vec![])]), Err(RubyEvidenceError::UnknownObligation(id)) if id == "zzz")
-        );
-        assert!(matches!(
-            observed(&[], &[("d", vec![Some(true)])]),
-            Err(RubyEvidenceError::InvalidVector {
-                expected: 2,
-                actual: 1,
-                ..
-            })
-        ));
-        let good = observed(&["alt"], &[("d", vec![Some(true), Some(false)])])
-            .ok()
-            .unwrap();
-        assert_eq!(good.hits, ["alt".to_owned()]);
-        assert_eq!(good.decisions.len(), 1);
+        assert_eq!(seen.hits, ["a", "b"]);
+        let decisions = seen
+            .decisions
+            .iter()
+            .map(|decision| (decision.id.as_str(), decision.vectors.len()))
+            .collect::<Vec<_>>();
+        assert_eq!(decisions, [("d", 2), ("e", 1)]);
     }
 
     #[test]
@@ -2974,7 +3045,11 @@ pub(crate) mod tests {
         assert_eq!(relative(root, &elsewhere), None);
         assert_eq!(relative(root, "./lib/m.rb").as_deref(), Some("lib/m.rb"));
         let base = temporary("entries");
-        let read = |directory: &Path| match read_evidence_directory(directory, "run-1") {
+        let read = |directory: &Path| match read_evidence_directory(
+            directory,
+            "run-1",
+            &RubyProbePlan::default(),
+        ) {
             Ok(evidence) => format!("ok {}", evidence.interpreters),
             Err(error) => format!("{error:?}"),
         };
@@ -3029,7 +3104,6 @@ pub(crate) mod tests {
             .unwrap()
             .id
             .clone();
-        let decision = obligations.manifest.decisions[0].id.clone();
         let test = "spec/m_spec.rb[1:1]";
         let records = vec![
             serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["rspec"],"lines":"exact"}),
@@ -3039,7 +3113,7 @@ pub(crate) mod tests {
             serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":test,"retry":0,"phase":"call"}),
             serde_json::json!({"t":"assert","ctx":1}),
             serde_json::json!({"t":"hit","ctx":1,"id":statement}),
-            serde_json::json!({"t":"dec","ctx":1,"id":decision,"v":"22","o":1}),
+            evaluated(&obligations, 1, "22", 1),
             serde_json::json!({"t":"limitation","id":"ruby-iseq-unmapped","reason":"no ranges","file":"lib/m.rb"}),
             serde_json::json!({"t":"outcome","worker":"main","test":test,"retry":0,"phase":"call","outcome":"passed","xfail":false,"runner":"rspec"}),
             serde_json::json!({"t":"exit","at":9}),
@@ -3049,6 +3123,7 @@ pub(crate) mod tests {
             fs::write(directory.join("main.7.a.mmap"), transport(records)).unwrap();
             let built = build_ruby_frontend_run(
                 &obligations.manifest,
+                &plan_of(&obligations),
                 &directory,
                 "run-1",
                 "now",
@@ -3144,6 +3219,7 @@ pub(crate) mod tests {
             fs::write(directory.join("main.7.a.mmap"), transport(&records)).unwrap();
             let built = build_ruby_frontend_run(
                 &obligations.manifest,
+                &plan_of(&obligations),
                 &directory,
                 "run-1",
                 "now",
@@ -3166,6 +3242,7 @@ pub(crate) mod tests {
             "main.7.a.mmap",
             &transport(&[serde_json::json!({"t":"exit","at":9})]),
             "run-1",
+            &mut Reading::new(&RubyProbePlan::default()),
             &mut evidence,
         )
         .unwrap();
@@ -3203,6 +3280,7 @@ pub(crate) mod tests {
             fs::write(directory.join("main.7.a.mmap"), transport(&records)).unwrap();
             let run = build_ruby_frontend_run(
                 &obligations.manifest,
+                &plan_of(&obligations),
                 &directory,
                 "run-1",
                 "now",
@@ -3228,10 +3306,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(assertion.status.as_deref(), Some("failed"));
         // A vector alone is something observed.
-        let vectors = run(
-            "vector-background",
-            serde_json::json!({"t":"dec","ctx":0,"id":obligations.manifest.decisions[0].id,"v":"11","o":1}),
-        );
+        let vectors = run("vector-background", evaluated(&obligations, 0, "10", 0));
         let roles = vectors
             .request
             .raw_results
@@ -3273,8 +3348,8 @@ pub(crate) mod tests {
                 serde_json::json!({"t":"phase","ctx":2,"at":6,"worker":REQUEST_WORKER,"test":"1","retry":0,"phase":"call"}),
                 serde_json::json!({"t":"hit","ctx":2,"id":statement}),
                 // A value the request's code compared goes with its hits.
-                serde_json::json!({"t":"ids","first":0,"names":["a.rb:1:1-1:2#nil"]}),
-                serde_json::json!({"t":"cmps","ctx":2,"n":[0],"o":[1]}),
+                serde_json::json!({"t":"ids","first":1,"names":["a.rb:1:1-1:2#nil"]}),
+                serde_json::json!({"t":"cmps","ctx":2,"n":[1],"o":[1]}),
                 serde_json::json!({"t":"outcome","worker":"main","test":"spec/m_spec.rb[1:1]","retry":0,"phase":"call","outcome":"passed","xfail":false,"runner":"rspec"}),
                 serde_json::json!({"t":"exit","at":9}),
             ]),
@@ -3282,6 +3357,7 @@ pub(crate) mod tests {
         .unwrap();
         let run = build_ruby_frontend_run(
             &obligations.manifest,
+            &plan_of(&obligations),
             &directory,
             "run-1",
             "now",
@@ -3322,6 +3398,7 @@ pub(crate) mod tests {
         };
         let run = build_ruby_server_run(
             &obligations.manifest,
+            &plan_of(&obligations),
             &directory,
             "run-1",
             "now",
@@ -3340,6 +3417,7 @@ pub(crate) mod tests {
         let server_run = |directory: &Path| {
             build_ruby_server_run(
                 &obligations.manifest,
+                &plan_of(&obligations),
                 directory,
                 "run-1",
                 "now",
@@ -3392,11 +3470,6 @@ pub(crate) mod tests {
                 context: 7,
             },
             E::UnknownObligation("o".into()),
-            E::InvalidVector {
-                id: "d".into(),
-                expected: 2,
-                actual: 3,
-            },
             E::NoInterpreter,
             E::NoTests,
             E::UnsupportedRuby("3.2.0".into()),
@@ -3414,7 +3487,6 @@ pub(crate) mod tests {
                 "unsupported Ruby evidence version 9",
                 "Ruby evidence e:2 references undeclared context 7",
                 "Ruby runtime reported an unknown obligation: o",
-                "Ruby decision d reported 3 condition values, expected 2",
                 "no Supercov-hooked Ruby interpreter ran: the test command did not start Ruby 3.3+ with Supercov's RUBYOPT hook (RUBYOPT may be cleared by the command, or the runner is not Ruby)",
                 "the Ruby run produced no test outcomes; Supercov measures Ruby through RSpec, Minitest, test-unit and Cucumber",
                 "Supercov measures Ruby 3.3 or newer; the test command ran Ruby 3.2.0",
@@ -3459,6 +3531,7 @@ pub(crate) mod tests {
         .unwrap();
         let run = build_ruby_frontend_run(
             &obligations.manifest,
+            &plan_of(&obligations),
             &directory,
             "run-1",
             "now",
