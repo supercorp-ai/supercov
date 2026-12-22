@@ -362,9 +362,12 @@ pub struct DirectJvmRunResult {
 /// the project's own build compiled nothing. Carrying the output over is
 /// not enough on its own: the instrumentation writes its sources after the
 /// output is copied. A source whose bytes are those the last run compiled
-/// is given a time before the copy (`restore_source_times`); one that
-/// changed keeps its new time, and Maven recompiles its module, as it would
-/// in the project. Only a module whose output was carried is touched: a
+/// gets back the time it had in that run (`restore_source_times`), which is
+/// older than the class compiled from it, however the copy kept the
+/// output's times (a copy that keeps them, as a clone does, leaves each
+/// class its old time, older than any time taken during this run); one
+/// that changed keeps its new time, and Maven recompiles its module, as it
+/// would in the project. Only a module whose output was carried is touched: a
 /// module's output copied from the project is the project's own build,
 /// uninstrumented, and must never look current.
 #[derive(Default)]
@@ -373,8 +376,9 @@ struct CarriedBuild {
     outputs: Vec<PathBuf>,
     /// Module directories whose output is carried, relative to the copy.
     modules: Vec<PathBuf>,
-    /// Sources of those modules, relative to the copy, by SHA-256.
-    digests: BTreeMap<PathBuf, [u8; 32]>,
+    /// Sources of those modules, relative to the copy: their SHA-256 and
+    /// their time, as the last run left them.
+    digests: BTreeMap<PathBuf, ([u8; 32], std::time::SystemTime)>,
 }
 
 /// The build outputs and source digests of `previous`, the copy as the last
@@ -432,13 +436,15 @@ fn carried_build(build: JvmBuild, previous: &Path) -> CarriedBuild {
             .is_some_and(|module| carried.modules.contains(&module));
         if carried_module {
             // A source that cannot be read is not carried, and is compiled.
+            let path = previous.join(&source);
             // fault-site: jvm-run.carried-build.read
-            let digest = fs::read(previous.join(&source))
+            let digest = fs::read(&path)
                 .ok()
                 .map(|bytes| <[u8; 32]>::from(Sha256::digest(&bytes)));
-            carried
-                .digests
-                .extend(digest.map(|digest| (source, digest)));
+            let modified = fs::metadata(&path).and_then(|metadata| metadata.modified());
+            if let (Some(digest), Ok(modified)) = (digest, modified) {
+                carried.digests.insert(source, (digest, modified));
+            }
         }
     }
     carried
@@ -458,17 +464,11 @@ fn owning_module(source: &Path, copy: &Path, build_files: &[&str]) -> Option<Pat
         .map(Path::to_path_buf)
 }
 
-/// Gives each source the last run compiled from the same bytes a time before
-/// `copied_at`, so the output carried over, copied after it, is current for
-/// it. A source that cannot be read or touched keeps its new time and is
-/// compiled again.
-fn restore_source_times(
-    workspace: &Path,
-    carried: &CarriedBuild,
-    copied_at: std::time::SystemTime,
-) {
-    let before = copied_at - std::time::Duration::from_secs(2);
-    for (source, digest) in &carried.digests {
+/// Gives each source the last run compiled from the same bytes the time it
+/// had in that run, so the output carried over is current for it. A source
+/// that cannot be read or touched keeps its new time and is compiled again.
+fn restore_source_times(workspace: &Path, carried: &CarriedBuild) {
+    for (source, (digest, before)) in &carried.digests {
         let path = workspace.join(source);
         // fault-site: jvm-run.restore-source-times.read
         let unchanged =
@@ -476,7 +476,7 @@ fn restore_source_times(
         if unchanged {
             // fault-site: jvm-run.restore-source-times.open
             let _ = fs::open_with(std::fs::OpenOptions::new().write(true), &path)
-                .and_then(|file| file.set_modified(before));
+                .and_then(|file| file.set_modified(*before));
         }
     }
 }
@@ -2448,7 +2448,6 @@ pub fn run_direct_jvm(
             detect_build(&root),
             &crate::workspace::cached_workspace_path(&root, &lock),
         );
-        let copied_at = std::time::SystemTime::now();
         let workspace = prepare_cached_workspace(&root, &lock, &carried.outputs)
             .map_err(|error| error.to_string())?;
         let evidence_directory = stable_evidence_directory(&root, &workspace);
@@ -2466,7 +2465,7 @@ pub fn run_direct_jvm(
             roots.as_ref(),
             None,
         )?;
-        restore_source_times(&workspace, &carried, copied_at);
+        restore_source_times(&workspace, &carried);
         let workspace_preparation_ms = elapsed_ms(workspace_started);
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         let _ = writeln!(
@@ -3373,6 +3372,16 @@ mod tests {
         file(&previous, "target/classes/A.class", "class");
         file(&previous, "src/main/java/A.java", "class A {}");
         file(&previous, "src/main/java/B.java", "class B {}");
+        // The time A.java had when the last run compiled it, long before any
+        // time this run takes.
+        let compiled_from =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(previous.join("src/main/java/A.java"))
+            .unwrap()
+            .set_modified(compiled_from)
+            .unwrap();
         // A module of its own with no output to carry.
         file(&previous, "tool/pom.xml", "<project/>");
         file(&previous, "tool/src/main/java/T.java", "class T {}");
@@ -3413,7 +3422,7 @@ mod tests {
         file(&workspace, "src/main/java/B.java", "class B { int b; }");
         file(&workspace, "tool/src/main/java/T.java", "class T {}");
         let copied_at = std::time::SystemTime::now();
-        restore_source_times(&workspace, &carried, copied_at);
+        restore_source_times(&workspace, &carried);
         let modified = |relative: &str| {
             fs::metadata(workspace.join(relative))
                 .unwrap()
@@ -3421,7 +3430,7 @@ mod tests {
                 .unwrap()
         };
         let recent = copied_at - std::time::Duration::from_secs(1);
-        assert!(modified("src/main/java/A.java") < copied_at);
+        assert_eq!(modified("src/main/java/A.java"), compiled_from);
         assert!(modified("src/main/java/B.java") >= recent);
         assert!(modified("tool/src/main/java/T.java") >= recent);
         fs::remove_dir_all(&base).ok();
