@@ -816,13 +816,14 @@ mod marshal_tests {
 
     #[test]
     fn ruby_marshal_writes_each_kind_of_value() {
-        let value = serde_json::json!({"a": [0, 122, 123, -123, -124, 256, -256, 2_147_483_648_i64, -2_147_483_649_i64, 2.5, true, false, null], "t": "é#{x}"});
+        let value = serde_json::json!({"a": [0, 122, 123, -123, -124, 256, -256, 2_147_483_648_i64, -2_147_483_649_i64, u64::MAX, 2.5, true, false, null], "t": "é#{x}"});
         let mut expected = vec![4, 8, b'{', 7];
         expected.extend(b"I\"\x06a\x06:\x06ET");
-        expected.extend(b"[\x12");
+        expected.extend(b"[\x13");
         expected.extend(b"i\x00i\x7fi\x01\x7bi\x80i\xff\x84i\x02\x00\x01i\xff\x00");
         expected.extend(b"l+\x07\x00\x00\x00\x80");
         expected.extend(b"l-\x07\x01\x00\x00\x80");
+        expected.extend(b"l+\x09\xff\xff\xff\xff\xff\xff\xff\xff");
         expected.extend(b"f\x082.5TF0");
         expected.extend(b"I\"\x06t\x06;\x00T");
         expected.extend(b"I\"\x0b\xc3\xa9#{x}\x06;\x00T");
