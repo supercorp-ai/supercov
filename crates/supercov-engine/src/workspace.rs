@@ -718,6 +718,9 @@ struct CopyRoots<'a> {
     #[cfg_attr(not(windows), allow(dead_code))]
     final_destination: &'a Path,
     canonical_source: &'a Path,
+    /// Paths (relative to the source) the copy takes from the last one
+    /// instead: copied here, they would only be removed again.
+    replaced: &'a [PathBuf],
 }
 
 fn copy_tree<Operations: WorkspaceOperations>(
@@ -746,6 +749,13 @@ fn copy_tree<Operations: WorkspaceOperations>(
             continue;
         }
         let from = entry.path();
+        if roots
+            .replaced
+            .iter()
+            .any(|replaced| from == roots.source.join(replaced))
+        {
+            continue;
+        }
         let metadata = fs::symlink_metadata(&from).map_err(|error| io_error(&from, error))?;
         if metadata.file_type().is_dir() && owned_workspace_path(&from) {
             continue;
@@ -1164,6 +1174,7 @@ pub fn prepare_isolated_workspace(
             destination: &workspace,
             final_destination: &workspace,
             canonical_source: &canonical_root,
+            replaced: &[],
         },
         true,
         &mut operations,
@@ -1305,6 +1316,15 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
     let result = (|| {
         let canonical_root =
             canonicalize_simplified(root).map_err(|error| io_error(root, error))?;
+        // Each artifact taken from the last copy is found before the copy, so
+        // the copy leaves its path out: gson's `gson/target` was 1,265 files
+        // cloned from the project only to be removed again.
+        let reused = reuse_paths
+            .iter()
+            .map(|requested| {
+                checked_reuse_path(&workspace, requested).map(|from| (requested, from))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         copy_tree(
             root,
             &staging,
@@ -1313,13 +1333,13 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
                 destination: &staging,
                 final_destination: &workspace,
                 canonical_source: &canonical_root,
+                replaced: reuse_paths,
             },
             true,
             operations,
         )?;
         link_node_modules(root, &staging, operations)?;
-        for requested in reuse_paths {
-            let from = checked_reuse_path(&workspace, requested)?;
+        for (requested, from) in reused {
             let to = staging.join(requested);
             // Output directories are excluded from the mirror only at the
             // root, so the staging tree may already hold a stale source copy
@@ -3326,6 +3346,7 @@ mod tests {
                         destination: &destination,
                         final_destination: &destination,
                         canonical_source: &canonical,
+                        replaced: &[],
                     },
                     true,
                     &mut SystemWorkspaceOperations,
@@ -3445,9 +3466,13 @@ mod tests {
         let nothing = |_: &Path| {};
         // A copy prepared once, so the next finds the container and a copy.
         let prepared_once = |root: &Path| {
-            // A nested output is mirrored, so a reused one replaces a copy.
             fs::create_dir_all(root.join("packages/app/dist")).unwrap();
             fs::write(root.join("packages/app/dist/stale.js"), "stale").unwrap();
+            // A path the copy leaves out is still in a nested node_modules,
+            // which is cloned whole: a reused one there replaces that copy.
+            fs::create_dir_all(root.join("packages/app/node_modules/.cache")).unwrap();
+            fs::write(root.join("packages/app/node_modules/.cache/a"), "a").unwrap();
+            fs::write(root.join("packages/app/node_modules/pkg.txt"), "p").unwrap();
             let mut lock = ProjectLock::acquire(root, "once", "now").unwrap();
             prepare_cached_workspace(root, &lock, &[]).unwrap();
             prepare_isolated_workspace(root, "run", &lock).unwrap();
@@ -3455,7 +3480,8 @@ mod tests {
         };
         let dependencies_a_file = |root: &Path| fs::write(root.join("node_modules"), "").unwrap();
         let build = [PathBuf::from("packages/app/dist")];
-        let built = [PathBuf::from("src/index.js")];
+        let cache = [PathBuf::from("packages/app/node_modules/.cache")];
+        let cached = [PathBuf::from("packages/app/node_modules/pkg.txt")];
         for (setup, fault, reuse, isolated) in [
             (
                 &nothing as &dyn Fn(&Path),
@@ -3472,8 +3498,8 @@ mod tests {
                 &[PathBuf::from("../outside")][..],
                 false,
             ),
-            (&prepared_once, "fs.remove_dir_all", &build[..], false),
-            (&prepared_once, "fs.remove_file", &built[..], false),
+            (&prepared_once, "fs.remove_dir_all", &cache[..], false),
+            (&prepared_once, "fs.remove_file", &cached[..], false),
             // Moving the reused artifact out of the last copy.
             (&prepared_once, "fs.rename", &build[..], false),
             (&nothing, "fs.create_dir_all", &[][..], true),
@@ -4681,6 +4707,47 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A reused path the copy cannot leave out -- inside a nested
+    /// node_modules, which is cloned whole -- still replaces what the clone
+    /// brought in, a directory or a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_reused_path_inside_a_cloned_directory_replaces_the_clone() {
+        let root = project();
+        let modules = root.join("packages/app/node_modules");
+        fs::create_dir_all(modules.join(".cache")).unwrap();
+        fs::write(modules.join(".cache/a"), "project").unwrap();
+        fs::write(modules.join("pkg.txt"), "project").unwrap();
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        let first = prepare_cached_workspace(&root, &lock, &[]).unwrap();
+        let copied = first.join("packages/app/node_modules");
+        fs::remove_file(copied.join(".cache/a")).unwrap();
+        fs::write(copied.join(".cache/b"), "reused").unwrap();
+        fs::remove_file(copied.join("pkg.txt")).unwrap();
+        fs::write(copied.join("pkg.txt"), "reused").unwrap();
+        let reused = [
+            PathBuf::from("packages/app/node_modules/.cache"),
+            PathBuf::from("packages/app/node_modules/pkg.txt"),
+        ];
+        let second = prepare_cached_workspace(&root, &lock, &reused).unwrap();
+        let modules = second.join("packages/app/node_modules");
+        assert_eq!(
+            fs::read_to_string(modules.join(".cache/b")).unwrap(),
+            "reused"
+        );
+        assert!(!modules.join(".cache/a").exists());
+        assert_eq!(
+            fs::read_to_string(modules.join("pkg.txt")).unwrap(),
+            "reused"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("packages/app/node_modules/pkg.txt")).unwrap(),
+            "project"
+        );
+        lock.release().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn reused_artifact_replaces_the_mirrored_stale_copy_wholesale() {
         let root = project();
@@ -5782,6 +5849,7 @@ mod tests {
                 destination: &destination,
                 final_destination: &destination,
                 canonical_source: &canonical,
+                replaced: &[],
             },
             true,
             &mut OrdinaryCopyOperations,
