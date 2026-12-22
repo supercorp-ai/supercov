@@ -169,6 +169,12 @@ fn directory_of(relative: &str) -> String {
 /// same answer as a parse for a fraction of the cost — and preparing a project
 /// already parses every file once, which is enough.
 fn package_name(source: &str) -> Option<String> {
+    package_clause(source).map(|(_, name)| name.to_owned())
+}
+
+/// Where the package clause starts, and the package it names: only blank
+/// space and comments precede it in Go, so no parse is needed to find it.
+fn package_clause(source: &str) -> Option<(usize, &str)> {
     let bytes = source.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
@@ -187,7 +193,10 @@ fn package_name(source: &str) -> Option<String> {
                 .and_then(|rest| rest.split_whitespace().next())
                 // The instrumented text ends the clause with `;`, as the
                 // rewriter writes an import on the same line.
-                .map(|name| name.trim_end_matches(';').to_owned());
+                .map(|name| name.trim_end_matches(';'))
+                // `package (` names no package: it is not Go.
+                .filter(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+                .map(|name| (at, name));
         }
     }
     None
@@ -209,23 +218,16 @@ fn read(path: &Path) -> Result<String, String> {
 /// same lines as what reads it through the directive, a stack trace. The
 /// rewriting adds no line of its own either.
 fn named_for_the_project(project: &Path, relative: &str, text: &str) -> String {
-    let Ok(tree) = crate::go_instrumenter::parse(text) else {
+    let Some((at, _)) = package_clause(text) else {
         return text.to_owned();
     };
-    let mut cursor = tree.root_node().walk();
-    let Some(package) = tree
-        .root_node()
-        .children(&mut cursor)
-        .find(|child| child.kind() == "package_clause")
-    else {
-        return text.to_owned();
-    };
-    let at = package.start_byte();
     let line = text[..at].rfind('\n').map_or(0, |end| end + 1);
     if text[line..at].starts_with(LINE_DIRECTIVE) {
         return text.to_owned();
     }
-    let position = package.start_position();
+    // Rows and columns as the compiler counts them: lines by `\n`, columns
+    // in bytes.
+    let (row, column) = (text[..line].matches('\n').count(), at - line);
     // With the platform's separator all along: Go writes the file's name as
     // it is given here, and on Windows `pkg/inner/inner.go` after the
     // project's directory came out as `pkg/inner/inner.go` in a compile
@@ -237,8 +239,8 @@ fn named_for_the_project(project: &Path, relative: &str, text: &str) -> String {
         "{}{LINE_DIRECTIVE}{}:{}:{}*/{}",
         &text[..at],
         named.display(),
-        position.row + 1,
-        position.column + 1,
+        row + 1,
+        column + 1,
         &text[at..]
     )
 }
@@ -482,10 +484,40 @@ fn instrument_workspace(
             .push(relative);
     }
 
+    // Each test file's text is instrumented on its own, so all of them are
+    // read first and instrumented side by side; what is written stays in
+    // order, file by file.
+    let literal_of = |directory: &str| {
+        evidence_directory
+            .join(evidence_name(directory))
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+    };
+    let sources = project
+        .files
+        .tests
+        .iter()
+        .map(|relative| read(&workspace.join(relative)).map(|source| (relative, source)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut instrumented_tests = // A parse apiece is worth a thread: gin has 50 test files.
+    crate::threads::parallel_map_up_to(&sources, sources.len(), |(relative, source)| {
+        let file = package_name(source).map(|_| {
+            instrument_test_file(
+                source,
+                RUNTIME_ALIAS,
+                &literal_of(&directory_of(relative)),
+                serialised,
+            )
+        });
+        (relative.as_str(), (source, file))
+    })
+    .into_iter()
+    .collect::<BTreeMap<_, _>>();
+
     let mut packages = Vec::new();
     for (directory, tests) in by_directory {
         let evidence = evidence_directory.join(evidence_name(&directory));
-        let evidence_literal = evidence.to_string_lossy().replace('\\', "\\\\");
+        let evidence_literal = literal_of(&directory);
         let mut declared_in = BTreeMap::new();
         let mut unattributed = BTreeSet::new();
         let mut declares_test_main = false;
@@ -498,8 +530,10 @@ fn instrument_workspace(
             .into_iter()
             .try_for_each(|relative| -> Result<(), String> {
                 let path = workspace.join(relative);
-                let source = read(&path)?;
-                let Some(name) = package_name(&source) else {
+                let (source, file) = instrumented_tests
+                    .remove(relative.as_str())
+                    .expect("every test file was read");
+                let (Some(name), Some(file)) = (package_name(source), file) else {
                     return Ok(());
                 };
                 // The package a harness joins is read from the text, so it is
@@ -509,12 +543,7 @@ fn instrument_workspace(
                 if internal || harness_package.is_none() {
                     harness_package = Some(name);
                 }
-                let file = match instrument_test_file(
-                    &source,
-                    RUNTIME_ALIAS,
-                    &evidence_literal,
-                    serialised,
-                ) {
+                let file = match file {
                     Ok(file) => file,
                     Err(error) => {
                         // Taking the run down with it is the reflex a source file
@@ -533,7 +562,7 @@ fn instrument_workspace(
                         // fail to measure, it fails to build -- so this is scanned
                         // for rather than parsed for, which is the one question
                         // that cannot go unanswered.
-                        declares_test_main |= declares_test_main_textually(&source);
+                        declares_test_main |= declares_test_main_textually(source);
                         return Ok(());
                     }
                 };
@@ -548,8 +577,7 @@ fn instrument_workspace(
                     &named_for_the_project(
                         project_root,
                         relative,
-                        &rewrite(&source, &file.edits)
-                            .replace(RUNTIME_IMPORT, import_for(relative)),
+                        &rewrite(source, &file.edits).replace(RUNTIME_IMPORT, import_for(relative)),
                     ),
                 )?;
                 Ok(())
@@ -1457,6 +1485,11 @@ mod tests {
         // above the clause in real Go, and a reader that took the first line
         // would find none of them.
         assert_eq!(package_name("package main\n").as_deref(), Some("main"));
+        // An identifier may start with `_`.
+        assert_eq!(
+            package_name("package _internal\n").as_deref(),
+            Some("_internal")
+        );
         assert_eq!(
             package_name("//go:build linux\n\n// Copyright.\npackage worker\n").as_deref(),
             Some("worker")
