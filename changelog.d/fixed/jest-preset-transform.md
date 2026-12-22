@@ -1,0 +1,1 @@
+- Jest projects whose transform comes from a preset run under Supercov: `preset: 'ts-jest'` failed with `Missing semicolon` and recorded no test, because Jest's default `babel-jest` was put ahead of the preset's transform. A preset's reporters run, and its `coverageThreshold` is left unchecked as a project's is. `--preset` on the command line works too.

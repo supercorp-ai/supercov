@@ -7,6 +7,9 @@
 //
 //   babel        babel-jest with the project's own babel config
 //   ts-jest      TypeScript compiled by ts-jest
+//   preset       `preset: 'ts-jest'` and nothing else, ts-jest's usual setup
+//   own-preset   the project's own preset: its transform beside one of the
+//                project's, its reporter and its coverageThreshold
 //   swc          @swc/jest
 //   custom       the project's own transformer, which returns code without a
 //                map and keys its cache by its own option, in a CommonJS
@@ -83,6 +86,38 @@ const setups = {
       'test/grade.test.ts': tests("import { grade } from '../src/grade';"),
     },
     config: { testEnvironment: 'node', transform: { '^.+\\.ts$': ['ts-jest', { diagnostics: false }] } },
+  },
+  preset: {
+    files: {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { target: 'es2019', module: 'commonjs', strict: true, esModuleInterop: true, types: [] } }),
+      // ts-jest checks types here, so the types are right.
+      'src/grade.ts': typescript.replace('number | undefined {', "number | '' | undefined {"),
+      'test/grade.test.ts': tests("declare const test: any, expect: any;\nimport { grade } from '../src/grade';"),
+    },
+    config: { preset: 'ts-jest' },
+  },
+  'own-preset': {
+    files: {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { target: 'es2019', module: 'commonjs', strict: true, esModuleInterop: true } }),
+      'preset/jest-preset.js': `module.exports = {
+  transform: { '^.+\\\\.ts$': ['ts-jest', { diagnostics: false }], '\\\\.txt$': '<rootDir>/missing.js' },
+  reporters: ['default', '<rootDir>/preset/reporter.js'],
+  coverageThreshold: { global: { lines: 100 } },
+};
+`,
+      'preset/reporter.js': "module.exports = class { onRunComplete() { console.error('the preset reporter ran'); } };\n",
+      // The project's own for a pattern its preset has too.
+      'text.js': "module.exports = { process: (text) => ({ code: 'module.exports = ' + JSON.stringify(text.trim()) + ';' }) };\n",
+      'test/note.txt': 'noted\n',
+      'src/grade.ts': typescript,
+      'test/grade.test.ts': `${tests("import { grade } from '../src/grade';")}
+test('note', () => { expect(require('./note.txt')).toBe('noted'); });
+`,
+    },
+    config: { preset: './preset/jest-preset.js', testEnvironment: 'node', transform: { '\\.txt$': '<rootDir>/text.js' } },
+    prints: 'the preset reporter ran',
+    // A preset's threshold is left unchecked, as a project's is.
+    skipsThreshold: true,
   },
   swc: {
     files: {
@@ -198,6 +233,10 @@ function jest(root, name, underSupercov, cacheDirectory) {
   const output = `${ran.stdout}\n${ran.stderr}`;
   // The failing test fails the command, under Supercov as without it.
   assert.equal(ran.status, 1, `${name} ${underSupercov ? 'under Supercov' : 'plain'}: exit ${ran.status}\n${output}`);
+  if (setups[name].prints)
+    assert.ok(output.includes(setups[name].prints), `${name}: ${setups[name].prints}\n${output}`);
+  if (setups[name].skipsThreshold)
+    assert.equal(/coverage threshold for lines \(100%\) not met/.test(output), !underSupercov, `${name}: the threshold\n${output}`);
   const results = JSON.parse(readFileSync(resolve(out, 'results.json'), 'utf8'));
   const outcomes = results.testResults
     .flatMap((file) => file.assertionResults.map((test) => `${test.fullName}: ${test.status}`))
