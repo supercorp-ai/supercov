@@ -613,6 +613,7 @@ impl OwnedFrontendRun {
             },
         ];
         entries.extend(crate::evidence_archive::test_result_entries(
+            &self.request.manifest,
             &self.request.raw_results,
         ));
         entries
