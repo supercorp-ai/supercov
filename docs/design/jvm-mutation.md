@@ -198,36 +198,43 @@ between test executions (`SupercovStrongPass.java`).
   kotlinpoet a mutant in a Kotlin expression body (no statement point of
   its own, so every test is a candidate) was killed only by its 812th
   candidate when they ran in name order: about 50 s each.
-- **Baselines and confirmations.** A test runs twice without a mutant before
-  any mutant runs against it; one that fails then is no candidate. The
-  second run finds a test that fails what runs after it: Ant's
-  `FileUtilsTest#testCreateNewFile` makes a file `dummy` it deletes only as
-  the JVM exits, and asserts first that there is none. Run with a mutant
-  after its baseline it fails whatever the mutant does, and the
-  confirmation failed with it, stopping each JVM it ran in (118 Ant mutants
-  without a verdict). A mutant whose candidates include such a test and
-  that none of the others kills survives with that reason. A kill is
-  confirmed by running the killing test again with no mutant: a mutant that
-  left the JVM so that the test fails without it (a static cache filled
-  with a mutated value) gets no verdict there, and the JVM stops taking
-  mutants.
-- **Time.** A test with a mutant gets the JavaScript drivers' two limits:
-  first the longer of its measured time and its baseline, × 1.5, and 1 s.
-  A mutant past it gets no verdict yet: it is listed, its test's thread is
-  left running (one such thread a JVM, or the JVM stops taking mutants),
-  and once every other mutant has a verdict the build starts again for the
-  listed ones alone, each with × 3 and 10 s, past which it is a `timeout`.
-  The switch counts the active mutant's evaluations and throws
-  `MutantTimeoutError` past 1,000,000 (`SUPERCOV_MUTANT_HIT_LIMIT`) once
-  the test is past its time; in the first round that lists the mutant for
-  the second, as a test past its time is (java-diff-utils'
-  `MeyersDiffWithLinearSpace.java:135` passed it in a performance test
-  and was a false `timeout`), and in the second it is a `timeout`. A round
-  that only listed mutants for the second is progress: the engine starts
-  the build again. A test past its time leaves a
-  thread that will not stop: the verdict is written and the JVM takes no
-  more mutants. The engine starts the build again for what is left, up to
-  twelve starts in all.
+- **Baselines and confirmations.** A test that passes with a mutant on
+  cannot kill it, whatever it does without one, so it needs no baseline.
+  When one fails, it is run again with no mutant: that is its baseline, and
+  the confirmation. If it fails then too, either it always does or the
+  mutant left the JVM so that it does (a static cache filled with a mutated
+  value), and that JVM cannot tell which: the mutant gets no verdict there,
+  the JVM stops taking mutants, and the next one runs this test twice
+  without a mutant before any mutant (every test, once three have failed
+  so). One that fails then is no candidate. The second of the two finds a
+  test that fails what runs after it: Ant's `FileUtilsTest#testCreateNewFile`
+  makes a file `dummy` it deletes only as the JVM exits, and asserts first
+  that there is none. A mutant whose candidates include such a test and that
+  none of the others kills survives with that reason. If it passes without
+  the mutant, and nothing had run it so before, the mutant has to fail it
+  once more: a test that fails the first time it is run and never again
+  would otherwise kill it. Baselines are shared by the pass's JVMs.
+- **Time.** A mutant is a `timeout` once a test has run three times what it
+  takes (the longer of its measured time and its baseline, if it has one)
+  and 5 s. PIT's limit is 1.25 times and 4 s. At its limit a test whose
+  thread is running and has not had a processor for that long goes on, to
+  one and a half times the limit at most, as a pass runs more JVMs than
+  usual while some wait. Past it, the mutant's next evaluation throws
+  `MutantTimeoutError`, which ends most such loops and leaves the JVM fit
+  for the next mutant; a loop that never comes by the mutant leaves a thread
+  that will not stop, and the JVM takes no more mutants.
+- **A test that will not end holds up no other.** Past 1.5 times what it
+  takes, and 1 s, its JVM says that it waits, and the build's test JVM
+  starts another in its place, up to three times `SUPERCOV_STRONG_JVMS` at
+  once; so does a JVM that takes no more mutants. The mutants left without a
+  verdict run in a further round of JVMs, and where a round decides none of
+  them the engine starts the build again, up to twelve starts in all.
+- **Parts.** The candidates of a mutant are divided in their order, 2 s or
+  more of measured time a part, each run in a class loader of its own by
+  whichever JVM takes it: the JVM that took the mutant goes through them in
+  order, and the others help once no mutant is left to take. No part is
+  started after one that ended the mutant, and the verdict is that of the
+  first part that does: what it would be had they run one after the other.
 - **Several JVMs.** `SUPERCOV_STRONG_JVMS` (by default half the machine's
   processors, at most eight) starts that many JVMs in all, the test JVM's own command again with the
   driver as entry; each claims a mutant before running it, so none runs
@@ -498,7 +505,7 @@ where marked "checked":
   removed), a false `survived` while the pass's JVMs shared one working
   directory (see **Several JVMs**), is killed.
 
-The strong pass took 54 s, 29 s before: each test runs twice for its
-baseline now, and a test class's own work makes every test of its file a
+The strong pass took 54 s, 29 s before: each test ran twice for its
+baseline then, and a test class's own work makes every test of its file a
 candidate. No mutant is left an `error` (118 were, with the second
 baseline missing: see **Baselines and confirmations**).

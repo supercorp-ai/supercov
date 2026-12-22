@@ -68,6 +68,9 @@ pub struct OwnedTestEvidence {
     /// How the test ended, as the framework saw it: `passed`, `failed` or
     /// `skipped`.
     pub status: String,
+    /// How long it took, where its runtime timed it: the status is then
+    /// written `<status>@<milliseconds>`.
+    pub duration_ms: Option<u64>,
     /// Which runner announced it. Empty where the frontend has only one, in
     /// which case that one is the answer.
     pub runner: String,
@@ -149,6 +152,10 @@ pub fn read_evidence(bytes: &[u8]) -> Result<OwnedEvidence, OwnedEvidenceError> 
         let name = cursor.text(length, "test name")?;
         let status_length = cursor.u64("test status")? as usize;
         let status = cursor.text(status_length, "test status")?;
+        let (status, duration_ms) = match status.split_once('@') {
+            Some((status, millis)) => (status.to_owned(), millis.parse().ok()),
+            None => (status, None),
+        };
         // Whether the probes below are this test's own. An empty probe list
         // means "reached nothing" when they are and "nothing can say what it
         // reached" when they are not, and the two must never be conflated.
@@ -183,6 +190,7 @@ pub fn read_evidence(bytes: &[u8]) -> Result<OwnedEvidence, OwnedEvidenceError> 
             package: String::new(),
             name,
             status,
+            duration_ms,
             runner,
             tags,
             unattributed,
@@ -773,7 +781,7 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
             tags: test.tags.clone(),
         };
         RawTestResult {
-            duration_ms: None,
+            duration_ms: test.duration_ms,
             span: None,
             scope: Some(ExecutionScope {
                 version: 1,
@@ -876,6 +884,7 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
         let test_id = format!("{}::background", declaration.language);
         let phase = test_phase(&test_id);
         let background = OwnedTestEvidence {
+            duration_ms: None,
             package: String::new(),
             name: "background".into(),
             status: "unknown".into(),
@@ -1006,6 +1015,7 @@ mod tests {
             // Both ends reached in the run, one of them by the test.
             global: vec![0, 0, 0, 2, 2],
             tests: vec![OwnedTestEvidence {
+                duration_ms: None,
                 probes: BTreeMap::from([(3, 2)]),
                 ..Default::default()
             }],
@@ -1346,6 +1356,7 @@ mod tests {
             global: vec![1, 1],
             tests: vec![
                 OwnedTestEvidence {
+                    duration_ms: None,
                     package: String::new(),
                     name: "TestSerial".into(),
                     status: "passed".into(),
@@ -1356,6 +1367,7 @@ mod tests {
                     vectors: Vec::new(),
                 },
                 OwnedTestEvidence {
+                    duration_ms: None,
                     package: String::new(),
                     name: "TestParallel".into(),
                     status: "passed".into(),
@@ -1366,6 +1378,7 @@ mod tests {
                     vectors: Vec::new(),
                 },
                 OwnedTestEvidence {
+                    duration_ms: None,
                     name: "p#<class setup>".into(),
                     status: "passed".into(),
                     probes: BTreeMap::from([(0, 1)]),
@@ -1513,6 +1526,7 @@ mod tests {
         let evidence = OwnedEvidence {
             global: vec![0, 1 | 2],
             tests: vec![OwnedTestEvidence {
+                duration_ms: None,
                 name: "TestA".into(),
                 status: "passed".into(),
                 probes: BTreeMap::from([(1, 1)]),
@@ -1580,6 +1594,7 @@ mod tests {
             })
             .collect::<BTreeMap<_, _>>();
         let test = |package: &str, probe: u32| OwnedTestEvidence {
+            duration_ms: None,
             name: "TestLRU".into(),
             package: package.into(),
             status: "passed".into(),
@@ -1633,6 +1648,7 @@ mod tests {
         let left = OwnedEvidence {
             global: vec![0b01, 0b00],
             tests: vec![OwnedTestEvidence {
+                duration_ms: None,
                 name: "TestA".into(),
                 status: "passed".into(),
                 ..Default::default()
@@ -1643,6 +1659,7 @@ mod tests {
         let right = OwnedEvidence {
             global: vec![0b10, 0b10],
             tests: vec![OwnedTestEvidence {
+                duration_ms: None,
                 name: "TestB".into(),
                 status: "failed".into(),
                 ..Default::default()

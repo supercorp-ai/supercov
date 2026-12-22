@@ -221,19 +221,27 @@ rounds of about 10.5 s for its seven mutants past the short limit, each a
 `timeout` only after the generous limit's 10 s. PIT, set the same way
 (`timeoutConstInMillis = 10000`), waits as long for each of its timeouts.
 
+## Baselines on a failure only, parts, and no second round (2026-12-22)
+
+On kotlinpoet's shard 8 a JVM spent 22 of its 32 s on baselines: 1,214 runs
+of about 600 tests, before two mutants that survive 350 tests each. None of
+them was needed: only a test that fails with a mutant has to be known to
+pass without it. And those two mutants ran alone at the end, in two JVMs of
+four; on commons-cli the generous rounds were 20 of 35 s, seven mutants of
+10 s each. Now a baseline runs once a test fails, a mutant's long tests are
+run in parts by every JVM, a JVM whose test will not end is replaced while it
+waits, and a test's time comes from the measured run (`jvm-mutation.md`).
+
+| strong pass, 4 JVMs, a Mac with 15 cores | before | now |
+|---|---:|---:|
+| kotlinpoet `PropertySpec.kt`, `MemberName.kt` (56 mutants) | 49.5 s | 22 s |
+| commons-cli, 4 files (509 mutants) | 35 s | 20 s |
+| commons-cli, 4 files, 14 JVMs | 22 s | 16 s |
+
+Of kotlinpoet's 22 s, 15 are the build's. C1 alone and C2 take the same time
+now (20 s each on commons-cli; 15.9 and 17.3 s with 14 JVMs).
+
 ## Next
-
-### Durations from the measured run
-
-A JVM test's measured duration is 0 in the plan (`OwnedTestEvidence` and
-the JVM runtime's evidence carry none), so each test's limits come from its
-baseline alone. Recording them would not make the limits tighter: a limit
-is 1.5 (or 3) times the longer of the measured time and the baseline, so a
-measured time only ever raises it, and the baseline (a fresh class loader,
-C1 in the pass's own JVMs) is the slower of the two. A tighter limit would
-have to drop the baseline from it, which changes which mutants reach the
-generous round and, there, which of them are timeouts: not a change that
-can keep every verdict. Left as is.
 
 ### One build for the measured run and the strong pass (not done)
 
