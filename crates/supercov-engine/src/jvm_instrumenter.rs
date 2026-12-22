@@ -366,6 +366,10 @@ impl Collector<'_> {
     /// conditions run in the same order, each only when the original would
     /// have reached it. The operator cannot be taken out of the source, so it
     /// becomes the text of `path`'s first argument, which ignores it.
+    ///
+    /// Each conditional is cast to `long`: `javac` types a bare one that is
+    /// an argument twice, so nested in one another they took twice as long
+    /// for each condition, and a decision of fourteen over a minute.
     fn path_edits(&mut self, groups: &[PathGroup], last: usize) {
         let key = |evaluated: u64, values: u64, outcome: bool| {
             let key = evaluated
@@ -395,14 +399,14 @@ impl Collector<'_> {
                     // The condition before a `&&` false ends it false.
                     let stop = key(evaluated, values, false);
                     self.edit(operator.start_byte(), 20, format!("? {open}"));
-                    tails.push((group.end, format!(") : {stop}")));
+                    tails.push((group.end, format!(")) : {stop}")));
                     values |= bit;
                 } else {
                     let stop = key(evaluated, values | bit, true);
                     self.edit(operator.start_byte(), 20, format!("? {stop} : {open}"));
-                    tails.push((group.end, ")".to_owned()));
+                    tails.push((group.end, "))".to_owned()));
                 }
-                self.edit(operator.end_byte(), 4, "\",".to_owned());
+                self.edit(operator.end_byte(), 4, "\", (long) (".to_owned());
             });
         let bit = 1u64 << position;
         tails.push((
@@ -1120,10 +1124,13 @@ fn wrap_decision(
     (index, chain): (usize, bool),
 ) {
     if chain {
-        let wrapper = format!("{RUNTIME_CLASS}.bk({}, {}, {index}, ", probes[0], probes[1]);
+        let wrapper = format!(
+            "{RUNTIME_CLASS}.bk({}, {}, {index}, (long) (",
+            probes[0], probes[1]
+        );
         collector.edit(node.start_byte(), 5, wrapper);
         // After the chain's last key, which ranks 21.
-        collector.edit(node.end_byte(), 22, ")".to_owned());
+        collector.edit(node.end_byte(), 22, "))".to_owned());
         return;
     }
     let record = |outcome: bool| {
@@ -1807,7 +1814,7 @@ class Outer {
         let plain = rewrite_plain(source, &obligations.edits);
         assert!(
             plain.contains(&format!(
-                "x == 1 ? {RUNTIME_CLASS}.path(\"&&\", (y == 2 ? 0x1000003000003L : {RUNTIME_CLASS}.path(\"||\", y == 3 ? 0x1000005000007L : 0x1000007L))) : 0x1L"
+                "x == 1 ? {RUNTIME_CLASS}.path(\"&&\", (long) ( (y == 2 ? 0x1000003000003L : {RUNTIME_CLASS}.path(\"||\", (long) ( y == 3 ? 0x1000005000007L : 0x1000007L))))) : 0x1L"
             )),
             "{plain}"
         );
@@ -2182,6 +2189,24 @@ class Outer {
         java_runs_alike(
             "class X {\n  static StringBuilder log = new StringBuilder();\n  static boolean t(String name, boolean value) { log.append(name); return value; }\n  static void f(boolean a, boolean b, boolean c, Integer d) {\n    if (t(\"a\", a) && t(\"b\", b) && t(\"c\", c)) log.append('+');\n    boolean v = t(\"a\", a) || t(\"b\", b) && t(\"c\", c);\n    log.append(v);\n    while (t(\"a\", a) && (t(\"b\", b) || t(\"c\", c)) && d < 3) { d++; }\n    if (d == null || (a ? !t(\"b\", b) : !t(\"c\", c))) log.append('!');\n    log.append(';');\n  }\n  public static void main(String[] args) {\n    for (int i = 0; i < 8; i++) f((i & 1) != 0, (i & 2) != 0, (i & 4) != 0, i);\n    System.out.println(log);\n  }\n}\n",
         );
+    }
+
+    /// The widest path decision compiles as the narrowest does: `javac` took
+    /// twice as long for each condition more, and never finished commons-csv,
+    /// whose `equals` compares its fields in one.
+    #[test]
+    fn a_wide_path_decision_compiles() {
+        let conditions = |operator: &str| {
+            (0..CHAIN_WIDTH)
+                .map(|bit| format!("(n >> {bit} & 1) == 1"))
+                .collect::<Vec<_>>()
+                .join(operator)
+        };
+        java_runs_alike(&format!(
+            "class X {{\n  static boolean all(int n) {{ return {}; }}\n  static boolean any(int n) {{ return {}; }}\n  public static void main(String[] args) {{\n    for (int n : new int[] {{0, 1, 5, 1 << 23, (1 << 24) - 1}}) System.out.println(all(n) + \" \" + any(n));\n  }}\n}}\n",
+            conditions(" && "),
+            conditions(" || "),
+        ));
     }
 
     /// A comment opening a condition is no operand: wrapped in its place,
