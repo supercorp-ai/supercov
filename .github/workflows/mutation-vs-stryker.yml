@@ -1,0 +1,75 @@
+name: Mutation testing, StrykerJS and Supercov
+
+# StrykerJS and a published Supercov release on one project of
+# benchmarks/mutation/corpus.json, each in a job of its own on the same kind
+# of runner: StrykerJS's set-up, dry run and mutants against Supercov's
+# measured run and strong pass (benchmarks/mutation/README.md). Run it from
+# the Actions tab, or from a fork, to check the numbers on supercov.com.
+
+on:
+  pull_request:
+    types: [labeled, synchronize]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The Supercov release from npm"
+        required: false
+        default: latest
+      project:
+        description: "A project of benchmarks/mutation/corpus.json"
+        required: false
+        default: hono
+
+permissions:
+  contents: read
+
+jobs:
+  tool:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'mutation-vs-stryker')
+    # Both tools in one job, one after the other, so they share a machine.
+    name: ${{ inputs.project || 'hono' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: GNU time
+        run: test -x /usr/bin/time || (sudo apt-get update -qq && sudo apt-get install -y -qq time)
+      - name: Run
+        env:
+          SUPERCOV_BENCH_VERSION: ${{ inputs.version || 'latest' }}
+          PROJECT: ${{ inputs.project || 'hono' }}
+          npm_config_minimum_release_age: "0"
+          pnpm_config_minimum_release_age: "0"
+          npm_config_strict_dep_builds: "false"
+          pnpm_config_strict_dep_builds: "false"
+          COREPACK_ENABLE_STRICT: "0"
+        run: |
+          # StrykerJS; Supercov's first `supercov mutants` (nothing measured
+          # before it); Supercov's strong pass after a measured run, as in CI
+          # that already measures coverage.
+          for job in "stryker-cold stryker-cold" "supercov-cold supercov-mutants --variant first" "supercov-cold supercov-after-run"; do
+            set -- $job
+            scenario=$1 name=$2
+            shift 2
+            node benchmarks/mutation/run-job.mjs --project "$PROJECT" --scenario "$scenario" --budget 6600 "$@" \
+              --work "$RUNNER_TEMP/$name" --out "out/$name"
+          done
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results
+          path: out
+
+  table:
+    needs: tool
+    if: ${{ !cancelled() && needs.tool.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      - run: node benchmarks/mutation/versus.mjs out | tee -a "$GITHUB_STEP_SUMMARY"

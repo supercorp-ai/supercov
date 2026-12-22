@@ -342,19 +342,23 @@ if (/^bg\d+$/.test(args.variant ?? '')) process.env.SUPERCOV_STRONG_BATCH_GROWTH
 if (args.variant === 'prof-arena') process.env.MALLOC_ARENA_MAX = '2';
 
 async function installSupercov() {
+  // SUPERCOV_BENCH_VERSION: a published release, run as npm installs it,
+  // in place of a binary built from the working tree.
+  const published = process.env.SUPERCOV_BENCH_VERSION;
   const binary = process.env.SUPERCOV_BENCH_BINARY;
-  if (!binary || !existsSync(binary)) throw new Error(`SUPERCOV_BENCH_BINARY (${binary}) is not a file`);
+  if (!published && (!binary || !existsSync(binary))) throw new Error(`SUPERCOV_BENCH_BINARY (${binary}) is not a file`);
+  const wrapper = published || corpus.tools.supercovWrapper;
   const prefix = join(workRoot, 'supercov-cli');
   mkdirSync(prefix, { recursive: true });
-  await phase('tool-install', `npm i --prefix ${prefix} --no-audit --no-fund supercov@${corpus.tools.supercovWrapper} >/dev/null && ls ${prefix}/node_modules/.bin`, { cwd: workRoot });
+  await phase('tool-install', `npm i --prefix ${prefix} --no-audit --no-fund supercov@${wrapper} >/dev/null && ls ${prefix}/node_modules/.bin`, { cwd: workRoot });
   if (project.supercovVitest && args.variant !== 'own-vitest') await upgradeVitest(project.supercovVitest, project.supercovVitestReason);
   if (args.variant === 'own-vitest') note(`variant own-vitest: Supercov on the project's own Vitest ${project.vitest}`);
   if (firstWorkers) note(`variant first-w${firstWorkers}: the first variant with Vitest's --maxWorkers=${firstWorkers}`);
   if (args.variant === 'first') note('variant first: no measured run; `supercov mutants -- <test command>` measures what it needs, then tests the mutants');
-  process.env.SUPERCOV_RUST_BINARY = binary;
+  if (!published) process.env.SUPERCOV_RUST_BINARY = binary;
   process.env.SUPERCOV_SOURCE_ROOTS = mutateFiles().join(',');
   supercov = `${prefix}/node_modules/.bin/supercov`;
-  result.versions.supercovWrapper = corpus.tools.supercovWrapper;
+  result.versions.supercovWrapper = wrapper;
   try {
     result.versions.supercov = execSync(`${supercov} --version`, { cwd: clone, encoding: 'utf8' }).trim();
   } catch (error) {
