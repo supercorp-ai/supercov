@@ -28072,18 +28072,15 @@ fn a_test_writing_one_of_the_run_s_own_files_into_its_evidence_stops_the_run() {
 
 /// The workspace a run replaces is swept from the trash while the tests run.
 /// A part of it already gone -- removed by hand meanwhile, its listing or
-/// itself -- is as swept as one removed here, and the trash is left empty; a
-/// part that cannot be removed leaves the rest of that tree in the trash, for
-/// a later sweep.
+/// itself -- is as swept as one removed here; a part that cannot be removed
+/// leaves the rest of that tree for a later sweep, the one the run ends with
+/// among them. The trash is left empty.
 #[test]
 fn a_replaced_workspace_is_swept_whatever_is_gone_meanwhile() {
-    for (fault, emptied) in [
-        (
-            "fs.remove_file:2#lifecycle.remove-tree-on.remove-file",
-            true,
-        ),
-        ("fs.read_dir:2#lifecycle.remove-tree-on.read-dir", true),
-        ("fs.remove_file#lifecycle.remove-tree-on.remove-file", false),
+    for fault in [
+        "fs.remove_file:2#lifecycle.remove-tree-on.remove-file",
+        "fs.read_dir:2#lifecycle.remove-tree-on.read-dir",
+        "fs.remove_file#lifecycle.remove-tree-on.remove-file",
     ] {
         let project = Project::cart("sweep");
         assert_eq!(project.supercov(&["--", "node", "--test"]).code(), 0);
@@ -28102,7 +28099,7 @@ fn a_replaced_workspace_is_swept_whatever_is_gone_meanwhile() {
                     .count()
             })
             .unwrap_or(0);
-        assert_eq!(left == 0, emptied, "{fault}: {left} left");
+        assert_eq!(left, 0, "{fault}");
     }
 }
 
