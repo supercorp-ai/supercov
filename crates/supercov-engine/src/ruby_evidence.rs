@@ -1291,6 +1291,7 @@ pub fn build_ruby_frontend_run(
 /// The Ruby run of a server a browser suite drove: the server's evidence,
 /// with each browser test's outcome as its runner reported it, under the
 /// names that runner gave them.
+#[allow(clippy::too_many_arguments)]
 pub fn build_ruby_server_run(
     manifest: &CoverageManifest,
     plan: &RubyProbePlan,

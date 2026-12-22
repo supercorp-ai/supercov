@@ -5,24 +5,17 @@
 //! obligation is decided here, ahead of the run, from source alone.
 //!
 //! Alongside the shared [`CoverageManifest`] this module emits a *probe plan*
-//! for the stdlib-only Ruby runtime. The runtime reads Ruby's `Coverage`
-//! module for lines, and proves everything else two ways at once, so that
-//! either interpreter generation can pick its own:
+//! for the stdlib-only Ruby runtime. Every statement takes a probe that notes
+//! it ran, one store and no call. The statement that starts a branch body or
+//! a method body proves the branch, the method and the decision outcome it
+//! witnesses (the `implied` map), and what has no such statement -- an
+//! else-less or modifier `if`, a ternary, `&.`, a `case` without `else`, an
+//! empty body -- gets a probe of its own, as do the operands of `&&`/`||`
+//! for MC/DC, `||=`, loop entry and `rescue` flow.
 //!
-//! - **Ruby 3.4+** reads line events only. Asking `Coverage` for `branches`
-//!   and `methods` too made every sample rebuild both tables for every loaded
-//!   file (7 ms per sample with 550 files, five samples per test), which was
-//!   80% of the runtime's cost. Instead, the statement that starts a branch
-//!   body or a method body proves the branch, the method and the decision
-//!   outcome it witnesses (the `implied` map), and what has no such statement
-//!   — an else-less or modifier `if`, a ternary, `&.`, a `case` without
-//!   `else`, an empty body — gets a probe. Probes also prove what `Coverage`
-//!   never sees: the operands of `&&`/`||` for MC/DC, `||=`, loop entry,
-//!   `rescue` flow and a second statement on a line.
-//! - **Ruby 3.3** cannot apply the insertions (it does not cover code compiled
-//!   by a load hook), so it keeps asking `Coverage` for branches and methods
-//!   and proves those obligations by matching its keys in the untouched
-//!   source; the probe-only remainder is declared unmeasured.
+//! Ruby's own `Coverage` is asked for lines alone, for what loads without
+//! probes: asking it for `branches` and `methods` made every sample rebuild
+//! both tables for every loaded file.
 //!
 //! No insertion contains a newline, so line numbers, backtraces and the
 //! stdlib line table stay exact.
@@ -293,7 +286,8 @@ pub struct RubyFilePlan {
     pub edits: Vec<Edit>,
     /// The first number of the file's probes, and the one after its last.
     pub probe_keys: [u64; 2],
-    /// Line -> statement id for statements that own their first line.
+    /// Line -> statement id for statements that own their first line, which
+    /// Ruby's line table reports for a file loaded without its probes.
     pub lines: BTreeMap<usize, String>,
     /// Those of `lines` in a `Ractor.new` block, which take no probe: Ruby's
     /// own line table alone reports them.

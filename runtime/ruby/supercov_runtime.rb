@@ -6,14 +6,9 @@
 # This file, loaded through RUBYOPT before any application code, does three
 # things and nothing else:
 #
-# 1. Starts Ruby's own Coverage module and turns its per-phase deltas into
-#    first-sighting hits. On Ruby 3.3+ it asks for line events alone: a
-#    statement that starts a branch body or method body proves the branch,
-#    the method and the decision outcome (the plan's `implied` map), and the
-#    rest is probed. Asking for `branches` and `methods` too made every sample
-#    rebuild both tables for every loaded file -- 80% of the runtime's cost.
-#    Ruby 3.3 takes the same path: it does not apply Coverage to a file
-#    compiled through the hook, and every statement there carries a probe.
+# 1. Starts Ruby's own Coverage module for one-shot lines, which measure what
+#    loads without probes: a file it could not instrument, and a statement
+#    inside a Ractor block.
 # 2. Installs a RubyVM::InstructionSequence.load_iseq hook that splices the
 #    plan's probe calls into application sources in memory as they load. The
 #    files on disk are never touched; no insertion contains a newline.
@@ -28,7 +23,7 @@ require "coverage"
 require "rbconfig"
 # No `require "json"`: this file loads through RUBYOPT before Bundler sets up,
 # and activating the json default gem here would clash with an application
-# whose Gemfile pins another version. The plan is a Ruby literal and the
+# whose Gemfile pins another version. The plan is Ruby's Marshal and the
 # evidence records use the small encoder below.
 
 module Supercov

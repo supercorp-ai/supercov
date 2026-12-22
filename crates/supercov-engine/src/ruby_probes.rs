@@ -372,7 +372,8 @@ mod tests {
         let plan = plan(
             "for i in xs do\n  p i\nend\nx = a || b\ny = a && b\nh[1] ||= 2\nz = q&.r\nbegin\n  m\nrescue A\n  1\nrescue B\n  2\nend\ndef e; end\n",
         );
-        let cases: [(&dyn Fn(&ProbeTarget) -> bool, &[&[&str]]); 6] = [
+        type Which<'a> = &'a dyn Fn(&ProbeTarget) -> bool;
+        let cases: [(Which, &[&[&str]]); 6] = [
             (
                 &|target| matches!(target, ProbeTarget::For { .. }),
                 &[&["entered"], &["zero"]],
