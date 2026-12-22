@@ -376,9 +376,17 @@ impl Collector<'_> {
         let mut tails: Vec<(usize, String)> = Vec::new();
         let (mut evaluated, mut values, mut position) = (0u64, 0u64, 0u32);
         // Each group is the last operand of the one around it, so when one
-        // is decided the decision is too, and the same way.
-        for group in groups {
-            for operator in &group.operators {
+        // is decided the decision is too, and the same way. A decision has
+        // an operator at least.
+        groups
+            .iter()
+            .flat_map(|group| {
+                group
+                    .operators
+                    .iter()
+                    .map(move |operator| (group, operator))
+            })
+            .for_each(|(group, operator)| {
                 let bit = 1u64 << position;
                 evaluated |= bit;
                 position += 1;
@@ -395,8 +403,7 @@ impl Collector<'_> {
                     tails.push((group.end, ")".to_owned()));
                 }
                 self.edit(operator.end_byte(), 4, "\",".to_owned());
-            }
-        }
+            });
         let bit = 1u64 << position;
         tails.push((
             last,
@@ -408,12 +415,12 @@ impl Collector<'_> {
         ));
         // Innermost first: the last condition's ends, then each operator's.
         let mut merged: Vec<(usize, String)> = Vec::new();
-        for (at, text) in tails.into_iter().rev() {
+        tails.into_iter().rev().for_each(|(at, text)| {
             match merged.iter_mut().find(|(existing, _)| *existing == at) {
                 Some((_, joined)) => joined.push_str(&text),
                 None => merged.push((at, text)),
             }
-        }
+        });
         merged
             .into_iter()
             .for_each(|(at, text)| self.edit(at, 21, text));
@@ -561,10 +568,9 @@ struct PathGroup<'t> {
 fn path_groups<'t>(node: Node<'t>, source: &str) -> Option<(Vec<PathGroup<'t>>, usize)> {
     let mut groups = Vec::new();
     let mut root = without_parentheses(node);
-    // The last condition ends after any parentheses around it: inside them,
-    // `(c ? x : y) ? K : K` would attach to `y`.
-    let mut last = root.end_byte();
-    while let Some(operator) = logical_operator(root, source) {
+    // A decision of two conditions has an operator at its root.
+    let mut operator = logical_operator(root, source).expect("a decision's operator");
+    loop {
         let mut operators = Vec::new();
         let mut current = root;
         // `a && b && c` nests to the left; parentheses there would close
@@ -601,10 +607,14 @@ fn path_groups<'t>(node: Node<'t>, source: &str) -> Option<(Vec<PathGroup<'t>>, 
             end: root.end_byte(),
         });
         let right = root.child_by_field_name("right").expect("a right operand");
-        last = right.end_byte();
         root = without_parentheses(right);
+        match logical_operator(root, source) {
+            Some(next) => operator = next,
+            // The last condition ends after any parentheses around it:
+            // inside them, `(c ? x : y) ? K : K` would attach to `y`.
+            None => return Some((groups, right.end_byte())),
+        }
     }
-    Some((groups, last))
 }
 
 /// `&&` or `||` when `node` is one.
@@ -1764,6 +1774,15 @@ class Outer {
             .map(|(_, path)| if *path { "bk" } else { "bd" })
             .collect::<Vec<_>>();
         assert_eq!(calls, expected, "{out}");
+        // Past 24 conditions `bd` records no vector, so neither does a path.
+        let wide = (0..25)
+            .map(|i| format!("x > {i}"))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let (_, wide) = java(&format!(
+            "class X {{ void f(int x) {{ if ({wide}) {{ x++; }} }} }}"
+        ));
+        assert!(!wide.contains(".bk("), "{wide}");
         // Java reads `&&` to learn what is assigned when it holds.
         let (_, assigning) =
             java("class X { void f(int x, int y, int n) { if ((n = x) > 5 && y > n) { x++; } } }");
