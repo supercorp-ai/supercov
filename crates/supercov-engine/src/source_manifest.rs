@@ -113,11 +113,13 @@ impl Inputs {
     pub fn manifest(&self) -> InputManifest {
         // Each file is parsed for its units, one file per core: one after
         // another they were a twentieth of a second of every JavaScript run.
+        // A parse apiece is worth a worker; 64 files to one left a project of
+        // fewer, cobra's 40, parsing on one thread.
         let files = self.files.iter().collect::<Vec<_>>();
         InputManifest {
             schema_version: MANIFEST_SCHEMA,
             language: self.language.clone(),
-            files: crate::threads::parallel_map(&files, |(p, s)| {
+            files: crate::threads::parallel_map_up_to(&files, files.len(), |(p, s)| {
                 ((*p).clone(), FileFingerprint::read(p, s))
             })
             .into_iter()
