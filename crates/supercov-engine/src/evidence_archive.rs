@@ -5,7 +5,10 @@
 //! paths must be canonical and sorted, headers must use the exact canonical
 //! JSON encoding, and a gzip member may not hide trailing data.
 
-use crate::fault_fs::{self as fs, OpenOptions};
+use crate::{
+    fault_fs::{self as fs, OpenOptions},
+    result_ids,
+};
 use std::{
     collections::BTreeSet,
     io::{self, BufReader, BufWriter, Read, Write},
@@ -61,6 +64,7 @@ pub enum EvidenceArchiveError {
     InvalidMagic,
     InvalidHeader(&'static str),
     InvalidPath(String),
+    InvalidResultIds(String),
     DuplicatePath(String),
     UnsortedPath { previous: String, current: String },
     MissingManifest,
@@ -87,6 +91,12 @@ impl std::fmt::Display for EvidenceArchiveError {
                 write!(
                     formatter,
                     "invalid Supercov evidence archive path: {path:?}"
+                )
+            }
+            Self::InvalidResultIds(path) => {
+                write!(
+                    formatter,
+                    "Supercov evidence archive entry {path} refers to an id the archive does not hold"
                 )
             }
             Self::DuplicatePath(path) => {
@@ -151,19 +161,32 @@ pub struct EvidenceArchiveEntry {
 
 /// Each test's record as `results/<index>/mcdc.json`, serialized side by
 /// side: on a suite of many tests the serializing is most of an archive's
-/// time. In order, so the archive is the one a loop would write.
+/// time. In order, so the archive is the one a loop would write. Where the
+/// records name the manifest's ids over and over, the ids are an entry of
+/// their own that the records refer to; see `result_ids`.
 pub(crate) fn test_result_entries(
+    manifest: &crate::coverage_report::CoverageManifest,
     results: &[crate::coverage_report::RawTestResult],
 ) -> impl Iterator<Item = EvidenceArchiveEntry> {
-    crate::threads::parallel_map(results, |result| {
-        serde_json::to_vec(result).expect("plain data serializes")
+    let ids = result_ids::repeated(manifest, results);
+    let packer = ids.as_deref().map(result_ids::Packer::new);
+    ids.map(|ids| EvidenceArchiveEntry {
+        path: result_ids::RESULT_IDS_ENTRY.into(),
+        contents: serde_json::to_vec(&ids).expect("plain data serializes"),
     })
     .into_iter()
-    .enumerate()
-    .map(|(index, contents)| EvidenceArchiveEntry {
-        path: format!("results/{index:08}/mcdc.json"),
-        contents,
-    })
+    .chain(
+        crate::threads::parallel_map(results, |result| match &packer {
+            Some(packer) => packer.pack(result),
+            None => serde_json::to_vec(result).expect("plain data serializes"),
+        })
+        .into_iter()
+        .enumerate()
+        .map(|(index, contents)| EvidenceArchiveEntry {
+            path: format!("results/{index:08}/mcdc.json"),
+            contents,
+        }),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -632,6 +655,7 @@ fn read_framed_entries<R: Read>(
     let mut seen = BTreeSet::new();
     let mut previous: Option<String> = None;
     let mut discarded = Vec::new();
+    let mut result_ids = None;
     loop {
         let mut encoded_size = [0; 4];
         let first = reader.read(&mut encoded_size[..1])?;
@@ -678,7 +702,10 @@ fn read_framed_entries<R: Read>(
         seen.insert(header.path.clone());
         let payload_size = header.bytes as usize;
         previous = Some(header.path.clone());
-        if retain(&header.path) {
+        // The ids are the archive's own, read whatever is asked for and shown
+        // to no caller: each record is handed on with its ids back in it.
+        let ids = header.path == result_ids::RESULT_IDS_ENTRY;
+        if ids || retain(&header.path) {
             // Read as the bytes arrive: a damaged header's size is never
             // allocated up front.
             let mut contents = Vec::with_capacity(payload_size.min(64 << 20));
@@ -689,6 +716,17 @@ fn read_framed_entries<R: Read>(
                 .map_err(EvidenceArchiveError::Io)?;
             if contents.len() != payload_size {
                 return Err(EvidenceArchiveError::Truncated("payload"));
+            }
+            if ids {
+                result_ids = Some(result_ids::Ids::read(&contents)?);
+                continue;
+            }
+            if let Some(ids) = &result_ids
+                && header.path.starts_with("results/")
+            {
+                contents = ids
+                    .unpack(&contents)
+                    .ok_or_else(|| EvidenceArchiveError::InvalidResultIds(header.path.clone()))?;
             }
             visit(EvidenceArchiveEntry {
                 path: header.path,
@@ -1308,6 +1346,51 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A record names an id by its place in the archive's own list: a list
+    /// that is none, or a place that is not in it, fails the read.
+    #[test]
+    fn a_record_that_refers_to_no_id_fails_the_archive() {
+        let root = temporary_directory("archive-ids");
+        let destination = root.join("evidence.raw.gz");
+        let read = |ids: &[u8], record: &[u8]| {
+            let mut entries = identity_entries();
+            entries.extend([
+                EvidenceArchiveEntry {
+                    path: result_ids::RESULT_IDS_ENTRY.into(),
+                    contents: ids.to_vec(),
+                },
+                EvidenceArchiveEntry {
+                    path: "results/00000000/mcdc.json".into(),
+                    contents: record.to_vec(),
+                },
+            ]);
+            write_archive(entries, &destination).unwrap();
+            let mut read = Vec::new();
+            read_archive_each(
+                &destination,
+                |path| path.starts_with("result"),
+                |entry| {
+                    read.push((entry.path, entry.contents));
+                    Ok(())
+                },
+            )
+            .map(|_| read)
+        };
+        assert_eq!(
+            read(br#"["a","b"]"#, b"\"\x01\x02\"").unwrap(),
+            [("results/00000000/mcdc.json".to_owned(), br#""b""#.to_vec())]
+        );
+        assert!(matches!(
+            read(br#"["a","b"]"#, b"\"\x01\x04\""),
+            Err(EvidenceArchiveError::InvalidResultIds(path)) if path == "results/00000000/mcdc.json"
+        ));
+        assert!(matches!(
+            read(b"{}", b"\"\""),
+            Err(EvidenceArchiveError::Json(_))
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn rejects_every_noncanonical_framing_boundary() {
         let root = temporary_directory("archive-invalid");
@@ -1804,6 +1887,7 @@ mod tests {
             EvidenceArchiveError::InvalidMagic,
             EvidenceArchiveError::InvalidHeader("version"),
             EvidenceArchiveError::InvalidPath("../x".into()),
+            EvidenceArchiveError::InvalidResultIds("results/00000000/mcdc.json".into()),
             EvidenceArchiveError::DuplicatePath("a".into()),
             EvidenceArchiveError::UnsortedPath {
                 previous: "b".into(),
@@ -1825,6 +1909,7 @@ mod tests {
                 "unsupported Supercov evidence archive",
                 "invalid Supercov evidence archive header: version",
                 "invalid Supercov evidence archive path: \"../x\"",
+                "Supercov evidence archive entry results/00000000/mcdc.json refers to an id the archive does not hold",
                 "duplicate Supercov evidence archive path: a",
                 "unsorted Supercov evidence archive paths: b before a",
                 "Supercov evidence archive is missing manifest.json",
