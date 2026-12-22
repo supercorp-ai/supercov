@@ -26,13 +26,10 @@ permissions:
 jobs:
   tool:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'mutation-vs-stryker')
-    name: ${{ inputs.project || 'hono' }} ${{ matrix.scenario }}
+    # Both tools in one job, one after the other, so they share a machine.
+    name: ${{ inputs.project || 'hono' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario: [stryker-cold, supercov-cold]
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -43,16 +40,21 @@ jobs:
       - name: Run
         env:
           SUPERCOV_BENCH_VERSION: ${{ inputs.version || 'latest' }}
+          PROJECT: ${{ inputs.project || 'hono' }}
           npm_config_minimum_release_age: "0"
           pnpm_config_minimum_release_age: "0"
           npm_config_strict_dep_builds: "false"
           pnpm_config_strict_dep_builds: "false"
           COREPACK_ENABLE_STRICT: "0"
-        run: node benchmarks/mutation/run-job.mjs --project ${{ inputs.project || 'hono' }} --scenario ${{ matrix.scenario }} --budget 6600 --out out
+        run: |
+          for scenario in stryker-cold supercov-cold; do
+            node benchmarks/mutation/run-job.mjs --project "$PROJECT" --scenario "$scenario" --budget 6600 \
+              --work "$RUNNER_TEMP/$scenario" --out "out/$scenario"
+          done
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: ${{ matrix.scenario }}
+          name: results
           path: out
 
   table:

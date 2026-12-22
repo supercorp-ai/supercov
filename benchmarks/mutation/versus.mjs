@@ -35,7 +35,7 @@ function supercovScore(result) {
   const counts = {};
   for (const line of readFileSync(list, 'utf8').split('\n').filter(Boolean)) {
     const mutant = JSON.parse(line);
-    const verdict = mutant.strong?.verdict ?? mutant.strongVerdict ?? mutant.verdict ?? mutant.status;
+    const verdict = mutant.strong?.status ?? (mutant.status === 'not-reached' ? 'no-coverage' : `weak ${mutant.status}`);
     counts[verdict] = (counts[verdict] ?? 0) + 1;
   }
   return counts;
