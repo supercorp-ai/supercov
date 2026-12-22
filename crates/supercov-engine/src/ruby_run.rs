@@ -18,11 +18,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::workspace::canonicalize_simplified;
 use crate::{
-    evidence_archive::write_archive,
     frontend_protocol::validate_frontend_report_request,
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
-        ProjectLock, finalize_published_run, note_kept_evidence, publish_run,
+        ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
         recover_abandoned_runs, remove_stored_tree_deferred,
     },
     orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan},
@@ -390,8 +389,8 @@ fn run_direct_ruby_in(
                 contents: serde_json::to_vec(mutants.get()).expect("plain data serializes"),
             });
         }
-        let entries = crate::source_capture::append(entries, &source_inputs);
-        let raw = write_archive(entries, &archive_path).map_err(|error| error.to_string())?;
+        let (raw, archived) =
+            crate::lifecycle::archive_entries(entries, source_inputs.manifest(), &archive_path)?;
         remove_stored_tree_deferred(&root, &ruby_directory).map_err(|error| error.to_string())?;
         let evidence_publication_ms = elapsed_ms(publication_started);
         let timings = RunTimings {
@@ -431,8 +430,8 @@ fn run_direct_ruby_in(
             measured_as: None,
             metrics: None,
         };
-        let run_directory =
-            publish_run(&root, &metadata, &archive_path).map_err(|error| error.to_string())?;
+        let run_directory = publish_archived_run(&root, &metadata, &archive_path, archived)
+            .map_err(|error| error.to_string())?;
         // fault-site: ruby-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(DirectRubyRunResult {
@@ -664,9 +663,11 @@ impl RubyServer {
                     fs::create_dir_all(&work).map_err(|error| error.to_string())?;
                     let archive_path = work.join("ruby-evidence.raw.gz");
                     let entries = run.archive_entries();
-                    let entries = crate::source_capture::append(entries, &self.source_inputs);
-                    let raw =
-                        write_archive(entries, &archive_path).map_err(|error| error.to_string())?;
+                    let (raw, archived) = crate::lifecycle::archive_entries(
+                        entries,
+                        self.source_inputs.manifest(),
+                        &archive_path,
+                    )?;
                     let tests = run.tests;
                     drop(run);
                     let metadata = RunMetadata {
@@ -682,8 +683,9 @@ impl RubyServer {
                         source_roots: self.source_roots.clone(),
                         ..metadata
                     };
-                    let run_directory = publish_run(root, &metadata, &archive_path)
-                        .map_err(|error| error.to_string())?;
+                    let run_directory =
+                        publish_archived_run(root, &metadata, &archive_path, archived)
+                            .map_err(|error| error.to_string())?;
                     let _ = writeln!(
                         diagnostics,
                         "[supercov] Ruby server coverage: {tests} test(s) across {} source file(s)",

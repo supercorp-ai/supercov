@@ -28,7 +28,7 @@ use crate::{
     coverage_report::{
         CoverageManifest, CoverageModelDeclaration, CoveragePhase, CoverageReportRequest,
         DecisionMeta, DecisionSnapshot, ExecutionScope, ExitCodeInput, PersistedCoverageModel,
-        RawTestResult, RuntimeEvent, RuntimeSnapshot, TestProvenance,
+        RawTestResult, RuntimeSnapshot, TestProvenance,
     },
     evidence_archive::EvidenceArchiveEntry,
 };
@@ -967,19 +967,6 @@ fn snapshot(
         hits.insert(id.clone());
     }
     let mut decisions = Vec::new();
-    let mut events = Vec::new();
-    let mut clock = 1;
-    for id in &hits {
-        events.push(RuntimeEvent {
-            event_type: "hit".into(),
-            id: id.clone(),
-            vector: None,
-            timestamp_ms: clock,
-            phase_id: Some(phase.into()),
-            environment: "ruby".into(),
-        });
-        clock += 1;
-    }
     for (id, vectors) in &observations.vectors {
         let Some(meta) = index.decisions.get(id.as_str()) else {
             return Err(RubyEvidenceError::UnknownObligation(id.clone()));
@@ -994,20 +981,10 @@ fn snapshot(
                     actual: values.len(),
                 });
             }
-            let vector = McdcVector {
+            observed.push(McdcVector {
                 values: values.clone(),
                 outcome: *outcome,
-            };
-            events.push(RuntimeEvent {
-                event_type: "decision".into(),
-                id: id.clone(),
-                vector: Some(vector.clone()),
-                timestamp_ms: clock,
-                phase_id: Some(phase.into()),
-                environment: "ruby".into(),
             });
-            clock += 1;
-            observed.push(vector);
             Ok(())
         })?;
         decisions.push(DecisionSnapshot {
@@ -1025,13 +1002,17 @@ fn snapshot(
             },
         )
         .collect();
+    // One snapshot per phase: everything in it is that phase's, which the
+    // snapshot says once rather than with an event per hit and vector, as on
+    // the Python path. On liquid those events were most of each test's
+    // record.
     Ok(RuntimeSnapshot {
         decisions,
         hits: hits.into_iter().collect(),
-        events,
+        events: Vec::new(),
         logicals: Vec::new(),
         comparisons,
-        ..Default::default()
+        phase_id: Some(phase.into()),
     })
 }
 
@@ -1113,16 +1094,9 @@ impl RubyFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        entries.extend(
-            self.request
-                .raw_results
-                .iter()
-                .enumerate()
-                .map(|(index, result)| EvidenceArchiveEntry {
-                    path: format!("results/{index:08}/mcdc.json"),
-                    contents: serde_json::to_vec(result).expect("plain data serializes"),
-                }),
-        );
+        entries.extend(crate::evidence_archive::test_result_entries(
+            &self.request.raw_results,
+        ));
         entries
     }
 }
@@ -2493,13 +2467,13 @@ pub(crate) mod tests {
             fs::remove_dir_all(directory).unwrap();
             run
         };
+        // A snapshot names its phase once: its hits are that phase's.
         let events_of = |result: &RawTestResult, phase: &str| -> BTreeSet<String> {
             result
                 .runtime
                 .iter()
-                .flat_map(|snapshot| snapshot.events.iter())
-                .filter(|event| event.phase_id.as_deref() == Some(phase))
-                .map(|event| event.id.clone())
+                .filter(|snapshot| snapshot.phase_id.as_deref() == Some(phase))
+                .flat_map(|snapshot| snapshot.hits.iter().cloned())
                 .collect()
         };
 

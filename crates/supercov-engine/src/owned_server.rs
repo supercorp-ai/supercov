@@ -16,10 +16,9 @@ use supercov_contracts::FrontendRunDeclaration;
 
 use crate::{
     coverage_report::{CoverageManifest, CoverageModelDeclaration},
-    evidence_archive::write_archive,
     frontend_protocol::validate_frontend_report_request,
     go_instrumenter::GoProbe,
-    lifecycle::{note_kept_evidence, publish_run, remove_stored_tree_deferred},
+    lifecycle::{note_kept_evidence, publish_archived_run, remove_stored_tree_deferred},
     owned_evidence::{
         OwnedEvidence, OwnedRunInputs, OwnedTestEvidence, OwnedTestOutcome, PackedVector,
         build_frontend_run,
@@ -296,11 +295,11 @@ pub fn publish(
         // fault-site: owned-server.publish
         fs::create_dir_all(&work).map_err(|error| error.to_string())?;
         let archive_path = work.join(format!("{}-evidence.raw.gz", server.environment));
-        let raw = write_archive(
-            crate::source_capture::append(run.archive_entries(), server.source_inputs),
+        let (raw, archived) = crate::lifecycle::archive_entries(
+            run.archive_entries(),
+            server.source_inputs.manifest(),
             &archive_path,
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
         let metadata = RunMetadata {
             integrity: server.integrity.clone(),
             raw_evidence: RawEvidenceMetadata {
@@ -314,8 +313,8 @@ pub fn publish(
             source_roots: server.source_roots.clone(),
             ..metadata
         };
-        let run_directory =
-            publish_run(root, &metadata, &archive_path).map_err(|error| error.to_string())?;
+        let run_directory = publish_archived_run(root, &metadata, &archive_path, archived)
+            .map_err(|error| error.to_string())?;
         // The run is published: a line about it that cannot be written takes
         // nothing from it, as for a Python or Ruby server.
         let _ = writeln!(
