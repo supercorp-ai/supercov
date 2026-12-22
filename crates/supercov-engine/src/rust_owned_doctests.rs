@@ -702,8 +702,8 @@ fn package_batches(
     passthrough: &[String],
     workers: usize,
 ) -> Option<Vec<DoctestPlan>> {
-    let parts = workers.min(names.len() / 8).min(10);
-    if parts < 2 {
+    let wanted = workers.min(names.len() / 8);
+    if wanted < 2 {
         return None;
     }
     let mut digits = Vec::new();
@@ -724,6 +724,9 @@ fn package_batches(
         })
         .collect::<Vec<_>>();
     digits.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    // More than ten batches only with groups enough to share among them:
+    // a batch short of examples gives up the split.
+    let parts = wanted.min((digits.len() / 2).max(10));
     let mut sizes = vec![0; parts];
     let assignments = digits
         .into_iter()
@@ -1841,6 +1844,16 @@ mod tests {
             .map(|line| format!("lib.rs - f (line {line}11)"))
             .collect::<Vec<_>>();
         assert!(package_batches(&same_suffix, &[], 2).is_none());
+        // A batch per worker where the line endings divide that far, and ten
+        // where lines of one digit leave few endings to share out.
+        for (first, batches) in [(100, 15), (1, 10)] {
+            let many = (first..first + 160)
+                .map(|line| format!("lib.rs - f (line {line})"))
+                .collect::<Vec<_>>();
+            let plans = package_batches(&many, &[], 15).unwrap();
+            assert_eq!(plans.len(), batches);
+            assert!(plans.iter().all(|(group, _)| group.len() > 1));
+        }
     }
 
     /// A file's doctests run in one rustdoc when its name selects exactly

@@ -1,0 +1,1 @@
+- Rust: doctests run in as many batches as the machine has cores, where ten was the most.
