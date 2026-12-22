@@ -13,62 +13,80 @@ import { join, resolve } from 'node:path';
 
 const projects = {
   'rust-semver': {
+    native: 'cargo llvm-cov',
     repo: 'https://github.com/dtolnay/semver', ref: '1.0.23',
     test: 'cargo test',
   },
   'rust-ripgrep': {
+    native: 'cargo llvm-cov --workspace',
     repo: 'https://github.com/BurntSushi/ripgrep', ref: '14.1.1',
     test: 'cargo test --workspace',
   },
   'rust-bytes': {
+    native: 'cargo llvm-cov',
     repo: 'https://github.com/tokio-rs/bytes', ref: 'v1.7.2',
     test: 'cargo test',
   },
   'rust-serde-json': {
+    native: 'cargo llvm-cov',
     repo: 'https://github.com/serde-rs/json', ref: 'v1.0.128',
     test: 'cargo test',
   },
   'python-click': {
+    native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=click --cov-branch',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
     repo: 'https://github.com/pallets/click', ref: '8.1.7',
     setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3',
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
   },
   'python-h11': {
+    native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=h11 --cov-branch',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
     repo: 'https://github.com/python-hyper/h11', ref: 'v0.14.0',
     setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest',
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
   },
   'go-cobra': {
+    native: 'go test -count=1 -coverprofile=cover.out ./...',
     repo: 'https://github.com/spf13/cobra', ref: 'v1.8.1',
     setup: 'go mod download',
     test: 'go test -count=1 ./...',
   },
   'go-gin': {
+    native: 'go test -count=1 -coverprofile=cover.out ./...',
     repo: 'https://github.com/gin-gonic/gin', ref: 'v1.10.0',
     setup: 'go mod download',
     test: 'go test -count=1 ./...',
   },
   'ruby-rack': {
+    native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
+    nativeSetup: '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb',
     repo: 'https://github.com/rack/rack', ref: 'v3.1.8',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rake test TESTOPTS=--seed=1',
   },
   'python-jinja': {
+    native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=jinja2 --cov-branch',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
     repo: 'https://github.com/pallets/jinja', ref: '3.1.4',
     setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3 trio',
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
   },
   'ruby-liquid': {
+    native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake base_test TESTOPTS=--seed=1',
+    nativeSetup: '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb',
     repo: 'https://github.com/Shopify/liquid', ref: 'v5.5.0',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rake base_test TESTOPTS=--seed=1',
   },
   'jvm-gson': {
+    native: 'mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.13:report -pl gson',
     repo: 'https://github.com/google/gson', ref: 'gson-parent-2.11.0',
     setup: 'mvn -q -B -DskipTests install -pl gson -am && mvn -q -B test -pl gson',
     test: 'mvn -q -B test -pl gson',
   },
   'jvm-commons-cli': {
+    native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.13:report',
     repo: 'https://github.com/apache/commons-cli', ref: 'rel/commons-cli-1.9.0',
     setup: 'mvn -q -B -Drat.skip -Djapicmp.skip install',
     test: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip test',
@@ -109,6 +127,7 @@ function clone(label) {
   if (!existsSync(dir)) {
     shell(resolve(output, '..'), `git clone -q --depth 1 --branch ${project.ref} ${project.repo} ${dir}`, `clone-${label}`);
     if (project.setup) shell(dir, project.setup, `setup-${label}`);
+    if (label === 'native' && project.nativeSetup) shell(dir, project.nativeSetup, `setup-native-${label}`);
   }
   return dir;
 }
@@ -148,12 +167,20 @@ function record(sample) {
   console.log(JSON.stringify(sample));
 }
 
+// SPEED_NATIVE=1 adds the language's own coverage tool (`native`), run as its
+// users run it, with branch coverage where it has it, in a clone of its own.
+const native = process.env.SPEED_NATIVE === '1' && project.native ? clone('native') : undefined;
 const plainDir = clone('plain');
 const dirs = Object.fromEntries(binaries.map(({ label }) => [label, clone(label)]));
 
 function measure(variant, round, kind) {
   if (variant === 'plain') {
     const { seconds, status } = shell(plainDir, project.test, `${kind}-${round}-plain`);
+    record({ project: name, variant, round, kind, seconds, status });
+    return;
+  }
+  if (variant === 'native') {
+    const { seconds, status } = shell(native, project.native, `${kind}-${round}-native`, true);
     record({ project: name, variant, round, kind, seconds, status });
     return;
   }
@@ -182,7 +209,7 @@ function measure(variant, round, kind) {
   }
 }
 
-const variants = ['plain', ...binaries.map(({ label }) => label)];
+const variants = ['plain', ...(native ? ['native'] : []), ...binaries.map(({ label }) => label)];
 // The cold runs fill each clone's caches (Cargo's target, Go's build cache,
 // Supercov's instrumented build) and are reported apart.
 for (const variant of variants) measure(variant, 0, 'cold');
@@ -250,6 +277,7 @@ const cold = (variant) => all.find((sample) => sample.kind === 'cold' && sample.
 const plain = median(warm('plain').map((sample) => sample.seconds));
 const lines = [
   `### ${name} (${project.repo} ${project.ref}: \`${project.test}\`)`,
+  ...(native ? ['', `native: \`${project.native}\``] : []),
   '',
   '| Variant | Cold s | Warm s (median) | Ratio | Init | Workspace | Adapter | Build | Test command | Publication | First query |',
   '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
