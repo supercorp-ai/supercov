@@ -226,8 +226,7 @@ try {
   if (probes) {
     // A file Supercov cannot instrument, or is asked to leave alone, still
     // loads and is still measured through Ruby's line events; what only a
-    // probe, or a branch or method key Ruby 3.4+ no longer asks for, would
-    // have proven is declared. Multi-line bodies keep their branches and
+    // probe would have proven is declared. Multi-line bodies keep their branches and
     // methods through the statement that starts them. This is the same path
     // a compile failure takes.
     const skipped = supercov(['--', 'rspec'], { ...environment, SUPERCOV_RUBY_SKIP_PROBES: 'lib/shapes.rb' });
@@ -238,7 +237,7 @@ try {
     // of these lines (declared unmeasured, so it leaves the total).
     assert.deepEqual(
       [stdlibOnly.coverage.lines.covered, stdlibOnly.coverage.lines.total],
-      version.major > 3 || version.minor >= 4 ? [66, 67] : [65, 66],
+      version.major > 3 || version.minor >= 4 ? [72, 73] : [71, 72],
       JSON.stringify(stdlibOnly.coverage),
     );
     assert.deepEqual(
@@ -409,13 +408,16 @@ try {
     assertStrongPass('test-unit', 'lib/shapes.rb:38:5-38:11:String:removed', 'UnitStyleTest#test_negation', environment);
   }
 
-  // Thread-parallel Minitest: probes stay per test, stdlib deltas that
-  // overlapped go to the run and the limitation says so.
+  // Thread-parallel Minitest: every statement has a probe, so each test
+  // keeps its own.
   const parallel = supercov(['--', 'ruby', '-Itest', 'test/parallel_test.rb'], environment);
   assert.equal(parallel.status, 0, `${parallel.stdout}\n${parallel.stderr}`);
   assert.match(parallel.stderr, /4 test\(s\) across 1 source file\(s\)/);
   const parallelFile = query(['runs', 'latest', 'file', 'lib/shapes.rb'], environment);
-  assert.match(JSON.stringify(parallelFile), /ruby-concurrent-test-phases/, 'thread-parallel run declares its limitation');
+  assert.doesNotMatch(JSON.stringify(parallelFile), /ruby-concurrent-test-phases/);
+  const thirteen = JSON.stringify(query(['runs', 'latest', 'line', 'lib/shapes.rb:13'], environment));
+  assert.match(thirteen, /test_classify_no/);
+  assert.doesNotMatch(thirteen, /test_classify_yes|test_logical|test_countdown/);
 
   const cucumber = supercov(['--', 'cucumber', '--publish-quiet'], environment);
   assert.equal(cucumber.status, 0, `${cucumber.stdout}\n${cucumber.stderr}`);

@@ -323,3 +323,227 @@ fn paths(tree: &ConditionTree, not: &[bool], reached: Vec<u64>) -> Option<[Vec<u
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ruby_instrumenter::{RUBY_PROBE_PLAN_VERSION, build_ruby_obligations};
+
+    /// The plan of one file, its probes numbered from 0.
+    fn plan(source: &str) -> RubyProbePlan {
+        let mut next = 0;
+        let file = build_ruby_obligations("lib/a.rb", source.as_bytes(), &mut next).unwrap();
+        RubyProbePlan {
+            version: RUBY_PROBE_PLAN_VERSION,
+            root: "/project".into(),
+            receiver: "$__supercov".into(),
+            files: [("lib/a.rb".to_owned(), file.plan)].into(),
+            probes: file.probes,
+            ractors: false,
+        }
+    }
+
+    /// The first probe `which` picks, and its number.
+    fn probe(plan: &RubyProbePlan, which: impl Fn(&ProbeTarget) -> bool) -> u64 {
+        *plan
+            .probes
+            .iter()
+            .find(|(_, target)| which(target))
+            .unwrap()
+            .0
+    }
+
+    /// The last part of each id a number proves.
+    fn suffixes(plan: &RubyProbePlan, number: u64) -> Option<Vec<String>> {
+        let proven = Probes::new(plan).proven(&Stored::Number(number))?;
+        assert_eq!(proven.inconsistent, None);
+        Some(
+            proven
+                .hits
+                .iter()
+                .map(|id| id.rsplit(':').next().unwrap().to_owned())
+                .filter(|suffix| suffix.len() < 24)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn each_number_of_a_probe_proves_one_thing_it_can_say() {
+        let plan = plan(
+            "for i in xs do\n  p i\nend\nx = a || b\ny = a && b\nh[1] ||= 2\nz = q&.r\nbegin\n  m\nrescue A\n  1\nrescue B\n  2\nend\ndef e; end\n",
+        );
+        let cases: [(&dyn Fn(&ProbeTarget) -> bool, &[&[&str]]); 6] = [
+            (
+                &|target| matches!(target, ProbeTarget::For { .. }),
+                &[&["entered"], &["zero"]],
+            ),
+            (
+                &|target| matches!(target, ProbeTarget::Logical { op, .. } if op == "or"),
+                &[&["short-circuit"], &["evaluated"]],
+            ),
+            (
+                &|target| matches!(target, ProbeTarget::Logical { op, .. } if op == "and"),
+                &[&["evaluated"], &["short-circuit"]],
+            ),
+            (
+                &|target| matches!(target, ProbeTarget::Arrival { .. }),
+                &[&["evaluated"], &["short-circuit"]],
+            ),
+            (
+                &|target| matches!(target, ProbeTarget::SafeNavigation { .. }),
+                &[&["called"], &["nil"]],
+            ),
+            (
+                &|target| matches!(target, ProbeTarget::Try { .. }),
+                &[
+                    &["success"],
+                    &["raised", "missed", "missed"],
+                    &["raised", "selected"],
+                    &["raised", "selected", "missed"],
+                ],
+            ),
+        ];
+        for (which, proves) in cases {
+            let key = probe(&plan, which);
+            assert_eq!(numbers(&plan.probes[&key]), proves.len() as u64);
+            for (offset, proves) in proves.iter().enumerate() {
+                assert_eq!(suffixes(&plan, key + offset as u64).unwrap(), *proves);
+            }
+        }
+        // An empty method's entry, whose id is a function's.
+        let hits = probe(&plan, |target| matches!(target, ProbeTarget::Hits { .. }));
+        let proven = Probes::new(&plan).proven(&Stored::Number(hits)).unwrap();
+        assert!(proven.hits[0].starts_with("rb:function:"));
+        // Past the last probe's numbers there is nothing.
+        let (last, target) = plan.probes.iter().next_back().unwrap();
+        assert_eq!(suffixes(&plan, last + numbers(target)), None);
+        let try_ = probe(&plan, |target| matches!(target, ProbeTarget::Try { .. }));
+        let mut alone = plan.clone();
+        alone.probes.retain(|key, _| *key == try_);
+        assert_eq!(suffixes(&alone, try_ + 4), None);
+        assert_eq!(suffixes(&alone, try_ - 1), None);
+    }
+
+    #[test]
+    fn a_decisions_numbers_are_its_evaluations_in_order() {
+        let source = plan("x = 1 if a && (b || !c)\n");
+        let key = probe(&source, |target| {
+            matches!(target, ProbeTarget::Decision { .. })
+        });
+        // One for the probe, and an end for each value of each condition but
+        // `a` true and `b` false, which go on.
+        assert_eq!(numbers(&source.probes[&key]), 5);
+        let probes = Probes::new(&source);
+        let seen = (1..5)
+            .map(|offset| {
+                let proven = probes.proven(&Stored::Number(key + offset)).unwrap();
+                let (_, vector) = proven.vectors.into_iter().next().unwrap();
+                (vector, suffixes(&source, key + offset).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let (yes, no) = (Some(true), Some(false));
+        let short = "short-circuit";
+        assert_eq!(
+            seen,
+            [
+                (
+                    (vec![no, None, None], false),
+                    vec!["false".to_owned(), short.into()]
+                ),
+                (
+                    (vec![yes, yes, None], true),
+                    vec!["true".to_owned(), short.into(), "evaluated".into()]
+                ),
+                (
+                    (vec![yes, no, yes], true),
+                    vec!["true".to_owned(), "evaluated".into(), "evaluated".into()]
+                ),
+                (
+                    (vec![yes, no, no], false),
+                    vec!["false".to_owned(), "evaluated".into(), "evaluated".into()]
+                ),
+            ]
+        );
+        // No loop ends before it is entered here, and a number past the last
+        // evaluation is none.
+        assert_eq!(probes.proven(&Stored::Number(key)), None);
+        assert_eq!(probes.proven(&Stored::Number(key + 5)), None);
+    }
+
+    #[test]
+    fn a_loops_predicate_says_when_the_loop_is_entered_or_was_not() {
+        for (source, enters) in [("p 1 while a\n", "true"), ("p 1 until a\n", "false")] {
+            let plan = plan(source);
+            let key = probe(&plan, |target| {
+                matches!(target, ProbeTarget::Decision { .. })
+            });
+            assert_eq!(suffixes(&plan, key).unwrap(), ["zero"]);
+            let entered = (1..3)
+                .filter(|offset| {
+                    suffixes(&plan, key + offset)
+                        .unwrap()
+                        .contains(&"entered".to_owned())
+                })
+                .map(|offset| suffixes(&plan, key + offset).unwrap()[0].clone())
+                .collect::<Vec<_>>();
+            assert_eq!(entered, [enters], "{source}");
+        }
+    }
+
+    #[test]
+    fn a_decision_reached_in_more_ways_than_it_has_numbers_is_written_out() {
+        let wide = format!("x = 1 if {}\n", vec!["a"; 17].join(" && "));
+        for source in ["x = 1 if (a || b) && c\n", &wide] {
+            let plan = plan(source);
+            let key = probe(&plan, |target| {
+                matches!(target, ProbeTarget::Decision { .. })
+            });
+            assert_eq!(numbers(&plan.probes[&key]), 1);
+            assert_eq!(suffixes(&plan, key + 1), None);
+        }
+        let plan = plan("x = 1 if (a || b) && c\n");
+        let key = probe(&plan, |target| {
+            matches!(target, ProbeTarget::Decision { .. })
+        });
+        let probes = Probes::new(&plan);
+        let written = |digits: &str, outcome: u8| {
+            let text = format!("{key}:{digits}:{outcome}");
+            probes
+                .proven(&Stored::read_evaluation(&text).unwrap())
+                .unwrap()
+        };
+        let proven = written("122", 1);
+        assert_eq!(
+            proven.vectors[0].1,
+            (vec![Some(false), Some(true), Some(true)], true)
+        );
+        // Values that do not give the outcome, or do not decide it.
+        for (digits, outcome) in [("122", 0), ("100", 0), ("22", 1)] {
+            let proven = written(digits, outcome);
+            assert!(proven.inconsistent.is_some() && proven.hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_evaluation_is_read_only_as_it_is_written() {
+        assert_eq!(
+            Stored::read_evaluation("7:120:1"),
+            Some(Stored::Evaluation(7, vec![1, 2, 0], true))
+        );
+        for text in ["", "x:1:1", "7", "7:3:1", "7:1"] {
+            assert_eq!(Stored::read_evaluation(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn values_a_mutant_would_give_take_one_number_and_prove_nothing() {
+        let truth = ProbeTarget::Truth {
+            site: "s".into(),
+            kinds: Vec::new(),
+        };
+        assert_eq!(numbers(&truth), 1);
+        let mut plan = plan("x\n");
+        plan.probes.insert(9, truth);
+        assert_eq!(suffixes(&plan, 9), None);
+    }
+}

@@ -757,8 +757,7 @@ fn runtime_plan(plan: &RubyProbePlan, root: &str) -> Vec<u8> {
             }
             let reporting = json!({
                 "lines": lines(&file.lines),
-                "probeObligations": file.probe_obligations,
-                "keyed": file.keyed(),
+                "probed": file.probed,
                 "implied": file.implied,
             });
             (name.clone(), json!([place(loading), place(reporting)]))

@@ -352,10 +352,8 @@ fn prepare(
         receiver: RUBY_PROBE_RECEIVER.into(),
         files: plan_files,
         probes,
-        probe_obligations: Vec::new(),
         ractors: false,
     };
-    plan.probe_obligations = plan.probe_obligations();
     if mentions_ractors(root, &files) {
         plan.use_ractor_safe_receiver();
     }

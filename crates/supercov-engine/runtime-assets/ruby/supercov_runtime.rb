@@ -508,8 +508,8 @@ module Supercov
 
     # One file carries no insertions, because compiling it with them failed
     # or because the run asked for it to be left alone. Ruby loads and
-    # measures the untouched source instead, so its keys revert to the
-    # positions in that source and its probe obligations are declared.
+    # measures the untouched source instead, and what only its probes prove is
+    # declared.
     def uninstrumented(absolute, reason)
       return if absolute.nil? || !@planned.key?(absolute) || @unprobed_files[absolute]
 
@@ -525,15 +525,15 @@ module Supercov
       # Coverage to the untouched source, so its lines stay measured and keep
       # their place in the total.
       debug("#{relative(absolute)}: #{reason}")
-      (plan["probeObligations"] + key_only_obligations(plan, absolute)).each do |id|
+      only_probed(plan, absolute).each do |id|
         limitation("ruby-file-not-instrumented", reason, relative(absolute), id)
       end
       declare_uncountable_lines_for(absolute, plan["lines"])
     end
 
-    # What neither a probe nor a line alone proves: the branches, methods and
-    # decisions that no statement Ruby counts a line of implies.
-    def key_only_obligations(plan, absolute)
+    # What a file's probes prove and no statement Ruby counts a line of
+    # implies: statements that share a line, functions, branches, decisions.
+    def only_probed(plan, absolute)
       # Implications whose statement Ruby's own line table observes still
       # hold in an untouched file; those behind a probe do not, and nor do
       # those of a statement on a line this interpreter never counts (3.3
@@ -547,9 +547,13 @@ module Supercov
       implied = plan["implied"].flat_map do |id, by|
         next [] unless line_owned[id]
 
-        (by["hits"] || []) + (by["decisions"] || []).flat_map { |decision| [decision["id"], decision["outcome"]] }
+        (by["hits"] || []) + (by["decisions"] || []).map { |decision| decision["outcome"] }
       end
-      (plan["keyed"] - implied).map { |id| obligation_of(id) }.uniq
+      (plan["probed"] - implied).flat_map do |id|
+        obligation = obligation_of(id)
+        # A decision goes with its outcome's branch.
+        obligation.end_with?(":outcome") ? [obligation, obligation.delete_suffix(":outcome")] : [obligation]
+      end.uniq
     end
 
     # A point is its own obligation; an alternative belongs to its branch.

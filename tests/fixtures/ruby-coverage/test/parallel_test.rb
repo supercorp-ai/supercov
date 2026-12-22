@@ -4,7 +4,7 @@ require "minitest/autorun"
 require_relative "../lib/shapes"
 
 # Runs its tests on Minitest's thread pool. Probe observations attribute to
-# the thread's own test; stdlib line/branch deltas that overlap go to the run.
+# the thread's own test.
 class ParallelShapesTest < Minitest::Test
   parallelize_me!
 
