@@ -1282,7 +1282,8 @@ pub fn kotlin_expression_bodies(tree: &tree_sitter::Tree, source: &str) -> Vec<R
 pub fn kotlin_statement_around(tree: &tree_sitter::Tree, range: Range) -> Option<Range> {
     let mut node = tree
         .root_node()
-        .named_descendant_for_byte_range(range.0, range.1)?;
+        .named_descendant_for_byte_range(range.0, range.1)
+        .expect("a mutant's range is in its file");
     loop {
         if matches!(
             node.kind(),
