@@ -117,8 +117,9 @@ enum Record {
         ctx: u64,
         ids: Vec<String>,
     },
-    /// Hits read out of a slot, by position in the layout's ids. Made here,
-    /// never written by the runtime.
+    /// What was read out of a slot, by position in the slot after its
+    /// header: the layout's ids first, then its decisions' regions. Made
+    /// here, never written by the runtime.
     #[serde(skip)]
     SlotHits {
         ctx: u64,
@@ -309,10 +310,11 @@ fn relative(root: &Path, path: &str) -> Option<String> {
 #[derive(Debug, Default)]
 struct Observations {
     hits: BTreeSet<String>,
-    /// Hits a harvest named by slot byte, as positions in the layout's ids,
-    /// repeats included: turned into ids once, when the phase's snapshot is
-    /// built. A subprocess-heavy run harvests millions, and an owned id per
-    /// hit was most of reading its evidence.
+    /// Hits and decision vectors a harvest named by slot byte, as positions
+    /// after the slot's header, repeats included: turned into ids and vectors
+    /// once, when the phase's snapshot is built. A subprocess-heavy run
+    /// harvests millions, and an owned id per hit was most of reading its
+    /// evidence.
     slot_hits: Vec<u32>,
     vectors: BTreeMap<String, ObservedVectors>,
     /// Each mutant probe site's outcomes (`docs/design/python-mutants.md`).
@@ -338,8 +340,8 @@ struct Evidence {
     test_files: TestFilesByAttempt,
     test_tags: TestTagsByAttempt,
     limitations: BTreeMap<(String, Option<String>, Option<String>), RuntimeLimitation>,
-    /// The layout's ids, which slot hits are positions in.
-    slot_ids: Vec<String>,
+    /// What slot hits are positions in.
+    layout: Option<SlotLayout>,
     /// Each request a server answered that named no test: its identity, when
     /// it came, where in its process's records, that process's transport, and
     /// its worker.
@@ -464,7 +466,7 @@ fn read_evidence_directory_with(
     for ((name, _, _), parsed) in work.iter().zip(parsed) {
         apply_transport(name, parsed?, run_id, &mut evidence)?;
     }
-    evidence.slot_ids = layout.map(|layout| layout.ids).unwrap_or_default();
+    evidence.layout = layout;
     if let Some((_, orphans)) = slots.into_iter().next() {
         return Err(PythonEvidenceError::InvalidTransport {
             file: orphans[0].0.clone(),
@@ -671,49 +673,22 @@ impl SlotDecision {
         }
     }
 
-    /// The vector a region byte stands for, as the evidence spells it.
-    fn vector(&self, offset: usize) -> (String, bool) {
+    /// The vector a region byte stands for: what each condition was, none
+    /// where it was not evaluated, and the outcome.
+    fn vector(&self, offset: usize) -> (Vec<Option<bool>>, bool) {
+        let outcome = offset & 1 == 1;
         if self.width == 1 {
-            let outcome = offset == 1;
-            return ((if outcome { "2" } else { "1" }).into(), outcome);
+            return (vec![Some(outcome)], outcome);
         }
         let mut mask = offset >> 1;
-        let digits = (0..self.width)
+        let values = (0..self.width)
             .map(|_| {
-                let digit = b"012"[mask % 3] as char;
+                let digit = mask % 3;
                 mask /= 3;
-                digit
+                (digit != 0).then_some(digit == 2)
             })
             .collect();
-        (digits, offset & 1 == 1)
-    }
-
-    /// What the runtime's harvest adds for a vector: the outcome hit, and
-    /// each logical operator's alternative the vector decided.
-    fn implied(&self, digits: &str, outcome: bool, into: &mut Vec<String>) {
-        into.push(
-            if outcome {
-                &self.outcome_true
-            } else {
-                &self.outcome_false
-            }
-            .clone(),
-        );
-        let evaluated = |leaves: &[usize]| {
-            leaves.iter().any(|index| {
-                digits
-                    .as_bytes()
-                    .get(*index)
-                    .is_some_and(|digit| *digit != b'0')
-            })
-        };
-        for logical in &self.logical {
-            if evaluated(&logical.operand_leaves) {
-                into.push(logical.evaluated.clone());
-            } else if evaluated(&logical.previous_leaves) {
-                into.push(logical.short_circuit.clone());
-            }
-        }
+        (values, outcome)
     }
 }
 
@@ -820,7 +795,7 @@ impl SlotLayout {
         }
         // Before the tag read above, so there.
         let context = checked_u64(contents, 0);
-        let mut decoded = Decoded::default();
+        let mut decoded = Vec::new();
         contents
             .iter()
             .enumerate()
@@ -833,7 +808,7 @@ impl SlotLayout {
                 }
                 _ => Err(invalid("slot byte is neither 0 nor 1")),
             })?;
-        Ok(decoded.into_records(context))
+        Ok(slot_records(context, decoded))
     }
 
     /// A harvest's runs as the records a slot holding those bytes reads as.
@@ -841,7 +816,7 @@ impl SlotLayout {
         if !runs.len().is_multiple_of(2) {
             return Err("slot runs must pair a first byte with a length");
         }
-        let mut decoded = Decoded::default();
+        let mut decoded = Vec::new();
         runs.chunks_exact(2).try_for_each(|run| {
             let (start, length) = (run[0], run[1]);
             let end = start
@@ -851,66 +826,27 @@ impl SlotLayout {
             (start..end).for_each(|index| self.decode(index, &mut decoded));
             Ok::<(), &'static str>(())
         })?;
-        Ok(decoded.into_records(context))
+        Ok(slot_records(context, decoded))
     }
 
     /// What one set byte stands for, with what the layout says it implies.
-    fn decode(&self, index: usize, into: &mut Decoded) {
-        self.decode_one(index, into);
+    fn decode(&self, index: usize, into: &mut Vec<u32>) {
+        into.push((index - self.header) as u32);
         if let Some(implied) = self.implied_by.get(&index) {
-            implied.iter().for_each(|byte| self.decode_one(*byte, into));
+            into.extend(implied.iter().map(|byte| (byte - self.header) as u32));
         }
-    }
-
-    /// What one byte stands for: an obligation, or a decision vector and
-    /// what the vector implies.
-    fn decode_one(&self, index: usize, into: &mut Decoded) {
-        let id_end = self.header + self.ids.len();
-        if index < id_end {
-            into.positions.push((index - self.header) as u32);
-            return;
-        }
-        let decision = &self.decisions[self
-            .decisions
-            .partition_point(|decision| decision.start <= index)
-            - 1];
-        let (digits, outcome) = decision.vector(index - decision.start);
-        decision.implied(&digits, outcome, &mut into.ids);
-        into.vectors
-            .push((decision.id.clone(), digits, u8::from(outcome)));
     }
 }
 
-#[derive(Default)]
-struct Decoded {
-    ids: Vec<String>,
-    positions: Vec<u32>,
-    vectors: Vec<(String, String, u8)>,
-}
-
-impl Decoded {
-    fn into_records(self, context: u64) -> Vec<Record> {
-        let mut records = Vec::new();
-        if !self.positions.is_empty() {
-            records.push(Record::SlotHits {
-                ctx: context,
-                positions: self.positions,
-            });
-        }
-        if !self.ids.is_empty() {
-            records.push(Record::Hits {
-                ctx: context,
-                ids: self.ids,
-            });
-        }
-        if !self.vectors.is_empty() {
-            records.push(Record::Decs {
-                ctx: context,
-                v: self.vectors,
-            });
-        }
-        records
+/// What a slot's set bytes stand for as a record, where any was set.
+fn slot_records(context: u64, positions: Vec<u32>) -> Vec<Record> {
+    if positions.is_empty() {
+        return Vec::new();
     }
+    vec![Record::SlotHits {
+        ctx: context,
+        positions,
+    }]
 }
 
 fn transport_u32(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -1534,43 +1470,123 @@ impl<'a> ManifestIndex<'a> {
     }
 }
 
-/// The slot layout's obligations, worked out once for every phase: each
-/// position's place among the layout's ids in their order (one place for
-/// ids that repeat), and whether the manifest knows the id. A phase's slot
-/// hits then need no hashing and no ordered set to come out named, known
-/// and in order.
+/// What a slot's bytes stand for, worked out once for the run: every id they
+/// name in order, each once, and which of them each position after the
+/// header is or, for a decision's vector, implies. Phases name the same few
+/// thousand over and over.
 struct SlotIds<'a> {
-    ids: &'a [String],
+    /// Every id a byte names, in order.
+    ids: Vec<&'a str>,
+    /// Whether the manifest has each of `ids`.
     known: Vec<bool>,
-    rank: Vec<usize>,
-    by_rank: Vec<&'a str>,
+    /// The obligation of each position before the regions, in `ids`.
+    obligations: Vec<u32>,
+    decisions: Vec<SlotDecisionIds<'a>>,
+}
+
+struct SlotDecisionIds<'a> {
+    /// The region's first position after the header.
+    start: usize,
+    decision: &'a SlotDecision,
+    outcome_true: u32,
+    outcome_false: u32,
+    /// Each logical operator's `evaluated` and `short_circuit`.
+    logical: Vec<(u32, u32)>,
 }
 
 impl<'a> SlotIds<'a> {
-    fn new(index: &ManifestIndex<'_>, ids: &'a [String]) -> Self {
-        let mut order = (0..ids.len()).collect::<Vec<_>>();
-        order.sort_by(|left, right| ids[*left].cmp(&ids[*right]));
-        let mut rank = vec![0; ids.len()];
-        let mut by_rank = Vec::<&str>::new();
-        for position in order {
-            let id = ids[position].as_str();
-            by_rank.extend((by_rank.last() != Some(&id)).then_some(id));
-            rank[position] = by_rank.len() - 1;
-        }
-        let known = ids
+    fn new(layout: Option<&'a SlotLayout>, known: impl Fn(&str) -> bool) -> Self {
+        let (header, obligations, decisions) = layout.map_or((0, &[][..], &[][..]), |layout| {
+            (layout.header, &layout.ids[..], &layout.decisions[..])
+        });
+        let mut ids = obligations
             .iter()
-            .map(|id| {
-                index.points.contains(id.as_str()) || index.alternatives.contains(id.as_str())
-            })
-            .collect();
+            .chain(decisions.iter().flat_map(|decision| {
+                [&decision.outcome_true, &decision.outcome_false]
+                    .into_iter()
+                    .chain(
+                        decision
+                            .logical
+                            .iter()
+                            .flat_map(|logical| [&logical.evaluated, &logical.short_circuit]),
+                    )
+            }))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        let ranks = ids
+            .iter()
+            .enumerate()
+            .map(|(rank, id)| (*id, rank as u32))
+            .collect::<crate::interned::FastMap<_, _>>();
         Self {
+            known: ids.iter().map(|id| known(id)).collect(),
+            obligations: obligations.iter().map(|id| ranks[id.as_str()]).collect(),
+            decisions: decisions
+                .iter()
+                .map(|decision| SlotDecisionIds {
+                    start: decision.start - header,
+                    decision,
+                    outcome_true: ranks[decision.outcome_true.as_str()],
+                    outcome_false: ranks[decision.outcome_false.as_str()],
+                    logical: decision
+                        .logical
+                        .iter()
+                        .map(|logical| {
+                            (
+                                ranks[logical.evaluated.as_str()],
+                                ranks[logical.short_circuit.as_str()],
+                            )
+                        })
+                        .collect(),
+                })
+                .collect(),
             ids,
-            known,
-            rank,
-            by_rank,
         }
     }
+
+    /// The ids `positions` name or imply, in order, and the decision vectors
+    /// among them.
+    fn read(&self, positions: &[u32]) -> (Vec<u32>, Vec<ObservedVector<'a>>) {
+        let mut hits = Vec::with_capacity(positions.len());
+        let mut vectors = Vec::new();
+        for position in positions {
+            let position = *position as usize;
+            if let Some(rank) = self.obligations.get(position) {
+                hits.push(*rank);
+                continue;
+            }
+            let ids =
+                &self.decisions[self.decisions.partition_point(|ids| ids.start <= position) - 1];
+            let (values, outcome) = ids.decision.vector(position - ids.start);
+            // What the runtime's harvest adds for a vector: the outcome hit,
+            // and each logical operator's alternative the vector decided.
+            hits.push(if outcome {
+                ids.outcome_true
+            } else {
+                ids.outcome_false
+            });
+            let evaluated = |leaves: &[usize]| leaves.iter().any(|leaf| values[*leaf].is_some());
+            hits.extend(ids.decision.logical.iter().zip(&ids.logical).filter_map(
+                |(logical, (right, short))| {
+                    if evaluated(&logical.operand_leaves) {
+                        Some(*right)
+                    } else {
+                        evaluated(&logical.previous_leaves).then_some(*short)
+                    }
+                },
+            ));
+            vectors.push((ids.decision.id.as_str(), values, outcome));
+        }
+        hits.sort_unstable();
+        hits.dedup();
+        (hits, vectors)
+    }
 }
+
+/// A decision's id with one vector it was observed with.
+type ObservedVector<'a> = (&'a str, Vec<Option<bool>>, bool);
 
 fn snapshot(
     index: &ManifestIndex<'_>,
@@ -1581,71 +1597,69 @@ fn snapshot(
     let mut positions = observations.slot_hits.clone();
     positions.sort_unstable();
     positions.dedup();
+    let (ranks, mut vectors) = slots.read(&positions);
     // Refused at the first id the manifest does not know: the phase's
-    // reported hits first, then its slots in order.
+    // reported hits first, then its slots'.
     let unknown = observations
         .hits
         .iter()
         .map(String::as_str)
         .filter(|id| !index.points.contains(id) && !index.alternatives.contains(id))
         .chain(
-            positions
+            ranks
                 .iter()
-                .filter(|position| !slots.known[**position as usize])
-                .map(|position| slots.ids[*position as usize].as_str()),
+                .filter(|rank| !slots.known[**rank as usize])
+                .map(|rank| slots.ids[*rank as usize]),
         )
         .next();
     if let Some(id) = unknown {
         return Err(PythonEvidenceError::UnknownObligation(id.to_owned()));
     }
-    let mut ranks = positions
-        .iter()
-        .map(|position| slots.rank[*position as usize])
-        .collect::<Vec<_>>();
-    ranks.sort_unstable();
-    ranks.dedup();
     // In order already, with the few reported hits after them: sorting
     // finds the runs and merges them.
     let mut hits = ranks
         .iter()
-        .map(|rank| slots.by_rank[*rank])
+        .map(|rank| slots.ids[*rank as usize])
         .chain(observations.hits.iter().map(String::as_str))
         .collect::<Vec<_>>();
-    hits.sort_unstable();
-    hits.dedup();
+    if !observations.hits.is_empty() {
+        hits.sort_unstable();
+        hits.dedup();
+    }
     let hits = hits.into_iter().map(str::to_owned).collect::<Vec<_>>();
-    let mut decisions = Vec::new();
-    for (id, vectors) in &observations.vectors {
-        let Some(meta) = index.decisions.get(id.as_str()) else {
-            return Err(PythonEvidenceError::UnknownObligation(id.clone()));
-        };
-        // A decision is observed with a vector at least.
-        let observed = vectors
+    vectors.extend(observations.vectors.iter().flat_map(|(id, observed)| {
+        observed
             .iter()
-            .map(|(values, outcome)| {
-                if values.len() != meta.conditions.len() {
-                    return Err(PythonEvidenceError::InvalidVector {
-                        id: id.clone(),
-                        expected: meta.conditions.len(),
-                        actual: values.len(),
-                    });
-                }
-                Ok(McdcVector {
-                    values: values.clone(),
-                    outcome: *outcome,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        decisions.push(DecisionSnapshot {
-            id: meta.id.clone(),
-            vectors: observed,
-        });
+            .map(|(values, outcome)| (id.as_str(), values.clone(), *outcome))
+    }));
+    vectors.sort_unstable();
+    vectors.dedup();
+    let mut decisions = Vec::<DecisionSnapshot>::new();
+    for (id, values, outcome) in vectors {
+        let Some(meta) = index.decisions.get(id) else {
+            return Err(PythonEvidenceError::UnknownObligation(id.to_owned()));
+        };
+        if values.len() != meta.conditions.len() {
+            return Err(PythonEvidenceError::InvalidVector {
+                id: id.to_owned(),
+                expected: meta.conditions.len(),
+                actual: values.len(),
+            });
+        }
+        let vector = McdcVector { values, outcome };
+        match decisions.last_mut() {
+            Some(last) if last.id == id => last.vectors.push(vector),
+            _ => decisions.push(DecisionSnapshot {
+                id: meta.id.clone(),
+                vectors: vec![vector],
+            }),
+        }
     }
     // One snapshot per phase: everything in it is that phase's, which the
     // snapshot says once rather than with an event per hit and vector.
     Ok(RuntimeSnapshot {
         decisions,
-        hits: hits.into_iter().collect(),
+        hits,
         events: Vec::new(),
         logicals: Vec::new(),
         comparisons: observations
@@ -1952,12 +1966,14 @@ fn build_from_evidence(
         test_files,
         test_tags,
         limitations,
-        slot_ids,
+        layout,
         ..
     } = evidence;
     let mut manifest = manifest.clone();
     let index = ManifestIndex::new(&manifest);
-    let slots = SlotIds::new(&index, &slot_ids);
+    let slots = SlotIds::new(layout.as_ref(), |id| {
+        index.points.contains(id) || index.alternatives.contains(id)
+    });
 
     let mut raw_results = Vec::new();
     let mut observed_runners = BTreeSet::new();
@@ -2302,12 +2318,15 @@ fn build_from_evidence(
     let mut unmeasured = manifest.unmeasured.iter().cloned().collect::<BTreeSet<_>>();
     let mut new_limitations = Vec::new();
     // What any process was seen to run, to tell a file some process ran
-    // unobserved from a file nothing observed at all.
-    let observed = raw_results
-        .iter()
-        .flat_map(|raw| raw.runtime.iter())
-        .flat_map(|snapshot| snapshot.hits.iter().cloned())
-        .collect::<std::collections::HashSet<String>>();
+    // unobserved from a file nothing observed at all: gathered for the first
+    // file that asks, as most runs have none.
+    let observed = std::cell::LazyCell::new(|| {
+        raw_results
+            .iter()
+            .flat_map(|raw| raw.runtime.iter())
+            .flat_map(|snapshot| snapshot.hits.iter().map(String::as_str))
+            .collect::<crate::interned::FastSet<&str>>()
+    });
     for limitation in limitations.values() {
         if let Some(obligation) = &limitation.obligation {
             if !index.lines.contains_key(obligation.as_str()) {
@@ -3076,22 +3095,29 @@ pub(crate) mod tests {
             .per_identity
             .iter()
             .find(|(identity, _)| identity.phase == "call")
-            .map(|(_, observations)| Observations {
+            .map(|(_, observations)| {
                 // Slot hits named, as a snapshot names them.
-                hits: observations
-                    .hits
-                    .iter()
-                    .cloned()
-                    .chain(
-                        observations
-                            .slot_hits
-                            .iter()
-                            .map(|position| evidence.slot_ids[*position as usize].clone()),
-                    )
-                    .collect(),
-                slot_hits: Vec::new(),
-                vectors: observations.vectors.clone(),
-                comparisons: observations.comparisons.clone(),
+                let slots = SlotIds::new(evidence.layout.as_ref(), |_| true);
+                let (ranks, observed) = slots.read(&observations.slot_hits);
+                let mut hits = observations.hits.clone();
+                hits.extend(
+                    ranks
+                        .iter()
+                        .map(|rank| slots.ids[*rank as usize].to_owned()),
+                );
+                let mut vectors = observations.vectors.clone();
+                for (id, values, outcome) in observed {
+                    vectors
+                        .entry(id.to_owned())
+                        .or_default()
+                        .insert((values, outcome));
+                }
+                Observations {
+                    hits,
+                    slot_hits: Vec::new(),
+                    vectors,
+                    comparisons: observations.comparisons.clone(),
+                }
             })
             .unwrap_or_default()
     }

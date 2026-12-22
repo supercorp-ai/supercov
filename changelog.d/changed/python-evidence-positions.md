@@ -1,0 +1,1 @@
+- Python: a run's evidence is read and joined about twice as fast.
