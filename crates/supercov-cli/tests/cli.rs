@@ -23269,7 +23269,7 @@ fn a_browser_suite_whose_ruby_server_cannot_read_its_project_says_so() {
         (
             "fs.write#ruby-run.prepare.write-file@1",
             "ruby-run.prepare.write-file",
-            "plan.rb",
+            "plan.marshal",
         ),
     ] {
         let project = Project::cart("browser-ruby");

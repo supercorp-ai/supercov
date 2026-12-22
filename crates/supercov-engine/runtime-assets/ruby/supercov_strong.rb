@@ -58,7 +58,7 @@ module Supercov
       attr_accessor :ran
 
       def load_plan(path)
-        @plan = Kernel.eval(File.read(path, encoding: "UTF-8"), TOPLEVEL_BINDING.dup, path, 1) # rubocop:disable Security/Eval
+        @plan = Marshal.load(File.binread(path)) # rubocop:disable Security/MarshalLoad
         @root = File.realpath(@plan["root"])
         @files = {}
         @plan["files"].each do |relative, switched|

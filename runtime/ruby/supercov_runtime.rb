@@ -65,13 +65,14 @@ module Supercov
   # is [commit u8][3 zero][length u32][checksum u32][4 zero][payload][pad to 8].
   # The commit byte is written last so a killed process never leaves a
   # committed frame without its payload.
-  # JSON output and plan input without the json gem.
+  # JSON output without the json gem.
   module Encode
     module_function
 
-    # The plan file is a Ruby literal written by Supercov itself.
+    # The plan file is Marshal written by Supercov itself, holding only
+    # hashes, arrays, strings, numbers, booleans and nil.
     def load_plan(path)
-      plan = Kernel.eval(File.read(path, encoding: "UTF-8"), TOPLEVEL_BINDING.dup, path, 1) # rubocop:disable Security/Eval
+      plan = Marshal.load(File.binread(path)) # rubocop:disable Security/MarshalLoad
       raise "Supercov Ruby plan #{path} is not a Hash" unless plan.is_a?(Hash)
 
       plan
