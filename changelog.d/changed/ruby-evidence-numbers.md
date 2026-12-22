@@ -1,0 +1,1 @@
+- Ruby: a run's evidence is read and joined faster.

@@ -298,7 +298,12 @@ fn relative(root: &Path, path: &str) -> Option<String> {
 
 #[derive(Debug, Default)]
 struct Observations {
+    /// Hits a record named by id.
     hits: BTreeSet<String>,
+    /// Hits a record named by number, as places in the evidence's `names`,
+    /// repeats included: turned into ids once, when the phase's snapshot is
+    /// built.
+    numbered: Vec<u32>,
     vectors: BTreeMap<String, ObservedVectors>,
     /// Infection probe outcomes, by site.
     values: BTreeMap<String, BTreeSet<String>>,
@@ -312,8 +317,23 @@ struct RuntimeLimitation {
     obligation: Option<String>,
 }
 
+/// Every name the run's processes numbered, each once: a process numbers its
+/// own, so one id has another number in each.
+#[derive(Debug, Default)]
+struct Names {
+    places: crate::interned::FastMap<String, u32>,
+}
+
+impl Names {
+    fn place(&mut self, name: String) -> u32 {
+        let next = self.places.len() as u32;
+        *self.places.entry(name).or_insert(next)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Evidence {
+    names: Names,
     interpreters: usize,
     ruby_versions: BTreeSet<String>,
     per_identity: BTreeMap<Identity, Observations>,
@@ -460,6 +480,8 @@ fn read_evidence_file(
     let mut process_worker: Option<String> = None;
     // The process's id names, by the number its `hits` records use.
     let mut interned = Vec::<String>::new();
+    // And where each is in the run's names.
+    let mut places = Vec::<u32>::new();
     let mut process_started = false;
     let mut process_reported = false;
     let crc32 = transport_u32(contents, 8) == Some(TRANSPORT_VERSION);
@@ -689,26 +711,28 @@ fn read_evidence_file(
                 if first != interned.len() {
                     return Err(invalid("id names must continue where the last ones ended"));
                 }
+                places.extend(names.iter().map(|name| evidence.names.place(name.clone())));
                 interned.extend(names);
             }
             Record::Hits { ctx, n } => {
-                let ids = n
+                let hits = n
                     .iter()
-                    .map(|&number| interned.get(number).map(String::as_str))
+                    .map(|&number| places.get(number).copied())
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| invalid("hit number has no name"))?;
                 if let Some(before) = before_assertion.get_mut(&ctx) {
-                    add_hits(&mut before.hits, &ids);
+                    before.numbered.extend(&hits);
                 }
-                let observed = observations(
+                observations(
                     evidence,
                     &contexts,
                     process_worker.as_deref(),
                     ctx,
                     name,
                     line_number,
-                )?;
-                add_hits(&mut observed.hits, &ids);
+                )?
+                .numbered
+                .extend(hits);
             }
             Record::Dec { ctx, id, v, o } => {
                 let (values, outcome) =
@@ -784,6 +808,7 @@ fn read_evidence_file(
                         })
                         .or_default();
                     asserted.hits.extend(before.hits);
+                    asserted.numbered.extend(before.numbered);
                     for (id, vectors) in before.vectors {
                         asserted.vectors.entry(id).or_default().extend(vectors);
                     }
@@ -826,15 +851,6 @@ fn read_evidence_file(
         });
     }
     Ok(())
-}
-
-/// Each name copied only when `hits` does not hold it yet.
-fn add_hits(hits: &mut BTreeSet<String>, ids: &[&str]) {
-    for id in ids {
-        if !hits.contains(*id) {
-            hits.insert((*id).to_owned());
-        }
-    }
 }
 
 fn observations<'a>(
@@ -970,20 +986,73 @@ impl<'a> ManifestIndex<'a> {
             sources,
         }
     }
+
+    /// Whether an id is one a hit can name.
+    fn known(&self, id: &str) -> bool {
+        self.points.contains(id) || self.alternatives.contains(id)
+    }
+}
+
+/// The run's names in order, worked out once for every phase: the phases name
+/// the same few thousand over and over.
+struct OrderedNames<'a> {
+    /// Each name's rank, by its place in `Names`.
+    ranks: Vec<u32>,
+    /// By rank, the name and whether the manifest has it.
+    names: Vec<(&'a str, bool)>,
+}
+
+impl<'a> OrderedNames<'a> {
+    fn new(index: &ManifestIndex<'_>, names: &'a Names) -> Self {
+        let mut ordered = names
+            .places
+            .iter()
+            .map(|(name, place)| (name.as_str(), *place))
+            .collect::<Vec<_>>();
+        ordered.sort_unstable();
+        let mut ranks = vec![0; ordered.len()];
+        for (rank, (_, place)) in ordered.iter().enumerate() {
+            ranks[*place as usize] = rank as u32;
+        }
+        Self {
+            ranks,
+            names: ordered
+                .into_iter()
+                .map(|(name, _)| (name, index.known(name)))
+                .collect(),
+        }
+    }
 }
 
 fn snapshot(
     index: &ManifestIndex<'_>,
+    names: &OrderedNames<'_>,
     observations: &Observations,
     phase: &str,
 ) -> Result<RuntimeSnapshot, RubyEvidenceError> {
-    // Already ordered and distinct: checked, then copied in that order.
-    if let Some(unknown) = observations
-        .hits
+    let mut ranks = observations
+        .numbered
         .iter()
-        .find(|id| !index.points.contains(id.as_str()) && !index.alternatives.contains(id.as_str()))
-    {
-        return Err(RubyEvidenceError::UnknownObligation(unknown.clone()));
+        .map(|place| names.ranks[*place as usize])
+        .collect::<Vec<_>>();
+    ranks.sort_unstable();
+    ranks.dedup();
+    let mut hits = ranks
+        .iter()
+        .map(|rank| names.names[*rank as usize])
+        .collect::<Vec<_>>();
+    if !observations.hits.is_empty() {
+        hits.extend(
+            observations
+                .hits
+                .iter()
+                .map(|id| (id.as_str(), index.known(id))),
+        );
+        hits.sort_unstable();
+        hits.dedup();
+    }
+    if let Some((unknown, _)) = hits.iter().find(|(_, known)| !known) {
+        return Err(RubyEvidenceError::UnknownObligation((*unknown).to_owned()));
     }
     let mut decisions = Vec::new();
     for (id, vectors) in &observations.vectors {
@@ -1027,7 +1096,7 @@ fn snapshot(
     // record.
     Ok(RuntimeSnapshot {
         decisions,
-        hits: observations.hits.iter().cloned().collect(),
+        hits: hits.into_iter().map(|(id, _)| id.to_owned()).collect(),
         events: Vec::new(),
         logicals: Vec::new(),
         comparisons,
@@ -1275,6 +1344,7 @@ fn credit_requests_by_time(
             None => evidence.background.entry(process_worker).or_default(),
         };
         into.hits.extend(observations.hits);
+        into.numbered.extend(observations.numbered);
         for (id, vectors) in observations.vectors {
             into.vectors.entry(id).or_default().extend(vectors);
         }
@@ -1311,6 +1381,7 @@ fn build_from_evidence(
         test_titles,
         limitations,
         first_sighting,
+        names,
         ..
     } = evidence;
     let attribution = if first_sighting {
@@ -1320,6 +1391,7 @@ fn build_from_evidence(
     };
     let mut manifest = manifest.clone();
     let index = ManifestIndex::new(&manifest);
+    let names = OrderedNames::new(&index, &names);
 
     let mut raw_results = Vec::new();
     let mut observed_runners = BTreeSet::new();
@@ -1335,6 +1407,24 @@ fn build_from_evidence(
             .or_default()
             .push((identity, observations));
     }
+    // Each phase's snapshot stands alone: built side by side, taken in the
+    // order below, and any error raised where the phase is reached.
+    let phases_observed = per_identity.iter().collect::<Vec<_>>();
+    let mut snapshots = phases_observed
+        .iter()
+        .map(|(identity, _)| *identity)
+        .zip(crate::threads::parallel_map(
+            &phases_observed,
+            |(identity, observations)| {
+                snapshot(&index, &names, observations, &phase_id(run_id, identity))
+            },
+        ))
+        .collect::<BTreeMap<_, _>>();
+    let mut take = |identity: &Identity| {
+        snapshots
+            .remove(identity)
+            .expect("each phase's snapshot is taken once")
+    };
     outcomes
         .into_iter()
         .try_for_each(|((worker, test, retry), mut outcomes)| {
@@ -1382,11 +1472,11 @@ fn build_from_evidence(
                         }),
                         error: None,
                     });
-                    if let Some((_, observations)) = attempt_identities
+                    if let Some((observed, _)) = attempt_identities
                         .iter()
                         .find(|(candidate, _)| candidate.phase == phase_name.as_str())
                     {
-                        runtime.push(snapshot(&index, observations, &id)?);
+                        runtime.push(take(observed)?);
                     }
                     if phase_name != "call" {
                         return Ok(());
@@ -1394,7 +1484,7 @@ fn build_from_evidence(
                     // What the test recorded before its first assertion is that
                     // assertion's evidence, linked when the phase passed outright:
                     // a failed, skipped or expected-to-fail phase witnessed nothing.
-                    if let Some((identity, observations)) = attempt_identities
+                    if let Some((identity, _)) = attempt_identities
                         .iter()
                         .find(|(candidate, _)| candidate.phase == "assertion")
                     {
@@ -1419,16 +1509,14 @@ fn build_from_evidence(
                             error: None,
                         });
                         // Its hits are part of its call phase's, read above.
-                        runtime.push(
-                            snapshot(&index, observations, &id).expect("read with its call phase"),
-                        );
+                        runtime.push(take(identity).expect("read with its call phase"));
                     }
                     Ok::<(), RubyEvidenceError>(())
                 },
             )?;
             // A phase the runtime entered but the runner never reported (the worker
             // died inside it) is a failed phase with its evidence kept.
-            for (identity, observations) in attempt_identities {
+            for (identity, _) in attempt_identities {
                 if !observed_phases.contains(&identity.phase) {
                     let id = phase_id(run_id, identity);
                     phases.push(CoveragePhase {
@@ -1446,7 +1534,7 @@ fn build_from_evidence(
                         status: Some("failed".into()),
                         error: Some("the phase started but the runner reported no outcome".into()),
                     });
-                    runtime.push(snapshot(&index, observations, &id)?);
+                    runtime.push(take(identity)?);
                 }
             }
             let status = if phases.iter().any(|phase| phase.error.is_some()) {
@@ -1524,7 +1612,7 @@ fn build_from_evidence(
         identities
             .iter()
             .enumerate()
-            .try_for_each(|(position, (identity, observations))| {
+            .try_for_each(|(position, (identity, _))| {
                 let id = phase_id(run_id, identity);
                 phases.push(CoveragePhase {
                     id: id.clone(),
@@ -1541,7 +1629,7 @@ fn build_from_evidence(
                     status: Some("failed".into()),
                     error: Some("the phase started but the runner reported no outcome".into()),
                 });
-                runtime.push(snapshot(&index, observations, &id)?);
+                runtime.push(take(identity)?);
                 Ok::<(), RubyEvidenceError>(())
             })?;
         // Only an outcome names a test's file, and this test reported none.
@@ -1592,6 +1680,7 @@ fn build_from_evidence(
     }
     for (worker, observations) in &background {
         if observations.hits.is_empty()
+            && observations.numbered.is_empty()
             && observations.vectors.is_empty()
             && observations.values.is_empty()
         {
@@ -1637,7 +1726,7 @@ fn build_from_evidence(
                 status: Some("passed".into()),
                 error: None,
             }],
-            runtime: vec![snapshot(&index, observations, &phase)?],
+            runtime: vec![snapshot(&index, &names, observations, &phase)?],
             browser: Vec::new(),
             server: Vec::new(),
         });
@@ -2846,7 +2935,13 @@ pub(crate) mod tests {
                     .or_default()
                     .insert((values.clone(), true));
             }
-            snapshot(&index, &observations, "p")
+            let names = Names::default();
+            snapshot(
+                &index,
+                &OrderedNames::new(&index, &names),
+                &observations,
+                "p",
+            )
         };
         assert!(
             matches!(observed(&["zzz"], &[]), Err(RubyEvidenceError::UnknownObligation(id)) if id == "zzz")
