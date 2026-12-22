@@ -591,9 +591,20 @@ pub struct ProjectIndex {
     returns: HashMap<String, Option<Ty>>,
     /// The classes the project declares, by simple name.
     classes: BTreeSet<String>,
+    /// Kotlin properties, locals included, by name.
+    properties: HashMap<String, Properties>,
     /// The build compiles for Java 7 or older, which types an argument by
     /// itself: `f(new Box<>(x))` passes a `Box<Object>` whatever `f` returns.
     pub java_7: bool,
+}
+
+/// What a project's Kotlin declarations of one property name say.
+#[derive(Debug, Clone)]
+struct Properties {
+    /// Their declared type, where every one names it and they agree.
+    ty: Option<Ty>,
+    /// Whether any is a `var`.
+    var: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -757,6 +768,9 @@ impl ProjectIndex {
                 _ => {}
             }
         }
+        if language == JvmLanguage::Kotlin {
+            self.add_property(node, source);
+        }
         let inner = match node.kind() {
             "class_declaration"
             | "interface_declaration"
@@ -775,6 +789,56 @@ impl ProjectIndex {
         for child in named_children(node) {
             self.add(child, source, language, class);
         }
+    }
+
+    /// A property a Kotlin declaration names: `val a: T = …`, a local's
+    /// too, or a constructor's `val a: T`. A parameter is none.
+    fn add_property(&mut self, node: Node, source: &str) {
+        let keyword = |word: &str| children(node).find(|child| child.kind() == word);
+        let declaration = match node.kind() {
+            "property_declaration" => {
+                named_children(node).find(|child| child.kind() == "variable_declaration")
+            }
+            "class_parameter" => Some(node),
+            _ => None,
+        };
+        let var = keyword("var").is_some();
+        let Some(declaration) = declaration.filter(|_| var || keyword("val").is_some()) else {
+            return;
+        };
+        let name = named_children(declaration)
+            .find(|child| child.kind() == "identifier")
+            .map(|name| text(name, source).to_owned())
+            .expect("the grammar gives a property its name");
+        let ty = named_children(declaration)
+            .find(|child| child.kind().ends_with("type"))
+            .map(|ty| kotlin_type(text(ty, source)));
+        self.properties
+            .entry(name)
+            .and_modify(|seen| {
+                seen.var |= var;
+                if seen.ty != ty {
+                    seen.ty = None;
+                }
+            })
+            .or_insert(Properties { ty, var });
+    }
+
+    /// The type of `x.name`, where every property of the name in the project
+    /// is declared of one reference type. A number says nothing: a library's
+    /// property of the name may be of another.
+    fn property_type(&self, name: &str) -> Option<Ty> {
+        let ty = self.properties.get(name)?.ty.clone()?;
+        matches!(ty, Ty::Str | Ty::Object(_)).then_some(ty)
+    }
+
+    /// Whether `+=` on a property of this name calls a function
+    /// (`plusAssign`, a mutable collection's): every declaration of it is a
+    /// `val`, which nothing assigns, and none is a number.
+    fn only_assigned_through(&self, name: &str) -> bool {
+        self.properties
+            .get(name)
+            .is_some_and(|seen| !seen.var && seen.ty.as_ref().is_none_or(|ty| ty.prim().is_none()))
     }
 
     /// Whether a call of `name` with `arguments` arguments, on a receiver of
@@ -4587,17 +4651,18 @@ impl Enumerator<'_> {
                     .last()
                     .cloned()
                     .expect("a lambda is walked inside the method it is written in");
-                let inline = node
+                let takes_it = node
                     .parent()
                     .and_then(|parent| parent.parent())
                     .and_then(|call| named_children(call).next())
-                    .map(|callee| {
-                        let name = named_children(callee)
+                    .map_or("", |callee| {
+                        named_children(callee)
                             .last()
-                            .map_or(text(callee, self.source), |name| text(name, self.source));
-                        KOTLIN_INLINE.contains(&name) || kotlin_collection_inline(name)
-                    })
-                    .unwrap_or(false);
+                            .map_or(text(callee, self.source), |name| text(name, self.source))
+                    });
+                let inline =
+                    KOTLIN_INLINE.contains(&takes_it) || kotlin_collection_inline(takes_it);
+                let value_used = KOTLIN_USES_THE_VALUE.contains(&takes_it);
                 let deferred = !inline;
                 if deferred {
                     self.deferred.push((node.start_byte(), node.end_byte()));
@@ -4643,8 +4708,10 @@ impl Enumerator<'_> {
                 for (position, statement) in statements.into_iter().enumerate() {
                     if position + 1 == count {
                         // The value, which a call of a method that returns
-                        // nothing still is a call of.
-                        if statement.kind() == "call_expression" {
+                        // nothing still is a call of; but where the function
+                        // uses it (`mapValues { it.value.await() }`), the
+                        // call returns one.
+                        if statement.kind() == "call_expression" && !value_used {
                             self.kotlin_call_statement(statement);
                         }
                         self.kotlin_node(statement, Context::Value);
@@ -5016,18 +5083,29 @@ impl Enumerator<'_> {
     /// Whether `+` and the like here is an operator function rather than
     /// arithmetic: a string's or a collection's `plus`, a `BigDecimal`'s.
     fn kotlin_not_arithmetic(&self, node: Node, left: Node, right: Node, operator: &str) -> bool {
-        let left_ty = self.kotlin_type_of(left);
-        let right_ty = self.kotlin_type_of(right);
-        let _ = node;
-        if operator == "+" && left_ty == Ty::Str {
-            return true;
-        }
+        let _ = (node, operator);
         // A side known to be a reference: Kotlin's operators are functions
         // any type may declare (`a + b` of two styles), which PIT does not
         // mutate. Where neither side's type is known the mutant is listed;
         // one whose type has no replacement operator is unviable.
-        let reference = |ty: &Ty| matches!(ty, Ty::Str | Ty::Object(_));
-        reference(&left_ty) || reference(&right_ty)
+        self.kotlin_operator_function(left) || self.kotlin_operator_function(right)
+    }
+
+    /// Whether an operand is known to be no number: a reference, or the
+    /// result of an operator with one (`lines[0] + " "`, whatever the first
+    /// side is).
+    fn kotlin_operator_function(&self, operand: Node) -> bool {
+        let operand = strip_parens(operand);
+        if matches!(self.kotlin_type_of(operand), Ty::Str | Ty::Object(_)) {
+            return true;
+        }
+        operand.kind() == "binary_expression"
+            && math_of(&binary_operator(operand, self.source)).is_some()
+            && ["left", "right"].into_iter().any(|side| {
+                operand
+                    .child_by_field_name(side)
+                    .is_some_and(|side| self.kotlin_operator_function(side))
+            })
     }
 
     fn kotlin_primitive_equality(&self, left: Node, right: Node) -> bool {
@@ -5149,7 +5227,18 @@ impl Enumerator<'_> {
             .expect("the grammar gives an assignment its value");
         if operator != "=" {
             let ty = self.kotlin_type_of(left);
-            if ty.prim().is_some_and(Prim::numeric) || ty == Ty::Unknown {
+            let target = match left.kind() {
+                "identifier" => Some(left),
+                "navigation_expression" => named_children(left).last(),
+                _ => None,
+            };
+            // `tags += more` of a `val`, and `lines[0] += "x"`: a function's
+            // call (`plusAssign`, a string's `plus`), whose `-=` kotlinc
+            // refuses, and the whole build with it.
+            let function = self.kotlin_operator_function(right)
+                || target
+                    .is_some_and(|name| self.index.only_assigned_through(text(name, self.source)));
+            if ty.prim().is_some_and(Prim::numeric) || ty == Ty::Unknown && !function {
                 // An assignment is a statement in Kotlin.
                 self.java_compound(node, left, right, &operator, Context::Statement);
             }
@@ -5591,11 +5680,27 @@ impl Enumerator<'_> {
                     "toLong" | "roundToLong" => Ty::Prim(Prim::Long),
                     "toDouble" => Ty::Prim(Prim::Double),
                     "toFloat" => Ty::Prim(Prim::Float),
-                    "toString" | "trim" | "substring" | "uppercase" | "lowercase" | "format"
-                    | "joinToString" | "repeat" | "replace" | "buildString" | "trimIndent"
-                    | "trimMargin" | "padStart" | "padEnd" | "removePrefix" | "removeSuffix" => {
-                        Ty::Str
-                    }
+                    "toString"
+                    | "trim"
+                    | "substring"
+                    | "uppercase"
+                    | "lowercase"
+                    | "format"
+                    | "joinToString"
+                    | "repeat"
+                    | "replace"
+                    | "buildString"
+                    | "trimIndent"
+                    | "trimMargin"
+                    | "padStart"
+                    | "padEnd"
+                    | "removePrefix"
+                    | "removeSuffix"
+                    | "replaceFirstChar"
+                    | "substringBefore"
+                    | "substringAfter"
+                    | "substringBeforeLast"
+                    | "substringAfterLast" => Ty::Str,
                     "isEmpty" | "isNotEmpty" | "contains" | "startsWith" | "endsWith"
                     | "equals" | "any" | "all" | "none" | "isBlank" | "isNotBlank" | "matches" => {
                         Ty::Prim(Prim::Boolean)
@@ -5622,7 +5727,7 @@ impl Enumerator<'_> {
                         if receiver.is_some_and(|receiver| text(receiver, self.source) == "this") {
                             self.lookup(name).map_or(Ty::Unknown, |var| var.ty.clone())
                         } else {
-                            Ty::Unknown
+                            self.index.property_type(name).unwrap_or(Ty::Unknown)
                         }
                     }
                 };
@@ -5638,6 +5743,26 @@ impl Enumerator<'_> {
         }
     }
 }
+
+/// Functions that make their result of what the lambda returns, so its last
+/// call returns a value.
+const KOTLIN_USES_THE_VALUE: &[&str] = &[
+    "map",
+    "mapIndexed",
+    "mapNotNull",
+    "mapKeys",
+    "mapValues",
+    "mapTo",
+    "flatMap",
+    "flatMapTo",
+    "associate",
+    "associateBy",
+    "associateWith",
+    "groupBy",
+    "fold",
+    "reduce",
+    "zip",
+];
 
 /// Collection functions that are `inline`: their lambdas are the caller's
 /// code.
@@ -6275,6 +6400,70 @@ class K(var count: Int) {
             let tree = crate::jvm_instrumenter::parse(source, JvmLanguage::Kotlin).expect("parses");
             let index = ProjectIndex::of([(file, source)]);
             enumerate(source, &tree, JvmLanguage::Kotlin, &index)
+        }
+
+        /// `+=` and `+` that call a function have no arithmetic mutant:
+        /// kotlinc would refuse its `-`, and the build with it. A `val`'s
+        /// `+=`, a string or an object added to what the file does not type,
+        /// a property the project declares of one class; and the last call
+        /// of a lambda whose value is used returns one. A `var`'s, a
+        /// number's and an unknown sum's are arithmetic as before.
+        #[test]
+        fn a_kotlin_operator_that_is_a_function_has_no_arithmetic_mutant() {
+            let source = r#"
+class Style(val width: Int)
+class Cell(val style: Style?, val size2: Int, var total: Long, override val tags: MutableMap<String, Any>)
+class Other { val tags = make(); var both = make(); val both = make() }
+fun f(c: Cell, lines: Lines, m: Map<String, CompletableFuture<Int>>) {
+    val extras = make()
+    var sum = make()
+    c.tags += more() // val property
+    extras += more() // val local
+    lines[0] += " " // string
+    lines[1] += Import("a" + lines[2]) // object
+    lines[2] = lines[3] + " " + lines[4] // nested
+    val name = prefix() + simple().replaceFirstChar { it } // first char
+    val merged = base() + c.style // property type
+    m.mapValues { it.value.await() } // value
+    sum += more() // var local
+    c.total += more() // var property
+    c.both += more() // either
+    c.size2 += more() // number
+    lines[5] += more() // unknown
+    val added = one() + c.size2 // unknown sum
+    latch.apply { await() } // unit
+}
+"#;
+            let listed = by_line("F.kt", source);
+            let math = |marker: &str| {
+                on(&listed, source, marker)
+                    .into_iter()
+                    .filter(|name| name.starts_with("Math") || name.starts_with("Void"))
+                    .collect::<Vec<_>>()
+            };
+            for marker in [
+                "// val property",
+                "// val local",
+                "// string",
+                "// object",
+                "// nested",
+                "// first char",
+                "// property type",
+                "// value",
+            ] {
+                assert_eq!(math(marker), Vec::<String>::new(), "{marker}");
+            }
+            for marker in [
+                "// var local",
+                "// var property",
+                "// either",
+                "// number",
+                "// unknown\n",
+            ] {
+                assert_eq!(math(marker), ["Math:-="], "{marker}");
+            }
+            assert_eq!(math("// unknown sum"), ["Math:-"]);
+            assert_eq!(math("// unit"), ["VoidMethodCall:removed"]);
         }
 
         /// The 1-based line of the first line of `source` holding `marker`.
