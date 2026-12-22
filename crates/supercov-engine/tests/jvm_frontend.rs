@@ -1814,3 +1814,160 @@ fn the_runtime_compiles_at_the_oldest_release_a_project_may_ask_for() {
     );
     std::fs::remove_dir_all(root).ok();
 }
+
+/// A mutation run's JVMs end although a test leaves threads and a security
+/// manager that refuses the exit, and a test's own security manager works in
+/// a mutant's class loader: gson's `ReflectionAccessTest` broke both, so its
+/// run decided every mutant and then waited forever.
+#[test]
+fn a_mutant_jvm_ends_whatever_its_tests_left() {
+    let _building = common::building();
+    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
+        common::skip("jvm", "no JDK found");
+        return;
+    };
+    let root = temporary("strong-end");
+    let runtime =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/jvm/com/supercorp/supercov");
+    for name in ["Supercov.java", "SupercovStrongPass.java"] {
+        write(
+            &root,
+            &format!("com/supercorp/supercov/{name}"),
+            &std::fs::read_to_string(runtime.join(name)).expect("runtime"),
+        );
+    }
+    write(
+        &root,
+        "com/supercorp/supercov/Driver.java",
+        r#"package com.supercorp.supercov;
+
+public class Driver implements SupercovStrongPass.Executor {
+  @Override
+  public boolean resolve(SupercovStrongPass.Test test) {
+    return true;
+  }
+
+  @Override
+  public void execute(SupercovStrongPass.Test test, SupercovStrongPass.Outcome outcome)
+      throws Throwable {
+    Class.forName(test.className, true, Thread.currentThread().getContextClassLoader())
+        .getMethod(test.name)
+        .invoke(null);
+  }
+
+  public static void main(String[] args) {
+    if (args.length == 0) {
+      SupercovStrongPass.runEverywhere(new Driver(), "com.supercorp.supercov.Driver");
+    } else {
+      SupercovStrongPass.minion(new Driver(), args);
+    }
+  }
+}
+"#,
+    );
+    write(
+        &root,
+        "Suite.java",
+        r#"import java.security.Permission;
+
+public class Suite {
+  static class Loaded {}
+
+  static void install(SecurityManager manager) {
+    try {
+      System.setSecurityManager(manager);
+    } catch (UnsupportedOperationException newerJdk) {
+      // Nothing to leave behind.
+    }
+  }
+
+  public static void restores() {
+    final Permission refused = new RuntimePermission("refused");
+    install(new SecurityManager() {
+      @Override
+      public void checkPermission(Permission asked) {
+        if (refused.equals(asked)) {
+          throw new SecurityException("refused");
+        }
+      }
+    });
+    try {
+      new Loaded();
+    } finally {
+      install(null);
+    }
+  }
+
+  public static void leaves() {
+    Thread left = new Thread(() -> {
+      while (true) {
+        java.util.concurrent.locks.LockSupport.park();
+      }
+    });
+    left.setDaemon(false);
+    left.start();
+    install(new SecurityManager() {
+      @Override
+      public void checkPermission(Permission asked) {}
+
+      @Override
+      public void checkExit(int status) {
+        throw new SecurityException("no exit");
+      }
+    });
+  }
+}
+"#,
+    );
+    let compile = Command::new(&javac)
+        .args(["-nowarn", "-d", "out", "Suite.java"])
+        .args(
+            ["Supercov", "SupercovStrongPass", "Driver"]
+                .map(|name| format!("com/supercorp/supercov/{name}.java")),
+        )
+        .current_dir(&root)
+        .output()
+        .expect("javac");
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    write(
+        &root,
+        "pass/plan",
+        "T\t0\tSuite\trestores\t1\nT\t1\tSuite\tleaves\t1\nM\t0\tfirst\t0\t0\t.\t0\nM\t1\tsecond\t0\t1\t.\t1\n",
+    );
+    let mut pass = Command::new(&java)
+        .args(["-cp", "out", "com.supercorp.supercov.Driver"])
+        .current_dir(&root)
+        .env("SUPERCOV_STRONG_JVM_PLAN", root.join("pass/plan"))
+        .env("SUPERCOV_STRONG_RESULTS", root.join("pass/results"))
+        .env("SUPERCOV_STRONG_CLAIMS", root.join("pass/claims"))
+        .env("SUPERCOV_STRONG_JVMS", "2")
+        .spawn()
+        .expect("java");
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = pass.try_wait().expect("wait") {
+            break Some(status);
+        }
+        if started.elapsed().as_secs() > 60 {
+            pass.kill().ok();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the pass did not end: {status:?}"
+    );
+    let results = std::fs::read_to_string(root.join("pass/results")).expect("results");
+    for id in ["first", "second"] {
+        assert!(
+            results.contains(&format!(r#""id":"{id}","status":"survived""#)),
+            "{results}"
+        );
+    }
+    std::fs::remove_dir_all(root).ok();
+}

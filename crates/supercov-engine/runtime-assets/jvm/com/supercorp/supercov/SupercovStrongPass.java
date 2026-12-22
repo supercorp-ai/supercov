@@ -61,6 +61,8 @@ public final class SupercovStrongPass {
   static final String BASELINES = "SUPERCOV_STRONG_BASELINES";
   /** Set in a JVM a driver started to share the pass. */
   static final String MINION = "supercov.strong.minion";
+  /** The file such a JVM says its end in. */
+  private static final String END = "supercov.strong.end";
 
   /** Runs one test of a framework. */
   public interface Executor {
@@ -299,14 +301,29 @@ public final class SupercovStrongPass {
   private static boolean waitFor(List<Process> minions) {
     boolean any = false;
     for (Process minion : minions) {
+      File end = ends.get(minion);
       try {
-        any |= minion.waitFor() == 0;
+        while (!minion.waitFor(20, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+          // It said it is done, and a test's leftovers keep it running (a
+          // security manager that refuses the exit, and threads).
+          if (end.length() > 0
+              && !minion.waitFor(END_MILLIS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            minion.destroyForcibly().waitFor();
+          }
+        }
+        any |= minion.exitValue() == 0 || end.length() > 0;
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
       }
     }
     return any;
   }
+
+  /** The file each other JVM writes a byte to as it ends. */
+  private static final Map<Process, File> ends = new HashMap<>();
+
+  /** What a JVM that said it is done gets to exit in. */
+  private static final long END_MILLIS = 2_000L;
 
   /** How many rounds of fresh JVMs a pass starts itself, at most. */
   static final int ROUNDS = 11;
@@ -539,12 +556,16 @@ public final class SupercovStrongPass {
         trees.add(directory);
         trees.add(temporary);
       }
+      File end = new File(base, name + "-end");
+      own.add("-D" + END + "=" + end.getPath());
       own.add("-cp");
       own.add(System.getProperty("java.class.path"));
       own.add(framework);
       own.add(module());
       try {
-        started.add(builder.start());
+        Process minion = builder.start();
+        ends.put(minion, end);
+        started.add(minion);
       } catch (IOException e) {
         System.err.println("supercov: could not start another JVM for the strong pass: " + e);
         break;
@@ -633,10 +654,19 @@ public final class SupercovStrongPass {
   /** A minion's whole life: the pass, then the JVM's end. */
   static void minion(Executor executor, String[] args) {
     started = true;
+    // Open from the start: a security manager a test leaves behind may refuse
+    // both a new file and the exit, and it is not asked about an open one.
+    FileOutputStream end = null;
     try {
+      end = new FileOutputStream(System.getProperty(END));
       new SupercovStrongPass(executor, args.length > 0 ? args[0] : module()).run();
     } catch (Throwable error) {
       System.err.println("supercov: a strong pass JVM stopped: " + error);
+    }
+    try {
+      end.write(1);
+    } catch (Throwable error) {
+      // The exit below says as much.
     }
     // A test may have left threads running: the JVM ends with the pass.
     Runtime.getRuntime().halt(0);
@@ -1146,6 +1176,10 @@ public final class SupercovStrongPass {
     return SupercovStrongPass.class.desiredAssertionStatus();
   }
 
+  /** Classes no project directory holds, so that each loader does not look again. */
+  private static final java.util.Set<String> LIBRARIES =
+      java.util.concurrent.ConcurrentHashMap.newKeySet();
+
   private static final class Fresh extends java.net.URLClassLoader {
     Fresh(java.net.URL[] roots, ClassLoader parent) {
       super(roots, parent);
@@ -1156,12 +1190,18 @@ public final class SupercovStrongPass {
     protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
       synchronized (getClassLoadingLock(name)) {
         Class<?> loaded = findLoadedClass(name);
-        // The drivers stay the JVM's own: they hold the pass.
-        if (loaded == null && !name.startsWith("com.supercorp.supercov.SupercovStrong")) {
+        // The drivers stay the JVM's own: they hold the pass. The JDK's
+        // classes are never the project's, and looking for one reads files: a
+        // test's security manager is asked first, and answering loads the
+        // JDK's classes here again (`ClassCircularityError`).
+        if (loaded == null
+            && !name.startsWith("java.")
+            && !name.startsWith("com.supercorp.supercov.SupercovStrong")
+            && !LIBRARIES.contains(name)) {
           try {
             loaded = findClass(name);
           } catch (ClassNotFoundException notTheProjects) {
-            loaded = null;
+            LIBRARIES.add(name);
           }
         }
         if (loaded == null) {

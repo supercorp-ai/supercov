@@ -1,0 +1,1 @@
+- Java and Kotlin mutants start sooner: a mutant's class loader no longer searches the project's directories for the JDK's and the libraries' classes.
