@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme = "../../README.md"
 description = "Free, open-source coverage for coding agents: line, branch and MC/DC per test, plus optional security and code quality"
 keywords = ["coverage", "mcdc", "testing", "security", "code-quality"]
