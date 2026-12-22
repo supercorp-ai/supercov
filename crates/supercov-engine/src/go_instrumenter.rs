@@ -1329,7 +1329,16 @@ pub fn rewrite_removing(source: &str, edits: &[GoEdit], removed: &[(usize, usize
 /// least one probe.
 pub fn import_edit(source: &str, alias: &str, path: &str) -> Option<GoEdit> {
     // The source was read to instrument it, so it parses.
-    let tree = parse(source).expect("an instrumented file parses");
+    import_edit_in(
+        &parse(source).expect("an instrumented file parses"),
+        alias,
+        path,
+    )
+}
+
+/// [`import_edit`] for a file already parsed: the tree it was instrumented
+/// from, so it is not parsed a second time.
+pub fn import_edit_in(tree: &tree_sitter::Tree, alias: &str, path: &str) -> Option<GoEdit> {
     let mut cursor = tree.root_node().walk();
     let package = tree
         .root_node()
@@ -1481,7 +1490,7 @@ pub fn build_go_obligations_valued(
     let calls_runtime = edits
         .iter()
         .any(|edit| edit.text.contains(&format!("{alias}.")));
-    if calls_runtime && let Some(import) = import_edit(source, alias, RUNTIME_IMPORT) {
+    if calls_runtime && let Some(import) = import_edit_in(&tree, alias, RUNTIME_IMPORT) {
         edits.push(import);
     }
     Ok(GoFileObligations {
