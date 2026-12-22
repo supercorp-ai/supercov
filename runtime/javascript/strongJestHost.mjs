@@ -9,6 +9,7 @@
 //   { type: "init", args: [<the command's arguments to jest>] }
 //   { type: "job", id, file: <absolute test file>, mutant: { file, index } | null, environment: {...} }
 // and it answers { type: "ready" } and { type: "done", id, error? }.
+import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,6 +58,10 @@ async function init(args) {
     // The project's own configuration, read by Supercov's (jest.config.mjs).
     if (base.config && resolve(String(base.config)) !== generatedConfig)
         process.env.SUPERCOV_ORIGINAL_JEST_CONFIG = resolve(String(base.config));
+    // Its `--projects` too, which Jest would read without that configuration.
+    if (base.projects?.length)
+        process.env.SUPERCOV_ORIGINAL_JEST_PROJECTS = JSON.stringify(base.projects.map(String));
+    delete base.projects;
     // Read once, not for every job (no job is under way, so it leaves no
     // test file out: a job names its one file by its path). A job's outcome
     // is Supercov's reporter's alone: the project's reporters (a terminal's,
@@ -64,6 +69,13 @@ async function init(args) {
     const { default: read } = await import(generatedConfig);
     const resolved = { ...(await read()), reporters: [reporter] };
     config = plain(resolved) ? JSON.stringify(resolved) : generatedConfig;
+    // Jest puts a configuration given as text over each project's own: with
+    // projects it is a file.
+    if (resolved.projects && config !== generatedConfig) {
+        const path = fileURLToPath(new URL(`./jest-resident-${process.pid}.json`, import.meta.url));
+        writeFileSync(path, config);
+        config = path;
+    }
 }
 
 async function runJob({ file, mutant, environment }) {
@@ -83,7 +95,7 @@ async function runJob({ file, mutant, environment }) {
             watch: false,
             watchAll: false,
         };
-        await jest.runCLI(argv, Array.isArray(base.projects) && base.projects.length ? base.projects : [root]);
+        await jest.runCLI(argv, [root]);
     }
     finally {
         runtime.clearActiveMutant();

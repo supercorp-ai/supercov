@@ -4,7 +4,7 @@
 // Jest accepts, or the "jest" key of package.json -- and adds the adapter
 // (jest.cjs) and the reporter (jestReporter.mjs). Nothing of the user's is
 // replaced: their setup files and reporters keep running.
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -131,35 +131,13 @@ function transforms(config, preset) {
     }));
 }
 
-export default async function supercovJestConfig() {
-    let config = { rootDir: process.cwd() };
-    try {
-        const original = process.env["SUPERCOV_ORIGINAL_JEST_CONFIG"] || undefined;
-        const read = await readProjectOptions(original);
-        config = read.config ?? config;
-        config.rootDir ??= read.configPath ? dirname(read.configPath) : process.cwd();
-    } catch (error) {
-        // A configuration Jest itself could not read either, or a Jest
-        // whose jest-config is not where Jest 27-30 keep it.
-        process.emitWarning(`[supercov] the project's Jest configuration was not read (${error?.message ?? error}); Jest's defaults apply`);
-    }
-    // Jest's coverage measures the instrumented copy, probes included, and a
-    // suite at 100% read 83.33% of branches: its coverageThreshold failed
-    // passing runs. Jest still collects and reports coverage.
-    const preset = await readPreset(config);
-    const { coverageThreshold, ...own } = config;
-    const merged = { ...preset, ...config };
-    const collecting = merged.collectCoverage === true ||
-        process.argv.some((argument) => /^--(?:coverage|collectCoverage|collect-coverage)(?:=true)?$/.test(argument));
-    if (merged.coverageThreshold && collecting)
-        process.__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS__?.("Jest");
+// What every project of the run needs of its own, beside its own options:
+// Jest reads these from the project a test is in, not from the configuration
+// that lists the projects.
+function withAdapter(config, preset) {
     return {
-        ...own,
-        // Set, for a preset's to be left out too.
-        ...(preset.coverageThreshold ? { coverageThreshold: undefined } : {}),
-        ...strongJobFiles(merged),
-        // Concurrent tests in one file would share the worker's scope.
-        maxConcurrency: 1,
+        ...config,
+        ...strongJobFiles({ ...preset, ...config }),
         transform: transforms(config, preset),
         setupFiles: [here("jestRuntime.cjs"), ...asList(config.setupFiles)],
         // Babel-based presets (including React Native) lower the runtime
@@ -171,6 +149,120 @@ export default async function supercovJestConfig() {
             ...config.moduleNameMapper,
         },
         setupFilesAfterEnv: [here("jest.cjs"), ...asList(config.setupFilesAfterEnv)],
+    };
+}
+
+// The projects a `projects` list names, as Jest finds them: a pattern is each
+// path it matches, and a file Jest cannot read as a configuration is none.
+function projectPaths(listed, rootDir) {
+    let glob;
+    try {
+        glob = createRequire(jestConfig().path)("glob");
+    } catch {}
+    const find = glob?.sync ?? glob?.glob?.sync;
+    return listed.flatMap((project) => {
+        if (typeof project !== "string")
+            return [project];
+        const path = project.replace(/^<rootDir>/, () => rootDir);
+        const matches = find?.(path, { windowsPathsNoEscape: true }) ?? [];
+        return matches.length > 0 ? matches : [path];
+    }).filter((project) => typeof project !== "string" || !existsSync(project) ||
+        statSync(project).isDirectory() || /\.(?:[cm]?[jt]s|json)$/.test(project));
+}
+
+// The options that are a run's and never a project's (Jest 30.5's own list,
+// which it does not export): it warns of one in a project, but not where the
+// project is the configuration that lists the projects.
+const RUN_OPTIONS = new Set([
+    "bail", "changedFilesWithAncestor", "changedSince", "ci", "collectTests", "coverageReporters",
+    "coverageThreshold", "expand", "findRelatedTests", "forceExit", "json", "lastCommit",
+    "listTests", "logHeapUsage", "maxConcurrency", "maxWorkers", "noStackTrace", "notify",
+    "notifyMode", "onlyChanged", "onlyFailures", "outputFile", "passWithNoTests", "projects",
+    "randomize", "replname", "reporters", "runTestsByPath", "showSeed", "testFailureExitCode",
+    "testNamePattern", "testResultsProcessor", "testSequencer", "updateSnapshot", "useStderr",
+    "watch", "watchAll", "watchPlugins", "watchman", "workerGracefulExitTimeout",
+    "workerIdleMemoryLimit", "workerThreads",
+]);
+
+// Each project's configuration, read here and handed to Jest inline: Jest
+// reads a project without `--config`, so Supercov's would not be in it. One
+// that does not read, or two that are the same file, are left for Jest to
+// report. An inline project's folder is its list's, not Supercov's own.
+async function readProjects(listed, rootDir, listFile) {
+    const listFolder = listFile ? dirname(listFile) : process.cwd();
+    const paths = projectPaths(listed, rootDir);
+    const read = [];
+    try {
+        for (const project of paths) {
+            if (typeof project === "string") {
+                const { config, configPath } = await readProjectOptions(resolve(process.cwd(), project));
+                const own = configPath === listFile
+                    ? Object.fromEntries(Object.entries(config).filter(([option]) => !RUN_OPTIONS.has(option)))
+                    : config;
+                read.push({ configPath, config: { ...own, rootDir: config.rootDir ?? dirname(configPath) } });
+            } else {
+                const own = (project.rootDir ?? "<rootDir>").replace(/^<rootDir>/, () => listFolder);
+                read.push({ config: { ...project, rootDir: resolve(process.cwd(), own) } });
+            }
+        }
+    } catch {
+        return paths;
+    }
+    const files = read.flatMap(({ configPath }) => configPath ?? []);
+    if (new Set(files).size < files.length)
+        return paths;
+    // One file can be in several projects: a test is told apart by its
+    // project's name, or its place in the list where that names no one.
+    const names = read.map(({ config }) => config.displayName?.name ?? config.displayName);
+    return Promise.all(read.map(async ({ config: { projects, ...config } }, index) => {
+        const name = names[index];
+        const alone = name !== undefined && names.indexOf(name) === names.lastIndexOf(name);
+        const label = alone ? name : `${name ?? "project"} ${index + 1}`;
+        return {
+            ...withAdapter(config, await readPreset(config)),
+            ...(read.length > 1 ? { globals: { ...config.globals, __SUPERCOV_JEST_PROJECT__: label } } : {}),
+        };
+    }));
+}
+
+export default async function supercovJestConfig() {
+    let config = { rootDir: process.cwd() };
+    let configPath;
+    // `--projects`, which the preload takes off the command line: with no
+    // `--config` the first one's configuration is the run's.
+    const asked = JSON.parse(process.env["SUPERCOV_ORIGINAL_JEST_PROJECTS"] ?? "[]");
+    const original = process.env["SUPERCOV_ORIGINAL_JEST_CONFIG"] || undefined;
+    try {
+        const read = await readProjectOptions(original ?? (asked[0] && resolve(process.cwd(), asked[0])));
+        config = read.config ?? config;
+        configPath = read.configPath;
+        config.rootDir ??= configPath ? dirname(configPath) : process.cwd();
+    } catch (error) {
+        // A configuration Jest itself could not read either, or a Jest
+        // whose jest-config is not where Jest 27-30 keep it.
+        process.emitWarning(`[supercov] the project's Jest configuration was not read (${error?.message ?? error}); Jest's defaults apply`);
+    }
+    const named = asList(config.projects);
+    const listed = asked.length > 1 ? asked : named.length > 0 ? named : original ? asked : [];
+    // Jest's coverage measures the instrumented copy, probes included, and a
+    // suite at 100% read 83.33% of branches: its coverageThreshold failed
+    // passing runs. Jest still collects and reports coverage.
+    const preset = await readPreset(config);
+    const { coverageThreshold, projects, ...own } = config;
+    const merged = { ...preset, ...config };
+    const collecting = merged.collectCoverage === true ||
+        process.argv.some((argument) => /^--(?:coverage|collectCoverage|collect-coverage)(?:=true)?$/.test(argument));
+    if (merged.coverageThreshold && collecting)
+        process.__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS__?.("Jest");
+    return {
+        ...withAdapter(own, preset),
+        // Set, for a preset's to be left out too.
+        ...(preset.coverageThreshold ? { coverageThreshold: undefined } : {}),
+        ...(listed.length > 0
+            ? { projects: await readProjects(listed, config.rootDir, configPath) }
+            : {}),
+        // Concurrent tests in one file would share the worker's scope.
+        maxConcurrency: 1,
         reporters: [
             ...(merged.reporters === undefined ? ["default"] : asList(merged.reporters)),
             here("jestReporter.mjs"),
