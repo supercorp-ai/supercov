@@ -1231,7 +1231,6 @@ pub fn enumerate(
         deferred: Vec::new(),
         root: tree.root_node(),
         java_7: index.java_7
-            && language == JvmLanguage::Java
             && !holds(tree.root_node(), &["lambda_expression", "method_reference"]),
     };
     enumerator.loggers = logger_names(tree.root_node(), source);
