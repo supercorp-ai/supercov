@@ -22,12 +22,15 @@ import java.util.Map;
  * ({@code SupercovStrong} for the JUnit Platform, {@code SupercovStrongTestNG})
  * starts it and gives it an {@link Executor} that runs one test.
  *
- * <p>A test is run once without a mutant before it is run with one (its
- * baseline), and a test that fails then is no candidate. A kill is confirmed
+ * <p>A test that passes with the mutant says nothing about it, whatever it
+ * does without one, so a test is first run without a mutant (its baseline)
+ * when one fails it: a test that fails then too is no candidate, and one that
+ * passes fails with the mutant again before it kills it. A kill is confirmed
  * by running the killing test again without the mutant: a JVM whose state a
  * mutant changed for good (a static cache filled with a mutated value) fails
  * it too, and the pass stops so that the engine starts a fresh JVM for the
- * rest. A test past its time limit leaves a thread that will not stop: the
+ * rest. As that JVM cannot tell which of the two it was, each test has its
+ * baseline first from there on. A test past its time limit leaves a thread that will not stop: the
  * verdict is written and this JVM takes no more mutants.
  *
  * <p>The plan is {@code SUPERCOV_STRONG_JVM_PLAN}, written by the engine:
@@ -52,8 +55,8 @@ public final class SupercovStrongPass {
   static final String RETRY = "SUPERCOV_STRONG_RETRY";
   /**
    * Where the JVMs of a pass share their baselines, one line a test:
-   * {@code index, passed, ms, unrepeatable}. A test's baseline is run once
-   * for the whole pass, every round included, not once in each JVM: each
+   * {@code index, passed, ms, unrepeatable, runs}. A test's baseline is run
+   * once for the whole pass, every round included, not once in each JVM: each
    * JVM runs a test in a fresh class loader and a working directory of its
    * own, so another JVM's baseline is what its own would be, and a kill is
    * still confirmed in the JVM that saw it.
@@ -73,6 +76,9 @@ public final class SupercovStrongPass {
     void execute(Test test, Outcome outcome) throws Throwable;
   }
 
+  /** What a test never run without a mutant gets beside its limit. */
+  private static final long UNKNOWN_MILLIS = 1_000L;
+
   public static final class Test {
     final int index;
     public final String className;
@@ -87,6 +93,8 @@ public final class SupercovStrongPass {
     long baselineMillis;
     /** Whether it failed when run a second time with no mutant. */
     boolean unrepeatable;
+    /** Whether the baseline is one run, after a mutant's failed. */
+    boolean once;
 
     Test(int index, String className, String name, long measuredMillis, String module) {
       this.index = index;
@@ -104,7 +112,10 @@ public final class SupercovStrongPass {
      */
     long limitMillis(boolean generous) {
       long longer = Math.max(measuredMillis, baselineMillis);
-      return generous ? longer * 3 + 10_000L : longer * 3 / 2 + 1_000L;
+      // With no baseline here, its class's setup and the first use of what
+      // it needs are not in what was measured.
+      long unknown = baseline == null ? UNKNOWN_MILLIS : 0L;
+      return generous ? longer * 3 + 10_000L : longer * 3 / 2 + 1_000L + unknown;
     }
   }
 
@@ -662,6 +673,7 @@ public final class SupercovStrongPass {
       new SupercovStrongPass(executor, args.length > 0 ? args[0] : module()).run();
     } catch (Throwable error) {
       System.err.println("supercov: a strong pass JVM stopped: " + error);
+      error.printStackTrace();
     }
     try {
       end.write(1);
@@ -683,27 +695,8 @@ public final class SupercovStrongPass {
 
   private void runMutants() throws IOException {
     for (Mutant mutant : mutants) {
-      if (!mutant.modules.contains(module) || decided.contains(mutant.id)) {
-        continue;
-      }
-      // The generous round runs the mutants listed for it alone; a mutant
-      // listed after this JVM started waits for the next.
-      if (retry ? !listedSlow.contains(mutant.id) : listedSlow.contains(mutant.id)) {
-        continue;
-      }
-      List<Test> mine = new ArrayList<>();
       List<String> missing = new ArrayList<>();
-      for (int candidate : mutant.candidates) {
-        Test test = tests.get(candidate);
-        if (test == null || !test.module.equals(module)) {
-          continue;
-        }
-        if (executor.resolve(test)) {
-          mine.add(test);
-        } else {
-          missing.add(test.name);
-        }
-      }
+      List<Test> mine = candidates(mutant, missing);
       if ((mine.isEmpty() && missing.isEmpty()) || !claim(mutant)) {
         continue;
       }
@@ -713,46 +706,279 @@ public final class SupercovStrongPass {
         return;
       }
     }
+    // Every mutant is taken. One whose tests take long is run in parts, and
+    // this JVM runs those its own JVM has not come to, instead of waiting.
+    for (Mutant mutant : mutants) {
+      List<String> missing = new ArrayList<>();
+      List<List<Test>> parts = parts(candidates(mutant, missing));
+      if (parts.size() > 1 && !runParts(mutant, parts, missing)) {
+        System.err.println("supercov: this JVM takes no more mutants after " + mutant.id);
+        return;
+      }
+    }
+  }
+
+  /**
+   * The tests of this module to run {@code mutant} against, and in
+   * {@code missing} the names of those this JVM does not find: none where
+   * the mutant is another round's or has its verdict.
+   */
+  private List<Test> candidates(Mutant mutant, List<String> missing) {
+    List<Test> mine = new ArrayList<>();
+    if (!mutant.modules.contains(module) || decided.contains(mutant.id)) {
+      return mine;
+    }
+    // The generous round runs the mutants listed for it alone; a mutant
+    // listed after this JVM started waits for the next.
+    if (retry ? !listedSlow.contains(mutant.id) : listedSlow.contains(mutant.id)) {
+      return mine;
+    }
+    for (int candidate : mutant.candidates) {
+      Test test = tests.get(candidate);
+      if (test == null || !test.module.equals(module)) {
+        continue;
+      }
+      if (executor.resolve(test)) {
+        mine.add(test);
+      } else {
+        missing.add(test.name);
+      }
+    }
+    return mine;
+  }
+
+  /** What the tests of one part of a mutant's took in the measured run, at least. */
+  static final long PART_MILLIS = 2_000L;
+
+  /**
+   * The candidates in their order, in parts of {@link #PART_MILLIS} or more;
+   * one part where this JVM shares the pass with no other. The plan alone
+   * says where a part ends, and each is run in a loader of its own, so a
+   * verdict does not depend on which JVM ran what.
+   */
+  private List<List<Test>> parts(List<Test> candidates) {
+    List<List<Test>> parts = new ArrayList<>();
+    List<Test> part = new ArrayList<>();
+    long millis = 0;
+    long left = 0;
+    for (Test test : candidates) {
+      left += test.measuredMillis;
+    }
+    for (Test test : candidates) {
+      // What is left would be too little for a part: it stays with this one.
+      if (claims != null && millis >= PART_MILLIS && left >= PART_MILLIS) {
+        parts.add(part);
+        part = new ArrayList<>();
+        millis = 0;
+      }
+      part.add(test);
+      millis += test.measuredMillis;
+      left -= test.measuredMillis;
+    }
+    parts.add(part);
+    return parts;
   }
 
   /** Whether this JVM took the mutant; another may have. */
   private boolean claim(Mutant mutant) {
-    if (claims == null) {
-      return true;
-    }
+    return claims == null || taken(claimed(mutant, ""));
+  }
+
+  /** The file that says {@code what} of a mutant of this module is taken or done. */
+  private File claimed(Mutant mutant, String what) {
+    return new File(claims, module.replaceAll("[^A-Za-z0-9]", "_") + "-" + mutant.row + what);
+  }
+
+  /** Whether this JVM is the first to make {@code file}. */
+  private static boolean taken(File file) {
     try {
-      claims.mkdirs();
-      return new File(claims, module.replaceAll("[^A-Za-z0-9]", "_") + "-" + mutant.row)
-          .createNewFile();
+      file.getParentFile().mkdirs();
+      return file.createNewFile();
     } catch (IOException e) {
       return true;
     }
   }
 
+  /** How a mutant's tests, or a part of them, ended. */
+  private static final class Verdict {
+    /** {@code null} where there is none: the JVM could not be trusted. */
+    String status;
+    String killedBy;
+    String reason;
+    /** The first candidate that fails when run a second time. */
+    String unrepeatable;
+    int ran;
+    long millis;
+    /** Whether the JVM may run another mutant after it. */
+    boolean trusted = true;
+
+    Verdict end(String status, String killedBy, String reason) {
+      this.status = status;
+      this.killedBy = killedBy;
+      this.reason = reason;
+      return this;
+    }
+
+    Verdict untrusted() {
+      trusted = false;
+      return this;
+    }
+
+    /** Whether the tests after these are to be run: none of these ended it. */
+    boolean goesOn() {
+      return SURVIVED.equals(status);
+    }
+
+    String line() {
+      StringBuilder line = new StringBuilder("{\"ran\":\"").append(ran);
+      line.append("\",\"millis\":\"").append(millis).append('"');
+      String[] names = {"status", "killedBy", "reason", "unrepeatable"};
+      String[] values = {status, killedBy, reason, unrepeatable};
+      for (int i = 0; i < names.length; i++) {
+        if (values[i] != null) {
+          line.append(",\"").append(names[i]).append("\":");
+          json(line, values[i]);
+        }
+      }
+      return line.append("}\n").toString();
+    }
+
+    static Verdict read(String line) {
+      Verdict verdict = new Verdict();
+      verdict.ran = Integer.parseInt(field(line, "\"ran\":"));
+      verdict.millis = Long.parseLong(field(line, "\"millis\":"));
+      verdict.unrepeatable = field(line, "\"unrepeatable\":");
+      return verdict.end(
+          field(line, "\"status\":"), field(line, "\"killedBy\":"), field(line, "\"reason\":"));
+    }
+  }
+
+  private static final String SURVIVED = "survived";
+  /** Past the short time limit: the generous round's to decide. */
+  private static final String PAST_LIMIT = "slow";
+
   /** Runs one mutant; false when the JVM must stop after it. */
   private boolean runMutant(Mutant mutant, List<Test> candidates, List<String> missing)
       throws IOException {
-    long started = System.nanoTime();
     profile.mutants++;
+    List<List<Test>> parts = parts(candidates);
+    if (parts.size() > 1) {
+      return runParts(mutant, parts, missing);
+    }
+    Verdict verdict = runTests(mutant, candidates);
+    conclude(mutant, verdict, missing);
+    return verdict.trusted;
+  }
+
+  /**
+   * Runs the parts of {@code mutant}'s tests no other JVM has taken, in
+   * order, until one of them ends it; false when the JVM must stop after it.
+   * Whichever JVM ends the last part that counts writes the verdict.
+   */
+  private boolean runParts(Mutant mutant, List<List<Test>> parts, List<String> missing)
+      throws IOException {
+    for (int part = 0; part < parts.size() && !concluded(mutant, parts.size(), missing); part++) {
+      if (!taken(claimed(mutant, "-part-" + part))) {
+        continue;
+      }
+      Verdict verdict = runTests(mutant, parts.get(part));
+      File written = claimed(mutant, "-ran-" + part + "-written");
+      try (FileOutputStream out = new FileOutputStream(written)) {
+        out.write(verdict.line().getBytes(StandardCharsets.UTF_8));
+      }
+      java.nio.file.Files.move(written.toPath(), claimed(mutant, "-ran-" + part).toPath());
+      if (!verdict.trusted) {
+        concluded(mutant, parts.size(), missing);
+        return false;
+      }
+    }
+    concluded(mutant, parts.size(), missing);
+    return true;
+  }
+
+  /**
+   * Whether no part of the mutant's is left to start: one ended it, or all
+   * are done. Writes its verdict once every part before that is done: what
+   * it would have been, had they run one after the other.
+   */
+  private boolean concluded(Mutant mutant, int parts, List<String> missing) throws IOException {
+    if (claimed(mutant, "-done").exists()) {
+      return true;
+    }
+    Verdict whole = new Verdict().end(SURVIVED, null, null);
+    boolean waiting = false;
+    for (int part = 0; part < parts && whole.goesOn(); part++) {
+      File ran = claimed(mutant, "-ran-" + part);
+      if (!ran.exists()) {
+        waiting = true;
+        continue;
+      }
+      Verdict verdict =
+          Verdict.read(
+              new String(java.nio.file.Files.readAllBytes(ran.toPath()), StandardCharsets.UTF_8));
+      whole.ran += verdict.ran;
+      whole.millis += verdict.millis;
+      if (whole.unrepeatable == null) {
+        whole.unrepeatable = verdict.unrepeatable;
+      }
+      whole.end(verdict.status, verdict.killedBy, verdict.reason);
+    }
+    if (!waiting && taken(claimed(mutant, "-done"))) {
+      conclude(mutant, whole, missing);
+    }
+    return !waiting || !whole.goesOn();
+  }
+
+  /** Writes the verdict, or lists the mutant for the generous round. */
+  private void conclude(Mutant mutant, Verdict verdict, List<String> missing) throws IOException {
+    if (verdict.status == null) {
+      return;
+    }
+    if (verdict.status.equals(PAST_LIMIT)) {
+      markSlow(mutant);
+      return;
+    }
+    if (verdict.goesOn() && !missing.isEmpty()) {
+      // A candidate this JVM could not find may be the one that kills it.
+      verdict.end("error", null,
+          "its candidate test " + missing.get(0) + " was not found in the build's test JVM"
+              + (missing.size() > 1 ? " (and " + (missing.size() - 1) + " more)" : ""));
+    } else if (verdict.goesOn()) {
+      verdict.reason = verdict.ran == 0 ? "no-passing-candidate" : null;
+      if (verdict.unrepeatable != null) {
+        verdict.reason =
+            "its candidate " + verdict.unrepeatable
+                + " fails when run a second time, so it was not run";
+      }
+    }
+    write(mutant, verdict);
+  }
+
+  /** Runs {@code mutant} against {@code candidates}, one after the other. */
+  private Verdict runTests(Mutant mutant, List<Test> candidates) {
+    long started = System.nanoTime();
+    Verdict verdict = new Verdict();
+    try {
+      return runTests(mutant, candidates, verdict);
+    } finally {
+      verdict.millis = (System.nanoTime() - started) / 1_000_000L;
+    }
+  }
+
+  private Verdict runTests(Mutant mutant, List<Test> candidates, Verdict verdict) {
     ClassLoader mutated = fresh();
-    int ran = 0;
-    String unrepeatable = null;
     for (Test test : candidates) {
+      boolean each = baselines == null || eachFirst().exists();
       if (test.baseline == null && sharedBaseline(test)) {
         profile.sharedBaselines++;
       }
-      if (test.baseline == null) {
-        long before = System.nanoTime();
-        Outcome baseline = execute(test, false, -1, -1);
-        test.baselineMillis = (System.nanoTime() - before) / 1_000_000L;
-        profile.baselines++;
-        profile.baselineNanos += System.nanoTime() - before;
+      if (each && (test.baseline == null || test.once)) {
+        Outcome baseline = baseline(test);
         if (baseline.timedOut) {
-          write(mutant, "error", null, ran, started,
-              "its test " + test.name + " ran past its time without a mutant");
-          return false;
+          return verdict
+              .end("error", null, "its test " + test.name + " ran past its time without a mutant")
+              .untrusted();
         }
-        test.baseline = !baseline.failed;
         if (test.baseline) {
           // Once more: a test that leaves what fails it the next time (a
           // file it makes and never deletes) cannot tell a mutant from its
@@ -768,46 +994,62 @@ public final class SupercovStrongPass {
                 "supercov: " + test.name + " fails when run a second time: " + again.reason);
           }
         }
+        test.once = false;
         shareBaseline(test);
       }
-      if (!test.baseline) {
-        if (test.unrepeatable && unrepeatable == null) {
-          unrepeatable = test.name;
+      boolean known = test.baseline != null;
+      if (known && !test.baseline) {
+        if (test.unrepeatable && verdict.unrepeatable == null) {
+          verdict.unrepeatable = test.name;
         }
         continue;
       }
-      ran++;
+      verdict.ran++;
       long run = System.nanoTime();
       Outcome outcome = execute(test, true, mutant.file, mutant.index, mutated);
       profile.runs++;
       profile.runNanos += System.nanoTime() - run;
       profile.measuredMillis += test.measuredMillis;
-      if (ran == 1) {
+      if (verdict.ran == 1) {
         profile.firstRunNanos += System.nanoTime() - run;
       }
       if (outcome.timedOut && !retry && slow != null) {
         // Past the short limit: tried again alone, with the generous one,
         // in a round of its own. Its thread is left running; one such
         // thread at a time, or the JVM stops taking mutants.
-        markSlow(mutant);
         boolean another = abandoned != null && abandoned.isAlive();
         abandoned = outcome.worker;
-        return !another;
+        verdict.end(PAST_LIMIT, null, null);
+        if (!known) {
+          // It may take that long without a mutant: the next mutants' limit
+          // is then what this says.
+          boolean passed = !baseline(test).timedOut && test.baseline;
+          test.once = true;
+          if (passed) {
+            shareBaseline(test);
+          } else {
+            baselineFirst(test);
+            verdict.untrusted();
+          }
+        }
+        return another ? verdict.untrusted() : verdict;
       }
       if (outcome.timedOut) {
-        write(mutant, "timeout", test.name, ran, started, "ran past its time limit");
-        return false;
+        if (!known && (baseline(test).timedOut || !test.baseline)) {
+          // Not the mutant's doing, or this JVM's by now: no verdict here.
+          baselineFirst(test);
+          return verdict.untrusted();
+        }
+        return verdict.end("timeout", test.name, "ran past its time limit").untrusted();
       }
       if (outcome.mutantTimeout && !retry && slow != null) {
         // Past its evaluation limit once past the short time limit: tried
         // again in the round with the generous one, as a test past its time
         // is. Its thread ended with the error, so this JVM goes on.
-        markSlow(mutant);
-        return true;
+        return verdict.end(PAST_LIMIT, null, null);
       }
       if (outcome.mutantTimeout) {
-        write(mutant, "timeout", test.name, ran, started, "the mutant passed its evaluation limit");
-        return true;
+        return verdict.end("timeout", test.name, "the mutant passed its evaluation limit");
       }
       if (outcome.failed) {
         long confirm = System.nanoTime();
@@ -815,36 +1057,71 @@ public final class SupercovStrongPass {
         profile.confirmations++;
         profile.confirmNanos += System.nanoTime() - confirm;
         if (confirmation.failed || confirmation.timedOut) {
+          if (!each) {
+            baselineFirst(test);
+          }
           // The mutant left the JVM so that the test fails without it: no
           // verdict here, and a fresh JVM for the rest.
           System.err.println(
               "supercov: " + test.name + " fails without the mutant too after it ran: "
                   + confirmation.reason);
-          return false;
+          return verdict.untrusted();
         }
         // An allocating loop may run out of heap before its deadline.
         // Only classify a heap failure after the clean control above.
         if (outcome.heapExhausted) {
-          write(mutant, "timeout", test.name, ran, started, "the mutant exhausted the JVM heap");
-          return false;
+          return verdict
+              .end("timeout", test.name, "the mutant exhausted the JVM heap")
+              .untrusted();
         }
-        write(mutant, "killed", test.name, ran, started, outcome.reason);
-        return true;
+        if (!known) {
+          test.baseline = true;
+          test.once = true;
+          test.baselineMillis = (System.nanoTime() - confirm) / 1_000_000L;
+          shareBaseline(test);
+          // It has passed only after it failed: a test that fails the first
+          // time it is run would too. The mutant's doing fails it again.
+          long again = System.nanoTime();
+          Outcome repeated = execute(test, true, mutant.file, mutant.index, mutated);
+          profile.confirmations++;
+          profile.confirmNanos += System.nanoTime() - again;
+          if (repeated.timedOut) {
+            verdict.untrusted();
+          } else if (!repeated.failed && !repeated.mutantTimeout) {
+            System.err.println(
+                "supercov: " + test.name + " failed once and passed the second time with "
+                    + mutant.id + ": " + outcome.reason);
+            continue;
+          }
+        }
+        return verdict.end("killed", test.name, outcome.reason);
       }
     }
-    if (!missing.isEmpty()) {
-      // A candidate this JVM could not find may be the one that kills it.
-      write(mutant, "error", null, ran, started,
-          "its candidate test " + missing.get(0) + " was not found in the build's test JVM"
-              + (missing.size() > 1 ? " (and " + (missing.size() - 1) + " more)" : ""));
-      return true;
+    return verdict.end(SURVIVED, null, null);
+  }
+
+  /** Runs {@code test} without a mutant, and keeps whether it passed, and in what time. */
+  private Outcome baseline(Test test) {
+    long before = System.nanoTime();
+    Outcome outcome = execute(test, false, -1, -1);
+    test.baselineMillis = (System.nanoTime() - before) / 1_000_000L;
+    test.baseline = !outcome.failed && !outcome.timedOut;
+    profile.baselines++;
+    profile.baselineNanos += System.nanoTime() - before;
+    return outcome;
+  }
+
+  /** The file whose being there has each test run without a mutant first. */
+  private File eachFirst() {
+    return new File(baselines.getPath() + "-first");
+  }
+
+  /** From here on, the pass's JVMs run each test without a mutant first. */
+  private void baselineFirst(Test test) {
+    test.baseline = null;
+    if (baselines != null) {
+      taken(eachFirst());
     }
-    String reason = ran == 0 ? "no-passing-candidate" : null;
-    if (unrepeatable != null) {
-      reason = "its candidate " + unrepeatable + " fails when run a second time, so it was not run";
-    }
-    write(mutant, "survived", null, ran, started, reason);
-    return true;
   }
 
   /**
@@ -930,31 +1207,44 @@ public final class SupercovStrongPass {
     }
   }
 
+  /** What the other JVMs' baselines said, by test, as far as the file is read. */
+  private final Map<Integer, String[]> shared = new HashMap<>();
+  private long sharedRead = 0;
+
   /** Takes another JVM's baseline of {@code test}, where one ran: whether it did. */
   private boolean sharedBaseline(Test test) {
-    if (baselines == null || !baselines.isFile()) {
+    if (baselines == null) {
       return false;
     }
-    String prefix = test.index + "\t";
-    try (BufferedReader reader =
-        new BufferedReader(
-            new InputStreamReader(new FileInputStream(baselines), StandardCharsets.UTF_8))) {
-      String line;
-      while ((line = reader.readLine()) != null) {
-        String[] parts = line.split("\t", -1);
-        // A line cut short by a JVM still writing it says nothing yet.
-        if (!line.startsWith(prefix) || parts.length < 4) {
-          continue;
+    if (baselines.length() > sharedRead) {
+      try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(baselines, "r")) {
+        byte[] bytes = new byte[(int) (file.length() - sharedRead)];
+        file.seek(sharedRead);
+        file.readFully(bytes);
+        String text = new String(bytes, StandardCharsets.UTF_8);
+        // A line cut short by a JVM still writing it says nothing yet. Its
+        // characters are a byte each.
+        int whole = text.lastIndexOf('\n') + 1;
+        for (String line : text.substring(0, whole).split("\n")) {
+          String[] parts = line.split("\t", -1);
+          if (parts.length >= 5) {
+            shared.put(Integer.parseInt(parts[0]), parts);
+          }
         }
-        test.baselineMillis = Long.parseLong(parts[2]);
-        test.unrepeatable = parts[3].equals("1");
-        test.baseline = parts[1].equals("1");
-        return true;
+        sharedRead += whole;
+      } catch (IOException | NumberFormatException e) {
+        // Run it here instead.
       }
-    } catch (IOException | NumberFormatException e) {
-      // Run it here instead.
     }
-    return false;
+    String[] parts = shared.get(test.index);
+    if (parts == null) {
+      return false;
+    }
+    test.baselineMillis = Long.parseLong(parts[2]);
+    test.unrepeatable = parts[3].equals("1");
+    test.once = parts[4].equals("1");
+    test.baseline = parts[1].equals("1");
+    return true;
   }
 
   /** Gives this JVM's baseline of {@code test} to the others, in one write. */
@@ -964,7 +1254,7 @@ public final class SupercovStrongPass {
     }
     String line =
         test.index + "\t" + (test.baseline ? "1" : "0") + "\t" + test.baselineMillis + "\t"
-            + (test.unrepeatable ? "1" : "0") + "\n";
+            + (test.unrepeatable ? "1" : "0") + "\t" + (test.once ? "1" : "2") + "\n";
     try (FileOutputStream out = new FileOutputStream(baselines, true)) {
       out.write(line.getBytes(StandardCharsets.UTF_8));
     } catch (IOException e) {
@@ -1013,13 +1303,19 @@ public final class SupercovStrongPass {
             "supercov-strong-" + test.index);
     worker.setDaemon(true);
     worker.setContextClassLoader(loader);
-    worker.start();
     try {
+      worker.start();
       // A baseline gets a minute more than the generous limit: nothing has
       // measured it yet.
       worker.join(mutated ? test.limitMillis(retry) : test.limitMillis(true) + 60_000L);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
+    } catch (OutOfMemoryError error) {
+      // The test's allocations left this thread none: that is how it ended,
+      // once it has, its mutant off.
+      switches.off();
+      outcome.fail(error);
+      settle(worker);
     }
     if (worker.isAlive()) {
       outcome.timedOut = true;
@@ -1030,6 +1326,15 @@ public final class SupercovStrongPass {
     }
     switches.off();
     return outcome;
+  }
+
+  /** Gives a test whose mutant is off now {@link #END_MILLIS} to end. */
+  private static void settle(Thread worker) {
+    try {
+      worker.join(END_MILLIS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
   }
 
   /** A loader's copy of the runtime's switches, reached reflectively. */
@@ -1215,8 +1520,7 @@ public final class SupercovStrongPass {
     }
   }
 
-  private void write(Mutant mutant, String status, String killedBy, int ran, long started, String reason)
-      throws IOException {
+  private void write(Mutant mutant, Verdict verdict) throws IOException {
     boolean partial = mutant.modules.size() > 1;
     StringBuilder line = new StringBuilder();
     line.append('{');
@@ -1229,16 +1533,16 @@ public final class SupercovStrongPass {
     }
     json(line, mutant.id);
     line.append(",\"status\":");
-    json(line, status);
-    if (killedBy != null) {
+    json(line, verdict.status);
+    if (verdict.killedBy != null) {
       line.append(",\"killedBy\":");
-      json(line, killedBy);
+      json(line, verdict.killedBy);
     }
-    line.append(",\"tests\":").append(ran);
-    line.append(",\"durationMs\":").append((System.nanoTime() - started) / 1_000_000L);
-    if (reason != null) {
+    line.append(",\"tests\":").append(verdict.ran);
+    line.append(",\"durationMs\":").append(verdict.millis);
+    if (verdict.reason != null) {
       line.append(",\"reason\":");
-      json(line, reason);
+      json(line, verdict.reason);
     }
     line.append("}\n");
     byte[] bytes = line.toString().getBytes(StandardCharsets.UTF_8);

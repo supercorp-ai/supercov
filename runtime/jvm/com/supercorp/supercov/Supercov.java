@@ -109,11 +109,24 @@ public final class Supercov {
     /// a parameter source, a static initializer) rather than a test's: every
     /// test of the class runs after it, so every one is credited with it.
     boolean setup = false;
+    /// When the test started, and how long it took; below 0 until it ends.
+    final long started = System.nanoTime();
+    long millis = -1;
     final List<int[]> probes = new ArrayList<>();
     final List<long[]> vectors = new ArrayList<>();
 
     Record(String name) {
       this.name = name;
+    }
+
+    void end(String how) {
+      status = how;
+      millis = (System.nanoTime() - started) / 1_000_000L;
+    }
+
+    /** How it ended, and in how long: {@code passed@12}. */
+    String ended() {
+      return setup ? SETUP + status : millis < 0 ? status : status + "@" + millis;
     }
   }
 
@@ -211,11 +224,11 @@ public final class Supercov {
     if (overlapped) {
       Integer mine = concurrentRecord.get();
       if (mine != null && mine >= 0 && mine < records.size()) {
-        records.get(mine).status = status;
+        records.get(mine).end(status);
       }
       concurrentRecord.remove();
     } else if (current >= 0 && current < records.size()) {
-      records.get(current).status = status;
+      records.get(current).end(status);
     }
     harvest();
     open = Math.max(0, open - 1);
@@ -626,7 +639,7 @@ public final class Supercov {
         byte[] name = record.name.getBytes("UTF-8");
         putLong(out, name.length);
         out.write(name);
-        byte[] status = ((record.setup ? SETUP : "") + record.status).getBytes("UTF-8");
+        byte[] status = record.ended().getBytes("UTF-8");
         putLong(out, status.length);
         out.write(status);
         // Whether the probes below are this test's own. Every JUnit Platform

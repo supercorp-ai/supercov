@@ -3615,6 +3615,7 @@ mod tests {
     #[test]
     fn a_test_run_again_is_numbered() {
         let test = |name: &str| crate::owned_evidence::OwnedTestEvidence {
+            duration_ms: None,
             name: name.to_owned(),
             ..Default::default()
         };
@@ -3663,6 +3664,7 @@ mod tests {
         probes: &[(u32, u32)],
     ) -> crate::owned_evidence::OwnedTestEvidence {
         crate::owned_evidence::OwnedTestEvidence {
+            duration_ms: None,
             name: name.to_owned(),
             status: status.to_owned(),
             probes: probes.iter().copied().collect(),
@@ -3681,6 +3683,7 @@ mod tests {
     #[test]
     fn setups_several_jvms_recorded_are_merged() {
         let test = |name: &str| crate::owned_evidence::OwnedTestEvidence {
+            duration_ms: None,
             name: name.to_owned(),
             status: "passed".to_owned(),
             ..Default::default()
@@ -5543,6 +5546,7 @@ mod tests {
         merge_setups(&mut evidence);
         assert!(evidence.tests.is_empty());
         let setup = |status: &str| crate::owned_evidence::OwnedTestEvidence {
+            duration_ms: None,
             name: "A".to_owned(),
             status: status.to_owned(),
             ..Default::default()
@@ -5570,6 +5574,7 @@ mod tests {
     fn value_probes_are_added_to_the_snapshot_of_the_test_that_saw_them() {
         use crate::owned_evidence::{OwnedEvidence, OwnedTestEvidence};
         let test = |name: &str, unattributed: bool, probes: &[(u32, u32)]| OwnedTestEvidence {
+            duration_ms: None,
             name: name.to_owned(),
             status: "passed".to_owned(),
             unattributed,
