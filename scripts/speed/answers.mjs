@@ -13,13 +13,13 @@
 // not to change what Supercov measures leaves two runs' files equal byte for
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
 import { allMutants } from './mutant-pages.mjs';
+import { readArchive } from './archive.mjs';
 import { eventsOfColumns } from '../../runtime/javascript/snapshots.mjs';
 import assert from 'node:assert/strict';
 import { constants as bufferConstants } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { execFile, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
-import { gunzipSync } from 'node:zlib';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -148,22 +148,12 @@ function largeEntry(entries, path, bytes) {
   }
 }
 
-// Evidence archive: SUPERCOV-EVIDENCE-3, then entries of a 4-byte length, a
-// JSON header naming `path` and `bytes`, and the bytes.
 function archive() {
-  const data = gunzipSync(readFileSync(join(runDir, 'evidence.raw.gz')));
-  let at = data.indexOf(10) + 1;
   const entries = [];
-  while (at < data.length) {
-    const length = data.readUInt32BE(at);
-    at += 4;
-    const header = JSON.parse(data.subarray(at, at + length).toString());
-    at += length;
-    const bytes = data.subarray(at, at + header.bytes);
+  for (const { path, bytes } of readArchive(join(runDir, 'evidence.raw.gz'))) {
     if (bytes.length > bufferConstants.MAX_STRING_LENGTH ||
-        (header.path.endsWith('.mcdc.jsonl') && bytes.includes(compactField))) largeEntry(entries, header.path, bytes);
-    else entries.push({ path: header.path, text: bytes.toString() });
-    at += header.bytes;
+        (path.endsWith('.mcdc.jsonl') && bytes.includes(compactField))) largeEntry(entries, path, bytes);
+    else entries.push({ path, text: bytes.toString() });
   }
   return entries;
 }

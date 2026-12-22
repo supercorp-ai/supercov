@@ -14,7 +14,7 @@ use supercov_engine::jvm_instrumenter::{
 };
 use supercov_engine::owned_evidence::{
     OwnedRunInputs, OwnedTestOutcome, build_frontend_run, jvm_coverage_model, jvm_declaration,
-    read_evidence,
+    read_ends, read_evidence,
 };
 
 mod common;
@@ -59,11 +59,6 @@ fn instrumented_java_compiles_and_reports_what_actually_ran() {
     let root = temporary("frontend");
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../runtime/jvm/com/supercorp/supercov/Supercov.java");
-    write(
-        &root,
-        "com/supercorp/supercov/Supercov.java",
-        &std::fs::read_to_string(runtime).expect("runtime source"),
-    );
 
     let mut next = 0;
     let mut decisions = 0;
@@ -80,6 +75,13 @@ fn instrumented_java_compiles_and_reports_what_actually_ran() {
     // The harness a generator will produce; written by hand here so the
     // instrumenter is what is under test.
     let probes = obligations.probes.len() + 1;
+    write(
+        &root,
+        "com/supercorp/supercov/Supercov.java",
+        &std::fs::read_to_string(runtime)
+            .expect("runtime source")
+            .replace("PROBE_COUNT = 0;", &format!("PROBE_COUNT = {probes};")),
+    );
     let widths = obligations
         .decision_widths
         .iter()
@@ -94,7 +96,7 @@ fn instrumented_java_compiles_and_reports_what_actually_ran() {
 
 public class Harness {{
     public static void main(String[] args) throws Exception {{
-        Supercov.arm({probes}, new int[] {{{widths}}});
+        Supercov.arm(new int[] {{{widths}}});
         Supercov.enterTest("testZero");
         Classify.classify(0, false);
         Supercov.exitTest();
@@ -142,12 +144,17 @@ public class Harness {{
 
     // The JVM transport is the same shape as Go's, so the same reader decodes
     // it. One format for every language is what keeps the report honest.
-    let evidence = read_evidence(&std::fs::read(root.join("evidence.bin")).expect("evidence"))
+    let mut evidence = read_evidence(&std::fs::read(root.join("evidence.bin")).expect("evidence"))
         .expect("decode");
+    read_ends(&mut evidence, &obligations.probes);
     assert_eq!(evidence.tests.len(), 2);
     assert_eq!(evidence.widths, [2]);
 
-    let vectors = &evidence.decision_vectors[0];
+    let vectors = evidence
+        .tests
+        .iter()
+        .flat_map(|test| test.vectors.iter().map(|vector| vector.key))
+        .collect::<Vec<_>>();
     let unpack = |key: u64| {
         (
             key & 0xFF_FFFF,
@@ -214,21 +221,6 @@ fn instrumented_kotlin_compiles_and_reports_what_actually_ran() {
     let root = temporary("kotlin");
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../runtime/jvm/com/supercorp/supercov/Supercov.java");
-    write(
-        &root,
-        "com/supercorp/supercov/Supercov.java",
-        &std::fs::read_to_string(runtime).expect("runtime source"),
-    );
-    let compiled = Command::new(&javac)
-        .args(["-d", "classes", "com/supercorp/supercov/Supercov.java"])
-        .current_dir(&root)
-        .output()
-        .unwrap();
-    assert!(
-        compiled.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
 
     let mut next = 0;
     let mut decisions = 0;
@@ -244,6 +236,23 @@ fn instrumented_kotlin_compiles_and_reports_what_actually_ran() {
     write(&root, "Classify.kt", &instrumented);
 
     let probes = obligations.probes.len() + 1;
+    write(
+        &root,
+        "com/supercorp/supercov/Supercov.java",
+        &std::fs::read_to_string(runtime)
+            .expect("runtime source")
+            .replace("PROBE_COUNT = 0;", &format!("PROBE_COUNT = {probes};")),
+    );
+    let compiled = Command::new(&javac)
+        .args(["-d", "classes", "com/supercorp/supercov/Supercov.java"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
     let widths = obligations
         .decision_widths
         .iter()
@@ -257,7 +266,7 @@ fn instrumented_kotlin_compiles_and_reports_what_actually_ran() {
             r#"import com.supercorp.supercov.Supercov
 
 fun main() {{
-    Supercov.arm({probes}, intArrayOf({widths}))
+    Supercov.arm(intArrayOf({widths}))
     Supercov.enterTest("testZero")
     Classify.classify(0, false)
     Supercov.exitTest()
@@ -300,11 +309,14 @@ fun main() {{
         String::from_utf8_lossy(&run.stderr)
     );
 
-    let evidence = read_evidence(&std::fs::read(root.join("evidence.bin")).expect("evidence"))
+    let mut evidence = read_evidence(&std::fs::read(root.join("evidence.bin")).expect("evidence"))
         .expect("decode");
+    read_ends(&mut evidence, &obligations.probes);
     assert_eq!(evidence.widths, [2]);
-    let seen = evidence.decision_vectors[0]
+    let seen = evidence
+        .tests
         .iter()
+        .flat_map(|test| test.vectors.iter().map(|vector| vector.key))
         .map(|key| {
             (
                 key & 0xFF_FFFF,
@@ -397,11 +409,6 @@ fn the_platform_listener_attributes_coverage_without_touching_test_source() {
     let root = temporary("junit");
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../runtime/jvm/com/supercorp/supercov/Supercov.java");
-    write(
-        &root,
-        "com/supercorp/supercov/Supercov.java",
-        &std::fs::read_to_string(runtime).expect("runtime source"),
-    );
     let listener = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../runtime/jvm/com/supercorp/supercov/SupercovListener.java");
     write(
@@ -433,6 +440,13 @@ fn the_platform_listener_attributes_coverage_without_touching_test_source() {
     write(&root, "CalculatorTest.java", SUITE);
 
     let probes = obligations.probes.len() + 1;
+    write(
+        &root,
+        "com/supercorp/supercov/Supercov.java",
+        &std::fs::read_to_string(runtime)
+            .expect("runtime source")
+            .replace("PROBE_COUNT = 0;", &format!("PROBE_COUNT = {probes};")),
+    );
     let widths = obligations
         .decision_widths
         .iter()
@@ -446,7 +460,6 @@ fn the_platform_listener_attributes_coverage_without_touching_test_source() {
             r#"package com.supercorp.supercov;
 
 public final class SupercovConfig {{
-    public static final int PROBES = {probes};
     public static final int[] WIDTHS = new int[] {{{widths}}};
     public static final String EVIDENCE = "evidence";
 }}
@@ -511,7 +524,9 @@ public final class SupercovConfig {{
         .filter(|path| path.extension().is_some_and(|kind| kind == "bin"))
         .collect::<Vec<_>>();
     assert_eq!(written.len(), 1, "{written:?}");
-    let evidence = read_evidence(&std::fs::read(&written[0]).expect("evidence")).expect("decode");
+    let mut evidence =
+        read_evidence(&std::fs::read(&written[0]).expect("evidence")).expect("decode");
+    read_ends(&mut evidence, &obligations.probes);
     let named = evidence
         .tests
         .iter()
@@ -647,7 +662,9 @@ fn every_test_records_a_vector_it_produces() {
     write(
         &root,
         "com/supercorp/supercov/Supercov.java",
-        &std::fs::read_to_string(runtime).expect("runtime"),
+        &std::fs::read_to_string(runtime)
+            .expect("runtime")
+            .replace("PROBE_COUNT = 0;", "PROBE_COUNT = 4;"),
     );
     write(
         &root,
@@ -656,7 +673,7 @@ fn every_test_records_a_vector_it_produces() {
 
 public class Driver {
     public static void main(String[] args) throws Exception {
-        Supercov.arm(4, new int[] {2});
+        Supercov.arm(new int[] {2});
         for (String name : new String[] {"first", "second", "third"}) {
             Supercov.enterTest(name);
             // `a && b` with both operands true: one vector, the same each time.
@@ -735,7 +752,9 @@ fn concurrent_tests_lose_attribution_rather_than_get_it_wrong() {
     write(
         &root,
         "com/supercorp/supercov/Supercov.java",
-        &std::fs::read_to_string(runtime).expect("runtime"),
+        &std::fs::read_to_string(runtime)
+            .expect("runtime")
+            .replace("PROBE_COUNT = 0;", "PROBE_COUNT = 4;"),
     );
     write(
         &root,
@@ -745,7 +764,7 @@ import java.util.concurrent.CountDownLatch;
 
 public class Driver {
     public static void main(String[] args) throws Exception {
-        Supercov.arm(4, new int[] {2});
+        Supercov.arm(new int[] {2});
         // Both tests are open at once: the latch makes the overlap certain
         // rather than a race the test hopes to lose.
         CountDownLatch bothStarted = new CountDownLatch(2);
@@ -1793,5 +1812,162 @@ fn the_runtime_compiles_at_the_oldest_release_a_project_may_ask_for() {
         compile.status.success(),
         "the runtime must compile at release 8:\n{complaint}"
     );
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A mutation run's JVMs end although a test leaves threads and a security
+/// manager that refuses the exit, and a test's own security manager works in
+/// a mutant's class loader: gson's `ReflectionAccessTest` broke both, so its
+/// run decided every mutant and then waited forever.
+#[test]
+fn a_mutant_jvm_ends_whatever_its_tests_left() {
+    let _building = common::building();
+    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
+        common::skip("jvm", "no JDK found");
+        return;
+    };
+    let root = temporary("strong-end");
+    let runtime =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/jvm/com/supercorp/supercov");
+    for name in ["Supercov.java", "SupercovStrongPass.java"] {
+        write(
+            &root,
+            &format!("com/supercorp/supercov/{name}"),
+            &std::fs::read_to_string(runtime.join(name)).expect("runtime"),
+        );
+    }
+    write(
+        &root,
+        "com/supercorp/supercov/Driver.java",
+        r#"package com.supercorp.supercov;
+
+public class Driver implements SupercovStrongPass.Executor {
+  @Override
+  public boolean resolve(SupercovStrongPass.Test test) {
+    return true;
+  }
+
+  @Override
+  public void execute(SupercovStrongPass.Test test, SupercovStrongPass.Outcome outcome)
+      throws Throwable {
+    Class.forName(test.className, true, Thread.currentThread().getContextClassLoader())
+        .getMethod(test.name)
+        .invoke(null);
+  }
+
+  public static void main(String[] args) {
+    if (args.length == 0) {
+      SupercovStrongPass.runEverywhere(new Driver(), "com.supercorp.supercov.Driver");
+    } else {
+      SupercovStrongPass.minion(new Driver(), args);
+    }
+  }
+}
+"#,
+    );
+    write(
+        &root,
+        "Suite.java",
+        r#"import java.security.Permission;
+
+public class Suite {
+  static class Loaded {}
+
+  static void install(SecurityManager manager) {
+    try {
+      System.setSecurityManager(manager);
+    } catch (UnsupportedOperationException newerJdk) {
+      // Nothing to leave behind.
+    }
+  }
+
+  public static void restores() {
+    final Permission refused = new RuntimePermission("refused");
+    install(new SecurityManager() {
+      @Override
+      public void checkPermission(Permission asked) {
+        if (refused.equals(asked)) {
+          throw new SecurityException("refused");
+        }
+      }
+    });
+    try {
+      new Loaded();
+    } finally {
+      install(null);
+    }
+  }
+
+  public static void leaves() {
+    Thread left = new Thread(() -> {
+      while (true) {
+        java.util.concurrent.locks.LockSupport.park();
+      }
+    });
+    left.setDaemon(false);
+    left.start();
+    install(new SecurityManager() {
+      @Override
+      public void checkPermission(Permission asked) {}
+
+      @Override
+      public void checkExit(int status) {
+        throw new SecurityException("no exit");
+      }
+    });
+  }
+}
+"#,
+    );
+    let compile = Command::new(&javac)
+        .args(["-nowarn", "-d", "out", "Suite.java"])
+        .args(
+            ["Supercov", "SupercovStrongPass", "Driver"]
+                .map(|name| format!("com/supercorp/supercov/{name}.java")),
+        )
+        .current_dir(&root)
+        .output()
+        .expect("javac");
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    write(
+        &root,
+        "pass/plan",
+        "T\t0\tSuite\trestores\t1\nT\t1\tSuite\tleaves\t1\nM\t0\tfirst\t0\t0\t.\t0\nM\t1\tsecond\t0\t1\t.\t1\n",
+    );
+    let mut pass = Command::new(&java)
+        .args(["-cp", "out", "com.supercorp.supercov.Driver"])
+        .current_dir(&root)
+        .env("SUPERCOV_STRONG_JVM_PLAN", root.join("pass/plan"))
+        .env("SUPERCOV_STRONG_RESULTS", root.join("pass/results"))
+        .env("SUPERCOV_STRONG_CLAIMS", root.join("pass/claims"))
+        .env("SUPERCOV_STRONG_JVMS", "2")
+        .spawn()
+        .expect("java");
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = pass.try_wait().expect("wait") {
+            break Some(status);
+        }
+        if started.elapsed().as_secs() > 60 {
+            pass.kill().ok();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the pass did not end: {status:?}"
+    );
+    let results = std::fs::read_to_string(root.join("pass/results")).expect("results");
+    for id in ["first", "second"] {
+        assert!(
+            results.contains(&format!(r#""id":"{id}","status":"survived""#)),
+            "{results}"
+        );
+    }
     std::fs::remove_dir_all(root).ok();
 }

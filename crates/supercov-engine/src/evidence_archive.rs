@@ -5,7 +5,10 @@
 //! paths must be canonical and sorted, headers must use the exact canonical
 //! JSON encoding, and a gzip member may not hide trailing data.
 
-use crate::fault_fs::{self as fs, OpenOptions};
+use crate::{
+    fault_fs::{self as fs, OpenOptions},
+    result_ids,
+};
 use std::{
     collections::BTreeSet,
     io::{self, BufReader, BufWriter, Read, Write},
@@ -61,6 +64,7 @@ pub enum EvidenceArchiveError {
     InvalidMagic,
     InvalidHeader(&'static str),
     InvalidPath(String),
+    InvalidResultIds(String),
     DuplicatePath(String),
     UnsortedPath { previous: String, current: String },
     MissingManifest,
@@ -87,6 +91,12 @@ impl std::fmt::Display for EvidenceArchiveError {
                 write!(
                     formatter,
                     "invalid Supercov evidence archive path: {path:?}"
+                )
+            }
+            Self::InvalidResultIds(path) => {
+                write!(
+                    formatter,
+                    "Supercov evidence archive entry {path} refers to an id the archive does not hold"
                 )
             }
             Self::DuplicatePath(path) => {
@@ -151,19 +161,32 @@ pub struct EvidenceArchiveEntry {
 
 /// Each test's record as `results/<index>/mcdc.json`, serialized side by
 /// side: on a suite of many tests the serializing is most of an archive's
-/// time. In order, so the archive is the one a loop would write.
+/// time. In order, so the archive is the one a loop would write. Where the
+/// records name the manifest's ids over and over, the ids are an entry of
+/// their own that the records refer to; see `result_ids`.
 pub(crate) fn test_result_entries(
+    manifest: &crate::coverage_report::CoverageManifest,
     results: &[crate::coverage_report::RawTestResult],
 ) -> impl Iterator<Item = EvidenceArchiveEntry> {
-    crate::threads::parallel_map(results, |result| {
-        serde_json::to_vec(result).expect("plain data serializes")
+    let ids = result_ids::repeated(manifest, results);
+    let packer = ids.as_deref().map(result_ids::Packer::new);
+    ids.map(|ids| EvidenceArchiveEntry {
+        path: result_ids::RESULT_IDS_ENTRY.into(),
+        contents: serde_json::to_vec(&ids).expect("plain data serializes"),
     })
     .into_iter()
-    .enumerate()
-    .map(|(index, contents)| EvidenceArchiveEntry {
-        path: format!("results/{index:08}/mcdc.json"),
-        contents,
-    })
+    .chain(
+        crate::threads::parallel_map(results, |result| match &packer {
+            Some(packer) => packer.pack(result),
+            None => serde_json::to_vec(result).expect("plain data serializes"),
+        })
+        .into_iter()
+        .enumerate()
+        .map(|(index, contents)| EvidenceArchiveEntry {
+            path: format!("results/{index:08}/mcdc.json"),
+            contents,
+        }),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -510,6 +533,7 @@ pub(crate) fn write_archive_resolving(
         destination,
         EVIDENCE_ARCHIVE_SCHEMA_VERSION,
         EVIDENCE_ARCHIVE_MAGIC,
+        true,
         fault,
         contents,
     )
@@ -525,7 +549,8 @@ pub(crate) fn write_archive_with_fault(
 }
 
 /// `write_archive` for entries `canonicalize_entries` already put in order,
-/// borrowed: what the archive is written from can be read meanwhile.
+/// borrowed: what the archive is written from can be read meanwhile. It is
+/// not synced to the disk: publication copies it, and syncs the copy.
 pub(crate) fn write_canonical_archive(
     entries: &[EvidenceArchiveEntry],
     destination: &Path,
@@ -546,6 +571,7 @@ pub(crate) fn write_canonical_archive(
         destination,
         EVIDENCE_ARCHIVE_SCHEMA_VERSION,
         EVIDENCE_ARCHIVE_MAGIC,
+        false,
         None,
         original_contents,
     )
@@ -556,6 +582,7 @@ fn write_entries(
     destination: &Path,
     schema_version: u32,
     magic: &str,
+    durable: bool,
     fault: Option<EvidenceArchiveWriteFault>,
     contents: impl FnMut(&EvidenceArchiveEntry) -> Option<PackedEntry>,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
@@ -590,12 +617,16 @@ fn write_entries(
         // Finishing flushed the buffer, so nothing is left in it.
         let (faulting, _) = gzip.finish()?.into_parts();
         let file = faulting.inner;
-        fs::sync_all(&file)?;
+        if durable {
+            fs::sync_all(&file)?;
+        }
         let compressed_bytes = fs::file_metadata(&file)?.len();
         drop(file);
         // fault-site: evidence-archive.write-entries.rename
         fs::rename(&temporary, destination)?;
-        sync_directory(parent);
+        if durable {
+            sync_directory(parent);
+        }
         Ok(EvidenceArchiveMetadata {
             schema_version,
             format: "framed+gzip",
@@ -632,6 +663,7 @@ fn read_framed_entries<R: Read>(
     let mut seen = BTreeSet::new();
     let mut previous: Option<String> = None;
     let mut discarded = Vec::new();
+    let mut result_ids = None;
     loop {
         let mut encoded_size = [0; 4];
         let first = reader.read(&mut encoded_size[..1])?;
@@ -678,7 +710,10 @@ fn read_framed_entries<R: Read>(
         seen.insert(header.path.clone());
         let payload_size = header.bytes as usize;
         previous = Some(header.path.clone());
-        if retain(&header.path) {
+        // The ids are the archive's own, read whatever is asked for and shown
+        // to no caller: each record is handed on with its ids back in it.
+        let ids = header.path == result_ids::RESULT_IDS_ENTRY;
+        if ids || retain(&header.path) {
             // Read as the bytes arrive: a damaged header's size is never
             // allocated up front.
             let mut contents = Vec::with_capacity(payload_size.min(64 << 20));
@@ -689,6 +724,17 @@ fn read_framed_entries<R: Read>(
                 .map_err(EvidenceArchiveError::Io)?;
             if contents.len() != payload_size {
                 return Err(EvidenceArchiveError::Truncated("payload"));
+            }
+            if ids {
+                result_ids = Some(result_ids::Ids::read(&contents)?);
+                continue;
+            }
+            if let Some(ids) = &result_ids
+                && header.path.starts_with("results/")
+            {
+                contents = ids
+                    .unpack(&contents)
+                    .ok_or_else(|| EvidenceArchiveError::InvalidResultIds(header.path.clone()))?;
             }
             visit(EvidenceArchiveEntry {
                 path: header.path,
@@ -827,17 +873,24 @@ const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 255];
 /// input side by side, as pigz does, written after a [`GZIP_HEADER`]. Each
 /// piece is raw deflate from a fresh compressor, ended by a sync flush and
 /// the last by the final block, so the pieces join into one deflate stream;
-/// their CRCs combine into the member's.
+/// their CRCs combine into the member's. A piece is compressed from when it
+/// is whole, while the rest of the input is still being written.
 struct ParallelGzip<W: Write> {
     inner: W,
-    pending: Vec<u8>,
+    /// The piece being filled. It is held once full, until more input says it
+    /// is not the last.
+    filling: Vec<u8>,
+    /// The pieces being compressed, in order.
+    running: std::collections::VecDeque<crate::threads::Thread<Compressed>>,
     crc: crc32fast::Hasher,
     total: u64,
     piece: usize,
     threads: usize,
 }
 
-const PARALLEL_GZIP_PIECE: usize = 4 << 20;
+type Compressed = (Vec<u8>, crc32fast::Hasher);
+
+const PARALLEL_GZIP_PIECE: usize = 1 << 20;
 
 /// How many pieces a `ParallelGzip` compresses at once: one per core.
 fn parallel_gzip_threads() -> usize {
@@ -851,11 +904,12 @@ impl<W: Write> ParallelGzip<W> {
         Self::with_pieces(inner, PARALLEL_GZIP_PIECE, parallel_gzip_threads())
     }
 
-    /// Pieces of `piece` bytes, `threads` of them to a batch.
+    /// Pieces of `piece` bytes, `threads` of them at once.
     fn with_pieces(inner: W, piece: usize, threads: usize) -> Self {
         Self {
             inner,
-            pending: Vec::new(),
+            filling: Vec::new(),
+            running: std::collections::VecDeque::new(),
             crc: crc32fast::Hasher::new(),
             total: 0,
             piece,
@@ -863,31 +917,24 @@ impl<W: Write> ParallelGzip<W> {
         }
     }
 
-    /// Compress the pieces of `input`, the last ending the stream when
-    /// `last`, and write them in order. `input` is never empty: a batch is
-    /// written once more than a batch is held, and the rest when it is.
-    fn compress(&mut self, input: &[u8], last: bool) -> io::Result<()> {
-        let pieces = input.chunks(self.piece).collect::<Vec<_>>();
-        let count = pieces.len();
-        let compressed = std::thread::scope(|scope| {
-            let handles = pieces
-                .iter()
-                .enumerate()
-                .map(|(index, piece)| {
-                    let ends = last && index + 1 == count;
-                    crate::threads::spawn_scoped(scope, move || {
-                        let mut crc = crc32fast::Hasher::new();
-                        crc.update(piece);
-                        (deflate_piece(piece, ends), crc)
-                    })
-                })
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap_or_else(crate::threads::rethrow))
-                .collect::<Vec<_>>()
-        });
-        compressed.into_iter().try_for_each(|(bytes, crc)| {
+    /// Start compressing the piece held, the last ending the stream, once
+    /// fewer than `threads` are.
+    fn compress(&mut self, last: bool) -> io::Result<()> {
+        self.write_until(self.threads - 1)?;
+        let piece = std::mem::take(&mut self.filling);
+        self.running.push_back(crate::threads::spawn(move || {
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(&piece);
+            (deflate_piece(&piece, last), crc)
+        }));
+        Ok(())
+    }
+
+    /// Write the oldest pieces, compressed, until `left` are being.
+    fn write_until(&mut self, left: usize) -> io::Result<()> {
+        let written = self.running.len().saturating_sub(left);
+        self.running.drain(..written).try_for_each(|piece| {
+            let (bytes, crc) = piece.join().unwrap_or_else(crate::threads::rethrow);
             self.inner.write_all(&bytes)?;
             self.crc.combine(&crc);
             Ok(())
@@ -901,10 +948,8 @@ impl<W: Write> ParallelGzip<W> {
         if piece.len < 64 * 1024 {
             return self.write_all(&piece.unpack());
         }
-        let mut pending = std::mem::take(&mut self.pending);
-        self.compress(&pending, false)?;
-        pending.clear();
-        self.pending = pending;
+        self.compress(false)?;
+        self.write_until(0)?;
         self.inner.write_all(&piece.deflated)?;
         self.crc.combine(&piece.crc);
         self.total += piece.len as u64;
@@ -912,12 +957,8 @@ impl<W: Write> ParallelGzip<W> {
     }
 
     fn finish(mut self) -> io::Result<W> {
-        let pending = std::mem::take(&mut self.pending);
-        if pending.is_empty() {
-            self.inner.write_all(&deflate_piece(&[], true))?;
-        } else {
-            self.compress(&pending, true)?;
-        }
+        self.compress(true)?;
+        self.write_until(0)?;
         let crc = self.crc.clone().finalize();
         self.inner.write_all(&crc.to_le_bytes())?;
         // ISIZE is the input's length modulo 2^32.
@@ -929,26 +970,18 @@ impl<W: Write> ParallelGzip<W> {
 
 impl<W: Write> Write for ParallelGzip<W> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let batch = self.piece * self.threads;
         let mut rest = buffer;
-        // Hold one batch for the final block. Large entries can then be
-        // compressed straight from the caller's slice without copying their
-        // remaining bytes into a fresh buffer after every batch.
-        if !self.pending.is_empty() && rest.len() > batch - self.pending.len() {
-            let (fill, tail) = rest.split_at(batch - self.pending.len());
-            self.pending.extend_from_slice(fill);
-            let mut pending = std::mem::take(&mut self.pending);
-            self.compress(&pending, false)?;
-            pending.clear();
-            self.pending = pending;
+        while !rest.is_empty() {
+            if self.filling.len() == self.piece {
+                self.compress(false)?;
+            }
+            if self.filling.is_empty() {
+                self.filling.reserve_exact(self.piece);
+            }
+            let (fill, tail) = rest.split_at(rest.len().min(self.piece - self.filling.len()));
+            self.filling.extend_from_slice(fill);
             rest = tail;
         }
-        while rest.len() > batch {
-            let (piece, tail) = rest.split_at(batch);
-            self.compress(piece, false)?;
-            rest = tail;
-        }
-        self.pending.extend_from_slice(rest);
         self.total += buffer.len() as u64;
         Ok(buffer.len())
     }
@@ -1304,6 +1337,51 @@ mod tests {
         assert!(matches!(
             read_archive_schema_version(&root.join("missing.raw.gz")),
             Err(EvidenceArchiveError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A record names an id by its place in the archive's own list: a list
+    /// that is none, or a place that is not in it, fails the read.
+    #[test]
+    fn a_record_that_refers_to_no_id_fails_the_archive() {
+        let root = temporary_directory("archive-ids");
+        let destination = root.join("evidence.raw.gz");
+        let read = |ids: &[u8], record: &[u8]| {
+            let mut entries = identity_entries();
+            entries.extend([
+                EvidenceArchiveEntry {
+                    path: result_ids::RESULT_IDS_ENTRY.into(),
+                    contents: ids.to_vec(),
+                },
+                EvidenceArchiveEntry {
+                    path: "results/00000000/mcdc.json".into(),
+                    contents: record.to_vec(),
+                },
+            ]);
+            write_archive(entries, &destination).unwrap();
+            let mut read = Vec::new();
+            read_archive_each(
+                &destination,
+                |path| path.starts_with("result"),
+                |entry| {
+                    read.push((entry.path, entry.contents));
+                    Ok(())
+                },
+            )
+            .map(|_| read)
+        };
+        assert_eq!(
+            read(br#"["a","b"]"#, b"\"\x01\x02\"").unwrap(),
+            [("results/00000000/mcdc.json".to_owned(), br#""b""#.to_vec())]
+        );
+        assert!(matches!(
+            read(br#"["a","b"]"#, b"\"\x01\x04\""),
+            Err(EvidenceArchiveError::InvalidResultIds(path)) if path == "results/00000000/mcdc.json"
+        ));
+        assert!(matches!(
+            read(b"{}", b"\"\""),
+            Err(EvidenceArchiveError::Json(_))
         ));
         fs::remove_dir_all(root).unwrap();
     }
@@ -1804,6 +1882,7 @@ mod tests {
             EvidenceArchiveError::InvalidMagic,
             EvidenceArchiveError::InvalidHeader("version"),
             EvidenceArchiveError::InvalidPath("../x".into()),
+            EvidenceArchiveError::InvalidResultIds("results/00000000/mcdc.json".into()),
             EvidenceArchiveError::DuplicatePath("a".into()),
             EvidenceArchiveError::UnsortedPath {
                 previous: "b".into(),
@@ -1825,6 +1904,7 @@ mod tests {
                 "unsupported Supercov evidence archive",
                 "invalid Supercov evidence archive header: version",
                 "invalid Supercov evidence archive path: \"../x\"",
+                "Supercov evidence archive entry results/00000000/mcdc.json refers to an id the archive does not hold",
                 "duplicate Supercov evidence archive path: a",
                 "unsorted Supercov evidence archive paths: b before a",
                 "Supercov evidence archive is missing manifest.json",
@@ -2072,9 +2152,10 @@ mod tests {
             .unwrap();
             assert!(matches!(error, EvidenceArchiveError::Io(_)));
         }
-        // More than a batch written: the batch is compressed then, and fails.
+        // More pieces written than are compressed at once: the first is
+        // written then, and fails.
         let mut gzip = ParallelGzip::with_pieces(full(0), 16, 2);
-        filled(gzip.write_all(&noise(40, 3)).unwrap_err());
+        filled(gzip.write_all(&noise(80, 3)).unwrap_err());
         // An empty stream, and a stream of input, failing as they finish.
         filled(
             ParallelGzip::with_pieces(full(0), 16, 2)
@@ -2114,7 +2195,7 @@ mod tests {
         }
     }
 
-    /// An archive larger than a batch is compressed as it is written, and a
+    /// An archive of more pieces than are compressed at once is written as it goes, and a
     /// disk already full fails it there, leaving nothing.
     #[test]
     fn an_archive_larger_than_a_batch_fails_as_it_is_written() {
@@ -2123,7 +2204,7 @@ mod tests {
         let mut entries = identity_entries();
         entries.push(entry(
             "noise.bin",
-            &noise(PARALLEL_GZIP_PIECE * parallel_gzip_threads() + 1, 9),
+            &noise(PARALLEL_GZIP_PIECE * (parallel_gzip_threads() + 1) + 1, 9),
         ));
         let error = write_archive_with_fault(
             entries,

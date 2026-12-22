@@ -24,7 +24,7 @@ use crate::{
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
         Archived, ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
-        recover_abandoned_runs, remove_stored_tree_deferred,
+        recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
     },
     orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan},
     process_supervision::{CommandSpec, SupervisionOptions},
@@ -557,7 +557,8 @@ fn run_direct_python_in(
             fs::create_dir_all(&debug_directory).map_err(|error| error.to_string())?;
             copy_tree(&python_directory, &debug_directory)?;
         }
-        remove_stored_tree_deferred(&root, &python_directory).map_err(|error| error.to_string())?;
+        remove_scratch_tree_deferred(&root, &python_directory)
+            .map_err(|error| error.to_string())?;
         let evidence_publication_ms = elapsed_ms(publication_started);
         let timings = RunTimings {
             initialization_ms,

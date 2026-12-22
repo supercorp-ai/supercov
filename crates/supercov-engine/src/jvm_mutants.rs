@@ -144,7 +144,13 @@ pub enum Form {
     /// A returned value replaced: holes `[value]`, and the method's declared
     /// return type, where it is written, as the helper's type argument: the
     /// value's own type would add a cast the bytecode mutant does not have.
-    Return(ReturnValue, Option<String>),
+    /// `cast`: Java 7 cannot type the value as an argument, so it is cast to
+    /// the declared type (`java_7_untyped`).
+    Return {
+        value: ReturnValue,
+        witness: Option<String>,
+        cast: bool,
+    },
 }
 
 /// What a return is replaced with.
@@ -585,6 +591,9 @@ pub struct ProjectIndex {
     returns: HashMap<String, Option<Ty>>,
     /// The classes the project declares, by simple name.
     classes: BTreeSet<String>,
+    /// The build compiles for Java 7 or older, which types an argument by
+    /// itself: `f(new Box<>(x))` passes a `Box<Object>` whatever `f` returns.
+    pub java_7: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1221,6 +1230,8 @@ pub fn enumerate(
         package: String::new(),
         deferred: Vec::new(),
         root: tree.root_node(),
+        java_7: index.java_7
+            && !holds(tree.root_node(), &["lambda_expression", "method_reference"]),
     };
     enumerator.loggers = logger_names(tree.root_node(), source);
     match language {
@@ -1284,6 +1295,33 @@ struct Enumerator<'a> {
     deferred: Vec<Range>,
     /// The file's tree, for the statement around a mutant.
     root: Node<'a>,
+    /// Built for Java 7 or older (`ProjectIndex::java_7`): a build may name
+    /// more than one level, and a file with a lambda is a newer one's.
+    java_7: bool,
+}
+
+/// Whether `node`'s subtree holds a node of one of `kinds`.
+fn holds(node: Node, kinds: &[&str]) -> bool {
+    kinds.contains(&node.kind()) || named_children(node).any(|child| holds(child, kinds))
+}
+
+/// Whether Java 7 types `value` by what surrounds it, which it does for a
+/// returned value and not for an argument: a diamond, or a call whose type
+/// arguments are left out.
+fn java_7_untyped(value: Node, source: &str) -> bool {
+    let value = strip_parens(value);
+    match value.kind() {
+        "method_invocation" => value.child_by_field_name("type_arguments").is_none(),
+        "object_creation_expression" => value
+            .child_by_field_name("type")
+            .is_some_and(|ty| text(ty, source).ends_with("<>")),
+        "ternary_expression" => ["consequence", "alternative"].into_iter().any(|arm| {
+            value
+                .child_by_field_name(arm)
+                .is_some_and(|arm| java_7_untyped(arm, source))
+        }),
+        _ => false,
+    }
 }
 
 /// The logging packages PIT's `LoggingCallsFilter` knows by default.
@@ -2404,13 +2442,18 @@ impl Enumerator<'_> {
         }
         let witness = method.written_returns.clone();
         let method_name = method.name.clone();
-        let cast = match (&returns, self.language) {
-            (Ty::Prim(prim @ (Prim::Byte | Prim::Short | Prim::Char)), JvmLanguage::Java) => {
-                Some(prim.java())
+        let (cast, untyped) = match (&returns, &witness) {
+            (Ty::Prim(prim @ (Prim::Byte | Prim::Short | Prim::Char)), _) => {
+                (Some(prim.java()), None)
             }
-            _ => None,
+            (Ty::Prim(_), _) => (None, None),
+            (_, Some(written)) if self.java_7 && java_7_untyped(value, self.source) => {
+                (None, Some(written.as_str()))
+            }
+            _ => (None, None),
         };
-        let probe = return_probe(value, cast);
+        let probe = return_probe(value, cast, untyped);
+        let untyped = untyped.is_some();
         let before = self.mutants.len();
         for value_replacement in replacements {
             self.push(
@@ -2422,7 +2465,11 @@ impl Enumerator<'_> {
                 Placement {
                     span: range,
                     holes: vec![range],
-                    form: Form::Return(value_replacement, witness.clone()),
+                    form: Form::Return {
+                        value: value_replacement,
+                        witness: witness.clone(),
+                        cast: untyped,
+                    },
                     layer: 0,
                 },
                 method_name.clone(),
@@ -3191,11 +3238,16 @@ fn binary_probe(
 }
 
 /// A probe around a returned value: outside every coverage wrapper of it.
-fn return_probe(value: Node, cast: Option<&str>) -> ValueProbe {
+/// `untyped` is the declared type of a value Java 7 cannot type as an argument.
+fn return_probe(value: Node, cast: Option<&str>, untyped: Option<&str>) -> ValueProbe {
     let range = (value.start_byte(), value.end_byte());
-    let (open, close) = match cast {
-        Some(cast) => (format!("(({cast}) {PROBES}.wr(\u{2}, "), "))".to_owned()),
-        None => (format!("{PROBES}.wr(\u{2}, "), ")".to_owned()),
+    let (open, close) = match (cast, untyped) {
+        (Some(cast), _) => (format!("(({cast}) {PROBES}.wr(\u{2}, "), "))".to_owned()),
+        (None, Some(written)) => (
+            format!("{PROBES}.wr(\u{2}, ({written}) (Object) ("),
+            "))".to_owned(),
+        ),
+        (None, None) => (format!("{PROBES}.wr(\u{2}, "), ")".to_owned()),
     };
     ValueProbe {
         kind: ProbeKind::Return,
@@ -5205,7 +5257,7 @@ impl Enumerator<'_> {
         }
         let witness = method.written_returns.clone();
         let method_name = method.name.clone();
-        let probe = return_probe(value, None);
+        let probe = return_probe(value, None, None);
         let before = self.mutants.len();
         for replacement in replacements {
             self.push(
@@ -5217,7 +5269,11 @@ impl Enumerator<'_> {
                 Placement {
                     span: range,
                     holes: vec![range],
-                    form: Form::Return(replacement, witness.clone()),
+                    form: Form::Return {
+                        value: replacement,
+                        witness: witness.clone(),
+                        cast: false,
+                    },
                     layer: 0,
                 },
                 method_name.clone(),
@@ -5963,6 +6019,7 @@ class K(var count: Int) {
                 package: String::new(),
                 deferred: Vec::new(),
                 root: tree.root_node(),
+                java_7: false,
             };
             let var = |ty: Ty, constant: Option<Constant>| Var {
                 ty,
