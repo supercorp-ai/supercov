@@ -122,13 +122,25 @@ function shell(cwd, command, label, mayFail = false) {
   return { seconds, status: result.status, text: result.stdout + result.stderr };
 }
 
+// Setups download from registries that fail now and then (Maven
+// Central's artifact descriptors, rubygems); a step that downloads is tried
+// three times, a minute apart, before the leg fails. Timed steps are not.
+function downloading(cwd, command, label) {
+  for (let attempt = 1; ; attempt += 1) {
+    const result = shell(cwd, command, attempt === 1 ? label : `${label}-retry-${attempt}`, attempt < 3);
+    if (result.status === 0) return result;
+    console.log(`${label} failed (exit ${result.status}); retrying in 60 s`);
+    spawnSync('sleep', ['60']);
+  }
+}
+
 // Each binary measures its own clone, so one's cache never serves another.
 function clone(label) {
   const dir = resolve(output, '..', `project-${label}`);
   if (!existsSync(dir)) {
     shell(resolve(output, '..'), `git clone -q --depth 1 --branch ${project.ref} ${project.repo} ${dir}`, `clone-${label}`);
-    if (project.setup) shell(dir, project.setup, `setup-${label}`);
-    if (label === 'native' && project.nativeSetup) shell(dir, project.nativeSetup, `setup-native-${label}`);
+    if (project.setup) downloading(dir, project.setup, `setup-${label}`);
+    if (label === 'native' && project.nativeSetup) downloading(dir, project.nativeSetup, `setup-native-${label}`);
   }
   return dir;
 }
