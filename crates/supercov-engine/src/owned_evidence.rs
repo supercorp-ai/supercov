@@ -1021,6 +1021,13 @@ mod tests {
                 key: 0b01
             }]
         );
+        // What no test ran is read the same.
+        let mut background = OwnedEvidence {
+            global: vec![0, 0, 0, 2, 0],
+            ..Default::default()
+        };
+        read_ends(&mut background, &probes);
+        assert_eq!(background.global, [0, 0, 2, 0, 0]);
     }
 
     #[test]
