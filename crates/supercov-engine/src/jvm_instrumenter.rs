@@ -307,7 +307,10 @@ impl Collector<'_> {
         probes
     }
 
-    fn add_decision(&mut self, node: Node, kind: &str) -> Option<usize> {
+    /// Registers a decision of two conditions or more and observes them:
+    /// returns its index, and whether it is a chain whose vector the code
+    /// computes as a constant (`bk`) rather than through `c` calls (`bd`).
+    fn add_decision(&mut self, node: Node, kind: &str) -> Option<(usize, bool)> {
         let mut leaves = Vec::new();
         condition_nodes(node, self.source, &mut leaves);
         if leaves.len() < 2 {
@@ -321,18 +324,30 @@ impl Collector<'_> {
         let id = self.id(node, "decision");
         let index = self.decision_base as usize + self.widths.len();
         self.widths.push(leaves.len().min(64) as u8);
+        let groups =
+            (self.language == JvmLanguage::Java && !assigns(node) && leaves.len() <= CHAIN_WIDTH)
+                .then(|| path_groups(node, self.source))
+                .flatten();
+        let path = groups.is_some();
+        if let Some((groups, last)) = &groups {
+            self.path_edits(groups, *last);
+        }
         // A decision has a leaf at least.
-        leaves.iter().enumerate().for_each(|(position, leaf)| {
-            // Java and Kotlin both evaluate an argument only when the call is
-            // reached, so a wrapped right-hand operand runs exactly when the
-            // unwrapped one would have.
-            self.edit(
-                leaf.start_byte(),
-                20,
-                format!("{RUNTIME_CLASS}.c({index}, {position}, "),
-            );
-            self.edit(leaf.end_byte(), 20, ")".to_owned());
-        });
+        leaves
+            .iter()
+            .enumerate()
+            .filter(|_| !path)
+            .for_each(|(position, leaf)| {
+                // Java and Kotlin both evaluate an argument only when the call is
+                // reached, so a wrapped right-hand operand runs exactly when the
+                // unwrapped one would have.
+                self.edit(
+                    leaf.start_byte(),
+                    20,
+                    format!("{RUNTIME_CLASS}.c({index}, {position}, "),
+                );
+                self.edit(leaf.end_byte(), 20, ")".to_owned());
+            });
         self.decisions.push(DecisionMeta {
             id,
             file: self.file.to_owned(),
@@ -342,7 +357,73 @@ impl Collector<'_> {
             conditions,
             kind: kind.to_owned(),
         });
-        Some(index)
+        Some((index, path))
+    }
+
+    /// Writes a path decision (`path_groups`) as nested conditionals
+    /// whose ends are its vectors: `a && b` becomes `a ? path("&&", b ? K :
+    /// K) : K`, `a || b` becomes `a ? K : path("||", b ? K : K)`. The same
+    /// conditions run in the same order, each only when the original would
+    /// have reached it. The operator cannot be taken out of the source, so it
+    /// becomes the text of `path`'s first argument, which ignores it.
+    fn path_edits(&mut self, groups: &[PathGroup], last: usize) {
+        let key = |evaluated: u64, values: u64, outcome: bool| {
+            let key = evaluated
+                | (values << CHAIN_VALUE_SHIFT)
+                | (u64::from(outcome) << CHAIN_OUTCOME_SHIFT);
+            format!("0x{key:x}L")
+        };
+        let mut tails: Vec<(usize, String)> = Vec::new();
+        let (mut evaluated, mut values, mut position) = (0u64, 0u64, 0u32);
+        // Each group is the last operand of the one around it, so when one
+        // is decided the decision is too, and the same way. A decision has
+        // an operator at least.
+        groups
+            .iter()
+            .flat_map(|group| {
+                group
+                    .operators
+                    .iter()
+                    .map(move |operator| (group, operator))
+            })
+            .for_each(|(group, operator)| {
+                let bit = 1u64 << position;
+                evaluated |= bit;
+                position += 1;
+                let open = format!("{RUNTIME_CLASS}.path(\"");
+                if group.and {
+                    // The condition before a `&&` false ends it false.
+                    let stop = key(evaluated, values, false);
+                    self.edit(operator.start_byte(), 20, format!("? {open}"));
+                    tails.push((group.end, format!(") : {stop}")));
+                    values |= bit;
+                } else {
+                    let stop = key(evaluated, values | bit, true);
+                    self.edit(operator.start_byte(), 20, format!("? {stop} : {open}"));
+                    tails.push((group.end, ")".to_owned()));
+                }
+                self.edit(operator.end_byte(), 4, "\",".to_owned());
+            });
+        let bit = 1u64 << position;
+        tails.push((
+            last,
+            format!(
+                " ? {} : {}",
+                key(evaluated | bit, values | bit, true),
+                key(evaluated | bit, values, false)
+            ),
+        ));
+        // Innermost first: the last condition's ends, then each operator's.
+        let mut merged: Vec<(usize, String)> = Vec::new();
+        tails.into_iter().rev().for_each(|(at, text)| {
+            match merged.iter_mut().find(|(existing, _)| *existing == at) {
+                Some((_, joined)) => joined.push_str(&text),
+                None => merged.push((at, text)),
+            }
+        });
+        merged
+            .into_iter()
+            .for_each(|(at, text)| self.edit(at, 21, text));
     }
 
     /// Give a branch arm somewhere to record itself.
@@ -462,6 +543,96 @@ fn body_block<'t>(node: Node<'t>, language: JvmLanguage) -> Option<Node<'t>> {
 /// non-short-circuiting `&` and `|` deliberately do not split: both operands
 /// always run, so neither can independently affect the outcome in the sense
 /// MC/DC means.
+/// Widest chain given a constant vector: past it, `bd` records no vector.
+const CHAIN_WIDTH: usize = 24;
+/// Where `bd` puts a vector's values and its outcome; the conditions
+/// evaluated take the bits below the values.
+const CHAIN_VALUE_SHIFT: u32 = 24;
+const CHAIN_OUTCOME_SHIFT: u32 = 48;
+
+/// One run of a single operator in a path decision: `a && b && c`, parsed
+/// as `(a && b) && c`. Its operators, left to right, and where it ends.
+struct PathGroup<'t> {
+    and: bool,
+    operators: Vec<Node<'t>>,
+    end: usize,
+}
+
+/// The groups of a decision every condition of which is reached by one path
+/// only, outermost first, and where its last condition ends; `None` for any
+/// other decision. Within a group every operand but the last is a single
+/// condition, and the last is a condition or the next group: `a && b && c`
+/// and `a || (b && c)`, but not `(a || b) && c`, where `c` follows both a
+/// true `a` and a true `b`. Such a decision is written as nested conditionals
+/// without repeating any of its text.
+fn path_groups<'t>(node: Node<'t>, source: &str) -> Option<(Vec<PathGroup<'t>>, usize)> {
+    let mut groups = Vec::new();
+    let mut root = without_parentheses(node);
+    // A decision of two conditions has an operator at its root.
+    let mut operator = logical_operator(root, source).expect("a decision's operator");
+    loop {
+        let mut operators = Vec::new();
+        let mut current = root;
+        // `a && b && c` nests to the left; parentheses there would close
+        // the group early, so only the unparenthesised nesting continues it.
+        loop {
+            // A logical expression has both its operands and its operator.
+            operators.push(
+                current
+                    .child_by_field_name("operator")
+                    .expect("an operator"),
+            );
+            // The root's right operand is the group's last, which may be the
+            // next group; every other operand is a single condition.
+            let right = current
+                .child_by_field_name("right")
+                .expect("a right operand");
+            if current != root && logical_operator(without_parentheses(right), source).is_some() {
+                return None;
+            }
+            let left = current.child_by_field_name("left").expect("a left operand");
+            if logical_operator(left, source) == Some(operator) {
+                current = left;
+                continue;
+            }
+            if logical_operator(without_parentheses(left), source).is_some() {
+                return None;
+            }
+            break;
+        }
+        operators.reverse();
+        groups.push(PathGroup {
+            and: operator == "&&",
+            operators,
+            end: root.end_byte(),
+        });
+        let right = root.child_by_field_name("right").expect("a right operand");
+        root = without_parentheses(right);
+        match logical_operator(root, source) {
+            Some(next) => operator = next,
+            // The last condition ends after any parentheses around it:
+            // inside them, `(c ? x : y) ? K : K` would attach to `y`.
+            None => return Some((groups, right.end_byte())),
+        }
+    }
+}
+
+/// `&&` or `||` when `node` is one.
+fn logical_operator<'s>(node: Node, source: &'s str) -> Option<&'s str> {
+    is_logical(node, source).then(|| {
+        let operator = node.child_by_field_name("operator").expect("an operator");
+        &source[operator.byte_range()]
+    })
+}
+
+fn without_parentheses(node: Node) -> Node {
+    let mut node = node;
+    while node.kind() == "parenthesized_expression" {
+        node = first_named_child(node).expect("parentheses hold an expression");
+    }
+    node
+}
+
 fn condition_nodes<'t>(node: Node<'t>, source: &str, out: &mut Vec<Node<'t>>) {
     match node.kind() {
         "binary_expression" => {
@@ -921,7 +1092,19 @@ fn wrap_condition(collector: &mut Collector, node: Node, probes: &[u64]) {
 /// of a conditional on it instead: `(d ? bd(.., true) || true : bd(..,
 /// false) && false)` has assigned, when true and when false, exactly what
 /// `d` has.
-fn wrap_decision(collector: &mut Collector, node: Node, probes: &[u64], index: usize) {
+fn wrap_decision(
+    collector: &mut Collector,
+    node: Node,
+    probes: &[u64],
+    (index, chain): (usize, bool),
+) {
+    if chain {
+        let wrapper = format!("{RUNTIME_CLASS}.bk({}, {}, {index}, ", probes[0], probes[1]);
+        collector.edit(node.start_byte(), 5, wrapper);
+        // After the chain's last key, which ranks 21.
+        collector.edit(node.end_byte(), 22, ")".to_owned());
+        return;
+    }
     let record = |outcome: bool| {
         format!(
             "{RUNTIME_CLASS}.bd({}, {}, {index}, {outcome})",
@@ -1559,6 +1742,62 @@ class Outer {
         assert_eq!(values, ["a > 0 || b > 0", "c && a < b"]);
     }
 
+    /// A decision whose every condition is reached by one path is written as
+    /// conditionals ending in its vectors (`bk`), with the bits `c` and `bd`
+    /// would set; one where a condition follows two paths keeps `c` and `bd`.
+    #[test]
+    fn a_path_decision_passes_its_vector_as_a_constant() {
+        let decisions = [
+            ("x > 0 && y > 0 && s.isEmpty()", true),
+            ("x < 10 || (y < 3)", true),
+            ("(x == 1 && (y == 2 || y == 3))", true),
+            ("x == -y || x != y && a[0] < a[1]", true),
+            ("s == null || (x > 0 ? !s.isEmpty() : !a.equals(s))", true),
+            ("(x > 1 || y > 1) && s.isEmpty()", false),
+            ("(x > 2 && y > 2) && s.isEmpty()", false),
+            ("x > 3 && (y > 3 || x < y) && s.isEmpty()", false),
+            ("x > 4 && y > 4 || s.isEmpty()", false),
+        ];
+        let body = decisions
+            .iter()
+            .map(|(decision, _)| format!("if ({decision}) {{ x++; }}"))
+            .collect::<String>();
+        let (_, out) = java(&format!(
+            "class X {{ void f(int x, int y, int n, String s, int[] a) {{ {body} }} }}"
+        ));
+        let calls = out
+            .match_indices(&format!("{RUNTIME_CLASS}.b"))
+            .map(|(at, _)| &out[at + RUNTIME_CLASS.len() + 1..at + RUNTIME_CLASS.len() + 3])
+            .collect::<Vec<_>>();
+        let expected = decisions
+            .iter()
+            .map(|(_, path)| if *path { "bk" } else { "bd" })
+            .collect::<Vec<_>>();
+        assert_eq!(calls, expected, "{out}");
+        // Past 24 conditions `bd` records no vector, so neither does a path.
+        let wide = (0..25)
+            .map(|i| format!("x > {i}"))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let (_, wide) = java(&format!(
+            "class X {{ void f(int x) {{ if ({wide}) {{ x++; }} }} }}"
+        ));
+        assert!(!wide.contains(".bk("), "{wide}");
+        // Java reads `&&` to learn what is assigned when it holds.
+        let (_, assigning) =
+            java("class X { void f(int x, int y, int n) { if ((n = x) > 5 && y > n) { x++; } } }");
+        assert!(!assigning.contains(".bk("), "{assigning}");
+        let source = "class X { boolean f(int x, int y) { return x == 1 && (y == 2 || y == 3); } }";
+        let (obligations, _) = java(source);
+        let plain = rewrite_plain(source, &obligations.edits);
+        assert!(
+            plain.contains(&format!(
+                "x == 1 ? {RUNTIME_CLASS}.path(\"&&\", (y == 2 ? 0x1000003000003L : {RUNTIME_CLASS}.path(\"||\", y == 3 ? 0x1000005000007L : 0x1000007L))) : 0x1L"
+            )),
+            "{plain}"
+        );
+    }
+
     #[test]
     fn kotlin_shares_the_model_and_differs_where_it_must() {
         // Kotlin's `if` is an expression and its condition is not
@@ -1670,13 +1909,14 @@ class Outer {
                 .edits
                 .iter()
                 .filter_map(|edit| {
-                    let at = edit.text.find(".c(")?;
-                    edit.text[at + 3..]
-                        .split(',')
-                        .next()?
-                        .trim()
-                        .parse::<u32>()
-                        .ok()
+                    // A condition's call names its decision first; a path
+                    // decision's names it third.
+                    let argument = match (edit.text.find(".c("), edit.text.find(".bk(")) {
+                        (Some(at), _) => edit.text[at + 3..].split(',').next(),
+                        (None, Some(at)) => edit.text[at + 4..].split(',').nth(2),
+                        (None, None) => None,
+                    }?;
+                    argument.trim().parse::<u32>().ok()
                 })
                 .collect::<std::collections::BTreeSet<_>>()
         };
@@ -1867,7 +2107,7 @@ class Outer {
     }
 
     /// Stands in for the runtime: every probe passes its value through.
-    const STUB_RUNTIME: &str = "package com.supercorp.supercov;\npublic final class Supercov {\n  public static int[] HITS = new int[256];\n  public static boolean c(int id, int index, boolean value) { return value; }\n  public static boolean b(int whenTrue, int whenFalse, boolean value) { return value; }\n  public static boolean bd(int whenTrue, int whenFalse, int id, boolean value) { return value; }\n}\n";
+    const STUB_RUNTIME: &str = "package com.supercorp.supercov;\npublic final class Supercov {\n  public static int[] HITS = new int[256];\n  public static boolean c(int id, int index, boolean value) { return value; }\n  public static boolean b(int whenTrue, int whenFalse, boolean value) { return value; }\n  public static boolean bd(int whenTrue, int whenFalse, int id, boolean value) { return value; }\n  public static boolean bk(int whenTrue, int whenFalse, int id, long key) { return (key >>> 48) != 0L; }\n  public static long path(String operator, long key) { return key; }\n}\n";
 
     /// What class `X`, compiled with the stub runtime, prints.
     fn java_prints(root: &std::path::Path, source: &str) -> String {
@@ -1918,6 +2158,15 @@ class Outer {
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(printed, original, "{probed}");
         (obligations, probed)
+    }
+
+    /// A path decision evaluates the conditions the original would, in its
+    /// order, and comes out the same: each condition logs as it runs.
+    #[test]
+    fn a_path_decision_runs_as_written() {
+        java_runs_alike(
+            "class X {\n  static StringBuilder log = new StringBuilder();\n  static boolean t(String name, boolean value) { log.append(name); return value; }\n  static void f(boolean a, boolean b, boolean c, Integer d) {\n    if (t(\"a\", a) && t(\"b\", b) && t(\"c\", c)) log.append('+');\n    boolean v = t(\"a\", a) || t(\"b\", b) && t(\"c\", c);\n    log.append(v);\n    while (t(\"a\", a) && (t(\"b\", b) || t(\"c\", c)) && d < 3) { d++; }\n    if (d == null || (a ? !t(\"b\", b) : !t(\"c\", c))) log.append('!');\n    log.append(';');\n  }\n  public static void main(String[] args) {\n    for (int i = 0; i < 8; i++) f((i & 1) != 0, (i & 2) != 0, (i & 4) != 0, i);\n    System.out.println(log);\n  }\n}\n",
+        );
     }
 
     /// A comment opening a condition is no operand: wrapped in its place,
