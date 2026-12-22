@@ -2535,11 +2535,12 @@ pub(crate) mod tests {
             retry: 0,
             phase: "call".into(),
         };
-        // Each request also saw a value probe's outcome, which goes where its
-        // hits go.
+        // Each request also saw a value probe's outcome and a decision's
+        // vector, which go where its hits go.
         let observed = |hit: &str| Observations {
             hits: BTreeSet::from([hit.to_owned()]),
             comparisons: BTreeMap::from([(hit.to_owned(), BTreeSet::from(["differs".to_owned()]))]),
+            vectors: BTreeMap::from([(hit.to_owned(), BTreeSet::from([(vec![Some(true)], true)]))]),
             ..Observations::default()
         };
         let served = |worker: &str, test: &str, window: (i64, i64)| ServedTest {
@@ -2611,6 +2612,11 @@ pub(crate) mod tests {
         assert!(
             evidence.per_identity[&identity("playwright:w0", "one")]
                 .comparisons
+                .contains_key("first")
+        );
+        assert!(
+            evidence.per_identity[&identity("playwright:w0", "one")]
+                .vectors
                 .contains_key("first")
         );
         assert_eq!(
@@ -3799,18 +3805,22 @@ pub(crate) mod tests {
         // ran before an assertion. That evidence carries an assertion phase
         // that passed with the test; what ran after the marker, and all of a
         // test that failed, stays execution only. A second marker is inert.
-        let source = "def f(a):\n    return a\n\n\ndef g(b):\n    return b\n";
+        // Hits come one to a record or several, before it as after it.
+        let source = "def f(a):\n    return a\n\n\ndef g(b):\n    return b\n\n\ndef h(c, d):\n    if c and d:\n        return c\n";
         let obligations = build_python_obligations("m.py", source).unwrap();
         let before = &obligations.plan.statements[0].id;
         let after = &obligations.plan.statements[1].id;
+        let decision = &obligations.manifest.decisions[0].id;
         let run_with = |name: &str, outcome: &str| {
             let lines = [
                 json!({"t":"process","v":1,"run":"run-1","pid":1,"worker":"main","python":"3.14.4","executable":"python","argv":["pytest"]}),
                 json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"tests/test_m.py::test_a","retry":0,"phase":"call"}),
                 json!({"t":"hit","ctx":1,"id":before}),
+                json!({"t":"hits","ctx":1,"ids":[before]}),
                 json!({"t":"assert","ctx":1}),
                 json!({"t":"assert","ctx":1}),
                 json!({"t":"hit","ctx":1,"id":after}),
+                json!({"t":"decs","ctx":1,"v":[[decision, "21", 0]]}),
                 json!({"t":"outcome","worker":"main","test":"tests/test_m.py::test_a","retry":0,"phase":"call","outcome":outcome,"xfail":false}),
                 json!({"t":"exit","at":9}),
             ];
@@ -3851,6 +3861,14 @@ pub(crate) mod tests {
             events_of(passed, &assertion.id),
             BTreeSet::from([before.clone()]),
             "only what ran before the marker is the assertion's evidence"
+        );
+        assert!(
+            passed
+                .runtime
+                .iter()
+                .filter(|snapshot| snapshot.phase_id.as_ref() == Some(&assertion.id))
+                .all(|snapshot| snapshot.decisions.is_empty()),
+            "the decision was made after the marker"
         );
         let test_phase = passed
             .phases
