@@ -1,5 +1,35 @@
 # Changelog
 
+## 5.2.10
+
+**Fixed**
+
+- JavaScript and TypeScript mutation testing: a mutant of code that calls
+  `decodeURI`, `Object.keys`, `isNaN` or another built-in that can throw is
+  no longer called `equivalent` when the tests kill it. The check that skips
+  mutants compiling to the same code as the original used a minifier that
+  takes those calls to have no effects, so it dropped them and the `try`
+  around them: on hono, all 12 mutants of a `try { decodeURI(path) } catch`
+  were skipped as `equivalent`, and StrykerJS's tests killed 11 of them.
+  These built-ins are now opaque to the compare, and those mutants run.
+- Java and Kotlin under Maven or Gradle: a second run compiles only what
+  changed again, as the build itself does. A run carries the last run's build
+  output into its copy of the project, and two things made Maven compile every
+  module anyway: on Linux the copied output got the time it was copied, so a
+  generated source (gson's `target/generated-sources`) was newer than its
+  class; on macOS the copy kept the old times while each source got a new one.
+  Carried files now keep their times, and each unchanged source gets back the
+  time it had.
+- PyPI lists `supercov-cli` as Production/Stable rather than Pre-Alpha, and
+  the three crates on crates.io link to supercov.com as their homepage.
+- Ruby: a file loaded before Supercov started (a gem's `version.rb`, which
+  Bundler's gemspec requires ahead of everything else) no longer makes the
+  runtime read Ruby's Coverage after every test. Coverage never reports such
+  a file, so the reads found nothing for it; Shopify's liquid on Ruby 3.3 ran
+  its tests in 1.34 s and now in 1.22 s, with every result the same. Each
+  decision's records are also worked out once per combination of condition
+  values, not once per test.
+
 ## 5.2.9
 
 **Fixed**
