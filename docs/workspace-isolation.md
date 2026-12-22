@@ -35,7 +35,8 @@ and the instrumented copy is not what you wrote:
 - Linters, formatters and `tsc --noEmit` (ESLint, Prettier, standard, xo and
   the like) read each file as you wrote it, and don't see `.supercov`.
 - The type check `next build` runs reads each file as you wrote it too, while
-  the build itself compiles the instrumented copy.
+  the build itself compiles the instrumented copy. So does ts-jest, which
+  fails a suite for a type error in your files as it does without Supercov.
 - Biome, oxlint, dprint, cspell and knip run on your source as you wrote it:
   the copy's `node_modules/.bin` starts each of them in a view of the copy
   that holds every file in its original text. A file the tool writes there

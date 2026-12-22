@@ -1,13 +1,16 @@
 // Jest under Supercov runs each of a project's transformers behind Supercov's
 // (runtime/javascript/jestTransform.cjs), which hands it the instrumented copy
 // with its line ends mapped. That must be invisible to the project: each
-// setup below runs without Supercov and under it: the tests' outcomes must be
-// the same, and Jest's coverage summary per file the same but for the known
+// setup below runs without Supercov and under it: the tests' outcomes and the
+// type errors reported must be the same, and Jest's coverage summary per file the same but for the known
 // differences pinned in `differences`.
 //
 //   babel        babel-jest with the project's own babel config
 //   ts-jest      TypeScript compiled by ts-jest
 //   preset       `preset: 'ts-jest'` and nothing else, ts-jest's usual setup
+//   types        type errors, which ts-jest fails a suite for: one in a source
+//                file whose cause is the type another file gives, one in a
+//                test file, beside a suite with none
 //   own-preset   the project's own preset: its transform beside one of the
 //                project's, its reporter and its coverageThreshold
 //   projects     `projects`: folders by a pattern, each with its own
@@ -98,6 +101,32 @@ const setups = {
       'test/grade.test.ts': tests("declare const test: any, expect: any;\nimport { grade } from '../src/grade';"),
     },
     config: { preset: 'ts-jest' },
+  },
+  types: {
+    files: {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { target: 'es2019', module: 'commonjs', strict: true, esModuleInterop: true, types: [] } }),
+      'src/grade.ts': typescript.replace('number | undefined {', "number | '' | undefined {"),
+      'src/rate.ts': `import { unused } from './grade';
+export function rate(name: string): number {
+  const length = unused(name);
+  return length || 0;
+}
+export function length(name: string): number {
+  return name ? unused(name) : 0;
+}
+`,
+      'test/grade.test.ts': tests("declare const test: any, expect: any;\nimport { grade } from '../src/grade';"),
+      'test/rate.test.ts': `declare const test: any, expect: any;
+import { rate } from '../src/rate';
+test('rate', () => { expect(rate('ab')).toBe(2); });
+`,
+      'test/wrong.test.ts': `declare const test: any, expect: any;
+import { grade } from '../src/grade';
+test('wrong', () => { const score: number = grade(95); expect(score).toBe('a'); });
+`,
+    },
+    config: { preset: 'ts-jest' },
+    typeErrors: 2,
   },
   'own-preset': {
     files: {
@@ -278,7 +307,8 @@ function jest(root, name, underSupercov, cacheDirectory) {
     .filter(([file]) => file !== 'total')
     .map(([file, counts]) => [file.slice(file.lastIndexOf('/src/') + 1), counts])
     .sort(([a], [b]) => a.localeCompare(b)));
-  return { outcomes, coverage, output };
+  const typeErrors = [...new Set(output.replace(/\u001b\[[0-9;]*m/g, '').match(/\S+:\d+:\d+ - error TS\d+: .*/g))].sort();
+  return { outcomes, coverage, typeErrors, output };
 }
 
 // The run's tests by project, and a mutation pass that settles every mutant
@@ -322,6 +352,8 @@ try {
     const plain = jest(root, name, false, resolve(temporary, `cache-${name}-fresh-plain`));
     const measured = jest(root, name, true, resolve(temporary, `cache-${name}-fresh-supercov`));
     assert.deepEqual(measured.outcomes, plain.outcomes, `${name}: test outcomes\n${measured.output}`);
+    assert.deepEqual(measured.typeErrors, plain.typeErrors, `${name}: type errors\n${measured.output}`);
+    assert.equal(plain.typeErrors.length, setup.typeErrors ?? 0, `${name}: type errors without Supercov\n${plain.output}`);
     assert.deepEqual(
       counts(measured.coverage),
       expectedUnderSupercov(name, plain.coverage),
@@ -337,6 +369,7 @@ try {
       const again = jest(root, name, underSupercov, shared);
       const expected = underSupercov ? measured : plain;
       assert.deepEqual(again.outcomes, expected.outcomes, `${name}: outcomes with a shared cache\n${again.output}`);
+      assert.deepEqual(again.typeErrors, expected.typeErrors, `${name}: type errors with a shared cache\n${again.output}`);
       assert.deepEqual(again.coverage, expected.coverage, `${name}: coverage with a shared cache\n${again.output}`);
     }
     console.log(`[jest-transformers] ${name}: ${plain.outcomes.length} tests as without Supercov; coverage of ${Object.keys(plain.coverage).join(', ')} as pinned`);
