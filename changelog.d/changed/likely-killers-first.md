@@ -1,0 +1,1 @@
+- The test likeliest to kill a mutant runs first: one whose name shares words with the mutated line, then the faster. Java and Kotlin gain most: on kotlinpoet's largest files the tests run before a first kill take a quarter of the time.

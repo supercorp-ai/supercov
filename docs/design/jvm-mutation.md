@@ -193,8 +193,10 @@ between test executions (`SupercovStrongPass.java`).
   minion JVM gets `-ea` where the build had them: typetools' tests check
   with `assert`.
 - **Order.** A mutant's candidates run one at a time until one kills it:
-  first the tests of the test file named after the mutant's file
-  (`JvmAnnotationsTest` for `JvmAnnotations.kt`), then the fastest. On
+  first those whose names share words with the mutated line or the lines
+  beside it, and those of the test file named after the mutant's file
+  (`JvmAnnotationsTest` for `JvmAnnotations.kt`), a faster test before a
+  slower one as likely (`strong_order.rs`, shared by every language). On
   kotlinpoet a mutant in a Kotlin expression body (no statement point of
   its own, so every test is a candidate) was killed only by its 812th
   candidate when they ran in name order: about 50 s each.
