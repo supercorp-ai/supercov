@@ -1,0 +1,1 @@
+- Java and Kotlin mutants: each test is looked up once a pass, not once a mutant (TypeTools under TestNG: a third off the pass), and the JIT compiles fully where the pass leaves it processors or a test runs for seconds.

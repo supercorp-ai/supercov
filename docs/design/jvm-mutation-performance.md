@@ -241,6 +241,28 @@ waits, and a test's time comes from the measured run (`jvm-mutation.md`).
 Of kotlinpoet's 22 s, 15 are the build's. C1 alone and C2 take the same time
 now (20 s each on commons-cli; 15.9 and 17.3 s with 14 JVMs).
 
+## The likeliest killer first (2026-12-22)
+
+With every killing test of a mutant known (each candidate run, none stopping
+the mutant's run), an order can be judged by the time its tests take up to
+the first kill:
+
+| order | kotlinpoet, 427 mutants of 3 files | commons-cli, 4 files |
+|---|---:|---:|
+| the named test file's tests, then the fastest (before) | 447 s | 77 s |
+| shared words counted, the named file first | 185 s | 40 s |
+| shared words and the named file counted together, by time (now) | 120 s | 38 s |
+| and the tests that killed other mutants of the run | 103 s | 60 s |
+
+The last was left out: what a mutant is credited to would depend on the
+order the JVMs came to the others. The pass over kotlinpoet's 3 files took
+68 s instead of 108 s, over commons-cli's 4 files 10 s instead of 16 s.
+
+A test was also looked up again for every mutant it was a candidate of,
+which under TestNG loads its class and what that names: on typetools 25 of a
+JVM's 35 s in CI. And C1 alone is kept only where the JVMs leave no
+processor and no test runs for seconds.
+
 ## Next
 
 ### One build for the measured run and the strong pass (not done)

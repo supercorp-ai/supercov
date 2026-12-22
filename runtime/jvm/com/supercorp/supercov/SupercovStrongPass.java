@@ -79,6 +79,8 @@ public final class SupercovStrongPass {
     final String module;
     /** What the executor found for it (a unique id, a method). */
     public Object handle;
+    /** Whether the executor found it, once asked: its class is loaded for that. */
+    Boolean found;
     Boolean baseline;
     long baselineMillis;
     /** Whether it failed when run a second time with no mutant. */
@@ -420,6 +422,21 @@ public final class SupercovStrongPass {
     }
   }
 
+  /** A test that takes this long is worth compiling well. */
+  private static final long LONG_MILLIS = 2_000L;
+
+  /** What the plan's longest test took in the measured run. */
+  static long longestMillis(String plan) {
+    long longest = 0;
+    for (String line : lines(new File(plan))) {
+      String[] parts = line.split("\t", -1);
+      if (parts[0].equals("T")) {
+        longest = Math.max(longest, Long.parseLong(parts[4]));
+      }
+    }
+    return longest;
+  }
+
   /** The plan's mutants this module runs: each one's id. */
   private static List<String[]> planMutants(String plan, String module) throws IOException {
     List<String[]> found = new ArrayList<>();
@@ -517,14 +534,19 @@ public final class SupercovStrongPass {
     if (assertionsOn()) {
       command.add("-ea");
     }
-    // C1 alone: each mutant's classes are loaded afresh, so code the JIT
-    // compiles is thrown away with its loader, and C2's compilations of it
-    // took as much processor time as the tests did, beside them, on as many
-    // processors as there are JVMs. And each mutant's classes are loaded,
-    // and so verified, afresh: the project's compiler wrote them, and
-    // verifying them again for every mutant was much of what a mutant's
-    // first test cost.
-    command.add("-XX:TieredStopAtLevel=1");
+    // C1 alone where the JVMs leave C2 no processor: each mutant's classes
+    // are loaded afresh, so code the JIT compiles is thrown away with its
+    // loader, and C2's compilations of it took as much processor time as the
+    // tests did. With processors to spare it ends the pass a fifth sooner,
+    // and a test that runs for seconds needs it: java-diff-utils' over
+    // 90,000 lines takes 4 s with it and a minute without.
+    if (jvms() * 2 > Runtime.getRuntime().availableProcessors()
+        && longestMillis(System.getenv(PLAN)) < LONG_MILLIS) {
+      command.add("-XX:TieredStopAtLevel=1");
+    }
+    // Each mutant's classes are loaded, and so verified, afresh: the
+    // project's compiler wrote them, and verifying them again for every
+    // mutant was much of what a mutant's first test cost.
     command.add("-XX:+UnlockDiagnosticVMOptions");
     command.add("-XX:-BytecodeVerificationRemote");
     command.add("-D" + MINION + "=true");
@@ -716,7 +738,10 @@ public final class SupercovStrongPass {
       if (test == null || !test.module.equals(module)) {
         continue;
       }
-      if (executor.resolve(test)) {
+      if (test.found == null) {
+        test.found = executor.resolve(test);
+      }
+      if (test.found) {
         mine.add(test);
       } else {
         missing.add(test.name);

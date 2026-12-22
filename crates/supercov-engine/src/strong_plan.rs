@@ -350,7 +350,8 @@ pub fn plan_for_archive(
     let (raw_results, listed, points, workers) =
         crate::coverage_report::archive_tests_and_mutants(request)?;
     let (listed, changed) = listed_or_list(request, root, listed, &points)?;
-    let plan = listed.and_then(|listed| plan_with_workers(&raw_results, listed, &workers));
+    let source = |file: &str| std::fs::read_to_string(root.join(file)).ok();
+    let plan = listed.and_then(|listed| plan_with_workers(&raw_results, listed, &workers, &source));
     Ok(ArchivePlan {
         plan,
         changed,
@@ -798,7 +799,7 @@ fn weak_name(status: Status) -> &'static str {
 
 #[cfg(test)]
 pub(crate) fn plan(raw_results: &[RawTestResult], listed: MutantsFile) -> Option<StrongPlan> {
-    plan_with_workers(raw_results, listed, &Default::default())
+    plan_with_workers(raw_results, listed, &Default::default(), &|_| None)
 }
 
 /// The plan for every listed mutant, using worker boundaries only when
@@ -807,6 +808,7 @@ fn plan_with_workers(
     raw_results: &[RawTestResult],
     listed: MutantsFile,
     workers: &crate::coverage_report::NodeTestProcesses,
+    source: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Option<StrongPlan> {
     let mutant_set = listed.mutant_set.clone()?;
     let without_values = listed.tests_without_values.iter().collect::<HashSet<_>>();
@@ -980,6 +982,8 @@ fn plan_with_workers(
         .iter()
         .map(|test| test.file.as_deref().map(file_stem))
         .collect::<Vec<_>>();
+    let order =
+        crate::strong_order::Order::new(&tests, &listed.files.keys().collect::<Vec<_>>(), source);
     let each = listed
         .files
         .iter()
@@ -1100,18 +1104,16 @@ fn plan_with_workers(
                     .filter(|(test, _)| runnable[*test])
                     .map(|(test, reason)| Candidate { test, reason })
                     .collect::<Vec<_>>();
-                // A test of the mutant's own file's test file first
-                // (`JvmAnnotationsTest` for `JvmAnnotations.kt`): it is the
-                // likeliest to kill it, and the first kill ends the
-                // mutant's run. Then the fastest.
+                // The likeliest to kill it first: the first kill ends the
+                // mutant's run.
                 let source = file_stem(file);
-                candidates.sort_by_key(|candidate| {
+                let near = order.near(file, mutant.start.0);
+                candidates.sort_by_cached_key(|candidate| {
                     let test = &tests[candidate.test];
                     let own = names_its_test_file(&source, test_stems[candidate.test].as_deref());
                     (
-                        !own,
                         test.duration_ms.is_none(),
-                        test.duration_ms,
+                        order.rank(&near, candidate.test, own, test.duration_ms),
                         &test.name,
                     )
                 });
@@ -1644,13 +1646,13 @@ mod tests {
             .files_by_point
             .insert("elsewhere".into(), ["a.js".into()].into());
         let list = listed(vec![item], &[]);
-        let selected = plan_with_workers(&raw, list.clone(), &workers).unwrap();
+        let selected = plan_with_workers(&raw, list.clone(), &workers, &|_| None).unwrap();
         assert_eq!(
             candidates(&selected, "point"),
             [("caller".into(), CandidateReason::Infected)]
         );
         raw[2].attribution = crate::coverage_report::ATTRIBUTION_PARTIAL.into();
-        let fallback = plan_with_workers(&raw, list, &workers).unwrap();
+        let fallback = plan_with_workers(&raw, list, &workers, &|_| None).unwrap();
         assert_eq!(candidates(&fallback, "point").len(), 2);
     }
 
@@ -1676,7 +1678,7 @@ mod tests {
         workers
             .files_by_point
             .insert("p".into(), ["a.js".to_string()].into());
-        let empty = plan_with_workers(&raw, listed(Vec::new(), &[]), &workers).unwrap();
+        let empty = plan_with_workers(&raw, listed(Vec::new(), &[]), &workers, &|_| None).unwrap();
         assert!(empty.mutants.is_empty());
         assert_eq!(empty.tests, original.tests);
         let mut selected = original.clone();
