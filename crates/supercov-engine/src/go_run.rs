@@ -29,14 +29,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    evidence_archive::write_archive,
     frontend_protocol::validate_frontend_report_request,
     go_instrumenter::{RUNTIME_ALIAS, RUNTIME_IMPORT, rewrite},
     go_project::{PreparedGoProject, go_integrity_inputs, module_path, prepare_go_project},
     go_test_harness::{instrument_test_file, probe_array_file, synthesized_harness},
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
-        ProjectLock, finalize_published_run, note_kept_evidence, publish_run,
+        ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
         recover_abandoned_runs, remove_stored_tree_deferred,
     },
     orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan},
@@ -1103,11 +1102,8 @@ pub fn run_direct_go(
                 .expect("plain data serializes"),
             });
         }
-        let raw = write_archive(
-            crate::source_capture::append(entries, &source_inputs),
-            &archive_path,
-        )
-        .map_err(|error| error.to_string())?;
+        let (raw, archived) =
+            crate::lifecycle::archive_entries(entries, source_inputs.manifest(), &archive_path)?;
         let evidence_publication_ms = elapsed_ms(publication_started);
 
         let timings = RunTimings {
@@ -1147,8 +1143,8 @@ pub fn run_direct_go(
             measured_as: None,
             metrics: None,
         };
-        let run_directory =
-            publish_run(&root, &metadata, &archive_path).map_err(|error| error.to_string())?;
+        let run_directory = publish_archived_run(&root, &metadata, &archive_path, archived)
+            .map_err(|error| error.to_string())?;
         // fault-site: go-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(DirectGoRunResult {
