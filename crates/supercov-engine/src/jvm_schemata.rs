@@ -239,8 +239,16 @@ impl Writer<'_> {
                 Form::Invert => format!("{RUNTIME}.inv({f}, {k}, {})", h(0)),
                 Form::RemoveCall { lambda: false } => format!("{{ if (!{on}) {} }}", h(0)),
                 Form::RemoveCall { lambda: true } => format!("{{ if (!{on}) {}; }}", h(0)),
-                Form::Return(value, witness) => {
-                    java_return(*value, f, k, &h(0), witness.as_deref())
+                Form::Return {
+                    value,
+                    witness,
+                    cast,
+                } => {
+                    let hole = match witness {
+                        Some(written) if *cast => format!("({written}) (Object) ({})", h(0)),
+                        _ => h(0),
+                    };
+                    java_return(*value, f, k, &hole, witness.as_deref())
                 }
             },
             JvmLanguage::Kotlin => match form {
@@ -292,7 +300,7 @@ impl Writer<'_> {
                     h(0)
                 ),
                 Form::RemoveCall { .. } => format!("if (!{on}) {} else Unit", h(0)),
-                Form::Return(value, witness) => {
+                Form::Return { value, witness, .. } => {
                     kotlin_return(*value, f, k, &h(0), witness.as_deref())
                 }
             },

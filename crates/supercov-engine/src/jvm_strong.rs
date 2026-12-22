@@ -247,11 +247,36 @@ pub fn index_of(root: &Path, files: &[String]) -> ProjectIndex {
                 .map(|source| (file.clone(), source))
         })
         .collect::<Vec<_>>();
-    ProjectIndex::of(
+    let mut index = ProjectIndex::of(
         sources
             .iter()
             .map(|(file, source)| (file.as_str(), source.as_str())),
-    )
+    );
+    index.java_7 = ["pom.xml", "build.gradle.kts", "build.gradle"]
+        .iter()
+        .filter_map(|name| std::fs::read_to_string(root.join(name)).ok())
+        .any(|build| built_for_java_7(&build));
+    index
+}
+
+/// Whether a build file compiles its sources for Java 7 or older.
+fn built_for_java_7(build: &str) -> bool {
+    [
+        "<maven.compiler.release>",
+        "<maven.compiler.source>",
+        "<source>",
+        "sourceCompatibility",
+    ]
+    .iter()
+    .flat_map(|setting| build.split(setting).skip(1))
+    .any(|rest| {
+        let level = rest
+            .trim_start_matches(|c: char| " =('\"".contains(c))
+            .trim_start_matches("JavaVersion.VERSION_")
+            .trim_start_matches("1.")
+            .trim_start_matches("1_");
+        level.starts_with(['5', '6', '7']) && !level[1..].starts_with(|c: char| c.is_ascii_digit())
+    })
 }
 
 /// One file's mutants, linked to its statement and function points.
@@ -986,6 +1011,101 @@ mod tests {
             })
             .collect();
         (only_pit, join.only_supercov)
+    }
+
+    /// The Java level a build file sets, as Maven and Gradle write it.
+    #[test]
+    fn a_build_for_java_7_is_told_by_its_level() {
+        for build in [
+            "<maven.compiler.release>7</maven.compiler.release>",
+            "<maven.compiler.source>1.7</maven.compiler.source>",
+            "<source>1.6</source>",
+            "sourceCompatibility = 1.7\n",
+            "sourceCompatibility = '7'\n",
+            "sourceCompatibility = JavaVersion.VERSION_1_7\n",
+        ] {
+            assert!(built_for_java_7(build), "{build}");
+        }
+        for build in [
+            "<project/>",
+            "<maven.compiler.release>8</maven.compiler.release>",
+            "<maven.compiler.source>1.8</maven.compiler.source>",
+            "<source>${java.version}</source>",
+            "sourceCompatibility = JavaVersion.VERSION_17\n",
+            "sourceCompatibility = 71\n",
+        ] {
+            assert!(!built_for_java_7(build), "{build}");
+        }
+    }
+
+    /// Java 7 types an argument by itself, so a returned diamond or generic
+    /// call given to a probe or a mutant's switch is cast to the declared
+    /// type: gson, which builds for Java 7, compiled with no mutants recorded.
+    #[test]
+    fn a_value_java_7_cannot_type_is_cast() {
+        let source = "class Box<T> {\n  Box(Object o) {}\n  static <T> T any() { return null; }\n  static <T> Box<T> of(Object o) { return new Box<>(o); }\n  static <T> T pick(boolean a) { return a ? Box.<T>any() : (any()); }\n  static <T> Box<T> typed(Object o) { return new Box<T>(o); }\n  static int n() { return Integer.valueOf(1).intValue(); }\n}\n";
+        let root = tempfile::tempdir().unwrap();
+        let level = |version: &str| {
+            std::fs::write(
+                root.path().join("pom.xml"),
+                format!("<maven.compiler.release>{version}</maven.compiler.release>"),
+            )
+            .unwrap();
+            index_of(root.path(), &[])
+        };
+        let written = |index: &ProjectIndex, source: &str| {
+            let tree = crate::jvm_instrumenter::parse(source, JvmLanguage::Java).unwrap();
+            let mutants = crate::jvm_mutants::enumerate(source, &tree, JvmLanguage::Java, index);
+            let edits = mutants
+                .iter()
+                .filter_map(|mutant| mutant.probe.as_ref())
+                .flat_map(|probe| &probe.edits)
+                .map(|(at, rank, text)| crate::go_instrumenter::GoEdit {
+                    at: *at,
+                    rank: *rank,
+                    text: text.replace('\u{2}', "0"),
+                })
+                .collect::<Vec<_>>();
+            let all = (0..mutants.len()).collect::<Vec<_>>();
+            [
+                crate::jvm_instrumenter::rewrite_plain(source, &edits),
+                crate::jvm_schemata::switch_source(source, JvmLanguage::Java, 0, &mutants, &all)
+                    .source,
+            ]
+        };
+        let seven = written(&level("7"), source);
+        for form in &seven {
+            assert!(form.contains("(Box<T>) (Object) (new Box<>(o))"), "{form}");
+            assert!(form.contains("(T) (Object) ("), "{form}");
+            assert_eq!(form.matches("(Object) (").count(), 2, "{form}");
+        }
+        // A newer level types it from the return, and so does a file with a
+        // lambda, which some other module of the build compiles.
+        assert!(!written(&level("8"), source)[0].contains("(Object) ("));
+        let lambda = format!("{source}interface R {{ Runnable R = () -> {{}}; }}\n");
+        assert!(!written(&level("7"), &lambda)[0].contains("(Object) ("));
+        // The JDK is the judge of what compiles, where it still builds Java 7.
+        for form in seven {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join("Box.java"), form).unwrap();
+            let runtime = directory.path().join("com/supercorp/supercov");
+            std::fs::create_dir_all(&runtime).unwrap();
+            let packaged = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("runtime-assets/jvm/com/supercorp/supercov/Supercov.java");
+            std::fs::copy(packaged, runtime.join("Supercov.java")).unwrap();
+            let compiled = std::process::Command::new("javac")
+                .args(["--release", "7", "-nowarn", "Box.java"])
+                .arg("com/supercorp/supercov/Supercov.java")
+                .current_dir(directory.path())
+                .output();
+            if let Ok(output) = compiled {
+                let said = String::from_utf8_lossy(&output.stderr).into_owned();
+                assert!(
+                    output.status.success() || said.contains("release version 7 not supported"),
+                    "{said}"
+                );
+            }
+        }
     }
 
     #[test]
