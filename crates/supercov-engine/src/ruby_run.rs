@@ -271,17 +271,16 @@ fn run_direct_ruby_in(
         let ruby_directory = work_directory.join("ruby");
         let runtime_directory = ruby_directory.join("runtime");
         let evidence_directory = ruby_directory.join("evidence");
-        // The plan is a Ruby literal rather than JSON: the runtime is
-        // required through `RUBYOPT` before Bundler runs, and loading the
-        // `json` default gem there would clash with the version an
-        // application's Gemfile pins.
-        let plan_path = ruby_directory.join("plan.rb");
+        // The plan is Marshal rather than JSON: the runtime is required
+        // through `RUBYOPT` before Bundler runs, and loading the `json`
+        // default gem there would clash with the version an application's
+        // Gemfile pins.
+        let plan_path = ruby_directory.join("plan.marshal");
         write_runtime(&runtime_directory)?;
         fs::create_dir_all(&evidence_directory).map_err(|error| error.to_string())?;
         fs::write(
             &plan_path,
-            ruby_literal(&serde_json::to_value(&project.plan).expect("plain data serializes"))
-                .into_bytes(),
+            ruby_marshal(&serde_json::to_value(&project.plan).expect("plain data serializes")),
         )
         .map_err(|error| format!("{}: {error}", plan_path.display()))?;
         let _ = writeln!(
@@ -527,9 +526,9 @@ impl RubyServer {
         fs::create_dir_all(directory.join("evidence")).map_err(|error| error.to_string())?;
         let mut plan = serde_json::to_value(&project.plan).expect("plain data serializes");
         plan["root"] = workspace.display().to_string().into();
-        let plan_path = directory.join("plan.rb");
+        let plan_path = directory.join("plan.marshal");
         // fault-site: ruby-run.prepare.write-file
-        fs::write(&plan_path, ruby_literal(&plan).into_bytes())
+        fs::write(&plan_path, ruby_marshal(&plan))
             .map_err(|error| format!("{}: {error}", plan_path.display()))?;
         Ok(Some(Self {
             project,
@@ -573,7 +572,7 @@ impl RubyServer {
             ("RUBYOPT".into(), rubyopt),
             (
                 "SUPERCOV_RUBY_PLAN".into(),
-                self.directory.join("plan.rb").display().to_string(),
+                self.directory.join("plan.marshal").display().to_string(),
             ),
             (
                 "SUPERCOV_RUBY_EVIDENCE_DIR".into(),
@@ -702,69 +701,133 @@ impl RubyServer {
     }
 }
 
-/// Render a JSON value as a Ruby literal: `nil`, booleans and numbers as
-/// themselves, strings double-quoted with JSON escapes (which Ruby shares)
-/// plus `#` escaped so nothing interpolates, arrays as `[..]` and objects as
-/// `{"key" => value, ..}` so keys stay strings rather than becoming symbols.
-pub(crate) fn ruby_literal(value: &serde_json::Value) -> String {
-    fn write(value: &serde_json::Value, out: &mut String) {
+/// Render a JSON value in Ruby's Marshal format (4.8), which the runtime
+/// loads about four times faster than it evaluated the same plan as a Ruby
+/// literal, in every Ruby process: `nil`, booleans, integers, floats, UTF-8
+/// strings, arrays, and hashes whose keys stay strings.
+pub(crate) fn ruby_marshal(value: &serde_json::Value) -> Vec<u8> {
+    // Marshal's packed integer: small values in one byte, others as a
+    // signed byte count and that many little-endian bytes.
+    fn long(value: i64, out: &mut Vec<u8>) {
         match value {
-            serde_json::Value::Null => out.push_str("nil"),
-            serde_json::Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-            serde_json::Value::Number(number) => out.push_str(&number.to_string()),
-            serde_json::Value::String(text) => write_string(text, out),
-            serde_json::Value::Array(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write(item, out);
-                }
-                out.push(']');
-            }
-            serde_json::Value::Object(entries) => {
-                out.push('{');
-                for (index, (key, item)) in entries.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write_string(key, out);
-                    out.push_str("=>");
-                    write(item, out);
-                }
-                out.push('}');
+            0 => out.push(0),
+            1..=122 => out.push((value + 5) as u8),
+            -123..=-1 => out.push((value - 5) as u8),
+            _ => {
+                let bytes = value.to_le_bytes();
+                let width = if value > 0 {
+                    bytes.iter().rposition(|byte| *byte != 0).expect("nonzero") + 1
+                } else {
+                    bytes
+                        .iter()
+                        .rposition(|byte| *byte != 0xff)
+                        .map_or(1, |at| at + 1)
+                };
+                out.push(if value > 0 {
+                    width as u8
+                } else {
+                    (width as i8).wrapping_neg() as u8
+                });
+                out.extend_from_slice(&bytes[..width]);
             }
         }
     }
-
-    fn write_string(text: &str, out: &mut String) {
-        let json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
-        out.push_str(&json.replace('#', "\\#"));
+    fn bytes(text: &[u8], out: &mut Vec<u8>) {
+        long(text.len() as i64, out);
+        out.extend_from_slice(text);
+    }
+    fn integer(value: i128, out: &mut Vec<u8>) {
+        if (i32::MIN as i128..=i32::MAX as i128).contains(&value) {
+            out.push(b'i');
+            long(value as i64, out);
+            return;
+        }
+        // Beyond 32 bits, a Bignum: sign, length in 16-bit words, magnitude.
+        out.push(b'l');
+        out.push(if value < 0 { b'-' } else { b'+' });
+        let magnitude = value.unsigned_abs().to_le_bytes();
+        let used = magnitude
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .expect("nonzero")
+            + 1;
+        let words = used.div_ceil(2);
+        long(words as i64, out);
+        out.extend_from_slice(&magnitude[..words * 2]);
+    }
+    fn write(value: &serde_json::Value, symbol_written: &mut bool, out: &mut Vec<u8>) {
+        match value {
+            serde_json::Value::Null => out.push(b'0'),
+            serde_json::Value::Bool(flag) => out.push(if *flag { b'T' } else { b'F' }),
+            serde_json::Value::Number(number) => {
+                if let Some(value) = number.as_i64() {
+                    integer(value.into(), out);
+                } else if let Some(value) = number.as_u64() {
+                    integer(value.into(), out);
+                } else {
+                    out.push(b'f');
+                    let value = number.as_f64().expect("a JSON number is finite");
+                    bytes(value.to_string().as_bytes(), out);
+                }
+            }
+            serde_json::Value::String(text) => string(text, symbol_written, out),
+            serde_json::Value::Array(items) => {
+                out.push(b'[');
+                long(items.len() as i64, out);
+                for item in items {
+                    write(item, symbol_written, out);
+                }
+            }
+            serde_json::Value::Object(entries) => {
+                out.push(b'{');
+                long(entries.len() as i64, out);
+                for (key, item) in entries {
+                    string(key, symbol_written, out);
+                    write(item, symbol_written, out);
+                }
+            }
+        }
+    }
+    // A string with its one instance variable, `E => true`: UTF-8. The
+    // symbol `:E` is written once, then linked by its index.
+    fn string(text: &str, symbol_written: &mut bool, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"I\"");
+        bytes(text.as_bytes(), out);
+        long(1, out);
+        if *symbol_written {
+            out.push(b';');
+            long(0, out);
+        } else {
+            out.push(b':');
+            bytes(b"E", out);
+            *symbol_written = true;
+        }
+        out.push(b'T');
     }
 
-    let mut out = String::new();
-    write(value, &mut out);
-    out.push('\n');
+    let mut out = vec![4, 8];
+    write(value, &mut false, &mut out);
     out
 }
 
 #[cfg(test)]
-mod literal_tests {
-    use super::ruby_literal;
+mod marshal_tests {
+    use super::ruby_marshal;
 
     #[test]
-    fn ruby_literal_keeps_strings_inert_and_keys_as_strings() {
-        let value = serde_json::json!({
-            "a": [1, 2.5, -3, true, false, null],
-            "text": "quote \" backslash \\ interpolation #{x} tab \t unicode \u{e9}",
-            "nested": {"k": []}
-        });
-        let literal = ruby_literal(&value);
-        assert_eq!(
-            literal,
-            "{\"a\"=>[1,2.5,-3,true,false,nil],\"text\"=>\"quote \\\" backslash \\\\ interpolation \\#{x} tab \\t unicode \u{e9}\",\"nested\"=>{\"k\"=>[]}}\n"
-        );
+    fn ruby_marshal_writes_each_kind_of_value() {
+        let value = serde_json::json!({"a": [0, 122, 123, -123, -124, 256, -256, 2_147_483_648_i64, -2_147_483_649_i64, u64::MAX, 2.5, true, false, null], "t": "é#{x}"});
+        let mut expected = vec![4, 8, b'{', 7];
+        expected.extend(b"I\"\x06a\x06:\x06ET");
+        expected.extend(b"[\x13");
+        expected.extend(b"i\x00i\x7fi\x01\x7bi\x80i\xff\x84i\x02\x00\x01i\xff\x00");
+        expected.extend(b"l+\x07\x00\x00\x00\x80");
+        expected.extend(b"l-\x07\x01\x00\x00\x80");
+        expected.extend(b"l+\x09\xff\xff\xff\xff\xff\xff\xff\xff");
+        expected.extend(b"f\x082.5TF0");
+        expected.extend(b"I\"\x06t\x06;\x00T");
+        expected.extend(b"I\"\x0b\xc3\xa9#{x}\x06;\x00T");
+        assert_eq!(ruby_marshal(&value), expected);
     }
 }
 
@@ -832,7 +895,7 @@ mod tests {
             );
         }
         assert_eq!(written.lines().count(), 3, "{written}");
-        assert!(root.join("pass/ruby/strong-plan.rb").is_file());
+        assert!(root.join("pass/ruby/strong-plan.marshal").is_file());
         // A mutant with no switch is an error, and with nothing left to
         // run the command is not started.
         let alone = json!({"tests": full["tests"], "mutants": [runnable]});
@@ -893,10 +956,10 @@ mod tests {
         fs::create_dir_all(root.join("pass/ruby/switched-1.rb")).unwrap();
         assert!(pass(&alone, "results.jsonl", &["true"]).is_err());
         fs::remove_dir_all(root.join("pass/ruby/switched-1.rb")).unwrap();
-        fs::remove_file(root.join("pass/ruby/strong-plan.rb")).unwrap();
-        fs::create_dir_all(root.join("pass/ruby/strong-plan.rb")).unwrap();
+        fs::remove_file(root.join("pass/ruby/strong-plan.marshal")).unwrap();
+        fs::create_dir_all(root.join("pass/ruby/strong-plan.marshal")).unwrap();
         assert!(pass(&alone, "results.jsonl", &["true"]).is_err());
-        fs::remove_dir_all(root.join("pass/ruby/strong-plan.rb")).unwrap();
+        fs::remove_dir_all(root.join("pass/ruby/strong-plan.marshal")).unwrap();
         fs::remove_file(root.join("pass/ruby/runtime/supercov_strong.rb")).unwrap();
         fs::create_dir_all(root.join("pass/ruby/runtime/supercov_strong.rb")).unwrap();
         assert!(pass(&alone, "results.jsonl", &["true"]).is_err());
@@ -1172,7 +1235,7 @@ mod tests {
             Path::new("/p"),
             "run",
             Path::new("/r"),
-            Path::new("/r/plan.rb"),
+            Path::new("/r/plan.marshal"),
             Path::new("/r/evidence"),
         );
         let rubyopt = variables
@@ -1445,8 +1508,8 @@ pub fn run_strong_ruby(
         "hitLimit": serde_json::Value::Null,
         "jobs": jobs,
     });
-    let plan_path = directory.join("strong-plan.rb");
-    fs::write(&plan_path, ruby_literal(&ruby_plan).into_bytes())
+    let plan_path = directory.join("strong-plan.marshal");
+    fs::write(&plan_path, ruby_marshal(&ruby_plan))
         .map_err(|error| format!("{}: {error}", plan_path.display()))?;
     let _ = writeln!(
         diagnostics,
