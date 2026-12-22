@@ -302,7 +302,7 @@ impl Observations {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct RuntimeLimitation {
     id: String,
     reason: String,
@@ -372,19 +372,17 @@ impl<'a> Reading<'a> {
     fn stored(&mut self, stored: Stored, evidence: &mut Evidence) -> Option<&Noted> {
         if !self.stored.contains_key(&stored) {
             let proven = self.probes.proven(&stored)?;
-            if let Some(decision) = &proven.inconsistent
-                && !evidence.limitations.iter().any(|known| {
-                    known.id == INCONSISTENT_LIMITATION
-                        && known.obligation.as_ref() == Some(decision)
-                })
-            {
-                evidence.limitations.push(RuntimeLimitation {
+            if let Some(decision) = &proven.inconsistent {
+                let limitation = RuntimeLimitation {
                     id: INCONSISTENT_LIMITATION.into(),
                     reason: "observed condition values do not evaluate to the observed outcome"
                         .into(),
                     file: None,
                     obligation: Some(decision.clone()),
-                });
+                };
+                if !evidence.limitations.contains(&limitation) {
+                    evidence.limitations.push(limitation);
+                }
             }
             let noted = noted(proven, evidence);
             self.stored.insert(stored.clone(), noted);
@@ -834,12 +832,12 @@ fn read_evidence_file(
             }
             Record::Evaluations { ctx, k } => {
                 let mut seen = Observations::default();
-                for text in k {
-                    Stored::read_evaluation(&text)
+                k.iter().try_for_each(|text| {
+                    Stored::read_evaluation(text)
                         .and_then(|evaluation| reading.stored(evaluation, evidence))
-                        .ok_or_else(|| invalid("an evaluation cannot be read"))?
-                        .add_to(&mut seen);
-                }
+                        .map(|noted| noted.add_to(&mut seen))
+                        .ok_or_else(|| invalid("an evaluation cannot be read"))
+                })?;
                 note(ctx, seen, evidence, &mut before_assertion)?;
             }
             Record::Ids { first, names } => {
@@ -1044,10 +1042,10 @@ impl<'a> ManifestIndex<'a> {
     fn new(manifest: &'a CoverageManifest) -> Self {
         let mut lines = BTreeMap::new();
         let mut sources = BTreeMap::new();
-        for point in &manifest.points {
+        manifest.points.iter().for_each(|point| {
             lines.insert(point.id.as_str(), (point.file.clone(), point.line));
             sources.insert(point.id.as_str(), point.source.as_str());
-        }
+        });
         for decision in &manifest.decisions {
             lines.insert(decision.id.as_str(), (decision.file.clone(), decision.line));
             sources.insert(decision.id.as_str(), decision.source.as_str());
@@ -1732,10 +1730,8 @@ fn build_from_evidence(
         });
     }
     for (worker, observations) in &background {
-        if observations.hits.is_empty()
-            && observations.vectors.is_empty()
-            && observations.values.is_empty()
-        {
+        // A decision's values are seen with its outcome, which is a hit.
+        if observations.hits.is_empty() && observations.values.is_empty() {
             continue;
         }
         let test = format!("__supercov_background__:{worker}");
@@ -2245,6 +2241,10 @@ pub(crate) mod tests {
             ),
             (
                 vec![ok.clone(), json!({"t":"numbers","ctx":3,"n":[]})],
+                "context 3",
+            ),
+            (
+                vec![ok.clone(), json!({"t":"evaluations","ctx":3,"k":[]})],
                 "context 3",
             ),
             (
@@ -3307,6 +3307,19 @@ pub(crate) mod tests {
             .find(|phase| phase.kind == "assertion")
             .unwrap();
         assert_eq!(assertion.status.as_deref(), Some("failed"));
+        // Values that do not give the outcome are said once for a decision,
+        // however many of its evaluations have them, and nothing else is.
+        let mut wrong = evaluated(&obligations, 0, "12", 1);
+        let again = evaluated(&obligations, 0, "11", 1);
+        let texts = wrong["k"].as_array_mut().unwrap();
+        texts.push(again["k"][0].clone());
+        let wrong = run("inconsistent-background", wrong);
+        assert_eq!(wrong.request.raw_results.len(), 1);
+        let said = &wrong.request.manifest.limitations;
+        let said = said
+            .iter()
+            .filter(|limitation| limitation["id"] == INCONSISTENT_LIMITATION);
+        assert_eq!(said.count(), 1);
         // A vector alone is something observed.
         let vectors = run("vector-background", evaluated(&obligations, 0, "10", 0));
         let roles = vectors
@@ -3525,6 +3538,11 @@ pub(crate) mod tests {
                 json!({"t":"hit","ctx":2,"id":statement.id}),
                 json!({"t":"phase","ctx":3,"at":3,"worker":"w1","test":"T#test_b","retry":0,"phase":"setup"}),
                 json!({"t":"hit","ctx":3,"id":statement.id}),
+                // Its call never ended.
+                json!({"t":"phase","ctx":4,"at":4,"worker":"w1","test":"T#test_e","retry":0,"phase":"setup"}),
+                json!({"t":"outcome","worker":"w1","test":"T#test_e","retry":0,"phase":"setup","outcome":"passed","xfail":false,"runner":"minitest"}),
+                json!({"t":"phase","ctx":5,"at":5,"worker":"w1","test":"T#test_e","retry":0,"phase":"call"}),
+                json!({"t":"hit","ctx":5,"id":statement.id}),
                 json!({"t":"outcome","worker":"w1","test":"T#test_c","retry":0,"phase":"call","outcome":"skipped","xfail":false,"runner":"minitest"}),
                 json!({"t":"outcome","worker":"w1","test":"T#test_d","retry":0,"phase":"call","outcome":"error","xfail":false,"runner":"minitest"}),
                 json!({"t":"exit","at":9}),
@@ -3562,6 +3580,10 @@ pub(crate) mod tests {
         );
         assert_eq!(
             phase("T#test_b", "setup"),
+            Some((Some("failed".into()), true))
+        );
+        assert_eq!(
+            phase("T#test_e", "test"),
             Some((Some("failed".into()), true))
         );
         assert_eq!(result("T#test_c").status.as_deref(), Some("skipped"));

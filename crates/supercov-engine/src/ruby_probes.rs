@@ -37,14 +37,14 @@ pub enum Stored {
 impl Stored {
     /// An evaluation, as the runtime writes it.
     pub fn read_evaluation(text: &str) -> Option<Self> {
-        let mut parts = text.split(':');
-        let key = parts.next()?.parse().ok()?;
-        let digits = parts
-            .next()?
+        let (key, evaluation) = text.split_once(':')?;
+        let (digits, outcome) = evaluation.split_once(':')?;
+        let key = key.parse().ok()?;
+        let digits = digits
             .bytes()
             .map(|digit| matches!(digit, b'0'..=b'2').then(|| digit - b'0'))
             .collect::<Option<Vec<_>>>()?;
-        Some(Self::Evaluation(key, digits, parts.next()? == "1"))
+        Some(Self::Evaluation(key, digits, outcome == "1"))
     }
 }
 
@@ -259,12 +259,14 @@ fn evaluate(tree: &ConditionTree, values: &[Option<bool>]) -> Option<bool> {
         ConditionTree::Leaf(index) => values[*index],
         ConditionTree::Node { op, items, negate } => {
             let ends = op == "or";
-            for item in items {
-                if evaluate(item, values)? == ends {
-                    return Some(ends != *negate);
-                }
-            }
-            Some(ends == *negate)
+            // The first that ends it, or that was not seen.
+            items
+                .iter()
+                .map(|item| evaluate(item, values))
+                .find(|value| *value != Some(!ends))
+                .map_or(Some(ends == *negate), |value| {
+                    value.map(|_| ends != *negate)
+                })
         }
     }
 }
@@ -288,10 +290,10 @@ pub fn condition_ends(tree: &ConditionTree, not: &[bool]) -> Option<Vec<Conditio
         .chain(truthy.into_iter().map(|bits| (bits, true)));
     let mut ends = vec![[None, None]; not.len()];
     // An evaluation ends at the last condition it saw.
-    for (bits, outcome) in outcomes {
+    outcomes.for_each(|(bits, outcome)| {
         let last = (63 - bits.leading_zeros() as usize) / 2;
         ends[last][usize::from(bits >> (2 * last) == 2)] = Some((bits, outcome));
-    }
+    });
     Some(ends)
 }
 
@@ -311,11 +313,12 @@ fn paths(tree: &ConditionTree, not: &[bool], reached: Vec<u64>) -> Option<[Vec<u
             let ends = usize::from(op == "or");
             let mut ended = Vec::new();
             let mut onward = reached;
-            for item in items {
-                let mut values = paths(item, not, onward)?;
+            items.iter().try_for_each(|item| {
+                let mut values = paths(item, not, std::mem::take(&mut onward))?;
                 ended.append(&mut values[ends]);
                 onward = std::mem::take(&mut values[1 - ends]);
-            }
+                Some(())
+            })?;
             let mut values = [Vec::new(), Vec::new()];
             values[ends ^ usize::from(*negate)] = ended;
             values[(1 - ends) ^ usize::from(*negate)] = onward;
@@ -523,6 +526,27 @@ mod tests {
             let proven = written(digits, outcome);
             assert!(proven.inconsistent.is_some() && proven.hits.is_empty());
         }
+    }
+
+    /// Two things a hit implies may imply a third: it is proven once.
+    #[test]
+    fn what_is_implied_twice_is_proven_once() {
+        let mut plan = plan("p 1\n");
+        let implies = |ids: &[&str]| ImpliedPlan {
+            hits: ids.iter().map(|id| (*id).to_owned()).collect(),
+            ..Default::default()
+        };
+        let file = plan.files.get_mut("lib/a.rb").unwrap();
+        file.implied = [
+            ("a".to_owned(), implies(&["b", "c"])),
+            ("b".to_owned(), implies(&["d"])),
+            ("c".to_owned(), implies(&["d"])),
+        ]
+        .into();
+        assert_eq!(
+            Probes::new(&plan).implied_by("a").hits,
+            ["a", "b", "d", "c"]
+        );
     }
 
     #[test]

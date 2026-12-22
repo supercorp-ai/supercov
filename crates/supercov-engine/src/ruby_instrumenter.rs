@@ -333,11 +333,12 @@ impl RubyProbePlan {
     pub fn use_ractor_safe_receiver(&mut self) {
         let global = format!("{RUBY_PROBE_RECEIVER}.");
         let safe = format!("{RUBY_RACTOR_SAFE_RECEIVER}.");
-        for file in self.files.values_mut() {
-            for edit in &mut file.edits {
+        self.files
+            .values_mut()
+            .flat_map(|file| &mut file.edits)
+            .for_each(|edit| {
                 edit.text = stores_as_calls(&edit.text).replace(&global, &safe);
-            }
-        }
+            });
         self.receiver = RUBY_RACTOR_SAFE_RECEIVER.into();
         self.ractors = true;
     }
@@ -348,7 +349,7 @@ impl RubyProbePlan {
 fn probe_obligations_of(probes: &BTreeMap<u64, ProbeTarget>) -> Vec<String> {
     {
         let mut ids = BTreeSet::new();
-        for target in probes.values() {
+        probes.values().for_each(|target| {
             match target {
                 ProbeTarget::Statement { id } => {
                     ids.insert(id.clone());
@@ -362,9 +363,11 @@ fn probe_obligations_of(probes: &BTreeMap<u64, ProbeTarget>) -> Vec<String> {
                 } => {
                     ids.insert(id.clone());
                     ids.insert(branch_of(outcome_true));
-                    for derived in logical {
-                        ids.insert(branch_of(&derived.short_circuit));
-                    }
+                    ids.extend(
+                        logical
+                            .iter()
+                            .map(|derived| branch_of(&derived.short_circuit)),
+                    );
                     if let Some(loop_) = loop_ {
                         ids.insert(loop_.id.clone());
                     }
@@ -372,10 +375,8 @@ fn probe_obligations_of(probes: &BTreeMap<u64, ProbeTarget>) -> Vec<String> {
                 ProbeTarget::For { id, .. } => {
                     ids.insert(id.clone());
                 }
-                ProbeTarget::Logical { short_circuit, .. } => {
-                    ids.insert(branch_of(short_circuit));
-                }
-                ProbeTarget::Arrival { short_circuit, .. } => {
+                ProbeTarget::Logical { short_circuit, .. }
+                | ProbeTarget::Arrival { short_circuit, .. } => {
                     ids.insert(branch_of(short_circuit));
                 }
                 ProbeTarget::SafeNavigation { nil, .. } => {
@@ -387,16 +388,14 @@ fn probe_obligations_of(probes: &BTreeMap<u64, ProbeTarget>) -> Vec<String> {
                 }
                 ProbeTarget::Try { id, handlers, .. } => {
                     ids.insert(id.clone());
-                    for handler in handlers {
-                        ids.insert(handler.id.clone());
-                    }
+                    ids.extend(handlers.iter().map(|handler| handler.id.clone()));
                 }
                 // Values, not obligations.
                 ProbeTarget::Operand { .. }
                 | ProbeTarget::Call { .. }
                 | ProbeTarget::Truth { .. } => {}
             }
-        }
+        });
         ids.into_iter().collect()
     }
 }
@@ -1370,10 +1369,13 @@ impl<'a> Collector<'a> {
             // Each condition is reached one way, so the one that decides the
             // outcome names every value before it.
             self.depth += 1;
-            for ((leaf_start, leaf_end, _), whens) in leaves.iter().zip(ends) {
-                let whens = whens.map(|end| end.map(&mut seen));
-                self.wrap_condition(*leaf_start, *leaf_end, whens);
-            }
+            leaves
+                .iter()
+                .zip(ends)
+                .for_each(|((leaf_start, leaf_end, _), whens)| {
+                    let whens = whens.map(|end| end.map(&mut seen));
+                    self.wrap_condition(*leaf_start, *leaf_end, whens);
+                });
             self.depth -= 1;
         } else {
             let method = match until {
@@ -1387,13 +1389,16 @@ impl<'a> Collector<'a> {
                 format!("{RUBY_PROBE_RECEIVER}.{method}({key}, ("),
             );
             self.depth += 1;
-            for (index, (leaf_start, leaf_end, _)) in leaves.iter().enumerate() {
-                self.wrap(
-                    *leaf_start,
-                    *leaf_end,
-                    format!("{RUBY_PROBE_RECEIVER}.c({key}, {index}, ("),
-                );
-            }
+            leaves
+                .iter()
+                .enumerate()
+                .for_each(|(index, (leaf_start, leaf_end, _))| {
+                    self.wrap(
+                        *leaf_start,
+                        *leaf_end,
+                        format!("{RUBY_PROBE_RECEIVER}.c({key}, {index}, ("),
+                    );
+                });
             self.depth -= 1;
         }
         self.depth -= 1;
@@ -1876,20 +1881,21 @@ impl<'a> Collector<'a> {
                 );
             }
             None => {
-                if let Some(id) = self.branch(
-                    start,
-                    end,
-                    "case-no-match",
-                    [
-                        ("matched", "some clause matched"),
-                        ("unmatched", "no clause matched"),
-                    ],
-                ) {
-                    // Ruby 3.4+: an `else` of Supercov's own, whose only
-                    // statement is the probe, runs exactly when no clause
-                    // matched and leaves the value nil as before.
-                    self.no_match_probe(&id, &clause_ids, node.end_keyword_loc().start_offset());
-                }
+                let id = self
+                    .branch(
+                        start,
+                        end,
+                        "case-no-match",
+                        [
+                            ("matched", "some clause matched"),
+                            ("unmatched", "no clause matched"),
+                        ],
+                    )
+                    .expect("a case is registered with its first clause, fresh above");
+                // Ruby 3.4+: an `else` of Supercov's own, whose only
+                // statement is the probe, runs exactly when no clause
+                // matched and leaves the value nil as before.
+                self.no_match_probe(&id, &clause_ids, node.end_keyword_loc().start_offset());
             }
         }
     }
@@ -2029,17 +2035,18 @@ impl<'a> Collector<'a> {
                 );
             }
             None => {
-                if let Some(id) = self.branch(
-                    start,
-                    end,
-                    "case-no-match",
-                    [
-                        ("matched", "some pattern matched"),
-                        ("unmatched", "no pattern matched"),
-                    ],
-                ) {
-                    self.no_match_rescue(&id, &clause_ids, start, end);
-                }
+                let id = self
+                    .branch(
+                        start,
+                        end,
+                        "case-no-match",
+                        [
+                            ("matched", "some pattern matched"),
+                            ("unmatched", "no pattern matched"),
+                        ],
+                    )
+                    .expect("a case is registered with its first clause, fresh above");
+                self.no_match_rescue(&id, &clause_ids, start, end);
             }
         }
     }
@@ -2694,10 +2701,8 @@ impl<'a> Collector<'a> {
         let keys = dropped
             .iter()
             .flat_map(|edit| probe_numbers_in(&edit.text))
-            .filter_map(|number| {
-                let (key, _) = self.probes.range(..=number).next_back()?;
-                Some(*key)
-            })
+            .filter_map(|number| self.probes.range(..=number).next_back())
+            .map(|(key, _)| *key)
             .collect::<BTreeSet<_>>();
         // Every key an insertion names is a probe still in the table.
         let targets = self
@@ -3782,6 +3787,12 @@ mod tests {
         }
         assert!(kinds.len() >= 5, "{kinds:?}");
         assert!(target_ids(&ProbeTarget::Hits { ids: Vec::new() }).is_empty());
+        // A value a mutant would give is no obligation.
+        let truth = ProbeTarget::Truth {
+            site: "s".into(),
+            kinds: Vec::new(),
+        };
+        assert!(probe_obligations_of(&[(0, truth)].into()).is_empty());
         let plan = serde_json::to_value(&obligations.plan).unwrap();
         let read: RubyFilePlan = serde_json::from_value(plan.clone()).unwrap();
         assert_eq!(serde_json::to_value(&read).unwrap(), plan);
@@ -3793,7 +3804,15 @@ mod tests {
             probes: BTreeMap::new(),
             ractors: false,
         };
+        empty.files.insert("lib/a.rb".into(), read);
         empty.use_ractor_safe_receiver();
+        let edits = &empty.files["lib/a.rb"].edits;
+        assert!(
+            edits
+                .iter()
+                .any(|edit| edit.text.contains(RUBY_RACTOR_SAFE_RECEIVER))
+        );
+        assert!(!edits.iter().any(|edit| edit.text.contains("$__supercov")));
         assert!(empty.ractors);
         assert_eq!(empty.receiver, RUBY_RACTOR_SAFE_RECEIVER);
     }
@@ -4504,6 +4523,42 @@ end
                 .iter()
                 .any(|id| id.ends_with(":success"))
         );
+    }
+
+    /// What only a mutant's value or a `||=` probes in a block leaves with it
+    /// too, and so do the operands of its decisions.
+    #[test]
+    fn a_ractor_block_declares_its_assignments_and_nested_conditions() {
+        let source = "Ractor.new(1) do |y|\n  @a ||= y + 1\n  p 1 while y && y.b\n  y == 1 ? y.c(1) : 2\nend\n";
+        let (obligations, _) = probed(source);
+        let manifest = &obligations.manifest;
+        // The block's own statement is outside it.
+        assert_eq!(obligations.probes.len(), 1, "{:?}", obligations.probes);
+        for branch in &manifest.branches {
+            assert!(manifest.unmeasured.contains(&branch.id), "{}", branch.kind);
+        }
+        assert!(manifest.decisions.len() >= 2);
+        for decision in &manifest.decisions {
+            assert!(manifest.unmeasured.contains(&decision.id));
+        }
+        assert!(!obligations.plan.unprobed.is_empty());
+    }
+
+    /// A decision whose conditions are reached in several ways is seen
+    /// condition by condition, a loop's by a method that says it goes on.
+    #[test]
+    fn a_decision_seen_condition_by_condition_says_which_kind_it_is() {
+        for (source, method) in [
+            ("p 1 if (a || b) && c\n", "d"),
+            ("p 1 while (a || b) && c\n", "w"),
+            ("p 1 until (a || b) && c\n", "u"),
+        ] {
+            let (_, text) = probed(source);
+            assert!(
+                text.contains(&format!("{RUBY_PROBE_RECEIVER}.{method}(")),
+                "{source}: {text}"
+            );
+        }
     }
 
     /// Every kind of probe a block can hold leaves with it, and what each
