@@ -1,12 +1,21 @@
 // Jest under Supercov runs each of a project's transformers behind Supercov's
 // (runtime/javascript/jestTransform.cjs), which hands it the instrumented copy
 // with its line ends mapped. That must be invisible to the project: each
-// setup below runs without Supercov and under it: the tests' outcomes must be
-// the same, and Jest's coverage summary per file the same but for the known
+// setup below runs without Supercov and under it: the tests' outcomes and the
+// type errors reported must be the same, and Jest's coverage summary per file the same but for the known
 // differences pinned in `differences`.
 //
 //   babel        babel-jest with the project's own babel config
 //   ts-jest      TypeScript compiled by ts-jest
+//   preset       `preset: 'ts-jest'` and nothing else, ts-jest's usual setup
+//   types        type errors, which ts-jest fails a suite for: one in a source
+//                file whose cause is the type another file gives, one in a
+//                test file, beside a suite with none
+//   own-preset   the project's own preset: its transform beside one of the
+//                project's, its reporter and its coverageThreshold
+//   projects     `projects`: folders by a pattern, each with its own
+//                configuration and one with a preset, and two inline projects
+//                that run the same file
 //   swc          @swc/jest
 //   custom       the project's own transformer, which returns code without a
 //                map and keys its cache by its own option, in a CommonJS
@@ -20,7 +29,7 @@
 // and Supercov's alternately: a result cached by one must not be served to
 // the other.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -83,6 +92,90 @@ const setups = {
       'test/grade.test.ts': tests("import { grade } from '../src/grade';"),
     },
     config: { testEnvironment: 'node', transform: { '^.+\\.ts$': ['ts-jest', { diagnostics: false }] } },
+  },
+  preset: {
+    files: {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { target: 'es2019', module: 'commonjs', strict: true, esModuleInterop: true, types: [] } }),
+      // ts-jest checks types here, so the types are right.
+      'src/grade.ts': typescript.replace('number | undefined {', "number | '' | undefined {"),
+      'test/grade.test.ts': tests("declare const test: any, expect: any;\nimport { grade } from '../src/grade';"),
+    },
+    config: { preset: 'ts-jest' },
+  },
+  types: {
+    files: {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { target: 'es2019', module: 'commonjs', strict: true, esModuleInterop: true, types: [] } }),
+      'src/grade.ts': typescript.replace('number | undefined {', "number | '' | undefined {"),
+      'src/rate.ts': `import { unused } from './grade';
+export function rate(name: string): number {
+  const length = unused(name);
+  return length || 0;
+}
+export function length(name: string): number {
+  return name ? unused(name) : 0;
+}
+`,
+      'test/grade.test.ts': tests("declare const test: any, expect: any;\nimport { grade } from '../src/grade';"),
+      'test/rate.test.ts': `declare const test: any, expect: any;
+import { rate } from '../src/rate';
+test('rate', () => { expect(rate('ab')).toBe(2); });
+`,
+      'test/wrong.test.ts': `declare const test: any, expect: any;
+import { grade } from '../src/grade';
+test('wrong', () => { const score: number = grade(95); expect(score).toBe('a'); });
+`,
+    },
+    config: { preset: 'ts-jest' },
+    typeErrors: 2,
+  },
+  'own-preset': {
+    files: {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { target: 'es2019', module: 'commonjs', strict: true, esModuleInterop: true } }),
+      'preset/jest-preset.js': `module.exports = {
+  transform: { '^.+\\\\.ts$': ['ts-jest', { diagnostics: false }], '\\\\.txt$': '<rootDir>/missing.js' },
+  reporters: ['default', '<rootDir>/preset/reporter.js'],
+  coverageThreshold: { global: { lines: 100 } },
+};
+`,
+      'preset/reporter.js': "module.exports = class { onRunComplete() { console.error('the preset reporter ran'); } };\n",
+      // The project's own for a pattern its preset has too.
+      'text.js': "module.exports = { process: (text) => ({ code: 'module.exports = ' + JSON.stringify(text.trim()) + ';' }) };\n",
+      'test/note.txt': 'noted\n',
+      'src/grade.ts': typescript,
+      'test/grade.test.ts': `${tests("import { grade } from '../src/grade';")}
+test('note', () => { expect(require('./note.txt')).toBe('noted'); });
+`,
+    },
+    config: { preset: './preset/jest-preset.js', testEnvironment: 'node', transform: { '\\.txt$': '<rootDir>/text.js' } },
+    prints: 'the preset reporter ran',
+    // A preset's threshold is left unchecked, as a project's is.
+    skipsThreshold: true,
+  },
+  projects: {
+    files: {
+      'package.json': JSON.stringify({ name: 'projects-setup', private: true, workspaces: ['packages/*', 'twice'] }),
+      ...Object.fromEntries(['packages/plain', 'packages/typed', 'twice']
+        .map((folder) => [`${folder}/package.json`, JSON.stringify({ name: folder.split('/').at(-1), private: true })])),
+      'packages/plain/jest.config.js': "module.exports = { displayName: 'plain', testEnvironment: 'node' };\n",
+      'packages/plain/src/grade.js': javascript,
+      'packages/plain/test/grade.test.js': tests("const { grade } = require('../src/grade.js');"),
+      'packages/typed/jest.config.json': JSON.stringify({ preset: 'ts-jest', testEnvironment: 'node' }),
+      'packages/typed/tsconfig.json': JSON.stringify({ compilerOptions: { target: 'es2019', module: 'commonjs', strict: true, esModuleInterop: true, types: [] } }),
+      'packages/typed/src/grade.ts': typescript.replace('number | undefined {', "number | '' | undefined {"),
+      'packages/typed/test/grade.test.ts': tests("declare const test: any, expect: any;\nimport { grade } from '../src/grade';"),
+      'twice/src/grade.js': javascript,
+      'twice/test/grade.test.js': tests("const { grade } = require('../src/grade.js');"),
+    },
+    config: {
+      projects: [
+        '<rootDir>/packages/*',
+        { displayName: 'unit', rootDir: '<rootDir>/twice', testEnvironment: 'node' },
+        { displayName: 'integration', rootDir: '<rootDir>/twice', testEnvironment: 'node' },
+      ],
+    },
+    // Each project's tests are its own, named by it (the second folder's
+    // names none: by its place), and its mutants run in it.
+    projects: { plain: 3, 'project 2': 3, unit: 3, integration: 3 },
   },
   swc: {
     files: {
@@ -198,6 +291,11 @@ function jest(root, name, underSupercov, cacheDirectory) {
   const output = `${ran.stdout}\n${ran.stderr}`;
   // The failing test fails the command, under Supercov as without it.
   assert.equal(ran.status, 1, `${name} ${underSupercov ? 'under Supercov' : 'plain'}: exit ${ran.status}\n${output}`);
+  if (setups[name].prints)
+    assert.ok(output.includes(setups[name].prints), `${name}: ${setups[name].prints}\n${output}`);
+  if (setups[name].skipsThreshold)
+    assert.equal(/coverage threshold for lines \(100%\) not met/.test(output), !underSupercov, `${name}: the threshold\n${output}`);
+  assert.ok(existsSync(resolve(out, 'results.json')), output);
   const results = JSON.parse(readFileSync(resolve(out, 'results.json'), 'utf8'));
   const outcomes = results.testResults
     .flatMap((file) => file.assertionResults.map((test) => `${test.fullName}: ${test.status}`))
@@ -209,7 +307,27 @@ function jest(root, name, underSupercov, cacheDirectory) {
     .filter(([file]) => file !== 'total')
     .map(([file, counts]) => [file.slice(file.lastIndexOf('/src/') + 1), counts])
     .sort(([a], [b]) => a.localeCompare(b)));
-  return { outcomes, coverage, output };
+  const typeErrors = [...new Set(output.replace(/\u001b\[[0-9;]*m/g, '').match(/\S+:\d+:\d+ - error TS\d+: .*/g))].sort();
+  return { outcomes, coverage, typeErrors, output };
+}
+
+// The run's tests by project, and a mutation pass that settles every mutant
+// (the resident Jest reads the projects too).
+function checkProjects(root, name, expected) {
+  const supercov = (...args) => {
+    const ran = spawnSync(binary, args, { cwd: root, encoding: 'utf8', env: { ...process.env, CI: '1', NO_COLOR: '1' }, maxBuffer: 1 << 26 });
+    assert.equal(ran.stderr.includes('panicked'), false, ran.stderr);
+    return ran.stdout;
+  };
+  const { tests: ran } = JSON.parse(supercov('runs', 'latest', 'test', '', '--json', '--limit', '1000')).data;
+  const found = {};
+  for (const test of ran.filter(({ id }) => !id.endsWith(':setup')))
+    found[test.provenance.project] = (found[test.provenance.project] ?? 0) + 1;
+  assert.deepEqual(found, expected, `${name}: tests by project`);
+  assert.equal(new Set(ran.map(({ id }) => id)).size, ran.length, `${name}: one id a test`);
+  supercov('runs', 'latest', 'mutants', 'test');
+  const { strong } = JSON.parse(supercov('runs', 'latest', 'mutants', '--json')).data.summary;
+  assert.ok(strong.killed > 0 && !strong.error, `${name}: ${JSON.stringify(strong)}`);
 }
 
 try {
@@ -234,12 +352,16 @@ try {
     const plain = jest(root, name, false, resolve(temporary, `cache-${name}-fresh-plain`));
     const measured = jest(root, name, true, resolve(temporary, `cache-${name}-fresh-supercov`));
     assert.deepEqual(measured.outcomes, plain.outcomes, `${name}: test outcomes\n${measured.output}`);
+    assert.deepEqual(measured.typeErrors, plain.typeErrors, `${name}: type errors\n${measured.output}`);
+    assert.equal(plain.typeErrors.length, setup.typeErrors ?? 0, `${name}: type errors without Supercov\n${plain.output}`);
     assert.deepEqual(
       counts(measured.coverage),
       expectedUnderSupercov(name, plain.coverage),
       `${name}: Jest's coverage summary, beside its known differences\n${measured.output}`,
     );
     assert.ok(Object.keys(plain.coverage).length > 0, `${name}: Jest reported coverage\n${plain.output}`);
+    if (setup.projects)
+      checkProjects(root, name, setup.projects);
     // One cache for every run: plain, Supercov's, Supercov's again, plain
     // again, each as a fresh cache gave it.
     const shared = resolve(temporary, `cache-${name}-shared`);
@@ -247,6 +369,7 @@ try {
       const again = jest(root, name, underSupercov, shared);
       const expected = underSupercov ? measured : plain;
       assert.deepEqual(again.outcomes, expected.outcomes, `${name}: outcomes with a shared cache\n${again.output}`);
+      assert.deepEqual(again.typeErrors, expected.typeErrors, `${name}: type errors with a shared cache\n${again.output}`);
       assert.deepEqual(again.coverage, expected.coverage, `${name}: coverage with a shared cache\n${again.output}`);
     }
     console.log(`[jest-transformers] ${name}: ${plain.outcomes.length} tests as without Supercov; coverage of ${Object.keys(plain.coverage).join(', ')} as pinned`);

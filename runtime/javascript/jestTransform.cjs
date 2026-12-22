@@ -17,7 +17,7 @@
 const { createHash } = require("node:crypto");
 const { readFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
-const { resolve } = require("node:path");
+const { relative, resolve } = require("node:path");
 
 // What Supercov does to a file here is this file's code and
 // v8Coverage.cjs's. Jest keys its cache by the key a transformer gives
@@ -237,6 +237,26 @@ function throughCopy(result, copyMap, copy) {
     return typeof result === "string" ? rewritten : { ...result, code: rewritten };
 }
 
+// A file's text as its author wrote it, where the workspace has a copy of it:
+// Supercov keeps it beside its own files, at its place in the workspace.
+function authorText(path) {
+    try {
+        return readFileSync(resolve(__dirname, ".authored", relative(resolve(__dirname, "../.."), path)), "utf8");
+    } catch {
+        return undefined;
+    }
+}
+
+// The texts ts-jest reads before the disk's (Jest's `cacheFS`): the author's
+// of each file the workspace has a copy of.
+class AuthorFiles extends Map {
+    get(path) {
+        if (!super.has(path))
+            super.set(path, authorText(path));
+        return super.get(path);
+    }
+}
+
 // The project's transformer this one stands in front of, loaded as Jest
 // loads it: from the project's root, or beside Jest's own packages.
 function delegateOf(config) {
@@ -291,13 +311,47 @@ function createTransformer(config) {
             return result;
         return typeof result === "string" ? rewritten : { ...result, code: rewritten };
     };
+    // ts-jest reports the type errors of the text it is given, and the copy
+    // has `@ts-nocheck`: probes are no text to check types in. So it is given
+    // the author's file too, as a configuration of its own: ts-jest keeps a
+    // TypeScript program for each, this one of the author's files alone, and
+    // an error in the file fails the suite as without Supercov. Not where it
+    // reports none, nor for a mutant, whose tests passed without it.
+    const configurations = new WeakMap();
+    const authorCheck = (path, options) => {
+        if (typeof transformer._configsFor !== "function" || process.env.SUPERCOV_STRONG_JOB)
+            return undefined;
+        const text = authorText(path);
+        if (text === undefined)
+            return undefined;
+        const given = handOver(options);
+        try {
+            if (transformer._configsFor(given).shouldReportDiagnostics(path) === false)
+                return undefined;
+        } catch {
+            // Given the file, ts-jest says what is wrong.
+        }
+        let own = configurations.get(options.config);
+        if (!own) {
+            const { globals, ...rest } = options.config;
+            own = { config: { ...rest, globals: { ...globals, __SUPERCOV_AUTHOR__: true } }, cacheFS: new AuthorFiles() };
+            configurations.set(options.config, own);
+        }
+        return [text, path, { ...given, ...own, instrument: false }];
+    };
     const processed = (source, path, options) => {
         const result = transformer.process(handIn(source), path, handOver(options));
+        const check = authorCheck(path, options);
+        if (check)
+            transformer.process(...check);
         const layout = layoutFor(source, path, options);
         return layout ? asAuthor(result, transformer.process(layout.source, path, handOver(options)), layout, source) : result;
     };
     const processedAsync = async (source, path, options) => {
         const result = await transformer.processAsync(handIn(source), path, handOver(options));
+        const check = authorCheck(path, options);
+        if (check)
+            await transformer.processAsync(...check);
         const layout = layoutFor(source, path, options);
         return layout ? asAuthor(result, await transformer.processAsync(layout.source, path, handOver(options)), layout, source) : result;
     };

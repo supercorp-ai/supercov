@@ -31,9 +31,13 @@ function digest(value) {
 function localFile(path) {
     return relative(process.cwd(), path).split(sep).join("/");
 }
+// The Jest project this file runs in, where the run has several
+// (jest.config.mjs): the same file can run in each.
+const project = globalThis.__SUPERCOV_JEST_PROJECT__;
+const inProject = project === undefined ? "" : `\0project\0${project}`;
 // Must match jestReporter.mjs: the reporter has the same file and full name.
 function testIdentity(testFile, fullName, occurrence = 0) {
-    return `jest:${digest(`${testFile}\0${fullName}${occurrence ? `\0${occurrence}` : ""}`)}`;
+    return `jest:${digest(`${testFile}\0${fullName}${occurrence ? `\0${occurrence}` : ""}${inProject}`)}`;
 }
 // Circus keeps its declaration tree on the environment global. It distinguishes
 // identical titles and survives retries; expect.currentTestName alone cannot.
@@ -84,13 +88,16 @@ function provenance(testFile, name) {
             if (!tags.includes(match[1]))
                 tags.push(match[1]);
     }
-    const carried = tags.length > 0 ? { tags } : {};
+    const carried = { ...(tags.length > 0 ? { tags } : {}), ...(project === undefined ? {} : { project }) };
     const explicit = process.env.SUPERCOV_TEST_KIND?.trim();
     if (explicit)
         return { runner: "jest", kind: explicit.toLowerCase(), source: "explicit", ...carried };
     const tagged = tags.find((tag) => KIND_TAGS.has(tag.toLowerCase()));
     if (tagged)
         return { runner: "jest", kind: tagged.toLowerCase(), source: "tag", ...carried };
+    const named = project && KINDS.find(([, pattern]) => pattern.test(project))?.[0];
+    if (named)
+        return { runner: "jest", kind: named, source: "project", ...carried };
     const kind = KINDS.find(([, pattern]) => pattern.test(testFile))?.[0];
     return kind
         ? { runner: "jest", kind, source: "path", ...carried }
@@ -232,7 +239,7 @@ if (runtime && evidenceDirectory && typeof beforeEach === "function" && typeof a
             const setupSnapshot = runtime.coverageSnapshot();
             if (setupSnapshot.hits.length || setupSnapshot.decisions.length) {
                 writeEvidence({
-                    testId: `jest:${digest(testFile)}:setup`,
+                    testId: `jest:${digest(`${testFile}${inProject}`)}:setup`,
                     test: `${testFile} > module setup`,
                     testFile,
                     title: "module setup",
