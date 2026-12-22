@@ -641,16 +641,9 @@ impl OwnedFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        entries.extend(
-            self.request
-                .raw_results
-                .iter()
-                .enumerate()
-                .map(|(index, result)| EvidenceArchiveEntry {
-                    path: format!("results/{index:08}/mcdc.json"),
-                    contents: serde_json::to_vec(result).expect("plain data serializes"),
-                }),
-        );
+        entries.extend(crate::evidence_archive::test_result_entries(
+            &self.request.raw_results,
+        ));
         entries
     }
 }

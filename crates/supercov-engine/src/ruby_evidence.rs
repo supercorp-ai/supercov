@@ -1094,19 +1094,9 @@ impl RubyFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        // One test's record each, serialized side by side: on a suite of
-        // many tests the serializing is most of the archive's time.
-        entries.extend(
-            crate::threads::parallel_map(&self.request.raw_results, |result| {
-                serde_json::to_vec(result).expect("plain data serializes")
-            })
-            .into_iter()
-            .enumerate()
-            .map(|(index, contents)| EvidenceArchiveEntry {
-                path: format!("results/{index:08}/mcdc.json"),
-                contents,
-            }),
-        );
+        entries.extend(crate::evidence_archive::test_result_entries(
+            &self.request.raw_results,
+        ));
         entries
     }
 }

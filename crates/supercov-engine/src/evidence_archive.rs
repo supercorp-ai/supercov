@@ -149,6 +149,23 @@ pub struct EvidenceArchiveEntry {
     pub contents: Vec<u8>,
 }
 
+/// Each test's record as `results/<index>/mcdc.json`, serialized side by
+/// side: on a suite of many tests the serializing is most of an archive's
+/// time. In order, so the archive is the one a loop would write.
+pub(crate) fn test_result_entries(
+    results: &[crate::coverage_report::RawTestResult],
+) -> impl Iterator<Item = EvidenceArchiveEntry> {
+    crate::threads::parallel_map(results, |result| {
+        serde_json::to_vec(result).expect("plain data serializes")
+    })
+    .into_iter()
+    .enumerate()
+    .map(|(index, contents)| EvidenceArchiveEntry {
+        path: format!("results/{index:08}/mcdc.json"),
+        contents,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceArchiveMetadata {
