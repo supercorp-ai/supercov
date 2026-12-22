@@ -47,9 +47,15 @@ jobs:
           pnpm_config_strict_dep_builds: "false"
           COREPACK_ENABLE_STRICT: "0"
         run: |
-          for scenario in stryker-cold supercov-cold; do
-            node benchmarks/mutation/run-job.mjs --project "$PROJECT" --scenario "$scenario" --budget 6600 \
-              --work "$RUNNER_TEMP/$scenario" --out "out/$scenario"
+          # StrykerJS; Supercov's first `supercov mutants` (nothing measured
+          # before it); Supercov's strong pass after a measured run, as in CI
+          # that already measures coverage.
+          for job in "stryker-cold stryker-cold" "supercov-cold supercov-mutants --variant first" "supercov-cold supercov-after-run"; do
+            set -- $job
+            scenario=$1 name=$2
+            shift 2
+            node benchmarks/mutation/run-job.mjs --project "$PROJECT" --scenario "$scenario" --budget 6600 "$@" \
+              --work "$RUNNER_TEMP/$name" --out "out/$name"
           done
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

@@ -52,7 +52,10 @@ const score = (c) => {
 const rows = [];
 for (const r of results) {
   if (r.scenario === 'stryker-cold') rows.push(['StrykerJS', wall(r, ['stryker-cold']), score(strykerScore(r)), r]);
-  if (r.scenario === 'supercov-cold') rows.push([r.versions?.supercov ?? 'Supercov', wall(r, ['supercov-measure', 'supercov-strong']), score(supercovScore(r)), r]);
+  if (r.scenario === 'supercov-cold') {
+    const label = r.variant === 'first' ? '`supercov mutants`' : 'measured run, then `supercov runs latest mutants test`';
+    rows.push([`${r.versions?.supercov ?? 'Supercov'}: ${label}`, wall(r, ['supercov-measure', 'supercov-strong']), score(supercovScore(r)), r]);
+  }
 }
 rows.sort((a, b) => a[1] - b[1]);
 console.log('| tool | project | wall time | mutation score | machine |');
