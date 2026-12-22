@@ -596,7 +596,7 @@ fn run_direct_python_in(
             measured_as: None,
             metrics: None,
         };
-        drop(run);
+        crate::threads::background(move || drop(run));
         let run_directory = publish_archived_run(
             &root,
             &metadata,
