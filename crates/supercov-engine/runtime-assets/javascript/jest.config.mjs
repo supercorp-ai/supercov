@@ -6,7 +6,7 @@
 // replaced: their setup files and reporters keep running.
 import { readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = (name) => fileURLToPath(new URL(`./${name}`, import.meta.url));
@@ -61,6 +61,32 @@ async function readProjectOptions(original) {
     return { config, configPath };
 }
 
+// The options of the project's preset (`preset: "ts-jest"`), found and loaded
+// by the running Jest's own modules. Jest merges a preset only after it has
+// this configuration, and what is set here wins: every option set here that a
+// preset can have is worked out with the preset's. A preset that does not
+// load is left for Jest to report.
+async function readPreset(config) {
+    const argument = process.argv.findIndex((value) => /^--preset(?:=|$)/.test(value));
+    const named = argument < 0
+        ? config.preset
+        : process.argv[argument].slice("--preset=".length) || process.argv[argument + 1];
+    if (typeof named !== "string")
+        return {};
+    try {
+        const internal = createRequire(jestConfig().path);
+        const { default: Resolver } = internal("jest-resolve");
+        const path = named.replace(/^<rootDir>/, () => config.rootDir);
+        const file = Resolver.findNodeModule(
+            path.startsWith(".") || isAbsolute(path) ? path : `${path}/jest-preset`,
+            { basedir: config.rootDir, extensions: [".json", ".js", ".cjs", ".mjs"] },
+        );
+        return (await internal("jest-util").requireOrImportModule(file)) ?? {};
+    } catch {
+        return {};
+    }
+}
+
 // A strong pass's job (strongJob.mjs) runs one of the run's test files: the
 // run's others are left out as Jest finds them.
 function strongJobFiles(config) {
@@ -82,14 +108,18 @@ function strongJobFiles(config) {
 
 // Each of the project's transformers, with Supercov's in front (jestTransform.cjs):
 // it gives Jest's coverage a map of the copy with each line's end, which only
-// Jest reads that way. Jest's own default when the project names none.
-function transforms(config) {
+// Jest reads that way. The project's and its preset's, in the order Jest merges
+// them, for a file is transformed by the first pattern that matches it. Jest's
+// own default only when neither names any: a preset's was hidden behind it.
+function transforms(config, preset) {
     let jestConfigPath;
     try {
         jestConfigPath = jestConfig().path;
     } catch {}
     const rootDir = config.rootDir ?? process.cwd();
-    const own = config.transform ?? { "\\.[jt]sx?$": "babel-jest" };
+    const own = config.transform || preset.transform
+        ? { ...config.transform, ...preset.transform, ...config.transform }
+        : { "\\.[jt]sx?$": "babel-jest" };
     return Object.fromEntries(Object.entries(own).map(([pattern, entry]) => {
         const [delegate, options] = Array.isArray(entry) ? entry : [entry, {}];
         return [pattern, [here("jestTransform.cjs"), {
@@ -116,17 +146,21 @@ export default async function supercovJestConfig() {
     // Jest's coverage measures the instrumented copy, probes included, and a
     // suite at 100% read 83.33% of branches: its coverageThreshold failed
     // passing runs. Jest still collects and reports coverage.
+    const preset = await readPreset(config);
     const { coverageThreshold, ...own } = config;
-    const collecting = own.collectCoverage === true ||
+    const merged = { ...preset, ...config };
+    const collecting = merged.collectCoverage === true ||
         process.argv.some((argument) => /^--(?:coverage|collectCoverage|collect-coverage)(?:=true)?$/.test(argument));
-    if (coverageThreshold && collecting)
+    if (merged.coverageThreshold && collecting)
         process.__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS__?.("Jest");
     return {
         ...own,
-        ...strongJobFiles(own),
+        // Set, for a preset's to be left out too.
+        ...(preset.coverageThreshold ? { coverageThreshold: undefined } : {}),
+        ...strongJobFiles(merged),
         // Concurrent tests in one file would share the worker's scope.
         maxConcurrency: 1,
-        transform: transforms(config),
+        transform: transforms(config, preset),
         setupFiles: [here("jestRuntime.cjs"), ...asList(config.setupFiles)],
         // Babel-based presets (including React Native) lower the runtime
         // side-effect import in instrumented tests to require(). Jest cannot
@@ -138,7 +172,7 @@ export default async function supercovJestConfig() {
         },
         setupFilesAfterEnv: [here("jest.cjs"), ...asList(config.setupFilesAfterEnv)],
         reporters: [
-            ...(config.reporters === undefined ? ["default"] : asList(config.reporters)),
+            ...(merged.reporters === undefined ? ["default"] : asList(merged.reporters)),
             here("jestReporter.mjs"),
         ],
     };
