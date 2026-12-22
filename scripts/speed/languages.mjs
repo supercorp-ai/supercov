@@ -60,7 +60,7 @@ const projects = {
   },
   'ruby-rack': {
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
-    nativeSetup: '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb',
+    nativeSetup: '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "bundler/setup"\\nrequire "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb',
     repo: 'https://github.com/rack/rack', ref: 'v3.1.8',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rake test TESTOPTS=--seed=1',
@@ -74,7 +74,7 @@ const projects = {
   },
   'ruby-liquid': {
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake base_test TESTOPTS=--seed=1',
-    nativeSetup: '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb',
+    nativeSetup: '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "bundler/setup"\\nrequire "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb',
     repo: 'https://github.com/Shopify/liquid', ref: 'v5.5.0',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rake base_test TESTOPTS=--seed=1',
@@ -86,10 +86,11 @@ const projects = {
     test: 'mvn -q -B test -pl gson',
   },
   'jvm-commons-cli': {
-    native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.13:report',
+    // Its parent POM runs JaCoCo 0.8.12 in the test phase: plain skips it.
+    native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip test org.jacoco:jacoco-maven-plugin:0.8.12:report',
     repo: 'https://github.com/apache/commons-cli', ref: 'rel/commons-cli-1.9.0',
     setup: 'mvn -q -B -Drat.skip -Djapicmp.skip install',
-    test: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip test',
+    test: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Djacoco.skip test',
   },
 };
 
