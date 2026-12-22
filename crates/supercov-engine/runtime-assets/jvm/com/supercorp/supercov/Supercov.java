@@ -713,14 +713,12 @@ public final class Supercov {
 
   private static int activeFile = -1;
   private static int activeIndex = -1;
-  private static long mutantHits = 0;
-  private static long mutantHitLimit = 1_000_000L;
-  private static long mutantHitsAllowed = 1_000_000L;
-  private static boolean mutantHitLimitReached = false;
-  /** Until when the test may run on, in nanoseconds; 0 for no time. */
-  private static long mutantDeadline = 0;
+  /** Whether the test has had its time: the next evaluation ends it. */
+  private static volatile boolean mutantExpired = false;
+  /** Whether an evaluation did. */
+  private static volatile boolean mutantLimitReached = false;
 
-  /** Thrown once the active mutant has been evaluated past its limit. */
+  /** Thrown where the active mutant is evaluated once its test has had its time. */
   public static final class MutantTimeoutError extends Error {
     private static final long serialVersionUID = 1L;
 
@@ -733,39 +731,23 @@ public final class Supercov {
   public static void setActiveMutant(int file, int index) {
     activeFile = file;
     activeIndex = index;
-    mutantHits = 0;
-    mutantHitsAllowed = mutantHitLimit;
-    mutantHitLimitReached = false;
-    mutantDeadline = 0;
+    mutantExpired = false;
+    mutantLimitReached = false;
   }
 
-  /**
-   * Switches one mutant on for a test with {@code budgetMillis} to run: past
-   * the evaluation limit within that time, the mutant is busy, not stuck
-   * (a hot loop of a heavy algorithm), and is allowed as many again.
-   */
-  public static void setActiveMutant(int file, int index, int budgetMillis) {
-    setActiveMutant(file, index);
-    mutantDeadline = System.nanoTime() + budgetMillis * 1_000_000L;
+  /** Has the active mutant's next evaluation end its test. */
+  public static void expireActiveMutant() {
+    mutantExpired = true;
   }
 
   public static void clearActiveMutant() {
     activeFile = -1;
     activeIndex = -1;
-    mutantHits = 0;
   }
 
-  public static void setMutantHitLimit(long limit) {
-    mutantHitLimit = limit;
-  }
-
-  public static long mutantHitCount() {
-    return mutantHits;
-  }
-
-  /** Whether the limit was passed since the mutant was switched on. */
-  public static boolean mutantHitLimitReached() {
-    return mutantHitLimitReached;
+  /** Whether an evaluation ended the test since the mutant was switched on. */
+  public static boolean mutantTimedOut() {
+    return mutantLimitReached;
   }
 
   public static boolean isMutantTimeout(Throwable error) {
@@ -780,17 +762,13 @@ public final class Supercov {
     return false;
   }
 
-  /** Whether mutant {@code index} of file {@code file} is on; counts it if so. */
+  /** Whether mutant {@code index} of file {@code file} is on. */
   public static boolean on(int file, int index) {
     if (index != activeIndex || file != activeFile) {
       return false;
     }
-    if (++mutantHits > mutantHitsAllowed) {
-      if (mutantDeadline != 0 && System.nanoTime() < mutantDeadline) {
-        mutantHitsAllowed += mutantHitLimit;
-        return true;
-      }
-      mutantHitLimitReached = true;
+    if (mutantExpired) {
+      mutantLimitReached = true;
       throw new MutantTimeoutError();
     }
     return true;

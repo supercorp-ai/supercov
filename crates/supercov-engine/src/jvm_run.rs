@@ -6178,25 +6178,27 @@ e: /w/copy/src/A.kt: (x, 2): no line
         fs::remove_dir_all(&out).ok();
     }
 
-    /// A mutant the short round lists as slow waits for a round of its own,
-    /// with the generous limit, and its verdict comes from there; a build
-    /// that gives no verdict and lists none slow ends the pass, which says
-    /// so and returns the build's exit code.
+    /// A build that leaves mutants without a verdict is started again for
+    /// them; one that gives no verdict at all ends the pass, which says so
+    /// and returns the build's exit code.
     #[cfg(unix)]
     #[test]
-    fn a_slow_mutant_runs_again_alone_and_a_round_with_no_progress_ends_the_pass() {
-        let root = strong_project("strong-slow");
+    fn mutants_a_build_left_run_in_the_next_and_a_build_with_no_verdict_ends_the_pass() {
+        let root = strong_project("strong-left");
         let out = root.with_extension("out");
         let listed = listed_mutants(&root, API);
         let first = crate::jvm_strong::mutant_id(API, &listed[0]);
-        let plan = strong_plan(&[(first.clone(), API, 0)]);
-        let killed = verdicts_file(&out, &[&first], "killed");
-        let slow = out.join("slow.txt");
-        fs::write(&slow, format!("{first}\n")).unwrap();
+        let second = crate::jvm_strong::mutant_id(API, &listed[1]);
+        let plan = strong_plan(&[(first.clone(), API, 0), (second.clone(), API, 1)]);
+        let one = verdicts_file(&out, &[&first], "killed");
+        let one_left = out.join("first.jsonl");
+        fs::rename(one, &one_left).unwrap();
+        let other = verdicts_file(&out, &[&second], "survived");
+        // The first build takes the first file's verdicts, the next the other's.
         let command = format!(
-            "if [ -n \"$SUPERCOV_STRONG_RETRY\" ]; then cat {} >> \"$SUPERCOV_STRONG_RESULTS\"; else cat {} >> \"$SUPERCOV_STRONG_SLOW\"; fi",
-            killed.display(),
-            slow.display()
+            "if [ -e {0} ]; then cat {0} >> \"$SUPERCOV_STRONG_RESULTS\"; rm {0}; else cat {1} >> \"$SUPERCOV_STRONG_RESULTS\"; fi",
+            one_left.display(),
+            other.display()
         );
         let request = strong_request(&root, &out, &["sh", "-c", &command], &plan);
         let mut diagnostics = Vec::new();
@@ -6205,10 +6207,14 @@ e: /w/copy/src/A.kt: (x, 2): no line
         assert!(!diagnostics.contains("gave no verdict"), "{diagnostics}");
         assert_eq!(
             statuses(&request),
-            BTreeMap::from([(first.clone(), "killed".to_owned())])
+            BTreeMap::from([
+                (first.clone(), "killed".to_owned()),
+                (second, "survived".to_owned())
+            ])
         );
         assert!(out.join("build-1.log").exists() && !out.join("build-2.log").exists());
-        // No verdict, nothing slow: the pass ends after one build.
+        let plan = strong_plan(&[(first, API, 0)]);
+        // No verdict: the pass ends after one build.
         let quiet = root.with_extension("quiet");
         let request = strong_request(&root, &quiet, &["sh", "-c", "exit 3"], &plan);
         let mut diagnostics = Vec::new();
@@ -6847,11 +6853,6 @@ fn run_strong_jvm_with(
         }
         let jvm_plan = work.join("plan.jvm.tsv");
         let claims = work.join("claims");
-        // Mutants whose test ran past the short time limit: they wait for a
-        // round of their own, with the generous limit, once the others have
-        // verdicts.
-        let slow = work.join("slow");
-        let _ = fs::remove_file(&slow);
         // Each test's baseline, run once for the whole pass and shared by
         // its JVMs and rounds.
         let baselines = work.join("baselines.tsv");
@@ -6862,8 +6863,8 @@ fn run_strong_jvm_with(
             SupervisionOptions::from_variables(variable).map_err(|error| error.to_string())?;
         let mut exit_code = 0;
         let mut remaining = mutants.clone();
-        // Each start of the build: its round, how many mutants it was given
-        // and how long it took, for the pass's summary.
+        // Each start of the build: how many mutants it was given and how
+        // long it took, for the pass's summary.
         let mut builds = Vec::new();
         for start in 0..STRONG_STARTS {
             remaining.retain(|mutant| !results.decided(&mutant.id));
@@ -6875,18 +6876,8 @@ fn run_strong_jvm_with(
             if remaining.is_empty() {
                 break;
             }
-            let listed_slow = fs::read_to_string(&slow).unwrap_or_default();
-            let is_slow =
-                |mutant: &&StrongMutant| listed_slow.lines().any(|line| line == mutant.id);
-            let quick = remaining
-                .iter()
-                .filter(|mutant| !is_slow(mutant))
-                .cloned()
-                .collect::<Vec<_>>();
-            let retry = quick.is_empty();
-            let round = if retry { remaining.clone() } else { quick };
             // fault-site: jvm-run.run-strong-jvm.plan
-            write(&jvm_plan, &strong_plan_text(&tests, &round, &slots))?;
+            write(&jvm_plan, &strong_plan_text(&tests, &remaining, &slots))?;
             let _ = fs::remove_dir_all(&claims);
             let log = work.join(format!("build-{start}.log"));
             let mut environment = crate::rust_runtime::measured_environment(
@@ -6907,13 +6898,9 @@ fn run_strong_jvm_with(
                 ("SUPERCOV_STRONG_JVM_PLAN", jvm_plan.as_os_str()),
                 ("SUPERCOV_STRONG_RESULTS", request.results.as_os_str()),
                 ("SUPERCOV_STRONG_CLAIMS", claims.as_os_str()),
-                ("SUPERCOV_STRONG_SLOW", slow.as_os_str()),
                 ("SUPERCOV_STRONG_BASELINES", baselines.as_os_str()),
             ] {
                 environment.push((OsString::from(name), value.to_owned()));
-            }
-            if retry {
-                environment.push((OsString::from("SUPERCOV_STRONG_RETRY"), OsString::from("1")));
             }
             let spec = CommandSpec {
                 program: command[0].clone().into(),
@@ -6930,8 +6917,7 @@ fn run_strong_jvm_with(
                 .supervise(&spec, options, diagnostics)
                 .map_err(|error| error.to_string())?;
             builds.push(serde_json::json!({
-                "retry": retry,
-                "mutants": round.len(),
+                "mutants": remaining.len(),
                 "ms": build_started.elapsed().as_millis() as u64,
             }));
             exit_code = outcome.exit_code();
@@ -6999,12 +6985,7 @@ fn run_strong_jvm_with(
             }
             results.merge_partials(&remaining, &tests);
             remaining.retain(|mutant| !results.decided(&mutant.id));
-            // A round that only listed mutants for the generous one made
-            // progress too: they wait for it.
-            let listed_now = fs::read_to_string(&slow).unwrap_or_default();
-            if remaining.len() == before
-                && listed_now.lines().count() == listed_slow.lines().count()
-            {
+            if remaining.len() == before {
                 let _ = writeln!(
                     diagnostics,
                     "[supercov] the build (exit {exit_code}) gave no verdict for {} mutant(s); build output: {}",

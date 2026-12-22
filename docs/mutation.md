@@ -874,19 +874,24 @@ does, one test at a time by the name the measured run recorded.
 - **A test class's own work** (`@BeforeAll`, `@AfterAll`, a `@MethodSource`,
   a static initializer, JUnit 4's `@BeforeClass`, a Kotest spec's body) is
   credited to every test of its class: a mutant there runs against them.
-- **Baselines**: each test runs twice without a mutant before any mutant
-  runs against it; one that fails then is no candidate, and a kill is
-  confirmed by running the killing test again without the mutant.
-- **Time limits**: the longer of the test's measured time and its baseline,
-  × 1.5, at least 1 s; a mutant past it waits for a second round with × 3
-  and 10 s, past which it is a `timeout`. A mutant whose code loops past a
-  million evaluations is stopped there. A loop that fills the JVM heap
-  before the timer fires also counts as a `timeout` once the same test
-  passes again without the mutant. The reason names the limit it hit.
+- **Baselines**: a test that passes with the mutant on cannot kill it, so a
+  test runs without a mutant only once one fails it. A kill needs the test to
+  fail with the mutant, pass without it and, the first time this happens to
+  it, fail with the mutant again; a test that fails without it is no
+  candidate.
+- **Time limit**: three times what the test takes, and 5 s (PIT's is 1.25
+  times, and 4 s); past it the mutant is a `timeout`. Time the test did not
+  get a processor in is not counted against it, up to half the limit again.
+  While a test runs well past what it takes, another JVM takes its JVM's
+  place. A loop that fills the JVM heap before its limit also counts as a
+  `timeout` once the same test passes again without the mutant. The reason
+  names the limit it hit.
 - **Several JVMs** (`SUPERCOV_STRONG_JVMS`, by default half the machine's
   processors, at most eight) share the pass; each works in a directory of
   its own made of links to the project's files, so the files one JVM's test
-  makes or deletes are not another's.
+  makes or deletes are not another's. A mutant whose tests took more than
+  2 s in the measured run is run in parts, so JVMs with nothing left to do
+  share it.
 - **Stopping**: `--budget` stops the pass; each mutant decided is kept for
   the next pass.
 

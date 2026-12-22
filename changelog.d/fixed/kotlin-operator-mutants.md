@@ -1,0 +1,1 @@
+- Kotlin mutants of a `+` or `+=` that calls a function (a list, a `StringBuilder` built by one) are no longer listed: the compiler refused them, and each cost another build.
