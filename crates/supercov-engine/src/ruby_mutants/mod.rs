@@ -1095,9 +1095,14 @@ fn probe_kind(mutant: &RubyMutant) -> Option<String> {
         return Some("right".into());
     }
     // `!=`'s negations, `!a.eql?(b)` and `!a.equal?(b)`, over its operands.
+    // A `!=` that is a whole statement is also replaced by statements such
+    // as `raise`, which no probe computes.
     if selector == "!=" {
-        let inner = replacement.node(0).expect("`!`'s operand");
-        return inner.child(1).sym().map(|name| format!("not:{name}"));
+        return (replacement.child(1).sym() == Some("!"))
+            .then(|| replacement.node(0))
+            .flatten()
+            .and_then(|inner| inner.child(1).sym())
+            .map(|name| format!("not:{name}"));
     }
     None
 }

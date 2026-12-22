@@ -425,6 +425,32 @@ fn ruby_mutants_link_to_the_value_probes_that_compute_them() {
         !linked.contains(&(6, "a".to_owned(), "left".to_owned())),
         "{linked:?}"
     );
+
+    // A `!=` that is the method's whole body is a statement too: `raise` and
+    // the other statement mutants replace it, with no probe to link, beside
+    // its negations, which still link.
+    let source = b"def m(key)\n  self[key] != nil\nend\n";
+    let obligations =
+        crate::ruby_instrumenter::build_ruby_obligations_with("a.rb", source, &mut next, true)
+            .unwrap();
+    let listed = candidates("a.rb", source, &obligations);
+    let probe_of = |replacement: &str| {
+        listed
+            .iter()
+            .find(|mutant| mutant.replacement == replacement)
+            .map(|mutant| {
+                mutant
+                    .probe
+                    .as_deref()
+                    .map(|probe| probe.rsplit('#').next())
+            })
+    };
+    assert_eq!(probe_of("raise"), Some(None), "{listed:?}");
+    assert_eq!(
+        probe_of("!self[key].eql?(nil)"),
+        Some(Some(Some("not:eql?"))),
+        "{listed:?}"
+    );
 }
 
 /// mutant's session results, plain or gzipped and from another checkout:
