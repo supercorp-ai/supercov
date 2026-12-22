@@ -5319,6 +5319,35 @@ fn the_harness_commands_refuse_input_they_cannot_read() {
     );
     project.supercov(&["__sweep-trash"]).exits(2);
     project.supercov(&["__sweep-trash", root]).succeeds();
+    // A trash it cannot list is not swept, and its exit says so.
+    std::fs::create_dir_all(project.root.join(".supercov/.trash/old")).unwrap();
+    project
+        .supercov_with(
+            &["__sweep-trash", root],
+            &[("SUPERCOV_TEST_FAULT", "trash-list")],
+        )
+        .exits(2);
+}
+
+/// A run whose sweep of the last one's workspace cannot be started measures
+/// all the same, and empties the trash itself as it ends.
+#[test]
+fn a_sweep_that_cannot_be_started_is_made_up_for_at_the_end() {
+    let project = Project::cart("sweep-launch");
+    let old = project.root.join(".supercov/.trash/old/file");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, "x").unwrap();
+    let ran = project.supercov_with(
+        &["--", "node", "--test"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "spawn#main.sweep-trash-within.launch",
+        )],
+    );
+    let said = ran.stderr();
+    assert_eq!(ran.code(), 0, "{said}");
+    assert!(fired_at(&said, "main.sweep-trash-within.launch"), "{said}");
+    assert!(!old.exists());
 }
 
 /// A sandbox SDK as a package would ship it: it mounts a host directory into
