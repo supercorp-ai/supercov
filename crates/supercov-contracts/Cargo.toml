@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme = "../../README.md"
 description = "Frozen language-neutral contracts for the Supercov coverage engine"
 keywords = ["coverage", "testing", "mcdc"]

@@ -12,6 +12,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/supercorp-ai/supercov"
+homepage = "https://supercov.com"
 
 [workspace.dependencies]
 globset = "0.4.20"
