@@ -485,10 +485,40 @@ fn instrument_workspace(
             .push(relative);
     }
 
+    // Each test file's text is instrumented on its own, so all of them are
+    // read first and instrumented side by side; what is written stays in
+    // order, file by file.
+    let literal_of = |directory: &str| {
+        evidence_directory
+            .join(evidence_name(directory))
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+    };
+    let sources = project
+        .files
+        .tests
+        .iter()
+        .map(|relative| read(&workspace.join(relative)).map(|source| (relative, source)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut instrumented_tests = // A parse apiece is worth a thread: gin has 50 test files.
+    crate::threads::parallel_map_up_to(&sources, sources.len(), |(relative, source)| {
+        let file = package_name(source).map(|_| {
+            instrument_test_file(
+                source,
+                RUNTIME_ALIAS,
+                &literal_of(&directory_of(relative)),
+                serialised,
+            )
+        });
+        (relative.as_str(), (source, file))
+    })
+    .into_iter()
+    .collect::<BTreeMap<_, _>>();
+
     let mut packages = Vec::new();
     for (directory, tests) in by_directory {
         let evidence = evidence_directory.join(evidence_name(&directory));
-        let evidence_literal = evidence.to_string_lossy().replace('\\', "\\\\");
+        let evidence_literal = literal_of(&directory);
         let mut declared_in = BTreeMap::new();
         let mut unattributed = BTreeSet::new();
         let mut declares_test_main = false;
@@ -501,8 +531,10 @@ fn instrument_workspace(
             .into_iter()
             .try_for_each(|relative| -> Result<(), String> {
                 let path = workspace.join(relative);
-                let source = read(&path)?;
-                let Some(name) = package_name(&source) else {
+                let (source, file) = instrumented_tests
+                    .remove(relative.as_str())
+                    .expect("every test file was read");
+                let (Some(name), Some(file)) = (package_name(source), file) else {
                     return Ok(());
                 };
                 // The package a harness joins is read from the text, so it is
@@ -512,12 +544,7 @@ fn instrument_workspace(
                 if internal || harness_package.is_none() {
                     harness_package = Some(name);
                 }
-                let file = match instrument_test_file(
-                    &source,
-                    RUNTIME_ALIAS,
-                    &evidence_literal,
-                    serialised,
-                ) {
+                let file = match file {
                     Ok(file) => file,
                     Err(error) => {
                         // Taking the run down with it is the reflex a source file
@@ -536,7 +563,7 @@ fn instrument_workspace(
                         // fail to measure, it fails to build -- so this is scanned
                         // for rather than parsed for, which is the one question
                         // that cannot go unanswered.
-                        declares_test_main |= declares_test_main_textually(&source);
+                        declares_test_main |= declares_test_main_textually(source);
                         return Ok(());
                     }
                 };
@@ -551,8 +578,7 @@ fn instrument_workspace(
                     &named_for_the_project(
                         project_root,
                         relative,
-                        &rewrite(&source, &file.edits)
-                            .replace(RUNTIME_IMPORT, import_for(relative)),
+                        &rewrite(source, &file.edits).replace(RUNTIME_IMPORT, import_for(relative)),
                     ),
                 )?;
                 Ok(())
